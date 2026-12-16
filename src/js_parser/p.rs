@@ -324,6 +324,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) module_exports_rewrite_count: u32,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
+    pub(crate) part_has_inferred_pure_call: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
     /// How many `this` expressions the visit pass has seen.
     pub(crate) this_expr_count: u32,
@@ -1767,7 +1768,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbols = self.symbols.as_mut_slice();
 
         debug_assert_eq!(symbol_use_refs.len(), symbol_use_values.len());
+        let commonjs_refs = [self.exports_ref, self.module_ref, self.require_ref];
+        let may_be_commonjs = self.options.bundle
+            && self.esm_export_keyword.len == 0
+            && self.top_level_await_keyword.len == 0;
         for (r#ref, prev) in symbol_use_refs.iter().zip(symbol_use_values) {
+            // These counts decide the format of the file, or are compared with `namespace_tracked_uses`.
+            if self.part_has_inferred_pure_call
+                && ((may_be_commonjs && commonjs_refs.contains(r#ref))
+                    || self.dynamic_import_namespace_locals.contains_key(r#ref))
+            {
+                continue;
+            }
             symbols[r#ref.inner_index() as usize].use_count_estimate = symbols
                 [r#ref.inner_index() as usize]
                 .use_count_estimate
@@ -4779,6 +4791,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.symbol_call_uses.clear();
 
         self.had_commonjs_named_exports_this_visit = false;
+        self.part_has_inferred_pure_call = false;
 
         let arena = self.arena;
         let mut opts = PrependTempRefsOpts::default();
@@ -8566,6 +8579,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             module_exports_rewrite_count: 0,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
+            part_has_inferred_pure_call: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,
             this_expr_count: 0,
             parse_pass_symbol_uses: None,

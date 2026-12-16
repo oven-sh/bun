@@ -2166,6 +2166,9 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
+            input_loader: Some(
+                self.parse_graph().input_files.items_loader()[source_index.get() as usize],
+            ),
             module_type: self.options.output_format,
             import_meta_ref: ast.import_meta_ref,
             import_meta_is_empty: self.options.is_library

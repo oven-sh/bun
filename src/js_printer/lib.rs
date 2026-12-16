@@ -1405,6 +1405,7 @@ pub struct Options<'a> {
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
+    pub input_loader: Option<bun_ast::Loader>,
 
     /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
     /// reads from it.
@@ -1499,6 +1500,7 @@ impl<'a> Default for Options<'a> {
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
+            input_loader: None,
             commonjs_named_exports: None,
             commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
@@ -7340,6 +7342,10 @@ pub(crate) mod __gated_printer {
                     self.print_indent();
                     self.print_symbol(self.options.hmr_ref);
                     self.print(b".cjs.exports = ");
+                    if self.options.input_loader == Some(bun_ast::Loader::Binary) {
+                        self.print_symbol(self.options.hmr_ref);
+                        self.print(b".bytes = ");
+                    }
                     self.print_expr(
                         Expr {
                             data: *lazy,

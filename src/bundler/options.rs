@@ -1619,11 +1619,12 @@ impl<'a> BundleOptions<'a> {
     }
 
     /// For CSS and `--no-bundle`: no `.map` file if the output goes to stdout or into one HTML file.
+    /// The build of a framework writes none either.
     pub(crate) fn source_map_that_fits_destination(&self) -> SourceMapOption {
         let is_stdout = matches!(self.destination, Destination::Stdout);
         if !self.full_source_maps()
             || self.compile_mode.is_standalone_html()
-            || (is_stdout && self.source_map.has_external_files())
+            || ((is_stdout || self.framework.is_some()) && self.source_map.has_external_files())
         {
             return SourceMapOption::None;
         }

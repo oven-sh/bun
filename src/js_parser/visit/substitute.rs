@@ -436,12 +436,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             _ => return None,
         }
         let out = &mut ExprOut::default();
-        let value = self.maybe_rewrite_property_access(loc, target, name, loc, used_as, out)?;
-        if matches!(value.data, ExprData::ERequireCallTarget) && self.options.features.allow_runtime
-        {
-            self.record_usage_of_runtime_require();
-        }
-        Some(value)
+        self.maybe_rewrite_property_access(loc, target, name, loc, used_as, out)
     }
 
     fn resolve_call_after_substitution(
@@ -476,6 +471,10 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     ..Default::default()
                 };
                 self.maybe_transpose_if_require(path, &state)
+            }
+            (ExprData::ERequireCallTarget, _) if self.options.features.allow_runtime => {
+                self.record_usage_of_runtime_require();
+                None
             }
             (ExprData::ERequireResolveCallTarget, &[path]) if is_path(path) => {
                 // As in a "try", a path that cannot be resolved is left to run time

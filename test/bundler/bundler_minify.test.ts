@@ -3214,6 +3214,18 @@ describe("bundler", () => {
     run: { stdout: "false,meta.js,cold,lib.cjs,dep,true,false" },
   });
 
+  itBundled("minify/InlinedModuleRequireThatIsBundledNeedsNoHelper", {
+    files: {
+      "/entry.js": `function f() { const m = module; return m.require("./dep.cjs") || 0; } console.log(f());`,
+      "/dep.cjs": `module.exports = 1`,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("__require");
+    },
+    run: { stdout: "1" },
+  });
+
   itMinified("minify/InlinedRequireUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `

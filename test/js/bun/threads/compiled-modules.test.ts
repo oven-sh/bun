@@ -749,8 +749,8 @@ async function run(...cmd: string[]) {
 }
 
 /** Returns whether there is an executable. A hardened build must refuse to make one. */
-async function compileWithPackagesOnDisk(entry: string, outfile: string) {
-  const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+async function compileWithPackagesOnDisk(entry: string, outfile: string, ...moreFlags: string[]) {
+  const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile, ...moreFlags];
   const refusal = { stderr: expect.stringContaining(`${flags[0]} is not available in this build`), exitCode: 1 };
   expect(await run(bunExe(), "compile", entry, ...flags)).toMatchObject(isHardened ? refusal : { exitCode: 0 });
   return !isHardened;
@@ -1803,6 +1803,29 @@ test.concurrent.each(cyclesOfDeferredImports)(
     expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
     const expected = { stdout, stderr: "", exitCode: 0 };
     expect([await run(bunExe(), "--useJSThreads", main), await run(outfile)]).toEqual([expected, expected]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads wait for the rest of a cycle of compiled modules and code from disk",
+  async () => {
+    using own = tempDir("threads-mixed-cycle", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { inParallel, letOthersBlock, signal, until } from "./helpers.cjs";
+        globalThis.inRoot = () => (signal("root"), until("all", 4), letOthersBlock());
+        new Thread(() => require("package/root.mjs"));
+        until("root");
+        const loads = [() => require("./member.mjs"), () => import("./member.mjs"), () => require("./other.mjs"), () => import("./other.mjs")];
+        console.log((await Promise.all(inParallel(async i => (await loads[i]()).get()))).join());`,
+      "member.mjs": `import { value } from "package/root.mjs"; export const get = () => value;`,
+      "other.mjs": `import * as member from "./member.mjs"; const copy = member.get(); export const get = () => copy;`,
+      "node_modules/package/root.mjs": `import "../../member.mjs"; inRoot(); export var value = 1;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))
+      expect(await run(outfile)).toEqual({ stdout: "1,1,1,1", stderr: "", exitCode: 0 });
   },
   120_000,
 );

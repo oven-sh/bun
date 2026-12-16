@@ -488,7 +488,7 @@ export var __using = (stack, value, async) => {
     if (async) dispose = value[__asyncDispose]
     if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
-    if (async && inner) dispose = function() { try { inner.call(this) } catch (e) { return Promise.reject(e) } }
+    if (async && inner) dispose = async () => { inner.call(value) }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])

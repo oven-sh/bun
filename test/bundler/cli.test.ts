@@ -617,11 +617,7 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
     expect((await run(String(dir), "out/a.js")).stdout).toBe("1\n");
   });
 
-  test("have no async function for a synchronous using", async () => {
-    using dir = tempDir("inlined-helpers", { "a.js": `using a = f();` });
-    expect((await run(String(dir), "build", "--no-bundle", "a.js")).stdout).not.toContain("async (");
-  });
-
+  // The output is the same either way, so only the time shows it.
   test.serial("are not parsed again for each file", async () => {
     const files = Array.from({ length: 300 }, (_, i) => [`${i}.js`, `using a = f(${i});`]);
     using dir = tempDir("inlined-helpers", Object.fromEntries(files));

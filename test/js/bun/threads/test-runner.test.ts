@@ -328,10 +328,11 @@ test.concurrent(
       ${rounds.map(round => `import { getMeta as get${round} } from "./user${round}.js";`).join("\n")}
       vi.mock("./other.js", () => ({ other: 2 }));
       ${meet}
-      test("import.meta", () => {
-        const earlier = globalThis.getters;
-        globalThis.getters = [${rounds.map(round => `get${round}`)}];
-        if (!earlier) return;
+      test("import.meta", async () => {
+        const earlier = [${rounds.map(round => `get${round}`)}];
+        vi.resetModules();
+        const later = await Promise.all([${rounds.map(round => `import("./user${round}.js")`)}]);
+        expect(later.filter(({ getMeta }) => earlier.includes(getMeta))).toEqual([]);
         const readers = [${threads}].map(() => new Thread(() => earlier.map((get, round) => (meet(round), get()))));
         expect(new Set(readers.flatMap(reader => reader.join())).size).toBe(${rounds.length});
       });
@@ -340,7 +341,6 @@ test.concurrent(
       ...Object.fromEntries(rounds.map(round => [`user${round}.js`, user])),
       "other.js": `export const other = 1;`,
       "a.test.js": testFile,
-      "b.test.js": testFile,
     });
   },
   120_000,

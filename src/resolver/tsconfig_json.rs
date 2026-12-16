@@ -1,6 +1,7 @@
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
@@ -146,7 +147,7 @@ pub struct TSConfigJSON {
     /// More info: https://github.com/microsoft/TypeScript/issues/31869
     pub(crate) base_url_for_paths: Box<[u8]>,
 
-    pub(crate) extends: Vec<Box<[u8]>>,
+    pub(crate) extends: Box<[u8]>,
     /// The verbatim values of "compilerOptions.paths". The keys are patterns to
     /// match and the values are arrays of fallback paths to search. Each key and
     /// each fallback path can optionally have a single "*" wildcard character.
@@ -180,7 +181,7 @@ impl Default for TSConfigJSON {
             abs_path: Box::default(),
             base_url: Box::default(),
             base_url_for_paths: Box::default(),
-            extends: Vec::new(),
+            extends: Box::default(),
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
@@ -215,43 +216,12 @@ bun_core::declare_scope!(alloc, hidden);
 
 impl TSConfigJSON {
     #[inline]
-    pub fn emits_decorator_metadata(&self) -> bool {
-        self.emit_decorator_metadata == Some(true)
-    }
-
-    #[inline]
-    pub fn uses_experimental_decorators(&self) -> bool {
-        self.experimental_decorators == Some(true)
-    }
-
-    #[inline]
     pub(crate) fn new(v: Self) -> Box<Self> {
         let boxed = Box::new(v);
         if cfg!(debug_assertions) {
             bun_core::scoped_log!(alloc, "new(TSConfigJSON) = {:p}", boxed.as_ref());
         }
         boxed
-    }
-
-    pub(crate) fn copy(&self) -> Self {
-        let mut paths = PathsMap::default();
-        for (key, values) in self.paths.iter() {
-            paths.put(key.clone(), values.clone());
-        }
-        Self {
-            abs_path: self.abs_path.clone(),
-            base_url: self.base_url.clone(),
-            base_url_for_paths: self.base_url_for_paths.clone(),
-            extends: self.extends.clone(),
-            paths,
-            jsx: self.jsx.clone(),
-            jsx_flags: self.jsx_flags,
-            preserve_imports_not_used_as_values: self.preserve_imports_not_used_as_values,
-            emit_decorator_metadata: self.emit_decorator_metadata,
-            experimental_decorators: self.experimental_decorators,
-            use_define_for_class_fields: self.use_define_for_class_fields,
-            has_compiler_options: self.has_compiler_options,
-        }
     }
 
     // Logs under `.alloc` then frees.
@@ -309,31 +279,23 @@ impl TSConfigJSON {
         longest_match
     }
 
-    pub(crate) fn overridden_by(mut self: Box<Self>, mut config: Box<Self>) -> Box<Self> {
-        if let Some(value) = config.emit_decorator_metadata {
-            self.emit_decorator_metadata = Some(value);
+    /// A key other than "*", which is "baseUrl" by another name.
+    pub(crate) fn has_paths_key_for(&self, path: &[u8]) -> bool {
+        self.paths.keys().iter().any(|key| **key == *path)
+            || (self.match_paths_wildcard(path))
+                .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
+    }
+
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
         }
-        if let Some(value) = config.experimental_decorators {
-            self.experimental_decorators = Some(value);
-        }
-        if let Some(value) = config.use_define_for_class_fields {
-            self.use_define_for_class_fields = Some(value);
-        }
-        if !config.base_url.is_empty() {
-            self.base_url = core::mem::take(&mut config.base_url);
-        }
-        self.jsx = config.merge_jsx(core::mem::take(&mut self.jsx));
-        self.jsx_flags.insert_all(config.jsx_flags);
-        if let Some(value) = config.preserve_imports_not_used_as_values {
-            self.preserve_imports_not_used_as_values = Some(value);
-        }
-        if !config.base_url_for_paths.is_empty() {
-            self.paths = core::mem::take(&mut config.paths);
-            self.base_url_for_paths = core::mem::take(&mut config.base_url_for_paths);
-        }
-        // `destroy` logs what tsconfig-extends-leak.test.ts counts.
-        Self::destroy(config);
-        self
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
@@ -469,15 +431,9 @@ impl TSConfigJSON {
         }
 
         if let Some(extends_value) = extends_value {
-            let extended = match extends_value.as_array() {
-                Some(array) => array.items(),
-                None => core::slice::from_ref(extends_value),
-            };
-            for value in extended {
-                if let Some(str) = value.as_str() {
-                    result
-                        .extends
-                        .push(converted_spelling(str, from_portable_rooted).into());
+            if !source.path.is_node_module() {
+                if let Some(str) = extends_value.as_str() {
+                    result.extends = converted_spelling(str, from_portable_rooted).into();
                 }
             }
         }

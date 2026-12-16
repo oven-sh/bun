@@ -69,6 +69,16 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       export = f;`,
     output: "1 1 3 3 4 1",
   },
+  "a function beside eval in a switch of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function g(x) { switch (x) { case 0: function f() { return eval("2"); } } return f(); }
+      console.log(g(0), g(1));
+      export = f;`,
+    output: "1 1",
+    runs: ["run", "--format=cjs"],
+  },
   "a function in a block of a file with `import x = require()`": {
     file: "entry.cts",
     code: `

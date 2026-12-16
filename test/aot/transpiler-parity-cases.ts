@@ -71,6 +71,10 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: computed non-literal key keeps the class native`]:
       "TS1166: the computed name of a field is no literal",
+    [`${classFields} > experimentalDecorators: a field does not read the constructor's variables`]:
+      "TS1166: the computed name of a field is no literal",
+    [`${classFields} > useDefineForClassFields: false: a field does not read the constructor's variables`]:
+      "TS2301: the initializer of a field uses the name of a variable of the constructor",
     [`${classFields} > false: matches tsc/esbuild ordering and [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: static method named 'constructor' is not treated as the constructor`]:
       "TS1089: a constructor cannot be static",

@@ -141,6 +141,8 @@ pub struct BindInput<'a, 's> {
     pub files_are_named_out_of_sight: bool,
     pub helpers_of_tests_name_files: bool,
     pub may_use_threads: bool,
+    /// By `--useJSThreads`. A program that only names `Thread` may never start one.
+    pub asks_for_threads: bool,
     pub(crate) run: &'a crate::test_runs::RunContents,
     pub in_parallel: InParallel<'a>,
     pub beside: Beside<'a>,

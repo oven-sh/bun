@@ -183,12 +183,15 @@ const compiledRuns: Record<string, Record<string, string>> = {
   },
 };
 
+const flagsForMocks = (files: Record<string, string>) =>
+  /\b(mock\.module|vi\.mock|vi\.doMock)\(/.test(Object.values(files).join()) ? ["--useJSThreads"] : [];
+
 test.concurrent.each(Object.entries(compiledRuns))(
   "in a compiled run, %s",
   async (_, files) => {
     using dir = tempDir("threads-test-runner", files);
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--aot", "./one.test.js"],
+      cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files), "./one.test.js"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "ignore",
@@ -255,7 +258,7 @@ describe("a thread that uses node:test is in the file that the main thread is in
 async function expectCompiledRunToPass(files: Record<string, string>, env = {}) {
   using dir = tempDir("threads-test-runner", files);
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--aot"],
+    cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files)],
     env: { ...bunEnv, ...env },
     cwd: String(dir),
     stdout: "ignore",

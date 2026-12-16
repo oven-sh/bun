@@ -1730,6 +1730,7 @@ impl Build<'_> {
             helpers_of_tests_name_files: self.options.load.runs_tests()
                 && !self.stays_in_compiled_files,
             may_use_threads: self.uses_js_threads(),
+            asks_for_threads: self.thread_use == ThreadUse::AskedFor,
             run: match project {
                 ProjectId::Application => &contents.run,
                 ProjectId::Runtime => &run_of_library,
@@ -1859,15 +1860,6 @@ impl Build<'_> {
                     },
                     || find_left_out_code_seeding_last(&input, &seeded_last, &in_parallel),
                 );
-                // A test run that was bound for threads has no reloadable files.
-                if runs_tests
-                    && self.thread_use == ThreadUse::Found
-                    && !kept_code_can_observe_threads(view.files(), &left_out)
-                {
-                    self.thread_use = ThreadUse::None;
-                    let mocked = mocked_library_modules;
-                    return self.bind_project(loaded, project, deferred_exports, mocked);
-                }
                 let alone = &left_out.files_alive_through_last_seeds_alone;
                 let guessed = self.find_files_without_type_references(view.files(), contents);
                 (loaded.project(project).loaded).settle_origins(alone, &guessed);

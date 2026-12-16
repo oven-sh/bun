@@ -1,2 +1,0 @@
-[bun_install]
-"error_never_returned:src/install/PackageManager/PackageManagerLifecycle.rs" = 1

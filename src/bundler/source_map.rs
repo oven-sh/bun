@@ -397,7 +397,7 @@ impl crate::chunk::ChunkOutput<'_, '_> {
         chunk: &crate::Chunk,
         code: &mut crate::chunk::CodeResult,
         link: &SidecarLink,
-    ) -> crate::Result<Option<Box<[u8]>>> {
+    ) -> Option<Box<[u8]>> {
         let mut comments = Vec::new();
         crate::legal_comments::append_link(
             &mut comments,
@@ -424,6 +424,6 @@ impl crate::chunk::ChunkOutput<'_, '_> {
         buffer.reserve_exact(comments.len());
         buffer.append(&mut comments);
         code.buffer = buffer.into_boxed_slice();
-        Ok(source_map)
+        source_map
     }
 }

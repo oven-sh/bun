@@ -53060,6 +53060,13 @@
     "windows": 9000,
     "windows-aarch64": 8400
   },
+  "aot/program-file.test.ts": {
+    "default": 4300,
+    "asan": 21200,
+    "musl": 6000,
+    "windows": 14800,
+    "windows-aarch64": 6400
+  },
   "aot/program-handover.test.ts": {
     "default": 2000,
     "asan": 91500,

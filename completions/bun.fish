@@ -97,6 +97,8 @@ complete -c bun \
 	-n $flag_applies --no-files -l 'check' -d 'Type check before running. Nothing runs if there are type errors'
 complete -c bun \
 	-n $flag_applies --no-files -l 'runExternalCode' -d 'With --check: run the programs from node_modules that contentMappers in tsconfig.json lists'
+complete -c bun \
+	-n "__fish_use_subcommand" -l "aot-program-file" -r -F -d 'Run a file that bun compile --no-compile-runtime wrote'
 
 # Complete dev and create as first subcommand.
 complete -c bun \
@@ -246,6 +248,7 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "obfuscate" -d "Stri
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-inspector" -d "Let a debugger attach to the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-in-place" -d "Keep modules at their paths on disk. The executable only runs on the machine that built it"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-function-source" -d "Don't embed function source code. fn.toString() returns [native code]"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-runtime" -d "Write the compiled program without the Bun runtime"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-aot" -d "Bundle the JavaScript into the executable instead of compiling it to machine code"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim" -d "Remove the Bun and Node.js APIs your code never calls from the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim-locales" -r -d "Keep only these locales, such as en,de-AT. Implies --trim"

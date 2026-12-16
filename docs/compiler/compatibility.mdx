@@ -74,6 +74,8 @@ const root = Bun.isStandaloneExecutable ? path.dirname(process.execPath) : impor
 spawn("python3", [path.join(root, "tool.py")]);
 ```
 
+With [`--no-compile-runtime`](/compiler/aot#share-one-runtime-between-programs), `process.execPath` is `bun`. Pass the folder in an argument or an environment variable.
+
 ### Files that packages read
 
 When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
@@ -106,6 +108,7 @@ Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windo
 | `__dirname`, `__filename`                  | Where the file was when you built       |
 | The same, with `--obfuscate`               | `/$bunfs/root/lib` and the file in it   |
 | `process.execPath`                         | The executable                          |
+| The same, with `--no-compile-runtime`      | The `bun` that runs the program         |
 
 To check whether a file is the entry point, use `import.meta.main` or `require.main === module`. `process.argv[1] === __filename` works too, unless you pass `__filename` to another function that does the comparison.
 
@@ -127,6 +130,8 @@ if (process.argv[2] === "child") {
   spawn(process.execPath, args);
 }
 ```
+
+With [`--no-compile-runtime`](/compiler/aot#share-one-runtime-between-programs), `process.execPath` is `bun`. Use `fork(process.argv[1], ["child"])`.
 
 The build follows the path that you pass to `fork()`, or to `cluster.setupPrimary()` as `exec`, and compiles the file it names. When the path isn't written in your code, add the file as another entry point: `bun build --compile --aot ./app.ts ./child.ts`.
 

@@ -253,7 +253,9 @@ impl LinkerContext<'_, '_> {
 
                                 for (name, prop_use) in properties.iter() {
                                     // Decorator metadata also reads `typeof` the enum.
-                                    if enum_data.get(name).is_none() || prop_use.may_be_type {
+                                    if enum_data.get(name).is_none()
+                                        || prop_use.dotted_type.is_some()
+                                    {
                                         found_non_inlined_enum = true;
                                         use_.merge(SymbolUse::unscoped(prop_use.count_estimate));
                                     }
@@ -272,7 +274,7 @@ impl LinkerContext<'_, '_> {
 
                 // Common path: this import isn't a TypeScript enum
                 for prop_use in properties.values() {
-                    use_.merge(SymbolUse::unscoped(prop_use.count_estimate));
+                    use_.merge(SymbolUse::unscoped(prop_use.live_count()));
                 }
                 // Every property read was bound straight to the namespace's
                 // export by `bind_import_property_accesses`.

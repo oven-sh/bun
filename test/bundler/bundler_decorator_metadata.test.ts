@@ -1,4 +1,5 @@
-import { describe } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { tempDir } from "harness";
 import { itBundled } from "./expectBundled";
 
 const reflectMetadata = `
@@ -1318,6 +1319,82 @@ describe("bundler", () => {
       run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,a\nobject" },
     });
   }
+
+  describe("dotted types", () => {
+    const entry = (code: string) => ({
+      "/entry.ts": `import { dec } from "./dec.js"; ${code}`,
+      "/dec.js": /* js */ `
+        Reflect.metadata = (key, types) => () => {
+          if (key === "design:paramtypes") console.log(types.map(type => type.name).join());
+        };
+        export const dec = () => {};
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    });
+
+    itBundled("decorator_metadata/DottedTypeOfImportStar", {
+      files: {
+        ...entry(`
+          import * as Services from "./services";
+          import * as Dynamic from "./dynamic";
+          import * as Lifted from "./lifted.js";
+          import * as events from "node:events";
+          class A {
+            @dec types(a: Services.Type, b: Dynamic.Type, c: Lifted.Type, d: events.Type) {}
+            @dec values(a: Services.Users, b: Dynamic.Readable, c: Lifted.Client, d: events.EventEmitter) {}
+          }
+        `),
+        "/services.ts": `export class Users {} export interface Type {} export const unused = "REMOVE";`,
+        "/dynamic.ts": `export * from "node:stream";`,
+        "/lifted.js": `exports.Client = class Client {}; exports.unused = "REMOVE";`,
+      },
+      target: "node",
+      dce: true,
+      run: { stdout: "Object,Object,Object,Object\nUsers,Readable,Client,EventEmitter" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeInNestedNamespace", {
+      files: {
+        ...entry(`
+          import { z } from "./lib";
+          class A { @dec method(a: z.core.output<1>, b: z.errors.Type, c: z.errors.Issue) {} }
+        `),
+        "/lib.ts": `export * as z from "./z";`,
+        "/z.ts": `export * as core from "./core"; export * as errors from "./errors"; export const unused = "REMOVE";`,
+        "/core.ts": `export type output<T> = T; export const unused = "REMOVE";`,
+        "/errors.ts": `export interface Type {} export class Issue {}`,
+      },
+      dce: true,
+      run: { stdout: "Object,Object,Issue" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
+      files: {
+        ...entry(`
+          import { Sdk, Patched } from "./lib";
+          class A { @dec method(a: Sdk.Client, b: Patched.Late) {} }
+          Object.assign(Patched, { Late: class {} });
+          console.log(typeof new Sdk.Client(), typeof new Patched.Late());
+        `),
+        "/lib.ts": `export * as Sdk from "./barrel"; export * as Patched from "./patched";`,
+        "/barrel.ts": `export * from "./sdk.cjs";`,
+        "/sdk.cjs": `exports.init = function () { this.Client = class Client {} }; exports.init();`,
+        "/patched.ts": `export const a = 1;`,
+      },
+      run: { stdout: "Client,Object\nobject object" },
+    });
+
+    test("do not repeat the warning about a re-export", async () => {
+      using dir = tempDir("dotted-types", {
+        ...entry(`import { S } from "./lib"; class A { @dec a: S.Foo } class B { @dec b: S.Foo }`),
+        "/lib.ts": `export * as S from "./services";`,
+        "/services.ts": `export { Foo } from "./stub.empty";`,
+        "/stub.empty": ``,
+      });
+      const { logs } = await Bun.build({ entrypoints: [`${dir}/entry.ts`], loader: { ".empty": "empty" } });
+      expect(logs.map(log => log.message)).toEqual([expect.stringContaining(`"Foo" will always be undefined`)]);
+    });
+  });
 
   itBundled("decorator_metadata/ExportOfMergedNamespace", {
     files: {

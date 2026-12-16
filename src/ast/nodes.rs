@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
+use crate::{Binding, E, Expr, ExprData, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -1077,8 +1077,41 @@ pub struct PropertyUse {
     pub count_estimate: u32,
     /// Some read is called, as `X.name()` or a template tag, with `X` as `this`.
     pub is_call_target: bool,
-    /// `emitDecoratorMetadata` reads it, so a name that a namespace lacks is a type.
-    pub may_be_type: bool,
+    /// The last of the reads that are in decorator metadata.
+    pub dotted_type: Option<StoreRef<DottedType>>,
+}
+
+impl PropertyUse {
+    pub fn dotted_types(&self) -> impl Iterator<Item = StoreRef<DottedType>> {
+        core::iter::successors(self.dotted_type, |it| it.previous)
+    }
+
+    /// Without the reads that the linker has erased.
+    pub fn live_count(&self) -> u32 {
+        self.count_estimate - self.dotted_types().filter(|it| it.is_erased()).count() as u32
+    }
+}
+
+/// The type `X.a.b` in decorator metadata, where `X` is an import.
+/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
+pub struct DottedType {
+    /// `a` and `b`
+    pub names: StoreSlice<StoreStr>,
+    /// `typeof X === "undefined" || ... ? Object : X.a.b`
+    pub expr: StoreRef<E::If>,
+    pub previous: Option<StoreRef<DottedType>>,
+}
+
+impl DottedType {
+    /// It names no value, so it gives `Object` without reading `X`.
+    pub fn erase(&mut self) {
+        self.expr.test.data = ExprData::EBoolean(E::Boolean { value: true });
+        self.expr.no.data = ExprData::EUndefined(E::Undefined {});
+    }
+
+    pub fn is_erased(&self) -> bool {
+        matches!(self.expr.no.data, ExprData::EUndefined(_))
+    }
 }
 
 impl Default for Part {

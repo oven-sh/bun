@@ -6773,21 +6773,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some((&root, members)) = refs.split_first() else {
                     return ident!(b"Object");
                 };
+                let is_linked_import = self.options.bundle
+                    && !self.options.features.hot_module_reloading
+                    && self.symbols[root.inner_index() as usize].kind
+                        == js_ast::symbol::Kind::Import;
                 let mut value = Expr::init_identifier(root, loc);
-                if self.is_import_item.contains(root) {
+                if is_linked_import || self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
                     value = self.new_expr(E::ImportIdentifier::new(root), loc);
                 }
 
+                let names = (members.iter()).map(|&it| E::Str::new(self.load_name_from_ref(it)));
+                let names: &'a [E::Str] = self.arena.alloc_slice_fill_iter(names);
                 let mut test = self.check_if_defined_helper(value);
-                for &member in members {
-                    let name = self.load_name_from_ref(member);
+                let mut recorded_name = None;
+                for &name in names {
+                    let is_import_property_use = self.record_metadata_property_use(test, &name);
+                    if is_import_property_use {
+                        recorded_name = Some(name);
+                    }
                     let dot = E::Dot {
                         target: value,
-                        name: name.into(),
+                        name,
                         name_loc: loc,
-                        is_import_property_use: self.record_metadata_property_use(test, name),
+                        is_import_property_use,
                         ..Default::default()
                     };
                     value = self.new_expr(dot, loc);
@@ -6799,15 +6809,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     test = self.new_expr(either, loc);
                 }
 
-                let yes = ident!(b"Object");
-                self.new_expr(
-                    E::If {
-                        test,
-                        yes,
-                        no: value,
-                    },
-                    loc,
-                )
+                let (yes, no) = (ident!(b"Object"), value);
+                let result = self.new_expr(E::If { test, yes, no }, loc);
+                if let (Some(name), js_ast::ExprData::EIf(expr)) = (recorded_name, result.data)
+                    && let Some(reads) = self.import_symbol_property_uses.get_ptr_mut(&root)
+                    && let Some(read) = reads.get_mut(name.slice())
+                {
+                    let dotted_type = self.arena.alloc(js_ast::DottedType {
+                        names: bun_ast::StoreSlice::new(names),
+                        expr,
+                        previous: read.dotted_type,
+                    });
+                    read.dotted_type = Some(js_ast::StoreRef::from_bump(dotted_type));
+                }
+                result
             }
         }
     }
@@ -6816,12 +6831,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn record_metadata_property_use(&mut self, guard: Expr, name: &[u8]) -> bool {
         if let js_ast::ExprData::EBinary(guard) = guard.data
             && let js_ast::ExprData::EUnary(mut type_of) = guard.left.data
-            && let js_ast::ExprData::EImportIdentifier(import) = type_of.value.data
+            && let js_ast::ExprData::EImportIdentifier(_) = type_of.value.data
             && self.record_import_property_use(&type_of.value, name, UsedAs::Value)
-            && let Some(reads) = self.import_symbol_property_uses.get_ptr_mut(&import.ref_)
-            && let Some(read) = reads.get_mut(name)
         {
-            read.may_be_type = true;
             type_of.flags |= E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE;
             return true;
         }

@@ -7036,10 +7036,7 @@ pub(crate) mod __gated_printer {
                 .import_member_bindings?
                 .get(&import_ref)?
                 .get(name)?;
-            Some(match binding {
-                Some(binding) => Expr::init(E::ImportIdentifier::new(binding), target.loc),
-                None => Expr::init(E::Undefined {}, target.loc),
-            })
+            Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
         }
 
         #[cold]

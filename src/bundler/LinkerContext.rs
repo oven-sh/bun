@@ -3054,14 +3054,7 @@ struct PropertyAccess {
     name: bun_ast::StoreStr,
     count: u32,
     is_call_target: bool,
-}
-
-/// A `base.name` in decorator metadata that names no value of the namespace `base`.
-/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
-struct TypeAccess {
-    part_index: usize,
-    base: Ref,
-    name: Box<[u8]>,
+    is_in_metadata: bool,
 }
 
 /// What following an import to its export needs.
@@ -3881,23 +3874,52 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
     }
 
-    /// Whether the namespace of `source_index` cannot have `name` at run time.
+    /// Whether `names`, one inside the other, lead to no value from the namespace of `source_index`.
     #[cold]
-    fn namespace_lacks(&mut self, source_index: crate::IndexInt, name: &[u8]) -> bool {
-        let id = source_index as usize;
-        let Some(export) = self.resolved_exports[id].get(name).map(|it| it.data) else {
-            return self.ast.items_exports_kind()[id] == ExportsKind::Esm
-                && !self.ast.items_flags()[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
-        };
+    fn namespace_lacks(
+        &mut self,
+        import: &NamedImport,
+        mut source_index: crate::IndexInt,
+        names: &[bun_ast::StoreStr],
+    ) -> bool {
+        for name in names.iter().map(|name| name.slice()) {
+            let id = source_index as usize;
+            let Some(mut export) = self.resolved_exports[id].get(name).map(|it| it.data) else {
+                let exports_kind = self.ast.items_exports_kind();
+                let re_exports_at_runtime = self.ast.items_export_star_import_records()[id]
+                    .iter()
+                    .any(|&index| {
+                        let other = self.ast.items_import_records()[id].as_slice()[index as usize]
+                            .source_index;
+                        exports_kind
+                            .get(other.get() as usize)
+                            .is_none_or(|it| it.is_dynamic())
+                    });
+                // `module.exports` can get more names, which `ns.name` of an `import * as ns` does not see.
+                let is_module_exports = self.ast.items_flags()[id]
+                    .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                    && (!import.alias_is_star || name == b"default");
+                return !re_exports_at_runtime && !is_module_exports;
+            };
 
-        // "export { Type } from './types'"
-        self.cycle_detector.clear();
-        self.ast.items_named_imports()[export.source_index.get() as usize]
-            .contains(&export.import_ref)
-            && self
-                .match_import_with_export(export, &mut bun_alloc::AstAlloc::vec())
-                .kind
-                == MatchImportKind::ProbablyTypescriptType
+            if self.ast.items_named_imports()[export.source_index.get() as usize]
+                .contains(&export.import_ref)
+            {
+                self.cycle_detector.clear();
+                let result = self.match_import_with_export(export, &mut bun_alloc::AstAlloc::vec());
+                if result.kind != MatchImportKind::Normal {
+                    // "export { Type } from './types'"
+                    return result.kind == MatchImportKind::ProbablyTypescriptType;
+                }
+                export.source_index = crate::Index::init(result.source_index);
+                export.import_ref = result.r#ref;
+            }
+            source_index = export.source_index.get();
+            if !self.is_esm_namespace_ref(source_index, export.import_ref) {
+                break;
+            }
+        }
+        false
     }
 
     /// The accesses for `bind_import_property_accesses`, and which of them have to stay as written.
@@ -3906,11 +3928,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         source_index: crate::IndexInt,
         imports_to_bind: &crate::RefImportData,
         member_resolutions: &mut ImportMemberResolutions,
-        types: &mut Vec<TypeAccess>,
+        ignored_log: &'m Log,
     ) -> (Vec<PropertyAccess>, Vec<(Ref, bun_ast::StoreStr)>) {
         if self.output_format == Format::InternalBakeDev {
             return Default::default();
         }
+
+        // Decorator metadata would only repeat what the file with a bad re-export reports.
+        let log = core::mem::replace(&mut self.log, ignored_log);
 
         let id = source_index as usize;
         let mut accesses: Vec<PropertyAccess> = Vec::new();
@@ -3929,14 +3954,19 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 }
                 let resolved_exports = &self.resolved_exports[target_source as usize];
                 for (name, prop_use) in properties.iter() {
-                    if prop_use.may_be_type && self.namespace_lacks(target_source, name) {
-                        types.push(TypeAccess {
-                            part_index,
-                            base: *base,
-                            name: Box::from(&**name),
-                        });
+                    // A type such as `z.infer` does not keep all of `z` in the bundle.
+                    for mut dotted_type in prop_use.dotted_types() {
+                        if let Some(import) = self.ast.items_named_imports()[id].get(base)
+                            && self.namespace_lacks(import, target_source, &dotted_type.names)
+                        {
+                            dotted_type.erase();
+                        }
+                    }
+                    let count = prop_use.live_count();
+                    if count == 0 {
                         continue;
                     }
+
                     // Missing, or only reachable through `export *` from CommonJS: stays an access.
                     let name = if let Some(index) = resolved_exports.get_index(name) {
                         bun_ast::StoreStr::new(&resolved_exports.keys()[index])
@@ -3968,8 +3998,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         base: *base,
                         target_source,
                         name,
-                        count: prop_use.count_estimate,
+                        count,
                         is_call_target: prop_use.is_call_target,
+                        is_in_metadata: prop_use.dotted_types().any(|it| !it.is_erased()),
                     });
                 }
             }
@@ -3980,6 +4011,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             if member_resolutions.contains_key(&key) {
                 continue;
             }
+            self.log = match access.is_in_metadata {
+                true => ignored_log,
+                false => log,
+            };
             self.cycle_detector.clear();
             let mut re_exports: bun_alloc::AstVec<Dependency> = bun_alloc::AstAlloc::vec();
             let result = self.match_import_with_export_inner(
@@ -4002,6 +4037,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
             member_resolutions.insert(key, resolved);
         }
+        self.log = log;
 
         // The printer substitutes every `X.name` of the file, so one call that needs `X` as `this` keeps them all.
         let mut keeps_this: Vec<(Ref, bun_ast::StoreStr)> = Vec::new();
@@ -4314,33 +4350,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
         }
 
-        let mut types = Vec::new();
+        let ignored_log = Log::init();
         let (accesses, keeps_this) = matcher.resolve_import_property_accesses(
             source_index,
             imports_to_bind,
             member_resolutions,
-            &mut types,
+            &ignored_log,
         );
-
-        // A type such as `z.infer` does not keep all of `z` in the bundle.
-        for TypeAccess {
-            part_index,
-            base,
-            name,
-        } in types
-        {
-            let parts = self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice();
-            if let Some(uses) = &mut parts[part_index].import_symbol_property_uses
-                && let Some(properties) = uses.get_ptr_mut(&base)
-            {
-                let _ = properties.remove(&*name);
-            }
-            self.graph
-                .import_member_bindings
-                .entry(base)
-                .or_default()
-                .put(&name, None);
-        }
 
         // A part that calls such an item reads its namespace.
         if !method_call_items.is_empty() {
@@ -4442,7 +4458,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     .import_member_bindings
                     .entry(base)
                     .or_default()
-                    .put_static_key(name.slice(), Some(resolved.r#ref));
+                    .put_static_key(name.slice(), resolved.r#ref);
 
                 // From here on this is an ordinary use of the target's symbol by this
                 // part: move the use count over, record it as an import of this file

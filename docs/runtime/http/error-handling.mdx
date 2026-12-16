@@ -23,9 +23,9 @@ NODE_ENV=production bun --hot server.ts # production
 NODE_ENV=development bun server.ts      # production
 ```
 
-In production mode, when a request handler throws, Bun logs the error and responds with a plain `500`.
+When a request handler throws and no `error` handler returns a response, Bun logs the error. In production mode, it responds with a plain `500`.
 
-In development mode, when a request handler throws and no `error` handler returns a response, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
+In development mode, it responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
 
 <Frame>![Bun's built-in 500 page](/images/exception_page.png)</Frame>
 
@@ -47,7 +47,7 @@ Bun.serve({
   },
   error(error) {
     console.error(error);
-    if (Bun.env.NODE_ENV !== "development") {
+    if (!this.development || process.env.NODE_ENV === "production") {
       return new Response("Internal Server Error", { status: 500 });
     }
     return new Response(`<pre>${Bun.escapeHTML(`${error}\n${error.stack}`)}</pre>`, {

@@ -492,11 +492,10 @@ afterAll(() => {
   );
 
   test.each(["--react", "--react=tailwind", "--react=shadcn"])(
-    "bun init %s writes a server that is in development under --hot only",
+    "bun init %s writes a server that is in development under --hot and --watch, unless NODE_ENV is production",
     async flag => {
       await using temp = tempDir("bun-init-server-mode", {});
-      const lastLine = async (variables: string[], ...args: string[]) => {
-        const env = Object.fromEntries(variables.map(it => it.split("=")));
+      const run = async (env: Record<string, string>, ...args: string[]) => {
         await using proc = Bun.spawn({
           cmd: [bunExe(), ...args],
           cwd: temp,
@@ -504,18 +503,28 @@ afterAll(() => {
           env: { ...initEnv, PORT: "0", ...env },
         });
         const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-        expect({ args, exitCode }).toEqual({ args, exitCode: 0 });
-        return stdout.trim().split("\n").at(-1);
+        return { development: stdout.trim().split("\n").at(-1), exitCode };
       };
-      await lastLine([], "init", flag);
-      fs.appendFileSync(path.join(temp, "src/index.ts"), "console.log(server.development);\nprocess.exit(0);\n");
-      const started = [
-        await lastLine([], "src/index.ts"),
-        await lastLine([], "--hot", "src/index.ts"),
-        await lastLine([], "--watch", "src/index.ts"),
-        await lastLine(["NODE_ENV=production"], "--hot", "src/index.ts"),
-      ];
-      expect(started).toEqual(["false", "true", "true", "false"]);
+      expect((await run({}, "init", flag)).exitCode).toBe(0);
+      fs.appendFileSync(path.join(temp, "src/index.ts"), "export { server };\n");
+      // --hot and --watch keep the process after an error.
+      const mode = `console.log(await import("./index.ts").then(it => it.server.development, String));`;
+      fs.writeFileSync(path.join(temp, "src/mode.ts"), mode + "process.exit(0);");
+      const manifest = path.join(temp, "package.json");
+      fs.writeFileSync(manifest, fs.readFileSync(manifest, "utf8").replaceAll("src/index.ts", "src/mode.ts"));
+      const build = ["build", "--target=bun", "--production", "--external=*.html", "--outfile=src/built.js"];
+      expect((await run({}, ...build, "src/mode.ts")).exitCode).toBe(0);
+      const started = await Promise.all([
+        run({}, "dev"),
+        run({}, "--watch", "src/mode.ts"),
+        run({}, "start"),
+        run({}, "src/mode.ts"),
+        run({ NODE_ENV: "development" }, "src/mode.ts"),
+        run({ NODE_ENV: "production" }, "dev"),
+        run({}, "--watch", "src/built.js"),
+      ]);
+      const expected = ["true", "true", "false", "false", "false", "false", "false"];
+      expect(started).toEqual(expected.map(development => ({ development, exitCode: 0 })));
     },
     30_000,
   );

@@ -916,7 +916,6 @@ my-app/
 
 ```ts title="server/config.ts" icon="/icons/typescript.svg"
 export const config = {
-  development: Bun.env.NODE_ENV === "development",
   port: process.env.PORT || 3000,
   database: {
     url: process.env.DATABASE_URL || "./dev.db",
@@ -930,20 +929,9 @@ export const config = {
 ### Error Handling
 
 ```ts title="server/middleware.ts" icon="/icons/typescript.svg"
-export function errorHandler(error: Error, req: Request) {
+export function errorHandler(error: Error) {
   console.error("Server error:", error);
-
-  if (Bun.env.NODE_ENV !== "development") {
-    return Response.json({ error: "Internal server error" }, { status: 500 });
-  }
-
-  return Response.json(
-    {
-      error: error.message,
-      stack: error.stack,
-    },
-    { status: 500 },
-  );
+  return Response.json({ error: "Internal server error" }, { status: 500 });
 }
 ```
 

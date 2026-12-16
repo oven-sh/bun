@@ -1,9 +1,9 @@
 import { serve } from "bun";
 import index from "./index.html";
 
-// `bun --hot` and `bun --watch` are the development commands. Deploy without them, or with NODE_ENV=production.
+// `bun dev` passes --hot. Deploy with `bun start`.
 const isDevelopment =
-  Bun.env.NODE_ENV !== "production" &&
+  process.env.NODE_ENV !== "production" &&
   process.execArgv.some((flag) => flag === "--hot" || flag === "--watch");
 
 const server = serve({

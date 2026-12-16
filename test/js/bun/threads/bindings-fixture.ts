@@ -3,6 +3,7 @@ import { estimateShallowMemoryUsageOf, profile } from "bun:jsc";
 import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
 import { openSync, writeFileSync } from "node:fs";
@@ -37,6 +38,26 @@ function repeat(fn: (thread: number, step: number) => unknown) {
     for (let step = 0; step < STEPS; step++) fn(thread, step);
   });
 }
+
+const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
+
+/** Makes promises. Once there is one for each thread, the threads settle them at the same moment. */
+function settledTogether() {
+  const settlers: (() => void)[] = [];
+  return <T>(value: T) =>
+    new Promise<T>(resolve => {
+      if (settlers.push(() => resolve(value)) === THREADS) setImmediate(() => race(thread => settlers[thread]()));
+    });
+}
+
+const buildWith = (text: string, setup: Bun.BunPlugin["setup"], options?: Partial<Bun.BuildConfig>) =>
+  Bun.build({
+    entrypoints: ["/entry.js"],
+    files: { "/entry.js": text },
+    throw: false,
+    plugins: [{ name: "plugin", setup }],
+    ...options,
+  });
 
 /** All threads make the first `read` of each object at the same moment, and have to get what a later one does. */
 function agreeOnFirstReads<T>(objects: T[], read: (object: T) => unknown) {
@@ -460,7 +481,6 @@ const cases: Record<string, () => unknown> = {
   },
 
   async "a bundler plugin's promise is settled by another thread"() {
-    const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
     const { outputs } = await Bun.build({
       entrypoints: ["virtual"],
       plugins: [
@@ -474,6 +494,120 @@ const cases: Record<string, () => unknown> = {
       ],
     });
     assert.match(await outputs[0].text(), /use\(42\)/);
+  },
+
+  async "threads call a bundler plugin's resolve() while the thread of the build is blocked"() {
+    writeFileSync("found.js", "");
+    const paths: string[] = [];
+    await buildWith("", build => {
+      build.onLoad({ filter: /entry/ }, () => {
+        const options = { resolveDir: resolve(), kind: "import-statement" } as const;
+        race(async () => paths.push((await build.resolve("./found", options)).path.slice(-8)));
+        return { contents: "" };
+      });
+    });
+    assert.deepEqual(paths, Array(THREADS).fill("found.js"));
+  },
+
+  async "a build ends while other threads call its plugin's resolve()"() {
+    // These keep each call in the options of the build for long.
+    const external = Array.from({ length: STEPS * 200 }, (_, i) => `package${i}/*`);
+    const ends: Promise<void>[] = [];
+    for (let round = 0; round < STEPS / 30; round++) {
+      function setup(build: Bun.PluginBuilder) {
+        const state = { hasResolved: 0 };
+        async function keepResolving() {
+          for (let i = 0; i < 10; i++) {
+            await build.resolve("./missing.js?query", { resolveDir: resolve(), kind: "import-statement" });
+            Atomics.store(state, "hasResolved", 1);
+            Atomics.notify(state, "hasResolved");
+          }
+        }
+        build.onLoad({ filter: /entry/ }, async () => {
+          for (let i = 0; i < 2 * THREADS; i++) {
+            const run = () => keepResolving().catch(error => assert.equal(error.code, "ERR_INVALID_STATE"));
+            ends.push(new Thread(run).asyncJoin());
+          }
+          await Atomics.waitAsync(state, "hasResolved", 0).value;
+          throw new Error("given up");
+        });
+      }
+      assert.equal((await buildWith("", setup, { external })).success, false);
+    }
+    await Promise.all(ends);
+  },
+
+  async "no message or pluginData is lost when threads settle a bundler plugin's promises"() {
+    const names = Array.from({ length: THREADS }, (_, i) => `part${i}`);
+    const many = (text: string) => ({ warnings: Array.from({ length: 200 }, (_, i) => ({ text: `${text} ${i}` })) });
+    for (let round = 0; round < STEPS / 30; round++) {
+      const [started, resolved, loaded, ended] = Array.from({ length: 4 }, settledTogether);
+      const data: unknown[] = [];
+      const { logs } = await buildWith(names.map(name => `import "${name}";`).join(""), build => {
+        for (const name of names) {
+          build.onStart(() => started(many(`start ${name}`)));
+          build.onEnd(() => ended(many(`end ${name}`)));
+        }
+        build.onResolve({ filter: /^part/ }, ({ path }) =>
+          resolved({ path, namespace: "parts", pluginData: path, ...many(`resolve ${path}`) }),
+        );
+        build.onLoad({ filter: /./, namespace: "parts" }, ({ path, pluginData }) => {
+          data.push(pluginData);
+          return loaded({ contents: "", ...many(`load ${path}`) });
+        });
+      });
+      assert.deepEqual([logs.length, data.sort()], [4 * THREADS * 200, names]);
+    }
+  },
+
+  async "threads answer a bundler plugin's requests while more of them arrive"() {
+    const count = STEPS * 5;
+    const text = Array.from({ length: count }, (_, i) => `import "part${i}";`).join("");
+    for (let round = 0; round < 5; round++) {
+      const { logs } = await buildWith(text, build => {
+        build.onResolve({ filter: /^part/ }, ({ path }) => ({ path, namespace: "parts" }));
+        build.onLoad(
+          { filter: /./, namespace: "parts" },
+          ({ path }) => new Promise(resolve => new Thread(() => resolve({ contents: "", warnings: [{ text: path }] }))),
+        );
+      });
+      assert.equal(logs.length, count);
+    }
+  },
+
+  async "a thread's resolve() finds a file while the requests of its bundler plugin are answered"() {
+    writeFileSync("found.js", "");
+    const text = Array.from({ length: STEPS * 5 }, (_, i) => `import "part${i}";`).join("");
+    const state = { isOver: 0 };
+    const errors: unknown[] = [];
+    const { success } = await buildWith(`import "held";${text}`, build => {
+      // Outside a callback, resolve() borrows the newest request.
+      const outsideCallback = AsyncLocalStorage.snapshot();
+      async function keepResolving() {
+        const options = { resolveDir: resolve(), kind: "import-statement" } as const;
+        while (!Atomics.load(state, "isOver")) errors.push(...(await build.resolve("./found", options)).errors);
+      }
+      build.onResolve({ filter: /^(held|part)/ }, ({ path }) => ({ path, namespace: "parts" }));
+      build.onLoad({ filter: /./, namespace: "parts" }, async ({ path, defer }) => {
+        if (path === "held") {
+          const thread = new Thread(() => outsideCallback(keepResolving));
+          await defer();
+          Atomics.store(state, "isOver", 1);
+          await thread.asyncJoin();
+        }
+        return { contents: "" };
+      });
+    });
+    assert.deepEqual([success, errors], [true, []]);
+  },
+
+  async "a bundler plugin's onDispose() runs on the thread of the build"() {
+    const disposed = Promise.withResolvers();
+    await buildWith("", build => {
+      build.onEnd(() => elsewhere(undefined));
+      build.onDispose(() => disposed.resolve(Thread.current.id));
+    });
+    assert.equal(await disposed.promise, 0);
   },
 
   "restricted objects are not cloned or compared elsewhere"() {

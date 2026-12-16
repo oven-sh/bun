@@ -10,7 +10,7 @@ use crate::resolve_import::{can_ignore_suffix, split_suffix};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
-    /// Runs on the plugins' thread while the bundle thread works, so like a parse worker it only reads options, and has its own resolver.
+    /// Runs on any JavaScript thread, under the lock of the plugin's requests, while the bundle thread works, so like a parse worker it only reads options, and has its own resolver.
     #[optimize(size)]
     pub fn resolve_for_plugin(
         &self,

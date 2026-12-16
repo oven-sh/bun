@@ -436,7 +436,7 @@ When Bun waits for one of your promises and then needs an object that is kept to
 - `WebAssembly.compileStreaming()` and `instantiateStreaming()` of a promise. The instance belongs to the thread that settles it, and a streamed `Response` of any other thread is refused.
 - The `onLoad()` and `module()` of `Bun.plugin()`, if the load began before the program's first `Thread`. The module then runs on the thread that settles the promise.
 - `captureRejections` of an HTTP/2 session, or of a server that has never called `listen()`.
-- `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`.
+- `util.callbackify()`, the hooks and subtests of `node:test`, and the `onResolve()`, `onLoad()` and `onEnd()` of a bundler plugin. Your next callback runs on the other thread, and after `onEnd()` so does the code that awaits `Bun.build()`. `onDispose()` does return to the thread of the build, and waits while that is blocked. That thread also copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with.
 - `performance.timerify()`, whose entry doesn't reach your observer, and `node:timers/promises` with a promise as its value, which leaves its abort listener behind.
 - `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()` can then hang or throw. What `share()` and `broadcast()` return is kept to its thread, where it also reads its source, so code that has moved gets a `ConcurrentAccessError`, and then so do the other consumers. `shareSync()` has no such check: use it on one thread at a time.
 
@@ -571,11 +571,11 @@ Loading has these other limits. To avoid them, load the modules before you start
 
 ### Modules inside a bundle
 
-A bundler turns a module that you load with `require()` or `import()` into a function that runs on first use. Other threads don't wait for that function. A thread that loads the module while it's running gets no error, but exports can be missing or `undefined`. With `import()` of a CommonJS file, they can then be missing for the thread that ran it too.
+A bundler turns a module that you load with `require()` or `import()` into a function that runs on first use. Other threads don't wait for that function. A thread that loads the module while it's running gets no error, but exports can be missing or `undefined`. With `import()` of a CommonJS file, they can then be missing for the thread that ran it too. If two threads start to load it at the same moment, it can run twice, or an ES module can throw a `TypeError` on that load and every later one. `require()` of a file that throws can return `undefined`.
 
 This applies to the output of `bun build`, even with `--splitting`, and to executables that aren't compiled ahead of time: those from `bun compile --no-aot`, or from `bun build --compile` without `--aot`. When `bun compile` compiles your source files, threads do wait for them.
 
-It also applies to a package that ships as a bundle and loads parts of itself on first use. `bun compile` finds the modules in some of those bundles, but can miss them, for example in a minified one.
+It also applies to a package that ships as a bundle and loads parts of itself on first use. `bun compile` finds the modules in some of those bundles, but can miss them, for example in a minified one, or where a module is required inside a `try`.
 
 To avoid it, load those modules before you start the threads, with an `import` statement, `require()` or `await import()`. For a package, first call the functions that load them, and await their results.
 

@@ -128,7 +128,8 @@ export function runOnEndCallbacks(
     const errors = $isJSArray(result.errors) ? result.errors : [];
     const warnings = $isJSArray(result.warnings) ? result.warnings : [];
     for (const message of $bindgen("bundler_plugin.bind.ts", "toBuildMessages")({ errors, warnings }) as unknown[]) {
-      $arrayPush(logs, message);
+      if (USES_THREADS) require("internal/threads").pushAtomically(logs, message);
+      else $arrayPush(logs, message);
     }
     if (errors.length > 0) {
       hasNewErrors = true;
@@ -294,6 +295,12 @@ export function runSetupFunction(
   const self = this;
   function collectMessages(result: $Node.BundlerPlugin.Messages, messages: Required<$Node.BundlerPlugin.Messages>) {
     const { errors, warnings } = result;
+    if (USES_THREADS && messages === self.startMessages) {
+      const { pushAtomically } = require("internal/threads");
+      if ($isJSArray(errors)) for (const error of errors) pushAtomically(messages.errors, error);
+      if ($isJSArray(warnings)) for (const warning of warnings) pushAtomically(messages.warnings, warning);
+      return;
+    }
     if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
     if ($isJSArray(warnings)) for (const warning of warnings) $arrayPush(messages.warnings, warning);
   }
@@ -344,10 +351,14 @@ export function runSetupFunction(
     self.dispose = (running = self.promises ?? []) => {
       disposeEarlier?.(running);
       // Each one has its own call stack, so one that throws does not stop the others.
-      Promise.allSettled(running).$then(() => setTimeout(() => callback(), 0));
+      const settled = Promise.allSettled(running);
+      (USES_THREADS ? require("internal/threads").here(settled) : settled).$then(() => setTimeout(() => callback(), 0));
     };
     return this;
   }
+
+  // Threads that settle the promises of onStart() would race to make this.
+  if (USES_THREADS) this.startMessages ??= { errors: [], warnings: [] };
 
   // Every request calls these, and evaluating a binding makes a new function.
   this.importAttributes ??= $bindgen("bundler_plugin.bind.ts", "importAttributes");
@@ -504,8 +515,12 @@ export function runSetupFunction(
     }
 
     if (!resolved && messages.errors.length === 0) {
-      if (!self.pendingRequests.$has(id)) id = requestToResolveFor(importer);
-      const result = $bindgen("bundler_plugin.bind.ts", "resolve")(self, id, path, resolveDir, kindId);
+      let result;
+      // Another thread can answer the request between the two steps.
+      do {
+        if (!self.pendingRequests.$has(id)) id = requestToResolveFor(importer);
+        result = $bindgen("bundler_plugin.bind.ts", "resolve")(self, id, path, resolveDir, kindId);
+      } while (USES_THREADS && result.wasAnswered && !self.pendingRequests.$has(id));
       collectMessages(result, messages);
       resolved = result.resolved;
     }
@@ -697,6 +712,7 @@ export function runOnResolvePlugins(
         );
       }
       if (pluginData !== undefined) {
+        if (USES_THREADS) require("internal/threads").exclusively(() => (this.dataForOnLoad ??= new Map()));
         (this.dataForOnLoad ??= new Map()).$set(
           `${namespace}:${path}${suffix}${JSON.stringify(args.with)}`,
           pluginData,
@@ -830,7 +846,10 @@ export function runOnLoadPlugins(
         }
 
         const { pluginData } = result;
-        if (pluginData !== undefined) (this.dataForOnResolve ??= new Map()).$set(moduleKey, pluginData);
+        if (pluginData !== undefined) {
+          if (USES_THREADS) require("internal/threads").exclusively(() => (this.dataForOnResolve ??= new Map()));
+          (this.dataForOnResolve ??= new Map()).$set(moduleKey, pluginData);
+        }
 
         answer(contents, chosenLoader);
         return null;

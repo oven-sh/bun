@@ -10,6 +10,7 @@
 #include <wtf/BumpPointerAllocator.h>
 #include "WriteBarrierList.h"
 #include <wtf/HashMap.h>
+#include <wtf/Lock.h>
 
 typedef void (*JSBundlerPluginAddErrorCallback)(void*, void*, JSC::EncodedJSValue, uint8_t);
 typedef void (*JSBundlerPluginOnLoadAsyncCallback)(void*, JSC::EncodedJSValue, JSC::EncodedJSValue);
@@ -134,7 +135,7 @@ public:
     // The onResolve / onLoad requests this plugin chain currently holds (handed over by the bundle thread,
     // not yet answered). A request has exactly one answer, produced on this (the JS) thread: by the plugin
     // (onResolveAsync / onLoadAsync / addError — whichever comes first; anything later for the same request
-    // is dropped), or, once the VM that runs the plugins is shutting down, by tombstone(). JS thread only.
+    // is dropped), or, once the VM that runs the plugins is shutting down, by tombstone(). See lockRequests() for other Threads.
     enum class RequestKind : uint8_t { Resolve = 0,
         Load = 1 };
     struct Request {
@@ -143,9 +144,22 @@ public:
     };
     // A counter: a later request can get the address of an answered one.
     using RequestID = uint64_t;
+    // Only the plugin's thread changes `held`, under this lock. Other Threads keep it for as long as they use a request.
+    void lockRequests() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            heldLock.lock();
+    }
+    void unlockRequests() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            heldLock.unlock();
+    }
     RequestID holdRequest(RequestKind kind, void* context)
     {
+        lockRequests();
         held.add(++lastRequestID, Request { context, kind });
+        unlockRequests();
         return lastRequestID;
     }
     void* heldRequest(RequestKind kind, RequestID id) const
@@ -154,12 +168,18 @@ public:
         return it != held.end() && it->value.kind == kind ? it->value.context : nullptr;
     }
     // The request was still held (and no longer is): the caller produces its answer.
-    std::optional<Request> takeRequest(RequestID id) { return held.takeOptional(id); }
+    std::optional<Request> takeRequest(RequestID id)
+    {
+        lockRequests();
+        auto request = held.takeOptional(id);
+        unlockRequests();
+        return request;
+    }
     void* takeRequest(RequestKind kind, RequestID id)
     {
         void* context = heldRequest(kind, id);
         if (context)
-            held.remove(id);
+            takeRequest(id);
         return context;
     }
     // From here the plugin object answers nothing itself: what it still holds is answered as cancelled now,
@@ -192,6 +212,7 @@ public:
     bool filtersFrozen { false };
 
 private:
+    WTF::Lock heldLock;
     WTF::HashMap<RequestID, Request> held;
     RequestID lastRequestID { 0 };
 };

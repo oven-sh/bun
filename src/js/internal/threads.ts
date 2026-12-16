@@ -149,6 +149,13 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
+const ArrayPrototypePush = Array.prototype.push;
+
+/** `$arrayPush` reads the length and then stores, so two threads can overwrite each other. */
+function pushAtomically<T>(list: T[], value: T) {
+  ArrayPrototypePush.$call(list, value);
+}
+
 const givenWarnings: Record<string, true | null> = { __proto__: null };
 
 /** False for only one of the threads that have found a module's own flag unset. */
@@ -477,6 +484,7 @@ export default {
   lock,
   unlock,
   exclusively,
+  pushAtomically,
   hasWarned,
   checkOwner,
   checkSecureContext,

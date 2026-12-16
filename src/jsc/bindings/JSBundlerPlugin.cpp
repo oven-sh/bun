@@ -507,6 +507,18 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onResolveAsync, (JSC::JSGlobalO
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
+extern "C" void JSBundlerPlugin__lockRequests(JSC::EncodedJSValue encodedPlugin)
+{
+    if (auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin)))
+        pluginObject->plugin.lockRequests();
+}
+
+extern "C" void JSBundlerPlugin__unlockRequests(JSC::EncodedJSValue encodedPlugin)
+{
+    if (auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin)))
+        pluginObject->plugin.unlockRequests();
+}
+
 extern "C" void* JSBundlerPlugin__heldRequest(JSC::EncodedJSValue encodedPlugin, BundlerPlugin::RequestID id, bool isLoad)
 {
     auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin));
@@ -751,7 +763,10 @@ extern "C" void JSBundlerPlugin__drainDeferred(Bun::JSBundlerPlugin* pluginObjec
 void BundlerPlugin::tombstone()
 {
     tombstoned = true;
-    for (auto& [id, request] : std::exchange(held, {}))
+    lockRequests();
+    auto requests = std::exchange(held, {});
+    unlockRequests();
+    for (auto& [id, request] : requests)
         JSBundlerPlugin__answerCancelled(static_cast<uint8_t>(request.kind), request.context);
 }
 

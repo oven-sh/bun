@@ -9,7 +9,7 @@ use bun_ptr::VecCellExt as _;
 use lol_html::HandlerResult;
 use lol_html::html_content::{ContentType, Element, EndTag};
 
-use crate::HTMLScanner::{HTMLProcessor, HTMLProcessorHandler};
+use crate::HTMLScanner::{HTMLProcessor, HTMLProcessorHandler, UrlAttribute};
 use crate::linker_context_mod::{LinkerContext, debug};
 use crate::options::Loader;
 use crate::{Chunk, CompileResult};
@@ -34,12 +34,11 @@ struct EndTagIndices {
     html: Cell<Option<u32>>,
 }
 
-/// `Element::set_attribute` takes `&str`, so non-UTF-8 `name`/`value` bytes
-/// fail the same way an invalid attribute name does.
-fn set_attribute(element: &mut Element<'_, '_>, name: &[u8], value: &[u8]) {
-    let ok = match (core::str::from_utf8(name), core::str::from_utf8(value)) {
-        (Ok(name), Ok(value)) => element.set_attribute(name, value).is_ok(),
-        _ => false,
+/// `Element::set_attribute` takes `&str`, so non-UTF-8 `value` bytes fail.
+fn set_attribute(element: &mut Element<'_, '_>, name: UrlAttribute, value: &[u8]) {
+    let ok = match core::str::from_utf8(value) {
+        Ok(value) => element.set_attribute(name.into(), value).is_ok(),
+        Err(_) => false,
     };
     if !ok {
         panic!("unexpected error from Element.setAttribute");
@@ -62,7 +61,7 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
         &self,
         element: &mut Element<'_, '_>,
         _path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         _kind: ImportKind,
     ) {
         let index = self.current_import_record_index.get();

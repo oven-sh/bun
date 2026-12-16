@@ -236,9 +236,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
 
             // First if statement becomes root
-            if root_if.is_none() {
-                root_if = Some(if_stmt);
-            }
+            let root = root_if.get_or_insert(if_stmt);
 
             // Link to previous if statement's else branch
             if let Some(mut prev_if) = current_if {
@@ -254,7 +252,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
 
             if p.lexer.token != T::TElse {
-                return Ok(root_if.unwrap());
+                return Ok(*root);
             }
 
             current_if.unwrap().else_loc = p.lexer.loc();
@@ -270,7 +268,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let no = p.parse_stmt(&mut stmt_opts)?;
                 let mut cur = current_if.unwrap();
                 cur.no = Some(no);
-                return Ok(root_if.unwrap());
+                return Ok(*root);
             }
 
             // Continue with else if

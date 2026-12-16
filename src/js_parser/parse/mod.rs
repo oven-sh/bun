@@ -440,8 +440,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_keyword,
             body_loc,
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
-            has_decorators: has_decorators || has_class_decorators,
-            should_lower_standard_decorators,
+            decorators: if should_lower_standard_decorators {
+                G::ClassDecorators::StandardToLower
+            } else if has_decorators || has_class_decorators {
+                G::ClassDecorators::Present
+            } else {
+                G::ClassDecorators::None
+            },
             has_auto_accessor,
         })
     }

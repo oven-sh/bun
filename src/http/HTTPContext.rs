@@ -307,11 +307,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
     };
 
     fn mark_tagged_socket_as_dead(socket: HTTPSocket<SSL>, tagged: ActiveSocket<SSL>) {
-        if tagged.is::<PooledSocket<SSL>>() {
-            // SAFETY: tag check above guarantees the pointer is a PooledSocket<SSL>.
-            unsafe {
-                Handler::<SSL>::add_memory_back_to_pool(tagged.as_unchecked::<PooledSocket<SSL>>());
-            }
+        if let Some(pooled) = tagged.get::<PooledSocket<SSL>>() {
+            // SAFETY: the tag guarantees the pointer is a PooledSocket<SSL>.
+            unsafe { Handler::<SSL>::add_memory_back_to_pool(pooled) };
         }
 
         Self::set_socket_ext(socket, dead_socket());

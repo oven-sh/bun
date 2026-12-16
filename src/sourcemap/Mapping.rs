@@ -491,15 +491,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(generated_column_delta.value);
-        if generated_column < 0 {
+        let Some(generated_column) = Ordinal::try_from_zero_based(generated_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidGeneratedColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        generated.columns = Ordinal::from_zero_based(generated_column);
+        };
+        generated.columns = generated_column;
 
         remain = &remain[generated_column_delta.start..];
 
@@ -559,15 +559,15 @@ pub fn parse(
             .lines
             .zero_based()
             .wrapping_add(original_line_delta.value);
-        if original_line < 0 {
+        let Some(original_line) = Ordinal::try_from_zero_based(original_line) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalLineValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.lines = Ordinal::from_zero_based(original_line);
+        };
+        original.lines = original_line;
         remain = &remain[original_line_delta.start..];
 
         // Read the original column
@@ -585,15 +585,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(original_column_delta.value);
-        if original_column < 0 {
+        let Some(original_column) = Ordinal::try_from_zero_based(original_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.columns = Ordinal::from_zero_based(original_column);
+        };
+        original.columns = original_column;
         remain = &remain[original_column_delta.start..];
 
         let mut segment_name_index = -1;

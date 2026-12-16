@@ -1,2 +1,0 @@
-[bun_runtime]
-"tested_then_asserted:src/runtime/api/bun/h2_frame_parser.rs" = 3

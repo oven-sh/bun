@@ -621,7 +621,7 @@ impl OverrideMap {
 
     /// Replaces the rule with the same (parent, parent range, target, target range); `buf` is the buffer `rule` was appended into.
     pub(crate) fn push_scoped(&mut self, rule: ScopedOverride, buf: &[u8]) {
-        if self.scoped_names.contains(&rule.dep.name_hash) {
+        if self.scoped_names.insert(rule.dep.name_hash, ()).is_some() {
             if let Some(existing) = self.scoped.iter_mut().find(|existing| {
                 existing.dep.name_hash == rule.dep.name_hash
                     && match (&existing.parent, &rule.parent) {
@@ -640,8 +640,6 @@ impl OverrideMap {
                 *existing = rule;
                 return;
             }
-        } else {
-            self.scoped_names.insert(rule.dep.name_hash, ());
         }
         self.scoped.push(rule);
     }

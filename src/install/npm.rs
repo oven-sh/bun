@@ -1453,29 +1453,46 @@ pub mod package_manifest {
             name
         }
 
-        /// Returns false if the file is gone, is read-only, or no longer starts like `this`.
+        /// Returns false unless the file is still the one that the registry has answered for.
         fn write_expiry(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             cache_dir: Fd,
             path: &bun_core::ZStr,
         ) -> bool {
+            use bun_sys::{O, S};
+
             let mut head = Vec::new();
             let (Ok(_), Ok(file)) = (
                 Self::write_head(this, registry, &mut head),
-                File::openat(cache_dir, path, bun_sys::O::RDWR, 0),
+                // NONBLOCK: does not wait for the lease of another process.
+                File::openat(cache_dir, path, O::RDWR | O::NOFOLLOW | O::NONBLOCK, 0),
             ) else {
                 return false;
+            };
+            let holds = |at: usize, bytes: &[u8]| {
+                let mut saved = vec![0; bytes.len()];
+                (file.pread_all(&mut saved, at as u64)).is_ok_and(|read| saved[..read] == *bytes)
+            };
+            // Up to 8 bytes are in the head. The rest is in the first array, after its length.
+            let holds_header = |header: &SemverString| {
+                let strings = head.len() + size_of::<u64>();
+                let bytes = header.slice(&this.string_buf);
+                header.is_inline() || holds(strings + header.ptr().off as usize, bytes)
             };
             let start = head.len() - size_of::<NpmPackage>()
                 + core::mem::offset_of!(NpmPackage, public_max_age);
             let end = start + size_of_val(&this.pkg.public_max_age);
 
-            let mut saved = vec![0; head.len()];
-            file.pread_all(&mut saved, 0)
-                .is_ok_and(|read| read == head.len())
-                && saved[..start] == head[..start]
-                && saved[end..] == head[end..]
+            // Another cache can have the file too, and root can write to any.
+            file.stat().is_ok_and(|stat| {
+                stat.st_nlink == 1
+                    && stat.st_mode as bun_sys::Mode & S::IWUSR != 0
+                    && stat.st_size as usize == this.byte_length(registry)
+            }) && holds(0, &head[..start])
+                && holds(end, &head[end..])
+                && holds_header(&this.pkg.etag)
+                && holds_header(&this.pkg.last_modified)
                 && file.pwrite_all(&head[start..end], start as i64).is_ok()
         }
 

@@ -100,6 +100,12 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output:
       "undefined undefined undefined\nfunction undefined undefined\nfunction function function\nundefined function",
   },
+  "a function in a block below other statements and a catch parameter of its name": {
+    code: `
+      function outer() { return typeof f; }
+      try { throw 1; } catch (f) { { console.log(outer(), typeof f); function f() {} console.log(outer()); } console.log(typeof f); }`,
+    output: "undefined function\nfunction\nnumber",
+  },
   "a function in a block beside an unreachable declaration of its name": {
     code: `
       var f = 1, g = 2, h = 3;

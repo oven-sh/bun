@@ -244,9 +244,9 @@ describe.concurrent("bun run", () => {
               ]);
 
               if (withLogLevel) {
-                expect(stderr.trim()).toContain("Cannot find "!!!bad!!!", which");
+                expect(stderr.trim()).toContain('Cannot find "!!!bad!!!", which');
               } else {
-                expect(stderr.trim()).not.toContain("Cannot find "!!!bad!!!", which");
+                expect(stderr.trim()).not.toContain('Cannot find "!!!bad!!!", which');
               }
 
               expect(stdout).toBe("hi\n");

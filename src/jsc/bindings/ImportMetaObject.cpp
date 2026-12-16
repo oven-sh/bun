@@ -596,6 +596,7 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
 
     // Try to resolve it to a relative file path. This path is not meant to throw module resolution errors.
     if (specifier.startsWith("./"_s) || specifier.startsWith("../"_s) || specifier.startsWith("/"_s) || specifier.startsWith("file://"_s)
+        || (Bun__pretendsToBeNode && (specifier == "."_s || specifier == ".."_s))
 #if OS(WINDOWS)
         || specifier.startsWith(".\\"_s) || specifier.startsWith("..\\"_s) || specifier.startsWith("\\"_s)
 #endif

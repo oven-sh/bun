@@ -173,22 +173,35 @@ function resolveImportMeta(specifier: string, base: string, parent: any): string
   const cached = packageFolderURLs.$get(key);
   if (cached?.tried.every((path, i, { length }) => require("node:fs").existsSync(path) === (i === length - 1)))
     return cached.href;
-  if (isAbsolute(base) || isAbsolute(specifier) || require("node:module").isBuiltin(specifier)) return;
-  const isRelative = specifier.startsWith("./") || specifier.startsWith("../");
-  const url = URL.parse(specifier, isRelative ? base : undefined);
+  if (isAbsolute(base) || require("node:module").isBuiltin(specifier)) return;
+  const isFromFile = base.startsWith("file:");
+  if (isAbsolute(specifier) && (isFromFile || specifier[0] !== "/")) return;
+  const isPath =
+    specifier[0] === "/" ||
+    specifier === "." ||
+    specifier === ".." ||
+    specifier.startsWith("./") ||
+    specifier.startsWith("../");
+  const url = URL.parse(specifier, isPath ? base : undefined);
   if (url) return url.href;
-  if (base.startsWith("data:")) {
+  if (base.startsWith("data:") || (isPath && parent !== undefined)) {
     throw $ERR_UNSUPPORTED_RESOLVE_REQUEST(
       `Failed to resolve module specifier "${specifier}" from "${base}": Invalid relative URL or base scheme is not hierarchical.`,
     );
   }
-  // Throws for a parent that is no file.
-  if (parent !== undefined) require("node:url").fileURLToPath(base);
-  if (!specifier.endsWith("/") || specifier[0] === "#" || !base.startsWith("file:")) return;
 
-  if (require("internal/options").getOptionValue("--experimental-package-map")) return;
   const name = specifier.split("/", specifier[0] === "@" ? 2 : 1).join("/");
-  if (name[0] === "." || name.endsWith("/") || specifier.includes("%") || specifier.includes("\\")) return;
+  const isValidName =
+    name[0] !== "." && (name[0] !== "@" || name.includes("/")) && !name.includes("%") && !name.includes("\\");
+  const searchesNodeModules = isValidName && !require("internal/options").getOptionValue("--experimental-package-map");
+  // A parent that is no file throws, in Node from the package scope lookup or else from fileURLToPath().
+  if (parent !== undefined) {
+    if (searchesNodeModules && URL.parse(base)?.protocol !== "file:") throw $ERR_INVALID_URL(base);
+    require("node:url").fileURLToPath(base);
+  }
+  if (!isFromFile || !searchesNodeModules || !specifier.endsWith("/") || specifier[0] === "#") return;
+  if (name.endsWith("/") || specifier.includes("%") || specifier.includes("\\")) return;
+
   const folder = Bun.fileURLToPath(new URL(".", base));
   const self = readPackageScope(folder);
   if (self?.name === name && self.exports != null) return;

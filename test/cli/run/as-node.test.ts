@@ -2504,6 +2504,31 @@ describe("URL specifiers", () => {
     expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe(urls.join("\n"));
   });
 
+  test("import.meta.resolve() with a parent URL", () => {
+    const cases = [
+      ["foo", "http://a/b/c.js", "ERR_INVALID_URL"],
+      ["foo", "HTTPS://a/b/c.js", "ERR_INVALID_URL"],
+      ["foo", "custom://a/b", "ERR_INVALID_URL"],
+      ["foo", "node:fs", "ERR_INVALID_URL"],
+      ["@scope", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      [".foo", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      ["a%20b", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      ["/x", "https://a/b/c.js", "https://a/x"],
+      ["..", "https://a/b/c.js", "https://a/"],
+      ["//", "https://a/b/c.js", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      ["/x", "blob:abc", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      ["/x", "data:text/javascript,", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      [".", "file:///C:/a/b/c.js", "file:///C:/a/b/"],
+      ["..", "file:///C:/a/b/c.js", "file:///C:/a/"],
+      ["npm:foo", "file:///C:/a/b/c.js", "npm:foo"],
+    ];
+    const source = `console.log(JSON.stringify(JSON.parse(process.env.CASES).map(([specifier, parent]) => {
+      try { return [specifier, parent, import.meta.resolve(specifier, parent)]; } catch (e) { return [specifier, parent, e.code]; }
+    })))`;
+    const args = ["--experimental-import-meta-resolve", "--input-type=module", "-e", source];
+    expect(JSON.parse(fakeNodeRun(import.meta.dir, args, { CASES: JSON.stringify(cases) }).stdout)).toEqual(cases);
+  });
+
   test("import.meta.resolve() prefers a tsconfig alias to a URL", () => {
     using dir = tempDir("as-node-alias", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "app:*": ["./src/*"] } } }),

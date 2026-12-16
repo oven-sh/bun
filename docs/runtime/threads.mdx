@@ -778,7 +778,11 @@ An idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"clos
 
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
 
-A timer that a `"close"` or `"error"` listener starts while its thread is ending never fires. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.
+A timer that a `"close"` or `"error"` listener starts while its thread is ending usually doesn't fire. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.
+
+Such a timer, or one that the listener starts from `setImmediate()`, can fire if other work reaches the thread while it's ending. That happens when it leaves an unref'd `Worker`, when a listener starts file I/O, or when a thread on the same native thread runs `Bun.build()` with a plugin. An interval, or a timer that connects again, then keeps the thread alive. Remove the listener when the thread is done.
+
+A thread that is ending can cancel the timers of an async `Bun.build()` plugin of another thread on the same native thread, and that build then hangs. Run such builds on the main thread.
 
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 

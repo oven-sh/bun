@@ -19,6 +19,10 @@ The entry point is a file, or the name of a command-line tool of an installed pa
   it runs on. Add <code>--no-aot</code> to build for another one
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>. The default is <code>production</code>
+</ParamField>
+
 <ParamField path="--asset" type="string">
   Embed a file or directory into the executable, preserving its relative path. Can be repeated
 </ParamField>
@@ -41,6 +45,11 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 <ParamField path="--no-compile-function-source" type="boolean">
   Don't embed function source code. <code>fn.toString()</code> returns <code>[native code]</code>
+</ParamField>
+
+<ParamField path="--no-compile-runtime" type="boolean">
+  Write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
@@ -73,7 +82,7 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 <ParamField path="--compile-in-place" type="boolean">
   Keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the
-  machine that built it
+  machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--aot-huge-heap" type="boolean">

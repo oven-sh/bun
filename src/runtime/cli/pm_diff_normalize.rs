@@ -106,12 +106,12 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
         Kind::Js(loader) => {
             let printed = {
                 let _store = StoreScope::enter();
-                let (arena, beside) = (Arena::new(), BesideAst::default());
+                let (arena, comments) = (Arena::new(), Comments::new());
                 let source = bun_ast::Source::init_path_string(path, bytes);
-                let mut ast = parse_js(&arena, &source, loader, options, &beside)?;
+                let mut ast = parse_js(&arena, &source, loader, options, &comments)?;
                 let symbols = take_symbols(&mut ast);
                 relayout(&arena, &mut ast, options.relayout)?;
-                print_js(&arena, &ast, symbols, &source, options, &beside)
+                print_js(&arena, &ast, symbols, &source, options, &comments)
             };
             printed.map(|printed| printed.decode(bytes))
         }
@@ -128,9 +128,9 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
         return normalize(path, bytes, options);
     };
     let _store = StoreScope::enter();
-    let (arena, beside) = (Arena::new(), BesideAst::default());
+    let (arena, comments) = (Arena::new(), Comments::new());
     let source = bun_ast::Source::init_path_string(path, bytes);
-    parse_js(&arena, &source, loader, options, &beside).map(|_| Normalized {
+    parse_js(&arena, &source, loader, options, &comments).map(|_| Normalized {
         text: Vec::new(),
         map: Vec::new(),
         imports: Vec::new(),
@@ -361,14 +361,14 @@ impl Renaming {
 struct Input<'t> {
     source: bun_ast::Source<'t>,
     arena: Arena,
-    beside: BesideAst,
+    comments: Comments,
 }
 
 impl<'t> Input<'t> {
     fn new(path: &'t [u8], bytes: &'t [u8]) -> Self {
         Input {
             arena: Arena::new(),
-            beside: BesideAst::default(),
+            comments: Comments::new(),
             source: bun_ast::Source::init_path_string(path, bytes),
         }
     }
@@ -380,19 +380,19 @@ fn print_with<'a>(
     Input {
         source,
         arena,
-        beside,
+        comments,
     }: &'a Input<'a>,
     loader: bun_ast::Loader,
     options: Options,
     also_apart: bool,
     symbols_for: impl FnOnce(Locals<'a>) -> Option<SymbolsToPrint<'a>>,
 ) -> Option<(Printed, Option<Printed>)> {
-    let mut ast = parse_js(arena, source, loader, options, beside)?;
+    let mut ast = parse_js(arena, source, loader, options, comments)?;
     let locals = Locals::take_from(&mut ast)?;
     let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
     let (symbols, renamed) = symbols_for(locals)?;
     relayout(arena, &mut ast, options.relayout)?;
-    let printed = print_js(arena, &ast, symbols, source, options, beside)?;
+    let printed = print_js(arena, &ast, symbols, source, options, comments)?;
     let apart = (as_parsed.filter(|_| renamed)).and_then(|it| {
         print_js(
             arena,
@@ -400,7 +400,7 @@ fn print_with<'a>(
             it,
             source,
             options.without_source_map(),
-            beside,
+            comments,
         )
     });
     Some((printed, apart))
@@ -536,18 +536,14 @@ impl Drop for StoreScope {
     }
 }
 
-#[derive(Default)]
-struct BesideAst {
-    comments: OnceLock<Vec<bun_ast::Range>>,
-    import_attributes: OnceLock<Vec<bun_ast::ImportAttributes>>,
-}
+type Comments = OnceLock<Vec<bun_ast::Range>>;
 
 fn parse_js<'a>(
     arena: &'a Arena,
     source: &'a bun_ast::Source<'a>,
     loader: bun_ast::Loader,
     options: Options,
-    beside: &'a BesideAst,
+    comments: &'a Comments,
 ) -> Option<Box<bun_ast::Ast<'a>>> {
     let mut opts = bun_js_parser::ParserOptions::init(Default::default(), loader);
     // Print what is there: no dead-code removal, no macro execution, no import trimming.
@@ -558,8 +554,7 @@ fn parse_js<'a>(
     // A call marked `@__PURE__` still runs unless a bundler removes it, so it is not dead code.
     opts.ignore_dce_annotations = true;
     opts.purpose = bun_js_parser::Purpose::Compare {
-        comments: (options.relayout && options.source_map).then_some(&beside.comments),
-        import_attributes: &beside.import_attributes,
+        comments: (options.relayout && options.source_map).then_some(comments),
     };
     // Accept the same syntax as the runtime.
     opts.features.top_level_await = true;
@@ -642,7 +637,7 @@ fn print_js<'a>(
     symbols: Vec<Symbol>,
     source: &'a bun_ast::Source<'a>,
     options: Options,
-    beside: &'a BesideAst,
+    comments: &'a Comments,
 ) -> Option<Printed> {
     let imports: Vec<Vec<u8>> = ast
         .import_records
@@ -660,12 +655,12 @@ fn print_js<'a>(
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let symbols = bun_ast::symbol::Map::init_with_one_list(symbols);
     let print_opts = bun_js_printer::Options {
+        normalize: true,
         minify_syntax: options.minify_syntax,
         require_ref: Some(ast.require_ref),
         import_meta_ref: ast.import_meta_ref,
         source_map_handler: Some(&chunk),
         internal_source_map: true,
-        import_attributes: beside.import_attributes.get().map_or(&[], |it| it),
         mangled_props: None,
         ..Default::default()
     };
@@ -685,12 +680,7 @@ fn print_js<'a>(
         map: chunk.into_inner(),
         imports,
         hashbang: ast.hashbang.slice().to_vec(),
-        comments: (beside
-            .comments
-            .get()
-            .filter(|_| options.source_map)
-            .cloned())
-        .unwrap_or_default(),
+        comments: (comments.get().filter(|_| options.source_map).cloned()).unwrap_or_default(),
     })
 }
 
@@ -807,8 +797,7 @@ struct Locals<'a> {
     members: Vec<u32>,
     /// 0 if the module's scope is the only one.
     nesting: u32,
-    /// Exports, which are the module's interface, and what direct eval reads by name. The parser only sees to that in
-    /// nested scopes.
+    /// Exports, which are the module's interface.
     pinned: Vec<u32>,
 }
 
@@ -816,10 +805,7 @@ impl<'a> Locals<'a> {
     fn take_from(ast: &mut bun_ast::Ast<'a>) -> Option<Self> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
-        let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
-        if ast.module_scope.contains_direct_eval {
-            pinned.extend((ast.module_scope.members.values()).map(|it| it.ref_.inner_index()));
-        }
+        let pinned = exports.map(|export| export.ref_.inner_index()).collect();
         Some(Locals {
             pinned,
             profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,

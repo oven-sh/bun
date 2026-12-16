@@ -61,6 +61,7 @@ fn source_text_file(file: FileId) -> FileRow {
         members: Vec::new(),
         accessed: Vec::new(),
         fixed_members: Vec::new(),
+        namespaces_spread: Vec::new(),
         named_members: Vec::new(),
         jsx: Vec::new(),
         namespace_values: Vec::new(),

@@ -7,6 +7,7 @@ use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 use bun_glob::Prepared;
 use bun_paths::{MAX_PATH_BYTES, Path, from_portable, to_portable};
 
+use crate::Position;
 use crate::bun_fs::FileSystem;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
@@ -414,14 +415,15 @@ impl WorkspaceGraph {
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
 
-        let candidate_of: IdVec<PackageID, u32> = pkg_resolutions
+        let candidate_of: IdVec<PackageID, Option<Position>> = pkg_resolutions
             .iter()
             .zip(name_hashes)
             .map(|(res, name_hash)| match res.tag {
-                ResolutionTag::Root => root_candidate.unwrap_or(u32::MAX),
-                ResolutionTag::Workspace => by_hash.get(name_hash).copied().unwrap_or(u32::MAX),
-                _ => u32::MAX,
+                ResolutionTag::Root => root_candidate,
+                ResolutionTag::Workspace => by_hash.get(name_hash).copied(),
+                _ => None,
             })
+            .map(|candidate| Some(Position::new(candidate? as usize)))
             .collect();
 
         let mut graph = WorkspaceGraph {
@@ -429,23 +431,23 @@ impl WorkspaceGraph {
             dependents: vec![Vec::new(); n],
         };
         for (pkg_id, &from) in candidate_of.iter_enumerated() {
-            if from == u32::MAX {
+            let Some(from) = from else {
                 continue;
-            }
+            };
             let deps = dep_lists[pkg_id].get(dependencies);
             for (dep, &dep_pkg) in deps.iter().zip(res_lists[pkg_id].get(resolutions)) {
                 // The root's `workspaces` entries are not dependencies on the workspaces.
                 if dep.behavior == Behavior::WORKSPACE {
                     continue;
                 }
-                let Some(&to) = candidate_of.get(dep_pkg) else {
+                let Some(&Some(to)) = candidate_of.get(dep_pkg) else {
                     continue;
                 };
-                if to == u32::MAX || to == from {
+                if to == from {
                     continue;
                 }
-                graph.dependencies[from as usize].push(to);
-                graph.dependents[to as usize].push(from);
+                graph.dependencies[from.index()].push(to.index() as u32);
+                graph.dependents[to.index()].push(from.index() as u32);
             }
         }
         graph

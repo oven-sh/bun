@@ -149,6 +149,14 @@ fn is_found_late(input: &BindInput<'_, '_>, file: FileId, site: &ImportSite) -> 
     is_load_found_late(files.hir(file), files.bound(file), decisions, call)
 }
 
+/// Who asks where a file lies may read it as a text.
+fn answers_path_alone(site: &ImportSite) -> bool {
+    matches!(
+        site.kind,
+        ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_)
+    )
+}
+
 fn written_files<'a>(
     input: &'a BindInput<'_, '_>,
     scans: &'a Scans,
@@ -159,7 +167,9 @@ fn written_files<'a>(
     let written = scan.map_or(&[][..], |_| input.files.analysis(file).import_sites);
     let sites = answers.iter().zip(written);
     sites.filter_map(move |(answer, site)| match *answer {
-        ScannedSite::Module(ModuleRef::File(target)) if !is_found_late(input, file, site) => {
+        ScannedSite::Module(ModuleRef::File(target))
+            if !answers_path_alone(site) && !is_found_late(input, file, site) =>
+        {
             Some(target)
         }
         _ => None,

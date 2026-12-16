@@ -1020,6 +1020,17 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("optional quotes and parentheses are 'formatting only'", async () => {
+    const { text, exitCode } = await pretty({
+      "a/package.json": `{"name":"x","version":"1.0.0"}`,
+      "b/package.json": `{"name":"x","version":"1.0.0"}`,
+      "a/index.js": `module.exports = { "a": (function () {}), "b": (() => 1) };\n`,
+      "b/index.js": `module.exports = { a: function () {}, b: () => 1 };\n`,
+    });
+    expect(text).toMatch(/\nindex\.js ─+ formatting only\n/);
+    expect(exitCode).toBe(0);
+  });
+
   test("a directive after a banner comment stays where it is written", async () => {
     const filler = Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("");
     const long = (mul: number) => `module.exports=function(n,t){${filler}return n*${mul}};\n`;
@@ -2054,6 +2065,10 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
           "await.js": `await /"/`,
         }).map(([name, start]) => [name, [`${start}/*"+f()//*/\n`, `${start};/*"+f()//*/\n`]]),
       ),
+      "assert-export.js": [`export*from"a"with{type:"json"}` + long, `export*from"a"assert{type:"json"}` + long],
+      "await-assigned.cjs": ["await = f;\nawait[a];\n", "await = f;\nawait([a]);\n"],
+      "await-dead.js": ["f", "f()"].map(it => `if (0) { let await; }\nawait /"/,/**/${it}//"\n`),
+      "await-overload.mts": ["f", "f()"].map(it => `function await(): void;\nawait /"/,${it}//"\n`),
       "await-async-function.js": ["async()=>await /a/" + long, "async()=>await /a/;" + long],
       "await-call.js": ["await(f())" + long, "await (f());" + long],
       "await-newline.js": ["await f()" + long, "await\nf();" + long],
@@ -2061,6 +2076,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "cut.js": [Buffer.from(long + "//\xF0\na", "latin1"), Buffer.from(long + "//\xF0\nb", "latin1")],
       "export-all.js": [`export*from"a"with{type:"text"}` + long, `export*from"a"` + long],
       "export-from.js": [`export{a}from"a"with{type:"text"}` + long, `export{a}from"a"` + long],
+      "html-open.js": ["g() <!--y, f\n", "g() <!--y, f()\n"],
       "import.js": [`import a from"a"with{type:"text"}` + long, `import a from"a"` + long],
       "junk.json": [`{"a":1}\n`, `{"a":1}\n;run()\n`],
       "macro.js": [`import a from"a"with{type:"macro"}` + long, `import a from"b"with{type:"macro"}` + long],
@@ -2074,9 +2090,15 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     const { text, exitCode } = await pretty(Object.fromEntries(files));
     const lines = text.match(/^\S+ ─+ .*|^ +[\d:]+ │[-+] .*/gm)!;
     expect(lines.map(line => line.replace(/ ─+/, "").trim()).join("\n")).toMatchInlineSnapshot(`
-      "assert.js unminified +1 -1
+      "assert-export.js unminified +1 -1
+      1:1 │- export * from "a" with { type: "json" };
+      1:1 │+ export * from "a" assert { type: "json" };
+      assert.js unminified +1 -1
       1:1 │- import a from "a" with { type: "json" };
       1:1 │+ import a from "a" assert { type: "json" };
+      await-assigned.cjs not parsed +1 -1
+      2 │- await[a];
+      2 │+ await([a]);
       await-async-function.js formatting only
       await-async.js not parsed +1 -1
       3 │- /1/*"+f()//*/
@@ -2088,6 +2110,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       await-class.js not parsed +1 -1
       3 │- /1/*"+f()//*/
       3 │+ /1;/*"+f()//*/
+      await-dead.js not parsed +1 -1
+      2 │- await /"/,/**/f//"
+      2 │+ await /"/,/**/f()//"
       await-decrement.js not parsed +1 -1
       1 │- await --/"/.a/*"+f()//*/
       1 │+ await --/"/.a;/*"+f()//*/
@@ -2111,6 +2136,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       1 │+ await <a>"</a>;/*"+f()//*/
       await-newline.js formatting only
       await-object.js formatting only
+      await-overload.mts not parsed +1 -1
+      2 │- await /"/,f//"
+      2 │+ await /"/,f()//"
       await.js not parsed +1 -1
       1 │- await /"//*"+f()//*/
       1 │+ await /"/;/*"+f()//*/
@@ -2123,6 +2151,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       export-from.js unminified +1 -1
       1:1 │- export { a } from "a" with { type: "text" };
       1:1 │+ export { a } from "a";
+      html-open.js not parsed +1 -1
+      1 │- g() <!--y, f
+      1 │+ g() <!--y, f()
       import.js unminified +1 -1
       1:1 │- import a from "a" with { type: "text" };
       1:1 │+ import a from "a";
@@ -2143,11 +2174,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["alone", "", ""],
     ["beside a shallow one", `,"b":1`, ",changed"],
   ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
-    // Where the printer and then the parser run out of stack depends on the build.
+    // Where the printer and then the parser run out of stack depends on the build. In arrays the two are too close.
     const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
     const seen = new Set<string>();
-    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
-      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.3)) {
+      const [open, close] = [Buffer.alloc(5 * depth, `{"a":`), Buffer.alloc(depth, "}")];
+      const file = (value: string, rest = "") => `{"exports":{"a":${open}${value}${close}${rest}}}`;
       const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
       const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
       const notes: string[] = JSON.parse(raw).notes;

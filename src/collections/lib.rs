@@ -5,7 +5,8 @@
     adt_const_params,
     unsized_const_params,
     const_cmp,
-    const_trait_impl
+    const_trait_impl,
+    core_io_borrowed_buf
 )]
 #![allow(incomplete_features)]
 #![warn(unused_must_use)]

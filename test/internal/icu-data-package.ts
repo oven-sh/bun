@@ -19,3 +19,14 @@ export function packageOf(items: [name: string, size: number][], headerSize = 32
   });
   return Buffer.concat([header, entries, ...names, ...bodies]);
 }
+
+/** The items of which --trim has left 16 bytes that say so (src/trim/icu_data.rs). Their names stay. */
+export function removedItemsOf(dataPackage: Buffer): string[] {
+  const contents = dataPackage.subarray(dataPackage.readUInt16LE(0));
+  return Array.from({ length: contents.readUInt32LE(0) }, (_, index) => {
+    const name = contents.readUInt32LE(4 + index * 8);
+    const item = contents.readUInt32LE(8 + index * 8);
+    const path = contents.toString("latin1", name, contents.indexOf(0, name));
+    return { path, isRemoved: contents.toString("latin1", item, item + 13) === "BUNICUREMOVED" };
+  }).flatMap(({ path, isRemoved }) => (isRemoved ? [path.slice(path.indexOf("/") + 1)] : []));
+}

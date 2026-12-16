@@ -626,6 +626,8 @@ void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
 
         us_internal_socket_group_link_socket(s->group, s);
         us_internal_disable_sweep_timer(loop);
+        /* The sweeps that moved its timeout back kept a deadline for the queue, and not for that timeout. */
+        us_internal_loop_arm_sweep(loop, s->timeout);
         if (s->flags.is_paused) {
             /* us_socket_pause found the reads already off and only set the flag. Hand back an
              * ordinary paused socket: us_socket_resume arms the reads, and the readable dispatch
@@ -757,13 +759,15 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 
 /* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes, and the sweep and staggered-connect deadlines. */
 static inline __attribute__((always_inline)) const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
+    /* First, on every path: it takes the time that the handlers held the loop off the sweep's clock, and the return of
+     * the poll begins that time again. */
+    long long ns = us_internal_sweep_timeout_ns(loop);
     /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets). */
     if (loop->data.low_prio_head) {
         storage->tv_sec = 0;
         storage->tv_nsec = 0;
         return storage;
     }
-    long long ns = us_internal_sweep_timeout_ns(loop);
     if (ns < 0) {
         return timeout;
     }

@@ -259,6 +259,8 @@ test.concurrent(
         lastOneParked: 1,
         parkingArmsTheDeadline: true,
         deadlineMoved: [],
+        timedOutAfterHeldLoop: 0,
+        timedOutAfterSleep: [2 * 5, 2 * 5 + 2],
         iterationsWhileParked: 0,
       },
       signalCode: null,

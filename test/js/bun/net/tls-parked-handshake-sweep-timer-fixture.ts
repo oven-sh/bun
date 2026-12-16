@@ -9,7 +9,7 @@
 // nothing else. From the round that parks the sockets to the step that releases them nothing here waits for a loop
 // iteration, because the start of an iteration takes sockets out of the queue.
 import type { Socket } from "bun";
-import { getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
+import { advanceSocketSweepClock, getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
 import { tls as certs } from "harness";
 import net from "node:net";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
@@ -62,6 +62,10 @@ if (!isMainThread) {
     parkingArmsTheDeadline: false,
     // Steps after which the deadline wasn't the end of the period that the last sweep began.
     deadlineMoved: [] as string[],
+    // Timeouts of 56 seconds that fire after a handler held the loop for 60, with sockets still parked,
+    timedOutAfterHeldLoop: -1,
+    // and timeouts of a second after 8 in the poll: [when 2 sockets are still parked, once the queue has let them go].
+    timedOutAfterSleep: [] as number[],
     iterationsWhileParked: -1,
   };
 
@@ -180,6 +184,36 @@ if (!isMainThread) {
     // A timeout of a second is due at the end of the period, and the deadline is there already.
     for (const s of open) s.timeout(1);
     checkDeadline("the last linked socket is parked");
+
+    // Two more than two rounds of the budget, so that the turn after the one that parks them leaves 2 in the queue.
+    async function parkSeven() {
+      for (const s of open) s.terminate();
+      await until("the sockets to close", () => open.size === 0);
+      await connectAll(Array(2 * BUDGET + 2).fill(RECORD_HEAD));
+      for (const s of open) s.resume();
+      await afterIterations(1);
+      timedOut.length = 0;
+      // A period begins.
+      sweepSocketTimers(1);
+    }
+
+    // With a socket in the queue the poll doesn't wait. The time a handler held the loop still counts as one period,
+    // which leaves the timeouts most of a minute.
+    await parkSeven();
+    for (const s of open) s.timeout(56);
+    advanceSocketSweepClock(60_000, true);
+    await afterIterations(4);
+    summary.timedOutAfterHeldLoop = timedOut.length;
+
+    // The sweep that is two periods late moves the timeout of a parked socket back by one. The socket is due when the
+    // queue lets it go, and the sweep's deadline is a period away.
+    await parkSeven();
+    for (const s of open) s.timeout(1);
+    advanceSocketSweepClock(8100, false);
+    await afterIterations(1);
+    summary.timedOutAfterSleep.push(timedOut.length);
+    await afterIterations(4);
+    summary.timedOutAfterSleep.push(timedOut.length);
   } catch (e) {
     report({ error: String(e) });
   } finally {

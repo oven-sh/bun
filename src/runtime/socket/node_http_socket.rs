@@ -4,13 +4,14 @@ use core::ffi::{c_int, c_void};
 use core::mem::ManuallyDrop;
 use std::rc::Rc;
 
+use bun_core::ffi::FfiSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_ptr::{AsCtxPtr as _, RefPtr};
 use bun_uws::{self as uws, SocketOwnerRef, SocketWithOwner, UnownedSocket, us_socket_t};
 use bun_websocket::deflate::Params;
 
-use super::{Handlers, NewSocket, SocketFlags};
+use super::{Handlers, NewSocket, SocketFlags, TCPSocket, TLSSocket};
 use crate::dispatch::fold;
 use crate::server::{AnyServer, ServerWebSocket};
 
@@ -205,29 +206,21 @@ unsafe fn adopt_into_web_socket(
     Some(ws.to_js())
 }
 
-/// Runs `$body` with `$this: &NewSocket<SSL>` for a handle that `Bun__NodeHTTPSocket__create` returned.
-/// With `$take` (`init_ref` or `from_raw`), `$this` is a `RefPtr`.
+/// The ref that `Bun__NodeHTTPSocket__create` returned. Script can release it: clone a borrow before script runs.
+#[repr(C, u8)]
+#[derive(Clone)]
+#[expect(dead_code, reason = "C++ makes it")]
+pub(crate) enum SocketHandleRef {
+    Tcp(RefPtr<TCPSocket>) = 0,
+    Tls(RefPtr<TLSSocket>) = 1,
+}
+bun_core::assert_ffi_layout!(SocketHandleRef, 16, 8);
+
 macro_rules! with_handle {
-    ($ssl:expr, $handle:expr, |$this:ident| $body:expr) => {
-        if $ssl {
-            // SAFETY: the caller's contract.
-            let $this = unsafe { &*$handle.cast::<NewSocket<true>>() };
-            $body
-        } else {
-            // SAFETY: the caller's contract.
-            let $this = unsafe { &*$handle.cast::<NewSocket<false>>() };
-            $body
-        }
-    };
-    ($ssl:expr, $handle:expr, $take:ident, |$this:ident| $body:expr) => {
-        if $ssl {
-            // SAFETY: the caller's contract.
-            let $this = unsafe { RefPtr::<NewSocket<true>>::$take($handle.cast()) };
-            $body
-        } else {
-            // SAFETY: the caller's contract.
-            let $this = unsafe { RefPtr::<NewSocket<false>>::$take($handle.cast()) };
-            $body
+    ($handle:expr, |$this:ident| $body:expr) => {
+        match $handle {
+            SocketHandleRef::Tcp($this) => $body,
+            SocketHandleRef::Tls($this) => $body,
         }
     };
 }
@@ -250,16 +243,15 @@ pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__create(
     }
 }
 
-/// SAFETY: here and below, `handle` came from `create` with the same `ssl`, and C++ still holds the connection's ref on it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onOpen(handle: *mut c_void, ssl: bool) {
-    with_handle!(ssl, handle, init_ref, |this| fold(this.on_open()))
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onOpen(handle: &SocketHandleRef) {
+    with_handle!(handle.clone(), |this| fold(this.on_open()))
 }
 
 /// uWS has sent all that it buffered for the connection.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onWritable(handle: *mut c_void, ssl: bool) {
-    with_handle!(ssl, handle, init_ref, |this| fold(this.on_writable()))
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onWritable(handle: &SocketHandleRef) {
+    with_handle!(handle.clone(), |this| fold(this.on_writable()))
 }
 
 /// The HTTP side of a connection that uWS owns, a JSNodeHTTPServerSocket. `None` for every other socket.
@@ -275,52 +267,40 @@ pub(crate) fn http_connection_of<const SSL: bool>(socket: &NewSocket<SSL>) -> Op
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__globalObject(
-    handle: *mut c_void,
-    ssl: bool,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__globalObject(
+    handle: &SocketHandleRef,
 ) -> *const JSGlobalObject {
-    with_handle!(ssl, handle, |this| core::ptr::from_ref::<JSGlobalObject>(
+    with_handle!(handle, |this| core::ptr::from_ref::<JSGlobalObject>(
         &this.get_handlers().global_object
     ))
 }
 
-/// A read that the JS socket gets before the HTTP parser does. SAFETY: `data` is valid for `length` bytes.
+/// A read that the JS socket gets before the HTTP parser does.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onData(
-    handle: *mut c_void,
-    ssl: bool,
-    data: *const u8,
-    length: usize,
-) {
-    // SAFETY: the caller's contract.
-    let data = unsafe { bun_core::ffi::slice(data, length) };
-    with_handle!(ssl, handle, init_ref, |this| fold(this.on_data(data)))
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onData(handle: &SocketHandleRef, data: FfiSlice<'_>) {
+    with_handle!(handle.clone(), |this| fold(this.on_data(data.as_slice())))
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onEnd(handle: *mut c_void, ssl: bool) {
-    with_handle!(ssl, handle, init_ref, |this| fold(this.on_end()))
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onEnd(handle: &SocketHandleRef) {
+    with_handle!(handle.clone(), |this| fold(this.on_end()))
 }
 
 /// Another response takes the connection from one that wrote `bytes` of body.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__addBytesWritten(
-    handle: *mut c_void,
-    ssl: bool,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__addBytesWritten(
+    handle: &SocketHandleRef,
     bytes: u64,
 ) {
-    with_handle!(ssl, handle, |this| {
+    with_handle!(handle, |this| {
         this.bytes_written.set(this.bytes_written.get() + bytes)
     })
 }
 
 /// uWS closed the connection and is about to free the `us_socket_t`. JavaScript hears of it in `onClose`.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__forgetConnection(
-    handle: *mut c_void,
-    ssl: bool,
-) {
-    with_handle!(ssl, handle, |this| {
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__forgetConnection(handle: &SocketHandleRef) {
+    with_handle!(handle, |this| {
         this.bytes_read.set(this.total_bytes_read());
         this.bytes_written.set(this.total_bytes_written());
         this.socket.detach()
@@ -329,12 +309,11 @@ pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__forgetConnection(
 
 /// The WebSocket that `become_web_socket` made of the connection closed.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__forgetWebSocket(
-    handle: *mut c_void,
-    ssl: bool,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__forgetWebSocket(
+    handle: &SocketHandleRef,
     sent_everything: bool,
 ) {
-    with_handle!(ssl, handle, |this| {
+    with_handle!(handle, |this| {
         this.update_flags(|f| f.set(SocketFlags::CLOSED_WITH_ALL_DATA_SENT, sent_everything));
         this.socket.detach();
         // `onClose` comes after the socket is freed.
@@ -344,25 +323,21 @@ pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__forgetWebSocket(
 
 /// The TLS handshake ended. The socket can be closed when this returns.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onHandshake(
-    handle: *mut c_void,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onHandshake(
+    handle: ManuallyDrop<RefPtr<TLSSocket>>,
     success: c_int,
     verify_error: uws::us_bun_verify_error_t,
 ) {
-    // SAFETY: the caller's contract, for a TLS connection.
-    let this = unsafe { RefPtr::<NewSocket<true>>::init_ref(handle.cast()) };
-    fold(this.on_handshake(success, verify_error))
+    fold(RefPtr::clone(&handle).on_handshake(success, verify_error))
 }
 
-/// Releases the connection's ref, so `handle` dangles when this returns.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onClose(
-    handle: *mut c_void,
-    ssl: bool,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onClose(
+    handle: SocketHandleRef,
     read_error: c_int,
     run_script: bool,
 ) {
-    with_handle!(ssl, handle, from_raw, |this| {
+    with_handle!(handle, |this| {
         this.socket.detach();
         this.update_flags(|f| f.remove(SocketFlags::HELD_BY_SERVER));
         if !run_script {
@@ -372,23 +347,19 @@ pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__onClose(
     })
 }
 
-/// The ext slot of `s` takes over the connection's ref. SAFETY: `s` is open, `HttpResponse::leaveHttp()` has run on it, and `unsent` is valid for `unsent_length` bytes.
+/// The ext slot of `s` takes over the connection's ref. `s` is open, and `HttpResponse::leaveHttp()` has run on it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__NodeHTTPSocket__leaveHttp(
-    handle: *mut c_void,
-    ssl: bool,
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__leaveHttp(
+    handle: SocketHandleRef,
     s: UnownedSocket<'_>,
-    unsent: *const u8,
-    unsent_length: usize,
+    unsent: FfiSlice<'_>,
     reads_paused: bool,
     bytes_read: u64,
     response_bytes_written: u64,
 ) {
-    // SAFETY: the caller's contract.
-    let unsent = unsafe { bun_core::ffi::slice(unsent, unsent_length) };
-    with_handle!(ssl, handle, from_raw, |this| this.leave_http(
+    with_handle!(handle, |this| this.leave_http(
         s,
-        unsent,
+        unsent.as_slice(),
         reads_paused,
         bytes_read,
         response_bytes_written

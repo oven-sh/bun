@@ -2059,10 +2059,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.push(*stmt);
     }
 
+    fn remove_variables_of_functions(stmt: &mut Stmt, functions: &[(Ref, Ref)]) {
+        let js_ast::StmtData::SLocal(mut local) = stmt.data else {
+            return;
+        };
+        let is_variable_of_function = |decl: &G::Decl| {
+            let js_ast::binding::Data::BIdentifier(variable) = decl.binding.data else {
+                return false;
+            };
+            let Some(js_ast::ExprData::EIdentifier(value)) = decl.value.map(|it| it.data) else {
+                return false;
+            };
+            functions.contains(&(value.ref_, variable.r#ref))
+        };
+        let decls = local.decls.slice_mut();
+        let mut kept = 0;
+        for i in 0..decls.len() {
+            if !is_variable_of_function(&decls[i]) {
+                decls[kept] = decls[i];
+                kept += 1;
+            }
+        }
+        local.decls.truncate(kept);
+        if kept == 0 {
+            stmt.data = js_ast::StmtData::SEmpty(S::Empty {});
+        }
+    }
+
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
         p.visit_expr(&mut data.test);
         let first_stmt = stmts.len();
         let functions_around = core::mem::take(&mut p.functions_kept_in_switch);
+        let hoisted_around = core::mem::take(&mut p.hoisted_functions_in_switch);
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
@@ -2081,6 +2109,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 cases[i].body = list_to_stmts(_stmts);
             }
             p.fn_or_arrow_data_visit.is_inside_switch = old_is_inside_switch;
+
+            let hoisted = core::mem::replace(&mut p.hoisted_functions_in_switch, hoisted_around);
+            if p.current_scope.contains_direct_eval && !hoisted.is_empty() {
+                for &(name_ref, hoisted_ref) in &hoisted {
+                    p.symbols[hoisted_ref.inner_index() as usize]
+                        .link
+                        .set(name_ref);
+                }
+                for i in 0..cases.len() {
+                    for stmt in cases[i].body.slice_mut() {
+                        Self::remove_variables_of_functions(stmt, &hoisted);
+                    }
+                }
+            }
 
             for i in 0..cases.len() {
                 if p.should_lower_using_declarations(cases[i].body.slice()) {

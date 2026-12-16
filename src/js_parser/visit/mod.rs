@@ -1641,6 +1641,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 if let Some(name) = function_in_switch
+                    && p.will_use_renamer()
+                {
+                    p.declare_where_var_hoists_to(name.ref_);
+                }
+                if let Some(name) = function_in_switch
                     && let Some(&hoisted_ref) =
                         p.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)
                 {
@@ -1649,6 +1654,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .link
                             .set(name.ref_);
                     } else {
+                        p.hoisted_functions_in_switch.push((name.ref_, hoisted_ref));
                         p.record_usage(name.ref_);
                         p.record_scope_use(hoisted_ref);
                         let value = Expr::init_identifier(name.ref_, name.loc);

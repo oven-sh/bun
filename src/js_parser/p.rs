@@ -528,6 +528,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
     pub(crate) labeled_functions: Vec<Ref>,
+    pub(crate) hoisted_functions_in_switch: Vec<(Ref, Ref)>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     pub(crate) is_control_flow_dead: bool,
@@ -3573,7 +3574,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                                 bstr::BStr::new(name)
                                             ),
                                         );
-                                    } else if depth == parent_depth {
+                                    } else {
                                         // Never mind about this, turns out it's not needed after all
                                         let _ = self
                                             .hoisted_ref_for_sloppy_mode_block_fn
@@ -7810,6 +7811,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })
     }
 
+    pub(crate) fn declare_where_var_hoists_to(&mut self, ref_: Ref) {
+        let scope = self.open_scopes_mut().find(|scope| scope.is_var_scope());
+        let scope = match scope {
+            Some(scope) => scope,
+            None => self.module_scope_mut(),
+        };
+        let is_top_level = scope.kind == js_ast::scope::Kind::Entry;
+        VecExt::append(&mut scope.generated, ref_);
+        if is_top_level {
+            self.declared_symbols
+                .append(DeclaredSymbol {
+                    is_top_level: true,
+                    ref_,
+                })
+                .expect("oom");
+        }
+    }
+
     pub(crate) fn wrap_identifier_hoisting(&mut self, loc: bun_ast::Loc, r#ref: Ref) -> Expr {
         self.relocated_top_level_vars
             .push(LocRef { loc, ref_: r#ref });
@@ -9301,6 +9320,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             derived_constructor: None,
             has_await_binding: false,
             labeled_functions: Vec::new(),
+            hoisted_functions_in_switch: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),

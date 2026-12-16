@@ -11,6 +11,55 @@ const CDN_PUBLIC_PATH = "https://cdn.example/app/";
 const cdnUrls = (source: string) => [...source.matchAll(/"(https:\/\/cdn\.example\/[^"]+)"/g)].map(match => match[1]);
 
 describe("bundler", () => {
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInSwitch/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { other as imported } from "./other.js";
+          let top = 123;
+          switch (1) { default: function top() {} function other() {} }
+          const nested = 1;
+          { switch (2) { default: function nested() {} } }
+          function call(x) {
+            switch (x) {
+              case 0: return f();
+              case 1: function f() { return nested; } return f() + typeof top;
+            }
+          }
+          console.log(typeof top, typeof nested, typeof imported, call(0), call(1));
+        `,
+        "/other.js": `export let other = 1;`,
+      },
+      format,
+      run: { stdout: "number number number 1 1number" },
+    });
+  }
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInSwitchBelowLexicalDeclaration/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const f = 1;
+          { switch (2) { default: function f() {} } }
+          function loop() { for (let g = 1; ; ) { switch (1) { default: function g() {} } return typeof g; } }
+          function block() { let h = 1; { { function h() {} } } return typeof h; }
+          console.log(typeof f, loop(), block());
+        `,
+      },
+      format,
+      run: { stdout: "number number number", runtime: "node" },
+    });
+  }
+  for (const [name, body] of [
+    ["InFunction", `switch (x) { default: function f() {} function g() { eval("1"); } }`],
+    ["InLoop", `switch (x) { default: function f() {} while (x--) { eval("1"); } }`],
+    ["InNextCase", `switch (x) { case 1: function f() {} var other = 1; default: { eval("1"); } }`],
+  ]) {
+    itBundled(`edgecase/FunctionInSwitchBesideEval${name}`, {
+      files: { "/entry.js": `function m(x) { ${body} return typeof f; } console.log(m(1));` },
+      format: "iife",
+      run: { stdout: "function", runtime: "node" },
+    });
+  }
   itBundled("edgecase/EmptyFile", {
     files: {
       "/entry.js": "",

@@ -105,7 +105,7 @@ fn in_calendar(path: &[&str]) -> bool {
             | "monthPatterns",
             ..,
         ] => true,
-        ["appendItems" | "availableFormats" | "cyclicNameSets" | "dayPeriod"] => true,
+        ["appendItems" | "availableFormats" | "cyclicNameSets" | "dayPeriod" | "eras"] => true,
         ["appendItems", field] => matches!(
             field,
             "Day"
@@ -122,7 +122,7 @@ fn in_calendar(path: &[&str]) -> bool {
         ["cyclicNameSets", set] => matches!(set, "years" | "zodiacs" | "dayParts"),
         ["cyclicNameSets", _, "format"] | ["cyclicNameSets", _, _, "abbreviated"] => true,
         ["dayPeriod", "format", ..] => true,
-        ["eras", ..] => !path[path.len() - 1].ends_with("%variant"),
+        ["eras", .., last] => !last.ends_with("%variant"),
         _ => false,
     }
 }

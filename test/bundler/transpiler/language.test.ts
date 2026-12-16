@@ -142,6 +142,10 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       f();`,
     output: "false false true",
   },
+  "an indirect call of charCodeAt": {
+    code: `try { console.log((0, "abc".charCodeAt)(1)); } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+  },
   "the length of a constant string": {
     code: `
       "use strict";

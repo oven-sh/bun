@@ -822,7 +822,10 @@ pub(crate) fn defines_from_transform_options(
     }
     if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
-        env_defines.retain(|&(name, _)| define.get(&env_key(name)).is_none());
+        env_defines.retain(|&(name, _)| {
+            define.get(&env_key(name)).is_none()
+                && define.get(&[b"process", b"env", name]).is_none()
+        });
     }
     for &(name, value) in &env_defines {
         let data = DefineData {

@@ -186,9 +186,11 @@ pub(crate) fn post_process(
     file.dest_path = dest_path_for(file, &code);
 
     let mut comments = Vec::new();
-    let link = SidecarLink::new(&options.public_path, &file.dest_path);
+    let link = || SidecarLink::new(&options.public_path, &file.dest_path);
     let external = core::mem::take(&mut info.legal_comments.external);
-    legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link);
+    if !external.is_empty() {
+        legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link());
+    }
     if let Some(mut legal_file) = legal_comments::output_file(&file.dest_path, external) {
         legal_file.src_path.clone_from(&file.src_path);
         others.files.push(legal_file);
@@ -226,7 +228,7 @@ pub(crate) fn post_process(
             false => CommentSyntax::Js,
         };
         if let Some(data) =
-            link_source_map(&mut comments, source_map, option, &link, debug_id, syntax)
+            link_source_map(&mut comments, source_map, option, &link(), debug_id, syntax)
         {
             others.files.push(OutputFile::init(OutputFileInit {
                 input_path: Box::from(&*file.src_path),

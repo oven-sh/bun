@@ -1095,15 +1095,19 @@ describe("abort during lookup #13126", () => {
   const runtimes: [string, string][] = [["bun", bunExe()]];
   let referenceNode = nodeExe();
   if (referenceNode) {
-    const probe = Bun.spawnSync({
-      cmd: [referenceNode, "-p", '!process.versions.bun && Number(process.versions.node.split(".")[0]) >= 24'],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 5000,
-      maxBuffer: 1024,
-    });
-    if (probe.exitCode !== 0 || probe.stdout.toString().trim() !== "true") {
+    try {
+      const probe = Bun.spawnSync({
+        cmd: [referenceNode, "-p", '!process.versions.bun && Number(process.versions.node.split(".")[0]) >= 24'],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5000,
+        maxBuffer: 1024,
+      });
+      if (probe.exitCode !== 0 || probe.stdout.toString().trim() !== "true") {
+        referenceNode = null;
+      }
+    } catch {
       referenceNode = null;
     }
   }
@@ -1200,9 +1204,9 @@ it.skipIf(isWindows || isMusl).each([
       socket.on("error", error => events.push([error.name, error.code, error.cause === reason].join(" ")));
       socket.on("close", () => {
         events.push("close " + socket.destroyed);
-        console.log(events.join(","));
         filler.destroy();
       });
+      process.once("beforeExit", () => console.log(events.join(",")));
       socket.once("connectionAttempt", () => setImmediate(() => controller.abort(reason)));
       socket.connect({ ...${options}, port });
       `,

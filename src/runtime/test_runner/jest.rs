@@ -603,7 +603,6 @@ pub(crate) mod on_unhandled_rejection {
         jsc_vm: &VirtualMachine,
         global_object: &JSGlobalObject,
         rejection: JSValue,
-        exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
     ) {
         if let Some(buntest) = &bun_test::clone_active_strong() {
             if buntest.unclaimed.is_ended_error(rejection) {
@@ -642,7 +641,8 @@ pub(crate) mod on_unhandled_rejection {
             return;
         }
 
-        bun_test::print_error(jsc_vm, global_object, rejection, exception_list);
+        let exception_list = jsc_vm.on_unhandled_rejection_exception_list.read(Option::clone);
+        bun_test::print_error(jsc_vm, global_object, rejection, exception_list.as_deref());
     }
 }
 

@@ -6,10 +6,12 @@
 use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use bun_bundler::Transpiler;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
+use bun_ptr::CellExt as _;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
 use bun_uws::TlsRole;
@@ -65,10 +67,9 @@ pub use bun_core::STRING_ALLOCATION_LIMIT;
 // Type aliases
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) type OnUnhandledRejection =
-    fn(&VirtualMachine, &JSGlobalObject, JSValue, Option<&mut ExceptionList>);
+pub(crate) type OnUnhandledRejection = fn(&VirtualMachine, &JSGlobalObject, JSValue);
 pub(crate) type MacroMap = bun_collections::ArrayHashMap<i32, crate::Strong>;
-pub type ExceptionList = Vec<crate::exception_list::JsException>;
+pub type ExceptionList = Cell<Vec<crate::exception_list::JsException>>;
 
 /// Error for bytes that aren't interned yet and are longer than [`bun_core::String::max_length`].
 #[derive(Debug)]
@@ -343,6 +344,8 @@ pub struct VirtualMachine {
 
     pub on_unhandled_rejection: Cell<OnUnhandledRejection>,
     pub on_unhandled_rejection_ctx: Cell<Option<*mut c_void>>,
+    /// A field, because an error reported re-entrantly during printing goes to the same list.
+    pub on_unhandled_rejection_exception_list: Cell<Option<Rc<ExceptionList>>>,
     pub unhandled_error_counter: Cell<usize>,
     /// `bun test`: what is running is a test or a hook of Vitest's. There, an error that a `process` listener takes is
     /// not the runner's, and arrays of different lengths are never equal.
@@ -1577,7 +1580,6 @@ impl VirtualMachine {
         this: &VirtualMachine,
         _: &JSGlobalObject,
         _: JSValue,
-        _: Option<&mut ExceptionList>,
     ) {
         this.unhandled_error_counter.update(|n| n + 1);
     }
@@ -1601,9 +1603,11 @@ impl VirtualMachine {
         this: &VirtualMachine,
         _: &JSGlobalObject,
         value: JSValue,
-        exception_list: Option<&mut ExceptionList>,
     ) {
-        this.run_error_handler(value, exception_list);
+        let list = this
+            .on_unhandled_rejection_exception_list
+            .read(Option::clone);
+        this.run_error_handler(value, list.as_deref());
     }
 
     #[cold]
@@ -1681,7 +1685,7 @@ impl VirtualMachine {
     }
 
     #[cold]
-    pub fn run_error_handler(&self, result: JSValue, exception_list: Option<&mut ExceptionList>) {
+    pub fn run_error_handler(&self, result: JSValue, exception_list: Option<&ExceptionList>) {
         if result.is_termination_exception() {
             return;
         }
@@ -1791,7 +1795,7 @@ impl VirtualMachine {
                 }
             }
             self.unhandled_error_counter.update(|n| n + 1);
-            (self.on_unhandled_rejection.get())(self, global_object, err, None);
+            (self.on_unhandled_rejection.get())(self, global_object, err);
             return true;
         }
 
@@ -1804,7 +1808,7 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code.set(1);
-                (self.on_unhandled_rejection.get())(self, global_object, err, None);
+                (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
             self.run_error_handler(err, None);
@@ -1840,7 +1844,7 @@ impl VirtualMachine {
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter.update(|n| n + 1);
             self.exit_handler.exit_code.set(1);
-            (self.on_unhandled_rejection.get())(self, global_object, err, None);
+            (self.on_unhandled_rejection.get())(self, global_object, err);
         }
         handled
     }
@@ -2482,7 +2486,7 @@ pub struct RuntimeHooks {
     /// owns the formatter; low tier dispatches here from
     /// [`VirtualMachine::run_error_handler`].
     pub print_exception:
-        fn(vm: &VirtualMachine, value: JSValue, exception_list: Option<&mut ExceptionList>),
+        fn(vm: &VirtualMachine, value: JSValue, exception_list: Option<&ExceptionList>),
     /// `vm.timer.insert(&event_loop_timer)` — `Timer::All` lives in
     /// `bun_runtime::RuntimeState` (b2-cycle); low-tier callers
     /// (`AbortSignal::Timeout`) reach it through this slot.
@@ -2862,6 +2866,7 @@ impl VirtualMachine {
             entry_point_result: Default::default(),
             on_unhandled_rejection: Cell::new(VirtualMachine::default_on_unhandled_rejection),
             on_unhandled_rejection_ctx: Cell::new(None),
+            on_unhandled_rejection_exception_list: Cell::new(None),
             unhandled_error_counter: Cell::new(0),
             is_running_vitest_entry: Cell::new(false),
             on_print_error_zig_exception: Cell::new(None),
@@ -3901,7 +3906,7 @@ impl VirtualMachine {
                 return;
             }
             self.unhandled_error_counter.update(|n| n + 1);
-            (self.on_unhandled_rejection.get())(self, global_object, reason, None);
+            (self.on_unhandled_rejection.get())(self, global_object, reason);
             return;
         }
 
@@ -3989,7 +3994,7 @@ impl VirtualMachine {
             }
         }
         self.unhandled_error_counter.update(|n| n + 1);
-        (self.on_unhandled_rejection.get())(self, global_object, reason, None);
+        (self.on_unhandled_rejection.get())(self, global_object, reason);
     }
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,
@@ -4916,7 +4921,7 @@ impl VirtualMachine {
     pub fn print_exception(
         &self,
         exception: &Exception,
-        exception_list: Option<&mut ExceptionList>,
+        exception_list: Option<&ExceptionList>,
         writer: &mut dyn bun_io::Write,
         allow_side_effects: bool,
     ) {
@@ -5369,7 +5374,7 @@ impl VirtualMachine {
         &self,
         value: JSValue,
         exception: Option<&Exception>,
-        mut exception_list: Option<&mut ExceptionList>,
+        exception_list: Option<&ExceptionList>,
         formatter: &mut crate::console_object::Formatter,
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
@@ -5397,7 +5402,7 @@ impl VirtualMachine {
             if members_past_cap {
                 self.print_error_from_maybe_private_data(
                     value,
-                    exception_list.as_deref_mut(),
+                    exception_list,
                     formatter,
                     writer,
                     allow_ansi_color,
@@ -5409,7 +5414,7 @@ impl VirtualMachine {
             struct AggCtx<'c, 'a> {
                 formatter: &'c mut crate::console_object::Formatter<'a>,
                 writer: &'c mut dyn bun_io::Write,
-                exception_list: Option<&'c mut ExceptionList>,
+                exception_list: Option<&'c ExceptionList>,
                 allow_ansi_color: bool,
                 allow_side_effects: bool,
                 printed_member: bool,
@@ -5455,7 +5460,7 @@ impl VirtualMachine {
                     vm.print_errorlike_object(
                         next_value,
                         None,
-                        ctx.exception_list.as_deref_mut(),
+                        ctx.exception_list,
                         formatter,
                         writer,
                         ctx.allow_ansi_color,
@@ -5466,7 +5471,7 @@ impl VirtualMachine {
             let mut ctx = AggCtx {
                 formatter: &mut *formatter,
                 writer: &mut *writer,
-                exception_list: exception_list.as_deref_mut(),
+                exception_list,
                 allow_ansi_color,
                 allow_side_effects,
                 printed_member: false,
@@ -5482,7 +5487,7 @@ impl VirtualMachine {
 
         let was_internal = self.print_error_from_maybe_private_data(
             value,
-            exception_list.as_deref_mut(),
+            exception_list,
             formatter,
             writer,
             allow_ansi_color,
@@ -5507,7 +5512,7 @@ impl VirtualMachine {
     fn print_error_from_maybe_private_data(
         &self,
         value: JSValue,
-        exception_list: Option<&mut ExceptionList>,
+        exception_list: Option<&ExceptionList>,
         formatter: &mut crate::console_object::Formatter,
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
@@ -5712,7 +5717,7 @@ impl VirtualMachine {
         &self,
         exception: &mut ZigException<'a>,
         error_instance: JSValue,
-        exception_list: Option<&mut ExceptionList>,
+        exception_list: Option<&ExceptionList>,
         source_code: &'a mut bun_core::Utf8Bytes<'static>,
         allow_source_code_preview: bool,
     ) -> Option<ModuleLoader::ArenaResetGuard<'_>> {
@@ -6012,7 +6017,6 @@ impl VirtualMachine {
         self.print_error_instance_body(
             zig_exception,
             JSValue::ZERO,
-            None,
             f,
             writer,
             allow_ansi_color,
@@ -6027,7 +6031,7 @@ impl VirtualMachine {
     fn print_error_instance_js(
         &self,
         error_instance: JSValue,
-        exception_list: Option<&mut ExceptionList>,
+        exception_list: Option<&ExceptionList>,
         formatter: &mut crate::console_object::Formatter,
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
@@ -6098,8 +6102,6 @@ impl VirtualMachine {
         let result = self.print_error_instance_body(
             exception,
             error_instance,
-            None, // Note: `exception_list` was already
-            // consumed by `remap_zig_exception` above (only writer).
             formatter,
             writer,
             allow_ansi_color,
@@ -6122,7 +6124,6 @@ impl VirtualMachine {
         &self,
         exception: &mut ZigException<'_>,
         error_instance: JSValue,
-        exception_list: Option<&mut ExceptionList>,
         formatter: &mut crate::console_object::Formatter,
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
@@ -6571,7 +6572,6 @@ impl VirtualMachine {
             *recorded = formatter.visited_insert(error_instance);
         }
 
-        let mut exception_list = exception_list;
         for err in &errors_to_append {
             writer.write_all(b"\n")?;
             let depth = formatter.depth.saturating_add(1);
@@ -6581,7 +6581,7 @@ impl VirtualMachine {
             } else {
                 self.print_error_instance_js(
                     err.value(),
-                    exception_list.as_deref_mut(),
+                    None,
                     &mut formatter,
                     writer,
                     allow_ansi_color,

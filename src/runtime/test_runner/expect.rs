@@ -2074,12 +2074,7 @@ struct FirstReport {
 }
 
 impl FirstReport {
-    fn take(
-        vm: &VirtualMachine,
-        global: &JSGlobalObject,
-        value: JSValue,
-        exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
-    ) {
+    fn take(vm: &VirtualMachine, global: &JSGlobalObject, value: JSValue) {
         let Some(this) = vm.on_unhandled_rejection_ctx.get() else { return };
         // SAFETY: `call_to_throw` points the ctx at its local only while this is the handler.
         let this = unsafe { &mut *this.cast::<FirstReport>() };
@@ -2092,7 +2087,7 @@ impl FirstReport {
         }
         let inner = vm.unhandled_rejection_scope();
         this.outer.apply(vm);
-        (vm.on_unhandled_rejection.get())(vm, global, value, exception_list);
+        (vm.on_unhandled_rejection.get())(vm, global, value);
         inner.apply(vm);
     }
 }

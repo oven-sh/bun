@@ -2647,32 +2647,6 @@ describe("response framing", () => {
   });
 });
 
-it.concurrent("dev error page leaves out an error that is reported while the thrown one is printed", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `using server = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        development: true,
-        fetch() {
-          throw Object.defineProperty(new Error("thrown"), "cause", { get: () => reportError(new Error("reported")) });
-        },
-      });
-      const html = await (await fetch(server.url)).text();
-      const { problems } = JSON.parse(/<script id="__bunfallback" type="application\\/json">([^<]*)</.exec(html)[1]);
-      console.log(problems.exceptions.map(e => e.message).join());`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("thrown\n");
-  expect(stderr).toContain("error: reported");
-  expect(exitCode).toBe(1);
-});
-
 it.concurrent("dev error page embeds the thrown error, its stack, and build/resolve errors as JSON", async () => {
   using dir = tempDir("serve-dev-error-page", {
     "server.ts": `

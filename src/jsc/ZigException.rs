@@ -3,7 +3,9 @@ use core::ptr;
 
 use crate::exception_list;
 use bun_core::{String, StringOrView};
+use bun_ptr::CellExt as _;
 
+use crate::virtual_machine::ExceptionList;
 use crate::zig_stack_trace::{FRAME_COUNT, SourceLines};
 use crate::{JSErrorCode, JSGlobalObject, JSRuntimeType, JSValue, ZigStackFrame, ZigStackTrace};
 
@@ -51,11 +53,7 @@ impl ZigException<'_> {
         ZigException__collectSourceLines(value, global, self);
     }
 
-    pub(crate) fn add_to_error_list(
-        &mut self,
-        error_list: &mut Vec<exception_list::JsException>,
-        root_path: &[u8],
-    ) {
+    pub(crate) fn add_to_error_list(&mut self, error_list: &ExceptionList, root_path: &[u8]) {
         let name = self.name.to_utf8();
         let message = self.message.to_utf8();
 
@@ -63,13 +61,14 @@ impl ZigException<'_> {
             return;
         }
 
-        error_list.push(exception_list::JsException {
+        let exception = exception_list::JsException {
             name: Box::from(name.slice()),
             message: Box::from(message.slice()),
             runtime_type: self.runtime_type,
             code: self.r#type,
             stack: self.stack.snapshot(root_path),
-        });
+        };
+        error_list.with_taken(|list| list.push(exception));
     }
 }
 

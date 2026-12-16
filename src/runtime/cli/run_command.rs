@@ -1300,11 +1300,10 @@ impl Run<'_> {
     /// default error printer.
     fn on_unhandled_rejection_before_close(
         this: &VirtualMachine,
-        _global: &JSGlobalObject,
+        global: &JSGlobalObject,
         value: JSValue,
-        exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
     ) {
-        this.run_error_handler(value, exception_list);
+        VirtualMachine::default_on_unhandled_rejection(this, global, value);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
     }
 

@@ -1,6 +1,7 @@
 use core::cell::Cell;
 use core::ffi::{c_uint, c_void};
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use bun_collections::HiveSlot;
 use bun_core::String as BunString;
@@ -290,16 +291,11 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
 /// Worker prints it like the main thread does. Its own handler ends the Worker.
-fn report_unhandled_error(
-    vm: &jsc::VirtualMachine,
-    global: &JSGlobalObject,
-    value: JSValue,
-    exception_list: Option<&mut jsc::ExceptionList>,
-) {
+fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
     if vm.worker_ref().is_some() {
-        jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value, exception_list);
+        jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
-        (vm.on_unhandled_rejection.get())(vm, global, value, exception_list);
+        (vm.on_unhandled_rejection.get())(vm, global, value);
     }
 }
 
@@ -872,7 +868,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             unhandled = err;
         }
         let vm = global.bun_vm();
-        report_unhandled_error(vm, global, unhandled, None);
+        report_unhandled_error(vm, global, unhandled);
     }
 
     pub(crate) fn on_reject(
@@ -2665,15 +2661,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return false;
         }
 
-        let mut exception_list: jsc::ExceptionList = Vec::new();
-        server
-            .vm()
-            .run_error_handler(err, Some(&mut exception_list));
+        let exception_list = jsc::ExceptionList::default();
+        server.vm().run_error_handler(err, Some(&exception_list));
 
         let bb = DevErrorPage {
             message: b"Stream error during server-side rendering",
             cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
-            exceptions: &exception_list,
+            exceptions: &exception_list.into_inner(),
             msgs: &[],
         }
         .render();
@@ -3248,8 +3242,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
         if server.development.is_development() {
-            let mut exception_list: jsc::ExceptionList = Vec::new();
-            report_unhandled_error(vm, global_this, value, Some(&mut exception_list));
+            let exception_list = Rc::new(jsc::ExceptionList::default());
+            let prev_exception_list = vm
+                .on_unhandled_rejection_exception_list
+                .replace(Some(Rc::clone(&exception_list)));
+            report_unhandled_error(vm, global_this, value);
+            vm.on_unhandled_rejection_exception_list
+                .set(prev_exception_list);
 
             let log = vm.log;
             bun_core::pretty_errorln!(
@@ -3258,11 +3257,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 self.ensure_pathname()
             );
             let msg = format!("{:?} - {} failed", self.method, self.ensure_pathname());
-            self.render_default_error(log, &exception_list, msg.as_bytes());
+            self.render_default_error(log, &exception_list.take(), msg.as_bytes());
             log.reset();
             return;
         }
-        report_unhandled_error(vm, global_this, value, None);
+        report_unhandled_error(vm, global_this, value);
         self.render_production_error(status);
         vm.log.reset();
     }

@@ -1076,7 +1076,6 @@ fn on_unhandled_rejection(
     vm: &VirtualMachine,
     _: &JSGlobalObject,
     error_instance_or_exception: JSValue,
-    _: Option<&mut crate::virtual_machine::ExceptionList>,
 ) {
     // Prevent recursion
     vm.on_unhandled_rejection

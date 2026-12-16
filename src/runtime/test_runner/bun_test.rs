@@ -1550,7 +1550,7 @@ pub(crate) fn print_error(
     vm: &VirtualMachine,
     global_this: &JSGlobalObject,
     error: JSValue,
-    exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
+    exception_list: Option<&bun_jsc::virtual_machine::ExceptionList>,
 ) {
     vm.run_error_handler(error, exception_list);
     // `BunTest::run` and `run_test_callback` clear termination exceptions.

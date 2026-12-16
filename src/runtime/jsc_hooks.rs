@@ -918,7 +918,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
 fn print_exception(
     vm_ref: &VirtualMachine,
     value: JSValue,
-    exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
+    exception_list: Option<&bun_jsc::virtual_machine::ExceptionList>,
 ) {
     // The print half of `runErrorHandler`
     // (the `had_errors` save/restore lives in the low-tier caller). Route via

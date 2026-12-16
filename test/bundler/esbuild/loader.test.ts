@@ -1070,6 +1070,16 @@ describe("bundler", () => {
     assetNaming: "[name]-[hash]",
     run: { stdout: "false true" },
   });
+  itBundled("loader/ExtensionlessRequireWithoutTheWordExports", {
+    files: {
+      "/entry.js": `console.log(require("pkg/this").a, require("pkg/eval").a, require("pkg/escape").a)`,
+      "/node_modules/pkg/this": `(function (g) { g.a = 1 })(this)`,
+      "/node_modules/pkg/eval": `eval("exp" + "orts.a = 2")`,
+      "/node_modules/pkg/escape": Buffer.from("\\u0065xports.a = 3"),
+    },
+    outdir: "/out",
+    run: { stdout: "1 2 3" },
+  });
   itBundled("loader/ExtensionlessRequireOfAsset", {
     files: {
       "/entry.js": `console.log(require("./CNAME"), require("tool-linux-x64/bin/tool"))`,

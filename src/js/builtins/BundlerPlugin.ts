@@ -395,7 +395,7 @@ export function runSetupFunction(
     $putInternalField($asyncContext, 0, prev);
 
     if (!promise || $peekPromiseStatus(promise) === 1) return;
-    promise.then(undefined, e => {
+    promise.$then(undefined, e => {
       pendingRequests[graph].$delete(id);
       self.addError(id, e);
     });

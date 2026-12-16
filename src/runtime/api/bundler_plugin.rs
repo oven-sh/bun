@@ -214,6 +214,7 @@ pub(crate) const BAKE_BUILD_ID: u32 = 0;
 
 pub(crate) fn next_build_id() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(BAKE_BUILD_ID + 1);
+    // Relaxed: an id only has to be unique, and publishes no other memory.
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 

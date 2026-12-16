@@ -97,7 +97,9 @@ fn is_javascript_module(path: &[u8]) -> bool {
         return false;
     }
     let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).unwrap_or_default();
-    if !strings::contains(&contents, b"export") && !strings::contains(&contents, b"module") {
+    // Saves parsing a big data file. A top-level `this` and a direct `eval` use `exports` too.
+    let signs: [&[u8]; 5] = [b"export", b"module", b"this", b"eval", b"\\u"];
+    if !signs.iter().any(|sign| strings::contains(&contents, sign)) {
         return false;
     }
     let source = bun_ast::Source::init_path_string(path, &contents[..]);

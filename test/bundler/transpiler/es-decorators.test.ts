@@ -128,6 +128,21 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
+    test.concurrent.each(["@dec export default", "@dec export default abstract", "export default @dec abstract"])(
+      "%s class is not named after its file",
+      async head => {
+        using dir = tempDir("es-dec", {
+          "tsconfig.json": "{}",
+          "test.ts": `
+            const test_default = 1;
+            const dec = (cls: unknown, ctx: ClassDecoratorContext) => console.log(ctx.name, test_default);
+            ${head} class {}
+          `,
+        });
+        expect(await runIn(String(dir), ["test.ts"])).toMatchObject({ stdout: "default 1\n", exitCode: 0 });
+      },
+    );
+
     test("class decorator can replace class", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(cls, ctx) {

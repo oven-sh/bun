@@ -254,6 +254,26 @@ describe("css tests", () => {
     minify_test("a{color:rgb(calc(100% / 3) 0% 0%)}", "a{color:#500}");
   });
 
+  describe("calc stays as written if folding it may overflow", () => {
+    for (const source of [
+      "1% + 1px + 0*(1e38*1e7% - 1px)",
+      "1% + 1px + (1e18% + 1px)*1e18*1e18*0",
+      "1px + 1e18px*1e30*0",
+      "3e9%*1e30/(123456*1e30)",
+      "1e18%/3*7e18/7e18",
+      "1em + 1px - (1e38in + 1%)",
+      "abs(0% + 1e38in)*0",
+      "(abs(1%) + abs(2%))*1e18*1e18*1e18",
+      "abs(1%)/1e18/1e18/1e18",
+      "0em/1e-40 + 0px/(1.0000001 - 1)",
+      "1e-44%*infinity/1e-40",
+    ]) {
+      minify_test(`a{left:calc(${source})}`, `a{left:calc(${source})}`);
+    }
+    minify_test("a{width:calc(1e30px*1e30);height:calc(2*1.0px)}", "a{width:calc(1e30px*1e30);height:2px}");
+    minify_test("@media (width:calc(1px/1e-40)){a{top:1.0px}}", "@media (width:3.40282e38px){a{top:1px}}");
+  });
+
   describe("calc has one term for each unit", () => {
     for (const [source, expected] of [
       ["(1px + 2%) + (3px + 4%)", "calc(4px + 6%)"],

@@ -226,6 +226,11 @@ fn prints_rounded(value: f64) -> bool {
     (digits - digits.round()).abs() > digits * 2.0 * f64::from(f32::EPSILON)
 }
 
+/// The product or quotient of two numbers that are not extreme fits an `f32`.
+fn is_extreme(value: f32) -> bool {
+    value.is_finite() && value != 0.0 && !(value * value).is_normal()
+}
+
 impl<V: Clone> Clone for Calc<V> {
     fn clone(&self) -> Self {
         self.deep_clone()
@@ -317,6 +322,20 @@ impl<V: CalcValue> Calc<V> {
             Calc::Value(value) => Some(V::clone(value)),
             Calc::Quotient { dividend, divisor } => Some(V::clone(dividend).mul_f32(1.0 / divisor)),
             _ => None,
+        }
+    }
+
+    fn has_extreme_number(&self) -> bool {
+        let is_extreme_value = |v: &V| v.try_op_to(v, (), |(), n, _| is_extreme(n)) == Some(true);
+        match self {
+            _ if !V::CAN_HOLD_CALC => false,
+            Calc::Number(number) | Calc::Product { number, .. } => is_extreme(*number),
+            Calc::Value(value) => is_extreme_value(value),
+            Calc::Quotient { dividend, divisor } => {
+                is_extreme_value(dividend) || is_extreme(*divisor)
+            }
+            Calc::Sum(sum) => (sum.values.iter()).any(|&i| sum.terms[i].has_extreme_number()),
+            Calc::Function(_) => false,
         }
     }
 
@@ -677,6 +696,7 @@ impl<V: CalcValue> Calc<V> {
         // A sum can have any number of functions, so they are multiplied once.
         let mut factor = 1.0;
         loop {
+            input.input.has_extreme_calc |= node.has_extreme_number() || is_extreme(factor);
             let start = input.state();
             let tok = match input.next() {
                 Ok(vv) => vv,
@@ -689,6 +709,7 @@ impl<V: CalcValue> Calc<V> {
             if matches!(tok, css::Token::Delim(c) if *c == b'*' as u32) {
                 // At least one of the operands must be a number.
                 let rhs = Self::parse_value(input, parse_ident)?;
+                input.input.has_extreme_calc |= rhs.has_extreme_number();
                 if let (Calc::Sum(sum), &Calc::Number(n)) = (&mut node, &rhs) {
                     sum.map_values(Self::mul_f32, n);
                     factor *= n;
@@ -702,8 +723,9 @@ impl<V: CalcValue> Calc<V> {
                 }
             } else if matches!(tok, css::Token::Delim(c) if *c == b'/' as u32) {
                 let rhs = Self::parse_value(input, parse_ident)?;
+                input.input.has_extreme_calc |= rhs.has_extreme_number();
                 if let Calc::Number(val) = rhs {
-                    if !(1.0 / val).is_infinite() {
+                    if val != 0.0 {
                         if let Calc::Sum(sum) = &mut node {
                             sum.map_values(Self::div_f32, val);
                             factor *= 1.0 / val;

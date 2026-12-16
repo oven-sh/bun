@@ -3571,7 +3571,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         let digits = &digits[digits.iter().take_while(|b| **b == b'0').count()..];
         let integer_digits = digits.iter().take_while(|b| b.is_ascii_digit()).count();
         let is_long = integer_digits > 6 || (integer_digits == 6 && digits.get(6) == Some(&b'.'));
-        (is_long || touches_a_number).then_some(text)
+        (is_long || touches_a_number || self.input.has_extreme_calc).then_some(text)
     }
 
     fn parse_empty(_: &mut Parser<'_, 'bump>) -> CssResult<'bump, ()> {
@@ -3835,6 +3835,8 @@ pub struct ParserInput<'bump> {
     token_list_parse_failures: u64,
     /// See `StylesheetExtra::may_revert_rule`.
     may_revert_rule: bool,
+    /// A `calc()` in this property may not fit an `f32` when it is folded. Browsers use an `f64`, so it stays as written.
+    pub(crate) has_extreme_calc: bool,
 }
 
 /// See `ParserInput::unclosed_block_at_eof`.
@@ -3860,6 +3862,7 @@ impl<'bump> ParserInput<'bump> {
             math_fn_parse_failures: 0,
             token_list_parse_failures: 0,
             may_revert_rule: false,
+            has_extreme_calc: false,
         }
     }
 }

@@ -22,10 +22,15 @@ lock-methods = ["threading::Mutex::lock"]
 unlock-methods = ["threading::Mutex::unlock"]
 # Nothing outside this repo links these crates.
 closed-workspace = true
+# Release builds embed the zstd twin of what it is given.
+compressing-macros = ["embed_compressed"]
 # Hold a value the way `Cell` does.
-cell-types = ["JsCell", "RacyCell"]
+cell-types = ["JsCell", "RacyCell", "AtomicCell"]
 # Stores each field in an array of its own.
 column-types = ["MultiArrayList"]
+# `bun bake` and macros have VMs of their own, and a file that calls a macro is not cached.
+# The AOT tests hand objects from one file to the next through `Bun.s3`.
+fields-left-out-on-purpose = ["VirtualMachine::bake_*", "VirtualMachine::macros", "Features::no_macros", "RareData::s3_default_client"]
 # Empty without debug assertions.
 debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*", "DebugOnlyDisabler::*"]
 # Compute a result from the bytes that they are given, and nothing else.
@@ -147,6 +152,9 @@ foreign-callback-runners = [
     "Bun__AOT__compile", "uws_res_cork", "uws_h2_res_cork", "uws_h3_res_cork", "sk_pop_free_ex",
     "EnumResource*", "InitOnceExecuteOnce", "CopyFileExW",
 ]
+# The integer readers and writers of the on-disk formats.
+encoders = ["write_int_le"]
+decoders = ["read_int_le"]
 # Lints this repo has decided not to act on. Everything else in the pack is
 # on; add a lint here only with a reason.
 disabled = [
@@ -180,3 +188,9 @@ to = ["us_dispatch_handshake", "us_dispatch_close"]
 [[mordant.foreign-calls]]
 from = ["us_ssl_flush_pending_events"]
 to = ["us_dispatch_tls_event"]
+
+# The next test file gets a new realm, so no handle to the old one may stay.
+[[mordant.full-resets]]
+by = ["VirtualMachine::swap_global_for_test_isolation"]
+of = ["VirtualMachine", "RareData"]
+holding = ["strong::Strong", "strong::Optional"]

@@ -5,16 +5,25 @@ mod bool_tags_result;
 mod bools;
 mod closed_sets;
 mod const_param_copies_code;
+mod dead;
 mod derived_constant;
 mod duplicate_body;
 mod enum_collapsed_to_bool;
 mod error_never_returned;
+mod forgotten_field;
 mod found_then_looked_up;
 mod generic_body_not_generic;
 mod impossible_state;
+mod never_read;
+mod never_set;
 mod null_means_absent;
+mod one_sided_call;
 mod option_bool_as_enum;
+mod repeated_condition;
+mod siblings;
 mod tested_then_unwrapped;
+mod unhandled_variant;
+mod variant_never_arrives;
 
 use crate::bools::names::Pair;
 use crate::calls::{Foreign, ForeignCall};
@@ -65,6 +74,14 @@ config! {
     reimplemented_helper_min_statements: Option<usize>,
     /// The bytes of source that copies have to add for `duplicate_body` to report them.
     duplicate_body_min_bytes: Option<usize>,
+    /// Functions that make a long-lived value fit for its next use.
+    full_resets: Vec<forgotten_field::FullReset>,
+    /// Fields, as `Type::field`, that `forgotten_field` does not ask for.
+    fields_left_out_on_purpose: Patterns,
+    /// Functions that write their last argument down, for a decoder to read it back.
+    encoders: Patterns,
+    /// Functions that return, in a `Result`, what an encoder wrote.
+    decoders: Patterns,
 }
 
 impl Config {
@@ -89,17 +106,24 @@ pub const LINTS: &[Lint] = &[
     enum_collapsed_to_bool::LINT,
     error_never_returned::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    forgotten_field::LINT,
     found_then_looked_up::LINT,
     generic_body_not_generic::LINT,
+    never_read::LINT,
+    never_set::LINT,
     null_means_absent::LINT,
     closed_sets::NUMBER_AS_ENUM,
+    one_sided_call::LINT,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
     duplicate_body::REIMPLEMENTED_HELPER,
+    repeated_condition::LINT,
     closed_sets::STRINGLY_STATE,
     tested_then_unwrapped::ASSERTED,
     tested_then_unwrapped::INDEXED,
     tested_then_unwrapped::LINT,
+    unhandled_variant::LINT,
+    variant_never_arrives::LINT,
 ];
 
 /// The analyses that report for a lint that is on.
@@ -177,5 +201,7 @@ pub(crate) fn passes<'a>(
         tested_then_unwrapped::LINTS,
         Box::<tested_then_unwrapped::TestedThenUnwrapped>::default(),
     );
+    add(&siblings::LINTS, Box::new(siblings::Siblings::new(config)));
+    add(&dead::LINTS, Box::new(dead::Dead::new(config)));
     passes
 }

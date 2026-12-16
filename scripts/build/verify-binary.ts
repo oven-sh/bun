@@ -25,8 +25,9 @@
  * that failed; exit 1 if any did.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./binary-expectations.ts";
 import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
@@ -735,23 +736,45 @@ export function arm64PointerLoads(image: Buffer): { pointerLoads: number; fromCo
 /** Windows' command line tops out at 32K characters; keep each nm invocation well inside it. */
 const NM_ARGV_BUDGET = 16_000;
 
-/** Run `tool args... <inputs>` over all inputs, chunked to stay under the argv limit. */
-function* chunkedRun(tool: string, args: string[], inputs: string[]): Generator<{ stdout: string; stderr: string }> {
+/** A chunk also ends at this many bytes of inputs, so that the large archives do not all go to one process. */
+const NM_BYTES_BUDGET = 64 << 20;
+
+/** Run `tool args... <inputs>` over all inputs, in chunks that stay under the argv limit, several at a time. */
+async function* chunkedRun(
+  tool: string,
+  args: string[],
+  inputs: string[],
+): AsyncGenerator<{ stdout: string; stderr: string }> {
+  const running: Promise<{ stdout: string; stderr: string }>[] = [];
   for (let start = 0; start < inputs.length;) {
     let end = start;
     let length = 0;
+    let bytes = 0;
     do {
       length += inputs[end]!.length + 1;
+      bytes += statSync(inputs[end]!, { throwIfNoEntry: false })?.size ?? 0;
       end++;
-    } while (end < inputs.length && length + inputs[end]!.length < NM_ARGV_BUDGET);
-    const r = spawnSync(tool, [...args, ...inputs.slice(start, end)], { encoding: "utf8", maxBuffer: 1 << 30 });
-    if (r.error) throw new BuildError(`duplicates: failed to run ${tool}`, { cause: r.error });
-    if (r.signal) throw new BuildError(`duplicates: ${tool} died with ${r.signal}\n${r.stderr}`);
-    // A non-zero exit means some input could not be read; the caller turns
-    // the stderr lines into per-file diagnostics rather than dropping them.
-    yield { stdout: r.stdout, stderr: r.status === 0 ? "" : r.stderr || `${tool} exited ${r.status}` };
+    } while (end < inputs.length && length + inputs[end]!.length < NM_ARGV_BUDGET && bytes < NM_BYTES_BUDGET);
+    const chunk = runChunk(tool, [...args, ...inputs.slice(start, end)]);
+    chunk.catch(() => {}); // reported when its turn comes
+    running.push(chunk);
+    if (running.length >= Math.min(availableParallelism(), 8)) yield await running.shift()!;
     start = end;
   }
+  for (const chunk of running) yield await chunk;
+}
+
+function runChunk(tool: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(tool, args, { encoding: "utf8", maxBuffer: 1 << 30 }, (error, stdout, stderr) => {
+      if (error?.signal) return reject(new BuildError(`duplicates: ${tool} died with ${error.signal}\n${stderr}`));
+      if (typeof error?.code === "string")
+        return reject(new BuildError(`duplicates: failed to run ${tool}`, { cause: error }));
+      // A non-zero exit means some input could not be read; the caller turns
+      // the stderr lines into per-file diagnostics rather than dropping them.
+      resolve({ stdout, stderr: error === null ? "" : stderr || `${tool} exited ${error.code}` });
+    });
+  });
 }
 
 /** `llvm-nm: error: <file>: <why>` lines → readable one-liners. */
@@ -839,7 +862,12 @@ export function weakReferencesToVariables(outputs: string[]): string[] {
     .map(([, obj, name]) => `${name} in ${obj}`);
 }
 
-function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windowsArch: string | undefined): number {
+async function verifyDuplicates(
+  nm: string,
+  rspfile: string,
+  reportPath: string,
+  windowsArch: string | undefined,
+): Promise<number> {
   const windowsArm64 = windowsArch === "aarch64";
   // .res (compiled Windows resources) is a link input with no symbols and
   // no object format nm reads; everything else on the line must scan.
@@ -865,9 +893,9 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
   // objects ignore it and print the BSD form, whose type letter (W/V/C)
   // carries the same bit.
   const outputs: string[] = [];
-  for (const { stdout: out, stderr } of chunkedRun(
+  for await (const { stdout: out, stderr } of chunkedRun(
     nm,
-    ["-A", "-S", "-m", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
+    ["-A", "-S", "-m", "--no-sort", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
     coff?.others ?? inputs,
   )) {
     if (windowsArm64) outputs.push(out);
@@ -944,15 +972,15 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
  * build and for ASan and debug builds in CI (see binaryChecksWarnOnly there);
  * release builds in CI fail on a finding.
  */
-function main(argv: string[]): number {
+async function main(argv: string[]): Promise<number> {
   if (argv[0] !== "--warn-only") return scan(argv);
-  const status = scan(argv.slice(1));
+  const status = await scan(argv.slice(1));
   if (status !== 1) return status;
   console.log("warning: findings above do not fail this build (local, ASan or debug); they fail release builds in CI.");
   return 0;
 }
 
-function scan(argv: string[]): number {
+function scan(argv: string[]): number | Promise<number> {
   const [mode, ...args] = argv;
   if (mode === "binary") {
     const [specPath] = args;
@@ -1010,7 +1038,7 @@ function scan(argv: string[]): number {
 
 if (import.meta.main ?? process.argv[1] === import.meta.filename) {
   try {
-    process.exit(main(process.argv.slice(2)));
+    process.exit(await main(process.argv.slice(2)));
   } catch (err) {
     console.error(err instanceof BuildError ? err.format() : err);
     // A scan that could not run is a finding like any other.

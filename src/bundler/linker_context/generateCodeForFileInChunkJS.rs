@@ -521,24 +521,23 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
+                let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
                 // wrapper's own `arguments` object (Node and esbuild both allow it).
-                let func = G::Fn {
-                    args: bun_ast::StoreSlice::new(args.into_bump_slice()),
-                    body: G::FnBody {
-                        stmts: bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice()),
-                        loc: bun_ast::Loc::EMPTY,
+                let cjs_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
+                    E::Function {
+                        func: G::Fn {
+                            args: bun_ast::StoreSlice::new(args.into_bump_slice()),
+                            body: G::FnBody {
+                                stmts: body_stmts,
+                                loc: bun_ast::Loc::EMPTY,
+                            },
+                            ..Default::default()
+                        },
                     },
-                    ..Default::default()
-                };
-                let cjs_args = bun_ast::ExprNodeList::from_slice(&[if c.options.profiler_names {
-                    // "__commonJS({ 'file.js'(exports, module) { ... } })"
-                    method_named_after_file(c.options.code_path(&source_ref.path), &func)
-                } else {
-                    // "__commonJS(function (exports, module) { ... })"
-                    Expr::init(E::Function { func }, bun_ast::Loc::EMPTY)
-                }]);
+                    bun_ast::Loc::EMPTY,
+                )]);
 
                 let commonjs_wrapper_definition = Expr::init(
                     E::Call {
@@ -777,32 +776,18 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     // is sometimes not generated.
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
-                    let body = G::FnBody {
-                        stmts: inner_stmts,
-                        loc: bun_ast::Loc::EMPTY,
-                    };
-                    let closure = if c.options.profiler_names {
-                        // "__esm({ 'file.js'() { ... } })"
-                        let mut func = G::Fn {
-                            body,
-                            ..Default::default()
-                        };
-                        if is_async {
-                            func.flags.insert(G::FnFlags::IsAsync);
-                        }
-                        method_named_after_file(c.options.code_path(&source_ref.path), &func)
-                    } else {
-                        // "__esm(() => { ... })"
-                        Expr::init(
-                            E::Arrow {
-                                is_async,
-                                body,
-                                ..Default::default()
+                    // "__esm(() => { ... })"
+                    let esm_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
+                        E::Arrow {
+                            is_async,
+                            body: G::FnBody {
+                                stmts: inner_stmts,
+                                loc: bun_ast::Loc::EMPTY,
                             },
-                            bun_ast::Loc::EMPTY,
-                        )
-                    };
-                    let esm_args = bun_ast::ExprNodeList::from_slice(&[closure]);
+                            ..Default::default()
+                        },
+                        bun_ast::Loc::EMPTY,
+                    )]);
 
                     // "var init_foo = __esm(...);"
                     let value = Expr::init(
@@ -915,26 +900,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         part_range.source_index,
         source_ref,
         module_info,
-    )
-}
-
-/// "{ 'file.js'() { ... } }"
-fn method_named_after_file(path: &[u8], func: &G::Fn) -> Expr {
-    let loc = bun_ast::Loc::EMPTY;
-    let method = G::Property {
-        key: Some(Expr::init(E::String::init(path), loc)),
-        value: Some(Expr::init(E::Function { func: *func }, loc)),
-        flags: bun_ast::Flags::Property::IsMethod.into(),
-        ..Default::default()
-    };
-    Expr::init(
-        E::Object {
-            properties: bun_alloc::AstAlloc::vec_from_iter([method]),
-            // Saves a level of indentation on each line of the file
-            is_single_line: true,
-            ..Default::default()
-        },
-        loc,
     )
 }
 

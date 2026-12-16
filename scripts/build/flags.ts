@@ -1504,7 +1504,6 @@ export const linkerFlags: Flag[] = [
       // and we wrap symbols for portability down to 2.17. With -no-pie
       // there are <500 R_*_RELATIVE entries anyway — not worth the compat
       // break.)
-      "-Wl,-O2",
       "-Wl,-z,combreloc",
       // NOTE: --sort-section=name was here historically; lld ignores it
       // for the default `.text` rule. We also deliberately do NOT pass
@@ -1518,6 +1517,11 @@ export const linkerFlags: Flag[] = [
     ],
     when: c => c.linux,
     desc: "Linux linker tuning: lazy binding, large stack",
+  },
+  {
+    flag: "-Wl,-O2",
+    when: c => (c.linux || c.freebsd) && c.release,
+    desc: "Merge the tails of strings (on one thread: a second of a debug link, for 0.3% of its size)",
   },
   {
     flag: "-Wl,-z,pack-relative-relocs",
@@ -1675,7 +1679,6 @@ export const linkerFlags: Flag[] = [
   },
   {
     flag: [
-      "-Wl,-O2",
       "-Wl,--as-needed",
       "-Wl,-z,stack-size=12800000",
       "-Wl,-z,lazy",

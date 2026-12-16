@@ -414,10 +414,8 @@ fn read_yarnrc_file(
         out.registry = registry_of(&root);
     }
     for (scope, value) in props(&root.get(b"npmScopes").unwrap_or_default()) {
-        if let (Some(scope), Some(url)) = (as_str(scope), registry_of(value))
-            && !out.scope_registries.contains(scope)
-        {
-            out.scope_registries.put(scope, url);
+        if let (Some(scope), Some(url)) = (as_str(scope), registry_of(value)) {
+            out.scope_registries.entry_ref(scope).or_insert(url);
         }
     }
     Ok(())

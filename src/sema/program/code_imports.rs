@@ -573,10 +573,23 @@ fn resolve_file_loaded_another_way<'r>(
     specifier: &[u8],
     resolution: CodeResolution<'r>,
 ) -> CodeResolution<'r> {
-    let is_outside = matches!(resolution, CodeResolution::External { .. });
-    let Some(type_attribute) = loader_attribute(hir, site).filter(|_| is_outside) else {
+    let Some(type_attribute) = loader_attribute(hir, site) else {
         return resolution;
     };
+    let is_import_call = matches!(site.kind, ImportSiteKind::ImportCall(_));
+    if is_import_call && (context.host).leaves_type_to_run_time(context.atoms.bytes(type_attribute))
+    {
+        return match resolution {
+            CodeResolution::File(file) => CodeResolution::External {
+                specifier: file.path,
+                kind: ExternalKind::HostValue,
+            },
+            other => other,
+        };
+    }
+    if !matches!(resolution, CodeResolution::External { .. }) {
+        return resolution;
+    }
     let kind = (CodeImportKind::from_site(site.kind), CodeImportForm::Macro);
     let path = match resolve_specifier(context, key, specifier, kind) {
         CodeResolution::External {

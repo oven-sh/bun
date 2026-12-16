@@ -104,13 +104,17 @@ use crate::statistics::{Stage, StepClock};
 const BUNDLE_MODULE: &[u8] = b"bun:bundle";
 const EMPTY_MODULE: &[u8] = b"export {};";
 const JSON_PARSE_ERROR: &[u8] = b"JSON Parse error: Unable to parse JSON string";
-const PAGE_NOT_NAMED_AS_ONE: &[u8] =
-    b"bun test --aot imports an HTML page only from a file that is named as one, like page.html";
+const PAGE_NOT_NAMED_AS_ONE: &[u8] = b"export default undefined;\n\
+    throw new Error(\"bun test --aot imports an HTML page only from a file that is named as one, like page.html\");\n";
 const EXTENSIONS_OF_ENTRY_POINT_SOURCES: [&[u8]; 7] =
     [b"ts", b"tsx", b"jsx", b"mjs", b"mts", b"cjs", b"cts"];
 
 fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Vec<u8>> {
-    let first = syntax_errors_of(hir).next()?;
+    let types_in_javascript = || {
+        let mut diagnostics = hir.diagnostics.iter();
+        diagnostics.find(|it| it.kind == hir::DiagnosticKind::Js)
+    };
+    let first = syntax_errors_of(hir).next().or_else(types_in_javascript)?;
     let mut sentence = Vec::new();
     if let Some((_, template)) = bun_sema::messages::message(first.code) {
         bun_sema::messages::format(&mut sentence, template, &first.args);
@@ -414,6 +418,20 @@ impl<'a> LoadHost<'a> {
         self.has_found_entry_points
             .store(!paths.is_empty(), Ordering::Relaxed);
         *self.found_entry_point_paths.lock() = paths;
+    }
+
+    /// The folder of the installed package that `file` lies in.
+    pub(crate) fn package_folder_of(&self, file: &[u8]) -> Option<Vec<u8>> {
+        let folder = self.input.provider.find_package_folder(to_native(file));
+        folder.map(|it| from_native(&it))
+    }
+
+    pub(crate) fn addons_of_package(&self, folder: &[u8]) -> Vec<Vec<u8>> {
+        let addons = self
+            .input
+            .provider
+            .list_addons_of_package(to_native(folder));
+        addons.iter().map(|it| from_native(it)).collect()
     }
 
     pub(crate) fn note_files_of_packages_that_worker_may_start(&self, files: &[Vec<u8>]) {
@@ -1491,6 +1509,13 @@ impl CodeHost for LoadHost<'_> {
         aot.runs_tests && !aot.checks_only && self.default_loader(path) == Loader::Html
     }
 
+    fn leaves_type_to_run_time(&self, type_attribute: &[u8]) -> bool {
+        let aot = &self.input.options.aot;
+        aot.runs_tests
+            && !aot.checks_only
+            && Loader::from_string(type_attribute) == Some(Loader::Html)
+    }
+
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         crate::modules::names_file_with_side_effects(directory, entry, path)
     }
@@ -2036,9 +2061,7 @@ impl CodeHost for LoadHost<'_> {
                     && load.runs_tests()
                     && self.default_loader(path) != Loader::Html;
                 let failure = source.parse_failure.take();
-                let failure = failure
-                    .or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
-                if let Some(failure) = failure {
+                if failure.is_some() || is_page_named_otherwise {
                     let options = CompileParseOptions {
                         path,
                         script_kind: Some(ScriptKind::Js),
@@ -2048,12 +2071,16 @@ impl CodeHost for LoadHost<'_> {
                         accepts_legacy_octal: false,
                         ignores_pure_comments: false,
                     };
+                    let stand_in = match failure {
+                        Some(_) => EMPTY_MODULE,
+                        None => PAGE_NOT_NAMED_AS_ONE,
+                    };
                     return ParsedCode {
-                        hir: parse_for_compile(arena, &options, EMPTY_MODULE, atoms),
+                        hir: parse_for_compile(arena, &options, stand_in, atoms),
                         host_values: &[],
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
-                            parse_failure: Some(failure),
+                            parse_failure: failure,
                             is_language_assumed: is_page_named_otherwise,
                             refused_at: (source.refused_at.take())
                                 .filter(|_| is_read_by_nobody_later),

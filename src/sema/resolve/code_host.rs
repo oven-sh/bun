@@ -58,6 +58,11 @@ pub trait CodeHost: Host {
         false
     }
 
+    /// As `leaves_to_run_time()`, for a file that an `import()` names with this `type`.
+    fn leaves_type_to_run_time(&self, _type_attribute: &[u8]) -> bool {
+        false
+    }
+
     /// True if `entry`, from the "sideEffects" list of the manifest in `directory`, names `path`.
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         join_unrooted(directory, &normalize_slashes(entry)) == path

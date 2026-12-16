@@ -16,6 +16,34 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/native-files-of-packages.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/import-phases-in-a-trimmed-executable.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-is-commonjs-by-module-require.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-package-that-is-installed-while-the-program-runs.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/javascript-of-a-package-may-store-into-a-constant.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/module-type-by-extension.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
     "asan": 240000
@@ -1387,6 +1415,10 @@
   "aot/a-package-patches-fetch-and-the-timers-through-a-helper.test.ts": {
     "default": 530,
     "asan": 1500
+  },
+  "aot/a-package-that-is-not-installed-is-asked-for-in-a-loop.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "aot/a-package-that-asks-whether-jest-is-there-opens-no-export.test.ts": {
     "default": 2000,

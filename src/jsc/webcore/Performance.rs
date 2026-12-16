@@ -24,7 +24,7 @@ use crate::generated_bindgen::performance::{
 };
 use crate::virtual_machine::VirtualMachine;
 use crate::virtual_machine_exports::{read_origin_timer, read_origin_timer_start};
-use crate::{JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder};
+use crate::{JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder, Strong};
 
 struct Recorded {
     /// In [`Buffer::in_order`].
@@ -219,7 +219,8 @@ impl Performance {
         }
         if is_observed && !self.is_delivery_queued.replace(true) {
             let vm = VirtualMachine::get();
-            let task = PerformanceTask(StrongWrapper::new(this, vm.global()));
+            let stores = heap.async_local_stores().map(|it| it.to_strong(heap));
+            let task = PerformanceTask(StrongWrapper::new(this, vm.global()), stores);
             vm.event_loop()
                 .enqueue_task(Task::from_boxed(Box::new(task)));
         }
@@ -446,7 +447,8 @@ impl Performance {
 }
 
 /// Calls the observers for which there are entries.
-pub struct PerformanceTask(StrongWrapper<Performance>);
+/// With the async context of the first entry that it delivers.
+pub struct PerformanceTask(StrongWrapper<Performance>, Option<Strong>);
 
 impl BoxedTask for PerformanceTask {
     const TAG: TaskTag = task_tag::PerformanceObservers;
@@ -461,7 +463,10 @@ impl PerformanceTask {
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         JsScope::of(self.0.global(), |cx| {
             let this = JsLocal::new(&cx.heap, self.0.to_js()).as_wrapper();
-            this.map_or(Ok(()), |this| Performance::deliver(this, cx))
+            let stores = self.1.as_ref().map(|it| JsLocal::new(&cx.heap, it.get()));
+            cx.with_async_context(stores, |cx| {
+                this.map_or(Ok(()), |this| Performance::deliver(this, cx))
+            })
         })
         .map_err(|stopped| stopped.throw(global))
     }

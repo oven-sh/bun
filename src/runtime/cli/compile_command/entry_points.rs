@@ -259,20 +259,8 @@ fn read_start<'a>(path: &[u8], buffer: &'a mut [u8]) -> &'a [u8] {
 /// A command-line tool such as `node_modules/rollup/dist/bin/rollup` has no file extension.
 pub(super) fn is_script_without_extension(working_directory: &[u8], written: &[u8]) -> bool {
     let path = join(working_directory, written);
-    bun_paths::extension(&path).is_empty() && (has_script_shebang(&path) || is_named_by_bin(&path))
-}
-
-/// `#!/usr/bin/env node`, `#!/usr/local/bin/bun run`
-fn has_script_shebang(path: &[u8]) -> bool {
-    let mut buffer = [0u8; 256];
-    let start = bun_core::strings::without_utf8_bom(read_start(path, &mut buffer));
-    let Some(start) = start.strip_prefix(b"#!") else {
-        return false;
-    };
-    let line_length = bun_core::strings::index_of_char_usize(start, b'\n').unwrap_or(start.len());
-    start[..line_length]
-        .split(u8::is_ascii_whitespace)
-        .any(|word| matches!(bun_paths::basename(word), b"node" | b"nodejs" | b"bun"))
+    bun_paths::extension(&path).is_empty()
+        && (bun_bundler::loader_from_hashbang(&path).is_some() || is_named_by_bin(&path))
 }
 
 fn is_named_by_bin(path: &[u8]) -> bool {

@@ -3708,6 +3708,13 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     if loaded == Loaded::Data {
         return None;
     }
+    // A test run bundles no pages: what serves one reads it from disk, as in plain `bun test`.
+    if !DATA_ONLY
+        && loader == Loader::Html
+        && bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     // Whether an executable holds a native addon is a matter of how it is packaged, which a test run cannot know.
     if loader == Loader::Napi
         && (bun_jsc::compiled_program::lets_test_run_load_addon(global, specifier)
@@ -4444,10 +4451,27 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
     let contents = file.contents();
-    let written = write_embedded_library(contents, extname);
+    // 0600: the file persists, only the owning euid ever dlopens it, and the
+    // embedded bytes may come from a binary that is not world-readable.
+    let written = write_embedded_file(contents, extname, 0o600);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let written = written.or_else(|| copy_embedded_library_to_memory(contents));
     written
+}
+
+/// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
+pub(crate) fn write_embedded_program(path: &[u8]) -> Option<bun_paths::Path> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    if !bun_paths::is_absolute(path) {
+        return None;
+    }
+    let file = graph.find_library(path)?;
+    let extension = bun_paths::extension(path);
+    let extname = match cfg!(windows) {
+        true => extension.strip_prefix(b".").unwrap_or(extension),
+        false => b"exe",
+    };
+    write_embedded_file(file.contents(), extname, 0o700)
 }
 
 /// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
@@ -4497,7 +4521,11 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
-fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> Option<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
@@ -4538,20 +4566,18 @@ fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_pa
     let mut scratch_buf = bun_paths::path_buffer_pool::get();
     let scratch_name = Fs::FileSystem::tmpname(extname, &mut scratch_buf[..], content_hash).ok()?;
 
-    // 0600: the file persists, only the owning euid ever dlopens it, and the
-    // embedded bytes may come from a binary that is not world-readable.
-    let tmpfile = bun_sys::Tmpfile::create_with_mode(tmpdir_fd, scratch_name, 0o600).ok()?;
+    let tmpfile = bun_sys::Tmpfile::create_with_mode(tmpdir_fd, scratch_name, mode).ok()?;
     tmpfile.file.write_all(file_contents).ok()?;
 
     // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
     // the destination; fall back to the scratch file.
-    let final_name = match tmpfile.finish(canonical_name) {
+    // Closed before others find it: no process starts from a file that is open for writing.
+    let scratch = tmpfile.close();
+    let final_name = match bun_sys::renameat(tmpdir_fd, scratch_name, tmpdir_fd, canonical_name) {
         Ok(()) => canonical_name,
-        Err((_, scratch)) => {
-            scratch.keep();
-            scratch_name
-        }
+        Err(_) => scratch_name,
     };
+    scratch.keep();
     Some(in_tmpdir(final_name))
 }
 
@@ -4669,6 +4695,45 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
     match resolve_embedded_file(input_path.slice(), b"node") {
         Some(path) => bun_core::String::clone_utf8(&path),
         None => bun_core::String::DEAD,
+    }
+}
+
+/// Loads the libraries that `write_next_to_libraries` wrote beside an addon, which then finds them by name. It may look for
+/// one through a symbolic link, as in pnpm's `node_modules`, and an executable has no links. Returns whether there are any.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__loadLibrariesBesideAddon(
+    name: &bun_core::String,
+    written_path: &bun_core::String,
+) -> bool {
+    use bun_sys::{DynLib, RTLD};
+
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return false;
+    };
+    let Some(addon) = graph.find_library(name.to_utf8().slice()) else {
+        return false;
+    };
+    let written_path = written_path.to_utf8();
+    let Some(folder) = written_path.slice().strip_suffix(addon.name) else {
+        return false;
+    };
+    let mut waiting: Vec<bun_core::ZBox> = graph
+        .preserved_shared_libraries()
+        .map(|(path, _)| bun_core::ZBox::from_vec([folder, path].concat()))
+        .collect();
+    let has_libraries = !waiting.is_empty();
+    // One may need another, so as long as some load, the rest are tried again.
+    loop {
+        let count = waiting.len();
+        waiting.retain(|library| {
+            // SAFETY: the program brings its libraries, as it brings the addon that needs them.
+            let loaded = unsafe { DynLib::open_with_flags(library, RTLD::LAZY) };
+            loaded.map(DynLib::leak).is_none()
+        });
+        if waiting.is_empty() || waiting.len() == count {
+            return has_libraries;
+        }
     }
 }
 

@@ -306,6 +306,8 @@ public:
     JSC::JSObject* bunObject() const { return m_bunObject.getInitializedOnMainThread(this); }
 
     uint8_t drainMicrotasks();
+    // With no script on the stack: what AsyncLocalStorage's enterWith() left is not for the event loop's next callback.
+    void dropAsyncContextAtEventLoop();
 
     void handleRejectedPromises();
     size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }

@@ -2169,6 +2169,10 @@ net[Socket][prototype][_write] cew function
 net[Socket][prototype][_write]: function function name="_write" length=3 above=Function extensible=true
 net[Socket][prototype][_write][length] c-- number
 net[Socket][prototype][_write][name] c-- string
+net[Socket][prototype][_writeGeneric] cew function
+net[Socket][prototype][_writeGeneric]: function function name="_writeGeneric" length=4 above=Function extensible=true
+net[Socket][prototype][_writeGeneric][length] c-- number
+net[Socket][prototype][_writeGeneric][name] c-- string
 net[Socket][prototype][Symbol(kAttach)] cew function
 net[Socket][prototype][Symbol(kAttach)]: function function name="" length=1 above=Function extensible=true
 net[Socket][prototype][Symbol(kAttach)][length] c-- number

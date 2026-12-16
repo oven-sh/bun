@@ -342,6 +342,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget && name == b"require" {
                             p.ignore_usage(p.module_ref);
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
                             if used_as.is_assigned() {

@@ -607,9 +607,10 @@ export default b.declarations(
 
   extendAll(["FileSink"], "%FileSink%"),
 
+  extendAll(["WebAssembly"], "node:wasi"),
+  // The loader makes the module of a WebAssembly file as it makes that of a data file.
   extendAll(
-    ["WebAssembly"],
-    "node:wasi",
+    ["WebAssembly", "DataFileLoaders"],
     ...nativeBindings(
       "NewCppFunction",
       "BunModuleSource.cpp",
@@ -617,6 +618,7 @@ export default b.declarations(
       "jsFunctionLoadModuleSource",
     ),
   ),
+  extendAll(["DataFileLoaders"], ...nativeBindings("NewCppFunction", "BunModuleSource.cpp", "jsFunctionImportDeferredByName")),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(

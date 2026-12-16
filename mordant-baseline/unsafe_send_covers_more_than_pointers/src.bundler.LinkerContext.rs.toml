@@ -1,0 +1,2 @@
+[bun_bundler]
+"unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1

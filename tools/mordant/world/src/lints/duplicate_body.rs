@@ -47,6 +47,7 @@ struct Function {
     bytes: usize,
     /// A trait or a foreign caller asks for it.
     has_to_stay: bool,
+    is_exported: bool,
     /// By the number of the target.
     outlines: BTreeMap<usize, Outline>,
 }
@@ -107,6 +108,7 @@ impl Pass for DuplicateBody<'_> {
                 has_to_stay: func.implements.or(func.declared_by).is_some()
                     || func.symbol.is_some()
                     || info.flags.has(DefFlags::EXTERN_ABI),
+                is_exported: info.flags.has(DefFlags::EXPORTED),
                 outlines: BTreeMap::new(),
             });
             function.outlines.insert(self.seen.targets, outline);
@@ -135,7 +137,7 @@ impl Pass for DuplicateBody<'_> {
             let mut ordered = copies.clone();
             ordered.sort_by_cached_key(|it| {
                 let callers = copies.iter().filter(|other| can_call(other.1, it.1));
-                Reverse((it.1.has_to_stay, callers.count()))
+                Reverse((it.1.has_to_stay, it.1.is_exported, callers.count()))
             });
             for (n, &(at, copy)) in ordered.iter().enumerate() {
                 let replaces = |it: &&(_, &Function)| {
@@ -150,7 +152,11 @@ impl Pass for DuplicateBody<'_> {
                             copy.path, original.path
                         ),
                         notes: vec![((*original_at).clone(), "the other copy".to_string())],
-                        help: "delete this function and call the other one".to_string(),
+                        help: match copy.is_exported {
+                            true => "call the other function from this one",
+                            false => "delete this function and call the other one",
+                        }
+                        .to_string(),
                     });
                 } else if copy.bytes * 2 >= min_bytes {
                     let shapes = outlines.iter().map(|it| (it.0, it.1.shape));

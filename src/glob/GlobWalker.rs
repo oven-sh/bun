@@ -1172,7 +1172,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         // `bun_paths::fs::FileSystem` (singleton holds only the cwd string; the
         // DirEntry cache stays in `bun_resolver`).
         Self::init_with_cwd(
@@ -1211,7 +1211,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         cwd: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
@@ -1251,7 +1251,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             this.debug_pattern_components();
         }
 
-        Ok(this)
+        this
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {

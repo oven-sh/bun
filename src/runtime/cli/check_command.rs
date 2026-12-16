@@ -1048,9 +1048,9 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(mut walker) =
+    } else {
         // `scanSync`'s defaults: files only.
-        BunGlobWalker::init_with_cwd(
+        let mut walker = BunGlobWalker::init_with_cwd(
             page,
             cwd,
             walk::Options {
@@ -1058,8 +1058,7 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
                 ..Default::default()
             },
             None,
-        )
-    {
+        );
         let mut matches = walk::Iterator::new(&mut walker);
         if matches!(matches.init(), Ok(Ok(()))) {
             while let Ok(Ok(Some(path))) = matches.next() {

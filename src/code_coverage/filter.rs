@@ -167,7 +167,7 @@ impl Pattern {
 }
 
 fn find_files(folder: &[u8], glob: &[u8]) -> Vec<Box<[u8]>> {
-    let walker = BunGlobWalker::init_with_cwd(
+    let mut walker = BunGlobWalker::init_with_cwd(
         glob,
         folder,
         walk::Options {
@@ -179,9 +179,6 @@ fn find_files(folder: &[u8], glob: &[u8]) -> Vec<Box<[u8]>> {
         Some(|name| name == b"node_modules" || name == b".git"),
     );
     let mut files = Vec::new();
-    let Ok(mut walker) = walker else {
-        return files;
-    };
     let mut matches = walk::Iterator::new(&mut walker);
     if let Ok(Err(error)) = matches.init() {
         warn_about_unread(folder, &error);

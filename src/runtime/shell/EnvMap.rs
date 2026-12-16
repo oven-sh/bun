@@ -95,7 +95,7 @@ impl<'a> EnvMap<'a> {
 
     pub(crate) fn clone(&self) -> Self {
         EnvMap {
-            map: self.map.clone().expect("OOM"),
+            map: self.map.clone(),
         }
     }
 }

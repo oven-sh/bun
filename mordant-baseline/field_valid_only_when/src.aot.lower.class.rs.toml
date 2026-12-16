@@ -1,0 +1,2 @@
+[bun_aot]
+"field_valid_only_when:src/aot/lower/class.rs" = 1

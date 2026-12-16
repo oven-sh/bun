@@ -1,0 +1,2 @@
+[bun_glob]
+"tested_then_indexed:src/glob/GlobWalker.rs" = 1

@@ -1,0 +1,2 @@
+[bun_runtime]
+"bound_checked_only_in_debug:src/runtime/bake/router/pattern.rs" = 1

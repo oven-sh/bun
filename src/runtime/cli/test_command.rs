@@ -2252,7 +2252,7 @@ impl CommandLineReporter {
 fn project_for_coverage(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> bun_code_coverage::Project {
     bun_code_coverage::Project {
         root: FileSystem::get().top_level_dir(),
-        loaders: bun_core::handle_oom(vm.transpiler.get().options.loaders.clone()),
+        loaders: vm.transpiler.get().options.loaders.clone(),
         suffixes_of_test_files: &scanner::TEST_NAME_SUFFIXES,
         preloads: find_files_of_preloads(vm, preloads),
         // Other queries (a plugin's `./a.vue?x`) are user code.

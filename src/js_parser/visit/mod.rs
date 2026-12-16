@@ -83,6 +83,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
         let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
         self.fn_or_arrow_data_visit = FnOrArrowDataVisit {
+            is_generator_or_async_fn: func.flags.contains(flags::Function::IsAsync)
+                || func.flags.contains(flags::Function::IsGenerator),
             ..Default::default()
         };
         self.fn_only_data_visit = FnOnlyDataVisit {
@@ -1524,16 +1526,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // This is only done for function declarations that are not generators
                             // or async functions, since this is a backwards-compatibility hack from
                             // Annex B of the JavaScript standard.
+                            let symbol =
+                                &p.symbols[data.func.name.unwrap().ref_.inner_index() as usize];
+                            // As a variable of a generator or an async function it would replace
+                            // the arguments object before the block runs.
+                            let hides_arguments = p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                && symbol.original_name == b"arguments";
                             if !p.current_scope.kind_stops_hoisting()
-                                && p.symbols[data.func.name.unwrap().ref_.inner_index() as usize]
-                                    .kind
-                                    == SymbolKind::HoistedFunction
+                                && symbol.kind == SymbolKind::HoistedFunction
                                 && (p.is_strict_mode()
+                                    || hides_arguments
                                     || p.has_typescript_commonjs_syntax
                                     || p.will_use_renamer()
                                     || p.is_in_block_of_repl())
                             {
-                                if kind == StmtsKind::SwitchStmt {
+                                if kind == StmtsKind::SwitchStmt && !hides_arguments {
                                     function_in_switch = data.func.name;
                                     break 'list_getter &mut visited;
                                 }

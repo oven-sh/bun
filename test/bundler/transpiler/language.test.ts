@@ -60,6 +60,20 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(g());`,
     output: "1",
   },
+  "a function named arguments in a block": {
+    file: "entry.cjs",
+    code: `
+      function* a() { yield arguments.length; { function arguments() {} } }
+      async function b() { const n = arguments.length; if (n) function arguments() {} return n; }
+      async function* c() { yield arguments.length; switch (0) { case 1: function arguments() {} } }
+      const o = { *d() { yield arguments.length; { function arguments() {} } } };
+      function e() { const n = arguments.length; { function arguments() {} } return n + typeof arguments; }
+      (async () => {
+        console.log(a(1, 2).next().value, await b(1, 2), (await c(1, 2).next()).value, o.d(1, 2).next().value, e(1, 2));
+      })();`,
+    output: "2 2 2 2 2function",
+    runs: ["run"],
+  },
   "a function that gets no name": {
     code: `
       var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;

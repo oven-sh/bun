@@ -15,7 +15,9 @@ use crate::bindgen::{
 use crate::generated_bindgen::performance::{
     PerformanceEntryType as EntryType, PerformanceObserverInit, js_PerformanceObserver as js,
 };
-use crate::{BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, WeakDomContext};
+use crate::{
+    BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, Strong, WeakDomContext,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct EntryTypes(u8);
@@ -43,6 +45,8 @@ pub struct PerformanceObserver {
     context: OwnerContext,
     pub(crate) this_value: JsRef,
     queued: RefCell<Vec<Rc<PerformanceEntry>>>,
+    /// What `AsyncLocalStorage` held when the first of `queued` was made.
+    stores: RefCell<Option<Strong>>,
     observed: Cell<EntryTypes>,
     /// What [`Performance::register`] returned.
     registration: Cell<Option<u64>>,
@@ -109,12 +113,25 @@ fn read_type<'a>(
 }
 
 impl PerformanceObserver {
-    pub(super) fn queue_if_observed(&self, entry: &Rc<PerformanceEntry>) -> bool {
+    pub(super) fn queue_if_observed(
+        &self,
+        heap: &JsHeap<'_>,
+        entry: &Rc<PerformanceEntry>,
+    ) -> bool {
         let is_observed = self.observed.get().contains(entry.kind());
         if is_observed {
-            self.queued.borrow_mut().push(Rc::clone(entry));
+            let mut queued = self.queued.borrow_mut();
+            if queued.is_empty() {
+                let stores = heap.async_local_stores();
+                self.stores.replace(stores.map(|it| it.to_strong(heap)));
+            }
+            queued.push(Rc::clone(entry));
         }
         is_observed
+    }
+
+    pub(super) fn take_stores(&self) -> Option<Strong> {
+        self.stores.take()
     }
 
     pub(super) fn deliver<'a>(
@@ -164,6 +181,7 @@ impl PerformanceObserver {
             context,
             this_value: JsRef::empty(),
             queued: RefCell::default(),
+            stores: RefCell::default(),
             observed: Cell::default(),
             registration: Cell::new(None),
             observer_type: Cell::new(ObserverType::MultipleTypes),
@@ -241,6 +259,7 @@ impl PerformanceObserver {
             Performance::unregister(performance, heap, id);
         }
         self.queued.take();
+        self.stores.take();
         self.observed.take();
     }
 

@@ -24,7 +24,7 @@ use crate::generated_bindgen::performance::{
 };
 use crate::virtual_machine::VirtualMachine;
 use crate::virtual_machine_exports::{read_origin_timer, read_origin_timer_start};
-use crate::{JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder, Strong};
+use crate::{JSArray, JSGlobalObject, JsResult, MarkedList, Stopped, StringBuilder};
 
 struct Recorded {
     /// In [`Buffer::in_order`].
@@ -215,12 +215,11 @@ impl Performance {
         buffer.borrow_mut().add(Rc::clone(&entry));
         let mut is_observed = false;
         for (_, it) in self.observers.borrow().iter() {
-            is_observed |= it.observer.queue_if_observed(&entry);
+            is_observed |= it.observer.queue_if_observed(heap, &entry);
         }
         if is_observed && !self.is_delivery_queued.replace(true) {
             let vm = VirtualMachine::get();
-            let stores = heap.async_local_stores().map(|it| it.to_strong(heap));
-            let task = PerformanceTask(StrongWrapper::new(this, vm.global()), stores);
+            let task = PerformanceTask(StrongWrapper::new(this, vm.global()));
             vm.event_loop()
                 .enqueue_task(Task::from_boxed(Box::new(task)));
         }
@@ -276,7 +275,11 @@ impl Performance {
             }
             (0..)
                 .map_while(|index| observers.get(index)?.as_wrapper())
-                .try_for_each(|it| PerformanceObserver::deliver(it, cx))
+                .try_for_each(|it: observer::Object<'a>| {
+                    let stores = it.payload_guard().take_stores();
+                    let stores = stores.map(|it| JsLocal::new(&cx.heap, it.get()));
+                    cx.with_async_context(stores, |cx| PerformanceObserver::deliver(it, cx))
+                })
         })
     }
 
@@ -447,8 +450,7 @@ impl Performance {
 }
 
 /// Calls the observers for which there are entries.
-/// With the async context of the first entry that it delivers.
-pub struct PerformanceTask(StrongWrapper<Performance>, Option<Strong>);
+pub struct PerformanceTask(StrongWrapper<Performance>);
 
 impl BoxedTask for PerformanceTask {
     const TAG: TaskTag = task_tag::PerformanceObservers;
@@ -463,10 +465,7 @@ impl PerformanceTask {
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         JsScope::of(self.0.global(), |cx| {
             let this = JsLocal::new(&cx.heap, self.0.to_js()).as_wrapper();
-            let stores = self.1.as_ref().map(|it| JsLocal::new(&cx.heap, it.get()));
-            cx.with_async_context(stores, |cx| {
-                this.map_or(Ok(()), |this| Performance::deliver(this, cx))
-            })
+            this.map_or(Ok(()), |this| Performance::deliver(this, cx))
         })
         .map_err(|stopped| stopped.throw(global))
     }

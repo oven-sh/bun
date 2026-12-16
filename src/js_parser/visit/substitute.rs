@@ -703,6 +703,19 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     return FAILURE;
                 }
 
+                // As in `visit_callee` and unlike in esbuild, this gives it a "this".
+                // Libraries look for "f(" in `fn.toString()`, which "(0, ns.f)(" lacks.
+                if self.options.bundle
+                    && !self.should_mangle()
+                    && matches!(
+                        sub.replacement.data,
+                        ExprData::EImportIdentifier(_) | ExprData::ECommonjsExportIdentifier(_)
+                    )
+                    && self.is_use_of(&e.target, sub.ref_)
+                {
+                    e.kind = E::CallKind::AsPrinted;
+                }
+
                 self.substitute_in_expr_as(&mut e.target, UsedAs::CallTarget, sub)?;
                 if sub.replacement_can_be_removed || e.optional_chain.is_none() {
                     for arg in e.args.iter_mut() {

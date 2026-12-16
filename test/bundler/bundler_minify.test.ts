@@ -2715,6 +2715,27 @@ describe("bundler", () => {
     run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "[]\n0 1 2" })),
   });
 
+  itBundled("minify/FunctionTextKeepsCallOfInlinedCommonJSExport", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        import { cjs, own } from "./lib.cjs";
+        console.log([
+          function (a) { const f = ns.cjs; return f(a); },
+          function (a) { const f = cjs; return f(a); },
+          own,
+        ].map(String).filter(text => !/return [\\w.]+\\(a\\)/.test(text)));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.own = function (a) { const f = exports.cjs; return f(a); };
+        Object.assign(exports, { cjs() {} });
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "[]" },
+  });
+
   itBundled("minify/FunctionTextKeepsStartOfReturn", {
     files: {
       "/entry.js": /* js */ `

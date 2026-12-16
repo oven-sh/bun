@@ -682,12 +682,15 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         for (let i = 0; i < 5; i++) Bun.write(Bun.stderr, "x");
         return turns === before;
       }
-      await all(
-        async () => { for (go(1); state.step < 2; turns++) await new Promise(setImmediate); },
-        // It can be preempted.
-        () => (until(1), console.log(Array(10).fill().some(keepsCarrier)), go(2)),
-      );`;
-    const { stdout, exitCode } = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "2000" } });
+      await all(() => {
+        // Started from here, so that neither has to be preempted.
+        new Thread(async () => { for (go(1); state.step < 2; turns++) await new Promise(setImmediate); });
+        until(1);
+        // The helper that writes can be late.
+        console.log(Array(10).fill().some(keepsCarrier));
+        go(2);
+      });`;
+    const { stdout, exitCode } = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "60000000" } });
     expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
   });
 

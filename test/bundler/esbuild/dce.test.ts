@@ -1482,6 +1482,22 @@ describe("bundler", () => {
     dce: true,
     run: { stdout: "default" },
   });
+  for (const exports of ["exports", "module.exports"]) {
+    itMinified(`dce/DeadCaseKeepsNamedExports-${exports}`, {
+      files: {
+        "/entry.js": `export { url } from "./config.js"`,
+        "/config.js": /* js */ `
+          ${exports}.url = "local";
+          ${exports}.unused = "REMOVE";
+          switch (MODE) { case "a": ${exports}.url = "REMOVE"; }
+        `,
+      },
+      define: { MODE: '"b"' },
+      dce: true,
+      runtimeFiles: { "/test.js": `import { url } from "./out.js"; console.log(url)` },
+      run: { file: "/test.js", stdout: "local" },
+    });
+  }
   itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `

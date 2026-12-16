@@ -140,7 +140,7 @@ fn clone_macro_map(src: &MacroMap) -> MacroMap {
     out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
-        let inner = v.clone().expect("OOM");
+        let inner = v.clone();
         out.put_assume_capacity(k, inner);
     }
     out
@@ -289,7 +289,7 @@ impl Config {
                         &mut t.resolver.caches.json,
                     )
                 });
-                if let Ok(Some(parsed_tsconfig)) = parsed {
+                if let Some(parsed_tsconfig) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
             }
@@ -646,7 +646,7 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: config.replace_exports.clone().expect("OOM"),
+            replace_exports: config.replace_exports.clone(),
             // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
             // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
             transpiler: core::mem::ManuallyDrop::new(unsafe {

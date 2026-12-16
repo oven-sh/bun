@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_indexed:src/runtime/cli/test_command.rs" = 2

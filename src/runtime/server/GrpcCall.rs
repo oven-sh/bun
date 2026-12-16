@@ -684,16 +684,15 @@ pub(crate) fn refuse_version(response: AnyResponse) {
 }
 
 fn is_grpc(request: &h2::Request) -> bool {
-    const GRPC: &[u8] = b"application/grpc";
-    const PROTO: &[u8] = b"+proto";
+    fn after<'a>(prefix: &[u8], value: &'a [u8]) -> Option<&'a [u8]> {
+        let (start, rest) = value.split_at_checked(prefix.len())?;
+        strings::eql_case_insensitive_ascii_check_length(start, prefix).then_some(rest)
+    }
     let value = request.header(b"content-type").unwrap_or_default();
-    if !strings::starts_with_case_insensitive_ascii(value, GRPC) {
+    let Some(rest) = after(b"application/grpc", value) else {
         return false;
-    }
-    let mut rest = &value[GRPC.len()..];
-    if strings::starts_with_case_insensitive_ascii(rest, PROTO) {
-        rest = &rest[PROTO.len()..];
-    }
+    };
+    let rest = after(b"+proto", rest).unwrap_or(rest);
     matches!(rest.trim_ascii_start().first(), None | Some(b';'))
 }
 

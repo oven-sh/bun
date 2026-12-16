@@ -682,8 +682,8 @@ impl<'a> Converter<'a, '_> {
 
     // ───────────────────────────── keys and properties ─────────────────────────────
 
-    fn string(&mut self, value: &[u8], span: Span) -> Converts<JsExpr> {
-        Ok(JsExpr::init(E::EString::init(value), self.loc(span)))
+    fn string(&mut self, value: &[u8], span: Span) -> JsExpr {
+        JsExpr::init(E::EString::init(value), self.loc(span))
     }
 
     /// `at` overrides the span of a key that isn't computed.
@@ -693,14 +693,14 @@ impl<'a> Converter<'a, '_> {
         let computed = flags::PropertySet::only(flags::Property::IsComputed);
         Ok(match key.kind() {
             KeyKind::Ident(name) | KeyKind::String(name) => {
-                (self.string(name.bytes(), span)?, flags::PROPERTY_NONE)
+                (self.string(name.bytes(), span), flags::PROPERTY_NONE)
             }
             KeyKind::Number(name) => match number(name) {
                 Some(value) => (
                     JsExpr::init(E::Number::new(value), self.loc(span)),
                     flags::PROPERTY_NONE,
                 ),
-                None => (self.string(name.bytes(), span)?, flags::PROPERTY_NONE),
+                None => (self.string(name.bytes(), span), flags::PROPERTY_NONE),
             },
             KeyKind::Private(name) => {
                 let ref_ = self.ref_of_name(Named::Private, name);
@@ -716,7 +716,7 @@ impl<'a> Converter<'a, '_> {
                     Flavor::Oxlint => flags::PROPERTY_NONE,
                     Flavor::Eslint => computed,
                 };
-                (self.string(name.bytes(), span)?, flags)
+                (self.string(name.bytes(), span), flags)
             }
             KeyKind::ComputedNumber(name) => {
                 let span = key.inner_span(self.file);
@@ -725,7 +725,7 @@ impl<'a> Converter<'a, '_> {
                         JsExpr::init(E::Number::new(value), self.loc(span)),
                         computed,
                     ),
-                    None => (self.string(name.bytes(), span)?, computed),
+                    None => (self.string(name.bytes(), span), computed),
                 }
             }
             KeyKind::Computed(expr) => (self.expr(expr)?, computed),
@@ -833,7 +833,7 @@ impl<'a> Converter<'a, '_> {
                 (Some(key), flags)
             }
             None => (
-                Some(self.string(b"constructor", member.span())?),
+                Some(self.string(b"constructor", member.span())),
                 flags::PROPERTY_NONE,
             ),
         };
@@ -1194,7 +1194,7 @@ impl<'a> Converter<'a, '_> {
         match tag.kind() {
             // A name that starts with a lowercase letter is a host element.
             ExprKind::Ident(name) if !name.bytes().first().is_some_and(u8::is_ascii_uppercase) => {
-                self.string(name.bytes(), tag.span())
+                Ok(self.string(name.bytes(), tag.span()))
             }
             _ => self.expr(tag),
         }

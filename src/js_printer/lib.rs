@@ -5357,7 +5357,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 // Handle key syntax compression for cross-module constant inlining
-                if self.folds_late()
+                if self.options.minify_syntax
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
                     && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
                 {
@@ -8015,7 +8015,7 @@ pub fn print_ast<'a>(
 
         top_level_symbols.sort_by_number(rename::StableSymbolCount::order);
 
-        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
+        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols);
         if opts.keep_names {
             minify_renamer.keep_names(&symbols, &mut core::iter::once(module_scope));
         }

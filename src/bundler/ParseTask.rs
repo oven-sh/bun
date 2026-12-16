@@ -2165,7 +2165,7 @@ pub mod parse_worker {
         opts.features.bundler_feature_flags = topts
             .bundler_feature_flags
             .as_deref()
-            .map(|s| Box::new(bun_core::handle_oom(s.clone())));
+            .map(|s| Box::new(s.clone()));
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();

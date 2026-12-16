@@ -181,5 +181,19 @@ LL |             if d > 9 { None } else { Some(Digit(d)) }
    |                ^^^^^
    = help: b$DIRld it with `Digit::new(..)`, or make `0` private so a literal like this only compiles inside `Digit`'s module
 
-warning: 14 warnings emitted
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/unchecked_construction.rs:162:34
+   |
+LL |             Ok(Header { kq, tag: bytes[1], port })
+   |                                  ^^^^^^^^
+   |
+note: tested here
+  --> $DIR/unchecked_construction.rs:156:16
+   |
+LL |             if bytes.len() < 2 {
+   |                ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+   = note: `#[warn(tested_then_indexed)]` on by default
+
+warning: 15 warnings emitted
 

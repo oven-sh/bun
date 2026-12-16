@@ -605,7 +605,7 @@ mod requests {
     #[test]
     fn a_reply_to_nothing_is_an_error() {
         let mut pipeline = Pipeline::new(true);
-        assert_eq!(pipeline.on_result(), Err(Error::ExpectedRequest));
+        assert_eq!(pipeline.on_result().err(), Some(Error::ExpectedRequest));
         assert!(pipeline.on_error(Other, (), |_| named(0)).is_none());
         pipeline.on_cancel_dialed();
         assert_eq!(ready(&mut pipeline), None);

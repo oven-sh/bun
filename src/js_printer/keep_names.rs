@@ -42,6 +42,13 @@ pub(crate) fn is_static_initializer(property: &G::Property) -> bool {
         || (property.flags.contains(flags::Property::IsStatic) && property.value.is_none())
 }
 
+pub(crate) fn is_constructor(property: &G::Property) -> bool {
+    property.flags.contains(flags::Property::IsMethod)
+        && (property.flags).is_disjoint(flags::Property::IsStatic | flags::Property::IsComputed)
+        && (property.key.and_then(|key| key.data.as_e_string()))
+            .is_some_and(|key| key.eql_comptime(b"constructor"))
+}
+
 /// The function declarations of a scope share one helper. The minifier needs the shortest names for itself.
 fn is_better_unrenamed(symbol: &symbol::Symbol, functions_in_scope: usize) -> bool {
     let len = symbol.original_name.len();

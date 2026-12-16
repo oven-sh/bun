@@ -1263,19 +1263,17 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
     if stream.received_early_data() {
         qs.state_and_stats.with_state(|s| s.received_early_data = 1);
     }
-    let mut stack_buf = bun_core::vec::UninitBuf::<{ 16 * 1024 }>::uninit();
-    // SAFETY: lsquic is the only writer of `buf`; each iteration reads back only `buf[..n]`.
-    let buf = unsafe { stack_buf.as_bytes_mut() };
+    let mut stack_buf = [const { core::mem::MaybeUninit::uninit() }; 16 * 1024];
+    let mut buf = bun_core::vec::BorrowedBuf::from(&mut stack_buf[..]);
     let mut got_any = false;
     loop {
         // Until a header block is claimed, a read fails and sets no errno.
         if !claim_header_sets() {
             break;
         }
-        let n = stream.read(buf);
-        match n {
-            n if n > 0 => {
-                qs.push_inbound(&buf[..n as usize], false);
+        match stream.read(buf.clear().unfilled()) {
+            1.. => {
+                qs.push_inbound(buf.filled(), false);
                 got_any = true;
             }
             0 => {

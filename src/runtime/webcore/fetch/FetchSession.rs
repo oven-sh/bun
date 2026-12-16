@@ -10,14 +10,14 @@ use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsError, JsRef, JsResult,
-    URLJsc as _,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsError, JsRef, JsResult, URLJsc as _,
 };
 use bun_ptr::RefPtr;
+use bun_uws::TlsRole;
 
-use crate::socket::ssl_config::{SSLConfig, SSLConfigFromJs as _};
-use crate::webcore::FetchHeaders;
-use crate::webcore::response::HeadersRef;
+use super::request_init::HeadersInit;
+use crate::generated_bindgen::ssl_config::TLSOptions;
+use crate::socket::ssl_config::ParsedTls;
 
 pub(crate) use crate::generated_bindgen::fetch_session::js_FetchSession as js;
 
@@ -36,24 +36,28 @@ pub(crate) enum ProxyOption {
 
 /// `tls` as given to `fetch()` or to a session.
 pub(crate) struct TlsOption {
-    pub(crate) ssl_config: Option<http::ssl_config::SharedPtr>,
+    pub(crate) given: Option<http::ssl_config::Builder>,
     pub(crate) reject_unauthorized: Option<bool>,
     pub(crate) check_server_identity: Option<JSValue>,
 }
 
-pub(crate) fn parse_tls(
+/// `given`, and the defaults of this moment for what it leaves out.
+pub(crate) fn resolve_tls(
     vm: &VirtualMachine,
-    global: &JSGlobalObject,
-    tls: JSValue,
-) -> JsResult<TlsOption> {
+    given: http::ssl_config::Builder,
+) -> http::ssl_config::SharedPtr {
+    http::ssl_config::global_registry::intern(vm.tls_config(given, TlsRole::Client))
+}
+
+pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOption> {
     let mut parsed = TlsOption {
-        ssl_config: None,
+        given: None,
         reject_unauthorized: None,
         check_server_identity: None,
     };
     if let Some(reject) = tls.get(global, "rejectUnauthorized")? {
-        if reject.is_boolean() {
-            parsed.reject_unauthorized = Some(reject.as_boolean());
+        if let Some(reject) = reject.get_boolean() {
+            parsed.reject_unauthorized = Some(reject);
         } else if reject.is_number() {
             parsed.reject_unauthorized = Some(reject.to_int32() != 0);
         }
@@ -69,9 +73,8 @@ pub(crate) fn parse_tls(
             ));
         }
     }
-    if let Some(config) = SSLConfig::from_js(vm, global, tls, false)? {
-        parsed.ssl_config = Some(http::ssl_config::global_registry::intern(config));
-    }
+    // `tls: {}` is a request without TLS options.
+    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, TlsRole::Client)?;
     Ok(parsed)
 }
 
@@ -106,16 +109,16 @@ pub(crate) enum ProxyArg {
 }
 
 pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResult<ProxyArg> {
-    if proxy_arg.is_boolean() {
+    if let Some(enabled) = proxy_arg.get_boolean() {
         // `true` names no proxy; treating it as "inherit" would go direct
         // wherever the environment has none.
-        if proxy_arg.as_boolean() {
+        if enabled {
             return Err(invalid_proxy(global, proxy_arg));
         }
         return Ok(ProxyArg::Policy(ProxyOption::Direct));
     }
     // A URL instance has no `.url` own property; treat it as its href.
-    let is_url_instance = bun_jsc::DOMURL::cast_(&proxy_arg, global.vm()).is_some();
+    let is_url_instance = proxy_arg.is::<bun_jsc::webcore::DOMURL>();
     if is_url_instance || (proxy_arg.is_string() && proxy_arg.get_length(global)? > 0) {
         return Ok(ProxyArg::Policy(ProxyOption::Explicit {
             href: proxy_href(global, proxy_arg)?,
@@ -139,13 +142,10 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     let href = proxy_href(global, url_arg)?;
     let mut headers = None;
     if let Some(headers_value) = proxy_arg.get(global, "headers")? {
-        if !headers_value.is_undefined_or_null() {
-            if let Some(fetch_headers) = FetchHeaders::cast(headers_value) {
-                let fetch_headers = bun_ptr::BackRef::from(fetch_headers);
-                headers = Some(from_fetch_headers(global, Some(&*fetch_headers), None)?);
-            } else if let Some(fetch_headers) = HeadersRef::create_from_js(global, headers_value)? {
-                headers = Some(from_fetch_headers(global, Some(&fetch_headers), None)?);
-            }
+        if !headers_value.is_undefined_or_null()
+            && let Some(fetch_headers) = HeadersInit::from_js(global, headers_value)?
+        {
+            headers = Some(from_fetch_headers(global, Some(fetch_headers.get()), None)?);
         }
     }
     let respect_no_proxy = proxy_arg
@@ -164,7 +164,9 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct FetchSession {
     pool: http::PoolOptions,
     keep_alive: bool,
-    ssl_config: Option<http::ssl_config::SharedPtr>,
+    tls: Option<http::ssl_config::Builder>,
+    /// `tls` resolved at a `tls_defaults_version()`.
+    ssl_config: JsCell<Option<(u64, http::ssl_config::SharedPtr)>>,
     reject_unauthorized: Option<bool>,
     proxy: Option<ProxyOption>,
     unix: Box<[u8]>,
@@ -172,12 +174,12 @@ pub(crate) struct FetchSession {
     used: Cell<bool>,
     /// The wrapper. Strong while a `SessionHold` exists: a request parks its
     /// socket in this session's pool, and collecting the session closes the pool.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// The wrapper and each `SessionHold` hold a ref.
     ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
     /// alive are that context's, and close with it. (The session itself stays usable.)
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {
@@ -199,7 +201,7 @@ impl SessionHold {
         };
         session.used.set(true);
         if session.is_only_hold() {
-            session.this_value.with_mut(|r| r.upgrade(global));
+            session.this_value.upgrade(global);
         }
         Ok(SessionHold(session))
     }
@@ -214,8 +216,18 @@ impl SessionHold {
     pub(crate) fn keep_alive(&self) -> bool {
         self.session().keep_alive
     }
-    pub(crate) fn ssl_config(&self) -> Option<http::ssl_config::SharedPtr> {
-        self.session().ssl_config.clone()
+    pub(crate) fn ssl_config(&self, vm: &VirtualMachine) -> Option<http::ssl_config::SharedPtr> {
+        let session = self.session();
+        let given = session.tls.as_ref()?;
+        let version = vm.tls_defaults_version();
+        if let Some((resolved_at, config)) = session.ssl_config.get()
+            && *resolved_at == version
+        {
+            return Some(config.clone());
+        }
+        let config = resolve_tls(vm, given.clone());
+        session.ssl_config.set(Some((version, config.clone())));
+        Some(config)
     }
     pub(crate) fn reject_unauthorized(&self) -> Option<bool> {
         self.session().reject_unauthorized
@@ -235,7 +247,7 @@ impl Drop for SessionHold {
     fn drop(&mut self) {
         let session = self.session();
         if session.is_only_hold() {
-            session.this_value.with_mut(JsRef::downgrade);
+            session.this_value.downgrade();
         }
     }
 }
@@ -254,16 +266,17 @@ impl FetchSession {
         let mut this = Box::new(FetchSession {
             pool: http::PoolOptions {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-                idle_timeout_seconds: 0,
+                idle_timeout_ms: 0,
                 max_idle_sockets: 0,
             },
             keep_alive: true,
-            ssl_config: None,
+            tls: None,
+            ssl_config: JsCell::new(None),
             reject_unauthorized: None,
             proxy: None,
             unix: Box::default(),
             used: Cell::new(false),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FetchSession>(),
         });
@@ -300,8 +313,8 @@ impl FetchSession {
 
         if let Some(tls) = options.get(global, "tls")? {
             if tls.is_object() {
-                let parsed = parse_tls(vm, global, tls)?;
-                this.ssl_config = parsed.ssl_config;
+                let parsed = parse_tls(global, tls)?;
+                this.tls = parsed.given;
                 this.reject_unauthorized = parsed.reject_unauthorized;
                 check_server_identity = parsed.check_server_identity;
             } else if !tls.is_undefined_or_null() {
@@ -335,18 +348,16 @@ impl FetchSession {
         }
 
         if let Some(keep_alive) = options.get(global, "keepAlive")? {
-            if keep_alive.is_boolean() {
-                this.keep_alive = keep_alive.as_boolean();
+            if let Some(keep_alive) = keep_alive.get_boolean() {
+                this.keep_alive = keep_alive;
             } else if keep_alive.is_object() {
                 if let Some(seconds) = positive_number(global, keep_alive, "idleTimeout")? {
-                    // The pool timer has the same wheel limits as the request idle timeout.
-                    this.pool.idle_timeout_seconds =
-                        http::normalize_idle_timeout_seconds(seconds.ceil() as u64);
+                    this.pool.idle_timeout_ms = (seconds.ceil() as u32).saturating_mul(1000);
                 }
                 if let Some(count) = keep_alive.get(global, "maxIdleSockets")? {
                     const FIELD_NAME: &[u8] = b"keepAlive.maxIdleSockets";
                     // `validate_integer_range` takes NaN for the default.
-                    if count.is_number() && count.as_number().is_nan() {
+                    if count.get_number().is_some_and(f64::is_nan) {
                         return Err(global.throw_range_error(
                             f64::NAN,
                             jsc::RangeErrorOptions {
@@ -426,11 +437,7 @@ fn positive_number(
     if value.is_undefined() {
         return Ok(None);
     }
-    let number = if value.is_number() {
-        value.as_number()
-    } else {
-        f64::NAN
-    };
+    let number = value.get_number().unwrap_or(f64::NAN);
     if !(number.is_finite() && number > 0.0) {
         return Err(global.throw_invalid_arguments(format_args!(
             "FetchSession: 'keepAlive.{name}' must be a positive number"

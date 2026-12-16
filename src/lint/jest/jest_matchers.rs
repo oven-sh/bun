@@ -376,7 +376,7 @@ pub(crate) mod prefer_to_have_been_called_times {
             .matcher()
             .is_some_and(|it| it.is_name_equal("toHaveLength"))
             && let Some(matcher_argument) =
-                parsed_expect_call.matcher_arguments.and_then(List::first)
+                parsed_expect_call.matcher_arguments().and_then(List::first)
             && let Some(expect_argument) = parsed_expect_call.expect_arguments.and_then(List::first)
             && let Some((calls, Some(name))) = member_with_name(expect_argument)
             && name.is("calls")
@@ -1007,17 +1007,17 @@ pub(crate) mod no_large_snapshots {
 
     const TOO_LONG_SNAPSHOT: &Message = &Message::new("", "Snapshot is too long.");
 
-    /// oxlint's `no_snapshot` and `too_long_snapshot`.
-    fn help(runner: Runner, is_none_expected: bool, line_limit: u32, line_count: u32) -> String {
+    /// oxlint's `no_snapshot`, without a `line_limit`, and `too_long_snapshot`.
+    fn help(runner: Runner, line_limit: Option<u32>, line_count: u32) -> String {
         let (a, whose) = match runner {
             Runner::Bun => ("a ", ""),
             Runner::Jest | Runner::Vitest => ("a Jest or Vitest ", "Jest or Vitest "),
         };
-        match is_none_expected {
-            true => format!(
+        match line_limit {
+            None => format!(
                 "Expected to not encounter {a}snapshot but one was found that is {line_count} lines long"
             ),
-            false => format!(
+            Some(line_limit) => format!(
                 "Expected {whose}snapshot to be no longer than {line_limit} lines but it was {line_count} \
                  lines long"
             ),
@@ -1086,16 +1086,10 @@ pub(crate) mod no_large_snapshots {
                 {
                     let line_count = get_line_count(first_arg_expr.outer_span(), ctx.file);
                     if line_count > self.inline_max_size {
-                        let is_none_expected = self.inline_max_size == 0;
+                        let line_limit =
+                            (self.inline_max_size != 0).then_some(self.inline_max_size);
                         ctx.report(snapshot_matcher.span, TOO_LONG_SNAPSHOT)
-                            .help_with(|| {
-                                help(
-                                    ctx.runner,
-                                    is_none_expected,
-                                    self.inline_max_size,
-                                    line_count,
-                                )
-                            });
+                            .help_with(|| help(ctx.runner, line_limit, line_count));
                     }
                 }
             }
@@ -1121,8 +1115,9 @@ pub(crate) mod no_large_snapshots {
             };
             let line_count = get_line_count(expr_stmt.span(), ctx.file);
             if !allowed && line_count > self.max_size {
+                let line_limit = (line_count != 0).then_some(self.max_size);
                 ctx.report(expr_stmt, TOO_LONG_SNAPSHOT)
-                    .help_with(|| help(ctx.runner, line_count == 0, self.max_size, line_count));
+                    .help_with(|| help(ctx.runner, line_limit, line_count));
             }
         }
 

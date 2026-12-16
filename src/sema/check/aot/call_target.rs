@@ -7,7 +7,8 @@ use super::written_type::declares_type_alone;
 use crate::bind::Decl;
 use crate::check::symbols::AliasTarget;
 use crate::hir::{
-    CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, JsDocTypeOwner, TypeNodeId,
+    CallId, ClassId, ClassSide, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, JsDocTypeOwner,
+    TypeNodeId,
 };
 use crate::program::{FileId, Sym};
 use crate::types::{MapperId, SigData, SigId, SynthSig, TypeId};
@@ -156,7 +157,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     .map(|parameter| SignatureParameter {
                         types: PositionTypes::unwritten(self.resolved(parameter.ty)),
                         is_optional: parameter.optional,
-                        is_rest: parameter.rest,
+                        is_rest: parameter.is_rest(),
                     })
                     .collect();
                 let result = self.ask(|queries| {
@@ -456,11 +457,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             });
             return self.annotated_position(of, hir[this_param].ty, written_mapper, checked);
         }
-        let Some((class, is_static)) = self.class_and_side_of_member_fn(of, func) else {
+        let Some((class, side)) = self.class_and_side_of_member_fn(of, func) else {
             let inferred = self.ask(|queries| Ok(queries.infer_this_type(of, func)));
             return PositionTypes::unwritten(inferred);
         };
-        if is_static {
+        if side == ClassSide::Static {
             return UNTYPED;
         }
         match hir[func].kind {

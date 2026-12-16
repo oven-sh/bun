@@ -211,6 +211,7 @@ namespace WebCore {
 //   onReadableStreamTo*Fulfilled: the generic-path promise chains
 //     (toArrayBuffer/toBytes/toBlob: value = the chunk array; toJSON: value = the text;
 //      toFormData: value = the Blob, context = the contentType JSString).
+//   onReadableStreamToBodyBlobFulfilled: value = the Blob; context = an InternalFieldTuple{stream, contentType}.
 //   onIntoArrayReadMany*: readableStreamIntoArray's readMany() continuation (readMany may
 //     return a Promise); context = an InternalFieldTuple{reader, resultArray}.
 //   onDirectConsumeLoopRead*: the readableStreamTo{Text,Array}Direct read loop;
@@ -226,6 +227,7 @@ namespace WebCore {
     V(onReadableStreamToTextChunksFulfilled)                                                                 \
     V(onReadableStreamToJSONFulfilled)                                                                       \
     V(onReadableStreamToBlobFulfilled)                                                                       \
+    V(onReadableStreamToBodyBlobFulfilled)                                                                   \
     V(onReadableStreamToFormDataFulfilled)                                                                   \
     V(onIntoArrayReadManyFulfilled) /* append value; !done => readMany() again; done => release + resolve */ \
     V(onIntoArrayReadManyRejected) /* release the reader, reject the result promise */                       \
@@ -278,8 +280,8 @@ namespace WebCore {
     V(boundOneShotDirectFlush)
 
 // owner: JSStreamPipeToOperation.cpp — the pipe's AbortSignal abort algorithm.
-// `readableStreamPipeTo({signal})` registers it through the GC-visited
-// addAbortAlgorithmToSignal API, whose JSAbortAlgorithm wraps ONE JSObject* callback invoked
+// `readableStreamPipeTo({signal})` registers it through
+// JSAbortSignal::addAbortAlgorithm, which takes ONE JSObject* callback invoked
 // as `(reason)` with no context slot — so the callable MUST be a JSBoundFunction over this
 // target with the op cell bound at argument 0: boundPipeAbortAlgorithm(pipeOpCell, reason).
 #define FOR_EACH_WEB_STREAMS_BOUND_HANDLER_TARGET_PIPE(V) \

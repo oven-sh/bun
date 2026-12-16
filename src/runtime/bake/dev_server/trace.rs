@@ -25,7 +25,7 @@ impl DevServer {
         route_index: router::RouteIndex,
         gts: &mut GraphTraceState,
         goal: TraceImportGoal,
-    ) -> crate::Result<()> {
+    ) {
         let mut route = self.router.route_ptr(route_index);
         let router_type = self.router.type_ptr_const(route.r#type);
 
@@ -34,22 +34,16 @@ impl DevServer {
             from_opaque_file_id::<{ bake::Side::Server }>(router_type.server_file),
             gts,
             TraceImportGoal::FindCss,
-        )?;
+        );
         if let Some(id) = router_type.client_file {
-            self.graphs.trace_imports(
-                from_opaque_file_id::<{ bake::Side::Client }>(id),
-                gts,
-                goal,
-            )?;
+            self.graphs
+                .trace_imports(from_opaque_file_id::<{ bake::Side::Client }>(id), gts, goal);
         }
 
         // The route file is considered
         if let Some(id) = route.file_page {
-            self.graphs.trace_imports(
-                from_opaque_file_id::<{ bake::Side::Server }>(id),
-                gts,
-                goal,
-            )?;
+            self.graphs
+                .trace_imports(from_opaque_file_id::<{ bake::Side::Server }>(id), gts, goal);
         }
 
         // For all parents, the layout is considered
@@ -59,7 +53,7 @@ impl DevServer {
                     from_opaque_file_id::<{ bake::Side::Server }>(id),
                     gts,
                     goal,
-                )?;
+                );
             }
             let Some(p) = route.parent else { break };
             route = self.router.route_ptr(p);
@@ -69,9 +63,8 @@ impl DevServer {
         let client_pages = self.client_page_files(route_index);
         for path in client_pages.iter() {
             if let Some(index) = self.graphs.client.get_file_index(path) {
-                self.graphs.trace_imports(index, gts, goal)?;
+                self.graphs.trace_imports(index, gts, goal);
             }
         }
-        Ok(())
     }
 }

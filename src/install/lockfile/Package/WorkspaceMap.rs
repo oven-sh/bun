@@ -5,10 +5,10 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_glob as glob;
 use bun_paths as path;
-use bun_paths::{MAX_PATH_BYTES, Path};
+use bun_paths::Path;
 
 use super::DependencyGroup;
-use crate::lockfile_real::{Lockfile, StringBuilder, pruned_workspaces};
+use crate::lockfile_real::{Lockfile, pruned_workspaces};
 use crate::package_manager::workspace_package_json_cache::{
     GetJSONOptions, WorkspacePackageJSONCache,
 };
@@ -24,7 +24,6 @@ pub(crate) struct WorkspaceMap {
 
 type Map = StringArrayHashMap<Entry>;
 
-#[derive(Default)]
 pub struct Entry {
     pub(crate) name: Box<[u8]>,
     pub(crate) version: Option<Box<[u8]>>,
@@ -47,7 +46,7 @@ impl WorkspaceMap {
         }
     }
 
-    pub(crate) fn warn_skipped(&self, log: &mut bun_ast::Log) {
+    pub(crate) fn warn_skipped(&self, log: &bun_ast::Log) {
         for dir in &self.skipped_with_dependencies {
             log.add_warning_fmt(
                 None,
@@ -102,26 +101,8 @@ impl WorkspaceMap {
     }
 
     /// `key` is the member's directory relative to the workspace root.
-    fn insert(
-        &mut self,
-        string_builder: Option<&mut StringBuilder<'_>>,
-        key: &[u8],
-        value: Entry,
-    ) -> Result<(), bun_alloc::AllocError> {
-        if let Some(builder) = string_builder {
-            builder.count(&value.name);
-            builder.count(key);
-            builder.cap += MAX_PATH_BYTES;
-            if let Some(version) = &value.version {
-                builder.count(version);
-            }
-        }
-        let entry = self.map.get_or_put(key)?;
-        if !entry.found_existing {
-            *entry.key_ptr = Box::<[u8]>::from(key);
-        }
-        *entry.value_ptr = value;
-        Ok(())
+    fn insert(&mut self, key: &[u8], value: Entry) {
+        self.map.put(key, value)
     }
 }
 
@@ -183,7 +164,7 @@ fn process_workspace_name(
     json_cache: &mut WorkspacePackageJSONCache,
     abs_package_json_path: &[u8],
     dir: &[u8],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     missing_workspace: MissingWorkspace<'_>,
 ) -> crate::Result<Option<Entry>> {
     let workspace_json = json_cache
@@ -212,7 +193,7 @@ fn process_workspace_name(
 
     let name = match workspace_json.root.get(b"name") {
         Some(name_expr) => name_expr
-            .as_string_cloned(&scratch)?
+            .as_string_cloned(&scratch)
             .filter(|name| !name.is_empty()),
         None => None,
     };
@@ -224,7 +205,7 @@ fn process_workspace_name(
         );
         let json = &workspace_json.root;
         let declares_dependencies = DependencyGroup::FOUR.iter().any(|group| {
-            json.get(group.prop)
+            json.get(group.prop())
                 .is_some_and(|deps| deps.property_count() > 0)
         });
         // Overlapping patterns match the same directory more than once.
@@ -235,18 +216,15 @@ fn process_workspace_name(
         return Ok(None);
     };
 
-    let hoisting_limits: Option<Box<[u8]>> = match workspace_json
+    let hoisting_limits: Option<Box<[u8]>> = workspace_json
         .root
         .get(b"installConfig")
         .and_then(|c| c.get(b"hoistingLimits"))
-    {
-        Some(h) => Some(match h.as_string_cloned(&scratch)? {
+        .map(|h| match h.as_string_cloned(&scratch) {
             Some(v) => Box::<[u8]>::from(v),
             // present but not a string
             None => Box::<[u8]>::from(&b"<non-string>"[..]),
-        }),
-        None => None,
-    };
+        });
     let entry = Entry {
         name: Box::<[u8]>::from(name),
         hoisting_limits: hoisting_limits.as_deref() == Some(b"workspaces".as_slice()),
@@ -257,7 +235,7 @@ fn process_workspace_name(
         },
         version: 'brk: {
             if let Some(version_expr) = workspace_json.root.get(b"version") {
-                if let Some(version) = version_expr.as_string_cloned(&scratch)? {
+                if let Some(version) = version_expr.as_string_cloned(&scratch) {
                     break 'brk Some(Box::<[u8]>::from(version));
                 }
             }
@@ -284,7 +262,7 @@ pub(crate) fn package_json_dir<'a>(source: &bun_ast::Source<'a>) -> &'a [u8] {
 /// `err.path` is relative to `root_dir`, or absolute when the pattern is.
 #[cold]
 fn add_glob_error(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     loc: bun_ast::Loc,
     user_pattern: &[u8],
@@ -296,7 +274,7 @@ fn add_glob_error(
         log,
         Some(source),
         loc,
-        "Failed to run workspace pattern <b>{}<r> due to error <b>{}<r> ({} \"{}\")",
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
         bun_core::fmt::escape_control_chars(user_pattern),
         BStr::new(err.name()),
         <&'static str>::from(err.syscall),
@@ -311,7 +289,7 @@ impl WorkspaceMap {
     pub(crate) fn process_manifest(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         manifest: &js_ast::Expr,
         source: &bun_ast::Source,
         missing_workspace: MissingWorkspace<'_>,
@@ -327,17 +305,16 @@ impl WorkspaceMap {
         let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
             return Ok(0);
         };
-        self.process_names_array(json_cache, log, arr, source, q.loc, None, missing_workspace)
+        self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
     }
 
     pub(crate) fn process_names_array(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         arr: NamesArray<'_>,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
-        mut string_builder: Option<&mut StringBuilder<'_>>,
         missing_workspace: MissingWorkspace<'_>,
     ) -> crate::Result<u32> {
         let workspace_names = self;
@@ -428,8 +405,6 @@ impl WorkspaceMap {
                             ),
                         );
                     } else {
-                        let mut cwd_buf = vec![0u8; MAX_PATH_BYTES];
-                        let cwd_len = bun_sys::getcwd(&mut cwd_buf).expect("unreachable");
                         let _ = log.add_error_fmt(
                             Some(source),
                             arr.item_loc(source, i),
@@ -437,7 +412,7 @@ impl WorkspaceMap {
                                 "{} reading package.json for workspace package \"{}\" from \"{}\"",
                                 err.name(),
                                 bun_core::fmt::escape_control_chars(input_path),
-                                BStr::new(&cwd_buf[..cwd_len]),
+                                BStr::new(root_dir),
                             ),
                         );
                     }
@@ -448,31 +423,23 @@ impl WorkspaceMap {
             let Some(workspace_entry) = workspace_entry else {
                 continue;
             };
-            workspace_names.insert(string_builder.as_deref_mut(), &dir, workspace_entry)?;
+            workspace_names.insert(&dir, workspace_entry);
         }
 
         if workspace_globs.len() > 0 {
             for user_pattern in &workspace_globs {
                 let glob_pattern: &[u8] = &Path::join(&[user_pattern, b"package.json"]);
 
-                let mut walker = match GlobWalker::init_with_cwd(
+                let mut walker = GlobWalker::init_with_cwd(
                     glob_pattern,
                     root_dir,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
+                    glob::walk::Options {
+                        only_files: true,
+                        ..Default::default()
+                    },
                     Some(ignored_workspace_paths),
-                )? {
-                    Ok(mut w) => {
-                        w.follow_matched_symlinks();
-                        w
-                    }
-                    Err(e) => {
-                        return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
-                    }
-                };
+                );
+                walker.follow_matched_symlinks();
                 let mut iter = glob::walk::Iterator::new(&mut walker);
                 if let Err(e) = iter.init()? {
                     return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
@@ -560,13 +527,12 @@ impl WorkspaceMap {
                         continue;
                     };
                     workspace_names.insert(
-                        string_builder.as_deref_mut(),
                         &workspace_path,
                         Entry {
                             is_behind_link,
                             ..workspace_entry
                         },
-                    )?;
+                    );
                 }
             }
         }

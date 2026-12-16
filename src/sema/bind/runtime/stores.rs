@@ -4,7 +4,6 @@ use super::references::ReferencePass;
 use super::{Binding, StoreKind, SymbolStore};
 use crate::atom::{Atom, known};
 use crate::bind::{AssignmentTarget, BoundBuilder, Parent, SymbolId};
-use crate::fold::{DefinePath, DefineRoot};
 use crate::hir::*;
 
 impl ReferencePass<'_, '_> {
@@ -33,17 +32,20 @@ impl ReferencePass<'_, '_> {
                     }
                 }
                 ExprKind::ImportMeta => {
-                    self.has_import_meta = true;
+                    let import_meta = self.import_meta.get_or_insert_default();
                     if bound.parent_of_expr(e) != Parent::None {
-                        self.import_meta_may_be_modified |= may_modify_import_meta(hir, bound, e);
-                        self.writes_import_meta_path |= writes_import_meta_path(hir, bound, e);
+                        import_meta.may_be_modified |= may_modify_import_meta(hir, bound, e);
+                        import_meta.has_path_written |= writes_import_meta_path(hir, bound, e);
                     }
                 }
                 _ => {}
             }
         }
-        if self.import_meta_may_be_modified && !self.writes_import_meta_path {
-            self.writes_import_meta_path = may_write_path_under_alias(hir, bound);
+        if let Some(import_meta) = &mut self.import_meta
+            && import_meta.may_be_modified
+            && !import_meta.has_path_written
+        {
+            import_meta.has_path_written = may_write_path_under_alias(hir, bound);
         }
         for (index, stmt) in hir.stmts.iter().enumerate() {
             let (StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. }) = stmt.kind else {
@@ -130,9 +132,6 @@ impl ReferencePass<'_, '_> {
             return;
         }
         let binding = self.evaluated_ident_binding(target);
-        if self.is_first_name_of_path_in_place(target, binding) {
-            return;
-        }
         insert_bit(&mut self.references.store_targets, target.idx());
         match binding {
             Binding::Symbol(symbol) => {
@@ -147,20 +146,6 @@ impl ReferencePass<'_, '_> {
                 self.references.unbound_name_stores.push((target, kind));
             }
         }
-    }
-
-    fn is_first_name_of_path_in_place(&self, ident: ExprId, binding: Binding) -> bool {
-        let (hir, bound) = (self.lookup.hir, self.lookup.bound);
-        let (ExprKind::Ident(name), Binding::Symbol(symbol)) = (hir[ident].kind, binding) else {
-            return false;
-        };
-        let written = DefinePath {
-            root: DefineRoot::Global(name),
-            members: &[],
-        };
-        let mut names_in_place = self.names_in_place.iter();
-        names_in_place.any(|it| !it.is_one_name && it.path == written)
-            && bound.symbols[symbol.idx()].name != name
     }
 
     fn find_binding_that_takes_store(&mut self, target: ExprId, named: SymbolId) -> SymbolId {

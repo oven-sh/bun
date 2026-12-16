@@ -11,6 +11,7 @@ use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(in crate::lower) use self::bindings::{comes_from_elsewhere, is_made_by_its_file};
+pub(crate) use self::written::last_token_position;
 use super::{CheckerTypeId, FileLowering, types};
 use crate::ir::{
     DeclaredType, LayoutKey, Mapped, PositionFlags, Primitives, Type, TypeId, TypeTable,
@@ -82,16 +83,25 @@ impl PositionState {
 
 const MAX_DEPTH_OF_LISTED_MEMBERS: u32 = 8;
 
+/// Which type of a position a source is made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeOrigin {
+    /// What the checker has computed.
+    Checked,
+    /// The annotation.
+    Written,
+}
+
 #[derive(Copy, Clone)]
 struct PositionSource {
     ty: CheckerTypeId,
     mapped: Mapped,
     listed_nullish: Primitives,
-    is_annotation: bool,
+    origin: TypeOrigin,
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn map_source(&mut self, ty: CheckerTypeId, is_annotation: bool) -> PositionSource {
+    fn map_source(&mut self, ty: CheckerTypeId, origin: TypeOrigin) -> PositionSource {
         let mut mapped = self.map_type_at(ty);
         if mapped.ty == TypeTable::NEVER {
             mapped = Mapped::UNKNOWN;
@@ -100,7 +110,7 @@ impl FileLowering<'_, '_, '_, '_> {
             ty,
             mapped,
             listed_nullish: self.find_listed_nullish_at(ty, mapped.ty),
-            is_annotation,
+            origin,
         }
     }
 
@@ -177,16 +187,16 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn choose_source(&mut self, types: PositionTypes) -> Option<PositionSource> {
         let checked = types.checked.ok();
-        let checked = checked.map(|ty| self.map_source(ty, false));
+        let checked = checked.map(|ty| self.map_source(ty, TypeOrigin::Checked));
         let Some(written) = types.written.written() else {
             return checked;
         };
         let mut source = match checked {
             Some(checked) if checked.ty == written => PositionSource {
-                is_annotation: true,
+                origin: TypeOrigin::Written,
                 ..checked
             },
-            _ => self.map_source(written, true),
+            _ => self.map_source(written, TypeOrigin::Written),
         };
         if source.mapped.ty == TypeTable::ANYTHING {
             return checked.map(|checked| PositionSource {
@@ -211,7 +221,7 @@ impl FileLowering<'_, '_, '_, '_> {
             && source.mapped.is_checked
             && source.mapped.ty != TypeTable::ANYTHING;
         if !is_tested
-            || !source.is_annotation
+            || source.origin == TypeOrigin::Checked
             || !self.queries.is_int32_written()
             || !types::lists_int32(self, source.ty)
         {
@@ -310,7 +320,23 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(crate) fn create_member_position(&mut self, types: PositionTypes) -> DeclaredType {
-        self.build_position_of_types(types)
+        let position = self.build_position_of_types(types);
+        let ty = types.written.written().or_else(|| types.checked.ok());
+        self.mark_never(position, ty)
+    }
+
+    pub(crate) fn mark_never(
+        &mut self,
+        mut position: DeclaredType,
+        ty: Option<CheckerTypeId>,
+    ) -> DeclaredType {
+        if position.ty == TypeTable::ANYTHING
+            && self.is_checked()
+            && ty.is_some_and(|ty| self.map_type_at(ty).ty == TypeTable::NEVER)
+        {
+            position.flags |= PositionFlags::IS_NEVER;
+        }
+        position
     }
 
     pub(crate) fn add_undefined(&mut self, position: DeclaredType) -> DeclaredType {
@@ -340,7 +366,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let position = match self.queries.written_type(annotation) {
             WrittenType::Written(ty) => {
-                let source = self.map_source(ty, true);
+                let source = self.map_source(ty, TypeOrigin::Written);
                 let flags = self.find_promise(source) | self.find_omitted_nullish(source);
                 self.finish_position(source, flags)
             }

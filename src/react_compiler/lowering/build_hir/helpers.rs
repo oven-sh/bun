@@ -331,6 +331,11 @@ pub(super) fn lower_member_expression(
                 Some(obj) => obj,
                 None => lower_expression_to_temporary(builder, &d.target)?,
             };
+            if d.is_import_property_use {
+                builder
+                    .environment_mut()
+                    .note_import_property_target(&object);
+            }
             let prop_literal = PropertyLiteral::String(StoreStr::new(d.name.slice()));
             let value = InstructionValue::PropertyLoad {
                 object: object.clone(),
@@ -1149,8 +1154,9 @@ pub(super) fn lower_object_property_key(
 ) -> Result<Option<ObjectPropertyKey>, CompilerError> {
     match &key.data {
         // A rope, as in `{ ["a" + "b"]: x }`, is lowered like any other computed key.
-        Data::EString(s) if s.next.is_none() => {
-            let name = if s.is_utf16 {
+        // So is `["__proto__"]`, which would set the prototype without its brackets.
+        Data::EString(s) if s.next.is_none() && !(computed && s.eql_comptime(b"__proto__")) => {
+            let name = if s.is_utf16() {
                 arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
             } else {
                 StoreStr::new(s.slice8())
@@ -1399,6 +1405,7 @@ fn lower_optional_call_expression_impl(
 
     let test_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
         let callee = &call.target;
+        let passes_this = !call.kind.drops_this_of(callee);
         match (&callee.data, optional_chain_of(callee)) {
             (Data::ECall(_), Some(_)) => {
                 let value = lower_optional_call_expression_impl(builder, callee, Some(alternate))?;
@@ -1407,7 +1414,7 @@ fn lower_optional_call_expression_impl(
                     callee: value_place,
                 });
             }
-            (Data::EDot(_) | Data::EIndex(_), Some(_)) => {
+            (Data::EDot(_) | Data::EIndex(_), Some(_)) if passes_this => {
                 let (obj, value) =
                     lower_optional_member_expression_impl(builder, callee, Some(alternate))?;
                 callee_info = Some(CalleeInfo::MethodCall {
@@ -1415,7 +1422,7 @@ fn lower_optional_call_expression_impl(
                     property: value,
                 });
             }
-            (Data::EDot(_) | Data::EIndex(_), None) => {
+            (Data::EDot(_) | Data::EIndex(_), None) if passes_this => {
                 let lowered = lower_member_expression(builder, callee, None)?;
                 let property_place = lower_value_to_temporary(builder, lowered.value)?;
                 callee_info = Some(CalleeInfo::MethodCall {

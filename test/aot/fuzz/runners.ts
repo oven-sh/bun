@@ -494,6 +494,8 @@ export class ProductRunner implements Runner {
         ...(drawn & 1 ? ["BUN_JSC_useEdenCollectionsAtSlowPathAllocs=1"] : []),
       );
     if (this.options.isFenced && below(2)) set.push("BUN_JSC_forceFencedBarrier=1");
+    // A load that meets another one gives its modules their records and promises at steps that this seed picks.
+    if (below(2)) set.push(`BUN_JSC_moduleLoadingRandomSeed=${1 + below(1000)}`);
     return set.map(each => runEnvFlag + each);
   }
 
@@ -625,7 +627,7 @@ export class ProductRunner implements Runner {
         "build",
         "--compile",
         ...(flags.includes(withoutCompilerFlag)
-          ? all.filter(flag => !flag.startsWith("--aot"))
+          ? all.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag))
           : ["--aot", `--aot-threads=${this.options.threads}`, ...all]),
         entry,
         ...further,

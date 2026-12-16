@@ -23,8 +23,8 @@ use bun_core::StackCheck;
 use super::helpers;
 use super::html_renderer::HtmlRenderer;
 use super::types::{
-    Align, BlockType, Container, ContainerEnds, Extensions, Flags, OFF, Renderer,
-    TABLE_MAXCOLCOUNT, VerbatimLine,
+    Align, BlockType, Container, ContainerEnds, Extensions, Flags, HtmlBlockType, OFF, Renderer,
+    Strikethrough, TABLE_MAXCOLCOUNT, VerbatimLine,
 };
 use crate::RenderOptions;
 
@@ -99,7 +99,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) current_block_first_line: usize,
 
     // HTML block tracking
-    pub(crate) html_block_type: u8,
+    pub(crate) html_block_type: Option<HtmlBlockType>,
     // Fenced code block indent
     pub(crate) fence_indent: u32,
 
@@ -122,11 +122,8 @@ pub(crate) struct Parser<'a> {
     // Stack overflow protection for recursive inline processing
     pub(crate) stack_check: StackCheck,
 
-    // `RendererImpl::wants_source`
-    pub(crate) track: bool,
-    // What `container_source` is told, for each container opener and closer
-    // in `blocks`, in their order.
-    pub(crate) container_sources: Vec<(OFF, OFF, u32)>,
+    // `Some` if `RendererImpl::wants_source`
+    pub(crate) track: Option<SourceTracking>,
     // Where the line that is being analyzed starts.
     pub(crate) line_beg: OFF,
     // That line is the `:::` that ends the outermost of the containers that it ends.
@@ -139,10 +136,17 @@ pub(crate) struct Parser<'a> {
     pub(crate) inline_line: usize,
     // `Extensions::leaf_bytes`
     pub(crate) starts_extension_leaf: bun_collections::ByteSet,
-    // Where the lines of the document start.
-    pub(crate) line_starts: Vec<OFF>,
     // The labels of the footnotes that are defined, normalized.
     pub(crate) footnote_labels: bun_collections::StringSet,
+}
+
+#[derive(Default)]
+pub(crate) struct SourceTracking {
+    // What `container_source` is told, for each container opener and closer
+    // in `blocks`, in their order.
+    pub(crate) container_sources: Vec<(OFF, OFF, u32)>,
+    // Where the lines of the document start.
+    pub(crate) line_starts: Vec<OFF>,
 }
 
 pub struct BlockHeader {
@@ -181,7 +185,7 @@ impl core::fmt::Display for ParserError {
 impl core::error::Error for ParserError {}
 
 /// The longest `OFF`-typed fixed lookahead the parser performs from an
-/// in-bounds offset: the `<![CDATA[` probe in `is_html_block_start_condition`
+/// in-bounds offset: the `<![CDATA[` probe in `match_html_block_start`
 /// checks `off + MAX_LOOKAHEAD <= size`.
 pub(crate) const MAX_LOOKAHEAD: OFF = 1 + crate::line_analysis::CDATA_OPEN.len() as OFF;
 
@@ -253,7 +257,7 @@ impl<'a> Parser<'a> {
 
     fn init(text: &'a [u8], flags: Flags, rend: Renderer<'a>) -> Result<Parser<'a>, ParserError> {
         let size = input_size(text)?;
-        let track = rend.ptr.wants_source();
+        let track = rend.ptr.wants_source().then(SourceTracking::default);
         let mut p = Parser {
             text,
             size,
@@ -288,7 +292,7 @@ impl<'a> Parser<'a> {
             container_ends: VecDeque::new(),
             current_block: None,
             current_block_first_line: 0,
-            html_block_type: 0,
+            html_block_type: None,
             fence_indent: 0,
             table_alignments: [Align::Default; TABLE_MAXCOLCOUNT as usize],
             ref_defs: Vec::new(),
@@ -300,14 +304,12 @@ impl<'a> Parser<'a> {
             max_ref_def_output: 16 * (size as u64).min(1024 * 1024 / 16),
             stack_check: StackCheck::init(),
             track,
-            container_sources: Vec::new(),
             line_beg: 0,
             is_directive_end: false,
             extensions: None,
             inline_lines: Vec::new(),
             inline_line: 0,
             starts_extension_leaf: bun_collections::ByteSet::init_empty(),
-            line_starts: Vec::new(),
             footnote_labels: bun_collections::StringSet::new(),
         };
         p.build_mark_char_map();
@@ -342,7 +344,7 @@ impl<'a> Parser<'a> {
         if !flags.no_html_spans {
             map[b'<' as usize] = MARK_HIDES;
         }
-        if flags.strikethrough {
+        if flags.strikethrough != Strikethrough::Off {
             map[b'~' as usize] = MARK_DELIMITER;
         }
         if flags.latex_math {
@@ -409,11 +411,11 @@ impl<'a> Parser<'a> {
     //   render_autolink
     //
     // line_analysis.rs — impl Parser:
-    //   is_setext_underline, is_hr_line, is_atx_header_line,
-    //   is_opening_code_fence, is_closing_code_fence,
-    //   is_html_block_start_condition, is_html_block_end_condition,
+    //   match_setext_underline, is_hr_line, match_atx_header_line,
+    //   match_opening_code_fence, is_closing_code_fence,
+    //   match_html_block_start, is_html_block_end_condition,
     //   html_tag_name, is_block_level_html_tag, is_complete_html_tag,
-    //   is_table_underline, count_table_row_columns, is_container_mark
+    //   match_table_underline, count_table_row_columns, match_container_mark
     //
     // ref_defs.rs — impl Parser:
     //   normalize_label, lookup_ref_def, parse_ref_def,

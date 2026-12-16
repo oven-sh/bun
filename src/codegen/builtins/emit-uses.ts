@@ -1,4 +1,11 @@
-import type { BuiltinEntry, BuiltinFeatureUse, BuiltinKind, BuiltinUses } from "../../../scripts/build/trim/types.ts";
+import type {
+  BuiltinEntry,
+  BuiltinFeatureUse,
+  BuiltinFunction,
+  BuiltinKind,
+  BuiltinUses,
+} from "../../../scripts/build/trim/types.ts";
+import { symbolsOf, unguardedFunctionsOf } from "./emit-cpp-features.ts";
 import { namedBuiltinsOf } from "./emit-cpp-names.ts";
 import type { ModelBuiltin, ModelFeatureUse, ModelModule, TableModel } from "./model.ts";
 import { isHiddenRootComponent } from "./paths.ts";
@@ -51,5 +58,12 @@ export function builtinUsesOf(model: TableModel, target: TargetPlatform): Builti
         ...(hasUnconditionalUse(featureUses) && !featureUses.some(use => use.isGuard) ? { isReadByName: true } : {}),
       };
     });
-  return { entries, namedByEngine: namedBuiltinsOf(model).map(({ id }) => id) };
+  const functions = unguardedFunctionsOf(model)
+    .filter(builtin => builtin.platforms.includes(target))
+    .map((builtin): BuiltinFunction => ({
+      id: builtin.id,
+      holder: (builtin.holder?.sameObjectAs ?? builtin.holder ?? builtin).id,
+      nativeSymbols: symbolsOf(builtin),
+    }));
+  return { entries, functions, namedByEngine: namedBuiltinsOf(model).map(({ id }) => id) };
 }

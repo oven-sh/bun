@@ -26,7 +26,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
-#include <mimalloc.h>
+#include "bun_malloc.h"
 #include <mutex>
 
 namespace {

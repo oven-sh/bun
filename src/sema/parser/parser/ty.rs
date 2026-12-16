@@ -1,14 +1,15 @@
 //! Types, and the declarations that consist of types.
 
-use super::class::declared_key;
+use super::class::{HeritageClause, declared_key};
 use super::declared::Declares;
 use super::runtime_syntax::Prologue;
 use super::stmt::{ModifiersOf, Start};
-use super::{GrammarError, ListKind, Parser, ctx, oxc, take_span};
+use super::{GrammarError, ListKind, Parser, PartOf, ctx, oxc, take_span};
 use crate::Rejection;
 use crate::lexer::Mark;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
+use bun_sema::check::services::SignatureKind;
 use bun_sema::hir::*;
 
 /// The flags a type member gets from its name. `name_token`: the name's first token.
@@ -24,7 +25,15 @@ fn flags_of_type_member_name(name_token: T, name_kind: NameKind, key: PropKey) -
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+/// `parseEntityName`'s `allowPrivateName`
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PrivateNames {
+    /// `typeof a.#b`
+    Allowed,
+    Rejected,
+}
+
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn add_type(&mut self, kind: TypeNodeKind, pos: u32, end: u32) -> TypeNodeId {
         let id = TypeNodeId(self.f.types.len() as u32);
@@ -55,7 +64,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return TypeNodeId::NONE;
         }
         self.next();
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             return self.type_annotation_in_javascript();
         }
         self.ty()
@@ -310,8 +319,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         if self.is_odd_function((kind, flags), parameters, &FnBody::None) {
             self.check_function_like_oxc(func, 0);
@@ -400,7 +408,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// type there.
     #[inline]
     fn member_of_union(&mut self) -> TypeNodeId {
-        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.oxc {
+        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.is_oxc() {
             return self.function_type_without_parentheses(T::Bar);
         }
         self.intersection_type()
@@ -409,7 +417,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// `parseFunctionOrConstructorTypeToError(false, parseTypeOperatorOrHigher)`, after a `&`.
     #[inline]
     fn member_of_intersection(&mut self) -> TypeNodeId {
-        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.oxc {
+        if self.is_start_of_function_or_constructor_type() && !self.options.dialect.is_oxc() {
             return self.function_type_without_parentheses(T::Ampersand);
         }
         self.type_operator()
@@ -424,13 +432,17 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return TypeNodeId::NONE;
         }
         let full = self.full_start();
-        let is_constructor = matches!(self.token(), T::New | T::Abstract);
+        let kind = if matches!(self.token(), T::New | T::Abstract) {
+            SignatureKind::Construct
+        } else {
+            SignatureKind::Call
+        };
         let ty = self.function_or_constructor_type();
-        let code = match (is_constructor, operator == T::Bar) {
-            (false, true) => 1385,
-            (true, true) => 1386,
-            (false, false) => 1387,
-            (true, false) => 1388,
+        let code = match (kind, operator == T::Bar) {
+            (SignatureKind::Call, true) => 1385,
+            (SignatureKind::Construct, true) => 1386,
+            (SignatureKind::Call, false) => 1387,
+            (SignatureKind::Construct, false) => 1388,
         };
         self.error(code, (full, self.prev_end()), &[]);
         ty
@@ -440,10 +452,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn type_operator(&mut self) -> TypeNodeId {
         let start = self.pos();
         match self.token() {
+            // `isContextualTypePrefixKeyword`: "A dot after a contextual type prefix starts a qualified name."
+            T::KeyOf | T::Unique | T::Readonly | T::Infer if self.is_before_dot() => {}
             T::KeyOf => {
                 self.next();
                 let operand = self.nested_type_operator();
-                self.finish_type(TypeNodeKind::Keyof(operand), start)
+                return self.finish_type(TypeNodeKind::Keyof(operand), start);
             }
             T::Readonly => {
                 self.next();
@@ -457,13 +471,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 {
                     oxc::readonly_type(&mut self.f.diagnostics, start);
                 }
-                self.finish_type(TypeNodeKind::Readonly(operand), start)
+                return self.finish_type(TypeNodeKind::Readonly(operand), start);
             }
             T::Unique => {
                 self.next();
                 let operand_start = self.pos();
                 let operand = self.nested_type_operator();
-                match self.f.types.last() {
+                return match self.f.types.last() {
                     Some(&TypeNode {
                         kind: TypeNodeKind::Keyword(Keyword::Symbol),
                         pos,
@@ -474,16 +488,21 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     }
                     // `checkGrammarTypeOperatorNode` reports it.
                     _ => self.finish_type(TypeNodeKind::Unique(operand), start),
-                }
+                };
             }
-            T::Infer => self.infer_type(),
-            _ => {
-                let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
-                let ty = self.postfix_type();
-                self.context = saved;
-                ty
-            }
+            T::Infer => return self.infer_type(),
+            _ => {}
         }
+        let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
+        let ty = self.postfix_type();
+        self.context = saved;
+        ty
+    }
+
+    /// `nextTokenIsDot`, in a `lookAhead`.
+    fn is_before_dot(&mut self) -> bool {
+        let can_be_dot = matches!(self.lx.first_byte_of_next(), 0 | b'.');
+        can_be_dot && self.peek() == T::Dot
     }
 
     fn nested_type_operator(&mut self) -> TypeNodeId {
@@ -565,7 +584,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     let kind = TypeNodeKind::JSDoc {
                         ty,
                         kind: JSDocTypeKind::Nullable,
-                        is_postfix: true,
+                        fixity: Fixity::Postfix,
                     };
                     ty = self.finish_type(kind, start);
                     self.last_nullable_type = (ty, self.prev_end());
@@ -577,7 +596,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     let kind = TypeNodeKind::JSDoc {
                         ty,
                         kind: JSDocTypeKind::NonNullable,
-                        is_postfix: true,
+                        fixity: Fixity::Postfix,
                     };
                     ty = self.finish_type(kind, start);
                 }
@@ -658,7 +677,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn is_start_of_parameter(&mut self) -> bool {
         self.token() == T::DotDotDot
             || self.is_binding_identifier()
-            || matches!(self.token(), T::OpenBracket | T::OpenBrace)
+            || matches!(
+                self.token(),
+                T::PrivateIdentifier | T::OpenBracket | T::OpenBrace
+            )
             || self.token().is_modifier()
             || self.token() == T::At
             || self.is_start_of_type_without_parenthesis(true)
@@ -783,7 +805,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if !matches!(self.lx.first_byte_of_next(), 0 | b'.') {
             return self.token_type(TypeNodeKind::Keyword(keyword));
         }
-        if COMMENTS {
+        if GENERAL {
             return match self.peek() {
                 T::Dot => self.type_reference(),
                 _ => self.token_type(TypeNodeKind::Keyword(keyword)),
@@ -811,14 +833,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.next();
         // TypeScript 5's `parseJSDocUnknownOrNullableType`: a `?` by itself.
         let is_unknown_type = token == T::Question
-            && self.options.dialect.typescript_5
+            && self.options.dialect.is_typescript_5()
             && matches!(
                 self.token(),
                 T::Comma | T::CloseBrace | T::CloseParen | T::GreaterThan | T::Equals | T::Bar
             );
         if matches!(token, T::Asterisk | T::AsteriskEquals) || is_unknown_type {
             // `checkJSDocTypeIsInJsFile`
-            if !self.options.is_javascript {
+            if !self.options.language.is_javascript() {
                 self.flag_early_error(8020, (start, start + 1), &[]);
             }
             return self.add_type(TypeNodeKind::Keyword(Keyword::Any), start, start + 1);
@@ -832,7 +854,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let kind = TypeNodeKind::JSDoc {
             ty,
             kind,
-            is_postfix: false,
+            fixity: Fixity::Prefix,
         };
         self.finish_type(kind, start)
     }
@@ -900,7 +922,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         self.s.names.push(first);
         // `checkTypeReferenceNode`: `A.<T>`
-        if self.rest_of_entity_name() && !self.newline_before() {
+        if self.rest_of_entity_name(PrivateNames::Rejected) && !self.newline_before() {
             let dot = self.full_start().saturating_sub(1);
             self.flag(DiagnosticKind::Grammar, 8020, (dot, dot + 1), &[]);
         }
@@ -913,7 +935,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// `parseEntityName`'s loop: pushes the names after the first on `s.names`. Returns true if it
     /// stopped between the dot and the `<` of `A.<T>`.
     #[inline]
-    fn rest_of_entity_name(&mut self) -> bool {
+    fn rest_of_entity_name(&mut self, private_names: PrivateNames) -> bool {
         while self.token() == T::Dot {
             self.next();
             let token = self.token();
@@ -922,10 +944,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 && !self.newline_before()
             {
                 self.s.names.push((self.lx.atom, self.lx.start));
+                if !self.first_parse_is_off() && token == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 continue;
             }
-            match self.name_after_dot_in_type() {
+            match self.name_after_dot_in_type(private_names) {
                 Some(name) => self.s.names.push(name),
                 None => return true,
             }
@@ -933,11 +958,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         false
     }
 
-    /// `parseRightSideOfDot(allowIdentifierNames, !allowPrivateIdentifiers)`. Returns `None` at a
+    /// `parseRightSideOfDot(allowIdentifierNames, allowPrivateIdentifiers)`. Returns `None` at a
     /// `<`, where `parseEntityName` doesn't call it.
     #[cold]
     #[inline(never)]
-    fn name_after_dot_in_type(&mut self) -> Option<(Atom, u32)> {
+    fn name_after_dot_in_type(&mut self, private_names: PrivateNames) -> Option<(Atom, u32)> {
         let token = self.token();
         // Flow's `typeof a.b` is parsed here too, and Flow has neither this rule nor the next one.
         if token == T::LessThan && !self.is_flow() {
@@ -956,6 +981,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 return Some(self.identifier_name());
             }
             // `parsePrivateIdentifier`
+            if private_names == PrivateNames::Allowed && !self.is_flow() {
+                let name = (self.lx.atom, self.lx.start);
+                self.next_after_name();
+                return Some(name);
+            }
             match self.recovers() {
                 true => self.next(),
                 false => self.fail(),
@@ -1010,7 +1040,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// doesn't rescan a `<<`, but Babel's does.
     #[inline]
     pub(crate) fn is_at_type_arguments_of_heritage_element(&mut self) -> bool {
-        if self.token() == T::LessThanLessThan && self.options.dialect.babel {
+        if self.token() == T::LessThanLessThan && self.options.dialect.is_babel() {
             self.lx.token = T::LessThan;
             self.lx.end = self.lx.start + 1;
         }
@@ -1063,12 +1093,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// `parseType` where TypeScript checks `isStartOfType` first, as `isListElement` does. For `isStartOfType` a
     /// reserved word doesn't start a type, although it can be the name in a type reference.
     fn type_in_list(&mut self) -> TypeNodeId {
-        // With recovery, `is_at_element` has already checked, and a comma is an element whose type is missing.
-        if !self.recovers() && !self.is_start_of_type() && !self.is_name_in_type_for_oxc() {
+        if !self.is_start_of_list_type() {
             self.fail();
             return TypeNodeId::NONE;
         }
         self.ty()
+    }
+
+    fn is_start_of_list_type(&mut self) -> bool {
+        // With recovery, `is_at_element` has already checked, and a comma is an element whose type is missing.
+        self.recovers() || self.is_start_of_type() || self.is_name_in_type_for_oxc()
     }
 
     /// `parseTypeArgumentsOfTypeReference`
@@ -1117,9 +1151,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         match self.token() {
             // For oxc a class extends an expression, which `{` can start. In a clause that lists
             // names, `{` is the body.
-            T::OpenBrace if self.options.dialect.oxc => !self.has_context(ctx::TYPE),
+            T::OpenBrace if self.options.dialect.is_oxc() => !self.has_context(ctx::TYPE),
             // oxc treats it as a name.
-            T::Implements if self.options.dialect.oxc => true,
+            T::Implements if self.options.dialect.is_oxc() => true,
             // `isValidHeritageClauseObjectLiteral`: `{}` is the body unless something follows that
             // can follow an element.
             T::OpenBrace => self.look_ahead(|p| {
@@ -1140,7 +1174,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 p.is_start_of_expression()
             }),
             T::LessThan if self.is_ecmascript => true,
-            T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.oxc => true,
+            T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.is_oxc() => {
+                true
+            }
             _ => self.is_start_of_left_hand_side_expression(),
         }
     }
@@ -1303,7 +1339,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         match self.token() {
             // In JavaScript no expression takes type arguments.
-            _ if !self.has_type_arguments_in_expressions => false,
+            _ if !self.has_type_arguments_in_expressions() => false,
             // `[` starts an expression, so the type arguments are only accepted if it's on the next line.
             T::OpenBracket => self.newline_before(),
             // So does `!`, and on the next line it isn't a postfix operator.
@@ -1428,15 +1464,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let mut is_first = true;
         while self.is_at_heritage_clause(std::mem::take(&mut is_first)) {
             let keyword = (self.lx.start, self.lx.end);
-            let is_extends = self.token() == T::Extends;
-            let is_first_extends = is_extends && !has_extends;
+            let clause = if self.token() == T::Extends {
+                HeritageClause::Extends
+            } else {
+                HeritageClause::Implements
+            };
+            let is_first_extends = clause == HeritageClause::Extends && !has_extends;
             if !is_first_extends && is_checked {
                 is_checked = false;
-                if is_extends {
+                if clause == HeritageClause::Extends {
                     self.flag_early_error(1172, (keyword.0, 0), &[]);
                 }
             }
-            if is_extends && self.is_for_oxc() {
+            if clause == HeritageClause::Extends && self.is_for_oxc() {
                 let errors = &mut self.f.diagnostics;
                 match (has_extends, implements.first()) {
                     (true, _) => oxc::misplaced_clause(errors, 1172, keyword, keyword),
@@ -1444,15 +1484,17 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     _ => {}
                 }
             }
-            has_extends |= is_extends;
-            if !is_extends && self.is_for_oxc() {
+            has_extends |= clause == HeritageClause::Extends;
+            if clause == HeritageClause::Implements && self.is_for_oxc() {
                 implements.push(keyword);
             }
             self.next();
             let base = self.s.ids.len();
             let mut element_error = None;
-            self.is_in_interface_extends_for_oxc = is_extends && self.is_for_oxc();
-            self.is_in_implements_for_oxc = !is_extends && self.is_for_oxc();
+            self.is_in_interface_extends_for_oxc =
+                clause == HeritageClause::Extends && self.is_for_oxc();
+            self.is_in_implements_for_oxc =
+                clause == HeritageClause::Implements && self.is_for_oxc();
             let (count, comma) = self.heritage_elements(|p, _| {
                 let first_token = (p.lx.start, p.lx.end);
                 let is_yield = p.is_in_interface_extends_for_oxc && p.is_at_yield_operator();
@@ -1470,7 +1512,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         p.token(),
                         T::Comma | T::OpenBrace | T::Extends | T::Implements | T::Eof
                     );
-                if is_extends
+                if clause == HeritageClause::Extends
                     && p.is_for_oxc()
                     && !is_private_name
                     && !(is_yield && is_one_token && !can_end)
@@ -1488,10 +1530,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             // with a comma, right before the body.
             if (comma.is_some() || count == 0) && self.is_for_oxc() {
                 match comma {
-                    Some(comma) if is_extends && self.token() == T::OpenBrace => {
+                    Some(comma)
+                        if clause == HeritageClause::Extends && self.token() == T::OpenBrace =>
+                    {
                         oxc::trailing_comma(&mut self.f.diagnostics, comma);
                     }
-                    None if is_extends && self.token() == T::OpenBrace => {}
+                    None if clause == HeritageClause::Extends && self.token() == T::OpenBrace => {}
                     _ => self.unexpected_like_oxc(),
                 }
             }
@@ -1532,7 +1576,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn type_query(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
-        // `parseEntityName(allowReservedWords, nil)`
+        // `parseEntityName(allowReservedWords, allowPrivateName, nil)`
         let base = self.s.names.len();
         let first = match self.token().is_identifier_or_keyword() {
             true => self.identifier_name(),
@@ -1543,7 +1587,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
         };
         self.s.names.push(first);
-        self.rest_of_entity_name();
+        self.rest_of_entity_name(PrivateNames::Allowed);
         // Don't look up the atom of a missing name.
         if self.has_failed() {
             self.s.names.truncate(base);
@@ -1624,7 +1668,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
                 false => self.missing_qualifier_of_import_type(),
             }
-            self.rest_of_entity_name();
+            self.rest_of_entity_name(PrivateNames::Rejected);
             let names = self.s.names.get(base..).unwrap_or_default();
             if !names.is_empty() {
                 name = self.f.entity_name(names.iter().copied());
@@ -1706,7 +1750,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::Assert => {
                 // A syntax error in the native parser, a grammar error in TypeScript 5.
                 let at = (self.pos(), 0);
-                match self.options.dialect.typescript_5 {
+                match self.options.dialect.is_typescript_5() {
                     true => self.flag(DiagnosticKind::Grammar, 2880, at, &[]),
                     false => self.error_and_continue(2880, at),
                 }
@@ -1718,7 +1762,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 ImportAttributesToken::With
             }
         };
-        let mode = self.import_attributes(true);
+        let mode = self.import_attributes(PartOf::Type);
         self.eat(T::Comma);
         if !self.eat(T::CloseBrace) {
             self.unclosed_import_attributes(open);
@@ -1795,7 +1839,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         self.leave_list(lists);
         self.expect(T::CloseBracket);
-        if self.reports_like_oxc() && self.s.tuple_elems[base..].iter().any(|it| it.optional) {
+        if self.reports_like_oxc()
+            && self.s.tuple_elems[base..]
+                .iter()
+                .any(TupleElem::is_optional)
+        {
             oxc::tuple_elements(&mut self.f.diagnostics, &self.s.tuple_elems[base..]);
         }
         let elements = take_span!(self, tuple_elems, base);
@@ -1815,14 +1863,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             p.token() == T::Colon || p.eat(T::Question) && p.token() == T::Colon
         });
         let has_dots = self.eat(T::DotDotDot);
+        if is_named && !has_dots && !self.is_start_of_list_type() && !self.is_for_oxc() {
+            self.fail();
+            return;
+        }
         let mut element = TupleElem {
             ty: TypeNodeId::NONE,
             written: TypeNodeId::NONE,
             member_type: TupleMemberType::Plain,
             name: Atom::NONE,
-            optional: false,
-            rest: has_dots,
-            has_dots,
+            form: match has_dots {
+                true => TupleElemForm::Rest,
+                false => TupleElemForm::Required,
+            },
             start,
             end: 0,
         };
@@ -1830,7 +1883,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             element.name = self.lx.atom;
             self.note_name_in_type(element.name, start);
             self.next_after_name();
-            element.optional = self.eat(T::Question);
+            if self.eat(T::Question) {
+                element.form = match has_dots {
+                    true => TupleElemForm::OptionalAfterDots,
+                    false => TupleElemForm::Optional,
+                };
+            }
             self.expect(T::Colon);
             // `parseTupleElementType`
             let type_start = self.pos();
@@ -1839,7 +1897,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             element.written = element.ty;
             element.end = self.prev_end();
             if has_dots_before_type
-                || has_dots && element.optional
+                || element.form == TupleElemForm::OptionalAfterDots
                 || self.last_nullable_type == (element.ty, element.end)
             {
                 self.check_named_tuple_member(&mut element, type_start, has_dots_before_type);
@@ -1850,7 +1908,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             element.ty = self.type_in_list();
             if !has_dots && let Some(ty) = self.unwrap_nullable_type(element.ty) {
                 element.ty = ty;
-                element.optional = true;
+                element.form = TupleElemForm::Optional;
             }
             element.written = element.ty;
             element.end = self.prev_end();
@@ -1869,7 +1927,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 TypeNodeKind::JSDoc {
                     ty: operand,
                     kind: JSDocTypeKind::Nullable,
-                    is_postfix: true,
+                    fixity: Fixity::Postfix,
                 },
             ..
         }) = self.f.types.last()
@@ -1916,11 +1974,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let members = self.f.list(&[operand, undefined]);
             element.ty = self.add_type(TypeNodeKind::Union(members), type_start, element.end);
         }
-        if element.has_dots && element.optional {
+        if element.form == TupleElemForm::OptionalAfterDots {
             let at = (element.start, element.end);
             self.flag(DiagnosticKind::Grammar, 5085, at, &[]);
-            // `getTupleElementFlags`: it counts as optional, not as rest.
-            element.rest = false;
             element.ty = self.rest_element_type(element.ty);
         }
     }
@@ -1950,21 +2006,21 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn mapped_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
-        let (mut readonly, mut is_readonly_with_plus) = (MappedModifier::None, false);
+        let mut readonly_token = MappedToken::None;
         match self.token() {
             T::Readonly => {
                 self.next();
-                readonly = MappedModifier::Add;
+                readonly_token = MappedToken::Bare;
             }
             T::Plus => {
                 self.next();
                 self.expect(T::Readonly);
-                (readonly, is_readonly_with_plus) = (MappedModifier::Add, true);
+                readonly_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
                 self.expect(T::Readonly);
-                readonly = MappedModifier::Remove;
+                readonly_token = MappedToken::Minus;
             }
             _ => {}
         }
@@ -1980,26 +2036,26 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => TypeNodeId::NONE,
         };
         self.expect(T::CloseBracket);
-        let (mut optional, mut is_optional_with_plus) = (MappedModifier::None, false);
+        let mut question_token = MappedToken::None;
         match self.token() {
             T::Question => {
                 self.next();
-                optional = MappedModifier::Add;
+                question_token = MappedToken::Bare;
             }
             T::Plus => {
                 self.next();
                 self.expect(T::Question);
-                (optional, is_optional_with_plus) = (MappedModifier::Add, true);
+                question_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
                 self.expect(T::Question);
-                optional = MappedModifier::Remove;
+                question_token = MappedToken::Minus;
             }
             _ => {}
         }
         let ty = self.type_annotation();
-        match self.options.dialect.oxc {
+        match self.options.dialect.is_oxc() {
             // oxc expects the `}` next, with or without a `;` first.
             true => _ = self.eat(T::Semicolon),
             false => self.semicolon(),
@@ -2023,10 +2079,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             param,
             name_ty,
             ty,
-            readonly,
-            optional,
-            is_readonly_with_plus,
-            is_optional_with_plus,
+            readonly_token,
+            question_token,
             members,
         });
         self.finish_type(TypeNodeKind::Mapped(mapped), start)
@@ -2058,7 +2112,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseTypeLiteral`
-    fn type_literal(&mut self) -> TypeNodeId {
+    pub(super) fn type_literal(&mut self) -> TypeNodeId {
         let start = self.pos();
         let members = self.object_type_members();
         self.finish_type(TypeNodeKind::Object(members), start)
@@ -2207,8 +2261,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor: bracket,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         Member {
             kind: MemberKind::IndexSignature,
@@ -2272,8 +2325,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         if self.is_odd_function((kind, flags), parameters, &FnBody::None) {
             self.check_function_like_oxc(func, 0);
@@ -2418,11 +2470,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let saved = self.enter_context(0, ctx::TYPE);
         let (body, open) = self.function_block(0, Prologue::Directives);
         self.context = saved;
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         if let Some(accessor) = self.f.fns.get_mut(func.idx()) {
             accessor.body = body;
-            accessor.is_strict = is_strict;
-            accessor.is_strict_by_syntax = is_strict;
+            accessor.strictness = strictness;
         }
         self.f.body_starts.push((func, open));
         let at = (open, self.prev_end());

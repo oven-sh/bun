@@ -25,6 +25,21 @@ impl FileLowering<'_, '_, '_, '_> {
         self.intern_function_name(binding, func.name)
     }
 
+    /// Whether the function has a name of its own, and shows it.
+    pub(in crate::lower) fn shows_own_name(&self, function: FnId) -> bool {
+        let func = self.hir[function];
+        if func.name.is_none() {
+            return false;
+        }
+        match self.bound.fns[function.idx()].owner {
+            FnOwner::Expr(value) if func.kind == FnKind::Expr => {
+                let own_name = self.bound.declared_symbol(Decl::Fn(function));
+                !self.leaves_out_own_name(value, Binding::Symbol(own_name))
+            }
+            _ => true,
+        }
+    }
+
     pub(in crate::lower) fn is_derived_constructor(&self, function: FnId) -> bool {
         let class = self.bound.function_class(function);
         self.hir.runtime_function_kind(function) == FnKind::Constructor
@@ -80,7 +95,8 @@ impl FileLowering<'_, '_, '_, '_> {
                     | FunctionKey::PrivateNameTest { .. }
                     | FunctionKey::ModuleRequest { .. }
                     | FunctionKey::CopiedGetter { .. }
-                    | FunctionKey::PrototypeMaker(_)) => return Some(enclosing),
+                    | FunctionKey::PrototypeMaker(_)
+                    | FunctionKey::ExportSetter { .. }) => return Some(enclosing),
                 },
                 CodeUnit::FieldInitializer(member) => bound.member_class(member)?,
             };
@@ -309,6 +325,10 @@ fn create_source_header(
         header.position = file.parameters_position(function);
     }
     header.flags |= compute_source_flags(hir, function);
+    let shows_own_name = file.shows_own_name(function);
+    if shows_own_name {
+        header.flags |= FunctionFlags::HAS_EXPLICIT_NAME;
+    }
     if file.inputs.library_functions.is_left_out(source) {
         header.flags = header
             .flags
@@ -316,7 +336,7 @@ fn create_source_header(
     }
     header.name = match name {
         Some(name) => Some(name),
-        None if func.name.is_some() => Some(file.intern_own_name(function)),
+        None if shows_own_name => Some(file.intern_own_name(function)),
         None if func.flags.contains(Flags::DEFAULT) => {
             header.flags |= FunctionFlags::HAS_EXPLICIT_NAME;
             file.default_export_name()
@@ -410,11 +430,8 @@ fn find_frames_mark(file: &FileLowering<'_, '_, '_, '_>, function: FnId) -> Opti
 fn compute_source_flags(hir: &hir::File<'_>, function: FnId) -> FunctionFlags {
     let func = hir[function];
     let mut flags = generator::coroutine_flags(hir, function);
-    if !func.is_strict {
+    if !func.is_strict() {
         flags |= FunctionFlags::IS_SLOPPY;
-    }
-    if func.name.is_some() {
-        flags |= FunctionFlags::HAS_EXPLICIT_NAME;
     }
     let last_parameter = func.params.iter().next_back();
     if last_parameter.is_some_and(|parameter| hir[parameter].flags.contains(Flags::REST)) {

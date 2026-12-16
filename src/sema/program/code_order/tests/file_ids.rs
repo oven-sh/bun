@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::code_test_host::{ParsePayload, TEXT_LOADER};
+use crate::resolve::CaseSensitivity;
 
 const MIXED_PROGRAM: &[(&str, &str)] = &[
     (
@@ -225,7 +226,7 @@ fn libraries_load_without_root_files() {
     };
     with_build(&build, |files| {
         let library = file_at(files, "/lib/lib.es5.d.ts");
-        assert!(files.module(library).is_lib);
+        assert!(files.module(library).is_lib());
         assert_eq!(files.role(library), FileRole::TypesOnly);
         assert!(files.compiled(library).is_none());
         assert_eq!(files.order, [library, file_at(files, "/main.ts")]);
@@ -252,7 +253,7 @@ fn payload_is_found_by_file() {
 #[test]
 fn code_file_keeps_analysis_and_payload_when_ids_shift() {
     let host = StatementsHost {
-        is_case_sensitive: false,
+        case_sensitivity: CaseSensitivity::Insensitive,
         ..host_of(&[
             ("/lib.ts", ""),
             ("/main.ts", "import \"./a\""),
@@ -281,7 +282,7 @@ fn code_file_keeps_analysis_and_payload_when_ids_shift() {
 #[test]
 fn spellings_of_one_file_are_one_module() {
     let host = StatementsHost {
-        is_case_sensitive: false,
+        case_sensitivity: CaseSensitivity::Insensitive,
         ..host_of(&[
             ("/main.ts", "import \"./a\"\nimport \"./b\""),
             ("/a.ts", ""),
@@ -331,7 +332,7 @@ fn with_code_files(
     let mut code_files = CodeFiles {
         session: &session,
         atoms: Interner::new_in(&session),
-        is_case_sensitive: true,
+        case_sensitivity: CaseSensitivity::Sensitive,
         entries: files_of_entries
             .iter()
             .copied()

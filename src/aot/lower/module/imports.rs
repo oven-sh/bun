@@ -684,7 +684,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             _ => None,
         };
         let name = match file.hir.member_key(access) {
-            Some((_, MemberKey::Name(name))) => file.intern_atom(name),
+            Some((_, MemberKey::Name(name))) => match binding {
+                ImportBinding::Variable(variable) => file.intern_name_of_variable(variable, name),
+                _ => file.intern_atom(name),
+            },
             Some((_, MemberKey::PrivateName(_) | MemberKey::Computed(_))) | None => {
                 debug_assert!(
                     false,

@@ -221,13 +221,7 @@ impl ResolveMessage {
         // Keep `String(err)` consistent with `err.message`/`err.stack`, which
         // route through `node_message()` for the reshaped module-not-found
         // cases.
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "ResolveMessage: {}",
-            bstr::BStr::new(&self.get_message())
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("ResolveMessage: {}", bstr::BStr::new(&self.get_message())).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 
@@ -272,17 +266,13 @@ impl ResolveMessage {
         Ok(object)
     }
 
-    pub fn create(
-        global: &JSGlobalObject,
-        msg: &bun_ast::Msg,
-        referrer: &[u8],
-    ) -> JsResult<JSValue> {
+    pub fn create(global: &JSGlobalObject, msg: &bun_ast::Msg, referrer: &[u8]) -> JSValue {
         let resolve_error = ResolveMessage {
             msg: msg.clone(),
             referrer: Box::<[u8]>::from(referrer),
             logged: Cell::new(false),
         };
-        Ok(resolve_error.to_js(global))
+        resolve_error.to_js(global)
     }
 
     /// What a failed resolution of `specifier` from `referrer` throws.
@@ -291,7 +281,7 @@ impl ResolveMessage {
         specifier: &[u8],
         referrer: &[u8],
         import_kind: ImportKind,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let text = Self::fmt(
             specifier,
             referrer,
@@ -456,5 +446,4 @@ pub(crate) extern "C" fn ResolveMessage__createModuleNotFound(
         referrer.slice(),
         import_kind,
     )
-    .unwrap_or_else(|error| global.take_exception(error))
 }

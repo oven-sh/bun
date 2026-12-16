@@ -29,7 +29,7 @@ impl Rule for NoRenderReturnValue {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         // oxlint skips files that can't contain JSX. upstream treats a private name like the plain name.
         let is_candidate = !is_oxlint || is_jsx(file);
         let is_mentioned = file.mentions("render") || (!is_oxlint && file.mentions("#render"));
@@ -44,7 +44,7 @@ impl Rule for NoRenderReturnValue {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint's AST has a node for parentheses.
         let is_wrapped = |it: Expr<'a>| it.is_chain_root() || (is_oxlint && it.is_parenthesized());
         let Some(callee) = e.callee().filter(|&it| !is_wrapped(it)) else {

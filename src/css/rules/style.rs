@@ -31,17 +31,22 @@ impl<'bump, R> StyleRule<'bump, R> {
     /// Returns a hash of this rule for use when deduplicating.
     /// Includes the selectors and properties.
     pub(crate) fn hash_key(&self) -> u64 {
-        use core::hash::Hash;
         // Wyhash seeded with 0 — same algorithm as bun.hash
         let mut hasher = bun_wyhash::Wyhash::init(0);
         self.selectors.hash(&mut hasher);
-        for decl in self.declarations.declarations.iter() {
-            decl.property_id().hash(&mut hasher);
-        }
-        for decl in self.declarations.important_declarations.iter() {
-            decl.property_id().hash(&mut hasher);
-        }
-        hasher.final_()
+        // `hasher` would copy each of these small writes to a buffer first.
+        let block = &self.declarations;
+        let declarations = block
+            .declarations
+            .iter()
+            .chain(block.important_declarations.iter());
+        declarations.fold(hasher.final_(), |hash, decl| {
+            let property = match decl.property_id() {
+                css::css_parser::PropertyId::Custom(name) => bun_wyhash::hash(name.as_str()),
+                id => id.tag() as u64,
+            };
+            (hash.rotate_left(5) ^ property).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        })
     }
 
     /// Not with nested rules: the `:is(list)` that their `&` compiles to forgives the unknown prefix.
@@ -191,9 +196,7 @@ impl<'bump, R> StyleRule<'bump, R> {
         let has_declarations = supports_nesting || len > 0 || self.rules.v.len() == 0;
 
         if has_declarations {
-            //   #[cfg(feature = "sourcemap")]
-            //   dest.add_mapping(self.loc);
-
+            dest.add_mapping(self.loc);
             // Each rule prelude gets its own budget for `&` substitutions when
             // compiling nesting (see `serialize::serialize_nesting`).
             dest.nesting_expansions = 0;

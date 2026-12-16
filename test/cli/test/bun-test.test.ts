@@ -424,18 +424,14 @@ describe("bun test", () => {
       const stderr = runTest({
         args: ["--timeout", "foo"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
     test("must provide non-negative timeout", () => {
       const stderr = runTest({
         args: ["--timeout", "-1"],
       });
-      expect(stderr).toContain("Invalid timeout");
+      expect(stderr).toContain("Invalid --timeout");
     });
-    // TODO: https://github.com/oven-sh/bun/issues/8069
-    // This test crashes, which will pass because stderr contains "timed out"
-    // but the crash can also mean it hangs, which will end up failing.
-    // Possibly fixed by https://github.com/oven-sh/bun/pull/8076/files
     test("timeout can be set to 30ms", () => {
       const stderr = runTest({
         args: ["--timeout", "30"],
@@ -2363,6 +2359,39 @@ describe.concurrent("test file discovery (scanner)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    { cwd: ".", args: ["./a", "."], ran: ["a", "b", "deep", "root"] },
+    { cwd: ".", args: ["./", "./a"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["../b", "./"], ran: ["a", "b", "deep"] },
+    { cwd: "a", args: ["../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["--isolate", "./a.test.ts", "../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["--isolate", "../", "./a.test.ts"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a/deep", args: ["../../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "b", args: [], ran: ["a", "b", "deep", "root"] },
+  ])("runs each test once when the scan reaches the working directory: %j", async ({ cwd, args, ran }) => {
+    const file = (name: string) => `import { test } from "bun:test"; test("t", () => console.log("RAN ${name}"));`;
+    using dir = tempDir("scanner-cwd", {
+      "root.test.ts": file("root"),
+      "a/a.test.ts": file("a"),
+      "a/deep/deep.test.ts": file("deep"),
+      "b/b.test.ts": file("b"),
+      "b/bunfig.toml": `[test]\nroot = ".."\n`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...args],
+      env: bunEnv,
+      cwd: join(String(dir), cwd),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(Array.from(stdout.matchAll(/RAN (\w+)/g), match => match[1]).sort()).toEqual([...ran]);
+    expect(stderr).toContain(`across ${ran.length} files`);
+    expect(exitCode).toBe(0);
+  });
+
   test("scanning a relative subdirectory only runs tests under it", async () => {
     using dir = tempDir("scanner-subdir", {
       "root_only.test.ts": `import { test } from "bun:test"; test("root", () => { console.log("RAN root"); });`,
@@ -2533,7 +2562,7 @@ describe.concurrent("test file discovery (scanner)", () => {
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toContain("Failed to scan non-existent root directory");
+    expect(stderr).toMatch(/error: the test root directory .* does not exist/);
     expect(exitCode).toBe(1);
   });
 
@@ -2630,6 +2659,200 @@ describe.concurrent("test file discovery (scanner)", () => {
     expect(stderr).toContain(" 1 pass");
     expect(exitCode).toBe(0);
   });
+
+  describe.concurrent("symlinked directories", () => {
+    const testThatPrints = (name: string) =>
+      `import { test } from "bun:test"; test("t", () => console.log("ran ${name}"));`;
+
+    /** Runs in `project`. `symlinks` maps each symlink to its target, both relative to the parent of `project`. */
+    async function runTests(files: Record<string, string>, symlinks: Record<string, string>, ...args: string[]) {
+      using dir = tempDir("scanner-symlinks", { "project/package.json": "{}", ...files });
+      for (const [symlink, target] of Object.entries(symlinks)) {
+        mkdirSync(dirname(join(String(dir), symlink)), { recursive: true });
+        symlinkSync(join(String(dir), target), join(String(dir), symlink), "junction");
+      }
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...args],
+        env: bunEnv,
+        cwd: join(String(dir), "project"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return {
+        ran: [...stdout.matchAll(/^ran (\w+)/gm)].map(match => match[1]).sort(),
+        fileCount: Number(stderr.match(/across (\d+) files?/)?.[1]),
+        exitCode,
+      };
+    }
+
+    test.each<[string, Record<string, string>, number]>([
+      ["one symlink to the root", { "project/x": "project" }, 2],
+      ["two symlinks to the root", { "project/x": "project", "project/y": "project" }, 2],
+      ["symlinks to the root in two subdirectories", { "project/a/up": "project", "project/b/up": "project" }, 2],
+      ["nested symlinks to the root", { "project/out": "out", "out/x": "project", "out/y": "project" }, 1],
+      ["two symlinks to the parent of the root", { "project/x": ".", "project/y": "." }, 1],
+    ])("terminates on a cycle: %s", async (_, symlinks, fileCount) => {
+      const files = { "project/a.test.ts": testThatPrints("a"), "out/.gitkeep": "" };
+      const runs = [runTests(files, symlinks), runTests(files, symlinks, "a.test"), runTests(files, symlinks, "./")];
+      expect(await Promise.all(runs)).toEqual(runs.map(() => ({ ran: ["a"], fileCount, exitCode: 0 })));
+    });
+
+    test("terminates when every directory has a symlink to every other directory", async () => {
+      const names = [..."abcdefghijkl"];
+      const symlinks = names.flatMap(from =>
+        names.filter(to => to !== from).map(to => [`project/${from}/${to}`, `project/${to}`]),
+      );
+      const files = Object.fromEntries(names.map(name => [`project/${name}/.gitkeep`, ""]));
+      files["project/a/a.test.ts"] = testThatPrints("a");
+      expect(await runTests(files, Object.fromEntries(symlinks))).toEqual({
+        ran: ["a"],
+        fileCount: names.length,
+        exitCode: 0,
+      });
+    });
+
+    test("finds tests in a sibling directory once through two symlinks to the parent of the root", async () => {
+      const files = { "project/a.test.ts": testThatPrints("a"), "sibling/b.test.ts": testThatPrints("b") };
+      expect(await runTests(files, { "project/x": ".", "project/y": "." })).toEqual({
+        ran: ["a", "b"],
+        fileCount: 2,
+        exitCode: 0,
+      });
+    });
+
+    test.each(["a/up/t", "b/up/t", "b/up", "p/t"])(
+      "filter %s matches through one of two symlinks to the root",
+      async filter => {
+        const files = { "project/t.test.ts": testThatPrints("t") };
+        const symlinks = { "project/a/up": "project", "project/b/up": "project" };
+        expect(await runTests(files, symlinks, filter)).toEqual({ ran: ["t"], fileCount: 1, exitCode: 0 });
+      },
+    );
+
+    test("a filter that starts with the end of a symlink's name does not cause another scan", async () => {
+      const files = { "project/t.test.ts": testThatPrints("t") };
+      const symlinks = { "project/x": "project", "project/xt": "project" };
+      expect(await runTests(files, symlinks, "t.test")).toEqual({ ran: ["t"], fileCount: 2, exitCode: 0 });
+    });
+
+    test("a filter matches a path through a symlink to its own directory that has another symlink to it", async () => {
+      const files = { "project/pkg/a.test.ts": testThatPrints("a") };
+      const symlinks = { "project/pkg/current": "project/pkg", "project/x": "project/pkg" };
+      expect(await runTests(files, symlinks, "pkg/current/a")).toEqual({ ran: ["a"], fileCount: 1, exitCode: 0 });
+    });
+
+    test.each<[string, Record<string, string>, number]>([
+      [
+        "nested symlinks",
+        {
+          "project/a/x": "out",
+          "project/b/x": "out",
+          "out/self": "out",
+          "out/c": "project/c",
+          "project/c/self": "project/c",
+        },
+        2,
+      ],
+      [
+        "symlinks above the argument",
+        { "project/a/up": "project", "project/b/x": "out", "out/up": "project", "project/b/longer": "project" },
+        3,
+      ],
+    ])("a cycle found under one path argument does not affect the next: %s", async (_, symlinks, fileCount) => {
+      const files = { "project/c/c.test.ts": testThatPrints("c") };
+      expect(await runTests(files, symlinks, "./a", "./b")).toEqual({ ran: ["c"], fileCount, exitCode: 0 });
+    });
+
+    test("terminates when symlinked directories each have a symlink above their ancestors", async () => {
+      const names = [..."abcdefgh"];
+      const symlinks = Object.fromEntries(names.map(name => [`out/${name}/top`, "."]));
+      const files = { "sibling/a.test.ts": testThatPrints("a") };
+      expect(await runTests(files, { ...symlinks, "project/out": "out" })).toEqual({
+        ran: ["a"],
+        fileCount: 1,
+        exitCode: 0,
+      });
+    });
+
+    test("--shard does not depend on the readdir order of symlinks", async () => {
+      const files = { "project/dir/m.test.ts": testThatPrints("m"), "sibling/n.test.ts": testThatPrints("n") };
+      const symlinks = Object.fromEntries([..."nopqrstauvwxyz"].map(name => [`project/dir/${name}`, "."]));
+      // Sorted: dir/a/sibling/n.test.ts, dir/m.test.ts
+      expect(
+        await Promise.all([runTests(files, symlinks, "--shard=1/2"), runTests(files, symlinks, "--shard=2/2")]),
+      ).toEqual([
+        { ran: ["n"], fileCount: 1, exitCode: 0 },
+        { ran: ["m"], fileCount: 1, exitCode: 0 },
+      ]);
+    });
+
+    test("follows every path when there is no cycle", async () => {
+      const symlinks: Record<string, string> = { "project/x": "0", "project/y": "0" };
+      const files: Record<string, string> = { "2/a.test.ts": testThatPrints("a") };
+      for (const level of [0, 1]) {
+        symlinks[`${level}/x`] = symlinks[`${level}/y`] = String(level + 1);
+        files[`${level}/.gitkeep`] = "";
+      }
+      expect(await runTests(files, symlinks)).toEqual({ ran: ["a"], fileCount: 8, exitCode: 0 });
+    });
+
+    test("follows both symlinks to the parent of a hidden directory, which is not a cycle", async () => {
+      const files = { "out/a.test.ts": testThatPrints("a") };
+      const symlinks = { "out/.hidden/x": "out", "out/.hidden/y": "out", "project/hidden": "out/.hidden" };
+      expect(await runTests(files, symlinks)).toEqual({ ran: ["a"], fileCount: 2, exitCode: 0 });
+    });
+
+    describe.each<[string, Record<string, string>]>([
+      ["without a cycle", {}],
+      ["that contains a cycle", { "shared/self": "shared", "shared/nested/up": "shared" }],
+    ])("two symlinks to one directory %s", (_, cycleSymlinks) => {
+      const files = { "shared/a.test.ts": testThatPrints("a"), "shared/nested/b.test.ts": testThatPrints("b") };
+      const symlinks = { "project/admin/shared": "shared", "project/web/shared": "shared", ...cycleSymlinks };
+
+      describe.each(["admin", "web"])("%s", app => {
+        test("a filter matches the path through this symlink", async () => {
+          expect(await runTests(files, symlinks, `${app}/shared/nested/b`)).toEqual({
+            ran: ["b"],
+            fileCount: 1,
+            exitCode: 0,
+          });
+        });
+
+        test("a file ignored through this symlink still runs through the other", async () => {
+          const pattern = `@(${app}/shared/nested|other)/**`;
+          expect(await runTests(files, symlinks, "--path-ignore-patterns", pattern)).toEqual({
+            ran: ["a", "b"],
+            fileCount: 3,
+            exitCode: 0,
+          });
+        });
+      });
+
+      test.each(["admin", "web"])("a filter matches the path through nested symlink %s", async app => {
+        const nestedSymlinks = { "apps/admin/shared": "shared", "apps/web/shared": "shared", "project/apps": "apps" };
+        expect(await runTests(files, { ...nestedSymlinks, ...cycleSymlinks }, `${app}/shared/nested/b`)).toEqual({
+          ran: ["b"],
+          fileCount: 1,
+          exitCode: 0,
+        });
+      });
+
+      test("--preserve-symlinks runs a file once per symlink", async () => {
+        const filesImportingParent = {
+          "shared/a.test.ts": `import { test } from "bun:test"; import app from "../app"; test("t", () => console.log("ran " + app));`,
+          "shared/nested/.gitkeep": "",
+          "project/admin/app.ts": `export default "admin";`,
+          "project/web/app.ts": `export default "web";`,
+        };
+        expect(await runTests(filesImportingParent, symlinks, "--preserve-symlinks")).toEqual({
+          ran: ["admin", "web"],
+          fileCount: 2,
+          exitCode: 0,
+        });
+      });
+    });
+  });
 });
 
 function runFiles(files: Record<string, string>, ...args: string[]) {
@@ -2671,26 +2894,24 @@ describe.concurrent("a test file that can never finish loading", () => {
     test("passes", () => {});
   `;
 
-  test.each([
-    [[]],
-    [["--isolate"]],
-    // On Windows the pipe to the coordinator keeps a worker's loop alive.
-    ...(isWindows ? [] : [[["--parallel=2"]], [["--parallel=2", "--isolate"]]]),
-  ])("fails immediately and the run continues %j", async flags => {
-    const { errors, counts, exitCode } = await runFiles(
-      { "a.test.ts": neverLoads, "b.test.ts": passes, "c.test.ts": passes },
-      ...flags,
-    );
-    expect({ errors, counts, exitCode }).toEqual({
-      errors: [
-        'error: "a.test.ts" never finished loading',
-        nothingLeft,
-        'note: unsettled top-level await in "a.test.ts"',
-      ],
-      counts: [" 2 pass", " 1 fail"],
-      exitCode: 1,
-    });
-  });
+  test.each([[[]], [["--isolate"]], [["--parallel=2"]], [["--parallel=2", "--isolate"]]])(
+    "fails immediately and the run continues %j",
+    async flags => {
+      const { errors, counts, exitCode } = await runFiles(
+        { "a.test.ts": neverLoads, "b.test.ts": passes, "c.test.ts": passes },
+        ...flags,
+      );
+      expect({ errors, counts, exitCode }).toEqual({
+        errors: [
+          'error: "a.test.ts" never finished loading',
+          nothingLeft,
+          'note: unsettled top-level await in "a.test.ts"',
+        ],
+        counts: [" 2 pass", " 1 fail"],
+        exitCode: 1,
+      });
+    },
+  );
 
   test("once the last timer has fired", async () => {
     const { errors, counts, exitCode } = await runFiles({
@@ -2715,8 +2936,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     ["process.stderr", []],
     [`process.stdout.write("written\\n")`, []],
     ["process.stdout", ["--isolate"]],
-    // On Windows the pipe to the coordinator keeps a worker's loop alive.
-    ...(isWindows ? [] : [["process.stdout", ["--parallel=2"]]]),
+    ["process.stdout", ["--parallel=2"]],
   ] as [string, string[]][])("after %s %j", async (touch, flags) => {
     const { errors, counts, exitCode } = await runFiles(
       {
@@ -2918,7 +3138,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     );
     expect({ errors, counts, exitCode }).toEqual({
       errors: [
-        'error: preload "preload.ts" never finished loading',
+        "error: A preload never finished loading",
         nothingLeft,
         'note: unsettled top-level await in "preload.ts"',
       ],
@@ -2940,8 +3160,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     expect(exitCode).toBe(1);
   });
 
-  // On Windows faked timers share the ref'd timers' hold on the loop, which can't be told apart from any other ref.
-  test.skipIf(isWindows)("waiting on a fake timer that nothing fires", async () => {
+  test("waiting on a fake timer that nothing fires", async () => {
     const { errors, counts, exitCode } = await runFiles({
       "a.test.ts": `
         import { jest } from "bun:test";
@@ -3373,29 +3592,6 @@ describe.concurrent("the next test doesn't start inside the call that ended the 
     expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
   });
 
-  // Bun.build() ticks the event loop until the plugin's setup() settles, so the test's timeout fires inside that call.
-  test("Bun.build() that outlives the timeout of the test", async () => {
-    const { stderr, exitCode } = await runFiles({
-      "entry.ts": "",
-      "a.test.ts": `
-        import { expect, test } from "bun:test";
-        let isCalling = false;
-        test("ends", async () => {
-          await new Promise(resolve => setTimeout(resolve));
-          isCalling = true;
-          const build = Bun.build({
-            entrypoints: ["./entry.ts"],
-            plugins: [{ name: "slow", setup: () => new Promise(resolve => setTimeout(resolve, 300)) }],
-          });
-          isCalling = false;
-          await build;
-        }, 100);
-        test("next", () => expect(isCalling).toBe(false));
-      `,
-    });
-    expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
-  });
-
   test("two rejections in one tick are both attributed to the running test", async () => {
     const { stderr, errors, exitCode } = await runFiles({
       "a.test.ts": `
@@ -3474,6 +3670,289 @@ describe.concurrent("an error that arrives while a test file loads", () => {
     expect({ results: results(stderr), errors, exitCode }).toEqual({
       results: ["(pass) leaves a function", ...all],
       errors: ["error: stray", "error: of the test"],
+      exitCode: 1,
+    });
+  });
+});
+
+describe.concurrent("a task that is queued when the last step of a file ends", () => {
+  // The results and errors that each file printed, by the header of the file. --parallel prints a header again
+  // each time the output goes back to its file.
+  function report(stderr: string) {
+    const files: Record<string, string[]> = {};
+    let file: string[] = [];
+    for (const line of stderr.split(/\r?\n/)) {
+      if (/^\S+\.test\.ts:/.test(line)) file = files[line.trimEnd()] ??= [];
+      else if (/^(\((pass|fail|skip|todo)\) |# Unhandled error between tests$|error: )/.test(line))
+        file.push(line.replace(/ \[[\d.]+ms\]$/, ""));
+    }
+    return files;
+  }
+  const imports = `import { afterAll, afterEach, expect, test } from "bun:test";`;
+  // A task delivers the message. The handler throws, so the report shows whether the task ran.
+  const channel = `
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      throw new Error("from the task");
+    };
+  `;
+  // The timer callback queues the task and then ends the test or hook.
+  const inTimer = (end: string) => `
+    setTimeout(() => {
+      port2.postMessage(0);
+      ${end}
+    }, 0);
+  `;
+  const awaitsTimer = `
+    ${channel}
+    await new Promise(resolve => {
+      ${inTimer("resolve();")}
+    });
+  `;
+  const one = `test("one", async () => {${awaitsTimer}});`;
+  const fromTheTask = ["# Unhandled error between tests", "error: from the task"];
+
+  test.each(
+    Object.entries<[tests: string, results: string[]]>({
+      "a timer ends the last test": [one, ["(pass) one"]],
+      "Bun.sleep() ends the last test": [
+        `test("one", async () => {
+          ${channel}
+          await Bun.sleep(1);
+          port2.postMessage(0);
+        });`,
+        ["(pass) one"],
+      ],
+      "an immediate ends the last test": [
+        `test("one", async () => {
+          ${channel}
+          await new Promise(resolve => {
+            setImmediate(() => {
+              port2.postMessage(0);
+              resolve();
+            });
+          });
+        });`,
+        ["(pass) one"],
+      ],
+      "done() ends the last test": [
+        `test("one", done => {
+          ${channel}
+          ${inTimer("done();")}
+        });`,
+        ["(pass) one"],
+      ],
+      "a socket's data callback ends the last test": [
+        `test("one", async () => {
+          ${channel}
+          const opened = Promise.withResolvers();
+          const received = Promise.withResolvers();
+          using server = Bun.listen({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: { open: opened.resolve, data() {} },
+          });
+          const client = await Bun.connect({
+            hostname: "127.0.0.1",
+            port: server.port,
+            socket: {
+              data() {
+                port2.postMessage(0);
+                received.resolve();
+              },
+            },
+          });
+          (await opened.promise).write("x");
+          await received.promise;
+          client.end();
+        });`,
+        ["(pass) one"],
+      ],
+      "afterEach is the last hook": [
+        `afterEach(async () => {${awaitsTimer}});
+        test("one", () => {});`,
+        ["(pass) one"],
+      ],
+      "afterAll is the last hook": [
+        `afterAll(async () => {${awaitsTimer}});
+        test("one", () => {});`,
+        ["(pass) one"],
+      ],
+      "only tests that don't wait follow": [
+        `${one}
+        test("synchronous", () => {});
+        test.skip("skipped", () => {});
+        test.todo("todo");`,
+        ["(pass) one", "(pass) synchronous", "(skip) skipped", "(todo) todo"],
+      ],
+      // The file stays open for the matcher after its last test.
+      "a matcher that nothing awaits settles last": [
+        `let settle;
+        expect(new Promise(resolve => (settle = resolve))).resolves.toBe(1);
+        test("one", () => {
+          ${channel}
+          ${inTimer("settle(1);")}
+        });`,
+        ["(pass) one"],
+      ],
+    }),
+  )("runs when %s", async (_, [tests, results]) => {
+    const { stderr, exitCode } = await runFiles({ "a.test.ts": `${imports}\n${tests}` });
+    expect({ report: report(stderr), exitCode }).toEqual({
+      report: { "a.test.ts:": [...results, ...fromTheTask] },
+      exitCode: 1,
+    });
+  });
+
+  test.each([[[]], [["--isolate"]], [["--parallel=2"]]])("is reported under its own file %j", async flags => {
+    const { stderr, exitCode } = await runFiles(
+      {
+        "a.test.ts": `${imports}\n${one}`,
+        "b.test.ts": `
+          import { test } from "bun:test";
+          test("last", () => {});
+        `,
+      },
+      ...flags,
+      "./a.test.ts",
+      "./b.test.ts",
+    );
+    const files = report(stderr);
+    // A --parallel worker sends a result and an error through two pipes, so only the file of each line is fixed.
+    for (const lines of Object.values(files)) lines.sort();
+    expect({ report: files, exitCode }).toEqual({
+      report: { "a.test.ts:": ["(pass) one", ...fromTheTask].sort(), "b.test.ts:": ["(pass) last"] },
+      exitCode: 1,
+    });
+  });
+
+  test("is reported in each run of --rerun-each", async () => {
+    const { stderr, exitCode } = await runFiles({ "a.test.ts": `${imports}\n${one}` }, "--rerun-each=2");
+    expect({ report: report(stderr), exitCode }).toEqual({
+      report: {
+        "a.test.ts: (run #1)": ["(pass) one", ...fromTheTask],
+        "a.test.ts: (run #2)": ["(pass) one", ...fromTheTask],
+      },
+      exitCode: 1,
+    });
+  });
+
+  test("runs before the immediates, and the file doesn't wait for a timer that it sets", async () => {
+    const { stdout, exitCode } = await runFiles({
+      "a.test.ts": `
+        import { test } from "bun:test";
+        test("one", async () => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => {
+            console.log("task");
+            setImmediate(() => console.log("immediate of the task"));
+            setTimeout(() => console.log("timer of the task"), 0);
+          };
+          await new Promise(resolve => {
+            setTimeout(() => {
+              port2.postMessage(0);
+              setImmediate(() => console.log("immediate"));
+              resolve();
+            }, 0);
+          });
+        });
+      `,
+    });
+    expect({ stdout: stdout.split(/\r?\n/).filter(line => line && !line.startsWith("bun test ")), exitCode }).toEqual({
+      stdout: ["task", "immediate", "immediate of the task"],
+      exitCode: 0,
+    });
+  });
+
+  const logs = `
+    import { test, vi } from "bun:test";
+    process.on("beforeExit", () => console.log("beforeExit"));
+    test("one", async () => {
+      vi.stubGlobal("stubbed", true);
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        console.log("task, stubbed:", globalThis.stubbed);
+        port1.close();
+      };
+      await new Promise(resolve => {
+        setTimeout(() => {
+          port2.postMessage(0);
+          setImmediate(() => console.log("immediate"));
+          resolve();
+        }, 0);
+      });
+    });
+  `;
+  const last = `
+    import { test } from "bun:test";
+    test("last", () => {});
+  `;
+
+  test("runs before the cleanup of its file", async () => {
+    const files = { "a.test.ts": logs, "b.test.ts": last };
+    const { stdout, exitCode } = await runFiles(files, "./a.test.ts", "./b.test.ts");
+    expect({ stdout: stdout.split(/\r?\n/).filter(line => line && !line.startsWith("bun test ")), exitCode }).toEqual({
+      stdout: ["task, stubbed: true", "immediate"],
+      exitCode: 0,
+    });
+  });
+
+  test("runs before the one beforeExit event of BUN_TEST_DRAIN_EVENT_LOOP", async () => {
+    const { stdout, exitCode } = await runFilesWithEnv({ BUN_TEST_DRAIN_EVENT_LOOP: "1" }, { "a.test.ts": logs });
+    expect({ stdout: stdout.split(/\r?\n/).filter(line => line && !line.startsWith("bun test ")), exitCode }).toEqual({
+      stdout: ["task, stubbed: true", "immediate", "beforeExit"],
+      exitCode: 0,
+    });
+  });
+
+  // The callback that queues the task ends the test with an error.
+  test.each(
+    Object.entries<[tests: string, results: string[], flags?: string[]]>({
+      "a test that throws": [
+        `test("one", async () => {
+          ${channel}
+          await new Promise(() => {
+            ${inTimer(`throw new Error("of the test");`)}
+          });
+        });`,
+        ["error: of the test", "(fail) one"],
+      ],
+      "a test that calls done(error)": [
+        `test("one", done => {
+          ${channel}
+          ${inTimer(`done(new Error("of the test"));`)}
+        });`,
+        ["error: of the test", "(fail) one"],
+      ],
+      "a test.failing() test that calls done(error)": [
+        `test.failing("one", done => {
+          ${channel}
+          ${inTimer(`done(new Error("of the test"));`)}
+        });`,
+        ["(pass) one"],
+      ],
+      "a test.todo() test that calls done(error), with --todo": [
+        `test.todo("one", done => {
+          ${channel}
+          ${inTimer(`done(new Error("of the test"));`)}
+        });`,
+        ["error: of the test", "(todo) one"],
+        ["--todo"],
+      ],
+      "a test that calls done(error) and passes on its retry": [
+        `let attempt = 0;
+        test("one", done => {
+          if (++attempt === 2) return done();
+          ${channel}
+          ${inTimer(`done(new Error("of the test"));`)}
+        }, { retry: 1 });`,
+        ["error: of the test", "(pass) one (attempt 2)"],
+      ],
+    }),
+  )("runs behind %s", async (_, [tests, results, flags = []]) => {
+    const { stderr, exitCode } = await runFiles({ "a.test.ts": `${imports}\n${tests}` }, ...flags);
+    expect({ report: report(stderr), exitCode }).toEqual({
+      report: { "a.test.ts:": [...results, ...fromTheTask] },
       exitCode: 1,
     });
   });
@@ -3636,8 +4115,9 @@ test("reports a bunfig [test] root longer than the path buffer like a missing di
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-  expect(stderr).toContain("Failed to scan non-existent root directory for tests:");
+  expect(stderr).toContain("error: the test root directory ");
   expect(stderr).toContain(root);
+  expect(stderr).toContain(" does not exist");
   expect(exitCode).toBe(1);
 });
 

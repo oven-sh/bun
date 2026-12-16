@@ -49,7 +49,7 @@ mod yield_star;
 
 use bun_sema::check::Checker;
 use bun_sema::check::aot::{FunctionRef, Queries, QueryStatistics};
-use bun_sema::hir::{FnId, FnKind};
+use bun_sema::hir::{ClassSide, FnId, FnKind};
 use bun_sema::program::{FileId, ReadingTask};
 use bun_sema_driver::PartsOfVisit;
 
@@ -60,7 +60,7 @@ use crate::ir::generated::MethodKind;
 use crate::ir::{FunctionId, FunctionKey};
 
 pub use self::context::{FileInputs, LoweringInputs, LoweringOptions, SourceKind};
-pub use self::fragment::{Fragment, ModuleFragment, NameOfHeir};
+pub use self::fragment::{AppendedText, Fragment, ModuleFragment, NameOfHeir};
 pub use self::layouts::{NamesCreatedOnExports, ObjectTypeKey};
 pub use self::module::{
     LeftOutDeclarations, LibraryFunctions, collect_library_functions, lower_file_that_throws,
@@ -68,11 +68,12 @@ pub use self::module::{
 pub use self::said_types::SaidTypes;
 pub use self::tables::{SharedTables, TableLengths, UnitTables};
 
-pub(crate) use self::context::{FileLowering, FunctionLowering};
+pub(crate) use self::context::{FileLowering, FunctionLowering, MARK_OF_MINIFIED_NAME};
 pub(crate) use self::convert::FamilyFacts;
 #[cfg(test)]
 pub(crate) use self::fragment::FragmentBuilder;
 pub(crate) use self::module::{KeptBetweenWays, find_file_that_asks_mock};
+pub(crate) use self::positions::last_token_position;
 pub(crate) use self::tables::TaskState;
 pub(crate) use bun_sema::types::TypeId as CheckerTypeId;
 
@@ -160,11 +161,12 @@ fn lower_in_parts<'s>(
     task: &mut TaskState,
     visit: &PartsOfVisit<'_, 's>,
 ) -> Option<Result<LoweredFile, NotInParts>> {
-    if visit.has_given_up() {
-        return None;
-    }
     let parts = plan_parts(inputs, queries, file)?;
-    if !infer_types_for_all_parts(inputs, queries, &parts) {
+    let can_be_lowered_in_parts = infer_types_for_all_parts(inputs, queries, &parts);
+    if queries.is_discarded() {
+        return Some(Err(NotInParts::Discarded));
+    }
+    if !can_be_lowered_in_parts {
         return None;
     }
     let Some((scopes, indexes)) = prepare_parts(inputs, queries, &parts, visit) else {
@@ -227,10 +229,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.lower_implicit_constructor(function, class.class);
             }
             FunctionKey::InstanceInitializer(class) => {
-                self.lower_initializer(function, class.class, false);
+                self.lower_initializer(function, class.class, ClassSide::Instance);
             }
             FunctionKey::StaticInitializer(class) => {
-                self.lower_initializer(function, class.class, true);
+                self.lower_initializer(function, class.class, ClassSide::Static);
             }
             FunctionKey::AccessorGetter { member, .. } => {
                 self.lower_accessor_function(function, member, MethodKind::Getter);
@@ -245,7 +247,9 @@ impl FileLowering<'_, '_, '_, '_> {
             FunctionKey::CopiedGetter { helper, getter, .. } => {
                 self.lower_copied_getter(function, helper, getter);
             }
-            FunctionKey::PrototypeMaker(_) => self.lower_prototype_maker(function),
+            FunctionKey::PrototypeMaker(_) | FunctionKey::ExportSetter { .. } => {
+                self.lower_function_that_does_nothing(function);
+            }
         }
     }
 }

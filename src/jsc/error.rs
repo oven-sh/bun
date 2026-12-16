@@ -52,8 +52,6 @@ pub enum Error {
     MissingDebugInfo,
     #[error("EndOfFile")]
     EndOfFile,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error(transparent)]
     Sys(#[from] bun_errno::SystemErrno),
     #[error(transparent)]
@@ -62,8 +60,6 @@ pub enum Error {
     Core(#[from] bun_core::Error),
     #[error(transparent)]
     Resolver(#[from] bun_resolver::Error),
-    #[error(transparent)]
-    MakeLibUvOwned(#[from] bun_sys::MakeLibUvOwnedError),
     #[error(transparent)]
     Bundler(#[from] bun_bundler::Error),
     #[error(transparent)]
@@ -112,12 +108,10 @@ impl Error {
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::MissingDebugInfo => "MissingDebugInfo",
             Self::EndOfFile => "EndOfFile",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
             Self::Resolver(e) => e.name(),
-            Self::MakeLibUvOwned(e) => <&'static str>::from(e),
             Self::Bundler(e) => e.name(),
             Self::Watcher(e) => e.name(),
             Self::Install(e) => e.name(),
@@ -147,13 +141,6 @@ impl From<bun_sys::Error> for Error {
     #[inline]
     fn from(e: bun_sys::Error) -> Self {
         Self::Sys(e.into())
-    }
-}
-
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
     }
 }
 

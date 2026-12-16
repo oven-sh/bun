@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -1187,12 +1188,15 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &ParsedSource,
+        source: &mut ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
+        let sources_of_texts = RefCell::new(Vec::new());
+        let note_source_of_text =
+            |file: &[u8]| sources_of_texts.borrow_mut().push(to_native(file).to_vec());
         // A coverage report has no lines for what a string holds.
-        match source.kind == SourceKind::Program
+        let change = match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1204,11 +1208,19 @@ impl LoadHost<'_> {
                         true => self.disk.read(file).map(Cow::into_owned),
                         false => None,
                     },
+                    note_source_of_text: match self.input.options.lists_modules {
+                        true => Some(&note_source_of_text),
+                        false => None,
+                    },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        }
+        };
+        source
+            .sources_of_texts
+            .extend(sources_of_texts.into_inner());
+        change
     }
 
     /// A coverage report counts the lines of a factory.
@@ -1363,6 +1375,7 @@ impl CodeHost for LoadHost<'_> {
             directory: b"",
             kind,
             form,
+            attributes: &[],
         });
         // As `resolve_code()` asks them.
         let is_asked_of_plugins = |request: &CodeRequest<'_>| {
@@ -1461,6 +1474,12 @@ impl CodeHost for LoadHost<'_> {
         crate::modules::names_file_with_side_effects(directory, entry, path)
     }
 
+    fn note_import_attributes(&self, path: &[u8], attributes: Vec<(Vec<u8>, Vec<u8>)>) {
+        self.plugins
+            .import_attributes
+            .insert_ref(path.to_vec(), attributes);
+    }
+
     fn leaves_packages_outside(&self) -> bool {
         !self.input.options.load.externals.is_empty() || self.input.provider.has_resolve_plugins()
     }
@@ -1476,7 +1495,7 @@ impl CodeHost for LoadHost<'_> {
         !is_host_path(path)
             && !self.is_read_by_plugin(path)
             && gives_data(loader)
-            && !(type_attribute.and_then(Loader::from_string))
+            && !(type_attribute.and_then(Loader::from_type_attribute))
                 .is_some_and(|written| is_taken_by_written_type(loader, written))
     }
 
@@ -1513,7 +1532,7 @@ impl CodeHost for LoadHost<'_> {
             return;
         };
         if !matches!(
-            Loader::from_string(written_type),
+            Loader::from_type_attribute(written_type),
             Some(Loader::Text | Loader::File)
         ) {
             return;
@@ -1681,7 +1700,7 @@ impl CodeHost for LoadHost<'_> {
                 messages.with_log(|log| log_diagnostic(log, Code::MacrosDisabled, &[]));
                 return without_attribute();
             }
-            Some(name) => match Loader::from_string(name) {
+            Some(name) => match Loader::from_type_attribute(name) {
                 Some(Loader::Sqlite) if is_embedded => Loader::SqliteEmbedded,
                 Some(loader) => loader,
                 None => return without_attribute(),
@@ -1692,6 +1711,22 @@ impl CodeHost for LoadHost<'_> {
 
     fn loads_as_code(&self, path: &[u8], loader: HostLoader) -> bool {
         script_kind_of(self.requested_loader(loader, path)).is_some()
+    }
+
+    fn is_ignored_by_re_export(&self, type_attribute: &[u8], specifier: &[u8]) -> bool {
+        let own = loader_by_path(
+            &self.input.options.load.loaders,
+            specifier,
+            CodeImportKind::Import,
+        );
+        Loader::from_type_attribute(type_attribute) == Some(Loader::Json)
+            && (Loader::Json.is_ignored_by_re_export_of(specifier)
+                || own.is_data()
+                || own.is_javascript_like())
+    }
+
+    fn is_implied_by_extension(&self, path: &[u8], loader: HostLoader) -> bool {
+        (self.requested_loader(loader, path)).is_implied_by_extension(bun_paths::extension(path))
     }
 
     fn read_code(&self, path: &[u8]) -> CodeRead {
@@ -1830,11 +1865,10 @@ impl CodeHost for LoadHost<'_> {
             !is_from_plugin && script_kind_of(self.default_loader(path)).is_some();
         let parse_data = |loader: Loader, plugin_module: Option<PluginModuleName>| {
             // The text was read as the file's name says, with its byte order mark taken off.
-            let reads_raw_bytes = crate::load::loaders::reads_raw_bytes;
             let is_decoded = !is_from_plugin
                 && !is_background_read
-                && reads_raw_bytes(loader)
-                && !reads_raw_bytes(self.default_loader(path));
+                && loader.reads_raw_bytes()
+                && !self.default_loader(path).reads_raw_bytes();
             let file = self.modules_with_queries.file_behind(path);
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))
@@ -2119,6 +2153,17 @@ impl CodeHost for LoadHost<'_> {
             true => Vec::new(),
             false => known_evaluations::find_settled_evals(hir, bound, atoms),
         }
+    }
+
+    #[optimize(size)]
+    fn write_defined_paths<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        request: &mut TransformRequest<'_, 's>,
+        defined_this: &[ExprId],
+    ) -> TreeChange {
+        super::defined_paths::write_defined_paths(arena, atoms, request, defined_this)
     }
 
     fn declare_constants<'s>(

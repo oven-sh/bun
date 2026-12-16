@@ -9,9 +9,7 @@ use std::rc::Rc;
 use bun_collections::smallvec::SmallVec;
 use bun_io::KeepAlive;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{
-    self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
-};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, StringJsc};
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
 use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
 use bun_uws as uws;
@@ -25,23 +23,28 @@ use crate::socket::udp_socket::get_us_error;
 use super::callbacks;
 use super::now_ns;
 use super::session::{self, QuicSession};
+use super::state_and_stats::StateAndStatsBuffer;
 use super::stream::{self, QuicStream};
-use super::tls::{TlsConfig, TlsContext};
+use super::tls::{SessionTicket, TlsConfig, TlsContext};
 
 bun_core::declare_scope!(quic, hidden);
 
 /// Mirrors Node's `Endpoint::State`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct EndpointState {
     pub bound: u8,
     pub(crate) receiving: u8,
     pub(crate) listening: u8,
     pub(crate) closing: u8,
     pub(crate) busy: u8,
+    _padding_after_busy: u8,
     pub(crate) max_connections_per_host: u16,
     pub(crate) max_connections_total: u16,
+    _padding_after_max_connections_total: [u8; 6],
     pub(crate) pending_callbacks: u64,
 }
+bun_core::impl_pod!(EndpointState);
 
 pub(crate) const ENDPOINT_STATS_FIELDS: &[&str] = &[
     "CREATED_AT",
@@ -70,9 +73,9 @@ const IDX_STATS_STATELESS_RESET_RATE_LIMITED: usize = 14;
 /// QUIC transport error code for CONNECTION_REFUSED (RFC 9000 §20.1).
 const QUIC_TRANSPORT_CONNECTION_REFUSED: core::ffi::c_uint = 0x2;
 /// QUIC v1 wire version (RFC 9000).
-const QUIC_VERSION_1: u32 = 0x0000_0001;
+pub(super) const QUIC_VERSION_1: u32 = 0x0000_0001;
 /// QUIC v2 wire version (RFC 9369 §3).
-const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+pub(super) const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 /// Longest connection ID QUIC v1/v2 allow (RFC 9000 §17.2).
 const MAX_CID_LEN: usize = 20;
 /// Byte offset of the DCID length in a long-header packet: form/type byte +
@@ -163,14 +166,11 @@ impl BindConfig {
 }
 
 pub(crate) struct QuicEndpoint {
-    vtable_ptr: *const lsquic::NqVtable,
+    vtable_ptr: Cell<*const lsquic::NqVtable>,
     /// The vtable storage itself; `vtable_ptr` and `ea_stream_if_ctx` point
     /// into this box, so it must outlive both engines.
     vtable: Cell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
-    /// Borrowed views into JSC-owned ArrayBuffers (the wrapper owns both the
-    /// ArrayBuffer and this struct, so the pointers are valid for our life).
-    state: *mut EndpointState,
-    stats: *mut u64,
+    state_and_stats: StateAndStatsBuffer<EndpointState, { ENDPOINT_STATS_FIELDS.len() }>,
     closing: Cell<bool>,
     closed: Cell<bool>,
 
@@ -410,8 +410,8 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
         if payload.is_empty() {
             continue;
         }
-        this.add_stat(IDX_STATS_PACKETS_RECEIVED, 1);
-        this.add_stat(IDX_STATS_BYTES_RECEIVED, payload.len() as u64);
+        this.state_and_stats.stats[IDX_STATS_PACKETS_RECEIVED].add(1);
+        this.state_and_stats.stats[IDX_STATS_BYTES_RECEIVED].add(payload.len() as u64);
         let peer_sa = sockaddr_of(peer);
         if this.peer_blocked(peer_sa) {
             continue;
@@ -701,21 +701,6 @@ fn apply_transport_params(
     Ok(())
 }
 
-pub(super) fn alloc_exposed_array_buffer(
-    global: &JSGlobalObject,
-    holder: JSValue,
-    name: &[u8],
-    size: usize,
-) -> JsResult<*mut u8> {
-    let zeroes = vec![0u8; size];
-    let buf = ArrayBuffer::create::<{ JSType::ArrayBuffer }>(global, &zeroes)?;
-    let Some(view) = buf.as_array_buffer(global) else {
-        return Err(global.throw(format_args!("Failed to allocate QUIC state buffer")));
-    };
-    holder.put(global, name, buf);
-    Ok(view.ptr)
-}
-
 impl QuicEndpoint {
     pub(crate) fn constructor<'a>(
         cx: &mut JsScope<'a>,
@@ -797,10 +782,9 @@ impl QuicEndpoint {
         }
 
         let this = QuicEndpoint {
-            vtable_ptr: null(),
+            vtable_ptr: Cell::new(null()),
             vtable: Cell::new(None),
-            state: null_mut(),
-            stats: null_mut(),
+            state_and_stats: StateAndStatsBuffer::new(cx.global())?,
             closing: Cell::new(false),
             closed: Cell::new(false),
             driver: Cell::new(None),
@@ -832,12 +816,10 @@ impl QuicEndpoint {
             global: Cell::new(core::ptr::from_ref(cx.global())),
         };
         let this_value = structure.create(&cx.heap, this);
-        let js_value = this_value.to_js();
-        let raw: *mut Self = this_value.payload_ptr().as_ptr();
-        let global = cx.global();
+        let this = this_value.payload_guard();
 
         let vt = Box::new(lsquic::NqVtable {
-            owner: raw,
+            owner: this.as_ptr(),
             on_new_conn: Self::on_new_conn,
             on_hsk_done: QuicSession::on_hsk_done,
             on_hsk_confirmed: QuicSession::on_hsk_confirmed,
@@ -861,48 +843,14 @@ impl QuicEndpoint {
             on_new_mini_conn: Self::on_new_mini_conn,
             on_mini_conn_failed: QuicSession::on_mini_conn_failed,
         });
-        // SAFETY: `raw` was just created and nothing else has the wrapper.
-        unsafe {
-            (*raw).vtable_ptr = (&raw const *vt).cast();
-            (*raw).vtable.set(Some(vt));
-        }
-
-        let state_ptr = alloc_exposed_array_buffer(
-            global,
-            js_value,
-            b"state",
-            core::mem::size_of::<EndpointState>(),
-        )?;
-        let stats_ptr = alloc_exposed_array_buffer(
-            global,
-            js_value,
-            b"stats",
-            ENDPOINT_STATS_FIELDS.len() * core::mem::size_of::<u64>(),
-        )?;
-        js_value.put(global, b"stateByteOffset", JSValue::js_number(0.0));
-        js_value.put(global, b"statsByteOffset", JSValue::js_number(0.0));
-        // SAFETY: `state`/`stats` are write-once before any other access.
-        unsafe {
-            (*raw).state = state_ptr.cast();
-            (*raw).stats = stats_ptr.cast();
-            (*raw).write_stat(IDX_STATS_CREATED_AT, now_ns());
-        }
+        this.vtable_ptr.set((&raw const *vt).cast());
+        this.vtable.set(Some(vt));
+        this.state_and_stats.expose_on(cx.global(), this.to_js());
+        this.state_and_stats.stats[IDX_STATS_CREATED_AT].set(now_ns());
 
         Ok(this_value)
     }
 
-    fn state_mut(&self) -> *mut EndpointState {
-        self.state
-    }
-    /// Run `f` against the shared state buffer. The buffer is a JSC
-    /// ArrayBuffer owned by the JS wrapper: it is allocated at construction
-    /// before any other method can run, outlives `self` (the wrapper keeps
-    /// both alive), and is only touched from the JS thread — so the single
-    /// raw access below is in-bounds and unaliased.
-    fn with_state<R>(&self, f: impl FnOnce(&mut EndpointState) -> R) -> R {
-        // SAFETY: see doc comment.
-        unsafe { f(&mut *self.state_mut()) }
-    }
     /// Upgrade a session pointer to a reference, verifying it is still in
     /// the `sessions` registry — `unregister_session` always precedes the
     /// session's teardown and `Drop`, so a registered pointer is live on the
@@ -914,7 +862,7 @@ impl QuicEndpoint {
     /// Returns true if `peer`'s IP address has `maxConnectionsPerHost` server sessions. Like Node, it ignores the port.
     /// Anyone can forge the address of a handshake's first packet, so only a finished handshake counts.
     fn host_is_at_limit(&self, peer: &PathAddr) -> bool {
-        let max = self.with_state(|s| s.max_connections_per_host) as usize;
+        let max = self.state_and_stats.state.get().max_connections_per_host as usize;
         max > 0
             && peer.decode().is_none_or(|(family, _, ip)| {
                 self.sessions
@@ -937,22 +885,11 @@ impl QuicEndpoint {
     }
     /// Returns true if `busy` or a connection limit refuses a new server session from `peer`.
     fn refuses_new_session(&self, peer: &PathAddr) -> bool {
-        let (busy, max_total) = self.with_state(|s| (s.busy, s.max_connections_total));
-        busy != 0
+        let state = self.state_and_stats.state.get();
+        let max_total = state.max_connections_total;
+        state.busy != 0
             || (max_total > 0 && self.sessions.get().len() >= max_total as usize)
             || self.host_is_at_limit(peer)
-    }
-    fn write_stat(&self, idx: usize, value: u64) {
-        if !self.stats.is_null() && idx < ENDPOINT_STATS_FIELDS.len() {
-            // SAFETY: `stats` is a live `[u64; N]` view.
-            unsafe { *self.stats.add(idx) = value };
-        }
-    }
-    fn add_stat(&self, idx: usize, value: u64) {
-        if !self.stats.is_null() && idx < ENDPOINT_STATS_FIELDS.len() {
-            // SAFETY: as above.
-            unsafe { *self.stats.add(idx) = (*self.stats.add(idx)).wrapping_add(value) };
-        }
     }
 
     fn peer_blocked(&self, peer: &crate::socket::socket_address::sockaddr) -> bool {
@@ -961,7 +898,7 @@ impl QuicEndpoint {
         };
         let blocked = block_list.check_sockaddr(peer) != self.block_list_allow.get();
         if blocked {
-            self.add_stat(IDX_STATS_PACKETS_BLOCKED, 1);
+            self.state_and_stats.stats[IDX_STATS_PACKETS_BLOCKED].add(1);
         }
         blocked
     }
@@ -999,16 +936,16 @@ impl QuicEndpoint {
                 return false;
             }
         };
-        // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
+        // SAFETY: `Drop` closes the driver before `state_and_stats` is dropped.
         unsafe {
             udp.count_sent(
-                self.stats.add(IDX_STATS_PACKETS_SENT),
-                self.stats.add(IDX_STATS_BYTES_SENT),
+                self.state_and_stats.stats[IDX_STATS_PACKETS_SENT].as_ptr(),
+                self.state_and_stats.stats[IDX_STATS_BYTES_SENT].as_ptr(),
             )
         };
         self.local_addr
             .set(PathAddr::from(sockaddr_of(&udp.local())));
-        self.with_state(|s| {
+        self.state_and_stats.with_state(|s| {
             s.bound = 1;
             s.receiving = 1;
         });
@@ -1027,7 +964,7 @@ impl QuicEndpoint {
         if self.closed.get() || self.udp.get().is_null() {
             return;
         }
-        let listening = self.with_state(|s| s.listening) != 0;
+        let listening = self.state_and_stats.state.get().listening != 0;
         let busy = listening || !self.sessions.get().is_empty();
         let ctx = bun_io::js_vm_ctx();
         if busy {
@@ -1063,8 +1000,8 @@ impl QuicEndpoint {
         bun_boringssl_sys::ERR_clear_error();
         self.driver().process();
         if let Some((sent, limited)) = self.server_engine().and_then(|e| e.raw.sreset_stats()) {
-            self.write_stat(IDX_STATS_STATELESS_RESET_COUNT, sent);
-            self.write_stat(IDX_STATS_STATELESS_RESET_RATE_LIMITED, limited);
+            self.state_and_stats.stats[IDX_STATS_STATELESS_RESET_COUNT].set(sent);
+            self.state_and_stats.stats[IDX_STATS_STATELESS_RESET_RATE_LIMITED].set(limited);
         }
 
         // Every callback below runs user JS that can synchronously destroy
@@ -1282,25 +1219,25 @@ impl QuicEndpoint {
         let (local, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
         if self.refuses_new_session(&peer) {
-            self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
+            self.state_and_stats.stats[IDX_STATS_SERVER_BUSY_COUNT].add(1);
             return Self::refuse_mini_conn(conn);
         }
         match QuicSession::create(
             global,
-            self.vtable_ptr,
+            self.vtable_ptr.get(),
             self,
             self.this_value.get_or_undefined(),
             self.server_engine(),
         ) {
-            Ok((session, _handle)) => {
-                if let Err(err) = self.apply_server_session_options(global, session) {
+            Ok(session) => {
+                if let Err(err) = self.apply_server_session_options(global, &session) {
                     crate::dispatch::fold(Err(err));
                 }
                 // SAFETY: `on_promoted` or an `on_mini_conn_failed` callback clears `mini_conn`. `refuse` and `detach`
                 // pass the handle to one call that does not drive the engine. Other readers only check `is_some`.
                 unsafe { session.mini_conn.set(conn) };
                 session.cache_sockaddrs((local, peer));
-                let session_ptr = core::ptr::from_ref(session).cast_mut();
+                let session_ptr = session.as_ptr();
                 self.sessions.with_mut(|v| v.push(session_ptr));
                 session_ptr
             }
@@ -1314,7 +1251,7 @@ impl QuicEndpoint {
     /// Queues the listen callback for a server session.
     pub(super) fn announce(&self, session: *mut QuicSession) {
         self.pending_new_sessions.with_mut(|v| v.push(session));
-        self.add_stat(IDX_STATS_SERVER_SESSIONS, 1);
+        self.state_and_stats.stats[IDX_STATS_SERVER_SESSIONS].add(1);
     }
 
     /// Binds a promoted server conn to its mini conn's session, or drops the conn if that session was destroyed.
@@ -1343,7 +1280,7 @@ impl QuicEndpoint {
             unsafe { session.conn.set(new_conn) };
             session.on_promoted(new_conn);
             if refused {
-                self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
+                self.state_and_stats.stats[IDX_STATS_SERVER_BUSY_COUNT].add(1);
                 new_conn.abort_error(ErrorKind::Transport, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
             } else {
                 // lsquic only promotes a server conn once its handshake is done, and never calls `on_hsk_done` for it.
@@ -1453,7 +1390,7 @@ impl QuicEndpoint {
                 self.driver().as_mut_ptr().cast(),
                 (role == TlsRole::Server) as c_int,
                 is_http as c_int,
-                self.vtable_ptr.cast_mut(),
+                self.vtable_ptr.get().cast_mut(),
                 settings.as_ptr(),
             )
         };
@@ -1499,13 +1436,13 @@ impl QuicEndpoint {
         self.server_tls.set(None);
         self.sni_contexts.with_mut(Vec::clear);
         self.server_session_options.clear();
-        self.with_state(|s| {
+        self.state_and_stats.with_state(|s| {
             s.closing = 1;
             s.bound = 0;
             s.receiving = 0;
             s.listening = 0;
         });
-        self.write_stat(IDX_STATS_DESTROYED_AT, now_ns());
+        self.state_and_stats.stats[IDX_STATS_DESTROYED_AT].set(now_ns());
         true
     }
 
@@ -1616,8 +1553,7 @@ impl QuicEndpoint {
             self.server_verify_client.set(config.verify_client);
             self.engine_for(TlsRole::Server, &config, options, global)?;
         }
-        // SAFETY: state buffer is live.
-        self.with_state(|s| s.listening = 1);
+        self.state_and_stats.with_state(|s| s.listening = 1);
         self.update_keepalive();
         Ok(())
     }
@@ -1662,19 +1598,25 @@ impl QuicEndpoint {
         // point has to unwind state that a plain `?` here avoids creating.
         let use_preferred = read_u64_option(global, options, "preferredAddressPolicy")?
             == Some(PREFERRED_ADDRESS_USE);
-        let (session, handle) = QuicSession::create(
+        let session = QuicSession::create(
             global,
-            self.vtable_ptr,
+            self.vtable_ptr.get(),
             self,
             this_value.to_js(),
             Some(Rc::clone(&engine)),
         )?;
-        let session_ptr = core::ptr::from_ref(session).cast_mut();
+        let session_ptr = session.as_ptr();
         let resume_blob: Vec<u8> = if config.enable_early_data {
             session_ticket
                 .as_array_buffer(global)
-                .filter(|buf| tls.can_resume(buf.byte_slice()))
-                .map_or(Vec::new(), |buf| buf.byte_slice().to_vec())
+                .map(|buf| buf.byte_slice().to_vec())
+                .filter(|blob| {
+                    SessionTicket::parse(blob).is_some_and(|ticket| {
+                        tls.can_resume(&ticket)
+                            && (!engine.is_http || ticket.has_enough_streams_for_http3())
+                    })
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1718,9 +1660,9 @@ impl QuicEndpoint {
             conn.use_preferred_address(true);
         }
         self.sessions.with_mut(|v| v.push(session_ptr));
-        self.add_stat(IDX_STATS_CLIENT_SESSIONS, 1);
+        self.state_and_stats.stats[IDX_STATS_CLIENT_SESSIONS].add(1);
         self.schedule_process();
-        Ok(handle)
+        Ok(session.to_js())
     }
 
     fn connect_verneg_probe(
@@ -1731,8 +1673,7 @@ impl QuicEndpoint {
         version: u32,
         min_version: u32,
     ) -> JsResult<JSValue> {
-        let (session, handle) =
-            QuicSession::create(global, self.vtable_ptr, self, this_value, None)?;
+        let session = QuicSession::create(global, self.vtable_ptr.get(), self, this_value, None)?;
         let mut dcid = [0u8; VERNEG_PROBE_CID_LEN];
         let mut scid = [0u8; VERNEG_PROBE_CID_LEN];
         bun_boringssl_sys::rand_bytes(&mut dcid);
@@ -1752,23 +1693,22 @@ impl QuicEndpoint {
         probe[off..off + VERNEG_PROBE_CID_LEN].copy_from_slice(&scid);
         session.verneg.set(Some((version, min_version)));
         session.remote_addr.set(remote);
-        let session = core::ptr::from_ref(session).cast_mut();
         self.pending_verneg
-            .with_mut(|v| v.push((session, scid, now_ns())));
+            .with_mut(|v| v.push((session.as_ptr(), scid, now_ns())));
         // A probe has no engine, so nothing else would ever arm the timer that
         // runs the sweep expiring it.
         self.schedule_process();
-        self.sessions.with_mut(|v| v.push(session));
-        self.add_stat(IDX_STATS_CLIENT_SESSIONS, 1);
+        self.sessions.with_mut(|v| v.push(session.as_ptr()));
+        self.state_and_stats.stats[IDX_STATS_CLIENT_SESSIONS].add(1);
         if let Some(socket) = self.udp().unwrap().socket() {
             socket.send(&[uws::udp::Datagram {
                 payload: probe.as_slice().into(),
                 address: udp_peer(&remote),
             }]);
-            self.add_stat(IDX_STATS_PACKETS_SENT, 1);
-            self.add_stat(IDX_STATS_BYTES_SENT, probe.len() as u64);
+            self.state_and_stats.stats[IDX_STATS_PACKETS_SENT].add(1);
+            self.state_and_stats.stats[IDX_STATS_BYTES_SENT].add(probe.len() as u64);
         }
-        Ok(handle)
+        Ok(session.to_js())
     }
 
     /// The VN packet's DCID echoes the probe's SCID — RFC 8999 sec 6.
@@ -1820,7 +1760,7 @@ impl QuicEndpoint {
             return;
         }
         self.closing.set(true);
-        self.with_state(|s| {
+        self.state_and_stats.with_state(|s| {
             s.closing = 1;
             s.listening = 0;
         });
@@ -1853,8 +1793,7 @@ impl QuicEndpoint {
         session::to_js_socket_address(&self.local_addr.get(), cx.global())
     }
     pub(crate) fn mark_busy(&self, busy: bool) {
-        // SAFETY: state buffer is live.
-        self.with_state(|s| s.busy = busy as u8);
+        self.state_and_stats.with_state(|s| s.busy = busy as u8);
     }
     fn build_sni_contexts(
         global: &JSGlobalObject,

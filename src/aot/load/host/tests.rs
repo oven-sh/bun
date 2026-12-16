@@ -200,6 +200,7 @@ impl<'s> Fixture<'_, 's> {
                 true => CodeImportKind::EntryPoint,
                 false => CodeImportKind::Import,
             },
+            attributes: &[],
             form: CodeImportForm::Static,
         })
     }
@@ -473,6 +474,7 @@ fn bun_module_is_answered_by_id() {
                 directory: b"/project",
                 kind: CodeImportKind::Require,
                 form: CodeImportForm::Static,
+                attributes: &[],
             });
             assert_eq!(required, fs);
         }

@@ -367,7 +367,7 @@ fn commonjs_notes(
     quoted_specifier: &[u8],
     evidence: CommonJsEvidence,
 ) -> Vec<Diagnostic> {
-    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 3] = [
+    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 4] = [
         (
             CommonJsEvidence::MODULE,
             Code::CommonJsBecauseModule,
@@ -377,6 +377,11 @@ fn commonjs_notes(
             CommonJsEvidence::EXPORTS,
             Code::CommonJsBecauseExports,
             &[b"exports"],
+        ),
+        (
+            CommonJsEvidence::TOP_LEVEL_RETURN,
+            Code::CommonJsBecauseReturn,
+            &[],
         ),
         (
             CommonJsEvidence::WITH_STATEMENT,

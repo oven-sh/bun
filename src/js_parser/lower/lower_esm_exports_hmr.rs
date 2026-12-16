@@ -515,11 +515,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             loc,
         );
         if !is_import && !can_be_assigned(p, ref_) {
-            self.exports.push(HmrExport::Local {
-                key,
-                ref_,
-                state: LocalExport::Unknown,
-            });
+            self.exports.push(local_export(p.arena, key, ref_, loc));
             return Ok(());
         }
         self.exports.push(HmrExport::Property(if is_import {
@@ -606,11 +602,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     },
                     binding.loc,
                 );
-                self.exports[i] = HmrExport::Local {
-                    key,
-                    ref_: id.r#ref,
-                    state: LocalExport::Unknown,
-                };
+                self.exports[i] = local_export(p.arena, key, id.r#ref, key.loc);
             } else {
                 let target = self.namespace_property(p, b"default".into())?;
                 self.stmts[at] = Stmt::alloc(
@@ -793,7 +785,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             let exports = core::mem::take(&mut self.exports);
             let mut properties = AstAlloc::vec();
             for export in exports {
-                let property = match export {
+                let mut property = match export {
                     HmrExport::Property(property) => property,
                     HmrExport::Moved { stored: true, .. } => continue,
                     HmrExport::Moved { key, value, .. } => G::Property {
@@ -815,6 +807,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                         }
                     }
                 };
+                if property.kind == G::PropertyKind::Normal
+                    && let Some(key) = &property.key
+                {
+                    property.flags |= E::own_key_property_flags(key);
+                }
                 VecExt::append(&mut properties, property);
             }
             let obj = Expr::init(
@@ -986,6 +983,18 @@ fn assigns(stmt: &Stmt, name: Ref) -> bool {
         if matches!(st.value.data, js_ast::ExprData::EBinary(bin)
             if bin.op == js_ast::OpCode::BinAssign
                 && matches!(bin.left.data, js_ast::ExprData::EIdentifier(id) if id.ref_.eql(name))))
+}
+
+fn local_export(arena: &bun_alloc::Arena, key: Expr, ref_: Ref, loc: bun_ast::Loc) -> HmrExport {
+    // `namespace.__proto__ = value` would set the prototype of the namespace.
+    if matches!(key.data, js_ast::ExprData::EString(name) if name.eql_comptime(b"__proto__")) {
+        return HmrExport::Property(getter(arena, key, Expr::init_identifier(ref_, loc), loc));
+    }
+    HmrExport::Local {
+        key,
+        ref_,
+        state: LocalExport::Unknown,
+    }
 }
 
 /// `get key() { return value }`: a live binding.

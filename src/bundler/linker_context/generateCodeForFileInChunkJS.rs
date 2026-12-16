@@ -15,7 +15,6 @@ use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
 use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
-use bun_js_parser::lexer as js_lexer;
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::{
@@ -135,7 +134,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         StmtData::SLocal(_) => stmt,
                         _ => hoist.hoist_nested_locals(stmt),
                     };
-                    match hoist.hoist_stmt(stmt) {
+                    match hoist.hoist_stmt(stmt, false) {
                         Hoisted::Inside(stmt) => body.push(stmt),
                         Hoisted::Outside(stmt) => closure_stmts.push(stmt),
                         Hoisted::Removed => {}
@@ -477,8 +476,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         }
                         _ => continue,
                     };
-                    if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
-                    {
+                    if name == b"default" || name == b"__esModule" {
                         continue;
                     }
 
@@ -491,11 +489,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         if parts_live.is_set(part_idx) {
                             let value_loc =
                                 prop.value.as_ref().expect("infallible: prop has value").loc;
-                            *prop = G::Property {
-                                key: prop.key,
-                                value: Some(Expr::init_identifier(export_ref, value_loc)),
-                                ..Default::default()
-                            };
+                            prop.value = Some(Expr::init_identifier(export_ref, value_loc));
                         }
                     }
                 }
@@ -604,30 +598,30 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
-                // TODO: variants of the runtime functions
-                let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
                 // wrapper's own `arguments` object (Node and esbuild both allow it).
-                let cjs_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                    E::Function {
-                        func: G::Fn {
-                            args: bun_ast::StoreSlice::new(args.into_bump_slice()),
-                            body: G::FnBody {
-                                stmts: body_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
-                            ..Default::default()
-                        },
+                let func = G::Fn {
+                    args: bun_ast::StoreSlice::new(args.into_bump_slice()),
+                    body: G::FnBody {
+                        stmts: bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice()),
+                        loc: bun_ast::Loc::EMPTY,
                     },
-                    bun_ast::Loc::EMPTY,
-                )]);
+                    ..Default::default()
+                };
+                let cjs_args = bun_ast::ExprNodeList::from_slice(&[if c.options.profiler_names {
+                    // "__commonJS({ 'file.js'(exports, module) { ... } })"
+                    method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                } else {
+                    // "__commonJS(function (exports, module) { ... })"
+                    Expr::init(E::Function { func }, bun_ast::Loc::EMPTY)
+                }]);
 
                 let commonjs_wrapper_definition = Expr::init(
                     E::Call {
                         target: Expr::init(
                             E::Identifier {
-                                ref_: c.cjs_runtime_ref,
+                                ref_: c.cjs_runtime_ref_for(source_index),
                                 ..Default::default()
                             },
                             bun_ast::Loc::EMPTY,
@@ -685,7 +679,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     // Iterate by index since we mutate
                     // `inner_stmts[end]` and call `stmts.append(...)` inside the loop.
                     for i in 0..stmts.all_stmts.len() {
-                        match hoist.hoist_stmt(stmts.all_stmts[i]) {
+                        match hoist.hoist_stmt(stmts.all_stmts[i], end == 0) {
                             Hoisted::Inside(stmt) => {
                                 // `inner_stmts` aliases `stmts.all_stmts`, not resized here; `end <= i < len`.
                                 inner_stmts.slice_mut()[end] = stmt;
@@ -722,18 +716,32 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     // is sometimes not generated.
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
-                    // "__esm(() => { ... })"
-                    let esm_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                        E::Arrow {
-                            is_async,
-                            body: G::FnBody {
-                                stmts: inner_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
+                    let body = G::FnBody {
+                        stmts: inner_stmts,
+                        loc: bun_ast::Loc::EMPTY,
+                    };
+                    let closure = if c.options.profiler_names {
+                        // "__esm({ 'file.js'() { ... } })"
+                        let mut func = G::Fn {
+                            body,
                             ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    )]);
+                        };
+                        if is_async {
+                            func.flags.insert(G::FnFlags::IsAsync);
+                        }
+                        method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                    } else {
+                        // "__esm(() => { ... })"
+                        Expr::init(
+                            E::Arrow {
+                                is_async,
+                                body,
+                                ..Default::default()
+                            },
+                            bun_ast::Loc::EMPTY,
+                        )
+                    };
+                    let esm_args = bun_ast::ExprNodeList::from_slice(&[closure]);
 
                     // "var init_foo = __esm(...);"
                     let value = Expr::init(
@@ -830,10 +838,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
 
     if out_stmts.is_empty() {
-        return PrintResult::Result(PrintResultSuccess {
-            code: Box::new([]),
-            source_map: None,
-        });
+        return PrintResult::Result(PrintResultSuccess::default());
     }
 
     c.print_code_for_file_in_chunk_js(
@@ -916,15 +921,19 @@ impl ExportHoist<'_> {
     }
 
     /// Declares the names of `local` outside the closure, and returns the assignments that stay in it.
-    fn hoist_local(&mut self, local: &S::Local) -> Expr {
+    fn hoist_local(&mut self, local: &S::Local, is_first: bool) -> Expr {
         let arena = self.arena;
         let mut value = Expr::EMPTY;
         for decl in local.decls.slice() {
             if let Some(initializer) = decl.value {
                 // Keep in sync with `needs_wrapper_ref` in the parser.
+                // Code in front of a "var" can read, assign or declare it.
                 if !self.for_dev_server
                     && initializer.can_be_moved()
-                    && matches!(decl.binding.data, B::B::BIdentifier(_))
+                    && let B::B::BIdentifier(id) = decl.binding.data
+                    && ((is_first && value.is_empty())
+                        || !(self.symbols.get_const(id.r#ref))
+                            .is_some_and(bun_ast::Symbol::is_hoisted))
                 {
                     // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                     self.decls.push(G::Decl {
@@ -958,7 +967,7 @@ impl ExportHoist<'_> {
         let arena = self.arena;
         match stmt.data {
             StmtData::SLocal(local) if local.kind == S::Kind::KVar => {
-                let value = self.hoist_local(&local);
+                let value = self.hoist_local(&local, false);
                 if value.is_empty() {
                     Stmt::empty()
                 } else {
@@ -1031,7 +1040,8 @@ impl ExportHoist<'_> {
         }
     }
 
-    fn hoist_stmt(&mut self, stmt: Stmt) -> Hoisted {
+    /// `is_first`: no statement in front of it stays in the closure.
+    fn hoist_stmt(&mut self, stmt: Stmt, is_first: bool) -> Hoisted {
         match stmt.data {
             StmtData::SLocal(local) => {
                 // The disposal of a `using` declaration belongs to its scope, so it stays inside the closure.
@@ -1040,7 +1050,7 @@ impl ExportHoist<'_> {
                 }
 
                 // Convert the declarations to assignments
-                let value = self.hoist_local(&local);
+                let value = self.hoist_local(&local, is_first);
                 if value.is_empty() {
                     return Hoisted::Removed;
                 }
@@ -1093,6 +1103,26 @@ fn only_functions_are_declared(
         property.kind != G::PropertyKind::Normal
             || !matches!(property.value, Some(Expr { data: ExprData::EIdentifier(id), .. }) if !is_function(id.ref_))
     })
+}
+
+/// "{ 'file.js'() { ... } }"
+fn method_named_after_file(path: &[u8], func: &G::Fn) -> Expr {
+    let loc = bun_ast::Loc::EMPTY;
+    let method = G::Property {
+        key: Some(Expr::init(E::String::init(path), loc)),
+        value: Some(Expr::init(E::Function { func: *func }, loc)),
+        flags: bun_ast::Flags::Property::IsMethod.into(),
+        ..Default::default()
+    };
+    Expr::init(
+        E::Object {
+            properties: bun_alloc::AstAlloc::vec_from_iter([method]),
+            // Saves a level of indentation on each line of the file
+            is_single_line: true,
+            ..Default::default()
+        },
+        loc,
+    )
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

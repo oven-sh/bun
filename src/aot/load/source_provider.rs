@@ -12,6 +12,7 @@ use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
 use bun_js_parser::{Define, ExpandedImportMetaGlob, ImportMetaGlobMode, Parser, ParserOptions};
 use bun_options_types::jsx;
+use bun_options_types::tsconfig::TSConfig;
 use bun_react_compiler::{Observer, observe};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
@@ -51,6 +52,7 @@ pub struct ResolveRequest<'a> {
     /// The `resolveDir` that an onLoad plugin gave the importer.
     pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 pub enum Resolution {
@@ -63,6 +65,7 @@ pub struct LoadRequest<'a> {
     pub module: ModuleName<'a>,
     pub default_loader: Loader,
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -370,6 +373,15 @@ pub fn apply_jsx_settings(pragma: &mut jsx::Pragma, settings: &JsxSettings) {
     pragma.set_import_source();
 }
 
+pub fn ts_config_of(settings: &TranspileSettings) -> TSConfig {
+    TSConfig {
+        emit_decorator_metadata: Some(settings.emits_decorator_metadata),
+        experimental_decorators: Some(settings.experimental_decorators),
+        use_define_for_class_fields: settings.use_define_for_class_fields,
+        ..Default::default()
+    }
+}
+
 pub fn compile_components_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
@@ -402,12 +414,8 @@ pub fn create_parser_options(
     let mut options = ParserOptions::init(pragma, loader);
     options.warn_about_unbundled_modules = false;
     options.tree_shaking = true;
-    options.use_define_for_class_fields = settings.use_define_for_class_fields != Some(false);
-    let has_legacy_decorators =
-        settings.experimental_decorators || settings.emits_decorator_metadata;
+    options.apply_ts_config(ts_config_of(settings));
     let features = &mut options.features;
-    features.emit_decorator_metadata = settings.emits_decorator_metadata;
-    features.standard_decorators = !loader.is_typescript() || !has_legacy_decorators;
     features.allow_runtime = true;
     features.trim_unused_imports = loader.is_typescript();
     features.no_macros = true;
@@ -437,7 +445,7 @@ fn parse_without_bundler(
     let define = match define {
         Some(define) => define,
         None => {
-            default_define = Define::with_pure_globals(false, true);
+            default_define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
             &*default_define
         }
     };

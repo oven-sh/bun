@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -322,4 +322,119 @@ describe.each([1, 2])("with %d cores that never run out of short Threads", cores
       console.log(performance.now() - start);`);
     expect(time).toBeGreaterThan(90 * slice);
   });
+});
+
+const crowded = (cores: number) => ({
+  WTF_numberOfProcessorCores: `${cores}`,
+  BUN_JSC_jsThreadsKeptApart: "16",
+  BUN_JSC_jsThreadTimeSlice: "2000",
+});
+
+// One at a time, since they keep cores busy.
+describe.each([
+  ["bun --useJSThreads", 1],
+  ["bun compile, Threads move", 2],
+])("starved queues: %s, %d cores", (way, cores) => {
+  const fixture = join(import.meta.dir, "starvation-crowd-fixture.js");
+  const isCompiled = way.startsWith("bun compile");
+  const cmd = isCompiled
+    ? [join(String(dir), isWindows ? "crowd.exe" : "crowd")]
+    : [bunExe(), "--useJSThreads", fixture];
+  const env = { ...crowded(cores), ...(isCompiled && { BUN_JSC_useJSThreadMigration: "1" }) };
+
+  beforeAll(async () => {
+    if (isCompiled)
+      expect(await run([bunExe(), "compile", fixture, "--outfile", cmd[0]])).toMatchObject({ exitCode: 0 });
+  }, 300_000);
+
+  test.skipIf(isCompiled && locksEnvironment).each([
+    ["end", "start a successor", "a busy Thread"],
+    ["wait", "start a successor", "main"],
+    ["await a child", "fork and join", "main"],
+    ["follow endless ones", "fork and join", "main"],
+  ])("Threads that %s start beside Threads that %s, from the queue of %s", async (...args) => {
+    expect(await run([...cmd, ...args], env)).toEqual(done);
+  });
+});
+
+describe("starved queues", () => {
+  async function logOf(cores: number, body: string, env = {}) {
+    const source = `
+      const state = { count: 0, isOver: 0 };
+      function spin() {
+        for (const end = performance.now() + 1; performance.now() < end; );
+      }
+      function step() {
+        spin();
+        if (!Atomics.load(state, "isOver")) new Thread(step);
+      }
+      function start(count, fn) {
+        const total = state.count + count;
+        while (count--) new Thread(() => (Atomics.add(state, "count", 1), fn()));
+        return total;
+      }
+      function until(count) {
+        while (Atomics.load(state, "count") < count) Bun.sleepSync(1);
+      }
+      ${body}
+      Atomics.store(state, "isOver", 1);
+      Atomics.notify(state, "isOver");`;
+    env = { ...crowded(cores), BUN_JSC_logJSThreadScheduler: "1", ...env };
+    const result = await run([bunExe(), "--useJSThreads", "-e", source], env);
+    expect(result).toMatchObject({ stderr: expect.stringContaining(" carriers"), exitCode: 0 });
+    return result.stdout + result.stderr;
+  }
+
+  test("endless jobs get further VMs ever more rarely", async () => {
+    const log = await logOf(1, `start(60, () => Atomics.load(state, "isOver") || step()); until(20);`);
+    expect(countIn(log, "carriers")).toBeWithin(4, 11);
+  });
+
+  test.skipIf(!isLinux).each([
+    ["main", "crowd()"],
+    ["a starved Thread", "start(20, () => {}); new Thread(crowd); start(100, () => {})"],
+  ])("waiting Threads of %s are spread over several VMs", async (_, startCrowd) => {
+    const body = `
+      const { readlinkSync } = require("fs");
+      const places = Array(100).fill("");
+      const wait = i => ((places[i] = readlinkSync("/proc/thread-self")), Atomics.wait(state, "isOver", 0));
+      const crowd = () => places.forEach((_, i) => new Thread(wait, i));
+      until(start(4, step));
+      ${startCrowd};
+      while (places.includes("")) Bun.sleepSync(1);
+      console.log(Math.max(...Map.groupBy(places, String).values().map(all => all.length)) + " on one");`;
+    expect(countIn(await logOf(4, body), "on one")).toBeLessThan(60);
+  });
+
+  test("jobs that wait before they compute are not all begun", async () => {
+    const body = `
+      const jobs = { done: 0 };
+      until(start(1, step));
+      start(300, () => {
+        Atomics.wait(state, "isOver", 0, 60);
+        for (let i = 0; i < 50 && !Atomics.load(state, "isOver"); i++) spin();
+        Atomics.add(jobs, "done", 1);
+      });
+      while (Atomics.load(jobs, "done") < 5) Bun.sleepSync(1);
+      console.log(state.count + " begun");`;
+    expect(countIn(await logOf(1, body, { BUN_JSC_jsThreadTimeSlice: "4000" }), "begun")).toBeLessThan(60);
+  });
+
+  test("a batch that is being worked off is left alone", async () => {
+    const body = `start(600, () => { for (let i = 0; i < 12 && !Atomics.load(state, "isOver"); i++) spin(); }); until(120);`;
+    expect(countIn(await logOf(1, body, { BUN_JSC_jsThreadTimeSlice: "8000" }), "starved")).toBe(0);
+  });
+});
+
+test.skipIf(isWindows)("an overdue Thread starts although there is no file descriptor for a spare VM", async () => {
+  const source = `
+    const state = { step: 0 };
+    const spinner = new Thread(() => { for (Atomics.store(state, "step", 1); Atomics.load(state, "step") < 2; ); });
+    while (!Atomics.load(state, "step")) Bun.sleepSync(1);
+    try { for (;;) require("fs").openSync("/dev/null"); } catch {}
+    new Thread(() => Atomics.store(state, "step", 2));
+    spinner.join();
+    console.log("done");`;
+  const cmd = ["sh", "-c", `ulimit -n 200 && exec "$@"`, "sh", bunExe(), "--useJSThreads", "-e", source];
+  expect(await run(cmd, crowded(1))).toEqual(done);
 });

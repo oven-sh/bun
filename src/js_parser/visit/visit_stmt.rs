@@ -513,6 +513,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && match expr.data {
                         js_ast::ExprData::EArrow(_) => true,
                         js_ast::ExprData::ECall(_) => p.makes_react_component(*expr),
+                        js_ast::ExprData::EBinary(binary) => {
+                            binary.op == js_ast::op::Code::BinComma
+                                && matches!(binary.right.data, js_ast::ExprData::EArrow(_))
+                        }
                         _ => false,
                     };
                 if should_emit_temp_var {

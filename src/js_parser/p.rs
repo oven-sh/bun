@@ -8187,6 +8187,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop {
             match value.data {
                 js_ast::ExprData::EArrow(_) | js_ast::ExprData::EFunction(_) => return true,
+                js_ast::ExprData::EBinary(binary) if binary.op == js_ast::op::Code::BinComma => {
+                    value = binary.right;
+                }
                 js_ast::ExprData::EIdentifier(js_ast::E::Identifier { ref_, .. })
                 | js_ast::ExprData::EImportIdentifier(js_ast::E::ImportIdentifier {
                     ref_, ..

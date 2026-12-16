@@ -697,7 +697,7 @@ declare module "bun" {
            * });
            * ```
            */
-          allowedHosts?: string[] | true;
+          allowedHosts?: string[] | true | undefined;
         };
 
     type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS";

@@ -241,7 +241,7 @@ const add = (a: number, b: number) => (operator === "+" ? a + b : a - b); // [!c
 
 In a package, only its author can change the call. Some packages have a mode without generated code, like `z.config({ jitless: true })` for zod 4. If there is none, build with `--no-aot` too, which keeps the JIT, and [compare the two under the same load](/compiler/aot#when-to-stay-with-the-jit).
 
-A build without `--explain` counts these calls for each package:
+Every build counts these calls for each package, with or without `--explain`:
 
 ```txt
 note  3 calls in zod run code from strings, which is interpreted (--explain=json lists them)
@@ -251,7 +251,7 @@ The report has no entry of this kind for:
 
 - A constant string. The build compiles most of them, like `new Function("a", "return a + 1")`.
 - A string that the build worked out from your code and compiled for that call.
-- `Function` when it's called through `call`, `apply` or `Reflect.construct`, or read from the `constructor` of another function.
+- `Function` when it's called through `call`, `apply` or `Reflect.construct`, and other calls where the compiler can't tell that the function is `Function` or `eval`.
 - Code that `node:vm` runs, and code that the executable loads from disk.
 
 ### dynamic-import

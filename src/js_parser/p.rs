@@ -5313,7 +5313,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn propagate_name_of_key(&mut self, key: Option<Expr>, value: &Expr) {
         self.propagate_name(value, |p| match key?.data {
             // Not converted to UTF-8, which cannot hold a lone surrogate.
-            js_ast::ExprData::EString(key) => Some(key.flattened(p.arena).shallow_clone()),
+            js_ast::ExprData::EString(key) => Some(E::EString {
+                prefer_template: false,
+                ..key.flattened(p.arena).shallow_clone()
+            }),
             js_ast::ExprData::EPrivateIdentifier(id) => Some(E::EString::init_re_encode_utf8(
                 p.load_name_from_ref(id.ref_),
                 p.arena,

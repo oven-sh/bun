@@ -1012,30 +1012,55 @@ describe("ES Decorators", () => {
   });
 
   // A name that is converted to UTF-8 on the way has U+FFFD for each lone surrogate.
-  test("the inferred name of an anonymous class keeps its lone surrogates", async () => {
-    const { stdout, stderr, exitCode } = await runDecorator(`
-      const names = {};
-      const dec = (value, ctx) => { if (ctx.kind === "class") names.ctx = ctx.name; };
-      class A {
-        static "\\udc00" = class { @dec m() {} };
-        "x\\ud800y" = class { @dec m() {} };
-        static "\\u{20BB7}\\udc01" = @dec class {};
-      }
-      names.staticField = A["\\udc00"].name;
-      names.field = new A()["x\\ud800y"].name;
-      names.decorated = A["\\u{20BB7}\\udc01"].name;
-      names.property = { "\\ud801": @dec class {} }["\\ud801"].name;
-      console.log(JSON.stringify(names));
-    `);
-    expect(stderr).toBe("");
+  test.concurrent.each([
+    ["bun run", "test.js", undefined],
+    ["bun build", "test.js", ["--target=bun"]],
+    ["bun build --no-bundle", "test.js", ["--no-bundle"]],
+    ["bun build --minify", "test.ts", ["--target=bun", "--minify"]],
+  ])("the inferred name of an anonymous class keeps its lone surrogates: %s %s", async (_, file, buildArgs) => {
+    using dir = tempDir("es-dec-surrogates", {
+      [file]: `
+        const context = [];
+        const dec = (value, ctx) => { if (ctx.kind === "class") context.push(ctx.name); };
+        class A {
+          static "\\udc00" = class { @dec m() {} };
+          "x\\ud800y" = class { @dec m() {} };
+          static "\\u{20BB7}\\udc01" = @dec class {};
+        }
+        const object = { "\\ud801": @dec class {} };
+        console.log(JSON.stringify({
+          context,
+          staticField: A["\\udc00"].name,
+          field: new A()["x\\ud800y"].name,
+          decorated: A["\\u{20BB7}\\udc01"].name,
+          property: object["\\ud801"].name,
+        }));
+      `,
+    });
+    let entry = file;
+    if (buildArgs) {
+      entry = "out.js";
+      const build = await runIn(String(dir), ["build", file, ...buildArgs, "--outfile=" + entry]);
+      expect(filterStderr(build.stderr)).toBe("");
+      expect(build.exitCode).toBe(0);
+    }
+    const { stdout, stderr, exitCode } = await runIn(String(dir), [entry]);
+    expect(filterStderr(stderr)).toBe("");
     expect(JSON.parse(stdout)).toEqual({
-      ctx: "\ud801",
+      context: ["\u{20BB7}\udc01", "\ud801"],
       staticField: "\udc00",
       field: "x\ud800y",
       decorated: "\u{20BB7}\udc01",
       property: "\ud801",
     });
     expect(exitCode).toBe(0);
+  });
+
+  // The name is printed as a string, not as the template of its key.
+  test("a template literal as the key of a decorated class", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", target: "bun" });
+    const output = transpiler.transformSync("const o = { [`a-b`]: @dec class {} }; use(o);");
+    expect(output).toContain('0, "a-b", _dec');
   });
 
   describe("anonymous class expressions with reserved-word inferred names", () => {

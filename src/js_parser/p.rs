@@ -1423,6 +1423,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // escaped unless exactly the consumer of this expression (`s_local`,
             // `maybe_rewrite_property_access`, `.then`, …) notes a tracked use.
             let namespace_ref = if self.options.bundle
+                && state.import_phase != bun_ast::ImportPhase::Source
                 && self.options.output_format != options::Format::InternalBakeDev
             {
                 let path_name = fs::PathName::init(str_.slice(self.arena));
@@ -1477,6 +1478,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.check_dynamic_specifier(arg, arg.loc, "import()");
         self.reject_phase_import_without_record_in_dev_server(state.import_phase, state.loc);
+        if state.import_phase == bun_ast::ImportPhase::Source
+            && let Some(call) =
+                self.lower_source_import_without_record(arg, state.import_options, state.loc)
+        {
+            return call;
+        }
 
         self.new_expr(
             E::Import {
@@ -1489,29 +1496,55 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
-    /// The dev server lowers only `import()` to its own loader. The printer would write another phase as the syntax itself, which a browser may not parse.
+    /// `import.source(a, b)` to `__importSource(a, import.meta, b)`, for a browser.
+    pub(crate) fn lower_source_import_without_record(
+        &mut self,
+        specifier: Expr,
+        import_options: Expr,
+        loc: bun_ast::Loc,
+    ) -> Option<Expr> {
+        let format = self.options.output_format;
+        if !self.options.features.lower_import_source || format == options::Format::InternalBakeDev
+        {
+            return None;
+        }
+        let warn = |text: &'static [u8]| {
+            if !self.is_control_flow_dead {
+                let range = js_lexer::range_of_identifier(self.source, loc);
+                self.log().add_range_warning(Some(self.source), range, text);
+            }
+        };
+        if format != options::Format::Esm {
+            warn(b"import.source() stays as written unless the output format is \"esm\", and a browser may not parse it");
+            return None;
+        }
+        if specifier.data.as_e_string().is_some() {
+            warn(b"This import.source() is not bundled because its options may have side effects");
+        }
+        let args = [
+            specifier,
+            self.new_expr(E::ImportMeta {}, loc),
+            import_options,
+        ];
+        let args = &args[..args.len() - usize::from(import_options.is_missing())];
+        Some(self.call_runtime(loc, b"__importSource", ExprNodeList::from_slice(args)))
+    }
+
+    /// The dev server has no loader for `import.defer()`, and a browser may not parse the syntax itself.
     pub(crate) fn reject_phase_import_without_record_in_dev_server(
         &mut self,
         phase: bun_ast::ImportPhase,
         loc: bun_ast::Loc,
     ) {
-        if self.options.output_format != options::Format::InternalBakeDev {
-            return;
+        if self.options.output_format == options::Format::InternalBakeDev
+            && phase == bun_ast::ImportPhase::Defer
+        {
+            self.log().add_range_error(
+                Some(self.source),
+                js_lexer::range_of_identifier(self.source, loc),
+                b"Bundling deferred imports is not supported in the development server",
+            );
         }
-        let text: &[u8] = match phase {
-            bun_ast::ImportPhase::Evaluation => return,
-            bun_ast::ImportPhase::Defer => {
-                b"Bundling deferred imports is not supported in the development server"
-            }
-            bun_ast::ImportPhase::Source => {
-                b"Bundling source phase imports is not supported in the development server"
-            }
-        };
-        self.log().add_range_error(
-            Some(self.source),
-            js_lexer::range_of_identifier(self.source, loc),
-            text,
-        );
     }
 
     pub(crate) fn transpose_require_resolve(

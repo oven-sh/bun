@@ -4452,7 +4452,15 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    // A compiled module is imported without the loader, and that import has no phase. Only code that the program loads uncompiled has one.
+    // The loader runs a compiled CommonJS module to make its record.
+    if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {
+        if (auto module = Bun::compiledModuleForPath(key.string()); module && !JSC::AOT::isDataFile(*module)) {
+            Bun::moduleLoaderModuleSource(globalObject, loader, key, nullptr);
+            RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
+        }
+    }
+
+    // A compiled module is imported without the loader, and that import has no phase.
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]

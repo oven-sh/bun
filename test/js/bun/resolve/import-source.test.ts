@@ -128,10 +128,13 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("the bundler refuses it", async () => {
-    const { stderr, exitCode } = await run(`import source mod from "./add.wasm"; console.log(mod);`, "build");
-    expect(stderr).toContain("Bundling source phase imports is not supported unless they are external");
-    expect(exitCode).toBe(1);
+  test("a bundle binds a WebAssembly.Module too", async () => {
+    const result = await run(`
+      await Bun.build({ entrypoints: ["./wrapper.js"], outdir: "out", target: "bun" });
+      const { mod } = await import("./out/wrapper.js");
+      console.log(new WebAssembly.Instance(mod).exports.add(1, 2));
+    `);
+    expect(result).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
   });
 
   test("TypeScript keeps a binding that only dead code uses", () => {
@@ -142,15 +145,20 @@ describe.concurrent("import source", () => {
   });
 
   test.each([
-    [{ loader: "js", trimUnusedImports: true }, ""],
-    [{ loader: "js", trimUnusedImports: false, exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
-    [{ loader: "ts", exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
-  ] satisfies [Bun.TranspilerOptions, string][])("an unused one keeps its binding with %j", (options, rest) => {
-    const code = `import source x from "a"; import source y from "b"; y(); ${rest}`;
-    expect(new Bun.Transpiler(options).transformSync(code)).toBe(
-      `import source x from "a";\nimport source y from "b";\ny();\n`,
-    );
-  });
+    [{ loader: "js", trimUnusedImports: true }, "", `import source x from "a";\n`],
+    [
+      { loader: "js", trimUnusedImports: false, exports: { eliminate: ["f"] } },
+      "export function f() { return x; }",
+      "",
+    ],
+    [{ loader: "ts", exports: { eliminate: ["f"] } }, "export function f() { return x; }", ""],
+  ] satisfies [Bun.TranspilerOptions, string, string][])(
+    "an unused one stays or goes whole with %j",
+    (options, rest, kept) => {
+      const code = `import source x from "a"; import source y from "b"; y(); ${rest}`;
+      expect(new Bun.Transpiler(options).transformSync(code)).toBe(`${kept}import source y from "b";\ny();\n`);
+    },
+  );
 
   test.each([
     `import source x from "a";`,

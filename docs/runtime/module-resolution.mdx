@@ -416,19 +416,20 @@ Only a WebAssembly module has a module source. For any other module, `import sou
 
 `import defer * as ns from "./heavy.ts"` and `await import.defer("./heavy.ts")` load a module and the modules it imports. Bun runs the ES modules among them the first time you read one of the module's exports. Bun runs built-in modules and modules with top-level `await` while the import loads. The same goes for CommonJS modules that use `require`, `module` or `exports`. An error from one of those modules fails the import, not the first read.
 
-`bun build` doesn't bundle what `import source`, `import.source()` or `import.defer()` imports. If the specifier is a string, the import has to be [external](/bundler#external) or use the [`copy` loader](/bundler/loaders#copy), and the output format has to be `esm`. `bun build` then keeps the import, and reports an error otherwise. If the specifier of a call is not a string at build time, `bun build` keeps the call as written in every output format.
+`bun build` copies the `.wasm` file of an `import source` or `import.source()` to the output directory, and `bun build --compile` embeds it. The output format has to be `esm`.
+
+- With `--target bun` or `--target node`, the import stays in the output and points at the copy.
+- With `--target browser`, the bundle fetches and compiles the copy, so the browser doesn't need to support the syntax. `import source` becomes a top-level `await`, so you can't `require()` a file that uses it. In an import cycle, put it before the other imports of the file.
+
+`bun build` keeps an [external](/bundler#external) import as written, and an import of a file with the [`copy` loader](/bundler/loaders#copy) as an import of the copy. It also keeps a call whose specifier is not a string at build time. The exception is `esm` output for `--target browser`: there, such an `import.source()` and a source import of a URL fetch and compile the file at runtime.
+
+`bun build` doesn't bundle what `import.defer()` imports. If the specifier is a string, the import has to be external or use the `copy` loader, and the output format has to be `esm`.
 
 `bun build` does bundle a module that `import defer * as ns` imports, as it bundles the module of a plain import. That module runs when the bundle loads. `bun build` warns about this unless the import is in `node_modules`.
 
-To get the module source of a file that `bun build --compile` embeds, import the file's path and pass the path to `import.source()`:
+[`--aot`](/compiler/compatibility#webassembly) supports `import source`, `import.source()` and `import.defer()`. The executable holds what they import.
 
-```js
-import path from "./add.wasm";
-
-const mod = await import.source(path);
-```
-
-[`--aot`](/compiler/compatibility) doesn't support `import source`, `import.source()` or `import.defer()` yet.
+The development server supports `import source` and `import.source()` of `.wasm` files, and reloads their importers when the file changes. A module waits for the files that it imports with `import source`, so it can run after `DOMContentLoaded`, as with top-level `await`. The development server doesn't support `import.defer()`.
 
 ---
 

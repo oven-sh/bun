@@ -18,12 +18,14 @@ describe("bundler", () => {
         function loop() { for (var arguments in {}); return typeof arguments; }
         function parameter(a = () => arguments) { { var arguments = 1; } return typeof arguments + " " + typeof a(); }
         function catches() { try { throw 1; } catch (arguments) { var arguments = 2; } return typeof arguments; }
-        console.log(block(), loop(), parameter(), catches());
+        function named() { var arguments = 1; function arguments() {} return typeof arguments; }
+        function replaced(a = () => arguments) { function arguments() {} return typeof arguments + " " + typeof a(); }
+        console.log(block(), loop(), parameter(), catches(), named(), replaced());
       `,
     },
     format: "cjs",
     minifyIdentifiers: true,
-    run: { stdout: "object object number object object", runtime: "node" },
+    run: { stdout: "object object number object object number function object", runtime: "node" },
   });
   itBundled("edgecase/FunctionInBlockNamedAsCatchParameter", {
     files: {

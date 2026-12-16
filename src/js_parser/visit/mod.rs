@@ -1100,23 +1100,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(lowering) = &mut lowering {
                     lowering.visit_decorators(self, property.ts_decorators);
                 }
-                let is_private = if let Some(key) = property.key {
-                    matches!(key.data, ExprData::EPrivateIdentifier(_))
-                } else {
-                    false
-                };
 
                 let is_key_behind_class =
                     (lowering.as_ref()).is_some_and(|it| it.evaluates_key_behind_class(property));
 
                 // Special-case EPrivateIdentifier to allow it here
 
-                if is_private {
-                    let priv_ref = match property.key.expect("infallible: prop has key").data {
-                        ExprData::EPrivateIdentifier(pi) => pi.ref_,
-                        _ => unreachable!(),
-                    };
-                    self.record_declared_symbol(priv_ref);
+                if let Some(key) = &property.key
+                    && let ExprData::EPrivateIdentifier(pi) = &key.data
+                {
+                    self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
                     self.visit_expr(key);
                     if property.flags.contains(flags::Property::IsComputed)

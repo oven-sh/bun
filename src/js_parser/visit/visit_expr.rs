@@ -884,11 +884,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let Some(str_) = target.data.as_e_string() {
                         if !str_.is_utf16() {
                             let literal = str_.data;
-                            let num: usize = index
-                                .data
-                                .e_number()
-                                .expect("infallible: variant checked")
-                                .to_usize();
+                            let num: usize = number.to_usize();
                             debug_assert!(strings::is_all_ascii(&literal));
                             if num < literal.len() {
                                 *e = p.new_expr(

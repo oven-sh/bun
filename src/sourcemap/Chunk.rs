@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Chunk {
     pub buffer: MutableString,
-    pub names: Option<ChunkNames>,
+    pub names: Option<Box<ChunkNames>>,
 
     /// This end state will be used to rewrite the start of the following source
     /// map chunk so that the delta-encoded VLQ numbers are preserved.
@@ -42,7 +42,7 @@ pub(crate) const MAX_NAME_LEN: usize = 256;
 
 #[derive(Default)]
 pub struct NamesBuilder<'a> {
-    names: Option<ChunkNames>,
+    names: Option<Box<ChunkNames>>,
     /// Comparing the names as well would read from all over the source.
     index_by_hash: bun_hash::FxHashMap<u64, i32>,
     /// The name and the index last seen for each `id`, modulo the length, which is a power of two.
@@ -57,11 +57,13 @@ impl<'a> NamesBuilder<'a> {
         if name.is_empty() || name.len() > MAX_NAME_LEN || self.last_name_end == mappings.len() {
             return;
         }
-        let names = self.names.get_or_insert_with(|| ChunkNames {
-            quoted: MutableString::init_empty(),
-            count: 0,
-            first_name_offset: mappings.len(),
-            last_index: 0,
+        let names = self.names.get_or_insert_with(|| {
+            Box::new(ChunkNames {
+                quoted: MutableString::init_empty(),
+                count: 0,
+                first_name_offset: mappings.len(),
+                last_index: 0,
+            })
         });
         if self.recent.len() <= names.count as usize {
             self.recent

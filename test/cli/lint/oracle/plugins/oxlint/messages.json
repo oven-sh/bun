@@ -5503,6 +5503,22 @@
  },
  {
   "rule": "typescript/no-unsafe-assignment",
+  "id": "anyAssignmentThis",
+  "file": "a.ts",
+  "code": "export function f() {\n  const x: string = this;\n  return x;\n}\n",
+  "options": [],
+  "tsconfig": {
+   "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false
+   }
+  },
+  "message": "Unsafe assignment of an any value. `this` is typed as `any`.",
+  "tsgolint": "7.0.2004",
+  "help": "Assigned value has type `any`; the target has type `string`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
+ },
+ {
+  "rule": "typescript/no-unsafe-assignment",
   "id": "unsafeArrayPattern",
   "file": "a.ts",
   "code": "declare const a: any[];\nexport const [x] = a;\n",
@@ -5690,6 +5706,22 @@
   "message": "Unsafe return of a value of type `any`. `this` is typed as `any`.",
   "tsgolint": "7.0.2004",
   "help": "Returned expression has type `any`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
+ },
+ {
+  "rule": "typescript/no-unsafe-return",
+  "id": "unsafeReturnThis",
+  "file": "a.ts",
+  "code": "export function f(): string {\n  return this;\n}\n",
+  "options": [],
+  "tsconfig": {
+   "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false
+   }
+  },
+  "message": "Unsafe return of a value of type `any`. `this` is typed as `any`.",
+  "tsgolint": "7.0.2004",
+  "help": "Returned expression has type `any`; the function return type is `string`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
  },
  {
   "rule": "typescript/no-unsafe-return",

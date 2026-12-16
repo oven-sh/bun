@@ -1017,6 +1017,12 @@ describe("css modules", () => {
       styles: {},
     },
     {
+      name: "the name in env() is global",
+      css: `.a { top: env(titlebar-area-height) }`,
+      out: `.a_H { top: env(titlebar-area-height); }`,
+      styles: { a: "a_H" },
+    },
+    {
       name: "a container name is global in the declaration and in the query",
       css: `.box { container: page / inline-size } @container page (width > 1px) { .x { color: red } }`,
       out: `.box_H { container: page / inline-size; } @container page (width > 1px) { .x_H { color: red; } }`,

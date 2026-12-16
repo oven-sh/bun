@@ -2030,7 +2030,9 @@ pub mod bv2_impl {
             let len = self.graph.input_files.len();
             let mut imported = DynamicBitSet::init_empty(len)?;
             let mut has_require_resolve = false;
-            for record in (self.graph.ast.items_import_records().iter()).flat_map(|it| it.as_slice()) {
+            for record in
+                (self.graph.ast.items_import_records().iter()).flat_map(|it| it.as_slice())
+            {
                 if record.kind == ImportKind::RequireResolve {
                     has_require_resolve = true;
                 } else if (record.source_index.get() as usize) < len {

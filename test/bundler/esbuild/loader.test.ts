@@ -314,24 +314,6 @@ describe("bundler", () => {
     },
     run: { stdout: `[{"lazy.title":1},{"eager.title":2}]` },
   });
-  for (const [name, entry] of Object.entries({
-    Default: `import * as ns from "./en.json"; console.log(ns.default[key]); globalThis.load = () => import("./en.json")`,
-    TypeJSON: `import * as ns from "./en.json" with { type: "json" }; console.log((ns.default ?? ns)[key])`,
-  })) {
-    itBundled(`loader/JSONNamespaceWritesStringKeysOnce${name}`, {
-      files: {
-        "/entry.js": `const key = "PAGE.TITLE".toLowerCase(); ${entry}`,
-        "/en.json": `{"page.title": "Home"}`,
-      },
-      splitting: true,
-      outdir: "/out",
-      onAfterBundle(api) {
-        const code = [...new Bun.Glob("*.js").scanSync(api.outdir)].map(it => api.readFile(`/out/${it}`)).join("");
-        expect(code.match(/page.title/g)).toEqual(["page.title"]);
-      },
-      run: { stdout: "Home" },
-    });
-  }
   for (const target of ["browser", "node", "bun"] as const) {
     itBundled(`loader/BytesDynamicImport-${target}`, {
       files: {

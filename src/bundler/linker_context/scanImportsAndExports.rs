@@ -160,11 +160,6 @@ pub(crate) fn scan_imports_and_exports(
                 if ast.flags[other].contains(AstFlags::HAS_LAZY_EXPORT) {
                     meta.flags[other].needs_string_exports |= if ni.alias_is_star {
                         !record.flags.contains(ImportRecordFlags::IS_FROM_GLOB)
-                            // The specification forbids named exports for "with { type: 'json' }"
-                            && !record.attributes.has(b"type", b"json")
-                            && (ni.is_exported
-                                || (this.graph.symbols.get_const(*import_ref))
-                                    .is_some_and(|symbol| symbol.use_count_estimate > 0))
                     } else {
                         ni.alias.is_some_and(|alias| !is_identifier(alias.slice()))
                     };

@@ -895,6 +895,7 @@ private:
         RowsOfRisingFunctions<LinkedGetterAtRead> gettersExpectedAtReads;
         RowsOfRisingFunctions<LinkedResultOfRead> resultsOfReadsByKey;
         RowsOfRisingFunctions<LinkedContentsAtOperation> contentsAtOperations;
+        RowsOfRisingFunctions<LinkedCopyOfRecord> copiesOfRecords;
     };
     void forEachNodeNamedBy(FunctionID referrer, TablesReadInOrderOfFunctions&, const Invocable<void(FunctionID)> auto& name, const Invocable<void(FunctionID)> auto& nameIfAcyclic) const;
     void forEachRecordReadUnderUnknownKeyBy(FunctionID reader, const Invocable<void(LayoutID)> auto&) const;
@@ -5143,6 +5144,14 @@ void WriterOfLink::forEachNodeNamedBy(FunctionID referrer, TablesReadInOrderOfFu
     }
     for (const LinkedResultOfRead& read : tables.resultsOfReadsByKey.takeRowsOf(referrer))
         forEachFunctionOfType(read.proven, name);
+    auto nameFunctionsDeferredIn = [&](LayoutID record) {
+        for (const FunctionOfClass& deferred : std::ranges::equal_range(m_functionsThatSlotsOfRecordsMayDefer, record, { }, &FunctionOfClass::classLayout))
+            name(deferred.function);
+    };
+    for (const LinkedCopyOfRecord& copy : tables.copiesOfRecords.takeRowsOf(referrer)) {
+        if (LayoutSetID made = TypeReader(m_program).at(copy.records).layouts)
+            m_program.at(made).forEach(nameFunctionsDeferredIn);
+    }
     for (const LinkedContentsAtOperation& contents : tables.contentsAtOperations.takeRowsOf(referrer)) {
         forEachFunctionOfType(contents.key, name);
         forEachFunctionOfType(contents.value, name);
@@ -5220,8 +5229,7 @@ void WriterOfLink::forEachNodeNamedBy(FunctionID referrer, TablesReadInOrderOfFu
             const Layout& declared = m_program.at(declaredLayoutOf(m_program, LayoutID(node.first)));
             if (declared.kind == LayoutKind::Instance && !proving)
                 name(declared.constructor);
-            for (const FunctionOfClass& deferred : std::ranges::equal_range(m_functionsThatSlotsOfRecordsMayDefer, LayoutID(node.first), { }, &FunctionOfClass::classLayout))
-                name(deferred.function);
+            nameFunctionsDeferredIn(LayoutID(node.first));
             break;
         }
         case SummaryNode::Kind::Unknown:
@@ -5285,6 +5293,7 @@ void WriterOfLink::writeReferrers()
             { m_tables.gettersExpectedAtReads.span(), firstOfChunk },
             { m_tables.resultsOfReadsByKey.span(), firstOfChunk },
             { m_tables.contentsAtOperations.span(), firstOfChunk },
+            { m_tables.copiesOfRecords.span(), firstOfChunk },
         };
         for (uint32_t index = division.firstIndexOf[chunk]; index < division.firstIndexOf[chunk + 1]; ++index) {
             namedByOne.shrink(0);

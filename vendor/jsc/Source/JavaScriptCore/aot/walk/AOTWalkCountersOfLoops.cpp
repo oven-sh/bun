@@ -3868,7 +3868,7 @@ void hoistKeyFields(Walker& walker, BlockID inputHead)
         for (const KeyTerm& term : terms) {
             if (!term.holder || walker.isUnreachable())
                 continue;
-            readFilledFieldOfProvenObject(walker, walker.referenceOf(term.holder), term.field, origin);
+            readFieldFilledInFrontOfLoop(walker, walker.referenceOf(term.holder), term.holder, term.field, origin);
         }
     });
 }
@@ -3911,7 +3911,7 @@ void hoistConvertedFields(Walker& walker, BlockID inputHead)
                 continue;
             Origin origin = walker.originOf(*index.block(inputHead).values().begin());
             origin.isTailCall = false;
-            readFilledFieldOfProvenObject(walker, walker.referenceOf(field->holder), field->key, origin);
+            readFieldFilledInFrontOfLoop(walker, walker.referenceOf(field->holder), field->holder, field->key, origin);
         }
     }
 }

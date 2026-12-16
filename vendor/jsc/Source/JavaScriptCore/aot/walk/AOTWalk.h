@@ -5798,6 +5798,7 @@ FunctionID findMethodInSightOfProvenType(Walker&, TypeID proven, PropertyKeyID);
 Reference readMethodInSightOfProvenObject(Walker&, Reference object, PropertyKeyID, Origin);
 Reference readMethodForCallOnly(Walker&, Reference object, PropertyKeyID, Origin);
 Reference readFilledFieldOfProvenObject(Walker&, Reference object, PropertyKeyID, Origin);
+Reference readFieldFilledInFrontOfLoop(Walker&, Reference object, ValueID objectInBody, PropertyKeyID, Origin);
 Reference readFilledFieldInPreheader(Walker&, const BodyValue& read, Reference object, bool mustHoldArray, bool mayCheckSlot);
 Reference findFieldValue(Walker&, Reference object, PropertyKeyID);
 void noteFieldProof(Walker&, Reference object, PropertyKeyID, Reference proof);

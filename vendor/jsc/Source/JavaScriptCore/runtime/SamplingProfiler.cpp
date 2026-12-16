@@ -726,7 +726,8 @@ void SamplingProfiler::takeSample(Seconds& stackTraceProcessingTime)
                     stackTrace.append(UnprocessedStackFrame { machinePC });
                 stackTrace.appendRange(m_currentFrames.begin(), m_currentFrames.begin() + walkSize);
 
-                m_unprocessedStackTraces.append(UnprocessedStackTrace { timestamp, nowTime, machinePC, topFrameIsLLInt, llintPC, regExp, WTF::move(stackTrace) });
+                // Only a collection or a reader of the samples empties this, so it can reach the capacity limit of a Vector.
+                std::ignore = m_unprocessedStackTraces.tryAppend(UnprocessedStackTrace { timestamp, nowTime, machinePC, topFrameIsLLInt, llintPC, regExp, WTF::move(stackTrace) });
 
                 if (didRunOutOfVectorSpace)
                     m_currentFrames.grow(m_currentFrames.size() * 1.25);
@@ -797,7 +798,8 @@ void SamplingProfiler::processUnverifiedStackTraces()
 #endif
 
     for (UnprocessedStackTrace& unprocessedStackTrace : m_unprocessedStackTraces) {
-        m_stackTraces.append(StackTrace());
+        if (!m_stackTraces.tryAppend(StackTrace())) [[unlikely]]
+            break;
         StackTrace& stackTrace = m_stackTraces.last();
         stackTrace.timestamp = unprocessedStackTrace.timestamp;
         stackTrace.stopwatchTimestamp = unprocessedStackTrace.stopwatchTimestamp;

@@ -39,6 +39,10 @@ AgentRegistry::~AgentRegistry()
     // make it difficult to establish a correct destruction order for all agents.
     for (auto& agent : m_agents)
         agent->discardAgent();
+
+    // An agent can hold a CheckedPtr to one that was appended before it.
+    while (!m_agents.isEmpty())
+        m_agents.removeLast();
 }
 
 void AgentRegistry::append(UniqueRef<InspectorAgentBase>&& agent)

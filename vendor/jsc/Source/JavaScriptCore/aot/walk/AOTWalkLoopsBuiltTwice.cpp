@@ -6904,7 +6904,7 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     }
     for (const HoistedVariableCheck& asked : hoistedVariableChecks) {
         Reference holder = asked.convertedKey && !isUnreachable() ? m_state.variable(asked.variable) : Reference();
-        Reference text = holder ? readFilledFieldOfProvenObject(*this, holder, asked.convertedKey, origin) : Reference();
+        Reference text = holder ? readFieldFilledInFrontOfLoop(*this, holder, { }, asked.convertedKey, origin) : Reference();
         Reference test = text && text.isValue() && !isUnreachable() ? buildTestOfNumber(*this, text, TypeTable::string, origin) : Reference();
         if (!test || !test.isValue())
             continue;

@@ -2118,7 +2118,8 @@ Reference readMethodAboveProvenObject(Walker& walker, Reference object, Property
     return walker.build(WTF::move(read), &effects);
 }
 
-Reference readFilledFieldOfProvenObject(Walker& walker, Reference object, PropertyKeyID key, Origin origin)
+template<typename Functor>
+static Reference readFieldOfProvenObjectIfFilledForTypedAccess(Walker& walker, Reference object, PropertyKeyID key, Origin origin, const Functor& isFilledWhereRead)
 {
     if (!walker.has(Mechanism::TypedOperations) || !object || !object.isValue() || walker.isUnreachable())
         return { };
@@ -2129,7 +2130,7 @@ Reference readFilledFieldOfProvenObject(Walker& walker, Reference object, Proper
     if (field.coverage != CoverageOfTypedAccess::EveryReceiver || !field.liesInOneSlot || slotHoldsMarkForTypedAccess(walker, *receivers, key))
         return { };
     Reference held = valueInSlotForTypedAccess(walker, object, field);
-    bool isFilled = (field.isFilledAtEveryRead && field.isMovedOutByNoStore) || (provesSlotFilledForTypedAccess(walker, held, key) && !possibleChangesForbid(receivers->possibleChanges, TypedAccess::ReadsFilledSlot));
+    bool isFilled = (field.isMovedOutByNoStore && isFilledWhereRead(*receivers, field)) || (provesSlotFilledForTypedAccess(walker, held, key) && !possibleChangesForbid(receivers->possibleChanges, TypedAccess::ReadsFilledSlot));
     if (!isFilled)
         return { };
     if (held && walker.has(Mechanism::Folding))
@@ -2141,6 +2142,24 @@ Reference readFilledFieldOfProvenObject(Walker& walker, Reference object, Proper
     if (read)
         walker.state().noteSlot(object, field.place, read);
     return read;
+}
+
+Reference readFilledFieldOfProvenObject(Walker& walker, Reference object, PropertyKeyID key, Origin origin)
+{
+    return readFieldOfProvenObjectIfFilledForTypedAccess(walker, object, key, origin, [](const ReceiversOfTypedAccess&, const FieldOfTypedAccess& field) {
+        return field.isFilledAtEveryRead;
+    });
+}
+
+Reference readFieldFilledInFrontOfLoop(Walker& walker, Reference object, ValueID objectInBody, PropertyKeyID key, Origin origin)
+{
+    return readFieldOfProvenObjectIfFilledForTypedAccess(walker, object, key, origin, [&](const ReceiversOfTypedAccess& receivers, const FieldOfTypedAccess& field) {
+        if (!field.isFilledAtEveryRead)
+            return false;
+        if (objectInBody)
+            return isFilledForBodyBeingReadInTypedAccess(walker, receivers, field, objectInBody, key);
+        return field.isFilledByEveryConstruction && !takesObjectBeingMade(walker, walker.program().at(walker.currentFunction()));
+    });
 }
 
 static std::optional<FieldOfTypedAccess> findSlotField(Walker& walker, Reference object, PropertyKeyID key)
@@ -2431,7 +2450,7 @@ Reference readFilledFieldInPreheader(Walker& walker, const BodyValue& read, Refe
     if (field.coverage != CoverageOfTypedAccess::EveryReceiver || !field.liesInOneSlot || slotHoldsMarkForTypedAccess(walker, *receivers, key))
         return { };
     if (!isFilledForBodyBeingReadInTypedAccess(walker, *receivers, field, read.objectOperand(), key)) {
-        Reference filled = mustHoldArray ? Reference() : readFilledFieldOfProvenObject(walker, object, key, walker.originOf(read));
+        Reference filled = mustHoldArray ? Reference() : readFieldFilledInFrontOfLoop(walker, object, read.objectOperand(), key, walker.originOf(read));
         return filled || !mayCheckSlot || read.opcode() != Opcode::PropGet ? filled : readFieldArrayInPreheader(walker, read.key(), walker.originOf(read), object, *receivers, field, loopOfReadStoresElements(walker, read));
     }
     if (Reference held = valueInSlotForTypedAccess(walker, object, field))

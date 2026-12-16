@@ -215,6 +215,8 @@ pub mod Runtime {
         pub minify_restructure: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
+        /// Another thread can assign to a variable between two reads, so inlining must not reorder them.
+        pub keeps_read_order: bool,
         pub minify_identifiers: bool,
         /// Preserve function/class names during minification (CLI: --keep-names)
         pub minify_keep_names: bool,
@@ -312,6 +314,7 @@ pub mod Runtime {
                 minify_syntax: false,
                 minify_restructure: false,
                 is_library: false,
+                keeps_read_order: false,
                 minify_identifiers: false,
                 minify_keep_names: false,
                 minify_whitespace: false,
@@ -396,6 +399,10 @@ pub mod Runtime {
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
             if self.test_role == TestRunRole::EntryPoint {
                 hasher.update(&[b'e', u8::from(self.vitest_globals)]);
+            }
+
+            if self.keeps_read_order {
+                hasher.update(b"keeps_read_order");
             }
 
             if self.lists_loads {

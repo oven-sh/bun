@@ -4399,6 +4399,13 @@
           "multiple": false
         },
         {
+          "name": "development",
+          "description": "Set NODE_ENV=development",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile",
           "description": "Generate a standalone Bun executable containing your bundled code",
           "hasValue": false,
@@ -4745,6 +4752,13 @@
         {
           "name": "no-compile-function-source",
           "description": "With --aot: don't embed function source code. fn.toString() returns [native code], and an eval() or new Function() call the compiler didn't find at build time throws",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "no-compile-runtime",
+          "description": "With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -5176,6 +5190,14 @@
       "name": "revision",
       "description": "Print version with revision and exit",
       "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "aot-program-file",
+      "description": "(EXPERIMENTAL) Run a file that bun compile --no-compile-runtime wrote. Has to be the first argument",
+      "hasValue": true,
+      "valueType": "val",
       "required": false,
       "multiple": false
     },

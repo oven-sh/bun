@@ -564,11 +564,7 @@ impl BuildCommand {
             .prefix
             .clone_from(&ctx.bundler_options.env_prefix);
 
-        if ctx.bundler_options.production {
-            // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
-        }
-
+        this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
 
@@ -609,7 +605,10 @@ impl BuildCommand {
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
         // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.production || ctx.bundler_options.library {
+        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
+            || this_transpiler.builds_for_production()
+            || ctx.bundler_options.library
+        {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }
@@ -1362,6 +1361,11 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     } else {
         outfile
     }
+}
+
+/// What the build calls a program file where it would call an executable `outfile`.
+pub(crate) fn name_of_program_file(outfile: &[u8]) -> Vec<u8> {
+    [compile_outfile(outfile), b".aot"].concat()
 }
 
 fn exit_or_watch(code: u8, watch: bool) -> ! {

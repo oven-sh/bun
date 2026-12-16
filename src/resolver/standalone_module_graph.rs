@@ -196,7 +196,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
     fn root_beside_executable(&self) -> Option<Vec<u8>> {
         let program = self.compiled_program()?;
         if let Some(file) = crate::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
-            return program.root_beside_executable(&file.path);
+            return program.root_beside_executable(file.path.as_bytes());
         }
         let executable = bun_core::self_exe_path().ok()?;
         program.root_beside_executable(executable.as_bytes())

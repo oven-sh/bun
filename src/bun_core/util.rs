@@ -703,31 +703,6 @@ impl Fd {
             DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
     }
-    /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
-    /// (e.g. `rustix`) that speak the std I/O-safety types.
-    ///
-    /// The returned borrow is tied to `&self`'s lifetime. `Fd` is a plain
-    /// `Copy` integer wrapper, so this does *not* by itself prevent the
-    /// underlying descriptor from being closed elsewhere — it encodes the
-    /// same "caller keeps the fd open for the duration of the call" contract
-    /// every `bun_sys` syscall wrapper already relies on when accepting `Fd`
-    /// by value.
-    #[cfg(unix)]
-    #[inline]
-    pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        let raw = self.native();
-        // `BorrowedFd`'s niche is `-1`; constructing one with that value is
-        // immediate UB regardless of later use. `Fd::INVALID` (i32::MIN) and
-        // `Fd::cwd()` (AT_FDCWD, -100) are both ≠ -1, so the only way to hit
-        // this is a caller explicitly wrapping a raw `-1`.
-        assert!(raw != -1, "Fd::as_borrowed_fd on raw fd -1");
-        // SAFETY: `raw != -1` (asserted above, satisfying `BorrowedFd`'s
-        // niche). The "remains open for the borrow's lifetime" invariant is
-        // the `Fd` type's contract — every API taking `Fd` requires the
-        // caller to keep the descriptor open for the call, and the returned
-        // borrow cannot outlive `&self`.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
-    }
     /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
     #[inline]

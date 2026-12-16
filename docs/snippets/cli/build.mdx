@@ -10,6 +10,10 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -271,6 +275,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   <code>[native code]</code>
 </ParamField>
 
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
+</ParamField>
+
 <ParamField path="--compile-inspector" type="boolean">
   With <code>--aot</code>: let a debugger attach to the executable. Makes it larger and slower
 </ParamField>
@@ -298,7 +307,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
@@ -322,7 +331,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-dotenv" type="boolean" default="true">
-  Enable autoloading of <code>.env</code> files in the standalone executable
+  Enable autoloading of <code>.env</code> files in the standalone executable. Off by default with <code>--aot</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-dotenv" type="boolean">
@@ -330,7 +339,8 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-bunfig" type="boolean" default="true">
-  Enable autoloading of <code>bunfig.toml</code> in the standalone executable
+  Enable autoloading of <code>bunfig.toml</code> in the standalone executable. Off by default with <code>--aot</code> or{" "}
+  <code>--trim</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-bunfig" type="boolean">

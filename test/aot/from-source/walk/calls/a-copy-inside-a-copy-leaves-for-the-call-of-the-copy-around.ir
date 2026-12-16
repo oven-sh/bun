@@ -17,5 +17,6 @@
 # function warms(cup: Cup, by: number) { cup.heat = by * 2; return cup; }
 # function serves(cup: Cup, by: number, much: number) { return warms(pours(cup, much), by); }
 # function drinks(cup: Cup, much: number) { const served = serves(cup, 35, much); return served === cup; }
-# (globalThis as any).kept = [drinks, serves, warms, pours, Cup];
+# function rounds(cup: Cup, count: number) { for (let round = 0; round < count; round++) drinks(cup, round); }
+# (globalThis as any).kept = [drinks, serves, warms, pours, Cup, rounds];
 # -- end of source

@@ -5,7 +5,7 @@ use super::changed_files::{
     skip_to_called,
 };
 use super::parameters::is_exported;
-use super::{NamedPath, ScanInputs};
+use super::{DiskUse, NamedPath, ScanInputs};
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, BindingInitializer, CommonJsVariable, Parent, SymbolId};
 use crate::fold::{Constant, FoldedValue, Passes, find_members_below_module};
@@ -15,18 +15,23 @@ use bun_core::strings;
 
 const LONGEST_CHAIN: usize = 6;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CandidateKind {
+    HandedOn,
+    NamedByArguments,
+    NeededOnDisk,
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct Candidate {
     pub(super) operand: ExprId,
     callee: Option<ExprId>,
-    is_named_by_arguments: bool,
-    is_needed_on_disk: bool,
+    kind: CandidateKind,
 }
 
 impl Candidate {
     pub(super) fn find_argument(&self) -> Option<(ExprId, Option<ExprId>)> {
-        let is_argument = !self.is_named_by_arguments && !self.is_needed_on_disk;
-        is_argument.then_some((self.operand, self.callee))
+        (self.kind == CandidateKind::HandedOn).then_some((self.operand, self.callee))
     }
 }
 
@@ -41,8 +46,7 @@ pub(super) fn collect_candidates(
         candidates.push(Candidate {
             operand,
             callee,
-            is_named_by_arguments: false,
-            is_needed_on_disk: false,
+            kind: CandidateKind::HandedOn,
         });
     };
     let call = match hir[e].kind {
@@ -111,8 +115,7 @@ pub(super) fn collect_candidates(
         candidates.push(Candidate {
             operand: e,
             callee: Some(callee),
-            is_named_by_arguments: true,
-            is_needed_on_disk: false,
+            kind: CandidateKind::NamedByArguments,
         });
     }
 }
@@ -154,8 +157,7 @@ fn add_operands_needed_on_disk(
     candidates.extend(own.map(|operand| Candidate {
         operand,
         callee: Some(callee),
-        is_named_by_arguments: false,
-        is_needed_on_disk: true,
+        kind: CandidateKind::NeededOnDisk,
     }));
 }
 
@@ -212,29 +214,33 @@ pub(super) fn find_named_paths(
     candidate: Candidate,
     named: &mut Vec<NamedPath>,
 ) {
-    let receiver = match candidate.is_named_by_arguments {
-        true => None,
-        false => find_receiver(inputs, candidate),
+    let receiver = match candidate.kind {
+        CandidateKind::NamedByArguments => None,
+        CandidateKind::HandedOn | CandidateKind::NeededOnDisk => find_receiver(inputs, candidate),
     };
     let is_passed_to_package =
         receiver.is_some_and(|it| comes_from_package(inputs, it, LONGEST_CHAIN));
-    let is_needed_on_disk =
-        candidate.is_needed_on_disk || receiver.is_some_and(|it| needs_paths_on_disk(inputs, it));
-    let becomes_working_folder = is_needed_on_disk && becomes_working_folder(inputs, candidate);
+    let needed_on_disk = (candidate.kind == CandidateKind::NeededOnDisk
+        || receiver.is_some_and(|it| needs_paths_on_disk(inputs, it)))
+    .then(|| match becomes_working_folder(inputs, candidate) {
+        true => DiskUse::WorkingFolder,
+        false => DiskUse::Path,
+    });
     let mut add = |operand: ExprId, path: Atom| {
         named.push(NamedPath {
             operand,
             callee: candidate.callee,
             path,
             is_passed_to_package,
-            is_needed_on_disk,
-            becomes_working_folder,
+            needed_on_disk,
         });
     };
-    if !candidate.is_named_by_arguments {
-        let paths = match becomes_working_folder {
-            true => texts.find_module_relative_reads(candidate.operand).paths,
-            false => texts.find_files_named(candidate.operand),
+    if candidate.kind != CandidateKind::NamedByArguments {
+        let paths = match needed_on_disk {
+            Some(DiskUse::WorkingFolder) => {
+                texts.find_module_relative_reads(candidate.operand).paths
+            }
+            Some(DiskUse::Path) | None => texts.find_files_named(candidate.operand),
         };
         for path in paths {
             add(candidate.operand, path);
@@ -327,8 +333,7 @@ fn find_text<'a>(inputs: &ScanInputs<'a, '_>, e: ExprId) -> Option<&'a [u8]> {
 
 pub(super) fn is_relative_path(text: &[u8]) -> bool {
     let is_unusual = |&byte: &u8| byte < b' ' || b"*?#<>|\"".contains(&byte);
-    !text.is_empty()
-        && text[0] != b'/'
+    text.first().is_some_and(|&it| it != b'/')
         && !strings::contains(text, b"://")
         && !text.iter().any(is_unusual)
 }

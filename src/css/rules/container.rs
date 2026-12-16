@@ -1,7 +1,10 @@
 use crate as css;
 use crate::css_rules::{CssRuleList, Location, StyleContext};
 use crate::css_values::ident::{CustomIdent, CustomIdentFns};
-use crate::media_query::{self, MediaFeatureType, Operator, QueryCondition, QueryFeature, ToCss};
+use crate::media_query::{
+    self, MediaFeatureType, Operator, QueryCondition, QueryFeature, ToCss, negation_to_css,
+    operation_to_css,
+};
 use crate::properties::Property;
 use crate::{PrintErr, Printer};
 
@@ -105,42 +108,18 @@ pub enum StyleQuery<'bump> {
 
 impl ToCss for StyleQuery<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        self.condition_to_css(dest)
+        match self {
+            Self::Feature(feature) => feature.to_css(dest, false),
+            Self::Not(condition) => negation_to_css(&**condition, dest),
+            Self::Operation {
+                operator,
+                conditions,
+            } => operation_to_css(*operator, conditions, dest),
+        }
     }
 }
 
 impl<'bump> QueryCondition<'bump> for StyleQuery<'bump> {
-    type Feature = Property<'bump>;
-
-    fn as_feature(&self) -> Option<&Property<'bump>> {
-        if let Self::Feature(f) = self {
-            Some(f.as_ref())
-        } else {
-            None
-        }
-    }
-    fn as_not(&self) -> Option<&Self> {
-        if let Self::Not(c) = self {
-            Some(c)
-        } else {
-            None
-        }
-    }
-    fn as_operation(&self) -> Option<(Operator, &[Self])> {
-        if let Self::Operation {
-            operator,
-            conditions,
-        } = self
-        {
-            Some((*operator, conditions))
-        } else {
-            None
-        }
-    }
-    fn feature_to_css(f: &Property, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        f.to_css(dest, false)
-    }
-
     fn parse_feature(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let property_id = crate::properties::PropertyId::parse(input)?;
         input.expect_colon()?;
@@ -208,56 +187,25 @@ pub enum ContainerCondition<'bump> {
 
 impl ToCss for ContainerCondition<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        self.condition_to_css(dest)
-    }
-}
-
-impl<'bump> QueryCondition<'bump> for ContainerCondition<'bump> {
-    type Feature = ContainerSizeFeature<'bump>;
-
-    fn as_feature(&self) -> Option<&ContainerSizeFeature<'bump>> {
-        if let Self::Feature(f) = self {
-            Some(f.as_ref())
-        } else {
-            None
-        }
-    }
-    fn as_not(&self) -> Option<&Self> {
-        if let Self::Not(c) = self {
-            Some(c)
-        } else {
-            None
-        }
-    }
-    fn as_operation(&self) -> Option<(Operator, &[Self])> {
-        if let Self::Operation {
-            operator,
-            conditions,
-        } = self
-        {
-            Some((*operator, conditions))
-        } else {
-            None
-        }
-    }
-    fn feature_to_css(
-        f: &ContainerSizeFeature,
-        dest: &mut Printer,
-    ) -> core::result::Result<(), PrintErr> {
-        f.to_css(dest)
-    }
-    const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(ContainerCondition::Unknown);
-    fn extra_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         match self {
+            Self::Feature(feature) => feature.to_css(dest),
+            Self::Not(condition) => negation_to_css(&**condition, dest),
+            Self::Operation {
+                operator,
+                conditions,
+            } => operation_to_css(*operator, conditions, dest),
             Self::Style(query) => {
                 dest.write_str("style(")?;
                 query.to_css(dest)?;
                 dest.write_char(b')')
             }
             Self::Unknown(raw) => dest.write_bytes(raw),
-            _ => unreachable!(),
         }
     }
+}
+
+impl<'bump> QueryCondition<'bump> for ContainerCondition<'bump> {
+    const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(ContainerCondition::Unknown);
 
     fn parse_feature(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let feature = QueryFeature::<ContainerSizeFeatureId>::parse(input)?;
@@ -344,9 +292,6 @@ impl<'bump, R> ContainerRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@container ")?;
         if let Some(name) = &self.name {
             name.to_css(dest)?;

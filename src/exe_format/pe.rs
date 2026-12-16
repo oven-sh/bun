@@ -525,10 +525,12 @@ impl PEFile {
         if !is_last || raw_start as usize > self.data.len() {
             return Err(Error::SectionExists);
         }
+        let (first_header, count) = (payload.start, payload.len());
+        crate::pe_unwind::remove_row(&mut self.data, address)?;
         self.data.truncate(raw_start as usize);
-        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * payload.start;
-        self.data[header_start..][..size_of::<SectionHeader>() * payload.len()].fill(0);
-        self.num_sections -= payload.len() as u16;
+        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
+        self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
+        self.num_sections -= count as u16;
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
         Ok(())
     }
@@ -570,7 +572,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is.
+    /// section is. On x64 the code gets unwind information too.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -586,16 +588,13 @@ impl PEFile {
         // 3. A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
+        // 8 for LE length prefix
+        let payload_len = u32::try_from(data_to_embed.len() + 8).map_err(|_| Error::Overflow)?;
 
         // 4. Choose the sections and make room for their headers
         let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
-        if let Some(code) = code {
-            let pages = crate::pages_of_code(&code, payload_len.into(), section_alignment.into());
+        if let Some(code) = &code {
+            let pages = crate::pages_of_code(code, payload_len.into(), section_alignment.into());
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
@@ -611,6 +610,23 @@ impl PEFile {
             }
             result => result?,
         };
+        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
+        if code.is_some() {
+            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
+        }
+        let row = match code {
+            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+            None => None,
+        };
+        let record_offset = align_up_u32(payload_len, 4)?;
+        let mut size = payload_len;
+        if let Some((row, _)) = &row {
+            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+            if let Some(last) = payload_sections.last_mut() {
+                last.range.end = size;
+            }
+        }
         let section_headers = self.get_section_headers()?;
 
         // 5. Placement calculations
@@ -630,8 +646,9 @@ impl PEFile {
             }
         }
 
-        let raw_size = align_up_u32(payload_len, file_alignment)?;
+        let raw_size = align_up_u32(size, file_alignment)?;
         let new_va = align_up_u32(last_va_end, section_alignment)?;
+        let section_va_end = new_va.checked_add(size).ok_or(Error::Overflow)?;
         let new_raw = align_up_u32(last_file_end, file_alignment)?;
 
         // 6. Resize & zero only the new section area
@@ -671,10 +688,17 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
+        if let Some((row, code)) = row {
+            let address_of = |offset: u64| new_va + 8 + offset as u32;
+            let code = address_of(code.start)..address_of(code.end);
+            let end = new_va + record_offset;
+            let end_in_file = new_raw_usize + record_offset as usize;
+            row.write(&mut self.data, code, end, end_in_file)?;
+        }
+
         let opt_after = self.get_optional_header_mut()?;
         opt_after.size_of_headers = new_size_of_headers.max(opt_after.size_of_headers);
         // Calculate size_of_image: aligned end of last section
-        let section_va_end = new_va + payload_len;
         opt_after.size_of_image = align_up_u32(section_va_end, opt_after.section_alignment)?;
 
         // Security directory must be zero (signature invalidated by change)
@@ -685,6 +709,15 @@ impl PEFile {
         // 10. Recompute checksum (recommended)
         self.recompute_pe_checksum()?;
         Ok(())
+    }
+
+    /// Returns whether the file has changed.
+    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
+        let has_changed = row.write(&mut self.data)?;
+        if has_changed {
+            self.recompute_pe_checksum()?;
+        }
+        Ok(has_changed)
     }
 
     /// Set the Windows subsystem field in the optional header. Does not recompute the checksum.
@@ -702,6 +735,16 @@ impl PEFile {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+}
+
+/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
+/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
 }
 
 // External C interface declarations - these are implemented in C++ bindings

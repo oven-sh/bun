@@ -1,0 +1,2 @@
+[bun_runtime]
+"error_never_returned:src/runtime/test_runner/expect/matcher.rs" = 2

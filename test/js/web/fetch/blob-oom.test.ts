@@ -329,6 +329,7 @@ describe.concurrent.skipIf(!isASAN)("bodies that are longer than an allocation c
     ["new Blob(Array(12).fill(new Uint8Array(1024 * 1024)))", rangeError],
     ["new Blob([form()])", rangeError],
     ["FormData.from(form(), 'b')", rangeError],
+    ["FormData.from(form().toString('latin1'), 'b')", rangeError],
     ["s3.write('a', form()).catch(rethrow)", "rejected with " + rangeError],
     ["s3.write('a', [form(), 'a']).catch(rethrow)", "rejected with " + rangeError],
     ["new HTMLRewriter().on('p', { element: append }).transform(html)", "HTMLRewriter" + memoryLimit],

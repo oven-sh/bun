@@ -6,6 +6,7 @@ use crate::check::aot::{
     ShapeKind, SignatureShape, Trust, TupleElement, TypeArgument, TypeIdentity, TypeShape,
     WrittenType,
 };
+use crate::hir::ClassSide;
 use crate::hir::start_of;
 use crate::program::FileId;
 use crate::types::{EnumValue, TypeId};
@@ -288,7 +289,7 @@ impl Writer<'_, '_, '_, '_> {
         let (source, position) = match member.source {
             ClassMemberSource::Member(id) => ("Member", hir[id].start),
             ClassMemberSource::ParameterProperty(id) => ("ParameterProperty", hir[id].pos),
-            ClassMemberSource::ThisStore(store) => ("ThisStore", start_of(hir, store)),
+            ClassMemberSource::ThisStore { store, .. } => ("ThisStore", start_of(hir, store)),
             ClassMemberSource::PrototypeStore(store) => ("PrototypeStore", start_of(hir, store)),
             ClassMemberSource::StaticStore(store) => ("StaticStore", start_of(hir, store)),
         };
@@ -296,7 +297,7 @@ impl Writer<'_, '_, '_, '_> {
         let mut text = self.member_name_text(member.name);
         text.extend_from_slice(format!(" {:?} {source} {line} ", member.kind).as_bytes());
         text.extend_from_slice(&self.position_text(member.types));
-        if member.is_static {
+        if member.side == ClassSide::Static {
             text.extend_from_slice(b" static");
         }
         if member.is_optional {

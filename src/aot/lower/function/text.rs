@@ -1,5 +1,5 @@
 use bun_core::strings;
-use bun_sema::atom::number_to_string;
+use bun_sema::atom::{known, number_to_string};
 use bun_sema::bind::Parent;
 use bun_sema::check::spans::skip_trivia_back;
 use bun_sema::erasure::{
@@ -7,7 +7,7 @@ use bun_sema::erasure::{
 };
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{
-    BinOp, ExprId, ExprKind, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
+    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
     find_transpiled_mark, start_of,
 };
 use bun_sema::module_format::list_this_of_file;
@@ -161,7 +161,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 replaced.extend(operands.iter().map(|&(start, end)| ReplacedText {
                     start,
                     end,
-                    text: Box::new(*b"0"),
+                    text: match follows_keyword(hir, start) {
+                        true => Box::new(*b" 0"),
+                        false => Box::new(*b"0"),
+                    },
                 }));
                 left_out.extend(&operands);
                 not_evaluated.extend(operands);
@@ -196,8 +199,7 @@ impl FileLowering<'_, '_, '_, '_> {
             });
         }
         let this_of_file: &[u8] = match self.inputs.modules.kind(self.file) {
-            _ if self.compiled.analysis.has_esm_syntax => b"null",
-            ModuleKind::CommonJs => b"exports",
+            ModuleKind::CommonJs if !self.compiled.analysis.has_esm_syntax => b"exports",
             _ => b"undefined",
         };
         let written_as_this = list_this_of_file(hir).into_iter();
@@ -218,6 +220,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 atoms,
                 values_first_in_text,
                 self.counts_executions(),
+                self.may_hide_constant(known::undefined),
             ));
         }
         remove_parts_inside(&mut replaced, left_out);
@@ -228,18 +231,18 @@ impl FileLowering<'_, '_, '_, '_> {
             true => self.print_functions_of_file(&replaced, &stretches_of_jsx, values),
             false => None,
         };
-        let mut to_read_back = FunctionsToReadBack::default();
+        let mut to_read_back = None;
         if let Some(printed) = printed {
             let functions = self.use_printed_functions(&printed);
             if !reparses {
                 return PackedTypeRanges::of_text(printed.text);
             }
-            to_read_back = FunctionsToReadBack {
+            to_read_back = Some(FunctionsToReadBack {
                 jsx: stretches_of_jsx.clone(),
                 text_replaced: replaced.iter().flat_map(|it| &*it.text).copied().collect(),
                 functions,
-                printed: Some(printed),
-            };
+                printed,
+            });
         }
         let folded = decisions.as_folded_by_bun_run();
         let is_printed_by_bun = is_of_program && !stands_as_written;
@@ -247,7 +250,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut changes = None;
         let ranges = find_type_ranges_beside_what_is_laid(hir, replaced, |types, replaced| {
             if lays_heads {
-                if !hir.is_js {
+                if !hir.is_js() {
                     let mut parentheses = find_parentheses_left_by_types(hir, replaced);
                     replaced.append(&mut parentheses);
                 }
@@ -260,14 +263,15 @@ impl FileLowering<'_, '_, '_, '_> {
                 .map(|changes| changes.written_anew_at(stretches_of_jsx))
                 .map(|changes| changes.not_evaluated_by_text_at(not_evaluated));
         });
-        if let Some(changes) = changes.take_if(|_| to_read_back.printed.is_some()) {
-            self.read_back_printed_functions(&ranges, &to_read_back, changes);
-        }
-        if let Some(printed) = to_read_back.printed {
-            return PackedTypeRanges::of_text(printed.text);
+        if let Some(to_read_back) = to_read_back {
+            if let Some(changes) = changes {
+                self.read_back_printed_functions(&ranges, &to_read_back, changes);
+            }
+            return PackedTypeRanges::of_text(to_read_back.printed.text);
         }
         if !ranges.is_empty() || reparses {
             let mut texts = Vec::new();
+            let ends = EndsOfTexts::new(hir);
             let embeds_sources = self.inputs.options.embeds_function_source;
             let written_by_loader = hir.functions_written_by_loader.iter();
             let written_by_loader: FxHashMap<FnId, SourceRange> = written_by_loader
@@ -294,7 +298,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 texts.push((text.start, text.end));
                 SourceRange {
                     start: ranges.map_start(text.start),
-                    end: ranges.map_end(text.end),
+                    end: ends.map(&ranges, text.start, text.end),
                 }
             });
             if let Some(changes) = changes {
@@ -353,7 +357,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let of_jsx: FxHashSet<(u32, u32)> = stretches_of_jsx.iter().copied().collect();
         let is_printed_anyway = |part: &ReplacedText| {
             let is_punctuation =
-                part.start == part.end && matches!(&*part.text, b";" | b";;" | b"(" | b")");
+                part.start == part.end && matches!(&*part.text, b";" | b";;" | b"(" | b")" | b" ");
             is_punctuation || of_jsx.contains(&(part.start, part.end))
         };
         let mut replaced: Vec<&ReplacedText> = (replaced.iter())
@@ -439,6 +443,30 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 }
 
+/// What is written right behind a function is part of its text only if it ends the body of an arrow: `() => (<T>{})`.
+pub(super) struct EndsOfTexts {
+    starts_of_arrows_without_braces: FxHashSet<u32>,
+}
+
+impl EndsOfTexts {
+    pub(super) fn new(hir: &File<'_>) -> EndsOfTexts {
+        let without_braces = hir
+            .fns
+            .iter()
+            .filter(|it| matches!(it.body, FnBody::Expr(_)));
+        EndsOfTexts {
+            starts_of_arrows_without_braces: without_braces.map(|it| it.text_start).collect(),
+        }
+    }
+
+    pub(super) fn map(&self, ranges: &TypeRanges, start: u32, end: u32) -> u32 {
+        match self.starts_of_arrows_without_braces.contains(&start) {
+            true => ranges.map_end(end),
+            false => ranges.map_offset(end),
+        }
+    }
+}
+
 fn remove_parts_inside(replaced: &mut Vec<ReplacedText>, mut left_out: Vec<(u32, u32)>) {
     left_out.sort_by_number(|&(start, end)| (start, u32::MAX - end));
     let mut outermost: Vec<(u32, u32)> = Vec::with_capacity(left_out.len());
@@ -456,6 +484,12 @@ fn remove_parts_inside(replaced: &mut Vec<ReplacedText>, mut left_out: Vec<(u32,
         let stands_behind = part.start >= end && *part.text != *b")";
         is_written_for_stretch || stands_behind || part.end > end
     });
+}
+
+/// No name can stand right in front of an expression.
+pub(super) fn follows_keyword(hir: &File<'_>, start: u32) -> bool {
+    let in_front = hir.text.get((start as usize).wrapping_sub(1));
+    in_front.is_some_and(u8::is_ascii_lowercase)
 }
 
 pub(in crate::lower) fn print_number(number: f64, is_followed_by_dot: bool) -> Vec<u8> {

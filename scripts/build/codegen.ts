@@ -444,15 +444,20 @@ function emitCompressedEmbeds(ctx: Ctx): void {
       "completions/bun.fish",
       "src/runtime/bake/bun-framework-react/client.tsx",
       "src/runtime/bake/bun-bake-react/client.tsx",
+      "src/lint/linter/config/oxlint_fields.txt",
       "src/lint/linter/config/presets.txt",
       "src/lint/linter/deprecated.txt",
       "src/lint/linter/schema/schemas.txt",
       "src/lint/oxlint_help.txt",
+      "src/lint/oxlint_messages.txt",
+      "src/lint/plugins/n/data_names.txt",
+      "src/lint/plugins/n/es_syntax_names.txt",
       "src/sema/messages.txt",
       "src/lint/js_plugin/worker/eslint_patch.js",
       "src/aot/prelude/array-search.ts",
       "src/aot/prelude/array-sort.ts",
       "src/aot/prelude/decorators.ts",
+      "src/aot/prelude/import-phases.ts",
       "src/aot/prelude/iterator-consumers.ts",
       "src/aot/prelude/rejected-imports.ts",
       "src/aot/prelude/test-files.ts",
@@ -836,7 +841,6 @@ function emitObjectLuts(ctx: Ctx): void {
     "bindings/ProcessBindingNatives.cpp",
     "bindings/ProcessBindingHTTPParser.cpp",
     "modules/NodeModuleModule.cpp",
-    "bindings/webcore/JSEvent.cpp",
   ]) {
     const input = resolve(cfg.cwd, "src", "jsc", source);
     const output = resolve(cfg.codegenDir, basename(source).replace(/\..*/, ".lut.h"));

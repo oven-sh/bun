@@ -1,7 +1,7 @@
 use crate::builtins::table::MemberLookup;
 use crate::builtins::{
-    BuiltinId, BuiltinNames, ImportTargets, Platforms, ResolveInput, ResolvedBuiltins,
-    SourceDialect, named_value_of, prototype_operation_of, resolve_file, table,
+    BuiltinId, BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput,
+    ResolvedBuiltins, SourceDialect, named_value_of, prototype_operation_of, resolve_file, table,
 };
 use crate::load::host_platform;
 use bun_sema::atom::Atom;
@@ -47,8 +47,7 @@ impl<'a, 's> UnlinkedFiles<'a, 's> {
                 dialect: SourceDialect::Program,
                 replaced: &[],
                 runs_tests: false,
-                holds_language: true,
-                is_text_asked: false,
+                language_members: LanguageMembers::Held,
             }));
         }
         UnlinkedFiles {

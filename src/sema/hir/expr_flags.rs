@@ -3,13 +3,19 @@ use crate::atom::Atom;
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
-    pub struct ExprFlags: u8 {
+    pub struct ExprFlags: u16 {
         const PARENTHESIZED = 1 << 0;
         const BRACKET_ACCESS = 1 << 1;
         const OPTIONAL_CHAIN_LINK = 1 << 2;
         const PRIVATE_NAME = 1 << 3;
         const TEMPLATE_LITERAL = 1 << 4;
         const RESOLVED_AT_RUNTIME = 1 << 5;
+        /// A literal that the copy of a factory has where the source reads a parameter.
+        const PASSED_LITERAL = 1 << 6;
+        /// From the React Compiler, which runs after the parser has applied `--define`.
+        const REPLACED_BY_PARSER = 1 << 7;
+        /// Part of the value of a `--define`. Its id can be higher than its parent's.
+        const WRITTEN_FOR_DEFINE = 1 << 8;
     }
 }
 
@@ -103,7 +109,7 @@ impl<S: Storage> FileIn<S> {
             ExprKind::Dot {
                 name_before_end: FAR_IN_BRACKETS,
                 ..
-            } if !self.is_js => self.written_kind(e),
+            } if !self.is_js() => self.written_kind(e),
             kind => kind,
         }
     }
@@ -123,16 +129,25 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    fn is_literal_of_copied_factory(&self, key: ExprId) -> bool {
-        let first = self.text.get(self.exprs[key.idx()].pos as usize);
-        !self.copied_factories.is_empty()
-            && matches!(self.exprs[key.idx()].kind, ExprKind::String(_))
-            && !first.is_some_and(|first| matches!(first, b'"' | b'\'' | b'`'))
+    /// No `--define` applies to it, because none applies twice.
+    pub fn is_replaced_by_parser(&self, e: ExprId) -> bool {
+        self.expr_flags(e)
+            .intersects(ExprFlags::REPLACED_BY_PARSER | ExprFlags::WRITTEN_FOR_DEFINE)
+    }
+
+    /// Whether all of `value` stands in front of `name`.
+    #[inline]
+    pub fn ends_before(&self, value: ExprId, name: ExprId) -> bool {
+        value < name
+            && (!self
+                .expr_flags(name)
+                .contains(ExprFlags::WRITTEN_FOR_DEFINE)
+                || self.exprs[value.idx()].end <= self.exprs[name.idx()].pos)
     }
 
     pub fn is_name_resolved_by_transpiler(&self, access: ExprId, name: &[u8]) -> bool {
         if let ExprKind::Index { index, .. } = self.exprs[access.idx()].kind
-            && self.is_literal_of_copied_factory(index)
+            && self.expr_flags(index).contains(ExprFlags::PASSED_LITERAL)
         {
             return false;
         }

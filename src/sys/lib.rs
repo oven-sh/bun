@@ -149,9 +149,11 @@ fn getdirentries64(fd: Fd, buf: &mut [MaybeUninit<u8>], basep: &mut i64) -> Mayb
 pub mod dir_iterator {
     #[cfg(not(target_os = "macos"))]
     use super::Error;
+    #[cfg(windows)]
+    use super::WindowsFileAttributes;
     #[cfg(unix)]
     use super::dirent;
-    use super::{Dir, EntryKind, Fd, Result, Tag};
+    use super::{Dir, EntryKind, ExistsAtType, Fd, Result, Tag};
     use bun_core::ZStr;
     use bun_paths::OSPathChar;
     use core::mem::MaybeUninit;
@@ -161,23 +163,48 @@ pub mod dir_iterator {
     /// Native-encoding directory entry returned by `WrappedIterator::next()`.
     pub struct IteratorResult<'a> {
         pub name: Name<'a>,
-        pub kind: EntryKind,
+        #[cfg(not(windows))]
+        kind: EntryKind,
+        #[cfg(windows)]
+        attributes: WindowsFileAttributes,
         /// The inode number the directory records for the entry; 0 on Windows.
         pub ino: u64,
-        #[cfg(windows)]
-        has_directory_attribute: bool,
     }
 
     impl IteratorResult<'_> {
-        /// Whether a `SymLink` stands for a directory, where the listing says
-        /// so: a link on Windows is made as one or the other, whatever is at
-        /// its target, and `NtQueryAttributesFile` answers with the same bit.
+        #[cfg(not(windows))]
+        #[inline]
+        pub fn kind(&self) -> EntryKind {
+            self.kind
+        }
+
+        /// A link can be a directory too. It counts as a link.
+        #[cfg(windows)]
+        #[inline]
+        pub fn kind(&self) -> EntryKind {
+            match self.attributes.kind {
+                _ if self.attributes.is_reparse_point => EntryKind::SymLink,
+                ExistsAtType::Directory => EntryKind::Directory,
+                ExistsAtType::File => EntryKind::File,
+            }
+        }
+
+        /// For an entry that is listed as `Unknown`.
+        #[cfg(not(windows))]
+        #[inline]
+        pub fn set_kind(&mut self, kind: EntryKind) {
+            self.kind = kind;
+        }
+
+        /// What a `SymLink` stands for, where the listing says so: a link on
+        /// Windows is made as a file or a directory, whatever is at its
+        /// target, and `NtQueryAttributesFile` answers with the same bit.
         /// `None`: the link has to be followed.
         #[inline]
-        pub fn link_is_directory(&self) -> Option<bool> {
+        pub fn kind_behind_link(&self) -> Option<ExistsAtType> {
             #[cfg(windows)]
             {
-                Some(self.has_directory_attribute)
+                Some(self.attributes.kind)
             }
             #[cfg(not(windows))]
             {
@@ -281,6 +308,29 @@ pub mod dir_iterator {
         }
     }
 
+    /// The kernel writes the names of the entries here, which input can choose. With domains they have a block of their own: an iterator in
+    /// a `Vec` or a `Box` would have them among Rust's objects.
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    type EntriesBuf = bun_alloc::ApartBox<AlignedBuf>;
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        EntriesBuf::new(AlignedBuf::uninit())
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    type EntriesBuf = AlignedBuf;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        AlignedBuf::uninit()
+    }
+
     /// Parses the record at `index`. The last refill wrote `end_index` bytes. Returns `None` if the
     /// record is malformed.
     #[cfg(unix)]
@@ -299,7 +349,7 @@ pub mod dir_iterator {
     // `linux_syscall::getdents64` is a raw syscall (no libc wrapper involved).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     struct State {
-        buf: AlignedBuf,
+        buf: EntriesBuf,
         index: usize,
         end_index: usize,
     }
@@ -308,7 +358,7 @@ pub mod dir_iterator {
         #[inline]
         fn new() -> State {
             State {
-                buf: AlignedBuf::uninit(),
+                buf: new_entries_buf(),
                 index: 0,
                 end_index: 0,
             }
@@ -529,7 +579,7 @@ pub mod dir_iterator {
                     use crate::windows::sync_io::{Context, complete};
                     let handle = dir.native();
                     // Only watchers open a directory for overlapped I/O.
-                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
+                    let (rc, filled) = complete(handle, Context::Synchronous, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
@@ -582,9 +632,7 @@ pub mod dir_iterator {
                 let buf = unsafe { self.buf.filled(BUF_SIZE) };
                 // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
                 let (header, name) = buf[entry_offset..].split_at(offset_of!(Record, FileName));
-                let field = |offset: usize| {
-                    u32::from_ne_bytes(*header[offset..].first_chunk().expect("in the header"))
-                };
+                let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
                 let next_off = field(offset_of!(Record, NextEntryOffset)) as usize;
                 let file_attrs = field(offset_of!(Record, FileAttributes));
                 let name_len_bytes = field(offset_of!(Record, FileNameLength)) as usize;
@@ -602,31 +650,14 @@ pub mod dir_iterator {
                     continue;
                 }
 
-                let isdir = (file_attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let kind = {
-                    let islink = (file_attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-                    // On Windows, symlinks can be directories too. We
-                    // prioritize the "sym_link" kind over the "directory"
-                    // kind; this will coerce into either .file or .directory
-                    // later once the symlink is read.
-                    if islink {
-                        EntryKind::SymLink
-                    } else if isdir {
-                        EntryKind::Directory
-                    } else {
-                        EntryKind::File
-                    }
-                };
-
                 return Ok(Some(IteratorResult {
                     name: Name {
                         native: dir_info_name,
                         scratch: core::cell::Cell::new(Some(&mut self.utf8_name)),
                         utf8: core::cell::OnceCell::new(),
                     },
-                    kind,
+                    attributes: WindowsFileAttributes::new(file_attrs),
                     ino: 0,
-                    has_directory_attribute: isdir,
                 }));
             }
         }
@@ -818,7 +849,7 @@ impl AsFd for &Dir {
     }
 }
 
-// Raw Linux syscalls via rustix (linux_raw backend). Hot-path I/O on Linux
+// Raw Linux syscalls. Hot-path I/O on Linux
 // routes through here instead of glibc — see module doc. Android: same kernel,
 // same syscall ABI; `linux_syscall.rs` carries its own
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
@@ -1010,8 +1041,6 @@ pub mod O {
     pub const PATH: i32 = 0o10000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub const PATH: i32 = 0;
-    // Defined for every platform; Darwin-only flags map to 0
-    // elsewhere so `flags & O.EVTONLY` etc. compile and are no-ops.
     #[cfg(unix)]
     pub const NOFOLLOW: i32 = libc::O_NOFOLLOW;
     #[cfg(windows)]
@@ -1028,10 +1057,6 @@ pub mod O {
     pub const NOCTTY: i32 = 0;
     #[cfg(windows)]
     pub const ACCMODE: i32 = 3;
-    #[cfg(target_os = "macos")]
-    pub const EVTONLY: i32 = libc::O_EVTONLY;
-    #[cfg(not(target_os = "macos"))]
-    pub const EVTONLY: i32 = 0;
     // Darwin-only: fail with ELOOP if *any* path component is a symlink, not
     // just the final one like O_NOFOLLOW.
     #[cfg(target_os = "macos")]
@@ -1615,11 +1640,11 @@ mod nocancel {
 mod posix_impl {
     use super::*;
     // Per-platform raw syscall dispatch — macOS uses `$NOCANCEL`; Linux goes
-    // through rustix's linux_raw backend (no libc trampoline);
+    // through `linux_syscall` (no libc trampoline);
     // other POSIX falls back to libc. The Linux hot paths
     // (open/openat/read/write/close/pread/pwrite/fstat) bypass these `sys_*`
     // dispatchers entirely — see the `#[cfg(target_os = "linux")]` arms on
-    // each public fn below — because rustix returns the errno in-band and we
+    // each public fn below — because the kernel returns the errno in-band and we
     // don't want to round-trip through thread-local `errno`.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[inline]
@@ -2819,9 +2844,10 @@ mod posix_impl {
         check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
-    /// Never errors; any non-zero rc → `Ok(false)`.
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
-        Ok(exists_at(dir, sub))
+    /// Any non-zero rc → `false`.
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
+        exists_at(dir, sub)
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
@@ -3125,6 +3151,49 @@ mod posix_impl {
         let fl = fcntl(fd, Fcntl::GetFd, 0)?;
         fcntl(fd, Fcntl::SetFd, fl | libc::FD_CLOEXEC as isize)?;
         Ok(())
+    }
+
+    /// Starts `argv[0]` without stdin and stdout, and ignores a failure. Unlike `fork`, this waits for no allocator's locks.
+    ///
+    /// # Safety
+    /// `argv` must be one or more NUL-terminated strings, and then NULL.
+    pub unsafe fn start_process_after_crash(argv: &[*const core::ffi::c_char]) {
+        #[cfg(not(target_os = "android"))]
+        use libc::posix_spawn;
+        // Since API level 28, which the libc crate does not assume.
+        #[cfg(target_os = "android")]
+        unsafe extern "C" {
+            fn posix_spawn(
+                pid: &mut libc::pid_t,
+                path: *const core::ffi::c_char,
+                actions: *const core::ffi::c_void,
+                attributes: *const core::ffi::c_void,
+                argv: *const *mut core::ffi::c_char,
+                environment: *const *mut core::ffi::c_char,
+            ) -> core::ffi::c_int;
+        }
+        // In place of file actions, which allocate.
+        let old_flags = [Fd::stdin(), Fd::stdout()].map(|fd| {
+            let flags = fcntl(fd, Fcntl::GetFd, 0).ok()?;
+            set_close_on_exec(fd).ok().map(|()| (fd, flags))
+        });
+        let (actions, attributes) = (core::ptr::null(), core::ptr::null());
+        let environment = bun_core::c_environ().cast();
+        // SAFETY: caller contract, and `environment` is the process's own.
+        unsafe {
+            posix_spawn(
+                &mut 0,
+                argv[0],
+                actions,
+                attributes,
+                argv.as_ptr().cast(),
+                environment,
+            )
+        };
+        // The process may yet reload itself.
+        for (fd, flags) in old_flags.into_iter().flatten() {
+            let _ = fcntl(fd, Fcntl::SetFd, flags);
+        }
     }
 
     /// `socketpair_impl(.., for_shell = false)`.
@@ -3647,16 +3716,15 @@ mod windows_impl {
         }
         Ok(())
     }
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
         let dir = dir.as_fd();
-        // `faccessat` NEVER errors: success → `Ok(true)`, else `Ok(false)`
-        // regardless of errno; collapse all errors to `Ok(false)`.
         match openat(dir, sub, O::RDONLY, 0) {
             Ok(fd) => {
                 let _ = close(fd);
-                Ok(true)
+                true
             }
-            Err(_) => Ok(false),
+            Err(_) => false,
         }
     }
     pub fn exists_z(path: &ZStr) -> bool {
@@ -3993,6 +4061,42 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
     Some(peak)
 }
 
+/// The microseconds that the calling thread has spent on a CPU: in user mode, and in the kernel.
+pub fn thread_cpu_usage() -> Option<[u64; 2]> {
+    #[cfg(windows)]
+    let usage = {
+        let usage = windows::process_info::thread_cpu_usage().ok()?;
+        [usage.user, usage.system]
+    };
+    #[cfg(target_os = "macos")]
+    let usage = {
+        let mut info = core::mem::MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` has room for `count` integers, all of which a call that succeeds writes.
+        let info = unsafe {
+            let thread = libc::pthread_mach_thread_np(libc::pthread_self());
+            let flavor = libc::THREAD_BASIC_INFO as _;
+            if libc::thread_info(thread, flavor, info.as_mut_ptr().cast(), &raw mut count) != 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        [info.user_time, info.system_time]
+            .map(|it| it.seconds as u64 * 1_000_000 + it.microseconds as u64)
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let usage = {
+        // Not in `libc` for every target. It is the same on Linux and FreeBSD.
+        const RUSAGE_THREAD: core::ffi::c_int = 1;
+        let mut usage: libc::rusage = bun_core::ffi::zeroed();
+        if c::getrusage(RUSAGE_THREAD, &mut usage) != 0 {
+            return None;
+        }
+        [usage.ru_utime, usage.ru_stime].map(|it| it.tv_sec as u64 * 1_000_000 + it.tv_usec as u64)
+    };
+    Some(usage)
+}
+
 /// `bun.sys.PosixStat` — uv-shaped stat struct.
 /// Re-exported here so dependents (`node_fs.rs`, `Stat.rs`) can spell
 /// `bun_sys::PosixStat`.
@@ -4316,6 +4420,7 @@ pub mod c {
 // `target_os` values.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux {
+    use bun_core::{AtomicTriState, TriState};
     use core::ffi::c_int;
     use core::sync::atomic::AtomicU32;
     pub use libc::epoll_event;
@@ -4553,17 +4658,18 @@ pub mod linux {
         }
     }
 
+    pub use super::linux_syscall::CopyOffsets;
+
     /// `copy_file_range` raw syscall.
     #[inline]
     pub fn copy_file_range(
         in_: c_int,
-        off_in: Option<&mut i64>,
         out: c_int,
-        off_out: Option<&mut i64>,
+        offsets: Option<&mut CopyOffsets>,
         len: usize,
         flags: u32,
     ) -> isize {
-        super::linux_syscall::copy_file_range(in_, off_in, out, off_out, len, flags)
+        super::linux_syscall::copy_file_range(in_, out, offsets, len, flags)
     }
 
     // sendfile — use the existing `linux::sendfile` (libc
@@ -4571,14 +4677,14 @@ pub mod linux {
 
     /// `bun.linux.RWFFlagSupport` — runtime probe for `RWF_NOWAIT` (kernel ≥ 4.14).
     pub struct RWFFlagSupport;
-    static RWF_STATE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(0);
+    static RWF_STATE: AtomicTriState = AtomicTriState::unknown();
     impl RWFFlagSupport {
-        /// 0 = unknown, 1 = yes, -1 = no. On first call (unknown), checks for
+        /// On first call (unknown), checks for
         /// the buggy 5.9/5.10 kernels and the env-flag override before resolving.
         #[inline]
         pub fn is_maybe_supported() -> bool {
             match RWF_STATE.load(core::sync::atomic::Ordering::Relaxed) {
-                0 => {
+                TriState::Unknown => {
                     // Kernels 5.9/5.10 have a buggy
                     // RWF_NOWAIT (returns EAGAIN spuriously); disable on those.
                     let v = bun_core::linux_kernel_version();
@@ -4588,16 +4694,20 @@ pub mod linux {
                         "BUN_FEATURE_FLAG_DISABLE_RWF_NONBLOCK"
                     ))
                     .is_some();
-                    let r = if buggy || env_off { -1 } else { 1 };
+                    let r = if buggy || env_off {
+                        TriState::No
+                    } else {
+                        TriState::Yes
+                    };
                     RWF_STATE.store(r, core::sync::atomic::Ordering::Relaxed);
-                    r > 0
+                    r == TriState::Yes
                 }
-                s => s > 0,
+                s => s == TriState::Yes,
             }
         }
         #[inline]
         pub(crate) fn disable() {
-            RWF_STATE.store(-1, core::sync::atomic::Ordering::Relaxed);
+            RWF_STATE.store(TriState::No, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -4964,9 +5074,6 @@ pub struct DynLib {
 // SAFETY: `handle` is an opaque OS handle from `dlopen`/`LoadLibrary`. The
 // underlying loader is process-global and internally synchronized; `dlsym`/
 // `GetProcAddress` may be called from any thread. Matches `std::DynLib`.
-unsafe impl Send for DynLib {}
-// SAFETY: see `Send` above — the OS loader is process-global and internally
-// synchronized, so `&DynLib` may be shared across threads.
 unsafe impl Sync for DynLib {}
 impl DynLib {
     /// `RTLD_DEFAULT`: all that the process has loaded globally.
@@ -5797,12 +5904,28 @@ pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> 
 /// `WindowsFileAttributes` — view over the `DWORD` returned
 /// by `GetFileAttributesW`. Only the two bits the resolver inspects are
 /// surfaced as fields so callers
-/// can write `attrs.is_directory` / `attrs.is_reparse_point`.
+/// can write `attrs.kind` / `attrs.is_reparse_point`.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub struct WindowsFileAttributes {
-    pub is_directory: bool,
+    pub kind: ExistsAtType,
     pub is_reparse_point: bool,
+}
+
+#[cfg(windows)]
+impl WindowsFileAttributes {
+    #[inline]
+    fn new(dword: u32) -> Self {
+        use bun_windows_sys::externs as w;
+        Self {
+            kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                ExistsAtType::Directory
+            } else {
+                ExistsAtType::File
+            },
+            is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+        }
+    }
 }
 
 /// `getFileAttributes`. Accepts a UTF-8 path (the
@@ -5810,12 +5933,8 @@ pub struct WindowsFileAttributes {
 /// `INVALID_FILE_ATTRIBUTES`.
 #[cfg(windows)]
 pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
-    use bun_windows_sys::externs as w;
     let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
-    Some(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
-        is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
-    })
+    Some(WindowsFileAttributes::new(dword))
 }
 
 /// `access(path, F_OK) == 0`. `file_only` ignored on POSIX.
@@ -5907,12 +6026,8 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
 /// Attributes of the entry `sub` itself (a reparse point is not followed).
 #[cfg(windows)]
 pub fn get_file_attributes_at(dir: Fd, sub: &ZStr) -> Maybe<WindowsFileAttributes> {
-    use bun_windows_sys::externs as w;
     let dword = nt_query_attributes_at(dir, &nt_path(sub, Tag::access)?)?;
-    Ok(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
-        is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
-    })
+    Ok(WindowsFileAttributes::new(dword))
 }
 #[cfg(windows)]
 fn exists_at_type_nt(dir: Fd, path: &[u16]) -> Maybe<ExistsAtType> {
@@ -6173,9 +6288,8 @@ pub fn kevent_wait(
 /// Cached probe of `/proc/version` for "freebsd"
 /// (linprocfs hardcodes "des@freebsd.org"). Under FreeBSD's Linuxulator
 /// `/proc/self/fd/*` doesn't readlink, but `/dev/fd/*` does.
-/// 0=unknown, 1=linux, 2=freebsd.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static LINUX_KERNEL_IS_FREEBSD: bun_core::AtomicTriState = bun_core::AtomicTriState::unknown();
 
 /// Non-probing
 /// fast-path check. Returns `true` only when a previous probe already proved
@@ -6183,33 +6297,34 @@ static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::A
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 fn linux_kernel_cached_is_freebsd() -> bool {
-    LINUX_KERNEL_CACHED.load(core::sync::atomic::Ordering::Acquire) == 2
+    LINUX_KERNEL_IS_FREEBSD.load(core::sync::atomic::Ordering::Acquire) == bun_core::TriState::Yes
 }
 
 /// Probing variant: reads `/proc/version`
 /// once (memoized) and returns whether this is FreeBSD's Linuxulator.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_kernel_is_freebsd() -> bool {
+    use bun_core::TriState;
     use core::sync::atomic::Ordering;
-    let v = LINUX_KERNEL_CACHED.load(Ordering::Acquire);
-    if v != 0 {
-        return v == 2;
+    let v = LINUX_KERNEL_IS_FREEBSD.load(Ordering::Acquire);
+    if v != TriState::Unknown {
+        return v == TriState::Yes;
     }
-    let detected: u8 = 'detect: {
+    let detected = 'detect: {
         let z = bun_core::zstr!("/proc/version");
         let Ok(file) = open(z, O::RDONLY | O::NOCTTY, 0).map(CloseOnDrop::new) else {
-            break 'detect 1;
+            break 'detect TriState::No;
         };
         let mut buf = [0u8; 512];
         let n = file.read(&mut buf).unwrap_or(0);
         if bun_core::strings::contains_case_insensitive_ascii(&buf[..n], b"freebsd") {
-            2
+            TriState::Yes
         } else {
-            1
+            TriState::No
         }
     };
-    LINUX_KERNEL_CACHED.store(detected, Ordering::Release);
-    detected == 2
+    LINUX_KERNEL_IS_FREEBSD.store(detected, Ordering::Release);
+    detected == TriState::Yes
 }
 
 /// `<prefix><fd number>`, NUL-terminated in `buf`.
@@ -7376,15 +7491,30 @@ pub mod elf {
         /// `dlpi_addr` — link-map base address (subtract from the lookup address
         /// to get an image-relative offset).
         pub base_address: usize,
-        /// `dlpi_name` copied to an owned buffer (empty when libc reports `NULL`,
-        /// as Android does for the main program).
-        pub name: Box<[u8]>,
+        /// `dlpi_name`. Not a copy, since the crash handler must not allocate.
+        name: *const core::ffi::c_char,
         /// End address (exclusive) of the `PT_LOAD` segment that contains the lookup address.
         pub segment_end: usize,
         /// `dlpi_phdr` — `program_header_count` headers, mapped until the object is unloaded.
         pub program_headers: *const libc::Elf64_Phdr,
         /// `dlpi_phnum`.
         pub program_header_count: usize,
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    impl LoadedModule {
+        /// Empty for the main program.
+        ///
+        /// # Safety
+        /// The object must stay loaded while the name is in use.
+        pub unsafe fn name(&self) -> &[u8] {
+            // Android libc uses NULL instead of an empty string to mark the main program.
+            if self.name.is_null() {
+                return b"";
+            }
+            // SAFETY: the loader keeps this NUL-terminated string as long as the object.
+            unsafe { core::ffi::CStr::from_ptr(self.name) }.to_bytes()
+        }
     }
 
     /// Walk loaded ELF objects via `dl_iterate_phdr`, returning the one whose
@@ -7431,20 +7561,9 @@ pub mod elf {
                 let seg_start = (info.dlpi_addr as usize).wrapping_add(phdr.p_vaddr as usize);
                 let seg_end = seg_start + phdr.p_memsz as usize;
                 if context.address >= seg_start && context.address < seg_end {
-                    // Android libc uses NULL instead of an empty string to mark
-                    // the main program.
-                    let name = if info.dlpi_name.is_null() {
-                        Box::default()
-                    } else {
-                        // SAFETY: dlpi_name is a valid NUL-terminated C string.
-                        unsafe { core::ffi::CStr::from_ptr(info.dlpi_name) }
-                            .to_bytes()
-                            .to_vec()
-                            .into_boxed_slice()
-                    };
                     context.result = Some(LoadedModule {
                         base_address: info.dlpi_addr as usize,
-                        name,
+                        name: info.dlpi_name,
                         segment_end: seg_end,
                         program_headers: info.dlpi_phdr,
                         program_header_count: info.dlpi_phnum as usize,
@@ -7544,7 +7663,7 @@ impl core::ops::Deref for CloseOnDrop {
     }
 }
 impl Drop for CloseOnDrop {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         let _ = close(self.0);
     }

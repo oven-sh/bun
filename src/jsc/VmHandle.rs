@@ -509,13 +509,13 @@ impl VmHandle {
             live.at.values().map(|l| (l.file(), l.line())).collect();
         bun_sort::index_sort::sort_slice(&mut sites);
         let w = bun_core::output::error_writer();
-        let _ = writeln!(
+        writeln!(
             w,
             "[vm] teardown has waited {secs}s for {} ticket(s) still held off-thread:",
             sites.len()
         );
         for run in sites.chunk_by(|a, b| a == b) {
-            let _ = writeln!(
+            writeln!(
                 w,
                 "[vm]   {}× taken at {}:{}",
                 run.len(),
@@ -523,7 +523,7 @@ impl VmHandle {
                 run[0].1
             );
         }
-        let _ = w.flush();
+        w.flush();
     }
 }
 
@@ -586,6 +586,12 @@ impl<T> VmBound<T> {
     pub fn get<'a>(&'a self, vm: &'a VirtualMachine) -> Option<&'a T> {
         Arc::ptr_eq(&self.handle.0, &vm.handle_ref().0).then(|| &*self.value)
     }
+
+    /// As [`get`](Self::get). The value is then leaked.
+    pub fn into_inner(self, vm: &VirtualMachine) -> Option<T> {
+        let Self { handle, value } = self;
+        (handle == *vm.handle_ref()).then(|| core::mem::ManuallyDrop::into_inner(value))
+    }
 }
 
 // ── Test suite only: deterministic late completions ───────────────────────
@@ -629,8 +635,8 @@ mod test_gate {
         // The poster can be a thread Bun never set up for output (a JSC helper).
         bun_core::output::Source::configure_thread();
         let w = bun_core::output::error_writer();
-        let _ = writeln!(w, "[vm] {what}");
-        let _ = w.flush();
+        writeln!(w, "[vm] {what}");
+        w.flush();
     }
 
     pub(super) fn before_ticket_post(t: &Ticket) {
@@ -761,12 +767,6 @@ pub unsafe extern "C" fn Bun__VmHandle__release(r: *const Shared) {
     drop(unsafe { VmHandle::from_ref(r) });
 }
 
-/// Any thread (WebCore's `postTaskTo` / `postTaskConcurrently`).
-#[unsafe(no_mangle)]
-pub extern "C" fn Bun__VmHandle__post(r: &Shared, task: crate::cpp_task::CppTask) {
-    drop(r.post::<crate::CppTask>(task));
-}
-
 /// The JS thread, or the collector's while the JS thread is stopped.
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__eventLoop__refKeepAlive(vm: &VirtualMachine) {
@@ -854,14 +854,6 @@ impl ConcurrentPoster {
                 ConcurrentPoster::Js(vm.ticket())
             }
             bun_event_loop::EventLoopHandle::Mini(mini) => ConcurrentPoster::Mini(&mini.inbox),
-        }
-    }
-
-    /// Post a JS-loop `ConcurrentTask`. Panics (debug) if this poster is `Mini`.
-    pub fn post_js(&self, task: OwnedConcurrentTask) {
-        match self {
-            ConcurrentPoster::Js(t) => t.post(task),
-            ConcurrentPoster::Mini(_) => debug_assert!(false, "post_js on a Mini poster"),
         }
     }
 

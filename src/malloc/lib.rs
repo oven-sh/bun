@@ -23,6 +23,8 @@ mod class;
 #[allow(unsafe_code)]
 mod cpu;
 #[forbid(unsafe_code)]
+mod domain;
+#[forbid(unsafe_code)]
 mod free;
 #[allow(unsafe_code)]
 mod global;
@@ -46,6 +48,8 @@ mod orphans;
 #[allow(unsafe_code)]
 mod os;
 mod page;
+#[allow(unsafe_code)]
+pub mod patient;
 #[forbid(unsafe_code)]
 mod profile;
 #[forbid(unsafe_code)]

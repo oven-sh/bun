@@ -2,6 +2,7 @@ use crate::import_minimatch::Glob;
 use crate::import_type::{ImportType, ImportTypes};
 use bun_core::strings;
 use bun_lint::language::Parser;
+use bun_lint::modules::ModuleSystem;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::sort::merge_sort_indices;
@@ -15,8 +16,7 @@ pub struct Order {
     newlines_between_types: Newlines,
     /// `pathGroupsExcludedImportTypes`, with one bit per [`ImportType`].
     excluded: u16,
-    /// `sortTypesGroup`, if `type` is one of the groups.
-    sorts_types_group: bool,
+    type_group: TypeGroup,
     consolidates_islands: bool,
     named: Named,
     alphabetize: Alphabetize,
@@ -24,9 +24,17 @@ pub struct Order {
     warn_on_unassigned_imports: bool,
     /// The rank of every [`ImportType`] except the last.
     groups: [f64; 9],
-    is_type_in_groups: bool,
     path_groups: Vec<PathGroup>,
     max_position: f64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TypeGroup {
+    /// `type` isn't one of the groups.
+    Omitted,
+    Single,
+    /// `sortTypesGroup`
+    Sorted,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -87,6 +95,8 @@ enum EntryType {
     ImportObject,
     Require,
     Export,
+    /// An `export` with `node.exportKind === "type"`.
+    TypeExport,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -109,8 +119,6 @@ struct Entry<'a> {
     entry_type: EntryType,
     /// `node.importKind`
     import_kind: ImportKind,
-    /// `node.exportKind === "type"`
-    is_type_export: bool,
     rank: f64,
     is_multiline: bool,
 }
@@ -241,7 +249,13 @@ impl Rule for Order {
                 }
             }
         }
-        let is_type_in_groups = !groups[ImportType::Type as usize].is_nan();
+        let type_group = if groups[ImportType::Type as usize].is_nan() {
+            TypeGroup::Omitted
+        } else if options.bool_or("sortTypesGroup", false) {
+            TypeGroup::Sorted
+        } else {
+            TypeGroup::Single
+        };
         for rank in groups.iter_mut().filter(|it| it.is_nan()) {
             *rank = (configured_groups.len() * 2) as f64;
         }
@@ -269,7 +283,7 @@ impl Rule for Order {
             newlines_between_types: newlines_of(options.str("newlines-between-types"))
                 .unwrap_or(newlines_between),
             excluded: excluded.iter().fold(0, |set, it| set | (1 << (*it as u16))),
-            sorts_types_group: is_type_in_groups && options.bool_or("sortTypesGroup", false),
+            type_group,
             consolidates_islands: options.str("consolidateIslands") == Some("inside-groups"),
             named: Named {
                 import: is_named("import"),
@@ -290,7 +304,6 @@ impl Rule for Order {
             distinct_group: options.bool_or("distinctGroup", true),
             warn_on_unassigned_imports: options.bool_or("warnOnUnassignedImports", false),
             groups,
-            is_type_in_groups,
             path_groups,
             max_position,
         }
@@ -467,10 +480,10 @@ fn find_out_of_order(ranks: &[f64]) -> Vec<usize> {
 
 /// `makeImportDescription`
 fn description_of(entry: &Entry) -> &'static str {
-    match (entry.entry_type, entry.is_type_export, entry.import_kind) {
-        (EntryType::Export, true, _) => "type export",
-        (EntryType::Export, false, _) => "export",
-        (_, _, ImportKind::Type) => "type import",
+    match (entry.entry_type, entry.import_kind) {
+        (EntryType::TypeExport, _) => "type export",
+        (EntryType::Export, _) => "export",
+        (_, ImportKind::Type) => "type import",
         _ => "import",
     }
 }
@@ -552,6 +565,19 @@ fn root_of(mut statement: Stmt) -> Span {
     statement.span()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    TsModule,
+    Program,
+}
+
+/// Upstream's `order`: where the reported entry should go, seen from the other one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Before,
+    After,
+}
+
 impl Order {
     fn kind_of(cx: &Cx<Self>, is_type: bool) -> ImportKind {
         match (cx.language().parser, is_type) {
@@ -570,11 +596,12 @@ impl Order {
         types: &ImportTypes,
     ) -> Option<f64> {
         let is_excluded = |it: ImportType| self.excluded & (1 << (it as u16)) != 0;
-        let is_in_type_group = is_type_only && self.is_type_in_groups;
+        let is_in_type_group = is_type_only && self.type_group != TypeGroup::Omitted;
         let import_type = match entry_type {
             EntryType::ImportObject => ImportType::Object,
-            _ if is_in_type_group && !self.sorts_types_group => ImportType::Type,
-            _ => types.of_name(value, entry_type == EntryType::Require),
+            _ if is_type_only && self.type_group == TypeGroup::Single => ImportType::Type,
+            EntryType::Require => types.of_name(value, ModuleSystem::Require),
+            _ => types.of_name(value, ModuleSystem::Import),
         };
         let path_group_rank = || {
             let group = self.path_groups.iter().find(|it| it.glob.matches(value))?;
@@ -584,7 +611,7 @@ impl Order {
             !is_excluded(import_type) && !(is_in_type_group && is_excluded(ImportType::Type));
         let path_group_rank = if has_path_rank { path_group_rank() } else { None };
         let mut rank = path_group_rank.or_else(|| self.groups.get(import_type as usize).copied())?;
-        if is_type_only && self.sorts_types_group {
+        if is_type_only && self.type_group == TypeGroup::Sorted {
             rank = self.groups[ImportType::Type as usize] + rank / 10.0;
         }
         if entry_type == EntryType::Require {
@@ -601,10 +628,10 @@ impl Order {
         let Some(types) = ImportTypes::of(file) else {
             return;
         };
-        self.check_block(file.body(), true, &types, cx);
+        self.check_block(file.body(), BlockKind::Program, &types, cx);
         for statement in file.stmts_of_kind(StmtTag::Module) {
             if let StmtKind::Module(module) = statement.kind() {
-                self.check_block(module.innermost().body(), false, &types, cx);
+                self.check_block(module.innermost().body(), BlockKind::TsModule, &types, cx);
             }
         }
     }
@@ -613,7 +640,7 @@ impl Order {
     fn check_block<'a>(
         &self,
         body: List<'a, Stmt<'a>>,
-        is_program: bool,
+        block: BlockKind,
         types: &ImportTypes<'a>,
         cx: &Cx<'a, Self>,
     ) {
@@ -642,7 +669,6 @@ impl Order {
                         alias: None,
                         entry_type,
                         import_kind: kind,
-                        is_type_export: false,
                         rank,
                         is_multiline: is_multiline(whole),
                     });
@@ -690,7 +716,7 @@ impl Order {
                         ImportEqualsTarget::Require(None) => {}
                     }
                 }
-                StmtKind::Var(declarations) if is_program && !statement.is_exported() => {
+                StmtKind::Var(declarations) if block == BlockKind::Program && !statement.is_exported() => {
                     for init in declarations.iter().filter_map(|it| it.init()) {
                         if let Some((call, name)) = static_require_in(init) {
                             // `importNode.parent.parent.type === "VariableDeclaration"`
@@ -725,7 +751,7 @@ impl Order {
     fn check_newlines<'a>(&self, imported: &[Entry<'a>], cx: &Cx<'a, Self>) {
         use Newlines::{Always, AlwaysAndInsideGroups, Ignore, Never};
         let file = cx.file();
-        let sorts_types = self.sorts_types_group;
+        let sorts_types = self.type_group == TypeGroup::Sorted;
         let consolidates = self.consolidates_islands
             && (self.newlines_between == AlwaysAndInsideGroups
                 || self.newlines_between_types == AlwaysAndInsideGroups);
@@ -928,8 +954,8 @@ impl Order {
         // Pick the direction that produces fewer reports.
         let reversed: Vec<f64> = ranks.iter().rev().map(|it| -it).collect();
         let reversed_out_of_order = find_out_of_order(&reversed);
-        let is_reversed = reversed_out_of_order.len() < out_of_order.len();
-        if is_reversed {
+        let order = if reversed_out_of_order.len() < out_of_order.len() { Placement::After } else { Placement::Before };
+        if order == Placement::After {
             imported.reverse();
             (ranks, out_of_order) = (reversed, reversed_out_of_order);
         }
@@ -965,7 +991,7 @@ impl Order {
             Self::report_pair(
                 &mut imported,
                 (first, second),
-                is_reversed,
+                order,
                 category,
                 &can_reorder,
                 cx,
@@ -977,7 +1003,7 @@ impl Order {
     fn report_pair<'a>(
         imported: &mut [Entry<'a>],
         (first, second): (usize, usize),
-        is_after: bool,
+        order: Placement,
         category: Category,
         can_reorder: &dyn Fn(usize, usize) -> bool,
         cx: &Cx<'a, Self>,
@@ -1001,12 +1027,12 @@ impl Order {
             .report(second.node, OUT_OF_ORDER)
             .data("second", second.display_name.clone())
             .data("secondKind", description_of(second))
-            .data("order", if is_after { "after" } else { "before" })
+            .data("order", if order == Placement::After { "after" } else { "before" })
             .data("firstKind", description_of(first))
             .data("first", first.display_name.clone());
         if category == Category::Named {
             // Upstream checks the names when it enters the declaration.
-            let report = report.on_exit(false);
+            let report = report.when(When::Entering);
             // `findSpecifierStart`, `findSpecifierEnd`
             let specifier_bounds = |it: &Entry| {
                 Some((
@@ -1023,8 +1049,8 @@ impl Order {
             let first_trivia = slice(text, first.node.end, first_end);
             let second_code = slice(text, second_start, second.node.end);
             let second_trivia = slice(text, second.node.end, second_end);
-            report.fix(|fixer| match is_after {
-                false => {
+            report.fix(|fixer| match order {
+                Placement::Before => {
                     let trimmed = strings::trim_js_whitespace_end(second_trivia);
                     let gap = slice(text, first_end, second_start.saturating_sub(1));
                     let blanks = second_trivia.get(trimmed.len()..).unwrap_or_default();
@@ -1040,7 +1066,7 @@ impl Order {
                     .concat();
                     fixer.replace(Span::new(first_start, second_end), moved)
                 }
-                true => {
+                Placement::After => {
                     let trimmed = strings::trim_js_whitespace_end(first_trivia);
                     let gap = slice(text, second_end + 1, first_start);
                     let blanks = first_trivia.get(trimmed.len()..).unwrap_or_default();
@@ -1057,15 +1083,15 @@ impl Order {
             // The fix doesn't move the comment lines above a declaration, so a directive or doc comment would end up
             // above other code.
             if fixer.has_directive_or_doc_before(second.root)
-                || !is_after && fixer.has_directive_or_doc_before(first.root)
+                || order == Placement::Before && fixer.has_directive_or_doc_before(first.root)
             {
                 return None;
             }
             // After the move, a different statement precedes the code that follows. Bail out if that code would
             // continue it.
-            let (previous, next) = match is_after {
-                false => (file.token_before(second.root), file.token_after(second.root)),
-                true => (file.last_token(second.root), file.token_after(first.root)),
+            let (previous, next) = match order {
+                Placement::Before => (file.token_before(second.root), file.token_after(second.root)),
+                Placement::After => (file.last_token(second.root), file.token_after(first.root)),
             };
             if previous.zip(next).is_some_and(|it| ast_utils::continues_statement(file, it.0, it.1)) {
                 return None;
@@ -1080,8 +1106,8 @@ impl Order {
                 (lines_of(first), lines_of(second));
             let moved = substring(text, second_start, second_end);
             let line_break: &[u8] = if moved.ends_with(b"\n") { b"" } else { b"\n" };
-            let ((start, end), replacement) = match is_after {
-                false => (
+            let ((start, end), replacement) = match order {
+                Placement::Before => (
                     (first_start, second_end),
                     [
                         moved,
@@ -1089,7 +1115,7 @@ impl Order {
                         substring(text, first_start, second_start),
                     ],
                 ),
-                true => (
+                Placement::After => (
                     (second_start, first_end),
                     [substring(text, second_end, first_end), moved, line_break],
                 ),
@@ -1114,13 +1140,15 @@ impl Order {
             value: Cow::Owned([name, b":", alias.unwrap_or_default()].concat()),
             display_name: Cow::Borrowed(name),
             alias,
-            entry_type,
+            entry_type: match entry_type {
+                EntryType::Export if is_type => EntryType::TypeExport,
+                entry_type => entry_type,
+            },
             import_kind: if entry_type == EntryType::Import {
                 kind
             } else {
                 ImportKind::Undefined
             },
-            is_type_export: entry_type == EntryType::Export && is_type,
             rank: match self.named.types {
                 NamedTypes::Mixed => 0.0,
                 NamedTypes::First => f64::from(!is_type),
@@ -1231,7 +1259,6 @@ impl Order {
                     alias: None,
                     entry_type: EntryType::Export,
                     import_kind: ImportKind::Undefined,
-                    is_type_export: false,
                     rank: 0.0,
                     is_multiline: false,
                 });

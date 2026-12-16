@@ -157,6 +157,7 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
   let internalPropertiesBelowGetter: unknown[] = [];
   const nativeGetters: Record<string, string[]> = {};
   let getterCalls: unknown;
+  let listeners: unknown;
   const eventsSeen = new Set<string>();
   const scriptTypes: Record<string, unknown> = {};
   const eventWaiters = new Map<string, (params: any) => void>();
@@ -253,6 +254,18 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
     internalPropertiesBelowGetter = belowGetter.result.preview.properties.filter(
       (property: { internal?: boolean }) => property.internal,
     );
+    // The type "0" has the name of an index.
+    const target = await send("Runtime.evaluate", {
+      expression:
+        "var t = new EventTarget(); t.addEventListener('a', {}, { once: true }); t.addEventListener('0', {}, true); t",
+    });
+    const shown = await send("Runtime.getDisplayableProperties", { objectId: target.result.objectId });
+    const called = await send("Runtime.callFunctionOn", {
+      objectId: shown.internalProperties[0].value.objectId,
+      functionDeclaration: "function () { return [this.a, this[0]]; }",
+      returnByValue: true,
+    });
+    listeners = called.result.value;
     // A property list calls a getter only where JSInjectedScriptHost::isNativeFunction() says that it is native: a host
     // getter and a getter of a private built-in are. A getter of one of Bun's JavaScript modules or a bound function is not.
     for (const [name, expression] of [
@@ -300,6 +313,10 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
     bound: [],
   });
   expect(getterCalls).toBe(0);
+  expect(listeners).toEqual([
+    [{ callback: {}, capture: false, passive: false, once: true }],
+    [{ callback: {}, capture: true, passive: false, once: false }],
+  ]);
   // JavaScriptCore's own domains plus the agents bun registers in src/jsc/bindings/BunDebugger.cpp.
   expect(protocol.domains.map(domain => domain.domain)).toEqual([
     "Audit",

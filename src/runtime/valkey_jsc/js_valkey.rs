@@ -14,9 +14,10 @@ use bun_jsc::{
     self as jsc, GlobalRef, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue,
     JsCell, JsResult, Strong,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use super::hold::{Dial, Hold, Object, SocketDial};
 use super::protocol_jsc::{
@@ -235,7 +236,7 @@ pub(crate) struct RefCountedTimer<T> {
     // Must be first (offset 0): `dispatch.rs` recovers `*mut JSValkeyClient`
     // from the fired `*const EventLoopTimer` via `offset_of!(.., timer)`.
     event_loop_timer: Timer::OwnedTimer,
-    held_ref: JsCell<Option<T>>,
+    held_ref: Cell<Option<T>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedTimer<()>, event_loop_timer) == 0);
@@ -244,7 +245,7 @@ impl<T> RefCountedTimer<T> {
     fn new(tag: Timer::Tag) -> Self {
         Self {
             event_loop_timer: Timer::OwnedTimer::init_paused(tag),
-            held_ref: JsCell::new(None),
+            held_ref: Cell::new(None),
         }
     }
 
@@ -274,7 +275,7 @@ impl<T> RefCountedTimer<T> {
                 .vm
                 .timer_insert(Timer::OwnedTimer::node(&raw const self.event_loop_timer))
         };
-        if self.held_ref.get().is_none() {
+        if self.held_ref.is_none() {
             self.held_ref.set(Some(hold()));
         }
     }
@@ -296,8 +297,8 @@ impl<T> RefCountedTimer<T> {
 
 impl Drop for JSValkeyClient {
     fn drop(&mut self) {
-        debug_assert!(self.timer.held_ref.get().is_none());
-        debug_assert!(self.reconnect_timer.held_ref.get().is_none());
+        debug_assert!(self.timer.held_ref.is_none());
+        debug_assert!(self.reconnect_timer.held_ref.is_none());
         AutoFlusher::unregister_deferred_microtask_with_type(self, self.vm);
         self.ref_count.assert_no_refs();
     }
@@ -433,10 +434,9 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = if !p.is_empty() && p[p.len() - 1] == b':' {
-            &p[..p.len() - 1]
-        } else {
-            p
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
         };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {
@@ -490,12 +490,12 @@ impl JSValkeyClient {
                             "Port 0 is not valid for TCP connections",
                         )));
                     }
-                    if port_value > 65535 {
+                    let Ok(port) = u16::try_from(port_value) else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "Invalid port number in URL. Port must be a number between 0 and 65535",
                         )));
-                    }
-                    break 'brk u16::try_from(port_value).expect("int cast");
+                    };
+                    break 'brk port;
                 }
             }
         };
@@ -729,7 +729,7 @@ impl JSValkeyClient {
     fn dial(self: &RefPtr<Self>, object: Object<'_>, attempt: Attempt) {
         self.update_poll_ref(object);
         let hold = RefPtr::new(Hold::new(self, object));
-        let mut dial = Dial {
+        let dial = Dial {
             hold: hold.as_non_null(),
             attempt,
             failure: None,
@@ -738,10 +738,9 @@ impl JSValkeyClient {
             self.dial.set(dial);
             return self.reset_connection_timeout();
         };
-        dial.failure = failure;
         self.client.with_mut(Client::dial_failed);
         // A turn later: `onclose` may dial, and fail the same way.
-        let task = Box::new(ValkeyDeferredClose(hold, dial));
+        let task = Box::new(ValkeyDeferredClose(hold, dial.attempt, failure));
         self.vm
             .event_loop()
             .enqueue_task(jsc::Task::from_boxed(task));
@@ -763,12 +762,15 @@ impl JSValkeyClient {
         let groups = vm.client_socket_groups_in(context);
 
         self.asked_server_identity.set(false);
+        let default_ctx;
         let ssl_ctx: Option<&uws::SslCtx> = match &self.tls {
             valkey::TLS::None => None,
-            // SAFETY: the VM holds it, and no script runs before the connect.
-            valkey::TLS::Enabled => Some(unsafe { &*crate::jsc_hooks::default_client_ssl_ctx(vm) }),
+            valkey::TLS::Enabled => {
+                default_ctx = crate::jsc_hooks::default_client_ssl_ctx(vm);
+                Some(&default_ctx)
+            }
             valkey::TLS::Custom(custom) => {
-                let config = vm.tls_config((**custom).clone(), false);
+                let config = vm.tls_config((**custom).clone(), TlsRole::Client);
                 let hash = config.content_hash();
                 if !matches!(self._secure.get(), Some((built_from, _)) if *built_from == hash) {
                     let mut err = uws::create_bun_socket_error_t::none;
@@ -1270,13 +1272,13 @@ impl<const SSL: bool> SocketHandler<SSL> {
             ssl_error.error_no,
             bstr::BStr::new(
                 ssl_error
-                    .reason()
-                    .map_or(b"no reason" as &[u8], |c| c.to_bytes())
+                    .reason
+                    .map_or(b"no reason" as &[u8], |reason| reason.to_cstr().to_bytes())
             ),
             bstr::BStr::new(
                 ssl_error
-                    .code()
-                    .map_or(b"no code" as &[u8], |c| c.to_bytes())
+                    .code
+                    .map_or(b"no code" as &[u8], |code| code.to_cstr().to_bytes())
             ),
         );
         let this = &hold.client;
@@ -1509,7 +1511,7 @@ impl Options {
                 this.check_server_identity = server_identity::callback_of(global_object, tls)?
                     .map(|callback| callback.with_graph_context_if_needed(global_object));
                 let options = TLSOptions::from_js(global_object, tls)?;
-                let mut given = match ParsedTls::given(global_object, &options, false)? {
+                let mut given = match ParsedTls::given(global_object, &options, TlsRole::Client)? {
                     Some(given) => given,
                     None if this.check_server_identity.is_some() => Default::default(),
                     None => {
@@ -1536,16 +1538,16 @@ impl Options {
 }
 
 /// The close event of a dial that gave no socket.
-pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Dial);
+pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Attempt, Option<Strong>);
 
 impl ValkeyDeferredClose {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        let Self(hold, dial) = *self;
+        let Self(hold, attempt, failure) = *self;
         let this = &hold.client;
         // (A socket's close event arrives inside the client's context; so does this one.)
         let _context = this.vm.enter_context(this.context);
-        fold(this.on_lost(hold.object(), dial.attempt, dial.failure.as_ref()));
+        fold(this.on_lost(hold.object(), attempt, failure.as_ref()));
     }
 }
 

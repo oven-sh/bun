@@ -233,6 +233,10 @@ impl<'bump> TokenList<'bump> {
                 TokenOrValue::RawNumber(number) => number.to_css(dest)?,
                 TokenOrValue::Token(token) => match token {
                     Token::Whitespace(_) if dest.minify && self.can_omit_whitespace(i) => {}
+                    Token::Ident(name) if self.ends_closing_style_tag(i, name) => {
+                        dest.write_char(b' ')?;
+                        token.to_css(dest)?;
+                    }
                     Token::Comma => dest.delim(b',', false)?,
                     Token::Dimension(dim) => {
                         css_parser::serializer::serialize_dimension(dim.num.value, dim.unit, dest)?;
@@ -283,6 +287,15 @@ impl<'bump> TokenList<'bump> {
                     )
             }
         }
+    }
+
+    /// Whether the identifier `name` at `i` may print as the end of `</style`.
+    fn ends_closing_style_tag(&self, i: usize, name: &[u8]) -> bool {
+        let mut before = self.v[..i].iter().rev().filter(|t| !t.is_whitespace());
+        name.eq_ignore_ascii_case(b"style")
+            && ['/', '<'].into_iter().all(|delim| {
+                matches!(before.next(), Some(TokenOrValue::Token(Token::Delim(d))) if *d == delim as u32)
+            })
     }
 
     pub(crate) fn to_css_raw(&self, dest: &mut Printer) -> PrintResult<()> {
@@ -424,6 +437,14 @@ impl<'bump> TokenList<'bump> {
                     }
                 }
                 Token::Function(f) => {
+                    if f.eq_ignore_ascii_case(b"var") {
+                        let var = input.parse_nested_block(|input2| {
+                            let thevar = Variable::parse(input2, options, depth + 1)?;
+                            Ok(TokenOrValue::Var(thevar))
+                        })?;
+                        tokens.push(var);
+                        continue;
+                    }
                     // Attempt to parse embedded color values into hex tokens.
                     if let Some(color) = try_parse_color_token(f, &state, input) {
                         tokens.push(TokenOrValue::Color(color));
@@ -453,12 +474,6 @@ impl<'bump> TokenList<'bump> {
                     if is(b"url") && !input.flags.raw_url_tokens() {
                         input.reset(&state);
                         tokens.push(TokenOrValue::Url(Url::parse(input)?));
-                    } else if is(b"var") {
-                        let var = input.parse_nested_block(|input2| {
-                            let thevar = Variable::parse(input2, options, depth + 1)?;
-                            Ok(TokenOrValue::Var(thevar))
-                        })?;
-                        tokens.push(var);
                     } else if is(b"env") {
                         let env = input.parse_nested_block(|input2| {
                             let env =
@@ -808,15 +823,15 @@ impl<'bump> UnresolvedColor<'bump> {
         depth: usize,
     ) -> Result<'bump, UnresolvedColor<'bump>> {
         use css_values::color::{
-            ComponentParser, HSL, RgbComponents, SRGB, parse_hsl_hwb_components,
+            ColorSyntax, ComponentParser, HSL, RgbComponents, SRGB, parse_hsl_hwb_components,
             parse_rgb_components,
         };
         let mut parser = ComponentParser::new(false);
         crate::match_ignore_ascii_case! { f, {
             b"rgb" => return input.parse_nested_block(|input2| {
                 parser.parse_relative::<SRGB, UnresolvedColor, _>(input2, |i, p| {
-                    let RgbComponents { r, g, b, is_legacy } = parse_rgb_components(i, p)?;
-                    if is_legacy {
+                    let RgbComponents { r, g, b, syntax } = parse_rgb_components(i, p)?;
+                    if syntax == ColorSyntax::Legacy {
                         return Err(i.new_custom_error(ParserError::invalid_value));
                     }
                     i.expect_delim(b'/')?;
@@ -826,8 +841,8 @@ impl<'bump> UnresolvedColor<'bump> {
             }),
             b"hsl" => return input.parse_nested_block(|input2| {
                 parser.parse_relative::<HSL, UnresolvedColor, _>(input2, |i, p| {
-                    let (h, s, l, is_legacy) = parse_hsl_hwb_components(i, p, false)?;
-                    if is_legacy {
+                    let (h, s, l, syntax) = parse_hsl_hwb_components(i, p, false)?;
+                    if syntax == ColorSyntax::Legacy {
                         return Err(i.new_custom_error(ParserError::invalid_value));
                     }
                     i.expect_delim(b'/')?;

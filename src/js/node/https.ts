@@ -429,6 +429,10 @@ function poolKeyPart(value: unknown): unknown {
   const { pem } = value as { pem?: unknown };
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
+  return poolKeyOfIdentity(value);
+}
+
+function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
   if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
   return `[object #${id}]`;
@@ -487,6 +491,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     caFile,
     allowPartialTrustChain,
     secureContext,
+    pskCallback,
   } = options;
 
   name += ":";
@@ -557,6 +562,7 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
   if (allowPartialTrustChain) name += ":allowPartialTrustChain";
   if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  if (typeof pskCallback === "function") name += `:pskCallback=${poolKeyOfIdentity(pskCallback)}`;
   // It trusts nothing, so it can't take what the default roots verified.
   if (caIsEmpty) name += ":ca=empty";
 

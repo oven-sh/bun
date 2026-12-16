@@ -17,12 +17,12 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
+use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
+use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport, us_bun_verify_error_t,
+    SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
 };
 
 use super::TLSSocket;
@@ -41,13 +41,13 @@ pub(crate) struct UpgradedDuplex {
     /// One ref for the open connection, one for the queued `start_tls` and one per entry point on the stack ([`Self::keep_alive`]). At zero the free is queued.
     ref_count: Cell<u32>,
     handle: bun_uws::TransportHandle,
-    connection_ref: JsCell<Option<RefPtr<Self>>>,
+    connection_ref: Cell<Option<RefPtr<Self>>>,
     /// The socket that hears this engine's events. `None` once it heard its close or its connect error.
     tls: SocketOwnerRef<TLSSocket, true>,
     /// Taken by `start_tls`.
-    ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
+    ctx: Cell<Option<bun_boringssl_sys::OwnedSslCtx>>,
     is_open: Cell<bool>,
-    is_client: bool,
+    role: TlsRole,
     server_verify: ServerVerify,
     /// The peer's close_notify ends the read side only.
     half_open: bool,
@@ -79,7 +79,7 @@ pub(crate) struct UpgradedDuplex {
     /// `wrapper` is still `None`. Dropping those bytes deadlocks the handshake
     /// forever, so stage them here and replay them from
     /// [`Self::drain_pending`] as soon as the engine is up.
-    pub pending_data: JsCell<Vec<u8>>,
+    pub pending_data: Cell<Vec<u8>>,
     /// The transport closed before the TLS engine existed (same window as
     /// [`Self::pending_data`]). Consumed by the queued `start_tls`.
     pub pending_close: Cell<bool>,
@@ -155,7 +155,7 @@ impl UpgradedDuplex {
     #[inline]
     fn debug_assert_kept_alive(&self) {
         debug_assert!(
-            self.ref_count.get() > u32::from(self.connection_ref.get().is_some()),
+            self.ref_count.get() > u32::from(self.connection_ref.is_some()),
             "UpgradedDuplex dispatch with no keep_alive() on the stack"
         );
     }
@@ -233,7 +233,7 @@ impl UpgradedDuplex {
         }
         self.release_connection();
         // closes the underlying duplex
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
         // Left paused, a net.Socket transport never reads its peer's FIN and stays open.
         if self.paused_origin.get() {
             self.resume_stream();
@@ -266,7 +266,8 @@ impl UpgradedDuplex {
         }
     }
 
-    fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
+    /// `duplex.write(data)`, or `duplex.end()` without data.
+    fn call_write_or_end(&self, data: Option<&[u8]>) {
         self.debug_assert_kept_alive();
         // No JS duplex to talk to: `teardown` ran, or the owning socket's finalizer abandoned it (`abandon_js_side`).
         let duplex = self.origin.get();
@@ -308,7 +309,7 @@ impl UpgradedDuplex {
             }
         }
 
-        let name = if msg_more { "write" } else { "end" };
+        let name = if data.is_some() { "write" } else { "end" };
         let write_or_end = match duplex.get(&global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
@@ -353,7 +354,7 @@ impl UpgradedDuplex {
         // Scenario 2: will not write if a exception is thrown (will be handled by onError)
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
-        self.call_write_or_end(Some(encoded_data), true);
+        self.call_write_or_end(Some(encoded_data));
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -363,7 +364,7 @@ impl UpgradedDuplex {
         }
         // Engine not up yet - `start_tls` is still queued. Stage the bytes;
         // `drain_pending` feeds them in as soon as the engine is up.
-        self.pending_data.with_mut(|p| p.extend_from_slice(data));
+        self.pending_data.extend_from_slice(data);
     }
 
     /// Replays the bytes that arrived before the engine existed. [`Self::start_tls`] calls it once the engine is up.
@@ -375,7 +376,7 @@ impl UpgradedDuplex {
         if self.wrapper_ref().is_none() {
             return;
         }
-        if self.pending_data.get().is_empty() {
+        if self.pending_data.is_empty() {
             self.drain_pending_shutdown();
             return;
         }
@@ -406,7 +407,7 @@ impl UpgradedDuplex {
         }
         // The socket has closed: uncaught, like what a transport method throws in node.
         let vm = self.vm;
-        let _ = vm.uncaught_exception(vm.global(), err_value, false);
+        let _ = vm.uncaught_exception(vm.global(), err_value, ErrorOrigin::UncaughtException);
     }
 
     /// Reports ECONNREFUSED to a socket that never opened. The still-queued `start_tls` then finds no socket to open.
@@ -444,7 +445,7 @@ impl UpgradedDuplex {
         let ctx = self.ctx.take().expect("start_tls ran twice");
         let w = self
             .wrapper
-            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.is_client));
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.role));
         w.set_server_verify(
             self.server_verify.request_cert,
             self.server_verify.reject_unauthorized,
@@ -461,7 +462,7 @@ impl UpgradedDuplex {
         tls: RefPtr<TLSSocket>,
         js_wrapper: JSValue,
         ctx: bun_boringssl_sys::OwnedSslCtx,
-        is_client: bool,
+        role: TlsRole,
         server_verify: ServerVerify,
         half_open: bool,
     ) -> RefPtr<Self> {
@@ -471,11 +472,11 @@ impl UpgradedDuplex {
         let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
             ref_count: Cell::new(1),
             handle: Default::default(),
-            connection_ref: JsCell::new(None),
+            connection_ref: Cell::new(None),
             tls: SocketOwnerRef::new(Some(tls)),
-            ctx: JsCell::new(Some(ctx)),
+            ctx: Cell::new(Some(ctx)),
             is_open: Cell::new(false),
-            is_client,
+            role,
             server_verify,
             half_open,
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
@@ -488,7 +489,7 @@ impl UpgradedDuplex {
             on_data_callback: Cell::new(JSValue::ZERO),
             on_end_callback: Cell::new(JSValue::ZERO),
             on_close_callback: Cell::new(JSValue::ZERO),
-            pending_data: JsCell::new(Vec::new()),
+            pending_data: Cell::new(Vec::new()),
             pending_close: Cell::new(false),
             pending_shutdown: Cell::new(false),
             paused_origin: Cell::new(false),
@@ -618,7 +619,7 @@ impl Transport for UpgradedDuplex {
             return;
         };
         let _ = w.shutdown(&mut &*self, false);
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
     }
 
     fn close(&self) {

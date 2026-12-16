@@ -10,6 +10,7 @@ use bun_jsc::{
 };
 
 use super::pretty_format;
+use super::snapshot::Format;
 
 /// Mirrors jest-matcher-utils' `stringify`.
 #[optimize(size)]
@@ -30,10 +31,8 @@ pub(crate) fn print_in_message(
             global,
             host: &mut *formatter,
             out: Vec::new(),
-            min: true,
-            is_inline: false,
-            keeps_carriage_returns: true,
-            shadow_roots: false,
+            layout: Layout::Min,
+            format: Format::Jest,
             max_depth,
             max_width,
             // A UTF-16 code unit is at most 3 bytes of UTF-8.
@@ -79,10 +78,8 @@ pub(crate) fn print_in_snapshot(
     let mut printer = Printer {
         global: formatter.global_this,
         out: Vec::new(),
-        min: formatter.is_inline,
-        is_inline: formatter.is_inline,
-        keeps_carriage_returns: format.is_pretty_format(),
-        shadow_roots: format == super::snapshot::Format::Vitest,
+        layout: if formatter.is_inline { Layout::Inline } else { Layout::Indented },
+        format,
         max_depth: formatter.max_depth,
         max_width: formatter.max_width,
         give_up_at: usize::MAX,
@@ -183,7 +180,7 @@ fn classify(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Dom>> {
     }
     let name = string_property(global, constructor, "name")?.unwrap_or(String::EMPTY);
     let node_type = match value.get(global, "nodeType")? {
-        Some(node_type) if node_type.is_number() => node_type.as_number(),
+        Some(node_type) if let Some(number) = node_type.get_number() => number,
         _ => 0.0,
     };
 
@@ -272,7 +269,7 @@ fn compare_code_units(a: &String, b: &String) -> Ordering {
 
 fn length_of(global: &JSGlobalObject, list: JSValue) -> JsResult<u32> {
     Ok(match list.get(global, "length")? {
-        Some(length) if length.is_number() => length.as_number() as u32,
+        Some(length) if let Some(number) = length.get_number() => number as u32,
         _ => 0,
     })
 }
@@ -310,17 +307,21 @@ fn sort_entries(entries: &mut Entries) {
     bun_collections::index_sort::sort_slice_by(entries, |a, b| compare_code_units(&a.0, &b.0));
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Layout {
+    Indented,
+    /// pretty-format's `min` option.
+    Min,
+    /// `min` too. See `pretty_format::Formatter::is_inline`.
+    Inline,
+}
+
 struct Printer<'a> {
     global: &'a JSGlobalObject,
     host: &'a mut dyn Host,
     out: Vec<u8>,
-    /// pretty-format's `min` option.
-    min: bool,
-    /// See `pretty_format::Formatter::is_inline`.
-    is_inline: bool,
-    /// False only for Bun's own snapshot format. `print_snapshot` normalizes Jest and Vitest snapshots as a whole.
-    keeps_carriage_returns: bool,
-    shadow_roots: bool,
+    layout: Layout,
+    format: Format,
     max_depth: u32,
     max_width: u32,
     /// Stop printing once `out` has this many bytes: the caller will discard it and retry.
@@ -328,6 +329,11 @@ struct Printer<'a> {
 }
 
 impl Printer<'_> {
+    /// `print_snapshot` normalizes Jest and Vitest snapshots as a whole.
+    fn keeps_carriage_returns(&self) -> bool {
+        self.format.is_pretty_format()
+    }
+
     #[optimize(size)]
     fn print_dom(&mut self, value: JSValue, indent: u32, depth: u32) -> JsResult<bool> {
         if indent > pretty_format::MAX_INDENT || !StackCheck::init().is_safe_to_recurse() {
@@ -366,14 +372,15 @@ impl Printer<'_> {
             }
             Dom::NamedNodeMap { name } => {
                 if self.open_collection(&name, b'{', depth, false) {
-                    let attributes = self.read_attributes(value, indent + 1, depth + 1, !self.is_inline)?;
+                    let attributes =
+                        self.read_attributes(value, indent + 1, depth + 1, self.layout != Layout::Inline)?;
                     self.print_entries(&attributes, indent);
                     self.out.push(b'}');
                 }
             }
             Dom::Record { name } => {
                 // Under `min`, Vitest only drops the names its DOMCollection plugin prints. DOMTokenList isn't one.
-                let keeps_name = self.is_inline && name.eq_ascii(b"DOMTokenList");
+                let keeps_name = self.layout == Layout::Inline && name.eq_ascii(b"DOMTokenList");
                 if self.open_collection(&name, b'{', depth, keeps_name) {
                     let properties = self.read_properties(value, indent + 1, depth + 1)?;
                     self.print_entries(&properties, indent);
@@ -447,7 +454,7 @@ impl Printer<'_> {
 
         let end_of_open_tag = self.out.len();
         self.out.push(b'>');
-        if self.shadow_roots && has_attributes {
+        if self.format == Format::Vitest && has_attributes {
             self.print_shadow_root(node, indent + 1, depth)?;
         }
         let mut children = node
@@ -475,7 +482,7 @@ impl Printer<'_> {
 
         if self.out.len() == end_of_open_tag + 1 {
             self.out.truncate(end_of_open_tag);
-            if attributes.is_empty() || self.min {
+            if attributes.is_empty() || self.layout != Layout::Indented {
                 self.out.push(b' ');
             }
             self.out.extend_from_slice(b"/>");
@@ -516,7 +523,7 @@ impl Printer<'_> {
             self.out.push(b']');
             return false;
         }
-        if !self.min || keeps_name {
+        if self.layout == Layout::Indented || keeps_name {
             self.out.extend_from_slice(name.slice());
             self.out.push(b' ');
         }
@@ -538,7 +545,7 @@ impl Printer<'_> {
             count = count.saturating_add(1);
             Ok(())
         })?;
-        if self.is_inline && count > self.max_width {
+        if self.layout == Layout::Inline && count > self.max_width {
             self.write_count(count - self.max_width);
         }
         if count > 0 {
@@ -556,13 +563,13 @@ impl Printer<'_> {
     fn print_entries(&mut self, entries: &Entries, indent: u32) {
         for (i, same_key) in entries.chunk_by(|a, b| a.0.eql(&b.0)).enumerate() {
             self.separate(i == 0, indent + 1);
-            if self.is_inline && i == self.max_width as usize {
+            if self.layout == Layout::Inline && i == self.max_width as usize {
                 self.out.extend_from_slice("\u{2026}".as_bytes());
                 self.write_count((entries.chunk_by(|a, b| a.0.eql(&b.0)).count() - i) as u32);
                 break;
             }
             let key = same_key[0].0.to_utf8();
-            if self.is_inline && pretty_format::is_unquotable_key(key.slice()) {
+            if self.layout == Layout::Inline && pretty_format::is_unquotable_key(key.slice()) {
                 self.out.extend_from_slice(key.slice());
             } else {
                 self.write_quoted(&same_key[0].0);
@@ -622,7 +629,7 @@ impl Printer<'_> {
         while let Some((key, value)) = properties.next()? {
             entries.push((String::clone(&key), self.capture(value, indent, depth)?));
         }
-        if !self.is_inline {
+        if self.layout != Layout::Inline {
             sort_entries(&mut entries);
         }
         Ok(entries)
@@ -641,17 +648,19 @@ impl Printer<'_> {
 
     /// pretty-format's `spacingOuter + indentation`.
     fn line(&mut self, indent: u32) {
-        if self.is_inline {
-            self.out.push(b' ');
-        } else if !self.min {
-            self.out.push(b'\n');
-            self.out.resize(self.out.len() + indent as usize * 2, b' ');
+        match self.layout {
+            Layout::Inline => self.out.push(b' '),
+            Layout::Min => {}
+            Layout::Indented => {
+                self.out.push(b'\n');
+                self.out.resize(self.out.len() + indent as usize * 2, b' ');
+            }
         }
     }
 
     /// pretty-format's `spacingInner + indentation`.
     fn item_line(&mut self, indent: u32) {
-        if self.min {
+        if self.layout != Layout::Indented {
             self.out.push(b' ');
         } else {
             self.line(indent);
@@ -669,27 +678,32 @@ impl Printer<'_> {
     }
 
     fn close(&mut self, indent: u32) {
-        if !self.min {
+        if self.layout == Layout::Indented {
             self.out.push(b',');
         }
         self.line(indent);
     }
 
     fn write_text(&mut self, text: &String) {
-        self.write_replacing(text, if self.keeps_carriage_returns { b"<>" } else { b"<>\r" });
+        self.write_replacing(text, if self.keeps_carriage_returns() { b"<>" } else { b"<>\r" });
     }
 
     /// pretty-format's `escapeString` is on in a message (`min`) and off in a snapshot.
     #[optimize(size)]
     fn write_quoted(&mut self, text: &String) {
-        if self.is_inline {
+        if self.layout == Layout::Inline {
             self.out.push(b'\'');
             self.out.extend_from_slice(text.to_utf8().slice());
             self.out.push(b'\'');
             return;
         }
         self.out.push(b'"');
-        self.write_replacing(text, if self.min { b"\"\\" } else if self.keeps_carriage_returns { b"" } else { b"\r" });
+        let special: &[u8] = match self.layout {
+            Layout::Min | Layout::Inline => b"\"\\",
+            Layout::Indented if self.keeps_carriage_returns() => b"",
+            Layout::Indented => b"\r",
+        };
+        self.write_replacing(text, special);
         self.out.push(b'"');
     }
 

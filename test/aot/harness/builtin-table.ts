@@ -9,9 +9,6 @@ export function findBuiltinTable(bun: string): string | undefined {
   );
 }
 
-/** The table lists Promise.allKeyed() and Promise.allSettledKeyed(), which are off by default. */
-export const optionsForListedBuiltins = { BUN_JSC_useAwaitDictionary: "1" };
-
 /** For a test that reads the table. Every build writes one, so a test that does not find it has not run, and fails. */
 export function builtinTableOf(bun: string): string {
   const table = findBuiltinTable(bun);

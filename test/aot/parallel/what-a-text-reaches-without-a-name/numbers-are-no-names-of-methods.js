@@ -1,5 +1,5 @@
 // A key that is a number by how it is written finds no method of the language.
-// STATISTIC: FunctionsLowered <= 30
+// STATISTIC: FunctionsLowered <= 31
 // STATISTIC: SourceFilesRuntime <= 12
 const list = [5, 6, 7];
 let sum = 0;

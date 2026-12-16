@@ -1,3 +1,4 @@
+use super::resolve::{LanguageMembers, SourceDialect};
 use super::table::{
     self, BuiltinFlags, BuiltinId, BuiltinKind, BuiltinName, Origin, Platforms, Prototype,
     RuntimeFunction, RuntimeFunctionRole, RuntimeModule,
@@ -221,12 +222,14 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersOpenIterator,
     BuiltinId::CompilerHelpersOpenWrappedIterator,
     BuiltinId::CompilerHelpersStepIterator,
+    BuiltinId::CompilerHelpersStepIteratorForPattern,
     BuiltinId::CompilerHelpersWayToStepIterator,
     BuiltinId::CompilerHelpersStepIteratorInWay,
     BuiltinId::CompilerHelpersCloseIterator,
     BuiltinId::CompilerHelpersCloseIteratorAfterThrow,
     BuiltinId::CompilerHelpersAppendGenerator,
     BuiltinId::CompilerHelpersAppendIterable,
+    BuiltinId::CompilerHelpersSplitIterable,
     BuiltinId::CompilerHelpersTakeFromIterable,
     BuiltinId::CompilerHelpersNextOfStepsOverText,
 ];
@@ -254,11 +257,19 @@ const HELPERS_OF_SYNTAX: &[(SyntaxWithHelpers, &[BuiltinId])] = &[
         SyntaxWithHelpers::IMPORT_CALL,
         &[BuiltinId::CompilerHelpersImportRejectedByLoader],
     ),
+    (
+        SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportSourceByName],
+    ),
+    (
+        SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportDeferredByName],
+    ),
 ];
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub struct SyntaxWithHelpers: u8 {
+    pub struct SyntaxWithHelpers: u16 {
         const DECORATOR = 1 << 0;
         const DISPOSAL = 1 << 1;
         const ITERATION = 1 << 2;
@@ -266,6 +277,8 @@ bitflags::bitflags! {
         const PROMISE = 1 << 4;
         const IMPORT_CALL = 1 << 5;
         const ASYNC_DISPOSAL = 1 << 6;
+        const SOURCE_IMPORT_CALL = 1 << 7;
+        const DEFERRED_IMPORT_CALL = 1 << 8;
     }
 
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -295,9 +308,19 @@ fn is_called_without_a_name(role: RuntimeFunctionRole) -> bool {
     )
 }
 
+/// These bring the module loader along, so they do not come with the rest of the language.
+const HELPERS_THAT_CALL_LOADER: &[BuiltinId] = &[
+    BuiltinId::CompilerHelpersImportDeferredByName,
+    BuiltinId::CompilerHelpersImportSourceByName,
+    BuiltinId::CompilerHelpersLoadModuleSource,
+    BuiltinId::CompilerHelpersThrowWithoutModuleSource,
+];
+
 fn is_of_language(id: BuiltinId) -> bool {
     let entry = table::entry(id);
-    entry.origin == Origin::Engine || entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+    entry.origin == Origin::Engine
+        || (entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+            && !HELPERS_THAT_CALL_LOADER.contains(&id))
 }
 
 fn objects_of_class_of(id: BuiltinId) -> impl Iterator<Item = BuiltinId> {
@@ -874,8 +897,8 @@ pub struct Mentions<'a> {
     pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
     pub receivers: &'a [BuiltinId],
-    pub is_of_program: bool,
-    pub holds_language: bool,
+    pub dialect: SourceDialect,
+    pub language_members: LanguageMembers,
 }
 
 impl RuntimeUses {
@@ -958,9 +981,10 @@ impl Collector {
             namespace_names_read,
             called,
             receivers: _,
-            is_of_program,
-            holds_language,
+            dialect,
+            language_members,
         } = *mentions;
+        let holds_language = language_members == LanguageMembers::Held;
         let is_held = |id: &BuiltinId| holds_language && is_of_language(table::canonical_id(*id));
         let names_nothing = mentioned.iter().all(is_held)
             && exposed.is_empty()
@@ -992,7 +1016,7 @@ impl Collector {
             }
             collector.add_what_is_written_in_place_of(id);
         }
-        if !is_of_program {
+        if dialect == SourceDialect::Runtime {
             for &name in members_read {
                 collector.add_language_members_named(name);
             }
@@ -1024,14 +1048,14 @@ impl Collector {
             });
         let finds_code_without_names = (collector.marks_met)
             .intersects(Marks::LEADS_TO_PRINTER | Marks::HANDS_OUT_MEMBER_BY_KEY);
-        collector.lets_in_what_nobody_names =
-            is_of_program && (lets_in_what_nobody_names || finds_code_without_names);
+        collector.lets_in_what_nobody_names = dialect == SourceDialect::Program
+            && (lets_in_what_nobody_names || finds_code_without_names);
         let reads_by_unknown_key =
             reads_by_unknown_key || collector.marks_met.contains(Marks::READS_MEMBER_BY_KEY);
         if collector.lets_in_what_nobody_names {
             return Some(collector);
         }
-        if is_of_program {
+        if dialect == SourceDialect::Program {
             let has_code =
                 |id: &BuiltinId| is_name_of_language_member_with_code(table::entry(*id).name);
             let members = mentioned.iter().map(|&id| table::canonical_id(id));

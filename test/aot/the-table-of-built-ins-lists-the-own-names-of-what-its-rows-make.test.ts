@@ -6,7 +6,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
 import { join } from "path";
 import type { Found } from "./built-ins-alone/fresh-results";
-import { builtinTableOf, optionsForListedBuiltins } from "./harness/builtin-table";
+import { builtinTableOf } from "./harness/builtin-table";
 import { test } from "./supported";
 
 // The calls that are written by hand name commands and paths of POSIX.
@@ -16,7 +16,7 @@ test.skipIf(isWindows)(
     const table = builtinTableOf(bunExe());
     const { stdout, stderr, exitCode } = Bun.spawnSync({
       cmd: [bunExe(), "--expose-internals", join(import.meta.dir, "built-ins-alone/fresh-results.ts"), table],
-      env: { ...bunEnv, ...optionsForListedBuiltins },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

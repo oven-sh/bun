@@ -3,11 +3,13 @@
 
 use crate::args::{Argument, Group, Param, error};
 pub use crate::args::{Help, UsageError};
+use crate::bunfig::BunfigOrigin;
 use crate::configs::{Flavor, is_category, plugin_shorthand};
 use crate::{fs, paths};
 use bun_clap as clap;
 use bun_core::strings;
 use bun_lint::context::Severity;
+use bun_lint::language::Tool;
 use bun_lint::linter::{NativePlugins, parse_rule_id};
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
@@ -68,6 +70,7 @@ const OUTPUT: &[Param] = &[
     ),
     clap::param!("-o, --output-file <path>        Write the report to a file"),
     clap::param!("--quiet                         Report errors only"),
+    clap::param!("--verbose                       Print every note"),
     clap::param!(
         "--max-warnings <n>              Exit with 1 if there are more warnings than this"
     ),
@@ -400,13 +403,6 @@ impl ToolSpecificFlag {
     }
 }
 
-/// `--flavor`
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum Tool {
-    Eslint,
-    Oxlint,
-}
-
 pub(crate) const INVALID_FIX_TYPE: &[u8] = b"Invalid Options:\n- 'fixTypes' must be an array of any of \"directive\", \"problem\", \"suggestion\", and \"layout\".";
 
 /// ESLint's `fixTypes`.
@@ -485,10 +481,8 @@ pub struct Options {
     pub bunfig_rules: Vec<crate::bunfig::BunfigRule>,
     /// The bunfig that was read, as written: `bunfig.toml`, or the path from `bun --config=<path> lint`.
     pub bunfig: Vec<u8>,
-    /// True if it has a `[lint]` section, which was read.
-    pub has_bunfig_section: bool,
-    /// True if it was passed with `bun --config=<path>`.
-    pub is_bunfig_from_flag: bool,
+    /// `Some` if it has a `[lint]` section, which was read.
+    pub bunfig_section: Option<BunfigOrigin>,
     /// True if [`Options::config`] came from bunfig.toml.
     pub config_is_from_bunfig: bool,
     /// True if [`Options::suppressions_location`] came from the flag.
@@ -512,6 +506,7 @@ pub struct Options {
     pub stdin: bool,
     pub stdin_filename: Option<Vec<u8>>,
     pub quiet: bool,
+    pub verbose: bool,
     /// `-1` means no limit.
     pub max_warnings: i64,
     pub output_file: Option<Vec<u8>>,
@@ -534,7 +529,6 @@ pub struct Options {
     pub suppressions_location: Option<Vec<u8>>,
     pub prune_suppressions: bool,
     pub pass_on_unpruned_suppressions: bool,
-    pub stats: bool,
     pub env_info: bool,
     pub version: bool,
     pub help: bool,
@@ -617,8 +611,7 @@ impl Default for Options {
             rule: Vec::new(),
             bunfig_rules: Vec::new(),
             bunfig: b"bunfig.toml".to_vec(),
-            has_bunfig_section: false,
-            is_bunfig_from_flag: false,
+            bunfig_section: None,
             config_is_from_bunfig: false,
             suppressions_location_is_from_flag: false,
             overrides: Vec::new(),
@@ -634,6 +627,7 @@ impl Default for Options {
             stdin: false,
             stdin_filename: None,
             quiet: false,
+            verbose: false,
             max_warnings: -1,
             output_file: None,
             format: None,
@@ -653,7 +647,6 @@ impl Default for Options {
             suppressions_location: None,
             prune_suppressions: false,
             pass_on_unpruned_suppressions: false,
-            stats: false,
             env_info: false,
             version: false,
             help: false,
@@ -851,6 +844,7 @@ impl Options {
             b"stdin" => self.stdin = is_on,
             b"stdin-filename" => self.stdin_filename = owned(),
             b"quiet" => self.quiet = is_on,
+            b"verbose" => self.verbose = is_on,
             b"max-warnings" => match std::str::from_utf8(text)
                 .ok()
                 .and_then(|it| it.parse().ok())
@@ -919,7 +913,6 @@ impl Options {
             }
             b"prune-suppressions" => self.prune_suppressions = is_on,
             b"pass-on-unpruned-suppressions" => self.pass_on_unpruned_suppressions = is_on,
-            b"stats" => self.stats = is_on,
             b"env-info" => self.env_info = is_on,
             b"parser" => self.parser = owned(),
             b"plugin" => self.plugin.extend(list(text)),
@@ -984,7 +977,8 @@ impl Options {
                     b"' not one of metadata or content.",
                 ]);
             }
-            b"debug" | b"flag" | b"cache-file" | b"cache-location" | b"cache-strategy" => {}
+            b"stats" | b"debug" | b"flag" | b"cache-file" | b"cache-location"
+            | b"cache-strategy" => {}
             _ => {
                 if is_on && !self.ignored_flags.contains(&name) {
                     self.ignored_flags.push(name);
@@ -1023,17 +1017,16 @@ impl Options {
     }
 
     /// `self` has the options parsed from the bunfig at `path`, which is relative to the working directory. Paths in it
-    /// are relative to [`Options::bunfig_base_directory`]. `is_named` becomes [`Options::is_bunfig_from_flag`].
-    pub fn from_bunfig_at(mut self, path: &[u8], is_named: bool, cwd: &[u8]) -> Options {
+    /// are relative to [`Options::bunfig_base_directory`].
+    pub fn from_bunfig_at(mut self, path: &[u8], origin: BunfigOrigin, cwd: &[u8]) -> Options {
         self.bunfig = paths::from_native(path);
-        self.has_bunfig_section = true;
-        self.is_bunfig_from_flag = is_named;
+        self.bunfig_section = Some(origin);
         self.config_is_from_bunfig = self.config.is_some();
         self.suppressions_location_is_from_flag = false;
         self.bunfig_ignore_pattern_count = self.ignore_pattern.len();
         self.bunfig_ignore_file_name.clone_from(&self.ignore_path);
         let directory = paths::dirname(&self.bunfig).to_vec();
-        if directory != b"." && !is_named {
+        if directory != b"." && origin == BunfigOrigin::Lookup {
             let all = [
                 &mut self.config,
                 &mut self.ignore_path,
@@ -1070,7 +1063,7 @@ impl Options {
         &self,
         rules: &[(Vec<u8>, Json)],
         rule_locations: &[crate::bunfig::BunfigRule],
-        is_oxlint: bool,
+        tool: Tool,
         cwd: &[u8],
     ) -> Vec<(Vec<u8>, Json)> {
         let mut rules = rules.to_vec();
@@ -1092,7 +1085,7 @@ impl Options {
             let (keys, finds_files): (&[&[u8]], bool) = match name {
                 b"no-restricted-paths" => (&[b"basePath"], false),
                 // oxlint matches them against the import specifier as written.
-                b"no-unassigned-import" if !is_oxlint => (&[b"allow"], false),
+                b"no-unassigned-import" if tool == Tool::Eslint => (&[b"allow"], false),
                 b"no-unused-modules" => (&[b"src", b"ignoreExports"], true),
                 b"no-extraneous-dependencies" => (
                     &[
@@ -1162,14 +1155,14 @@ impl Options {
 
     /// The bunfig.toml in a parent of the working directory, if its `[lint]` section was read.
     pub(crate) fn bunfig_above(&self) -> Option<&[u8]> {
-        (self.relative_bunfig_directory().is_some() && self.has_bunfig_section)
+        (self.relative_bunfig_directory().is_some() && self.bunfig_section.is_some())
             .then_some(&self.bunfig)
     }
 
     /// The relative path from the working directory to the parent directory that has bunfig.toml.
     fn relative_bunfig_directory(&self) -> Option<&[u8]> {
         let directory = paths::dirname(&self.bunfig);
-        (directory != b"." && !self.is_bunfig_from_flag).then_some(directory)
+        (directory != b"." && self.bunfig_section != Some(BunfigOrigin::Flag)).then_some(directory)
     }
 
     /// Rebases the paths in `settings` and `parserOptions`, which at this point only came from bunfig.toml. See
@@ -1257,9 +1250,11 @@ impl Options {
     /// any directory in the project gets the same result. A file passed with `--config` can live anywhere, so then it's
     /// the working directory.
     pub(crate) fn bunfig_base_directory(&self, cwd: &[u8]) -> Vec<u8> {
-        match self.is_bunfig_from_flag {
-            true => cwd.to_vec(),
-            false => paths::dirname(&paths::resolve(cwd, &self.bunfig)).to_vec(),
+        match self.bunfig_section {
+            Some(BunfigOrigin::Flag) => cwd.to_vec(),
+            Some(BunfigOrigin::Lookup) | None => {
+                paths::dirname(&paths::resolve(cwd, &self.bunfig)).to_vec()
+            }
         }
     }
 

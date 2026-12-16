@@ -10,7 +10,6 @@
 //! - Supports concurrent task execution via thread pools
 //! - Provides file polling capabilities for watching filesystem changes
 //! - Manages stdout/stderr streams without JavaScript bindings
-//! - Handles environment variable loading and management
 //!
 //! Use cases:
 //! - Build processes that need async I/O without JavaScript execution
@@ -26,7 +25,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
-use bun_dotenv::{self as dotenv, Loader as DotEnvLoader};
+use bun_core::UnwrapOrOom as _;
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
 use bun_ptr::Unique;
@@ -59,8 +58,6 @@ pub struct MiniEventLoop {
     pub loop_: &'static UwsLoop,
     #[cfg(not(windows))]
     file_polls: OnceCell<Box<FilePollStore>>,
-    /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
-    env: Option<NonNull<DotEnvLoader>>,
     #[cfg(not(windows))]
     has_file_polls_to_free: Cell<bool>,
     #[cfg(not(windows))]
@@ -68,52 +65,42 @@ pub struct MiniEventLoop {
 }
 
 thread_local! {
-    static GLOBAL: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
+    /// What `init_global` allocated on this thread, until `free_global`.
+    static GLOBAL: Cell<Option<NonNull<MiniEventLoop>>> = const { Cell::new(None) };
 }
 
-/// Returns this thread's loop. `env` only counts for the call that makes it.
-pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEventLoop {
+/// Returns this thread's loop.
+pub fn init_global() -> &'static MiniEventLoop {
     if let Some(global) = GLOBAL.get() {
-        return global;
+        // SAFETY: only `free_global` frees it, and its caller does not use the loop again.
+        return unsafe { global.as_ref() };
     }
-    let mut global = MiniEventLoop::init();
-
-    // The process-global loader is stored as `AtomicPtr<Loader>`.
-    global.env = env
-        .map(NonNull::from)
-        .or_else(|| NonNull::new(dotenv::INSTANCE.load(Ordering::Acquire)));
-    if global.env.is_none() {
-        // Thread-lifetime singleton.
-        global.env = Some(bun_core::heap::into_raw_nn(Box::new(DotEnvLoader::init())));
-    }
-
-    let global: &'static MiniEventLoop = Box::leak(Box::new(global));
+    let allocation = bun_core::heap::alloc_nn(MiniEventLoop::init());
+    // SAFETY: as above.
+    let global: &'static MiniEventLoop = unsafe { allocation.as_ref() };
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);
 
-    GLOBAL.set(Some(global));
+    GLOBAL.set(Some(allocation));
     global
 }
 
-impl MiniEventLoop {
-    /// Raw pointer to the `DotEnv::Loader` backref.
-    ///
-    /// Returns `None` until [`init_global`] populates it. Neither a `&`- nor
-    /// a `&mut`-returning accessor is provided: the loader may be shared via
-    /// the process-global `dotenv::INSTANCE` (and `Transpiler::env`), and
-    /// other safe paths materialize `&mut DotEnvLoader` from the same
-    /// allocation via raw deref.
-    /// Handing out a long-lived `&DotEnvLoader` here would let safe code hold
-    /// it across one of those `&mut` paths → aliased `&`/`&mut` UB. Callers
-    /// deref the returned `NonNull` for a tightly-scoped borrow under their
-    /// own SAFETY contract instead.
-    ///
-    /// SAFETY (invariant): when `Some`, points to a thread-/process-lifetime
-    /// loader set in `init_global` that outlives `self` (never freed).
-    #[inline]
-    pub(crate) fn env_ptr(&self) -> Option<NonNull<DotEnvLoader>> {
-        self.env
+/// Frees what `init_global` created on this thread: the loop it returned, and the thread's uSockets loop. For a thread
+/// that ends before the process does. Nothing else frees them then, and nothing refers to them anymore.
+///
+/// # Safety
+/// Whatever was registered on the loop is closed, and neither the loop nor its uSockets loop is used afterwards.
+pub unsafe fn free_global() {
+    let Some(global) = GLOBAL.take() else {
+        return;
+    };
+    // SAFETY: the caller's contract. `init_global` allocated `global`.
+    unsafe {
+        bun_uws::free_thread_loop();
+        bun_core::heap::destroy(global.as_ptr());
     }
+}
 
+impl MiniEventLoop {
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
         if self.has_file_polls_to_free.get()
@@ -142,7 +129,6 @@ impl MiniEventLoop {
             loop_,
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
-            env: None,
             #[cfg(not(windows))]
             has_file_polls_to_free: Cell::new(false),
             #[cfg(not(windows))]
@@ -156,9 +142,9 @@ impl MiniEventLoop {
         let concurrent = self.inbox.tasks.pop_batch();
         tasks
             .ensure_unused_capacity(concurrent.len())
-            .expect("unreachable");
+            .unwrap_or_oom();
         for task in concurrent {
-            tasks.write_item(task).expect("unreachable");
+            tasks.write_item(task).unwrap_or_oom();
         }
         tasks.readable_length()
     }

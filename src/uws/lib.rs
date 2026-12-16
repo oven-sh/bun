@@ -14,8 +14,8 @@ use bun_core::{CStrRef, ZStr};
 // callers no longer shim-convert between two layout-identical structs.
 
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
-    WebSocketUpgradeContext, us_socket_t,
+    AddressFamily, AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole,
+    WebSocketBehavior, WebSocketUpgradeContext, us_socket_t,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -24,7 +24,7 @@ pub use bun_uws_sys::{
 /// contract. With `panic = "abort"` Rust panics terminate in the crash-handler
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
-pub use bun_uws_sys::response::{ErasedResponse, ResponseKind, State};
+pub use bun_uws_sys::response::State;
 pub use bun_uws_sys::{h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
@@ -69,7 +69,7 @@ pub use bun_uws_sys::{Opcode, SendStatus, create_bun_socket_error_t, us_bun_veri
 pub struct SocketAddress {
     pub ip: Box<[u8]>,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 pub use bun_uws_sys::loop_::free_thread_loop;
@@ -99,9 +99,72 @@ pub fn get_default_ciphers() -> &'static ZStr {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ssl_wrapper (moved down from bun_runtime::socket::ssl_wrapper for http_jsc)
+// ssl_wrapper
 // ═══════════════════════════════════════════════════════════════════════════
+pub use client_tls::ClientTls;
 pub use ssl_wrapper::check_server_identity;
+
+mod client_tls {
+    use core::ptr::NonNull;
+
+    use bun_boringssl::c::{OwnedX509, SSL, SSL_total_renegotiations};
+    use bun_boringssl::{AlpnOffer, configure_http_client_with_alpn};
+
+    use crate::{SocketHandler, ssl_wrapper::SSLWrapper};
+
+    /// SAFETY: the `SSL` lasts until the session is driven or closed.
+    pub unsafe trait HasSsl {
+        fn live_ssl(&self) -> Option<NonNull<SSL>>;
+    }
+
+    // SAFETY: an open TLS socket has its `SSL`.
+    unsafe impl<const IS_SSL: bool> HasSsl for SocketHandler<'_, IS_SSL> {
+        fn live_ssl(&self) -> Option<NonNull<SSL>> {
+            NonNull::new(self.ssl().filter(|_| !self.is_closed())?)
+        }
+    }
+
+    // SAFETY: `deinit` clears it.
+    unsafe impl HasSsl for SSLWrapper {
+        fn live_ssl(&self) -> Option<NonNull<SSL>> {
+            self.ssl()
+        }
+    }
+
+    /// For an `f` that calls nothing but BoringSSL.
+    fn with_ssl<R>(session: &(impl HasSsl + ?Sized), f: impl FnOnce(&mut SSL) -> R) -> Option<R> {
+        // SAFETY: `HasSsl`. `SSL` is zero-sized in Rust, so the `&mut` aliases nothing.
+        Some(f(unsafe { session.live_ssl()?.as_mut() }))
+    }
+
+    /// The TLS session of a client, as it is at the time of each call. One that is closed has nothing to say.
+    pub trait ClientTls: HasSsl {
+        fn configure_http_client(&self, hostname: Option<bun_core::CStrRef<'_>>, offer: AlpnOffer) {
+            with_ssl(self, |ssl| {
+                configure_http_client_with_alpn(ssl, hostname, offer);
+            });
+        }
+
+        fn servername(&self) -> Option<Vec<u8>> {
+            with_ssl(self, |ssl| ssl.servername().map(<[u8]>::to_vec))?
+        }
+
+        /// [`check_server_identity`](crate::check_server_identity)
+        fn peer_is(&self, host: &[u8]) -> bool {
+            with_ssl(self, |ssl| crate::check_server_identity(ssl, host)).unwrap_or(false)
+        }
+
+        fn peer_certificate(&self) -> Option<OwnedX509> {
+            with_ssl(self, |ssl| ssl.peer_certificate())?
+        }
+
+        fn has_renegotiated(&self) -> bool {
+            with_ssl(self, |ssl| SSL_total_renegotiations(ssl) > 0).unwrap_or(false)
+        }
+    }
+
+    impl<T: HasSsl> ClientTls for T {}
+}
 
 pub mod ssl_wrapper {
     use core::cell::{Cell, RefCell};
@@ -132,6 +195,7 @@ pub mod ssl_wrapper {
     }
 
     use crate::us_bun_verify_error_t;
+    use bun_uws_sys::TlsRole;
     use bun_uws_sys::ssl::*;
 
     bun_core::define_scoped_log!(log, SSLWrapper, hidden);
@@ -427,16 +491,16 @@ pub mod ssl_wrapper {
 
     impl SSLWrapper {
         /// Drops `ctx`: the `SSL` holds a reference of its own.
-        pub fn init_with_ctx(ctx: boring_sys::OwnedSslCtx, is_client: bool) -> Self {
+        pub fn init_with_ctx(ctx: boring_sys::OwnedSslCtx, role: TlsRole) -> Self {
             bun_boringssl::load();
-            let owned_ssl = us_ssl_new(&ctx, c_int::from(is_client));
+            let owned_ssl = us_ssl_new(&ctx, c_int::from(role == TlsRole::Client));
             let ssl = owned_ssl.as_non_null();
             let bio =
                 boring_sys::BIO_new(bio_method()).unwrap_or_else(|| bun_core::out_of_memory());
             drop(ctx);
 
             let flags = Flags::default();
-            flags.set_is_client(is_client);
+            flags.set_is_client(role == TlsRole::Client);
 
             let inner = AliasableBox::new(Inner {
                 owned_ssl: Cell::new(Some(owned_ssl)),
@@ -738,8 +802,8 @@ pub mod ssl_wrapper {
                         chunk.len() as c_int,
                     )
                 };
-                if written > 0 {
-                    total += usize::try_from(written).expect("int cast");
+                if let Ok(written @ 1..) = usize::try_from(written) {
+                    total += written;
                     continue;
                 }
                 // SAFETY: ssl is still valid.
@@ -790,10 +854,8 @@ pub mod ssl_wrapper {
                 HandshakeOutcome::InlineRejected | HandshakeOutcome::HandshakeError(None) => {
                     (false, self.verify_error())
                 }
-                // The callback below copies `reason` before this borrow ends.
                 HandshakeOutcome::HandshakeError(Some(reason)) => {
-                    // SAFETY: `reason` is NUL-terminated and outlives the report.
-                    (false, unsafe { us_ssl_protocol_error(reason.as_ptr()) })
+                    (false, us_ssl_protocol_error(reason.into()))
                 }
                 // node:tls reads a failure with no error after end() as its own close.
                 HandshakeOutcome::Aborted => (false, us_bun_verify_error_t::default()),
@@ -829,7 +891,7 @@ pub mod ssl_wrapper {
         }
 
         /// The SSL's X509 verdict. Shutdown state does not change it.
-        fn verify_error(&self) -> us_bun_verify_error_t {
+        fn verify_error(&self) -> us_bun_verify_error_t<'static> {
             match self.ssl_ref() {
                 Some(ssl) => us_ssl_socket_verify_error_from_ssl(ssl),
                 None => us_bun_verify_error_t::default(),

@@ -6,10 +6,7 @@ use bun_install::package_manager::security_scanner;
 pub(crate) struct ScanCommand;
 
 impl ScanCommand {
-    pub(crate) fn exec_with_manager(
-        manager: &mut PackageManager,
-        original_cwd: &[u8],
-    ) -> crate::Result<()> {
+    pub(crate) fn exec_with_manager(manager: &mut PackageManager, original_cwd: &[u8]) {
         if manager.options.security_scanner.is_none() {
             bun_core::pretty_errorln!("<r><red>error<r>: no security scanner configured");
             bun_core::pretty!(

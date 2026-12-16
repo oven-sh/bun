@@ -725,6 +725,18 @@ var Reflect2;
 `;
 
 describe("bundler", () => {
+  itBundled("decorator_metadata/KeyOfDecoratedFieldNamesItsClass", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (_, key) => console.log(key);
+        class A { static KEY = String("q"); @dec static [A.KEY] = 1; @dec [A.KEY] = 2; }
+        console.log(A.q, new A().q);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "q\nq\n1 2" },
+  });
+
   itBundled("decorator_metadata/TypeSerialization", {
     files: {
       "/entry.ts": /* ts */ `
@@ -1247,6 +1259,37 @@ describe("bundler", () => {
       "/foo.js": /* js */ `
             const f = () => "Foo";
             module.exports[f()] = class Foo {};
+        `,
+      "/tsconfig.json": /* json */ `
+            {
+                "compilerOptions": {
+                    "experimentalDecorators": true,
+                    "emitDecoratorMetadata": true,
+                }
+            }
+        `,
+    },
+    run: {
+      stdout: "true\n",
+    },
+  });
+
+  itBundled("decorator_metadata/ExportOfMergedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+            function d1() {}
+
+            namespace N {
+                export class A {}
+            }
+            namespace N {
+                export class B {
+                    @d1 a: A;
+                }
+                export const a = new A();
+            }
+
+            console.log(N.a instanceof N.A);
         `,
       "/tsconfig.json": /* json */ `
             {

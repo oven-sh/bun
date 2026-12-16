@@ -418,7 +418,6 @@ const rustSharedTypes: Record<string, string> = {
   "JSC::Exception": "crate::Exception",
   "JSC::JSInternalPromise": "crate::JSInternalPromise",
   "WTF::StringImpl": "core::ffi::c_void",
-  "WebCore::DOMURL": "crate::DOMURL",
   // HTTPServerAgent / inspector types only show up in `nothrow` exports;
   // emit as opaque so the raw extern still type-checks.
   "Inspector::InspectorHTTPServerAgent": "core::ffi::c_void",
@@ -543,7 +542,6 @@ const rustOpaqueHandles = new Set([
   "JSC::Exception",
   "JSC::CallFrame",
   "JSC::CustomGetterSetter",
-  "WebCore::DOMURL",
 ]);
 
 function opaqueHandleRustType(t: CppType): string | null {
@@ -696,14 +694,6 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
     `    if ${errCond} { Err(crate::top_exception_scope::thrown(${gname})) } else { Ok(${okExpr}) }`,
     `}`,
   );
-}
-
-function closest(node: SyntaxNode | null, type: string): SyntaxNode | null {
-  while (node) {
-    if (node.name === type) return node;
-    node = node.parent;
-  }
-  return null;
 }
 
 type CppParser = typeof cppParser;

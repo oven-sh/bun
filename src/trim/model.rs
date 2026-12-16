@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use bun_exe_format::cut_model::Uncut;
+use bun_exe_format::cut_model::{Contents, Uncut};
 use bun_exe_format::image::{AddressRange, ExecutableFormat};
 use bun_options_types::trim::TrimRequest;
 use bun_removable_features::{Feature, FeatureSet, Removal, RuntimeRequirement, TrimFeature};
@@ -85,6 +85,8 @@ pub struct UsedFeatures {
     /// The program's code names `Bun.build` and may ask it for more than a bundle: by `check`, `dts`, `compile`, `plugins` or a `target` that starts with "bun-". `Bun.serve` brings the bundler too, for its `app`, and only bundles with it.
     pub names_bun_build: bool,
     pub can_reach_test_runner: bool,
+    /// The built-ins whose functions the program can come to, ascending.
+    pub builtin_functions: Vec<u32>,
 }
 
 impl UsedFeatures {
@@ -99,6 +101,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: false,
             can_reach_test_runner: true,
+            builtin_functions: Vec::new(),
         }
     }
 
@@ -116,6 +119,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: features.contains(&Feature::Bundler),
             can_reach_test_runner: features.contains(&Feature::Test),
+            builtin_functions: Vec::new(),
         }
     }
 
@@ -284,6 +288,33 @@ pub struct TrimTable {
     pub icu_languages: Vec<IcuLanguage>,
     pub module_texts: Vec<ModuleText>,
     pub entry_point_needs: Vec<EntryPointNeeds>,
+    pub functions: FunctionGroups,
+}
+
+/// Functions in property tables. A group stays in a program that can come to one of its built-ins.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct FunctionGroups {
+    pub builtins: Vec<Vec<u32>>,
+    /// The groups in each of `TrimTable::sets`, beside its features.
+    pub in_sets: Vec<Vec<u16>>,
+}
+
+impl TrimTable {
+    pub(crate) fn removed_sets(&self, removed: &FeatureSet, used: &UsedFeatures) -> Vec<bool> {
+        let is_unused = |builtin: &u32| used.builtin_functions.binary_search(builtin).is_err();
+        let are_functions_removed = removed.contains(Feature::BuiltinFunctions);
+        let removed_groups: Vec<bool> = (self.functions.builtins.iter())
+            .map(|builtins| are_functions_removed && builtins.iter().all(is_unused))
+            .collect();
+        let groups_of =
+            |set: usize| (self.functions.in_sets.get(set)).map_or(&[][..], Vec::as_slice);
+        (self.sets.iter().enumerate())
+            .map(|(index, set)| {
+                let mut groups = groups_of(index).iter();
+                set.is_subset_of(removed) && groups.all(|&group| removed_groups[usize::from(group)])
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -295,7 +326,7 @@ pub(crate) enum WantedLocaleGroups {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PlannedRange {
     pub(crate) range: AddressRange,
-    pub(crate) is_code: bool,
+    pub(crate) contents: Contents,
     pub(crate) can_be_cut: bool,
     pub(crate) can_be_filled: bool,
     pub(crate) named_feature: Feature,
@@ -309,10 +340,22 @@ pub(crate) struct RefusedEntryPoint {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct RemovedIcuItems {
+    pub(crate) items: Range<u32>,
+    pub(crate) reason: IcuRemovalReason,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum IcuRemovalReason {
+    UnwantedLanguage,
+    UnusedFeature(Feature),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PlannedIcuPackage {
     pub(crate) range: AddressRange,
-    pub(crate) removed_items: Vec<Range<u32>>,
-    pub(crate) tombstoned_items: Vec<Range<u32>>,
+    /// Ascending and disjoint.
+    pub(crate) removed_items: Vec<RemovedIcuItems>,
 }
 
 #[derive(Clone, Debug)]

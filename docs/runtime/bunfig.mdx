@@ -100,6 +100,8 @@ Bun supports the following loaders:
 - `ts`
 - `tsx`
 - `css`
+- `local-css`
+- `global-css`
 - `file`
 - `json`
 - `toml`
@@ -107,6 +109,9 @@ Bun supports the following loaders:
 - `napi`
 - `base64`
 - `dataurl`
+- `binary`
+- `empty`
+- `copy`
 - `text`
 
 ### `telemetry`
@@ -669,6 +674,7 @@ Every flag that makes sense as a default is also a key, in camelCase: `--max-war
 | `maxWarnings`                   | number                                | `--max-warnings`                                    |
 | `denyWarnings`                  | boolean                               | `--deny-warnings`                                   |
 | `quiet`                         | boolean                               | `--quiet`                                           |
+| `verbose`                       | boolean                               | `--verbose`                                         |
 | `silent`                        | boolean                               | `--silent`                                          |
 | `format`                        | name                                  | `-f`, `--format`                                    |
 | `all`                           | boolean                               | `--all`                                             |

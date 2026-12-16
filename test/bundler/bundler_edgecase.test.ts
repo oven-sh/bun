@@ -157,6 +157,33 @@ describe("bundler", () => {
     capture: ["`?`", "hello`\\?`"],
     target: "bun",
   });
+  itBundled("edgecase/NamespaceOfExportStarFromExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as paths from './paths';
+        console.log(typeof paths.join, Object.keys(paths).includes("resolve"));
+      `,
+      "/paths.js": /* js */ `export * from "node:path";`,
+    },
+    target: "node",
+    run: { stdout: "function true" },
+  });
+  itBundled("edgecase/EachExportStarFromExternalIsPrintedOnce", {
+    files: {
+      "/entry.js": /* js */ `export * from "own"; export * from "./inner"; export * from "react-dom";`,
+      "/inner.js": /* js */ `export * from "inner";`,
+      "/node_modules/react-dom/package.json": `{ "name": "react-dom", "version": "19.0.0" }`,
+      "/node_modules/react-dom/index.js": /* js */ `console.log("side"); module.exports = require("required");`,
+    },
+    external: ["own", "inner", "required"],
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/export \* from .*/g)).toEqual([
+        `export * from "own";`,
+        `export * from "inner";`,
+      ]);
+    },
+  });
   // https://github.com/oven-sh/bun/issues/2699
   itBundled("edgecase/ImportNamedFromExportStarCJS", {
     files: {
@@ -219,10 +246,8 @@ describe("bundler", () => {
     },
   });
   itBundled("edgecase/NodeEnvOptionalChaining", {
-    // Matching `process?.env?.NODE_ENV` against the `process.env.NODE_ENV`
-    // define would also match `Symbol?.for` etc. as side-effect-free; esbuild
-    // bails on optional-chain links for the same reason.
-    todo: true,
+    // Without a define, these forms read the environment at run time.
+    define: { "process.env.NODE_ENV": '"development"' },
     files: {
       "/entry.js": /* js */ `
         capture(process?.env?.NODE_ENV);
@@ -318,11 +343,11 @@ describe("bundler", () => {
       ".h": "tsx",
       // ".i": "wasm",
       // ".j": "napi",
-      // ".k": "base64",
-      // ".l": "dataurl",
-      // ".m": "binary",
-      // ".n": "empty",
-      // ".o": "copy",
+      ".k": "base64",
+      ".l": "dataurl",
+      ".m": "binary",
+      ".n": "empty",
+      ".o": "copy",
     },
   });
   itBundled("edgecase/InvalidLoaderSegfault", {
@@ -338,8 +363,22 @@ describe("bundler", () => {
       "<bun>": ['invalid loader "wtf", expected one of:'],
     },
   });
+  for (const minifyWhitespace of [false, true]) {
+    itBundled(`edgecase/PureCommentAtExpressionStart${minifyWhitespace ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const object = () => /* @__PURE__ */ ({ a: 1 }).valueOf();
+          export default /* @__PURE__ */ (class { static a() {} }).a();
+          console.log(object().a, 6 / /* @__PURE__ */ Number("2"));
+        `,
+      },
+      bundling: false,
+      minifyWhitespace,
+      emitDCEAnnotations: true,
+      run: { stdout: "1 3" },
+    });
+  }
   itBundled("edgecase/ScriptTagEscape", {
-    todo: true, // string printer needs to escape "</script" (and "<!--") in emitted literals; touches the hot-path SIMD escaper
     files: {
       "/entry.js": /* js */ `
         console.log('<script></script>');
@@ -358,6 +397,12 @@ describe("bundler", () => {
         throw error;
       }
     },
+  });
+  itBundled("edgecase/ScriptTagInTaggedTemplateNeedsNoHelper", {
+    files: {
+      "/entry.js": "const page = () => String.raw`<script></script>`; console.log((0, eval)(page.toString())());",
+    },
+    run: { stdout: "<script></script>" },
   });
   itBundled("edgecase/JSONDefaultImport", {
     files: {
@@ -1349,7 +1394,7 @@ describe("bundler", () => {
     snapshotSourceMap: {
       "entry.js.map": {
         files: ["../node_modules/react/index.js", "../entry.js"],
-        mappingsExactMatch: "inBACA,WAAW,IAAQ,EAAE,ICDrB,aACA,QAAQ,IAAI,CAAK",
+        mappingsExactMatch: "inBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
       },
     },
   });
@@ -1525,6 +1570,18 @@ describe("bundler", () => {
       `,
     },
   });
+  itBundled("edgecase/ProtoShorthandRenamed", {
+    files: {
+      "/entry.js": /* js */ `
+        import json, { __proto__ } from "./data.json";
+        const both = __proto__ => [{ __proto__ }, { __proto__: __proto__ }];
+        console.log(JSON.stringify([json, both(__proto__)]));
+      `,
+      "/data.json": `{ "__proto__": { "a": 1 } }`,
+    },
+    minifyIdentifiers: true,
+    run: { stdout: `[{"__proto__":{"a":1}},[{"__proto__":{"a":1}},{}]]` },
+  });
   itBundled("edgecase/ProtoNullProtoInlining", {
     files: {
       "/entry.ts": `
@@ -1647,7 +1704,7 @@ describe("bundler", () => {
       "-1 / 0 /* e */",
       "1 / 0 /* f */",
       // should probably fix this
-      "-179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 /* g */",
+      "-1.7976931348623157e308 /* g */",
     ],
   });
   for (const minify of [false, true]) {
@@ -2200,6 +2257,160 @@ describe("bundler", () => {
       stdout: `{"default":{"hello":"world"}}`,
     },
   });
+  for (const minifyIdentifiers of [false, true]) {
+    itBundled(`edgecase/DuplicateParametersInStrictOutput${minifyIdentifiers ? "Minified" : ""}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          function f(a, a, a) { var a; let a2 = 4; return [a, a2, arguments[0], f.length] }
+          console.log(f(1, 2, 3).join());
+        `,
+      },
+      minifyIdentifiers,
+      outfile: "/out.mjs",
+      run: { stdout: "3,4,1,3" },
+    });
+  }
+  itBundled("edgecase/AssignmentThatThrowsWithoutBundling", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { EOL } from "node:os";
+        function inlined() { const a = 1; try { a = 2 } catch (e) { return e.name + a } }
+        function usedOnce() { const b = Date.now(); b++ }
+        function imported() { EOL = "" }
+        for (const f of [inlined, usedOnce, imported]) try { console.log(f()) } catch (e) { console.log(e.name) }
+      `,
+    },
+    bundling: false,
+    minifySyntax: true,
+    bundleWarnings: {
+      "/entry.mjs": [
+        'This assignment will throw because "a" is a constant',
+        'This assignment will throw because "b" is a constant',
+        'This assignment will throw because "EOL" is an import',
+      ],
+    },
+    run: [
+      { stdout: "TypeError1\nTypeError\nTypeError" },
+      { file: "/entry.mjs", stdout: "TypeError1\nTypeError\nTypeError", stderr: "" },
+    ],
+  });
+  itBundled("edgecase/HTMLCommentInMJS", {
+    files: { "/entry.mjs": `let a = 0, b = 1; a = a <!--b; console.log(a)` },
+    bundleErrors: { "/entry.mjs": ["Legacy HTML single-line comments are not allowed in ECMAScript modules"] },
+  });
+  itBundled("edgecase/WeirdCodeWarnings", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import "./comment.cjs";
+        import "pkg";
+        console.log(1 + 2 as number * 3, (1 + 2) as number * 3, 1 * 2 as number + 3, 2 ** 2 as number ** 3);
+      `,
+      "/comment.cjs": `<!-- a\nfunction f() { return\n1 }`,
+      "/node_modules/pkg/index.js": `<!-- a\nfunction f() { return\n1 }`,
+    },
+    bundleWarnings: {
+      "/entry.ts": [
+        'Operator "*" should not directly follow a TypeScript type cast after the "+" operator',
+        'Operator "**" should not directly follow a TypeScript type cast after the "**" operator',
+      ],
+      "/comment.cjs": [
+        'Treating "<!--" as the start of a legacy HTML single-line comment',
+        "The following expression is not returned because of an automatically-inserted semicolon",
+      ],
+    },
+    run: { stdout: "9 9 5 64" },
+  });
+  for (const minifySyntax of [false, true]) {
+    itBundled(`edgecase/AssignmentTargetIsNotFolded${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { E } from "./enum";
+          E.A = 4, E["B"]++, [E.C] = [5], delete E.D;
+          import.meta.hot = 6;
+          import.meta.hot.data ??= {};
+          globalThis.never = () => [import.meta.main = 0, "".length++];
+          console.log(JSON.stringify(E, ["A", "B", "C", "D"]), Reflect.get(import.meta, "hot"));
+        `,
+        "/enum.ts": `export enum E { A, B, C, D }`,
+      },
+      target: "node",
+      minifySyntax,
+      run: { stdout: `{"A":4,"B":2,"C":5} 6` },
+    });
+  }
+  describe("functions in blocks", () => {
+    const cases = [
+      ["if (Date) { function f() { return 1 } } return f()", 1],
+      ["if (Date) function f() { return 1 } return f()", 1],
+      ["if (false) { function f() {} } return typeof f", "undefined"],
+      ["{ function f() { return f } f = 1 } return f()", 1],
+      ["var f = 0; { function f() { return 1 } } return f()", 1],
+      ["return f(); a: b: function f() { return 1 }", 1],
+      ["switch (+!Date) { case 0: return f(); case 1: function f() { return 1 } }", 1],
+      ["switch (0) { case 0: return f(); case 1: function f() { return 1 } }", 1],
+      ["switch (+!Date) { case 0: function f() { return 1 } } return f()", 1],
+      [
+        "'use strict'; let r; switch (+!Date) { case 1: function f() { return 1 } case 0: r = f() } return r + f",
+        "1outer",
+      ],
+      ["try { throw 2 } catch (f) { { function f() { return 1 } } var r = f } return r + f()", 3],
+      ["{ const f = 0; { { function f() {} } } } return f", "outer"],
+      ["{ const f = 0; switch (+!Date) { case 0: function f() {} } } return f", "outer"],
+      [
+        "{ let f = +!Date; switch (f) { case 0: var r = f(); case 1: function f() { return 1 } } } return r + f",
+        "1outer",
+      ],
+      ["if (false) { let f; switch (+!Date) { case 0: function f() {} } } return f", "outer"],
+      ["return (function (f) { { function f() {} } return f })(1)", 1],
+      ["return class { static m() { { function f() {} } return f } }.m()", "outer"],
+      ["'use strict'; { function f() {} } return f", "outer"],
+    ];
+    const source = `var f = "outer";\n` + cases.map(([body]) => `console.log((function () { ${body} })());`).join("\n");
+    const stdout = cases.map(([, value]) => value).join("\n");
+    for (const format of ["esm", "cjs"] as const) {
+      for (const minify of [false, true]) {
+        itBundled(`edgecase/BlockLevelFunctions/${format}${minify ? "+minify" : ""}`, {
+          files: { "/entry.cjs": source },
+          format,
+          minifySyntax: minify,
+          minifyIdentifiers: minify,
+          run: { stdout },
+        });
+      }
+    }
+    itBundled("edgecase/BlockLevelFunctions/unbundled", {
+      files: { "/entry.cjs": source },
+      bundling: false,
+      outfile: "/out.cjs",
+      run: [{ stdout }, { file: "/entry.cjs", stdout }],
+    });
+    itBundled("edgecase/BlockLevelFunctions/UnbundledTypeScript", {
+      files: {
+        "/entry.ts": /* ts */ `
+          function f() { return 1 }
+          function inBlock() { if (Date) { function f() { return 2 } } return f() }
+          function inCase() { switch (+!Date) { case 0: function f() { return 2 } } return f() }
+          console.log(inBlock(), inCase());
+          export = f;
+        `,
+      },
+      bundling: false,
+      outfile: "/out.cjs",
+      run: [{ stdout: "1 1" }, { file: "/entry.ts", stdout: "1 1" }],
+    });
+    itBundled("edgecase/BlockLevelFunctions/ModuleInSloppyOutput", {
+      files: {
+        "/entry.js": /* js */ `
+          switch (+!Date) { case 0: console.log(parseInt()); case 1: function parseInt() { return 1 } }
+          console.log(parseInt("2"));
+          export {};
+        `,
+      },
+      format: "cjs",
+      outfile: "/out.cjs",
+      run: { stdout: "1\n2" },
+    });
+  });
   itBundled("edgecase/EsmWrapperClassHoisting", {
     files: {
       "/entry.ts": `
@@ -2615,6 +2826,79 @@ describe("bundler", () => {
     },
   });
 
+  const loweredUsingModules = {
+    DefaultClass: `export default class A { static v = res.v } export const get = () => A.v;`,
+    DefaultAnonymousClass: `export default class { static v = res.v } export const get = () => 7;`,
+    DefaultFunction: `f.v = res.v; export default function f() { return f.v } export { f as get };`,
+    DefaultExpression: `export default res; export function get() { return res.v }`,
+    LocalClass: `class A { static v = 7 } export function get() { return A.v } export { A as default };`,
+    ExportedSubclass: `class A {} export class B extends A { static v = res.v } export default B; export let get = () => B.v;`,
+    Destructuring: `export const { a: [get], ...rest } = { a: [() => 7], v: 7 }; export { rest as default };`,
+    DestructuredRequire: `const { v } = require("./seven.js"); export default { v }; export function get() { return v }`,
+    Enum: `enum E { v = 7 } namespace N { export const v = 7 } export default E; export function get() { return N.v }`,
+    CommonJS: `exports.v = res.v; exports.get = () => res.v;`,
+  };
+  for (const minifySyntax of [false, true]) {
+    for (const lazy of [false, true]) {
+      const names = Object.keys(loweredUsingModules);
+      itBundled(`edgecase/UsingLoweredDeclarations${lazy ? "Lazy" : ""}${minifySyntax ? "Minified" : ""}`, {
+        files: {
+          "/entry.js": names
+            .map(n => (lazy ? `const ${n} = await import("./${n}.ts");` : `import * as ${n} from "./${n}.ts";`))
+            .concat(names.map(n => `console.log("${n}", ${n}.default.v, ${n}.get());`))
+            .join("\n"),
+          "/seven.js": `export const v = Number("7");`,
+          ...Object.fromEntries(
+            Object.entries(loweredUsingModules).map(([name, code]) => [
+              `/${name}.ts`,
+              `using res = { v: 7, [Symbol.dispose]() { console.log("dispose") } };\n${code}`,
+            ]),
+          ),
+        },
+        minifySyntax,
+        run: { stdout: [...names.map(() => "dispose"), ...names.map(n => `${n} 7 7`)].join("\n") },
+      });
+    }
+  }
+  itBundled("edgecase/UsingNullExportDefault", {
+    files: {
+      "/entry.js": `import value from "./module.js"; console.log(value);`,
+      "/module.js": `using x = null; export default 123;`,
+    },
+    minifySyntax: true,
+    run: { stdout: "123" },
+  });
+  itBundled("edgecase/UsingErrorIsNotThrownAgainInLoop", {
+    files: {
+      "/entry.js": `
+        for (const fails of [true, false]) {
+          try {
+            using x = { [Symbol.dispose]() {} };
+            if (fails) throw "error";
+          } catch (e) {
+            console.log(e, fails);
+          }
+        }
+      `,
+    },
+    run: { stdout: "error true" },
+  });
+  itBundled("edgecase/AwaitUsingSyncDisposeFallback", {
+    files: {
+      "/entry.js": `
+        {
+          await using x = { [Symbol.asyncDispose]: null, [Symbol.dispose]: () => ({ then: () => console.log("then") }) };
+        }
+        try {
+          await using x = { error: "catch", [Symbol.dispose]() { throw this.error } };
+          Promise.resolve().then(() => console.log("interleave"));
+        } catch (e) {
+          console.log(e);
+        }
+      `,
+    },
+    run: { stdout: "interleave\ncatch" },
+  });
   itBundled("edgecase/UsingExportDefaultThrows", {
     files: {
       "/entry.ts": `
@@ -2664,6 +2948,26 @@ describe("bundler", () => {
     },
   });
 
+  for (const minifyIdentifiers of [false, true]) {
+    itBundled(`edgecase/UsingInWrapperIsVisibleOutside${minifyIdentifiers ? "Minify" : ""}`, {
+      files: {
+        "/entry.ts": `
+          const ns = await import("./lazy.ts");
+          console.log(ns.f(), ns.b.name);
+        `,
+        "/lazy.ts": `
+          const resource = name => ({ name, [Symbol.dispose]: () => console.log("dispose", name) });
+          using a = resource("a"), b = resource("b");
+          await using c = resource("c");
+          export function f() { return a.name + c.name; }
+          export { b };
+        `,
+      },
+      target: "bun",
+      minifyIdentifiers,
+      run: { stdout: "dispose c\ndispose b\ndispose a\nac b" },
+    });
+  }
   // `--target=bun` does not lower `using`, and the declaration stays inside
   // the `__esm` wrapper. A module whose other statements all hoist still
   // needs that wrapper, even when the initializer could move out of it.
@@ -4261,6 +4565,41 @@ describe("bundler", () => {
     },
   });
 
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/CommonJSEntryPointRunsInIIFE${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log("entry", require("./dep.js").x);
+          module.exports = { y: 1 };
+        `,
+        "/dep.js": `exports.x = 1; console.log("dep");`,
+      },
+      format: "iife",
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      run: { stdout: "dep\nentry 1" },
+    });
+  }
+  itBundled("edgecase/RequiredESMEntryPointRunsInIIFE", {
+    files: {
+      "/a.js": /* js */ `
+        export const x = 1;
+        console.log("a");
+      `,
+      "/b.js": /* js */ `
+        const { x } = require("./a.js");
+        console.log("b", x);
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    format: "iife",
+    run: [
+      { file: "/out/a.js", stdout: "a" },
+      { file: "/out/b.js", stdout: "a\nb 1" },
+    ],
+  });
+
   // Without code splitting, each entry point gets its own output file, even when
   // entry points import each other. Each file runs its modules in the order that
   // its own entry point imports them, so it prints what the unbundled entry prints.
@@ -4518,6 +4857,183 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "true 1 true later" },
     });
   }
+
+  // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+  const addWasm = Buffer.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02,
+    0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20,
+    0x01, 0x6a, 0x0b,
+  ]);
+  const phaseImports = [
+    ["SourcePhaseImportStatement", `import source mod from "./add.wasm"; console.log(mod);`, "source phase imports"],
+    ["SourcePhaseImportCall", `import.source("./add.wasm").then(console.log);`, "source phase imports"],
+    ["DeferredImportCall", `import.defer("./dep.js").then(console.log);`, "deferred imports"],
+  ] as const;
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    const reason = format === "esm" ? "unless they are external" : `with the "${format}" output format`;
+    for (const [name, code, what] of phaseImports) {
+      if (format === "esm" && what === "source phase imports") continue;
+      itBundled(`edgecase/${name}IsNotBundled+${format}`, {
+        files: {
+          "/entry.js": code,
+          "/add.wasm": addWasm,
+          "/dep.js": `export const value = 1;`,
+        },
+        format,
+        bundleErrors: {
+          "/entry.js": [`Bundling ${what} is not supported ${reason}`],
+        },
+      });
+    }
+  }
+  // Only an ES module can keep the import.
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/SourcePhaseImportExternal+${format}`, {
+      files: {
+        "/entry.js": `import source mod from "./add.wasm"; console.log(mod);`,
+        "/add.wasm": addWasm,
+      },
+      format,
+      external: ["./add.wasm"],
+      bundleErrors: {
+        "/entry.js": [`Bundling source phase imports is not supported with the "${format}" output format`],
+      },
+    });
+    // The rule reads the import record, so it is the same for a call of a string.
+    itBundled(`edgecase/PhaseImportCallExternal+${format}`, {
+      files: {
+        "/entry.js": `import.source("./add.wasm").then(console.log);\nimport.defer("./dep.js").then(console.log);`,
+        "/add.wasm": addWasm,
+        "/dep.js": `export const value = 1;`,
+      },
+      format,
+      external: ["./add.wasm", "./dep.js"],
+      bundleErrors: {
+        "/entry.js": [
+          `Bundling source phase imports is not supported with the "${format}" output format`,
+          `Bundling deferred imports is not supported with the "${format}" output format`,
+        ],
+      },
+    });
+  }
+  // A call whose specifier is not a string at build time has no import record. Only ESM for a browser lowers `import.source()`.
+  const computedPhaseImports = {
+    "/entry.js": /* js */ `
+      const wasm = "./add.wasm";
+      const dep = "./dep.js";
+      import.source(wasm)
+        .then(mod => {
+          console.log(new WebAssembly.Instance(mod).exports.add(1, 2));
+          return import.defer(dep);
+        })
+        .then(ns => console.log(Object.prototype.toString.call(ns), ns.value));
+    `,
+    "/add.wasm": addWasm,
+    "/dep.js": `export const value = 1;`,
+  };
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`edgecase/ComputedPhaseImportCallIsKept+${format}`, {
+      files: computedPhaseImports,
+      format,
+      target: format === "esm" ? "bun" : "browser",
+      bundleWarnings:
+        format === "esm"
+          ? undefined
+          : {
+              "/entry.js": [
+                'import.source() stays as written unless the output format is "esm", and a browser may not parse it',
+              ],
+            },
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toContain("import.source(wasm)");
+        api.expectFile("/out.js").toContain("import.defer(dep)");
+      },
+      run: { stdout: "3\n[object Deferred Module] 1" },
+    });
+  }
+  // With `minifySyntax` a constant specifier becomes a literal, so the same calls get an import record.
+  itBundled("edgecase/PhaseImportCallOfConstantSpecifierMinifySyntax", {
+    files: computedPhaseImports,
+    minifySyntax: true,
+    bundleErrors: {
+      "/entry.js": ["Bundling deferred imports is not supported unless they are external"],
+    },
+  });
+  // The "browser" map of package.json turns the file off. The statement would print as an empty object.
+  itBundled("edgecase/SourcePhaseImportOfFileTurnedOffByBrowserMap", {
+    files: {
+      "/entry.js": `import source mod from "./add.wasm"; console.log(mod);`,
+      "/add.wasm": addWasm,
+      "/package.json": `{ "name": "app", "browser": { "./add.wasm": false } }`,
+    },
+    target: "browser",
+    bundleErrors: {
+      "/entry.js": ['Cannot import the source of "./add.wasm" because it does not load as a WebAssembly file'],
+    },
+  });
+  itBundled("edgecase/SourcePhaseImportExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import source mod from "./add.wasm";
+        const dynamic = await import.source("./add.wasm");
+        console.log(dynamic === mod);
+      `,
+      "/add.wasm": addWasm,
+    },
+    backend: "cli",
+    format: "esm",
+    external: ["./add.wasm"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`import source mod from "./add.wasm";`);
+      api.expectFile("/out.js").toContain(`await import.source("./add.wasm")`);
+    },
+  });
+  itBundled("edgecase/SourcePhaseImportPackagesExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import source mod from "pkg/add.wasm";
+        const dynamic = await import.source("pkg/add.wasm");
+        console.log(dynamic === mod);
+      `,
+    },
+    backend: "cli",
+    format: "esm",
+    packages: "external",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`import source mod from "pkg/add.wasm";`);
+      api.expectFile("/out.js").toContain(`await import.source("pkg/add.wasm")`);
+    },
+  });
+  itBundled("edgecase/DeferredImportCallExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        const ns = await import.defer("./dep.js");
+        console.log(ns.value);
+      `,
+      "/dep.js": `export const value = 1;`,
+    },
+    backend: "cli",
+    format: "esm",
+    external: ["./dep.js"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`await import.defer("./dep.js")`);
+    },
+  });
+  // Existing behaviour: the statement form of a deferred import is bundled, and the module runs first.
+  itBundled("edgecase/ImportDeferStatementIsStillBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        import defer * as ns from "./dep.js";
+        console.log("before");
+        console.log(ns.value);
+      `,
+      "/dep.js": /* js */ `
+        console.log("dep evaluated");
+        export const value = 1;
+      `,
+    },
+    run: { stdout: "dep evaluated\nbefore\n1" },
+  });
 });
 
 for (const backend of ["api", "cli"] as const) {

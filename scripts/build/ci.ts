@@ -179,7 +179,7 @@ const TIMINGS_META_DATA = "timings:";
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Base triplet (bun-os-arch[-musl][-hardened][-baseline]). Variant suffix (-profile,
+ * Base triplet (bun-os-arch[-musl][-hardened[-malloc]][-baseline]). Variant suffix (-profile,
  * -asan) is added by the caller. Matches ci.ts getTargetTriplet() and
  * cmake's bunTriplet — any drift breaks test-step downloads.
  */
@@ -189,6 +189,7 @@ export function computeBunTriplet(cfg: Config): string {
   if (cfg.abi === "android") t += "-android";
   // The release fetches its files by name, and CI builds a hardened Bun beside the one that ships.
   if (cfg.hardened) t += "-hardened";
+  if (cfg.hardenedMalloc) t += "-malloc";
   // No `-baseline` suffix: x64 is always baseline and the historical
   // `-baseline` names are published as release-side aliases.
   return t;

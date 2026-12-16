@@ -37,6 +37,7 @@ pub struct Request<'a> {
     pub(super) content_length: Option<u64>,
     pub(super) has_transfer_encoding: bool,
     pub(super) ends_connection: bool,
+    pub(super) asks_to_close: bool,
 }
 
 pub(super) enum Stop {
@@ -123,6 +124,7 @@ impl<'a> Request<'a> {
             content_length: None,
             has_transfer_encoding: false,
             ends_connection: false,
+            asks_to_close: false,
         };
         Ok((request, bytes.len() - rest.len()))
     }
@@ -152,7 +154,7 @@ impl<'a> Request<'a> {
     }
 
     pub fn is_http_1_0(&self) -> bool {
-        self.line.is_http_1_0
+        self.line.version == Version::Http10
     }
 
     pub(super) fn is_connect(&self) -> bool {
@@ -179,13 +181,14 @@ impl<'a> Request<'a> {
         self.ends_connection
     }
 
-    #[inline]
-    pub fn fields(&self) -> impl ExactSizeIterator<Item = Field<'a>> + use<'a> {
-        self.fields.iter().map(Cell::get)
+    /// Whether `Connection` holds `close`. For node:http, `Proxy-Connection` counts too.
+    pub fn asks_to_close(&self) -> bool {
+        self.asks_to_close
     }
 
-    pub fn field_at(&self, index: usize) -> Option<Field<'a>> {
-        self.fields.get(index).map(Cell::get)
+    #[inline]
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = Field<'a>> + Clone + use<'a> {
+        self.fields.iter().map(Cell::get)
     }
 
     #[inline]
@@ -247,10 +250,16 @@ impl<'a> Request<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Http10,
+    Http11,
+}
+
 struct RequestLine<'a> {
     method: &'a [u8],
     target: &'a [u8],
-    is_http_1_0: bool,
+    version: Version,
     is_connect: bool,
 }
 
@@ -295,9 +304,9 @@ impl<'a> RequestLine<'a> {
 
         const HTTP_1_1: &[u8; 11] = b" HTTP/1.1\r\n";
         const HTTP_1_0: &[u8; 11] = b" HTTP/1.0\r\n";
-        let (is_http_1_0, rest) = match rest.split_first_chunk() {
-            Some((HTTP_1_1, rest @ [_, ..])) => (false, rest),
-            Some((HTTP_1_0, rest @ [_, ..])) => (true, rest),
+        let (version, rest) = match rest.split_first_chunk() {
+            Some((HTTP_1_1, rest @ [_, ..])) => (Version::Http11, rest),
+            Some((HTTP_1_0, rest @ [_, ..])) => (Version::Http10, rest),
             _ if HTTP_1_1.starts_with(rest) || HTTP_1_0.starts_with(rest) => {
                 return Err(Stop::Short);
             }
@@ -306,7 +315,7 @@ impl<'a> RequestLine<'a> {
         let line = Self {
             method,
             target,
-            is_http_1_0,
+            version,
             is_connect,
         };
         Ok((line, rest))

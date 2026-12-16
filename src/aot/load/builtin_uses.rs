@@ -10,8 +10,8 @@ use bun_sema::util::SharedSort;
 
 use crate::builtins::table::{ModuleFlags, module_data};
 use crate::builtins::{
-    BuiltinNames, ImportTargets, Platforms, ResolveInput, ResolvedBuiltins, RuntimeFunction,
-    RuntimeModule, RuntimeUses, SourceDialect, resolve_file,
+    BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput, ResolvedBuiltins,
+    RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_file,
 };
 use crate::load::react_compiler;
 use crate::load::runtime_modules::{RuntimeModules, find_module_named};
@@ -22,8 +22,7 @@ pub(crate) struct BuiltinUseInput<'a> {
     pub platform: Platforms,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
-    pub holds_language: bool,
-    pub is_text_asked: bool,
+    pub language_members: LanguageMembers,
 }
 
 pub(crate) fn finish_application_file(
@@ -117,8 +116,7 @@ fn resolve_builtins(
         dialect,
         replaced: input.replaced,
         runs_tests: input.runs_tests,
-        holds_language: input.holds_language,
-        is_text_asked: input.is_text_asked,
+        language_members: input.language_members,
     })
 }
 

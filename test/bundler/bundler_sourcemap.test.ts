@@ -232,6 +232,18 @@ test.concurrent.each(["linked", "inline"] as const)("the hash of a stylesheet co
   expect(names[2]).toBe(names[0]);
 });
 
+test.concurrent("a minified wrapper maps to the start of its file", async () => {
+  using dir = tempDir("sourcemap", {
+    "in.js": `use(require("./a.js"), require("./b.js"), require("./c.js"));`,
+    "a.js": `function named() {} module.exports = named;`,
+    "b.js": `second(module);`,
+    "c.js": `third(); export {};`,
+  });
+  await build(dir, "in.js", "--outdir=out", "--minify", "--sourcemap");
+  const { origins } = await load(dir, "out/in.js");
+  expect(await origins(/function\([^)]*\)\{second/, "()=>{third")).toEqual(["../b.js:1:0", "../c.js:1:0"]);
+});
+
 test.concurrent("sourcesContent has every character, at any offset", async () => {
   const characters = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), "é", " ", "😀"];
   const lines = characters.flatMap(it => Array.from({ length: 10 }, (_, i) => `${it.padStart(i)} "${it}\\`));

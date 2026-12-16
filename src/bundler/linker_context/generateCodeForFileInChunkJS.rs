@@ -876,6 +876,15 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             _ => {}
         }
 
+        // On one line, an unmapped wrapper would take the name of the last mapping before it.
+        if c.options.minify_whitespace
+            && c.options.full_source_maps
+            && ast.wrapper_ref.is_valid()
+            && let Some(wrapper) = stmts.outside_wrapper_prefix.last_mut()
+        {
+            wrapper.loc = Loc { start: 0 };
+        }
+
         out_stmts = bun_ast::StoreSlice::new_mut(stmts.outside_wrapper_prefix.as_mut_slice());
     }
 

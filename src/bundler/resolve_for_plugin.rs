@@ -53,9 +53,9 @@ impl BundleV2<'_> {
                 let mut is_busted = false;
                 for dir in [bun_paths::dirname_or_root(&file), &file] {
                     // A plugin can try many paths that do not exist, and a dropped listing is never freed.
-                    let names = hash_of_names_in(dir);
-                    let before = self.dirs_listed_for_plugins.lock().fetch_put(dir, names);
-                    is_busted |= before != Some(names) && resolver.bust_dir_cache(dir);
+                    let hash = hash_of_listing(dir);
+                    let before = self.dirs_listed_for_plugins.lock().fetch_put(dir, hash);
+                    is_busted |= before != Some(hash) && resolver.bust_dir_cache(dir);
                 }
                 if is_busted {
                     result = resolver.resolve_with_framework(&resolve_dir, path, kind);
@@ -80,14 +80,18 @@ impl BundleV2<'_> {
 }
 
 /// Two writes can leave a directory with the same modification time.
-fn hash_of_names_in(dir: &[u8]) -> Option<u64> {
+fn hash_of_listing(dir: &[u8]) -> Option<u64> {
     let dir = bun_sys::open_dir_for_iteration(bun_sys::Fd::cwd(), dir)
         .map(bun_sys::File::from_fd)
         .ok()?;
     let mut entries = bun_sys::iterate_dir(dir.fd());
     let mut hash = 0;
     while let Some(entry) = entries.next().ok()? {
-        hash ^= bun_wyhash::hash(entry.name.slice_u8());
+        let name = entry.name.slice_u8();
+        hash ^= bun_wyhash::hash(name);
+        if name == b"package.json" {
+            hash ^= bun_wyhash::hash(&bun_sys::File::read_from(dir.fd(), name).unwrap_or_default());
+        }
     }
     Some(hash)
 }

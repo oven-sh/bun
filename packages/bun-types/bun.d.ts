@@ -7453,7 +7453,8 @@ declare module "bun" {
      * A `?query` or `#hash` that is not part of the path on disk. Each one makes
      * a module of its own, and stays on the URL of an asset.
      *
-     * The development server, `--aot` and HTML files ignore it.
+     * The development server, `--aot` and HTML files ignore it, and the
+     * `pluginData` that is returned with it.
      */
     suffix?: string;
     /**

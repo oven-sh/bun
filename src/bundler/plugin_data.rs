@@ -37,8 +37,11 @@ impl PluginDataSlots {
         };
         let mut key = key(&answer.namespace, &answer.path);
         if !matches!(resolve.owner, ResolveOwner::Bundle) {
-            let replaced = self.resolved.lock().fetch_put(&key, data);
-            *self.free.lock() = replaced;
+            let unused = match answer.suffix.is_empty() {
+                true => self.resolved.lock().fetch_put(&key, data),
+                false => Some(data),
+            };
+            *self.free.lock() = unused;
             return;
         }
 

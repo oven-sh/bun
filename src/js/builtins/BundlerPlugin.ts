@@ -744,10 +744,19 @@ export function runOnResolvePlugins(
           `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,
         );
       }
-      if (pluginData !== undefined) {
-        this.storePluginData(internalID, pluginData);
-        // A file that was saved together with its importer is not loaded again for this import.
-        if (namespace === "file") this.lastPluginData?.$set(`${isServerSide}:${path}`, pluginData);
+      if (pluginData !== undefined) this.storePluginData(internalID, pluginData);
+      if (
+        (suffix || pluginData !== undefined) &&
+        namespace === "file" &&
+        this.bindings.isForDevServer(this, internalID)
+      ) {
+        const key = `${isServerSide}:${path}`;
+        if (suffix) {
+          (this.filesWithSuffix ??= new Set()).$add(key);
+        } else {
+          // A file that was saved together with its importer is not loaded again for this import.
+          (this.lastPluginData ??= new Map()).$set(key, pluginData);
+        }
       }
     }
     this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
@@ -800,6 +809,7 @@ export function runOnLoadPlugins(
       const last = (this.lastPluginData ??= new Map());
       const key = `${isServerSide}:${path}`;
       if (attributesOfImport) {
+        if (pluginData === undefined && this.filesWithSuffix?.$has(key)) pluginData = last.$get(key);
         last.$set(key, pluginData);
       } else if (pluginData === undefined) {
         // A style sheet that the server imports is loaded again for the browser.

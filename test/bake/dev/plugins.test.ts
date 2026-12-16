@@ -93,6 +93,40 @@ devTest("a file that is saved with its importer gets the new pluginData", {
     await dev.fetch("/").equals("alias-new");
   },
 });
+for (const plainData of [undefined, "plain"]) {
+  devTest(`the pluginData of an import with a suffix does not replace ${plainData}`, {
+    framework: minimalFramework,
+    pluginFile: `
+      const path = require('node:path').join(import.meta.dir, 'file.ts');
+      export default [
+        {
+          name: 'a',
+          setup(build) {
+            build.onResolve({ filter: /^alias$/ }, () => ({ path, pluginData: ${JSON.stringify(plainData)} }));
+            build.onResolve({ filter: /\\?raw$/ }, () => ({ path, suffix: '?raw', pluginData: 'raw' }));
+            build.onLoad({ filter: /file\\.ts$/ }, args => ({ contents: String(args.pluginData), loader: 'text' }));
+          },
+        }
+      ];
+    `,
+    files: {
+      "file.ts": `0`,
+      "other.ts": `export {};`,
+      "routes/index.ts": `
+        import value from 'alias';
+        import '../other';
+        export default () => new Response(value);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(String(plainData));
+      await dev.write("other.ts", `import 'alias?raw';`);
+      await dev.fetch("/").equals(String(plainData));
+      await dev.write("file.ts", "1");
+      await dev.fetch("/").equals(String(plainData));
+    },
+  });
+}
 devTest('both loads of a "use client" module get its attributes and pluginData', {
   framework: minimalFramework,
   pluginFile: `
@@ -220,6 +254,35 @@ devTest("resolve() finds the files that the plugin has just written", {
   },
   async test(dev) {
     await dev.fetch("/").equals(["generated-a", "generated-b"]);
+  },
+});
+devTest("resolve() reads a package.json that the plugin has just rewritten", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^generated$/ }, async ({ kind }) => {
+            const resolve = () => build.resolve('./out', { kind, resolveDir: import.meta.dir });
+            await resolve();
+            require('node:fs').writeFileSync(import.meta.dir + '/out/package.json', '{ "main": "new.js" }');
+            return resolve();
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/package.json": `{ "main": "old.js" }`,
+    "out/new.js": `export default "new";`,
+    "routes/index.ts": `
+      import value from 'generated';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("new");
   },
 });
 devTest("resolve() keeps one listing of a directory, however often it misses", {

@@ -72,7 +72,7 @@ pub struct BundleV2<'a> {
     pub(crate) line_offset_wait_group: WaitGroup,
     pub(crate) quoted_contents_wait_group: WaitGroup,
     pub bun_watcher: Option<std::sync::Arc<bun_watcher::Watcher>>,
-    /// A hash of the names that each had when `build.resolve()` last dropped its cached listing.
+    /// A hash of what each had in it when `build.resolve()` last dropped its cached listing.
     pub(crate) dirs_listed_for_plugins:
         bun_threading::Guarded<bun_collections::StringHashMap<Option<u64>>>,
     pub plugins: Option<NonNull<JSBundlerPlugin>>,
@@ -4854,7 +4854,10 @@ pub mod bv2_impl {
                             primary: path,
                             secondary: None,
                         },
-                        plugin_data: resolve.returned_data,
+                        // Without its suffix this is the plain module, which the data is not for.
+                        plugin_data: resolve
+                            .returned_data
+                            .filter(|_| path.ignored_suffix() == &*result.suffix),
                         primary_side_effects_data: if result.is_side_effect_free {
                             bun_ast::SideEffects::NoSideEffectsPlugin
                         } else {

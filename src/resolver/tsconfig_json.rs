@@ -1,6 +1,7 @@
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
@@ -161,8 +162,8 @@ pub struct TSConfigJSON {
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
-    pub emit_decorator_metadata: bool,
-    pub experimental_decorators: bool,
+    pub emit_decorator_metadata: Option<bool>,
+    pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
     pub(crate) has_compiler_options: bool,
@@ -185,8 +186,8 @@ impl Default for TSConfigJSON {
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
             preserve_imports_not_used_as_values: Some(false),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
+            emit_decorator_metadata: None,
+            experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
         }
@@ -278,6 +279,25 @@ impl TSConfigJSON {
         longest_match
     }
 
+    /// A key other than "*", which is "baseUrl" by another name.
+    pub(crate) fn has_paths_key_for(&self, path: &[u8]) -> bool {
+        self.paths.keys().iter().any(|key| **key == *path)
+            || (self.match_paths_wildcard(path))
+                .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
+    }
+
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
+        }
+    }
+
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
         let mut out = current;
 
@@ -291,6 +311,7 @@ impl TSConfigJSON {
 
         if self.jsx_flags.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
+            out.package_name.clone_from(&self.jsx.package_name);
         }
 
         if self.jsx_flags.contains(JsxField::Runtime) {
@@ -483,12 +504,12 @@ impl TSConfigJSON {
 
             // Parse "emitDecoratorMetadata"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
-                result.emit_decorator_metadata = val;
+                result.emit_decorator_metadata = Some(val);
             }
 
             // Parse "experimentalDecorators"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = experimental_decorators_v {
-                result.experimental_decorators = val;
+                result.experimental_decorators = Some(val);
             }
 
             // Parse "useDefineForClassFields"

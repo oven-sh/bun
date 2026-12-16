@@ -1,5 +1,4 @@
 [bun_aot]
-"field_valid_only_when:src/aot/lower/class.rs" = 1
 "generic_body_not_generic:src/aot/link/beside.rs" = 1
 "reimplemented_helper:src/aot/load/contents/entry_points.rs" = 1
 "reimplemented_helper:src/aot/load/contents/worker_entries.rs" = 1
@@ -22,13 +21,11 @@
 "field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
 
 [bun_bundler]
-"bool_cluster:src/bundler/defines.rs" = 2
 "bool_picks_one_of_two:src/bundler/options.rs" = 1
 "bool_tags_result:src/bundler/ParseTask.rs" = 2
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
-"options_as_enum:src/bundler/bundled_ast.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
@@ -80,7 +77,6 @@
 "generic_body_not_generic:src/io/PipeWriter.rs" = 1
 
 [bun_js_parser]
-"bare_bool_args:src/js_parser/lib.rs" = 1
 "bare_bool_args:src/js_parser/parse/parse_entry.rs" = 1
 "bool_cluster:src/js_parser/p.rs" = 1
 "bool_cluster:src/js_parser/parse/parse_entry.rs" = 1
@@ -92,14 +88,10 @@
 "const_param_copies_code:src/js_parser/p.rs" = 1
 "const_param_copies_code:src/js_parser/visit/mod.rs" = 1
 "duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1
-"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
+"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 2
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 2
-
-[bun_js_printer]
-"bare_bool_args:src/js_printer/lib.rs" = 1
-"field_valid_only_when:src/js_printer/lib.rs" = 1
+"field_valid_only_when:src/js_parser/parser.rs" = 1
 
 [bun_jsc]
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
@@ -143,10 +135,8 @@
 "unused_pub:src/react_compiler/hir/environment.rs" = 2
 
 [bun_resolver]
-"bool_cluster:src/resolver/tsconfig_json.rs" = 1
 "bool_picks_one_of_two:src/resolver/options.rs" = 1
 "enum_collapsed_to_bool:src/resolver/resolver.rs" = 1
-"field_valid_only_when:src/resolver/result.rs" = 1
 
 [bun_router]
 "field_valid_only_when:src/router/lib.rs" = 1

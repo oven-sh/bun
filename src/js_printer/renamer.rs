@@ -292,7 +292,7 @@ impl MinifyRenamer {
         &mut self,
         symbols: &symbol::Map,
         top_level_symbols: &[StableSymbolCount],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         // Upper bound (a ref can repeat across files); sizes the map and the
         // default namespace, where nearly all top-level symbols live, once.
         self.top_level_symbol_to_slot
@@ -304,7 +304,7 @@ impl MinifyRenamer {
             let must_start_with_capital = symbol.must_start_with_capital_letter_for_jsx();
             let slots = &mut self.slots[ns];
 
-            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_)?;
+            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_);
             if gpe.found_existing {
                 let slot = &mut slots[*gpe.value_ptr];
                 slot.count += stable.count;
@@ -321,7 +321,6 @@ impl MinifyRenamer {
                 });
             }
         }
-        Ok(())
     }
 
     /// Names this renamer will not hand out (keywords, unbound globals, pinned names).

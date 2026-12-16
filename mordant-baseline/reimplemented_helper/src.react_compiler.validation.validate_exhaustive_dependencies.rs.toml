@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"reimplemented_helper:src/react_compiler/validation/validate_exhaustive_dependencies.rs" = 3

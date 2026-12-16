@@ -33,7 +33,8 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>
     }
     let parent_port = GlobalScope::existing(heap).and_then(|it| js::parent_port(it, heap));
     if let Some(port) = parent_port {
-        port.payload_guard().set_global_scope_listens(awaits_messages);
+        port.payload_guard()
+            .set_global_scope_listens(awaits_messages);
     }
 }
 

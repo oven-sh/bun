@@ -28,6 +28,7 @@
 #include <wtf/HashMap.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
+#include <string_view>
 
 #include "../../icu_data/icu_data.h"
 
@@ -84,15 +85,24 @@ private:
 
 } // namespace Bun
 
-extern "C" const void* bun_icu_maybe_decompress(const void* p, int32_t* length)
+extern "C" const void* bun_icu_maybe_decompress(const void* p, int32_t* length, const char* name, size_t nameLength)
 {
     if (!p)
         return p;
     uint32_t magic;
     std::memcpy(&magic, p, sizeof(magic));
-    // "BUNI": the 16 bytes `--trim` leaves where it removed a language's items.
-    if (magic == 0x494E5542u && !std::memcmp(p, "BUNICUREMOVED\0\0\0", 16)) [[unlikely]]
-        Bun__abortForRemovedLocaleData();
+    // "BUNI": the 16 bytes `--trim` leaves of the items that it removes (src/trim/icu_data.rs).
+    constexpr std::string_view removed = "BUNICUREMOVED";
+    if (magic == 0x494E5542u && !std::memcmp(p, removed.data(), removed.size())) [[unlikely]] {
+        struct {
+            uint8_t namesFeature;
+            uint8_t feature[2];
+        } reason;
+        std::memcpy(&reason, static_cast<const char*>(p) + removed.size(), sizeof(reason));
+        if (!reason.namesFeature)
+            Bun__abortForRemovedLocaleData();
+        Bun__abortForRemovedICUData(reason.feature[0] | reason.feature[1] << 8, name, nameLength);
+    }
     if (!Bun::isCompressedICUItem(p)) [[likely]]
         return p;
     return Bun::ICUDecompressor::get().decompress(p, length);

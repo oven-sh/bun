@@ -2067,7 +2067,7 @@ impl<const SSL: bool> NewServer<SSL> {
         self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.get().options.cli_args().silent
+            && !self.vm().transpiler.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
@@ -2133,11 +2133,10 @@ impl<const SSL: bool> NewServer<SSL> {
             .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
-        let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
             len > 0
-                || is_transfer_encoding
+                || req.has_transfer_encoding()
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
@@ -2175,7 +2174,6 @@ impl<const SSL: bool> NewServer<SSL> {
 
         if let Some(req_len) = request_body_length {
             ctx.request_body_content_len.set(req_len);
-            ctx.flags.set_is_transfer_encoding(is_transfer_encoding);
             if has_body {
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.

@@ -1,6 +1,6 @@
 // Some options make an executable load code that wasn't compiled into it when it starts: --preload and the like, and the debugger.
 // An executable only runs code that was compiled into it, so it rejects the first kind when it starts, and a build rejects it in
-// --compile-exec-argv. What the bunfig.toml of the working directory would load is ignored. A build with --compile-inspector, or with --inspect in --compile-exec-argv, takes both kinds, unless it has
+// --compile-exec-argv. Where it reads the bunfig.toml of the working directory, what that would load is ignored. A build with --compile-inspector, or with --inspect in --compile-exec-argv, takes both kinds, unless it has
 // --no-compile-function-source or --obfuscate.
 import { expect } from "bun:test";
 import { rmSync } from "fs";
@@ -19,7 +19,7 @@ const files = {
   "configured/bunfig.toml": `preload = ["./before.ts"]\n`,
   "with-server-plugins/bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
   "with-server-plugins/plugin.ts": `export default { name: "nothing", setup() {} };\n`,
-  "api.ts": `await Bun.build({ entrypoints: ["entry.ts"], compile: { outfile: "by-api-without-function-source", aot: true, functionSource: false } });
+  "api.ts": `await Bun.build({ entrypoints: ["entry.ts"], compile: { outfile: "by-api-without-function-source", aot: true, functionSource: false, autoloadBunfig: true } });
 `,
   "api-error.ts": `try {
   await Bun.build({ entrypoints: ["entry.ts"], compile: { outfile: "rejected", ...JSON.parse(process.argv[2]) } });
@@ -32,12 +32,14 @@ const files = {
 
 // An executable that may load other code holds every built-in module. The program imports none.
 const open = "--no-builtin-modules";
+const aot = ["--aot", "--compile-autoload-bunfig"];
 const builds: Record<string, string[]> = {
-  "default": ["--aot"],
-  "without-function-source": ["--aot", "--no-compile-function-source"],
-  "obfuscated": ["--aot", "--obfuscate"],
-  "with-inspector": ["--aot", open, "--compile-inspector"],
-  "with-inspector-without-function-source": ["--aot", open, "--compile-inspector", "--no-compile-function-source"],
+  "default": aot,
+  "without-function-source": [...aot, "--no-compile-function-source"],
+  "obfuscated": [...aot, "--obfuscate"],
+  "obfuscated-without-bunfig": ["--aot", "--obfuscate"],
+  "with-inspector": [...aot, open, "--compile-inspector"],
+  "with-inspector-without-function-source": [...aot, open, "--compile-inspector", "--no-compile-function-source"],
   "embeds-inspect": ["--aot", open, "--compile-exec-argv=--inspect=127.0.0.1:0 --preload ./before.ts"],
   "not-compiled": [],
 };
@@ -150,6 +152,10 @@ describe.concurrent.each([
   test("runs alone where no option is passed", async () => {
     expect(await started(name)).toEqual(alone);
   });
+});
+
+test("without --compile-autoload-bunfig, a build that would reject a preload starts beside one", async () => {
+  expect(await started("obfuscated-without-bunfig", {}, join(folder, "configured"))).toEqual(alone);
 });
 
 describe.concurrent("the debugger", () => {

@@ -9,6 +9,7 @@ use bun_core::{Global, Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver::query::Group;
 use bun_semver::{self as Semver, SlicedString};
 
+use crate::Position;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
 use crate::lockfile::override_map::OverrideRule;
@@ -543,14 +544,14 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
 
     let mut instances: Vec<Instance> = Vec::new();
     let mut checked_names: HashMap<PackageNameHash, ()> = HashMap::new();
-    let instance_of: IdVec<PackageID, u32> = {
+    let instance_of: IdVec<PackageID, Option<Position>> = {
         let lockfile = &*manager.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let names = lockfile.packages.items_name();
         let name_hashes = lockfile.packages.items_name_hash();
         let res = lockfile.packages.items_resolution();
 
-        let mut instance_of: IdVec<PackageID, u32> = IdVec::from_elem(u32::MAX, res.len());
+        let mut instance_of = IdVec::from_elem(None, res.len());
         for pkg_id in res.ids() {
             let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                 continue;
@@ -571,7 +572,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             for &i in &matched {
                 index.matched_before_install.set(i);
             }
-            instance_of[pkg_id] = instances.len() as u32;
+            instance_of[pkg_id] = Some(Position::new(instances.len()));
             instances.push(Instance {
                 pkg_id,
                 name: Box::from(names[pkg_id].slice(buf)),
@@ -601,10 +602,10 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         }
 
         for (dep_id, &target) in lockfile.buffers.resolutions.iter_enumerated() {
-            let Some(&instance) = instance_of.get(target) else {
+            let Some(&Some(instance)) = instance_of.get(target) else {
                 continue;
             };
-            if instance == u32::MAX || deps[dep_id].behavior.is_optional_peer() {
+            if deps[dep_id].behavior.is_optional_peer() {
                 continue;
             }
             let dep = &deps[dep_id];
@@ -620,7 +621,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             if latest_fixes {
                 pin = pin_for(lockfile, root_json.as_ref(), dep, parent, rule, false);
             }
-            instances[instance as usize].edges.push(Edge {
+            instances[instance.index()].edges.push(Edge {
                 dep_id,
                 parent: parent.into(),
                 range: crate::dedupe::effective_npm_range(lockfile, dep_id, dep),

@@ -1,9 +1,24 @@
 // An executable that loads no .env and no tsconfig.json does not list the directory that it runs in.
-import { expect } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "../aot/supported";
+import { beforeAll, test } from "../aot/supported";
+
+// Windows: names this long are over its limit for a path. ASan: what it keeps of freed memory hides what the listing takes.
+const isSkipped = isWindows || isASAN;
+
+let dir: ReturnType<typeof tempDir> | undefined;
+
+beforeAll(() => {
+  if (isSkipped) return;
+  dir = tempDir("compile-working-directory", { "module/module.mjs": `export default 1;` });
+  mkdirSync(join(String(dir), "empty"));
+  mkdirSync(join(String(dir), "full"));
+  for (let i = 0; i < 20_000; i++) writeFileSync(join(String(dir), "full", String(i).padStart(200, "f")), "");
+});
+
+afterAll(() => dir?.[Symbol.dispose]());
 
 async function run(cmd: string[], cwd: string) {
   await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
@@ -11,37 +26,31 @@ async function run(cmd: string[], cwd: string) {
   return { stdout, stderr, exitCode };
 }
 
-test.skipIf(isWindows || isASAN).each([
-  ["new Bun.Transpiler()", ["--aot"], `new Bun.Transpiler({ loader: "js" }).transformSync("1");`],
-  ["a data: import", ["--aot"], `const url = "data:text/javascript,export default 1"; await import(url);`],
-  ["an import of a file", ["--no-compile-autoload-dotenv"], `await import(process.argv[2]!);`],
+test.concurrent.skipIf(isSkipped).each([
+  ["new Bun.Transpiler()", "transpiler", ["--aot"], `new Bun.Transpiler({ loader: "js" }).transformSync("1");`],
+  ["a data: import", "data-url", ["--aot"], `const url = "data:text/javascript,export default 1"; await import(url);`],
+  ["an import of a file", "file", ["--no-compile-autoload-dotenv"], `await import(process.argv[2]!);`],
 ])(
   "%s in an executable does not list the working directory",
-  async (_, flags, code) => {
-    using dir = tempDir("compile-working-directory", {
-      "src/entry.ts": `
-      const before = process.memoryUsage.rss();
-      ${code}
-      console.log(process.memoryUsage.rss() - before);
-      export {};
-    `,
-      "module/module.mjs": `export default 1;`,
-    });
+  async (_, name, flags, code) => {
     const root = String(dir);
-    mkdirSync(join(root, "empty"), { recursive: true });
-    mkdirSync(join(root, "full"), { recursive: true });
-    for (let i = 0; i < 20_000; i++) writeFileSync(join(root, "full", String(i).padStart(200, "f")), "");
-
-    const executable = join(root, "executable");
-    const build = await run(
-      [bunExe(), "build", "--compile", ...flags, "entry.ts", "--outfile", executable],
-      join(root, "src"),
+    writeFileSync(
+      join(root, `${name}.ts`),
+      `
+        const before = process.memoryUsage.rss();
+        ${code}
+        console.log(process.memoryUsage.rss() - before);
+        export {};
+      `,
     );
+    const executable = join(root, name);
+    const build = await run([bunExe(), "build", "--compile", ...flags, `${name}.ts`, "--outfile", executable], root);
     expect(build).toMatchObject({ exitCode: 0 });
 
     const growth: number[] = [];
-    for (const name of ["empty", "full"]) {
-      const { stdout, stderr, exitCode } = await run([executable, join(root, "module/module.mjs")], join(root, name));
+    for (const cwd of ["empty", "full"]) {
+      const command = [executable, join(root, "module/module.mjs")];
+      const { stdout, stderr, exitCode } = await run(command, join(root, cwd));
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
       growth.push(Number(stdout));

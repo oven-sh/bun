@@ -538,7 +538,7 @@ The CommonJS files that an ES module imports, directly or not, can run in a diff
 
 A thread's import of a CommonJS file can freeze its named exports for every later importer. If other code adds an export after the file has ended, a named import of it can then throw a `SyntaxError`, as it does in Node.js, and a changed export can keep its old value. In a compiled program, this can happen even if the change came before the thread's import. To see such changes, use `require()` or read the property from the default import.
 
-A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
+A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. A main thread that is idle or awaits `asyncJoin()` doesn't count as blocked, so the program then hangs without an error. Use `asyncJoin()` there.
 
 An `import()` settles on the thread that called it, so it can't settle while that thread is blocked. If the main thread calls `join()` or `Atomics.wait()` for a thread that needs one of its pending imports, neither can continue, and the program can hang without an error. `await` the import before you block, or use `asyncJoin()`.
 

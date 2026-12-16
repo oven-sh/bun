@@ -105,7 +105,7 @@ pub struct Symbol<'a> {
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
-    pub struct SymbolFlags: u8 {
+    pub struct SymbolFlags: u16 {
         /// Holds a function that returns the value. See `defer_requires.rs` in the parser.
         const IS_DEFERRED_REQUIRE = 1 << 0;
 
@@ -131,6 +131,27 @@ bitflags::bitflags! {
 
         /// A call of this function declaration or lifted export ignores `this`.
         const CALL_IGNORES_THIS = 1 << 7;
+
+        /// Declared with `@__NO_SIDE_EFFECTS__`: each call counts as `@__PURE__`.
+        const CALL_CAN_BE_UNWRAPPED_IF_UNUSED = 1 << 8;
+
+        /// `function f() {}`, never reassigned. The printer inlines its calls.
+        const IS_EMPTY_FUNCTION = 1 << 9;
+
+        /// `function f(x) { return x }`, never reassigned. The printer inlines `f(a)`.
+        const IS_IDENTITY_FUNCTION = 1 << 10;
+
+        /// The generated `file_default` that holds an anonymous `export default`.
+        const IS_DEFAULT_EXPORT_NAME = 1 << 11;
+
+        /// No call of this name is inlined. An import has its own flag.
+        const CALLS_ARE_KEPT = 1 << 12;
+
+        /// The `a` of `a = () => {}` or `a = class {}`. Only set for `--keep-names`.
+        const NAMES_ITS_VALUE = 1 << 13;
+
+        /// A top-level `process` in a file that uses the define value "process.env". It is minified out of the way.
+        const HIDES_DEFINED_PATH = 1 << 14;
     }
 }
 
@@ -160,6 +181,11 @@ symbol_flag_accessors! {
     has_been_assigned_to, set_has_been_assigned_to => HAS_BEEN_ASSIGNED_TO;
     called_as_method, set_called_as_method => CALLED_AS_METHOD;
     call_ignores_this, set_call_ignores_this => CALL_IGNORES_THIS;
+    call_can_be_unwrapped_if_unused, set_call_can_be_unwrapped_if_unused => CALL_CAN_BE_UNWRAPPED_IF_UNUSED;
+    is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;
+    calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
+    names_its_value, set_names_its_value => NAMES_ITS_VALUE;
+    hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
 }
 
 const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);
@@ -218,6 +244,16 @@ impl Symbol<'_> {
         }
     }
 
+    /// "Foo" for "foo" if this is the tag of a preserved JSX element, since "<foo />" is a string.
+    pub fn capitalized_name_for_jsx(&self) -> Option<Vec<u8>> {
+        if !self.must_start_with_capital_letter_for_jsx() {
+            return None;
+        }
+        let mut name = self.original_name.to_vec();
+        name.first_mut()?.make_ascii_uppercase();
+        Some(name)
+    }
+
     pub fn slot_namespace(&self) -> SlotNamespace {
         let kind = self.kind;
 
@@ -246,6 +282,22 @@ impl Symbol<'_> {
     #[inline]
     pub fn is_bound_import_item(&self) -> bool {
         self.import_item_status != ImportItemStatus::None && self.has_link()
+    }
+
+    #[inline]
+    pub fn is_empty_function(&self) -> bool {
+        self.flags.contains(SymbolFlags::IS_EMPTY_FUNCTION)
+    }
+
+    #[inline]
+    pub fn is_identity_function(&self) -> bool {
+        self.flags.contains(SymbolFlags::IS_IDENTITY_FUNCTION)
+    }
+
+    /// Whether a read prints as the value if this is bound to a constant. A JSX tag has to stay a name.
+    #[inline]
+    pub fn can_inline_imported_const(&self) -> bool {
+        self.kind == Kind::Import && !self.must_start_with_capital_letter_for_jsx()
     }
 }
 
@@ -548,6 +600,7 @@ impl<'a> Map<'a> {
         let old_symbol = self.get_const(old).unwrap();
         old_symbol.link.set(new);
         let use_count_estimate = old_symbol.use_count_estimate;
+        let is_jsx_tag = old_symbol.must_start_with_capital_letter_for_jsx();
         let pinned_name = old_symbol
             .must_not_be_renamed()
             .then_some(old_symbol.original_name);
@@ -558,7 +611,9 @@ impl<'a> Map<'a> {
             new_symbol.original_name = original_name;
             new_symbol.set_must_not_be_renamed(true);
         }
-        // TODO: MustStartWithCapitalLetterForJSX
+        if is_jsx_tag {
+            new_symbol.set_must_start_with_capital_letter_for_jsx(true);
+        }
         new
     }
 
@@ -710,6 +765,18 @@ impl<'a> Map<'a> {
         }
 
         root
+    }
+
+    /// `follow` and `get_const`, with one lookup for a symbol that has no link.
+    #[inline]
+    pub fn follow_and_get(&self, ref_: Ref) -> (Ref, Option<&Symbol<'a>>) {
+        match self.get_const(ref_) {
+            Some(symbol) if symbol.has_link() => {
+                let root = self.follow(ref_);
+                (root, self.get_const(root))
+            }
+            symbol => (ref_, symbol),
+        }
     }
 }
 

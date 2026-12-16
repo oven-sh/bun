@@ -352,6 +352,11 @@ describe("Bun.Transpiler replMode", () => {
         ["switch (0) { case 0: break; case 1: function f() {} } f", "f"],
         [undefined, undefined],
       ],
+      [
+        "another in a later case",
+        ["switch (0) { case 0: function f() { return 1 } break; case 1: function f() { return 2 } } f()", "f()"],
+        [2, 2],
+      ],
       ["nothing, in a switch, and an assignment", ["switch (1) { case 1: function f() {} } f = 7; f", "f"], [7, 7]],
       [
         "a function",

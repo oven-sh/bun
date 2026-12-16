@@ -37,7 +37,8 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
 /// bundle, and the entry points' own export names. A per-chunk renamer only
 /// avoids its own chunk's; a bundle-wide name has to avoid all of them.
 fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
-    let mut reserved = renamer::compute_initial_reserved_names(c.options.output_format);
+    let mut reserved =
+        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     let scopes = c.graph.ast.items_module_scope();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
     for chunk in chunks {
@@ -73,7 +74,9 @@ pub(crate) fn assign_unminified(c: &mut LinkerContext, chunks: &[Chunk]) {
     let mut buf: Vec<u8> = Vec::new();
     c.cross_chunk_names.reserve(refs.len());
     for ref_ in refs {
-        let original = c.graph.symbols.get_const(ref_).unwrap().original_name;
+        let symbol = c.graph.symbols.get_const(ref_).unwrap();
+        let capitalized = symbol.capitalized_name_for_jsx();
+        let original = capitalized.as_deref().unwrap_or(symbol.original_name);
         let base = bun_core::MutableString::ensure_valid_identifier(original);
         let mut name: &[u8] = &base;
         // `used[base]` remembers the last suffix handed out for `base`, so a

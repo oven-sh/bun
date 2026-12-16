@@ -23,8 +23,6 @@ impl<'bump, R> NestingRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
         if ctx.is_none() {
             dest.write_str("@nest ")?;
         }

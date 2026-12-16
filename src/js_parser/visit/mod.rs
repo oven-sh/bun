@@ -645,12 +645,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         None
     }
 
-    fn put_default_value(&mut self, binding: Binding, default: Expr) {
-        if let BData::BIdentifier(id) = binding.data
-            && self.options.features.inlining
-            && default.can_be_const_value()
-        {
-            self.put_const_value(id.r#ref, default);
+    /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
+    fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
+        match (value.data, default) {
+            (ExprData::EUndefined(_), Some(default))
+                if default.unwrap_inlined().is_primitive_literal()
+                    && default.can_be_const_value() =>
+            {
+                default
+            }
+            _ => value,
         }
     }
 
@@ -676,16 +680,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                                 query.expr,
                                             );
                                         }
-                                        ExprData::EUndefined(_)
-                                            if let Some(default) = property.default_value =>
-                                        {
-                                            self.put_default_value(property.value, default);
-                                        }
                                         _ => {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.put_const_value(id.r#ref, query.expr);
+                                                    let value = Self::value_or_default(
+                                                        query.expr,
+                                                        property.default_value,
+                                                    );
+                                                    self.put_const_value(id.r#ref, value);
                                                 }
                                             }
                                         }
@@ -718,14 +721,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *child_expr = self.new_expr(E::Missing {}, expr.loc);
                                 continue;
                             }
-                            match (child_expr.data, item.default_value) {
-                                (ExprData::EUndefined(_), Some(default)) => {
-                                    self.put_default_value(item.binding, default)
-                                }
-                                _ => {
-                                    self.visit_binding_and_expr_for_macro(item.binding, *child_expr)
-                                }
-                            }
+                            let value = Self::value_or_default(*child_expr, item.default_value);
+                            self.visit_binding_and_expr_for_macro(item.binding, value);
                         }
                     }
                 }

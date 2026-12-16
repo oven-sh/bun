@@ -2994,13 +2994,13 @@ describe("bundler", () => {
       "/lib.js": /* js */ `
         import { echo } from "./macro.js" with { type: "macro" };
         export const { a = 1 } = echo({ a: undefined }), [b = 2] = echo([undefined]);
-        const { c = Date.name, off = false } = echo({ c: undefined, off: undefined });
-        if (off) require("missing");
-        console.log(echo(a), echo(b), c);
+        const { c = Date.unset, off = false } = echo({ c: undefined, off: undefined });
+        if (c || off) require("missing");
+        console.log(echo(a), echo(b), echo(c));
       `,
       "/macro.js": `export const echo = a => a;`,
     },
-    run: { stdout: "1 2 Date\n1 2" },
+    run: { stdout: "1 2 undefined\n1 2" },
   });
 
   itMinified("minify/UnusedAssignmentToMacroResult", {

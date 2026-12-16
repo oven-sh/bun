@@ -2592,6 +2592,15 @@ export function literal(which: "plain" | "loud"): { done: true } {
     },
   );
 
+  test("--minify-restructure keeps the .aot.ts file of a function with a cast", async () => {
+    const source = `export const isText = ((x: unknown): boolean => typeof x === "string") as (x: unknown) => x is string;
+export function size(x: unknown): number { return isText(x) ? x.length : 0; }`;
+    using dir = tempDir("library-typed-file-minified", library({ "src/index.ts": source }));
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--minify-restructure");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
+  });
+
   test("--minify-whitespace puts each statement of the .aot.ts file on its own line", async () => {
     using dir = tempDir(
       "library-typed-file-lines",

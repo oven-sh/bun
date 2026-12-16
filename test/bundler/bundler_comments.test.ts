@@ -542,6 +542,13 @@ describe("legal comments", () => {
     });
   }
 
+  itBundled("a source map does not change the text of a comment", {
+    files: { "/entry.js": "f(function () {\n  /*!\n    a\n  */\n});" },
+    minifyWhitespace: true,
+    sourceMap: "linked",
+    onAfterBundle: api => api.expectFile("/out.js").toContain("/*!\n    a\n  */"),
+  });
+
   test("the runtime does not keep more of them", () => {
     function f() {
       /* @license */

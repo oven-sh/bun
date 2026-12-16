@@ -1,8 +1,8 @@
 //! Collects the [`Trivia`] of a file.
 
 use bun_ast::trivia::{
-    ExprComments, Trivia, comment_text_without_indent, is_legal_comment, is_magic_comment,
-    source_map_url_in_comment,
+    ExprComments, LegalComments, Trivia, comment_text_without_indent, is_legal_comment,
+    is_magic_comment, source_map_url_in_comment,
 };
 use bun_ast::{Loc, Range};
 use bun_core::strings;
@@ -88,9 +88,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         ExprComments(self.arena.alloc_slice_copy(&comments))
     }
 
-    /// The runtime prints a comment as it is.
+    /// The runtime and a minified build print a comment as it is, which `fn.toString()` can read.
     pub(crate) fn comment_text(&self, loc: Loc, text: &'a [u8]) -> &'a [u8] {
-        if !self.options.trivia.collects_anything() {
+        let options = self.options.trivia;
+        if !options.magic_comments && options.legal_comments == LegalComments::MarkedInline {
             return text;
         }
         let before = self.source.contents.get(..loc.i()).unwrap_or_default();

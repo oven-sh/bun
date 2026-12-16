@@ -550,7 +550,8 @@ pub(super) fn find_reloadable_files(
         return is_reloadable;
     };
     let mocks_nothing = named.is_empty() && absent.is_empty();
-    if mocks_nothing && (test_files_that_ask_loader.is_empty() || input.may_use_threads) {
+    let spares_threads = input.may_use_threads && !input.entry_points_run_again;
+    if mocks_nothing && (test_files_that_ask_loader.is_empty() || spares_threads) {
         return is_reloadable;
     }
     let mut importers: Vec<(FileId, FileId)> = Vec::new();

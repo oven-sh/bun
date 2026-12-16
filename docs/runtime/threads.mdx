@@ -654,7 +654,7 @@ bun test --aot --useJSThreads --isolate
 
 Within a test file, call `vi.resetModules()` when you change a mock whose importers have already loaded, and then import them again. You can instead run the tests that use `Thread` with a separate command, or drop `--aot`.
 
-Without `--useJSThreads`, `new Thread()` can throw a `TypeError` if any file of the run can mock a module. Using `vi` or `jest` as a value, as in `globalThis.jest = jest`, counts as mocking. Mock functions, `spyOn()` and `resetModules()` don't.
+Without `--useJSThreads`, `new Thread()` can throw a `TypeError` if any file of the run can mock a module. Any use of `vi`, `jest` or `mock` that the compiler can't follow counts, such as `globalThis.jest = jest`, `export * from "bun:test"`, `[fn].map(mock)` or `jest.isolateModules?.()`. Calling `mock()`, `vi.fn()` or `spyOn()` doesn't. `resetModules()` and deleting from `require.cache` can count under `--rerun-each`.
 
 With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock starts or ends. Without `--isolate`, that carries over to later test files, and the run can still pass:
 
@@ -665,7 +665,7 @@ With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#modu
 
 The first three also happen within one test file unless you reset the modules. Bun lists affected files at the end of the run, but leaves out the importers of a mock that has no file behind it.
 
-Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail.
+Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. In a run that has a module mock, calling `resetModules()` while other threads load modules can also hang or crash the run. Join those threads first.
 
 ### Async module mocks
 

@@ -2601,7 +2601,9 @@ mod stylesheet_impl {
                 &mut local_properties,
             );
             if (options.css_modules.as_ref()).is_some_and(|config| config.is_global_by_default) {
-                parser.flags.insert(ParserOpts::GLOBAL_SCOPE);
+                parser
+                    .flags
+                    .insert(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK);
             }
             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
 
@@ -3013,6 +3015,8 @@ bitflags::bitflags! {
         const CLIP_COLORS = 0b1000;
         /// Lengths and percentages have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
         const NON_NEGATIVE = 0b10000;
+        /// `GLOBAL_SCOPE`, as it was before any bare `:global` or `:local` in this selector.
+        const GLOBAL_BLOCK = 0b100000;
     }
 }
 impl ParserOpts {
@@ -3288,7 +3292,8 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
         let saved = self.flags;
-        self.flags.set(ParserOpts::GLOBAL_SCOPE, global);
+        self.flags
+            .set(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK, global);
         let result = func(self);
         self.flags = saved;
         result

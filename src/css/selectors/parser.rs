@@ -4103,7 +4103,12 @@ impl<'bump> ViewTransitionPartName<'bump> {
         }
 
         let name = CustomIdent::parse(input)?;
-        Ok(if input.flags.local_scope() {
+        // It has to match a `view-transition-name`, which a bare `:global` does not reach.
+        let is_declared_local = !input
+            .flags
+            .contains(crate::css_parser::ParserOpts::GLOBAL_BLOCK)
+            && name.v != b"root";
+        Ok(if input.flags.local_scope() || is_declared_local {
             Self::Name(name)
         } else {
             Self::GlobalName(name)

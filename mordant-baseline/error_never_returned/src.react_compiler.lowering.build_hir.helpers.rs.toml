@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"error_never_returned:src/react_compiler/lowering/build_hir/helpers.rs" = 2

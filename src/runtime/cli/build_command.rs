@@ -475,7 +475,6 @@ impl BuildCommand {
                 let base_public_path =
                     bun_standalone_module_graph::StandaloneModuleGraph::target_base_public_path(
                         compile_target.os,
-                        b"root/",
                     );
 
                 this_transpiler.options.public_path = base_public_path.into();

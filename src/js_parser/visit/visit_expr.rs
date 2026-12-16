@@ -2419,7 +2419,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut e_ = expr.data.e_class().expect("infallible: variant checked");
 
         let name_to_keep = p.name_to_keep.take();
-        let is_decorated = e_.should_lower_standard_decorators;
+        let is_decorated = e_.decorators == G::ClassDecorators::StandardToLower;
         if let Some(lowering) =
             p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression, name_to_keep)
         {

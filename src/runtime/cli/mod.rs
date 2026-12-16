@@ -598,6 +598,7 @@ pub(crate) use reserved_command as ReservedCommand;
 
 // ─── Command (Tag + which() + dispatch skeleton) ─────────────────────────────
 pub(crate) mod command {
+    use super::script_or_command::FormerScript;
     use super::*;
 
     #[inline]
@@ -748,8 +749,8 @@ pub(crate) mod command {
             Tag::BuildCommand if starts_with_flag => {
                 super::script_or_command::command_that_reads_like_build()
             }
-            Tag::CompileCommand | Tag::CheckCommand | Tag::LintCommand | Tag::FormatCommand
-                if super::script_or_command::is_of_the_project(first_arg_name) =>
+            tag if FormerScript::of(tag)
+                .is_some_and(super::script_or_command::is_of_the_project) =>
             {
                 Tag::AutoCommand
             }
@@ -1924,9 +1925,10 @@ To create a project with the official Next.js scaffolding tool, run
     }
 
     /// Printed at the end of `bun <command> --help` if the project has a script with the same name.
-    fn print_note_about_script(command: &str) {
+    fn print_note_about_script(command: FormerScript) {
         use crate::cli::script_or_command::{Runs, runs};
-        if matches!(runs(command.as_bytes()), Ok(Runs::Script)) {
+        if matches!(runs(command), Ok(Runs::Script)) {
+            let command = bstr::BStr::new(command.name());
             pretty!(
                 "\n<blue>note<r><d>:<r> package.json has a \"{}\" script, so <b>bun {}<r> runs that script\n  Change the script to <b>\"bun {}\"<r> to use the built-in command, or pass <b>--no-script<r>\n",
                 command,
@@ -2068,7 +2070,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
 "
                 );
-                print_note_about_script("compile");
+                print_note_about_script(FormerScript::Compile);
                 Output::flush();
             }
             Tag::TestCommand => {
@@ -2258,7 +2260,7 @@ Execute a shell script directly from Bun.
 Full documentation is available at <magenta>https://bun.com/docs/runtime/check<r>
 "
                 );
-                print_note_about_script("check");
+                print_note_about_script(FormerScript::Check);
                 Output::flush();
             }
             Tag::FormatCommand => {
@@ -2282,7 +2284,7 @@ Full documentation is available at <magenta>https://bun.com/docs/format<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun fmt<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("fmt");
+                print_note_about_script(FormerScript::Fmt);
                 Output::flush();
             }
             Tag::LintCommand => {
@@ -2306,7 +2308,7 @@ Full documentation is available at <magenta>https://bun.com/docs/lint<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun lint<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("lint");
+                print_note_about_script(FormerScript::Lint);
                 Output::flush();
             }
             Tag::DedupeCommand => {

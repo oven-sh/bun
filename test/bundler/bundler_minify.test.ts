@@ -515,6 +515,16 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  itBundled("minify/ImportedConstantsAreFoldedIfThatIsShorter", {
+    files: {
+      "/entry.js": `import { a, b } from "./b.js"; f(100 / a, 0.1 * a, a + 1, a * 2, a << 1, a << 24, b >>> 0, b ** a, a - b);`,
+      "/b.js": `export const a = 3, b = -1;`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyRestructure: true,
+    onAfterBundle: api => api.expectFile("/out.js").toBe("f(100/3,.1*3,4,6,6,3<<24,-1>>>0,(-1)**3,4);\n"),
+  });
   itBundled("minify/KeepNamesPreservesNames", {
     files: {
       "/entry.js": /* js */ `

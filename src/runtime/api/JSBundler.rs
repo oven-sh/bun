@@ -1460,16 +1460,15 @@ pub(crate) mod js_bundler {
             }
 
             let is_aot = asks_for_aot(global_this, config)?;
+            let globstar = match is_aot {
+                true => bun_glob::walk::Globstar::FollowsSymlinks,
+                false => bun_glob::walk::Globstar::StopsAtSymlinks,
+            };
             let mut entry_files = StringSet::default();
             for written in core::mem::take(&mut this.entry_points).keys() {
                 use bun_bundler::entry_point_globs::{expand, is_for_plugins};
                 let stays = plugins.is_some_and(|it| is_for_plugins(written, it));
-                let files = match is_aot {
-                    // `expand_entry_points` has other rules.
-                    true => vec![written.clone()],
-                    false => expand(core::slice::from_ref(written), Some(&this.files)),
-                };
-                for file in &files {
+                for file in &expand(core::slice::from_ref(written), Some(&this.files), globstar) {
                     entry_files.insert(file);
                     (this.entry_points).insert(if stays { written } else { file });
                 }

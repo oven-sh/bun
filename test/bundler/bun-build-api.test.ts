@@ -176,7 +176,7 @@ describe("Bun.build", () => {
   });
 
   async function loggedByMatches(dir: string, pattern: string) {
-    const { outputs } = await Bun.build({ entrypoints: [join(dir, pattern)], root: dir });
+    const { outputs } = await Bun.build({ entrypoints: [dir + path.sep + pattern], root: dir });
     return Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]));
   }
 
@@ -184,10 +184,13 @@ describe("Bun.build", () => {
     ["packages/**/index.ts", ["a", "nested"]],
     ["packages/**/*.ts", ["a", "nested"]],
     ["packages/**", ["a", "nested"]],
-    ["packages/*/index.ts", ["a"]],
+    ["packages/*/index.ts", ["a", "linked"]],
+    ["packages/*/./index.ts", ["a", "linked"]],
+    ["packages/*/**/index.ts", ["a", "nested", "linked"]],
+    ["packages/**/linked/*.ts", ["linked"]],
     ["packages/**/.hidden/*.ts", ["hidden"]],
     ["packages/linked/**/*.ts", ["linked"]],
-  ])("the wildcards of the entry point %s do not follow a link to a directory", async (pattern, want) => {
+  ])("only ** stops at a link to a directory in the entry point %s", async (pattern, want) => {
     using dir = tempDir("bun-build-api-glob-links", {
       "packages/a/index.ts": `console.log("a")`,
       "packages/a/nested/index.ts": `console.log("nested")`,
@@ -220,15 +223,26 @@ describe("Bun.build", () => {
     expect(logs.map(it => it.message)).toEqual([expect.stringContaining("./missing.js")]);
   });
 
-  test.skipIf(isWindows || isRoot)("an entry point with ** skips a directory that it may not read", async () => {
-    using dir = tempDir("bun-build-api-glob-unreadable", { "api/main.ts": `console.log("api")`, "data/main.ts": "" });
-    chmodSync(join(String(dir), "data"), 0);
-    try {
-      expect(await loggedByMatches(String(dir), "**/main.ts")).toEqual(["api"]);
-    } finally {
-      chmodSync(join(String(dir), "data"), 0o755);
-    }
+  test.skipIf(unsupported)("an entry point with * can be standalone HTML with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot-html", { "pages/a.html": "<p>a</p>" });
+    const entrypoints = [join(String(dir), "pages/*.html")];
+    const { outputs } = await Bun.build({ entrypoints, target: "browser", compile: { aot: true } });
+    expect(await Promise.all(outputs.map(it => it.text()))).toEqual([expect.stringContaining("<p>a</p>")]);
   });
+
+  test.skipIf(isWindows || isRoot)(
+    "an entry point with ** fails if it cannot read a directory that can match",
+    async () => {
+      using dir = tempDir("bun-build-api-glob-unreadable", { "api/src/main.ts": `console.log("api")`, "api/data": {} });
+      chmodSync(join(String(dir), "api/data"), 0);
+      try {
+        expect(await loggedByMatches(String(dir), "*/src/**/main.ts")).toEqual(["api"]);
+        await expect(loggedByMatches(String(dir), "**/main.ts")).rejects.toThrow("Bundle failed");
+      } finally {
+        chmodSync(join(String(dir), "api/data"), 0o755);
+      }
+    },
+  );
 
   test.concurrent.each([
     ["*.ts", true, /./, ["*.ts"], ["plugin"]],

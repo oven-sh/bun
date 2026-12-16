@@ -1,17 +1,24 @@
 use bun_core::strings;
-use bun_glob::matcher::{Shape, match_prepared};
-use bun_glob::{BunGlobWalker, Dots, detect_glob_syntax, walk};
+use bun_glob::walk::Globstar;
+use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
 use bun_paths::Path;
 use bun_sema::util::SharedSort;
-use bun_sys::{E, FileKind};
 
 use crate::bundle_v2::api::JSBundler::PluginHook;
 use crate::bundle_v2::{FileMap, JSBundlerPlugin};
 
 /// The entry points of a bundle, with the files that a `*` matches in its place. One that matches none is left for a plugin or an error.
-pub fn expand(entry_points: &[Box<[u8]>], file_map: Option<&FileMap>) -> Vec<Box<[u8]>> {
+///
+/// Not esbuild's `ResolveGlob`: that lists directories that cannot match, and finds nothing for "*/a.ts".
+pub fn expand(
+    entry_points: &[Box<[u8]>],
+    file_map: Option<&FileMap>,
+    globstar: Globstar,
+) -> Vec<Box<[u8]>> {
     (entry_points.iter())
-        .flat_map(|entry| expand_one(entry, file_map).unwrap_or_else(|| vec![entry.clone()]))
+        .flat_map(|entry| {
+            expand_one(entry, file_map, globstar).unwrap_or_else(|| vec![entry.clone()])
+        })
         .collect()
 }
 
@@ -21,23 +28,18 @@ pub fn is_for_plugins(entry: &[u8], plugins: &JSBundlerPlugin) -> bool {
         && plugins.has_any_matches(&bun_paths::fs::Path::init(entry), PluginHook::OnResolve)
 }
 
-pub(crate) fn expand_one(entry: &[u8], file_map: Option<&FileMap>) -> Option<Vec<Box<[u8]>>> {
-    let source_dir = bun_core::top_level_dir();
-    if !strings::contains_char(entry, b'*')
-        || is_file(file_map, entry, &Path::resolve(&[source_dir, entry]))
-    {
+pub(crate) fn expand_one(
+    entry: &[u8],
+    file_map: Option<&FileMap>,
+    globstar: Globstar,
+) -> Option<Vec<Box<[u8]>>> {
+    let absolute = |path: &[u8]| Path::resolve(&[bun_core::top_level_dir(), path]);
+    let (before_star, _) = strings::split_once_char(entry, b'*')?;
+    if is_file(file_map, entry, &absolute(entry)) {
         return None;
     }
-    resolve_glob(source_dir, entry).filter(|files| !files.is_empty())
-}
-
-fn resolve_glob(source_dir: &[u8], import_path_pattern: &[u8]) -> Option<Vec<Box<[u8]>>> {
-    // Handle leading directories in the pattern (including "../")
-    let (first_prefix, _) = strings::split_once_char(import_path_pattern, b'*')?;
-    let last_sep = first_prefix.iter().rposition(|&c| bun_paths::is_sep(c));
-    let (dir_prefix, rest) =
-        import_path_pattern.split_at_checked(last_sep.map_or(0, |at| at + 1))?;
-    let source_dir = Path::resolve(&[source_dir, dir_prefix]);
+    let last_sep = before_star.iter().rposition(|&c| bun_paths::is_sep(c));
+    let (dir, rest) = entry.split_at_checked(last_sep.map_or(0, |at| at + 1))?;
 
     // "[id]" and "(group)" are names.
     let mut pattern = Vec::new();
@@ -48,68 +50,9 @@ fn resolve_glob(source_dir: &[u8], import_path_pattern: &[u8]) -> Option<Vec<Box
             _ => pattern.push(c),
         }
     }
-    let shape = Shape::of(&pattern);
-    let can_match_on_slash = strings::split(&pattern, b"/").any(|part| part == b"**");
-
-    // As in a shell, and unlike in esbuild, "*/a.ts" looks into directories and no wildcard matches a leading dot.
-    let depth = strings::count_char(&pattern, b'/');
-    let can_match_hidden = strings::split(&pattern, b"/").any(|part| part.starts_with(b"."));
-
-    let mut results = Vec::new();
-    let mut to_visit = vec![Vec::new()];
-    while let Some(dir) = to_visit.pop() {
-        let mut abs_path = Path::join(&[&source_dir, &dir]);
-        let opened = match bun_sys::Dir::open(&abs_path).map_err(|err| err.get_errno()) {
-            Ok(opened) => opened,
-            // Just pretend this directory is empty if we can't access it
-            Err(E::EACCES | E::EPERM | E::ENOENT | E::ENOTDIR) => continue,
-            Err(_) => return None,
-        };
-        let mut entries = bun_sys::iterate_dir(opened.fd());
-        while let Some(entry) = entries.next().ok()? {
-            let key = entry.name.slice_u8();
-            let kind = match entry.kind() {
-                // Windows lists every reparse point as a link.
-                FileKind::Unknown | FileKind::SymLink => {
-                    kind_of(bun_sys::lstat(&abs_path.push_scoped(key)))
-                }
-                kind => kind,
-            };
-            match kind {
-                // To avoid infinite loops, don't follow any symlinks
-                FileKind::Directory => {
-                    if (can_match_on_slash || strings::count_char(&dir, b'/') < depth)
-                        && (can_match_hidden || !key.starts_with(b"."))
-                    {
-                        to_visit.push([&dir, key, b"/"].concat());
-                    }
-                }
-                _ => {
-                    let rel_path = [&dir, key].concat();
-                    if match_prepared::<{ cfg!(windows) }>(&pattern, &shape, &rel_path, Dots::Hide)
-                        .matches()
-                        && (kind == FileKind::File
-                            || kind_of(bun_sys::stat(&abs_path.push_scoped(key))) == FileKind::File)
-                    {
-                        results.push(rel_path);
-                    }
-                }
-            }
-        }
-    }
-
-    results.shared_sort_unstable();
-    Some(
-        (results.iter())
-            .map(|it| [dir_prefix, &bun_paths::to_native(it)].concat().into())
-            .collect(),
-    )
-}
-
-fn kind_of(stat: bun_sys::Maybe<bun_sys::Stat>) -> FileKind {
-    stat.map_or(FileKind::Unknown, |it| {
-        bun_sys::kind_from_mode(it.st_mode as _)
-    })
+    let files =
+        glob_matches(&pattern, &absolute(dir), globstar).filter(|files| !files.is_empty())?;
+    Some(files.iter().map(|it| [dir, it].concat().into()).collect())
 }
 
 fn is_file(file_map: Option<&FileMap>, entry: &[u8], absolute_entry: &[u8]) -> bool {
@@ -124,7 +67,11 @@ pub(crate) fn is_entry_pattern(
     detect_glob_syntax(entry) && !is_file(file_map, entry, absolute_entry)
 }
 
-pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn glob_matches(
+    pattern: &[u8],
+    working_directory: &[u8],
+    globstar: Globstar,
+) -> Option<Vec<Vec<u8>>> {
     let mut walker = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
@@ -135,6 +82,7 @@ pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<V
         },
         None,
     );
+    walker.globstar = globstar;
     let mut iterator = walk::Iterator::new(&mut walker);
     if !matches!(iterator.init(), Ok(Ok(()))) {
         return None;

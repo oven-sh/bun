@@ -61,6 +61,22 @@ describe("Bun.build", () => {
     expect(await outputs[0].text()).toContain("console.log(1);");
   });
 
+  test.concurrent("a package of an isolated install is not read again in its store", async () => {
+    const store = "node_modules/.bun/pkg@1/node_modules/pkg";
+    using dir = tempDir("bun-build-api-isolated-store", {
+      "entry.js": `import "pkg";`,
+      [`${store}/package.json`]: `{ "name": "pkg", "sideEffects": ["./index.js"] }`,
+      [`${store}/index.js`]: `console.log("kept");`,
+      "node_modules/.bun/package.json": `{ <%= invalid %> }`,
+    });
+    symlinkSync(join(String(dir), store), join(String(dir), "node_modules/pkg"), "junction");
+    expect(await bunRun(["build", "--minify", join(String(dir), "entry.js")])).toMatchObject({
+      stdout: `console.log("kept");`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,

@@ -1774,10 +1774,14 @@ impl<'a> Resolver<'a> {
 
             // Look up the directory over again if it was changed
             let found_in = dir;
+            let mut path_in_dir = found_at;
             if path.is_symlink
+                // Unlike in esbuild, not for a package of an isolated install, which is the same in its store.
+                && !(result.package_json.is_some() && dir.is_inside_node_modules() && path.is_node_module())
                 && let Ok(Some(real_dir)) = self.read_dir_info(path.name().dir)
             {
                 dir = real_dir;
+                path_in_dir = path.text;
             }
 
             // Node reads "type" from the nearest package.json, named or not.
@@ -1787,7 +1791,7 @@ impl<'a> Resolver<'a> {
             }
 
             result.primary_side_effects_data =
-                primary_side_effects(dir, path.text(), result.package_json, found_at);
+                primary_side_effects(dir, path_in_dir, result.package_json, found_at);
             result.package_json = (result.package_json)
                 .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
                 .or(dir.enclosing_package_json);

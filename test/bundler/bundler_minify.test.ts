@@ -1369,6 +1369,13 @@ describe("bundler", () => {
     minifySyntax: true,
     minifyWhitespace: true,
   });
+  itBundled("minify/InlineLongArraySpread", {
+    files: { "/entry.js": `console.log([...[${Buffer.alloc(2 * 65_000, "0,")}], 1].length)` },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").includes("...")).toBe(false);
+    },
+  });
   itBundled("minify/ForAndWhileLoopsWithMissingBlock", {
     files: {
       "/entry.js": /* js */ `

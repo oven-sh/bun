@@ -2092,7 +2092,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "new foo(1, ...[2, 3], 4)" => "new foo(1, 2, 3, 4)"
         if p.should_mangle()
-            && let Some(args) = simplify::inline_spreads_of_array_literals(&e_.args)
+            && let Some(args) = simplify::inline_spreads_in_arguments(&e_.args)
         {
             e_.args = args;
         }

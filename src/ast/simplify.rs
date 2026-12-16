@@ -977,8 +977,12 @@ pub fn inline_spreads_of_array_literals(values: &[Expr]) -> Option<ExprNodeList>
             None => result.push(*value),
         }
     }
+    Some(result)
+}
+
+pub fn inline_spreads_in_arguments(args: &[Expr]) -> Option<ExprNodeList> {
     // V8 does not parse a call with 65,535 arguments, but it spreads more than that
-    (result.len() < 65_000).then_some(result)
+    inline_spreads_of_array_literals(args).filter(|args| args.len() < 65_000)
 }
 
 /// "{a, ...{b, c}, d}" => "{a, b, c, d}"

@@ -1238,8 +1238,12 @@ pub(crate) const COMPILE_ONLY_PARAMS: &[ParamType] = &[
         "--no-script                      Run this command even if package.json has a \"compile\" script"
     ),
 ];
-pub(crate) const COMPILE_HELP_PARAMS: &[ParamType] =
-    concat_params!(COMPILE_ONLY_PARAMS, BUILD_ONLY_PARAMS, TRANSPILER_PARAMS_);
+pub(crate) fn compile_help_params() -> impl Iterator<Item = &'static ParamType> {
+    COMPILE_ONLY_PARAMS
+        .iter()
+        .chain(BUILD_ONLY_PARAMS)
+        .chain(TRANSPILER_PARAMS_)
+}
 const COMPILE_PARAMS: &[ParamType] = concat_params!(COMPILE_ONLY_PARAMS, BUILD_PARAMS);
 
 // TODO: update test completions

@@ -20,8 +20,8 @@ use super::run_compiled::PROGRAM_FILE_FLAG;
 use super::startup_options::read_exec_argv;
 use super::{run_compiled, script_or_command};
 use crate::cli::arguments::{
-    AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_HELP_PARAMS, COMPILE_ONLY_PARAMS,
-    ParamType,
+    AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_ONLY_PARAMS, ParamType,
+    compile_help_params,
 };
 use crate::cli::command::{Context, Tag};
 
@@ -1472,7 +1472,7 @@ pub(crate) fn reject_unknown_compile_flags(cmd: Tag, unknown: &[clap::UnknownLon
         Tag::CompileCommand => ("compile", 0),
         _ => ("build", COMPILE_ONLY_PARAMS.len()),
     };
-    let listed: Vec<&'static str> = (COMPILE_HELP_PARAMS.iter().skip(skipped))
+    let listed: Vec<&'static str> = (compile_help_params().skip(skipped))
         .chain(BASE_PARAMS_)
         .filter(|param| !param.id.msg.is_empty())
         .filter_map(|param| strings::str_utf8(param.names.long?))

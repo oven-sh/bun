@@ -31,11 +31,11 @@ pub(crate) enum Kind {
     StringList,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct NodeOption {
     pub name: &'static str,
     pub kind: Kind,
     flags: u8,
-    default: &'static str,
     help: &'static str,
 }
 
@@ -46,6 +46,13 @@ impl NodeOption {
 
     pub(crate) fn default_is_true(&self) -> bool {
         self.flags & table::TRUE != 0
+    }
+
+    fn default_value(&self) -> &'static str {
+        table::DEFAULTS
+            .iter()
+            .find(|(name, _)| *name == self.name)
+            .map_or("", |(_, value)| value)
     }
 
     fn takes_value(&self) -> bool {
@@ -994,6 +1001,8 @@ pub(crate) fn find_script_arg<'a>(args: &[&'a [u8]]) -> Option<&'a [u8]> {
 }
 
 /// Whether V8 takes the flag, which is then not a mistake.
+// Read while a program starts, where `embed_compressed!` must not be used.
+#[cfg_attr(mordant, allow(compressible_embed))]
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);
     let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
@@ -1573,7 +1582,7 @@ impl<'a> Options<'a> {
                     "--use-system-ca" => return env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
                     _ => {
                         return find(name.as_bytes()).is_some_and(|option| {
-                            option.default_is_true() || option.default == "1"
+                            option.default_is_true() || option.default_value() == "1"
                         });
                     }
                 };
@@ -1595,7 +1604,8 @@ impl<'a> Options<'a> {
     }
 
     pub(crate) fn text_or_default(self, option: &'a NodeOption) -> &'a [u8] {
-        self.text(option.name).unwrap_or(option.default.as_bytes())
+        self.text(option.name)
+            .unwrap_or_else(|| option.default_value().as_bytes())
     }
 
     /// `atoll` or `strtoull` of the value.

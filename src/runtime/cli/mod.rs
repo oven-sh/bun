@@ -2223,7 +2223,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 <b>Flags:<r>"
                 );
                 Output::flush();
-                let params: Vec<_> = (arguments::COMPILE_HELP_PARAMS.iter().copied())
+                let params: Vec<_> = (arguments::compile_help_params().copied())
                     .filter(|param| !param.names.matches_long(b"library"))
                     .collect();
                 bun_clap::simple_help(&params);

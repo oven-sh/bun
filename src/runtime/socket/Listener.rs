@@ -67,6 +67,8 @@ pub(crate) struct Listener {
     default_timeout: bool,
     /// Unless set, accepted sockets carry `Flags::ENDS_ON_PEER_FIN`.
     pub(crate) allow_half_open: bool,
+    /// `UnixOrHost::is_tcp` of `connection`, asked at the first accept. Unless set, accepted sockets carry `Flags::NOT_TCP`.
+    accepts_tcp: OnceCell<bool>,
     /// The `SocketConfig::socket_flags()` this listener was opened with.
     pub(crate) socket_flags: i32,
     pub(crate) strong_data: Strong,
@@ -177,6 +179,18 @@ pub(crate) enum UnixOrHost {
     Fd(Fd),
 }
 
+impl UnixOrHost {
+    /// Whether a socket at this address is a TCP socket. Only a descriptor costs a system call to tell.
+    pub(crate) fn is_tcp(&self) -> bool {
+        match self {
+            UnixOrHost::Host { .. } => true,
+            UnixOrHost::Unix(_) => false,
+            UnixOrHost::Fd(fd) => bun_sys::net::getsockname(*fd)
+                .is_ok_and(|address| address.to_socket_addr().is_some()),
+        }
+    }
+}
+
 impl Listener {
     fn new(
         vm: &VirtualMachine,
@@ -201,6 +215,7 @@ impl Listener {
             pause_on_connect: config.pause_on_connect,
             default_timeout: config.default_timeout,
             allow_half_open: config.allow_half_open,
+            accepts_tcp: OnceCell::new(),
             socket_flags: config.socket_flags(),
             strong_data: Strong::empty(),
             this_value: JsRef::empty(),
@@ -554,10 +569,10 @@ impl Listener {
         );
         flags.set(SocketFlags::PAUSE_ON_CONNECT, self.pause_on_connect);
         flags.set(SocketFlags::ENDS_ON_PEER_FIN, !self.allow_half_open);
-        flags.set(
-            SocketFlags::UNIX,
-            matches!(self.connection.get(), Some(UnixOrHost::Unix(_))),
-        );
+        let accepts_tcp = *self
+            .accepts_tcp
+            .get_or_init(|| self.connection.get().is_some_and(UnixOrHost::is_tcp));
+        flags.set(SocketFlags::NOT_TCP, !accepts_tcp);
         flags
     }
 
@@ -910,7 +925,7 @@ fn connect_finish<const IS_SSL: bool>(
     } else {
         NewSocket::<IS_SSL>::new(Some(handlers))
     };
-    let is_unix = matches!(connection, UnixOrHost::Unix(_));
+    let is_tcp = connection.is_tcp();
     socket_ref.connection.set(Some(connection));
     socket_ref.local_binding.set(local_binding);
     socket_ref
@@ -931,7 +946,7 @@ fn connect_finish<const IS_SSL: bool>(
         f.set(SocketFlags::ENDS_ON_PEER_FIN, !allow_half_open);
         f.set(SocketFlags::PAUSE_ON_CONNECT, pause_on_connect);
         f.set(SocketFlags::WRITE_ONLY_FD, fd_is_write_only);
-        f.set(SocketFlags::UNIX, is_unix);
+        f.set(SocketFlags::NOT_TCP, !is_tcp);
     });
     // Held for the connect attempt regardless of `ref_pollref_on_connect`; `on_open` applies that.
     socket_ref.poll_ref.ref_(bun_io::js_vm_ctx());

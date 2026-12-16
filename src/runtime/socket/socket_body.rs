@@ -1194,11 +1194,12 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.update_flags(|f| f.remove(Flags::QUEUED_TAIL));
         }
         if self.can_end_after_flush() {
-            // A socket that wrote nothing has no tail to lose, and its peer hears the reset, as in Node.
+            // A socket that wrote nothing has no tail to lose. node:net refuses a connection with this `end()`
+            // (`maxConnections`, `blockList`), and the client of a refused connection reads a reset, as in Node.
             self.mark_inactive_closing(
                 input_may_be_unread
                     && self.bytes_written.get() > 0
-                    && !self.flags.get().contains(Flags::UNIX),
+                    && !self.flags.get().contains(Flags::NOT_TCP),
             );
         } else {
             self.arm_tail_timeout();
@@ -3024,7 +3025,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.socket.get().is_detached() {
             return;
         }
-        let _ = self.internal_flush(!self.flags.get().contains(Flags::UNIX));
+        let _ = self.internal_flush(!self.flags.get().contains(Flags::NOT_TCP));
     }
 
     pub(crate) fn terminate(&self, _: &mut JsScope<'_>) {
@@ -3516,8 +3517,8 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
-        /// An AF_UNIX socket. It has no TCP to push, and a close over unread input drops none of what it sent.
-        const UNIX                 = 1 << 20;
+        /// A unix socket, or an adopted descriptor that is no TCP socket. It has no TCP to push, and a close over unread input drops none of what it sent.
+        const NOT_TCP              = 1 << 20;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.

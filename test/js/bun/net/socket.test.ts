@@ -9829,22 +9829,32 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
       `,
       // The server's socket writes, flushes and ends outside a socket handler. The peer only reads.
       "end.js": /* js */ `
+        import { createSocketPair } from "bun:internal-for-testing";
         const [kind, writes] = process.argv.slice(2);
-        const where = kind === "unix" ? { unix: "end.sock" } : { hostname: "127.0.0.1", port: 0 };
-        const opened = Promise.withResolvers();
         const closed = Promise.withResolvers();
         let received = 0;
-        const server = Bun.listen({
-          ...where,
-          ...(kind === "tls" && { tls: { cert: Bun.file("cert.pem"), key: Bun.file("key.pem") } }),
-          socket: { open: opened.resolve, data() {} },
-        });
-        await Bun.connect({
-          ...(kind === "unix" ? where : { hostname: "127.0.0.1", port: server.port }),
-          ...(kind === "tls" && { tls: { rejectUnauthorized: false } }),
-          socket: { data: (_, chunk) => void (received += chunk.length), close: closed.resolve },
-        });
-        const socket = await opened.promise;
+        const reader = { data: (_, chunk) => void (received += chunk.length), close: closed.resolve };
+        let socket, server;
+        if (kind === "fd") {
+          // Two connected unix sockets, each adopted by its descriptor.
+          const [ours, theirs] = createSocketPair();
+          await Bun.connect({ fd: theirs, socket: reader });
+          socket = await Bun.connect({ fd: ours, socket: { data() {} } });
+        } else {
+          const where = kind === "unix" ? { unix: "end.sock" } : { hostname: "127.0.0.1", port: 0 };
+          const opened = Promise.withResolvers();
+          server = Bun.listen({
+            ...where,
+            ...(kind === "tls" && { tls: { cert: Bun.file("cert.pem"), key: Bun.file("key.pem") } }),
+            socket: { open: opened.resolve, data() {} },
+          });
+          await Bun.connect({
+            ...(kind === "unix" ? where : { hostname: "127.0.0.1", port: server.port }),
+            ...(kind === "tls" && { tls: { rejectUnauthorized: false } }),
+            socket: reader,
+          });
+          socket = await opened.promise;
+        }
         const payload = Buffer.alloc(32, "z");
         for (let i = 1; i < writes; i++) {
           socket.write(payload);
@@ -9853,7 +9863,7 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
         if (writes > 0) socket.end(payload);
         else socket.end();
         await closed.promise;
-        server.stop(true);
+        server?.stop(true);
         console.log(received);
       `,
       // A write larger than the send buffer, ended when it has drained.
@@ -9933,9 +9943,9 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
     });
   });
 
-  // Nothing to push, and a close over unread input drops nothing that was sent.
-  it.concurrent("unix: two flushed writes and end(data)", async () => {
-    expect(await run("end.js", "unix", "3")).toEqual({ stdout: "96\n", calls: { send: 3 }, exitCode: 0 });
+  // A unix socket, by its path or as an adopted descriptor: nothing to push, and a close over unread input drops nothing that was sent.
+  it.concurrent.each(["unix", "fd"])("%s: two flushed writes and end(data)", async kind => {
+    expect(await run("end.js", kind, "3")).toEqual({ stdout: "96\n", calls: { send: 3 }, exitCode: 0 });
   });
 
   it.concurrent("tcp: end() of a socket that wrote nothing", async () => {

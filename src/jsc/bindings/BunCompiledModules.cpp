@@ -2638,6 +2638,15 @@ JSValue errorIfUnseenCodeIsRefused(JSGlobalObject* globalObject, ASCIILiteral bu
     return createCodeNotCompiledError(globalObject, makeString("Cannot use "_s, builtin, ": this executable only runs code that was compiled into it."_s));
 }
 
+JSValue errorIfBuildSawNoAddon(JSGlobalObject* globalObject, const String& path)
+{
+    const AOT::Image* image = AOT::Image::current();
+    if (!image || !(image->programTables().flags & AOT::ProgramTables::expectsNoAddon)) [[likely]]
+        return {};
+    constexpr unsigned longestPathShown = 4096; // makeString() crashes if the message is too long for a string.
+    return createCodeNotCompiledError(globalObject, makeString("Cannot load '"_s, StringView(path).left(longestPathShown), "': the build worked out what threads share without seeing that this program loads a native addon. Write process.dlopen(...) where it's loaded, or embed it with a require() of a constant path."_s));
+}
+
 JSValue errorIfBuildSawNoPlugin(JSGlobalObject* globalObject)
 {
     bool isCompiledWithoutPlugins = hasCompiledModules() && !Bun__compiledProgramNamesPlugin() && (isBunTest || !(Bun__compiledProgramRunsInPlace() || Bun__AOT__allowsCodeFromDisk()));

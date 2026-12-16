@@ -1,5 +1,6 @@
 // Ways from one thread to another through prototypes. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
+import { copyFileSync } from "fs";
 import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "path";
 import "./hardened"; // Declares "locked environment".
@@ -270,6 +271,75 @@ describe.concurrent("what can reach any object", () => {
     const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
     expect(stdout + stderr).toContain(isAnalyzed ? "sharing: none" : "sharing: not analyzed");
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("an addon", () => {
+  let library: string | undefined;
+  function compileAddon() {
+    using dir = tempDir("addon-that-says-it-is-loaded", {
+      "addon.c": `long write(int, const void*, unsigned long);
+        int napi_create_int32(void*, int, void**);
+        int napi_set_named_property(void*, void*, const char*, void*);
+        __attribute__((constructor)) static void announce(void) { write(1, "loaded\\n", 7); }
+        void* napi_register_module_v1(void* env, void* exports) {
+          void* value;
+          napi_create_int32(env, 42, &value);
+          napi_set_named_property(env, exports, "it", value);
+          return exports;
+        }`,
+    });
+    return compileFixture(join(String(dir), "addon.c"), { flags: isMacOS ? ["-undefined", "dynamic_lookup"] : [] });
+  }
+
+  const start = `new Thread(() => {}).join();`;
+  const named = `${start} import named from "./addon.node" with { type: "file" };`;
+  const hidden = (path = "path") => `event.target.process[name](addon, ${path})`;
+  const loaded = "loaded\n42\n";
+  const refused = `ERR_CODE_NOT_COMPILED Cannot load '<path>': the build worked out what threads share without seeing that this program loads a native addon. Write process.dlopen(...) where it's loaded, or embed it with a require() of a constant path.\n`;
+
+  const program = (head: string, load: string) => `
+    const [name, path] = process.argv.slice(2), addon = { exports: {} }, event = new Event("any");
+    dispatchEvent(event);
+    ${head}
+    try { ${load}; console.log(addon.exports.it); } catch (error) { console.log(error.code, error.message); }`;
+
+  test.each([
+    ["is not looked for by an analyzed program", start, "ERR_CODE_NOT_COMPILED"],
+    ["is looked for by an analyzed program that names one", `${named} if (!named) throw 0;`, "ERR_DLOPEN_FAILED"],
+  ])("%s", async (_, head, code) => {
+    using dir = tempDir("missing-addon", { "main.mjs": program(head, hidden()), "addon.node": "unused" });
+    const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
+    const build = await spawn(bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe");
+    expect(build.stdout + build.stderr).toContain("sharing: none");
+    expect(await spawn(join(String(dir), "main.exe"), "dlopen", "./missing.node")).toMatchObject({
+      stdout: expect.stringMatching(`^${code} `),
+      exitCode: 0,
+    });
+  });
+
+  // On Windows an addon needs an import library.
+  test.skipIf(isWindows || !!without("C compiler")).each<[string, string, string, string, string[]]>([
+    ["is refused out of sight", start, hidden(), refused, []],
+    ["is refused out of sight with code from disk", start, hidden(), refused, ["--aot-allow-code-from-disk"]],
+    ["is loaded by process.dlopen()", start, `process.dlopen(addon, path)`, loaded, []],
+    ["is loaded by require()", start, `addon.exports = require("./addon.node")`, loaded, []],
+    ["is loaded out of sight without threads", "", hidden(), loaded, []],
+    ["is loaded out of sight without the analysis", start, hidden(), loaded, ["--aot-testing=ShareEverything"]],
+    ["is loaded out of sight beside a load in sight", `${start} if (!path) process.dlopen();`, hidden(), loaded, []],
+    ["is loaded out of sight if it is named", named, hidden("named"), loaded, []],
+    ["is loaded out of sight if it is named and stays on disk", named, hidden("named"), loaded, ["--compile-in-place"]],
+  ])("%s", async (_, head, load, expected, flags) => {
+    using dir = tempDir("addon-out-of-sight", { "main.mjs": program(head, load) });
+    const path = join(String(dir), "addon.node");
+    copyFileSync((library ??= compileAddon()), path);
+    const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
+    expect(await spawn(bunExe(), "compile", "main.mjs", ...flags, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
+    expect(await spawn(join(String(dir), "main.exe"), "dlopen", path)).toMatchObject({
+      stdout: expected.replace("<path>", path),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

@@ -555,6 +555,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         filename = fileURL.fileSystemPath();
     }
 
+    if (JSValue error = Bun::errorIfBuildSawNoAddon(globalObject, filename)) [[unlikely]]
+        return JSC::throwVMError(globalObject, scope, error);
+
     UTF8CString utf8;
 
     // Support embedded .node files

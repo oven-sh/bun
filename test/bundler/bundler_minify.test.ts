@@ -3394,6 +3394,16 @@ describe.concurrent("generated code", () => {
     expect(restructured / plain).toBeLessThan(8);
   });
 
+  test("a chain of unused import aliases takes linear time", async () => {
+    const chain = (step: number) => repeat(isDebug ? 5_000 : 20_000, i => `import a${i + 1} = a${i + 1 + step}.b;`);
+    const [none, ...chains] = await Promise.all([
+      timeOfBuild(chain(1e6)),
+      timeOfBuild(chain(1)),
+      timeOfBuild(chain(-1), "--no-bundle"),
+    ]);
+    expect(Math.max(...chains) / none).toBeLessThan(5);
+  });
+
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");
     const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));

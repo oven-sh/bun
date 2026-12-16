@@ -6819,8 +6819,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 if self.is_import_item.contains(refs[0]) {
-                    self.record_usage(refs[0]);
-                    self.note_metadata_use(refs[0]);
+                    // Not counted as a use: a type such as `z.infer` would keep all of `z` in a bundle.
                     *current_expr = self.new_expr(
                         E::ImportIdentifier {
                             ref_: refs[0],

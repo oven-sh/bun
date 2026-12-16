@@ -105,7 +105,11 @@ impl BundleV2<'_> {
         }
     }
 
-    pub(crate) fn wasm_file_for_dev_server(&self, file: usize) -> Option<DevServerWasmFile> {
+    pub(crate) fn wasm_file_for_dev_server(
+        &self,
+        file: usize,
+        target: Target,
+    ) -> Option<DevServerWasmFile> {
         let files = &self.graph.input_files;
         let source = &files.items_source()[file];
         // A file that changed is loaded again without the `type` that it was imported with.
@@ -116,7 +120,7 @@ impl BundleV2<'_> {
         }
         // `IS_LOADED_BY_PLUGIN` does not tell of a native plugin.
         let is_on_disk = source.path.is_file() && self.plugins.is_none();
-        Some(match self.graph.ast.items_target()[file] {
+        Some(match target {
             Target::Browser => DevServerWasmFile::Fetched,
             _ if is_on_disk => DevServerWasmFile::OnDisk,
             _ => DevServerWasmFile::Base64(bun_base64::encode_alloc(&source.contents)),
@@ -157,6 +161,7 @@ impl BundleV2<'_> {
                     let name = format!("url-{:x}", bun_wyhash::hash(url));
                     let module = self.enqueue_module_of_source(
                         name.as_bytes(),
+                        b"",
                         browser_module(Some(url)),
                         Target::Browser,
                     )?;
@@ -213,8 +218,8 @@ impl BundleV2<'_> {
     fn bundle_source_of_record(&mut self, importer: usize, index: usize, module: Option<u32>) {
         let record = &mut self.graph.ast.items_import_records_mut()[importer][index];
         record.flags |= ImportRecordFlags::IMPORTS_BUNDLED_SOURCE;
-        record.loader = None;
         if let Some(module) = module {
+            record.set_attributes(Default::default());
             record.phase = ImportPhase::Evaluation;
             record.source_index = Index::init(module);
             record.path.is_disabled = false;
@@ -243,7 +248,7 @@ impl BundleV2<'_> {
         self.graph.input_files.items_side_effects_mut()[file] = SideEffects::HasSideEffects;
 
         let placeholder = self.placeholder_of_copy(file as u32);
-        let placeholder: &[u8] = self.graph.heap.alloc_slice_copy(placeholder.as_bytes());
+        let placeholder: &[u8] = self.graph.heap.alloc_slice_copy(&placeholder);
         let parts = self.graph.ast.items_parts()[module].iter();
         let mut statements = parts.flat_map(|part| part.stmts.slice());
         let path = statements.find_map(|it| match it.data {
@@ -275,6 +280,7 @@ impl BundleV2<'_> {
                 targets[file],
                 sources[file].path.namespace,
                 sources[file].path.text,
+                sources[file].path.ignored_suffix(),
             )
         };
         if let Some(&(_, module)) = generated.iter().find(|it| key(it.0) == key(file)) {
@@ -285,11 +291,15 @@ impl BundleV2<'_> {
             Target::Browser => browser_module(None),
             _ => inline_module(&sources[file].contents),
         };
+        let suffix = sources[file].path.ignored_suffix();
         let name = match &sources[file].path {
-            path if path.is_file() => self.path_with_pretty_initialized(path, target)?.pretty,
+            path if path.is_file() => {
+                let pretty = self.path_with_pretty_initialized(path, target)?.pretty;
+                pretty.strip_suffix(suffix).unwrap_or(pretty)
+            }
             path => path.text,
         };
-        let module = self.enqueue_module_of_source(name, text, target)?;
+        let module = self.enqueue_module_of_source(name, suffix, text, target)?;
         generated.push((file, module));
         Ok(Some(module))
     }
@@ -297,6 +307,7 @@ impl BundleV2<'_> {
     fn enqueue_module_of_source(
         &mut self,
         name: &[u8],
+        suffix: &[u8],
         text: String,
         target: Target,
     ) -> Result<u32, bun_alloc::AllocError> {
@@ -305,7 +316,8 @@ impl BundleV2<'_> {
         path.pretty = self
             .graph
             .heap
-            .alloc_slice_copy(&[NAMESPACE, b":", name].concat());
+            .alloc_slice_copy(&[NAMESPACE, b":", name, suffix].concat());
+        path.ignored_suffix_len = suffix.len() as u32;
         let mut source = bun_ast::Source {
             path,
             contents: text.into_bytes().into(),
@@ -338,42 +350,47 @@ impl BundleV2<'_> {
                 let file = record.source_index.get();
                 let placeholder = self.placeholder_of_copy(file);
                 let record = &mut self.graph.ast.items_import_records_mut()[importer][index];
-                record.path = fs::Path::init_with_pretty(
-                    self.graph.heap.alloc_slice_copy(placeholder.as_bytes()),
-                    self.graph.input_files.items_source()[file as usize]
-                        .path
-                        .pretty,
-                );
+                record.path = fs::Path::init(self.graph.heap.alloc_slice_copy(&placeholder));
+                record.set_attributes(Default::default());
                 record.source_index = Index::INVALID;
                 record.flags |= ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS;
             }
         }
     }
 
-    pub(crate) fn placeholder_of_copy(&self, index: u32) -> String {
+    /// Each query makes a module of its own. Bun does not resolve a bare `#hash`, and a `data:` URL has no query.
+    pub(crate) fn query_of_copy(&self, index: u32) -> &[u8] {
+        let path = &self.graph.input_files.items_source()[index as usize].path;
+        match path.ignored_suffix() {
+            _ if self.transpiler.options.compile_mode.is_standalone_html() => b"",
+            query @ [b'?', ..] => query,
+            _ => b"",
+        }
+    }
+
+    pub(crate) fn placeholder_of_copy(&self, index: u32) -> Vec<u8> {
         // A standalone page holds its assets as `data:` URLs.
         let kind = match self.transpiler.options.compile_mode.is_standalone_html() {
             true => QueryKind::Asset,
             false => QueryKind::ModuleSource,
         };
         let prefix = self.unique_key;
-        UniqueKey {
+        let key = UniqueKey {
             prefix,
             kind,
             index,
-        }
-        .to_string()
+        };
+        [key.to_string().as_bytes(), self.query_of_copy(index)].concat()
     }
 
     /// The prefix and the path that replace `placeholder_of_copy` in a string literal. They resolve against the chunk.
     pub(crate) fn reference_to_copy<'p>(
         &self,
-        file: u32,
+        target: Target,
         public_path: &'p [u8],
         chunk_dir: &[u8],
         copy: &[u8],
     ) -> (&'p [u8], Path) {
-        let target = self.graph.ast.items_target()[file as usize];
         let uses_public_path = match target {
             Target::Browser => {
                 public_path.starts_with(b"/") || strings::contains(public_path, b"://")

@@ -7,6 +7,7 @@ const calls = {
   builtin: () => import.source("node:fs"),
   bun: () => import.source("bun"),
   "as text": () => import.source("./invalid.wasm", { with: { type: "text" } }),
+  "as bytes": () => import.source("./invalid.wasm", { with: { type: "bytes" } }),
   "esm by name": () => import.source(hidden("./esm.mjs")),
   "cjs by name": () => import.source(hidden("./cjs.cjs")),
   statement: () => import("./statement.mjs"),

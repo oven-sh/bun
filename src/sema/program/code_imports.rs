@@ -38,7 +38,9 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             && !context.host.is_name_for_transpiler_alone(name)
             && analyzed.analysis.path_to_resolve_from(index).is_none();
         let kind = CodeImportKind::from_site(site.kind);
-        is_resolved_from_file.then(|| (name, kind, CodeImportForm::from_site(site.kind)))
+        // `resolve_site()` asks with the attributes, which is another question.
+        (is_resolved_from_file && site.attributes.is_none())
+            .then(|| (name, kind, CodeImportForm::from_site(site.kind)))
     });
     context.host.prepare_to_resolve(key.path, &mut names);
     for (index, site) in sites.iter().enumerate() {
@@ -144,7 +146,13 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             kind: loader_kind(site),
             is_linked_by_bundler: matches!(site.specifier, ImportSpecifier::Constant(_))
                 && is_linked_by_bundler(hir, bound, site.kind),
-            type_attribute: loader_attribute(hir, site).map(|value| atoms.bytes(value)),
+            type_attribute: loader_attribute(hir, site)
+                .map(|value| atoms.bytes(value))
+                .filter(|value| {
+                    !(site.specifier_of_re_export()).is_some_and(|it| {
+                        context.host.is_ignored_by_re_export(value, atoms.bytes(it))
+                    })
+                }),
             may_have_unread_type: may_have_unread_type(hir, site),
             embed_attribute: embed_attribute(hir, site).map(|value| atoms.bytes(value)),
             statement: match site.kind {
@@ -481,10 +489,24 @@ fn resolve_site<'r>(
     if is_macro_import(hir, site) {
         return SiteResolution::Constant(CodeResolution::Erased);
     }
+    let attributes =
+        written_attributes(hir, site, |atom| atoms.bytes(atom).to_vec()).unwrap_or_default();
     let resolution = match is_unknown(specifier) {
         true => CodeResolution::NotFound(CodeFailure::ModuleNotFound),
-        false => resolve_specifier(context, key, specifier, kind),
+        false => resolver.resolve_code(&CodeRequest {
+            specifier,
+            importer: key.path,
+            directory: &directory_of_request(context, key, form),
+            kind: kind.0,
+            form,
+            attributes: &attributes,
+        }),
     };
+    if let CodeResolution::File(file) = resolution
+        && !attributes.is_empty()
+    {
+        context.host.note_import_attributes(file.path, attributes);
+    }
     let resolution = leave_outside_with_package(context, key, hir, site, names, resolution)
         .unwrap_or(resolution);
     let resolution =
@@ -529,6 +551,7 @@ fn leave_outside_with_package<'r>(
         directory: &directory_of_request(context, key, form),
         kind: CodeImportKind::from_site(site.kind),
         form,
+        attributes: &[],
     };
     let resolver = context.resolver;
     if !resolver.leads_into_package_left_outside(&request, file.path) {
@@ -742,6 +765,7 @@ fn resolve_specifier<'r>(
         directory: &directory_of_request(context, key, form),
         kind,
         form,
+        attributes: &[],
     })
 }
 
@@ -778,6 +802,25 @@ fn constant_prefix<'a>(atoms: &'a Interner<'_>, specifier: ImportSpecifier) -> &
 fn type_attribute(hir: &hir::File<'_>, site: &ImportSite) -> Option<Atom> {
     let attributes = site.attributes.some()?;
     hir.import_attribute(attributes, known::r#type)
+}
+
+fn written_attributes(
+    hir: &hir::File<'_>,
+    site: &ImportSite,
+    text: impl Fn(Atom) -> Vec<u8>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let is_import = CodeImportKind::from_site(site.kind) == CodeImportKind::Import;
+    let ExprKind::Object(props) = hir[site.attributes.some().filter(|_| is_import)?].kind else {
+        return None;
+    };
+    let entries =
+        props.iter().filter_map(
+            |prop| match (hir[prop].key, hir[hir[prop].value.some()?].kind) {
+                (PropKey::Name(key), ExprKind::String(value)) => Some((text(key), text(value))),
+                _ => None,
+            },
+        );
+    Some(entries.collect())
 }
 
 fn is_macro_import(hir: &hir::File<'_>, site: &ImportSite) -> bool {
@@ -1020,8 +1063,14 @@ fn add_target<'r>(
         loader,
     };
     let index = targets.len() as u32;
-    let has_type_of_shared_kind =
-        may_have_unread_type || type_attribute.is_some_and(|it| it != b"json");
+    // `add_re_export_import_record` of the parser drops its type.
+    let is_plain_data_export = || {
+        matches!(statement, Some(ModuleStatement::Export))
+            && host.is_implied_by_extension(file.path, loader)
+            && !host.loads_as_code(file.path, loader)
+    };
+    let has_type_of_shared_kind = may_have_unread_type
+        || type_attribute.is_some_and(|it| it != b"json" && !is_plain_data_export());
     let is_code = || {
         host.loads_as_code(file.path, loader) && {
             let untyped = resolver.loader_request(file.path, kind, None, None);

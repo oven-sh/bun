@@ -243,6 +243,18 @@ pub struct ImportSite {
     pub is_host_value: bool,
 }
 
+impl ImportSite {
+    pub fn specifier_of_re_export(&self) -> Option<Atom> {
+        match (self.kind, self.specifier) {
+            (
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_),
+                ImportSpecifier::Constant(specifier),
+            ) => Some(specifier),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct ScanInputs<'a, 's> {
     pub hir: &'a File<'s>,
     pub bound: &'a Bound<'s>,

@@ -797,6 +797,61 @@ describe("bundler", async () => {
     },
   });
 
+  for (const target of ["node", "browser", "bun"] as const) {
+    for (const bundling of [true, false]) {
+      itBundled(`${target}/external-import-attributes-${bundling ? "bundle" : "no-bundle"}`, {
+        target,
+        bundling,
+        minifyWhitespace: !bundling,
+        external: bundling ? ["pkg"] : undefined,
+        outfile: "/out.mjs",
+        files: {
+          "/entry.js": /* js */ `
+            import a from "pkg/a.json" with { type: "json" };
+            export { default as b } from "pkg/a.json" assert { type: "json" };
+            export * as c from "pkg/a.json" with { type: "json" };
+            export * from "pkg/a.json" with { type: "json" };
+            export { a };
+          `,
+        },
+        runtimeFiles: {
+          "/node_modules/pkg/a.json": `1`,
+          "/test.mjs": `import { a, b, c } from "./out.mjs"; console.log([a, b, c.default].join());`,
+        },
+        run: { file: "/test.mjs", runtime: target === "bun" && bundling ? "bun" : "node", stdout: "1,1,1" },
+      });
+    }
+  }
+
+  itBundled("bun/external-re-export-of-json-with-comments", {
+    target: "bun",
+    external: ["pkg"],
+    files: { "/entry.js": `export { default } from "pkg/tsconfig.json" with { type: "json" };` },
+    runtimeFiles: {
+      "/node_modules/pkg/tsconfig.json": `{ "a": /* comment */ 1 }`,
+      "/test.js": `import config from "./out.js"; console.log(config.a);`,
+    },
+    run: { file: "/test.js", stdout: "1" },
+  });
+
+  itBundled("node/external-import-with-a-type-of-bun", {
+    target: "node",
+    external: ["pkg"],
+    outfile: "/out.mjs",
+    files: {
+      "/entry.js": /* js */ `
+        import a from "pkg/a.mjs" with { type: "js" };
+        import "pkg/a.mjs" with { type: "text" };
+        import "pkg/a.mjs" with { type: "javascript" };
+        import "pkg/a.mjs" with { runtime: "shared" };
+        export { default } from "pkg/a.mjs" with { type: "file" };
+        console.log(a);
+      `,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.mjs": `export default "a"` },
+    run: { runtime: "node", stdout: "a" },
+  });
+
   describe("handles empty files", () => {
     for (const target of ["bun", "node", "browser"] as const) {
       itBundled(`${target}/loader-empty-text-file`, {
@@ -833,6 +888,66 @@ describe("bundler", async () => {
   // Lazy-export modules (JSON, TOML, CSS modules, ...) used to crash the
   // printer when bundled with the dev server's module format.
   // https://github.com/oven-sh/bun/issues/31943
+  describe("import phases", () => {
+    const files = {
+      "/entry.js": /* js */ `
+        import defer * as a from "pkg";
+        import source b from "pkg";
+        console.log(a.x, b, import.defer("pkg"), import.source("pkg"));
+      `,
+      "/node_modules/pkg/index.js": `export let x = 1; export default 2;`,
+    };
+    itBundled("phases/external", {
+      files,
+      external: ["pkg"],
+      minifyWhitespace: true,
+      onAfterBundle: api =>
+        api
+          .expectFile("/out.js")
+          .toBe(
+            `import defer*as a from"pkg";import source b from"pkg";console.log(a.x,b,import.defer("pkg"),import.source("pkg"));\n`,
+          ),
+    });
+    for (const [format, why] of [
+      ["esm", "unless they are external"],
+      ["cjs", `with the "cjs" output format`],
+      ["iife", `with the "iife" output format`],
+    ] as const) {
+      itBundled(`phases/unsupported-${format}`, {
+        files: { ...files, "/entry.js": files["/entry.js"].replace("import defer", "import") },
+        format,
+        external: format === "esm" ? [] : ["pkg"],
+        bundleErrors: {
+          "/entry.js": ["source phase", "deferred", "source phase"].map(phase =>
+            format === "esm" && phase === "source phase"
+              ? `Cannot import the source of "pkg" because it does not load as a WebAssembly file`
+              : `Bundling ${phase} imports is not supported ${why}`,
+          ),
+        },
+      });
+    }
+    itBundled("phases/deferred-and-disabled-does-not-warn", {
+      backend: "cli",
+      target: "browser",
+      files: { "/entry.js": `import defer * as fs from "node:fs"; console.log(fs.readFile);` },
+      run: { stdout: "undefined" },
+    });
+    itBundled("phases/deferred-is-eager", {
+      backend: "cli",
+      files: {
+        "/entry.js": `import defer * as a from "pkg"; console.log(a.x);`,
+        "/node_modules/pkg/index.js": `import defer * as b from "./b.js"; export let x = b.x;`,
+        "/node_modules/pkg/b.js": `export let x = 1;`,
+      },
+      bundleWarnings: {
+        "/entry.js": [
+          "Bundling deferred imports is not supported unless they are external, so this module is evaluated eagerly",
+        ],
+      },
+      run: { stdout: "1" },
+    });
+  });
+
   describe("internal_bake_dev lazy exports", () => {
     itBundled("bake-dev/loader-json-default-import", {
       format: "internal_bake_dev",
@@ -1066,7 +1181,46 @@ describe("source phase imports", () => {
       run: { stdout },
     });
   }
+  for (const [name, options] of Object.entries({
+    bun: { target: "bun", outdir: "/out" },
+    browser: { target: "browser", outdir: "/out", splitting: true },
+    bytecode: { compile: true, format: "esm", bytecode: true },
+  } as const)) {
+    itBundled(`source-phase/${name}+each query is a module of its own`, {
+      ...options,
+      files: {
+        "/entry.js": /* js */ `
+          import source plain from "./add.wasm";
+          import source first from "./add.wasm?v=1.0";
+          const [again, second] = [await import.source("./add.wasm?v=1.0"), await import.source("./add.wasm?v=2.0")];
+          console.log(first === again, first === plain, first === second, String(second));
+        `,
+        "/add.wasm": add,
+      },
+      run: { stdout: "true false false [object WebAssembly.Module]" },
+    });
+  }
   for (const target of ["bun", "browser"] as const) {
+    itBundled(`source-phase/${target}+plugin that reads the suffix`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import source a from "./op.wasm?sub";
+          import source b from "./op.wasm?mul";
+          import source c from "./op.wasm#mul";
+          console.log([a, b, c].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+        `,
+        "/op.wasm": add,
+      },
+      outdir: "/out",
+      plugins(build) {
+        build.onLoad({ filter: /\.wasm$/ }, ({ suffix }) => ({
+          contents: suffix === "?sub" ? sub : mul,
+          loader: "wasm",
+        }));
+      },
+      run: { stdout: "-1,12,12" },
+    });
     itBundled(`source-phase/${target}+file loader`, {
       target,
       files: oneImport,

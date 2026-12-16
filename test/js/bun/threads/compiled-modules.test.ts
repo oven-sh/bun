@@ -1894,6 +1894,70 @@ test.concurrent.each<[name: string, files: Record<string, string>]>([
   120_000,
 );
 
+test.concurrent(
+  "code that runs during a link waits for a module whose thread is waiting to link",
+  async () => {
+    using own = tempDir("threads-code-in-link", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { letOthersBlock, signal, until } from "./helpers.cjs";
+        const [how, first] = process.argv.slice(2);
+        const loads = [() => require("package/outer.cjs").value];
+        if (how.endsWith("chain")) loads.push(() => require("package/outermost.cjs").value);
+        // There is one carrier, so the new thread runs when this one has blocked.
+        const passTurnOnceBlocked = () => new Thread(() => signal("turn"));
+        globalThis.beforeLink = first === "thread" ? passTurnOnceBlocked : () => (signal("turn"), until("asks"), letOthersBlock());
+        globalThis.passTurnOnceBlocked = passTurnOnceBlocked;
+        globalThis.inLink = () => {
+          signal("turn");
+          until("turn", loads.length + 1);
+          signal("asks");
+          console.log(loads.at(-1)());
+        };
+        globalThis.compilesBetween = () => import("./between.mjs");
+
+        // The file runs in a link if it is imported behind another import, before the first thread starts.
+        if (how === "getter" || how.startsWith("overlap")) require("package/getter.cjs"), import("package/reader.mjs");
+        else if (how === "below disk") import("./requirer.mjs"), import("./file.cjs");
+        else import("./earlier.mjs"), import("./file.cjs");
+        loads.forEach((load, index) => new Thread(() => (until("turn", index + 1), console.log(load()))));`,
+      "earlier.mjs": `export {};`,
+      "requirer.mjs": `require("package/importer.mjs"); export {};`,
+      "between.mjs": `import "./file.cjs";`,
+      "file.cjs": `exports.value = inLink();`,
+      "node_modules/package/importer.mjs": `import "../../between.mjs";`,
+      "node_modules/package/reader.mjs": `import { ReadStream as value } from "node:fs"; export default value;`,
+      // Only the getters that a built-in module has by itself are left for the link to call.
+      "node_modules/package/getter.cjs": `require("./lists-exports.mjs"); Object.defineProperty(require("node:fs"), "ReadStream", { get: inLink });`,
+      "node_modules/package/lists-exports.mjs": `import "node:fs";`,
+      "node_modules/package/outermost.cjs": `passTurnOnceBlocked(); exports.value = require("./outer.cjs").value;`,
+      "node_modules/package/outer.cjs": `
+        beforeLink();
+        exports.value = require(process.argv[2].startsWith("overlap") ? "./above-reader.mjs" : "./lib.mjs").value;`,
+      "node_modules/package/above-reader.mjs": `import "./reader.mjs"; export var value = 1;`,
+      "node_modules/package/lib.mjs": `export var value = 1;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = { ...bunEnv, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
+    async function expectOutputs(command: string[], outputs: Record<string, string>) {
+      for (const [how, stdout] of Object.entries(outputs)) {
+        for (const first of ["thread", "main"]) {
+          await using proc = Bun.spawn({ cmd: [...command, how, first], cwd: String(own), env, stderr: "pipe" });
+          const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect([how, first, ...result]).toEqual([how, first, stdout, "", 0]);
+        }
+      }
+    }
+    // With an overlap the cycle is real: the thread needs the module that is being linked.
+    const ofGetters = { "getter": "1\n1\n", "overlap": "undefined\n1\n", "overlap in a chain": "undefined\n1\n1\n" };
+    await expectOutputs([bunExe(), "--useJSThreads", main], ofGetters);
+    if (await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))
+      await expectOutputs([outfile], { "file": "1\n1\n", "below disk": "1\n1\n", "chain": "1\n1\n1\n", ...ofGetters });
+  },
+  120_000,
+);
+
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();

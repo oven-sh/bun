@@ -828,9 +828,10 @@ function patchImporters(mod: HMRModule) {
   const exports = getEsmExports(mod);
   for (const importer of importers) {
     if (!importer.esm || !importer.updateImport) continue;
-    const index = importer.imports!.indexOf(mod);
-    if (index === -1) continue; // require or dynamic import
-    importer.updateImport![index](exports);
+    // A require or a dynamic import has no slot, and two imports can resolve to one module.
+    importer.imports!.forEach((imported, index) => {
+      if (imported === mod) importer.updateImport![index](exports);
+    });
   }
 }
 

@@ -398,12 +398,21 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
     ) -> DeduplicatedImportResult {
-        let path_text = p.import_records.items()[import_record_index as usize]
-            .path
-            .text;
-        let gop = self.imports_seen.get_or_put(path_text);
-        if gop.found_existing {
-            let stmt_index = gop.value_ptr.stmt_index;
+        let records = p.import_records.items();
+        let attributes_of = |index: u32| {
+            (records[index as usize].attributes.entries.iter()).map(|it| (it.key, it.value))
+        };
+        let gop = self
+            .imports_seen
+            .get_or_put(records[import_record_index as usize].path.text);
+        if !gop.found_existing {
+            *gop.value_ptr = ImportRef {
+                stmt_index: u32::try_from(self.stmts.len()).expect("int cast"),
+            };
+        } else if let js_ast::StmtData::SImport(mut stmt) = self.stmts[gop.value_ptr.stmt_index as usize].data
+            // With other attributes, a plugin can resolve it to another module.
+            && attributes_of(stmt.import_record_index).eq(attributes_of(import_record_index))
+        {
             // Disable this one since an older record is getting used.  It isn't
             // practical to delete this import record entry since an import or
             // require expression can exist.
@@ -411,9 +420,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 .flags
                 .insert(import_record::Flags::IS_UNUSED);
 
-            let js_ast::StmtData::SImport(mut stmt) = self.stmts[stmt_index as usize].data else {
-                unreachable!()
-            };
             // The surviving record may have been marked is_unused by barrel
             // optimization (when the first export-from statement's exports
             // were all deferred). Since we are merging new items into it,
@@ -485,9 +491,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             loc,
         ));
 
-        *gop.value_ptr = ImportRef {
-            stmt_index: u32::try_from(self.stmts.len() - 1).expect("int cast"),
-        };
         DeduplicatedImportResult {
             namespace_ref,
             import_record_index,

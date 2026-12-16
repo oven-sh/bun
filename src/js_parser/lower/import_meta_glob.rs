@@ -972,7 +972,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             self.options.import_meta_glob,
             ImportMetaGlobMode::LeaveAsWritten
         ) && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
-            && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
     }

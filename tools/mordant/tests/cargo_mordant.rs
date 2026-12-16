@@ -2667,3 +2667,33 @@ fn a_helper_that_borrows_a_large_constant_is_still_seen_through() {
     let body = world.body(world.find("demo::set")[0]).expect("a body");
     assert!(body.promoted.is_empty());
 }
+
+#[test]
+fn compressible_embed_takes_the_strictest_level_of_a_module() {
+    let main = "#[deny(compressible_embed)]\nstatic A: &str = include_str!(\"a.txt\");\n\
+                static B: &str = include_str!(\"b.txt\");\nfn main() {\n    print!(\"{A}{B}\");\n}\n";
+    let (a, b) = ("small\n".repeat(1000), "large\n".repeat(2000));
+    let files = [("src/main.rs", main), ("src/a.txt", &a), ("src/b.txt", &b)];
+    let out = cargo_mordant(&workspace("embed_levels", &files));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error: the 2 files"), "{stderr}");
+}
+
+#[test]
+fn a_disabled_lint_is_silent_while_the_other_lint_of_its_pass_runs() {
+    let main = "static A: &str = include_str!(\"a.txt\");\n\
+                static B: [&str; 1000] = [\"b\"; 1000];\nfn main() {\n    print!(\"{A}{B:?}\");\n}\n";
+    let lints = ["compressible_embed", "wide_table"];
+    for off in lints {
+        let config = format!("[mordant]\ndisabled = [\"{off}\"]\n");
+        let text = "text\n".repeat(3000);
+        let files = [
+            ("src/main.rs", main),
+            ("src/a.txt", &text),
+            ("mordant.toml", &config),
+        ];
+        let out = stderr(&cargo_mordant(&workspace("one_of_two_disabled", &files)));
+        let found = lints.map(|it| out.contains(&format!("#[warn({it})]")));
+        assert_eq!(found, lints.map(|it| it != off), "{out}");
+    }
+}

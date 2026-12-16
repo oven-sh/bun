@@ -2090,7 +2090,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.should_mangle() {
             if let Some(mangled) = p.mangle_call(expr.loc, &mut e_)
-                && !p.hides_from_bundler(mangled)
+                && !p.must_stay_a_call(mangled)
             {
                 *e = mangled;
             } else if p.inlines_after_linking() {

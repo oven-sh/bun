@@ -45,8 +45,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// "const a = 'b'.toString(); require(a)" is a way to keep "b" out of a bundle.
-    pub(crate) fn hides_from_bundler(&self, result: Expr) -> bool {
-        self.options.bundle && result.known_primitive() == PrimitiveType::String
+    /// "enum E { A = (1).toString() }" has a reverse mapping, and "enum E { A = '1' }" has none.
+    pub(crate) fn must_stay_a_call(&self, result: Expr) -> bool {
+        let is_in_enum =
+            (self.current_scope.ts_namespace.as_ref()).is_some_and(|it| it.is_enum_scope);
+        (self.options.bundle || is_in_enum) && result.known_primitive() == PrimitiveType::String
     }
 
     /// A variable that holds a constant is inlined: into a path, or for a macro even if it changes.

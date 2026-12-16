@@ -6540,6 +6540,25 @@ describe("printer", () => {
     expect(print(code, { minifyWhitespace: true, target: "node" })).toBe(code);
   });
 
+  it.each([
+    ["(1).toString()", { 1: "A", A: "1" }],
+    ["(255).toString(16)", { A: "ff", ff: "A" }],
+    ["true.toString()", { A: "true", true: "A" }],
+    ['"a".toString()', { A: "a", a: "A" }],
+    ["/a/g.toString()", { A: "/a/g", "/a/g": "A" }],
+    ["String.fromCharCode(97)", { A: "a", a: "A" }],
+    ['0 ? "b" : (1).toString()', { 1: "A", A: "1" }],
+    ['"a".charCodeAt(0)', { 97: "A", A: 97 }],
+    ['"a"', { A: "a" }],
+    ['(() => (1).toString())() + ""', { A: "1" }],
+  ])("restructuring keeps which names an enum maps %s to", (value, expected) => {
+    const code = `enum E { A = (${value}) as any } x = E;`;
+    for (const minify of [undefined, { syntax: true }, { restructure: true }]) {
+      const output = new Bun.Transpiler({ loader: "ts", minify }).transformSync(code);
+      expect(new Function("x", `${output}; return x;`)()).toEqual(expected);
+    }
+  });
+
   it("does not minify the top-level names that a direct eval can read", () => {
     const code = 'import imported from "a"; var variable; function outer() { eval(x); }';
     expect(print(code, { minify: { identifiers: true } })).toBe(code);

@@ -43,20 +43,27 @@ struct us_internal_unresumable_socket_t {
 };
 
 struct us_internal_loop_data_t {
-    /* Absolute monotonic ns at which sweep_wake_tick begins, or -1 while no timeout is set. Folded into the poll
+    /* Absolute monotonic ns at which sweep_wake_period begins, or -1 while no timeout is set. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. */
+    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context.
+     * It starts no sweep: only a timeout that is set does. The Date header timer runs while it isn't 0. */
     int sweep_timer_count;
-    /* The periods of LIBUS_TIMEOUT_GRANULARITY that have begun on the sweep's clock. us_socket_t.timeout is the period in which
-     * that socket's timeout is due. Only a sweep, or a timeout that is set, counts the periods that have passed. */
-    uint32_t sweep_tick;
-    /* us_internal_coarse_ms() when the period sweep_tick began. */
+    /* The period of LIBUS_TIMEOUT_GRANULARITY that the sweep's clock is in. us_socket_t.timeout is the period in which that
+     * socket's timeout is due. Not a count of sweeps, and not current: the clock is read only when a timeout is set or a sweep
+     * is due, so only us_internal_timeout_tick() gives a period that counts from now. */
+    uint32_t sweep_period;
+    /* us_internal_coarse_ms() when sweep_period began. */
     uint64_t sweep_time_ms;
-    /* The same moment on the monotonic clock. Period T begins at sweep_base_ns + (T - sweep_tick) periods. */
+    /* The same moment on the monotonic clock. Period T begins at sweep_base_ns + (T - sweep_period) periods. */
     long long sweep_base_ns;
-    /* The soonest period in which a socket that a sweep visits may be due, or LIBUS_NO_TIMEOUT. Never later than such a socket's timeout. */
-    uint32_t sweep_wake_tick;
+    /* The period that sweep_next_tick_ns is for, or LIBUS_NO_TIMEOUT. Never later than the timeout of a socket that a sweep
+     * visits. A sweep sets it again from those sockets alone, so a period that is kept anywhere else has to be armed with
+     * us_internal_loop_arm_sweep() when it is brought back to a socket. */
+    uint32_t sweep_wake_period;
+    /* Monotonic ns when the loop last returned from its poll, or 0 if it took no reading. Of the time since, in which the loop
+     * did not poll, the sweep's clock counts one period at most: see us_internal_sweep_discount_hold(). */
+    long long sweep_hold_ns;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;
     struct us_internal_async *wakeup_async;

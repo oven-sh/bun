@@ -395,6 +395,9 @@ mod c {
         /// The socket timeout sweep of the next period. Must not run recursively.
         /// Returns 0 if the deadline of the loop was later than the timeout of one of its sockets.
         pub fn us_internal_timer_sweep_next_tick(loop_: &Loop) -> c_int;
+        /// Moves the clock of the timeout sweep ahead by `ms`: time that the loop slept in its poll, or
+        /// with `held`, time in which it did not poll.
+        pub safe fn us_internal_sweep_clock_advance(loop_: &Loop, ms: c_uint, held: c_int);
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
         #[cfg(not(windows))]
         pub(super) safe fn us_loop_listens_on(loop_: &Loop, fd: c_int) -> c_int;
@@ -411,6 +414,7 @@ pub use c::us_internal_free_closed_sockets;
 pub use c::us_wakeup_loop;
 
 /// For `bun:internal-for-testing` only.
+pub use c::us_internal_sweep_clock_advance;
 pub use c::us_internal_timer_sweep_next_tick;
 
 unsafe extern "C" {

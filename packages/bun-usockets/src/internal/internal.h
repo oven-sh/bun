@@ -224,17 +224,19 @@ void us_internal_timer_sweep(us_loop_r loop);
 int us_internal_timer_sweep_next_tick(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
-/* Makes now the start of the period sweep_tick, and each later period that much later. */
+/* Makes now the start of sweep_period, and each later period that much later. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop);
-/* Counts the whole periods that have passed since sweep_tick began. Returns how many ms of the one after them have. */
+/* Counts the whole periods that have passed since sweep_period began. Returns how many ms of the one after them have. */
 uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop);
-/* Runs a sweep no later than when the period `tick` begins. Every write of a timeout that may be sooner than sweep_wake_tick calls it. */
-void us_internal_loop_arm_sweep_tick(struct us_loop_t *loop, uint32_t tick);
+/* Runs a sweep no later than when `period` begins. Every write of a timeout that may be sooner than sweep_wake_period calls it. */
+void us_internal_loop_arm_sweep(struct us_loop_t *loop, uint32_t period);
+void us_internal_sweep_clock_advance(struct us_loop_t *loop, unsigned int ms, int held);
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
-void us_internal_sweep_if_due(struct us_loop_t *loop);
+/* `now` is the monotonic ns at which the poll of this turn returned, or 0 if the loop had no deadline then. */
+void us_internal_sweep_if_due(struct us_loop_t *loop, long long now);
 /* Wake the loop no later than `ns` to start a staggered connect attempt. */
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
 /* Start every staggered attempt that is due and re-arm for the next one. */
@@ -382,7 +384,9 @@ static inline uint64_t us_internal_coarse_ms(void) {
 #endif
 }
 
-/* The first period that begins no earlier than `seconds` from now: a timeout never fires early. */
+/* The first period that begins no earlier than `seconds` from now: a timeout never fires early.
+ * The sweep fires it only from the us_socket_t.timeout of a socket that it visits, and us_internal_timer_sweep() keeps a
+ * deadline for those alone. Kept anywhere else, the period needs us_internal_loop_arm_sweep() again after each sweep. */
 static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned int seconds) {
     if (!seconds) {
         return LIBUS_NO_TIMEOUT;
@@ -400,9 +404,9 @@ static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned
         }
         ms += since_tick + LIBUS_COARSE_CLOCK_LAG_MS;
     }
-    const uint32_t tick = loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
-    if (UNLIKELY(tick < loop->data.sweep_wake_tick)) {
-        us_internal_loop_arm_sweep_tick(loop, tick);
+    const uint32_t tick = loop->data.sweep_period + (uint32_t) ((ms + period - 1) / period);
+    if (UNLIKELY(tick < loop->data.sweep_wake_period)) {
+        us_internal_loop_arm_sweep(loop, tick);
     }
     return tick;
 }

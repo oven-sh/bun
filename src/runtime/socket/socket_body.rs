@@ -3938,6 +3938,11 @@ pub(crate) mod testing_apis {
         Ok(())
     }
 
+    /// `advanceSocketSweepClock` of `bun:internal-for-testing`.
+    pub(crate) fn advance_socket_sweep_clock(ms: u32, held: bool) {
+        bun_uws_sys::loop_::us_internal_sweep_clock_advance(uws::Loop::get(), ms, held.into());
+    }
+
     pub(crate) fn clear_socket_faults(cx: &mut JsScope<'_>) -> JsResult<()> {
         #[cfg(socket_fault_injection)]
         {

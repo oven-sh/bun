@@ -697,41 +697,158 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
-  // Waits for the loop's own sweep, 8 seconds: it runs none for the period in which nothing is due.
-  it.concurrent(
-    "the event loop fires a timeout that is two periods away on the clock, and not early",
-    async () => {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
+  // advanceSocketSweepClock() stands in for the time that passes, and the loop runs its own sweeps.
+  const sweepClockFixture = `
+    import { advanceSocketSweepClock, getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
+    const accepted = Promise.withResolvers();
+    let timeouts = 0, fired = Promise.withResolvers();
+    const timeout = () => void (timeouts++, fired.resolve());
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
+    using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+    client.timeout(0);
+    const socket = await accepted.promise;
+    socket.timeout(0);
+    const deadline = () => getEventLoopStats().sweepDeadline;
+    const seconds = ns => Math.round(ns / 1e8) / 10;
+    async function loopTurns(n) {
+      for (const target = getEventLoopStats().iteration + n; getEventLoopStats().iteration < target; ) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    // A period begins, and the deadline of a timeout of one second is its end.
+    function endOfThisPeriod() {
+      sweepSocketTimers(1);
+      socket.timeout(1);
+      const end = deadline();
+      sweepSocketTimers(1);
+      timeouts = 0;
+      fired = Promise.withResolvers();
+      return end;
+    }
+  `;
+
+  it("a timeout that is set after periods without a sweep counts from now, and is never early", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        sweepClockFixture +
           `
-          import { sweepSocketTimers } from "bun:internal-for-testing";
-          const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
-          // The event loop's clock. On macOS the system adjusts its rate, and not that of performance.now().
-          const now = () => setTimeout(() => {}, 0)._idleStart;
-          let setAt;
-          const timeout = () => fired.resolve(now() - setAt);
-          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
-          using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-          client.timeout(0);
-          const socket = await accepted.promise;
-          // A period begins.
-          sweepSocketTimers(1);
-          setAt = now();
+          let end = endOfThisPeriod();
+          // Three periods and a half, in which the loop had no timeout to wake up for.
+          advanceSocketSweepClock(13500, false);
+          socket.timeout(1);
+          console.log("1 second, 1.5 seconds into a period:", seconds(deadline() - end));
+
+          end = endOfThisPeriod();
+          advanceSocketSweepClock(3200, false);
+          socket.timeout(1);
+          console.log("1 second, 3.2 seconds into a period:", seconds(deadline() - end));
+
+          end = endOfThisPeriod();
           socket.timeout(5);
-          console.log(await fired.promise);
+          console.log("5 seconds:", seconds(deadline() - end));
+          advanceSocketSweepClock(4500, false);
+          await loopTurns(2);
+          console.log("fired after 4.5 seconds:", timeouts, seconds(deadline() - end));
+          advanceSocketSweepClock(8000, false);
+          await fired.promise;
+          console.log("fired after 12.5 seconds:", timeouts, deadline());
           `,
-        ],
-        env: bunEnv,
-        stderr: "inherit",
-      });
-      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(Number(stdout)).toBeWithin(5000, 11500);
-      expect(exitCode).toBe(0);
-    },
-    30_000,
-  );
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split("\n")).toEqual([
+      // The clock is 1.5 seconds into the fourth period, so the fifth begins 2.5 seconds from now.
+      "1 second, 1.5 seconds into a period: -1.5",
+      // The period ends in 0.8 seconds, which is too early, and the next one 4 seconds after that.
+      "1 second, 3.2 seconds into a period: 0.8",
+      "5 seconds: 4",
+      // The loop runs no sweep for the period in which nothing is due. The clock moved, and not the deadline.
+      "fired after 4.5 seconds: 0 -0.5",
+      "fired after 12.5 seconds: 1 -1",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  it("of the time in which the loop did not poll, a timeout counts one period", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        sweepClockFixture +
+          `
+          const end = endOfThisPeriod();
+          socket.timeout(5);
+          // A handler that blocks for 12 seconds, say. The timeout passed, and so did what the peer sent meanwhile.
+          advanceSocketSweepClock(12000, true);
+          await loopTurns(2);
+          console.log("held for 12 seconds:", timeouts, seconds(deadline() - end));
+          // The same time asleep in the poll, with nothing to read.
+          advanceSocketSweepClock(12000, false);
+          await fired.promise;
+          console.log("asleep for 12 seconds:", timeouts, deadline());
+          `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    // Due at the end of the second period, 8 seconds from its start. One period of the 12 seconds counts, so 4 are left.
+    expect(stdout.trim().split("\n")).toEqual(["held for 12 seconds: 0 0", "asleep for 12 seconds: 1 -1"]);
+    expect(exitCode).toBe(0);
+  });
+
+  it("Bun.serve answers on connections whose idleTimeout passed while a handler held the loop", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { advanceSocketSweepClock } from "bun:internal-for-testing";
+        import { once } from "node:events";
+        import net from "node:net";
+        using server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          idleTimeout: 10,
+          async fetch(request) {
+            if (!request.url.endsWith("/held")) return new Response("ok");
+            // As if this handler had blocked for 15 seconds.
+            advanceSocketSweepClock(15000, true);
+            await new Promise(resolve => setImmediate(resolve));
+            await new Promise(resolve => setImmediate(resolve));
+            return new Response("held");
+          },
+        });
+        async function request(socket, path) {
+          socket.write("GET " + path + " HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+          const [response] = await once(socket, "data");
+          return String(response).split("\\r\\n\\r\\n")[1];
+        }
+        const idle = net.connect(server.port, "127.0.0.1");
+        const busy = net.connect(server.port, "127.0.0.1");
+        await Promise.all([once(idle, "connect"), once(busy, "connect")]);
+        const closed = [];
+        idle.on("close", () => closed.push("idle"));
+        busy.on("close", () => closed.push("busy"));
+        console.log(await request(idle, "/"));
+        console.log(await request(busy, "/held"));
+        console.log(await request(idle, "/"));
+        console.log(JSON.stringify(closed));
+        idle.destroy();
+        busy.destroy();
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split("\n")).toEqual(["ok", "held", "ok", "[]"]);
+    expect(exitCode).toBe(0);
+  });
 
   it.skipIf(isWindows).each([
     [

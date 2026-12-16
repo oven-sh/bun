@@ -131,6 +131,7 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "socket_body.bind.ts",
+      "advanceSocketSweepClock",
       "namedPipeLiveCount",
       "sweepSocketTimers",
       "upgradedDuplexLiveCount",

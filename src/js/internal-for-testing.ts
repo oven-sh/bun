@@ -849,6 +849,14 @@ export const socketFaultInjection = {
  * Throws if the loop would have slept past a socket's timeout.
  */
 export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
+/**
+ * Moves the clock of this thread's uSockets timeout sweep ahead by `ms`, and leaves the sweep to the loop.
+ * With `held` the loop did not poll in that time, as in a handler that blocks. Without, it slept in its poll.
+ */
+export const advanceSocketSweepClock: (ms: number, held: boolean) => void = $bindgen(
+  "socket_body.bind.ts",
+  "advanceSocketSweepClock",
+);
 export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
 
 export const namedPipeInternals = {

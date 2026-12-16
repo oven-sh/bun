@@ -39,7 +39,7 @@ for (let i = 0; i < N; i++) {
 }
 
 // Nothing reports an accept, and on Linux the kernel holds the burst back for about a
-// second. Every socket of this loop holds the sweep's timer, so the holders that the
+// second. The timeout sweep counts every socket of this loop, so the sockets that the
 // clients don't account for are the connections the server has accepted.
 const accepted = () => getEventLoopStats().sweepTimerCount - holdersBefore - (N - settled);
 const deadline = performance.now() + DEADLINE_MS;

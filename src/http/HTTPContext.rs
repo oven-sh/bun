@@ -745,7 +745,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             socket,
             ActiveSocket::<SSL>::init(slot.addr().as_ptr().cast_const()),
         );
-        // The sweep runs every 4 seconds, so this only closes the socket. `reuse_deadline_ns` is the exact bound on reuse.
+        // A socket timeout is up to 4 seconds late, so this only closes the socket. `reuse_deadline_ns` is the exact bound on reuse.
         socket.set_timeout(pooled.idle_timeout_seconds);
         slot.write(pooled);
         true

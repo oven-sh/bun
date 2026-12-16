@@ -66,7 +66,7 @@ uint64_t us_internal_monotonic_ns(void) {
 #endif
 
 static void us_internal_set_sweep_deadline(struct us_internal_loop_data_t *data) {
-    const long long ns = data->sweep_base_ns + ((long long) data->sweep_wake_tick - (long long) data->sweep_tick) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    const long long ns = data->sweep_base_ns + ((long long) data->sweep_wake_period - (long long) data->sweep_period) * LIBUS_TIMEOUT_GRANULARITY_NS;
     data->sweep_next_tick_ns = ns > 0 ? ns : 0;
 }
 
@@ -74,8 +74,25 @@ static void us_internal_set_sweep_deadline(struct us_internal_loop_data_t *data)
 void us_internal_restart_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_time_ms = us_internal_coarse_ms();
     loop->data.sweep_base_ns = (long long) us_internal_monotonic_ns();
-    if (loop->data.sweep_wake_tick != LIBUS_NO_TIMEOUT) {
+    loop->data.sweep_hold_ns = loop->data.sweep_base_ns;
+    if (loop->data.sweep_wake_period != LIBUS_NO_TIMEOUT) {
         us_internal_set_sweep_deadline(&loop->data);
+    }
+}
+
+/* A loop that did not poll has not read what its sockets were sent: a blocking handler, a breakpoint, a stopped process.
+ * The timeouts that passed meanwhile would fire before it reads that. So of the time since the loop last polled the
+ * sweep's clock counts one period, as for a sweep that runs late, and every later period begins later by the rest. */
+static inline void us_internal_sweep_discount_hold(struct us_internal_loop_data_t *data, long long now) {
+    const long long rest = now - data->sweep_hold_ns - LIBUS_TIMEOUT_GRANULARITY_NS;
+    if (LIKELY(rest <= 0) || !data->sweep_hold_ns) {
+        return;
+    }
+    data->sweep_hold_ns += rest;
+    data->sweep_base_ns += rest;
+    data->sweep_time_ms += (uint64_t) rest / 1000000;
+    if (data->sweep_wake_period != LIBUS_NO_TIMEOUT) {
+        us_internal_set_sweep_deadline(data);
     }
 }
 
@@ -84,22 +101,44 @@ void us_internal_restart_sweep_timer(struct us_loop_t *loop) {
 uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *data = &loop->data;
     const uint64_t coarse_ms = us_internal_coarse_ms();
-    const long long since_ns = (long long) us_internal_monotonic_ns() - data->sweep_base_ns;
+    const long long now = (long long) us_internal_monotonic_ns();
+    us_internal_sweep_discount_hold(data, now);
+    const long long since_ns = now - data->sweep_base_ns;
     const long long periods = since_ns / LIBUS_TIMEOUT_GRANULARITY_NS;
     const uint64_t since_ms = (uint64_t) (since_ns - periods * LIBUS_TIMEOUT_GRANULARITY_NS) / 1000000;
-    data->sweep_tick += (uint32_t) periods;
+    data->sweep_period += (uint32_t) periods;
     data->sweep_base_ns += periods * LIBUS_TIMEOUT_GRANULARITY_NS;
     data->sweep_time_ms = coarse_ms - since_ms;
     return since_ms;
 }
 
-void us_internal_loop_arm_sweep_tick(struct us_loop_t *loop, uint32_t tick) {
-    if (tick < loop->data.sweep_wake_tick) {
-        loop->data.sweep_wake_tick = tick;
-        us_internal_set_sweep_deadline(&loop->data);
+void us_internal_loop_arm_sweep(struct us_loop_t *loop, uint32_t period) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    if (period < data->sweep_wake_period) {
+        data->sweep_wake_period = period;
+        us_internal_set_sweep_deadline(data);
+        /* us_loop_run_bun_tick() reads the clock only for a loop that has a deadline. */
+        if (!data->sweep_hold_ns) {
+            data->sweep_hold_ns = (long long) us_internal_monotonic_ns();
+        }
     }
 }
 
+/* For bun:internal-for-testing. As if the loop had slept in its poll for `ms`, or with `held`, had not polled for that long. */
+void us_internal_sweep_clock_advance(struct us_loop_t *loop, unsigned int ms, int held) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    const long long ns = (long long) ms * 1000000LL;
+    data->sweep_time_ms -= ms;
+    data->sweep_base_ns -= ns;
+    if (held) {
+        data->sweep_hold_ns = (data->sweep_hold_ns ? data->sweep_hold_ns : (long long) us_internal_monotonic_ns()) - ns;
+    }
+    if (data->sweep_wake_period != LIBUS_NO_TIMEOUT) {
+        us_internal_set_sweep_deadline(data);
+    }
+}
+
+/* The count starts no sweep, and the Date header timer runs while it isn't 0. */
 void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count++;
     if (loop->data.sweep_timer_count == 1) {
@@ -110,7 +149,7 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
 void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count--;
     if (loop->data.sweep_timer_count == 0) {
-        loop->data.sweep_wake_tick = LIBUS_NO_TIMEOUT;
+        loop->data.sweep_wake_period = LIBUS_NO_TIMEOUT;
         loop->data.sweep_next_tick_ns = -1;
     }
 }
@@ -261,22 +300,27 @@ long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
     }
     /* Its own reading, deliberately: this bounds the poll so no deadline is
      * starved, and a caller's older reading would round the deadline up. */
-    long long diff = next - (long long) us_internal_monotonic_ns();
+    const long long now = (long long) us_internal_monotonic_ns();
+    if (UNLIKELY(now - loop->data.sweep_hold_ns > LIBUS_TIMEOUT_GRANULARITY_NS)) {
+        us_internal_sweep_discount_hold(&loop->data, now);
+        next = us_internal_next_tick_ns(loop);
+    }
+    long long diff = next - now;
     /* A socket timeout may be years away, and kevent() rejects a wait of more than 1e8 seconds. */
     if (diff > LIBUS_MAX_POLL_WAIT_NS) return LIBUS_MAX_POLL_WAIT_NS;
     return diff > 0 ? diff : 0;
 }
 
-void us_internal_sweep_if_due(struct us_loop_t *loop) {
+void us_internal_sweep_if_due(struct us_loop_t *loop, long long now) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {
         us_internal_accept_retry_if_due(loop);
     }
 #endif
-    if (us_internal_next_tick_ns(loop) < 0) {
+    /* The loop had no deadline when its poll returned. One from this turn is for the next. */
+    if (!now) {
         return;
     }
-    long long now = (long long) us_internal_monotonic_ns();
     if (loop->data.scratch_trim_ns && now >= loop->data.scratch_trim_ns) {
         us_internal_trim_scratch(loop);
     }
@@ -286,8 +330,11 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
         return;
     }
-    /* Reads the clock after the deadline, so sweep_tick is now sweep_wake_tick or later. */
     us_internal_sweep_catch_up(loop);
+    /* Time in which the loop did not poll has made the deadline later. */
+    if (loop->data.sweep_period < loop->data.sweep_wake_period) {
+        return;
+    }
     us_internal_timer_sweep(loop);
 }
 
@@ -301,7 +348,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
     loop->data.sweep_next_tick_ns = -1;
-    loop->data.sweep_wake_tick = LIBUS_NO_TIMEOUT;
+    loop->data.sweep_wake_period = LIBUS_NO_TIMEOUT;
     us_internal_restart_sweep_timer(loop);
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
@@ -416,14 +463,14 @@ int us_loop_listens_on(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd) {
 /* Hold a parked socket's timeouts back for at most 120 s, Node's default TLS handshakeTimeout. */
 static const int MAX_LOW_PRIO_TICKS = 120 / LIBUS_TIMEOUT_GRANULARITY;
 
-/* Fires the timeouts that are due in the period sweep_tick, and sets the deadline to the soonest of the others.
+/* Fires the timeouts that are due in the period sweep_period, and sets the deadline to the soonest of the others.
  * This functions should never run recursively */
 void us_internal_timer_sweep(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
-    const uint32_t tick = loop_data->sweep_tick;
+    const uint32_t tick = loop_data->sweep_period;
     /* The soonest timeout that the walk passes. us_internal_timeout_tick() arms the deadline for one that a handler sets. */
     uint32_t soonest = LIBUS_NO_TIMEOUT;
-    loop_data->sweep_wake_tick = LIBUS_NO_TIMEOUT;
+    loop_data->sweep_wake_period = LIBUS_NO_TIMEOUT;
     loop_data->sweep_next_tick_ns = -1;
     /* For all socket groups in this loop */
     loop_data->iterator = loop_data->head;
@@ -508,25 +555,25 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
     }
     /* A handler may have unlinked the last socket. */
     if (loop_data->sweep_timer_count) {
-        us_internal_loop_arm_sweep_tick(loop, soonest);
+        us_internal_loop_arm_sweep(loop, soonest);
     }
 }
 
-static int us_internal_sweep_wake_tick_is_late(struct us_loop_t *loop) {
-    const uint32_t wake = loop->data.sweep_wake_tick;
+static int us_internal_sweep_deadline_is_late(struct us_loop_t *loop) {
+    const uint32_t wake = loop->data.sweep_wake_period;
     for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
         for (struct us_socket_t *s = group->head_sockets; s; s = s->next) {
             if (s->timeout < wake) return 1;
         }
     }
-    return loop->data.low_prio_head && wake > loop->data.sweep_tick + 1;
+    return loop->data.low_prio_head && wake > loop->data.sweep_period + 1;
 }
 
 /* For bun:internal-for-testing. A sweep as if a period had passed, whatever the clock says.
  * Returns 0 if the loop would have slept past a socket's timeout: its deadline was later than that socket's period. */
 int us_internal_timer_sweep_next_tick(struct us_loop_t *loop) {
-    const int late = us_internal_sweep_wake_tick_is_late(loop);
-    loop->data.sweep_tick++;
+    const int late = us_internal_sweep_deadline_is_late(loop);
+    loop->data.sweep_period++;
     us_internal_restart_sweep_timer(loop);
     us_internal_timer_sweep(loop);
     return !late;
@@ -784,6 +831,13 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
 
+    /* The one reading of the turn for the loop's deadlines, before the dispatch: a deadline that passes in a handler is
+     * for the next turn, after the poll has reported what the sockets were sent meanwhile. */
+    const long long poll_return_ns = us_internal_next_tick_ns(loop) >= 0 ? (long long) us_internal_monotonic_ns() : 0;
+    /* A poll that returns after the sweep's deadline did not sleep since then. */
+    const long long sweep_due_ns = loop->data.sweep_next_tick_ns;
+    loop->data.sweep_hold_ns = sweep_due_ns >= loop->data.sweep_base_ns && sweep_due_ns < poll_return_ns ? sweep_due_ns : poll_return_ns;
+
     /* Before anything can allocate again. */
     if (handed_off)
         mi_on_thread_idle_end();
@@ -792,7 +846,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
 
     us_internal_loop_dispatch(loop);
-    us_internal_sweep_if_due(loop);
+    us_internal_sweep_if_due(loop, poll_return_ns);
 
     /* Emit post callback */
     us_internal_loop_post(loop);
@@ -1030,10 +1084,10 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                          * maybe_unlink() inside it still sees the group as
                          * non-empty. */
                         g->low_prio_count++;
-                        /* The queue's hold on the sweep timer (see sweep_timer_count). Before the group's goes, so the count doesn't pass through 0. */
+                        /* The queue's count in sweep_timer_count. Before the group's goes, so the count doesn't pass through 0. */
                         us_internal_enable_sweep_timer(loop);
                         /* A sweep in each period, while a socket is parked. */
-                        us_internal_loop_arm_sweep_tick(loop, loop->data.sweep_tick + 1);
+                        us_internal_loop_arm_sweep(loop, loop->data.sweep_period + 1);
                         us_internal_socket_group_unlink_socket(g, s);
 
                         /* Link this socket to the low-priority queue - we use a LIFO queue, to prioritize newer clients that are

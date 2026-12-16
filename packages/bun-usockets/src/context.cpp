@@ -657,7 +657,7 @@ static int start_one(struct us_connecting_socket_t *c, struct addrinfo *ai) {
     us_internal_socket_init(s, group, c->kind, c->options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
     s->timeout = c->timeout;
     /* A sweep may have run for that period since, and left no deadline for it. */
-    us_internal_loop_arm_sweep_tick(loop, s->timeout);
+    us_internal_loop_arm_sweep(loop, s->timeout);
 
     us_internal_socket_group_link_socket(group, s);
 

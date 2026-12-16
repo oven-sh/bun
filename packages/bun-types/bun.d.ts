@@ -7852,7 +7852,7 @@ declare module "bun" {
      *
      * Reads and writes don't restart the timer. To reset the timeout, call this function again. `0` cancels it.
      *
-     * Bun checks socket timeouts every 4 seconds, so the handler can run up to 4 seconds late. It never runs early.
+     * Bun rounds socket timeouts up to a 4-second boundary, so the handler can run up to 4 seconds late. It never runs early.
      */
     timeout(seconds: number): void;
 
@@ -10144,8 +10144,8 @@ declare module "bun" {
           /**
            * Seconds an idle connection can be reused for, rounded up to a
            * whole second. A server's `Keep-Alive: timeout=N` header can only
-           * shorten that. Bun checks socket timers every 4 seconds, so the
-           * connection itself can stay open up to 4 seconds longer.
+           * shorten that. Bun rounds socket timers up to a 4-second boundary,
+           * so the connection itself can stay open up to 4 seconds longer.
            *
            * @default 300
            */

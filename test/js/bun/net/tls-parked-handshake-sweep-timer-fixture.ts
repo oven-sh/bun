@@ -41,7 +41,7 @@ if (!isMainThread) {
   });
 } else {
   const summary = {
-    // Sockets that hold the sweep's timer:
+    // Sockets that the sweep counts:
     idle: -1,
     accepted: -1,
     // 15 of the 20 are parked,

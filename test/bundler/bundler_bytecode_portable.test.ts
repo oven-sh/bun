@@ -509,7 +509,7 @@ describe("bytecode cache portability", () => {
           "js": "62afdf7895d0bf1ada5b0a9d3d5db79b9e68be7c593740b7beed57cf9beaf382",
           "jsc": {
             "bytes": 2207832,
-            "sha256": "88ea3377d8deb0a12c8a7c6288fdc2f999fa1e0039ebfda9c8874d45fe809497",
+            "sha256": "b0dc3ff9084e07919d81877896222492ba3c139ef9031e8f1e44a5962ea76825",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {

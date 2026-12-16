@@ -5822,16 +5822,20 @@ fn primary_side_effects(
     found_by: Option<&PackageJSON>,
     found_at: &[u8],
 ) -> SideEffects {
-    use crate::package_json::SideEffects::Listed;
+    use crate::package_json::SideEffects::{False, Listed};
     const KEPT: SideEffects = SideEffects::HasSideEffects;
 
     let said = found_by.and_then(|pkg| pkg.side_effects_of(found_at));
     if said == Some(KEPT) {
         return KEPT;
     }
-    // What is in "node_modules/pkg/dist/node_modules" without a package.json belongs to "pkg".
+    // What is in "node_modules/pkg/dist/node_modules" without a package.json takes the `false` of "pkg".
     let is_vendored = |dir: DirInfoRef| {
-        dir.is_inside_node_modules() && dir.parent.is_some_and(|it| it.package_json.is_none())
+        dir.is_inside_node_modules()
+            && dir.parent.is_some_and(|it| it.package_json.is_none())
+            && dir
+                .enclosing_package_json
+                .is_some_and(|it| matches!(it.side_effects, False))
     };
     core::iter::successors(Some(dir), |dir| dir.parent)
         .skip_while(|dir| {

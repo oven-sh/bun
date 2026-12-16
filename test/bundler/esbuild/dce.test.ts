@@ -928,8 +928,14 @@ describe("bundler", () => {
     [
       "VendoredFiles",
       "node_modules/pkg/dist/node_modules/dep",
-      { "../../..": { name: "pkg", sideEffects: ["*.css.js"] } },
-      "lib/b.css.js",
+      { "../../..": { name: "pkg", sideEffects: false }, lib: {} },
+      "lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    [
+      "VendoredFilesUnderAList",
+      "node_modules/pkg/dist/node_modules/dep",
+      { "../../..": { name: "pkg", sideEffects: ["../*/dist/**"] } },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
     ],
     ...[
       ["TopLevel", "node_modules/dep", "../.."],

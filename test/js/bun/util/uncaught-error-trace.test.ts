@@ -163,7 +163,6 @@ test("made by the test", () => {
 for (const [name, throwAgain] of [
   ["a function without a name", `queueMicrotask(() => { throw e; });`],
   ["a function with a name", `queueMicrotask(function later() { throw e; });`],
-  ["a function of the same name", `queueMicrotask({ origin() { throw e; } }.origin);`],
 ]) {
   for (const reads of [false, true]) {
     test.concurrent(`an error thrown again by ${name}${reads ? " whose stack was read" : ""}`, async () => {

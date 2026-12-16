@@ -22,7 +22,12 @@ fn is_pattern(entry: &[u8]) -> bool {
 
 pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
     if strings::index_of_any(entry, b"/\\").is_none() {
-        return names(directory, &[b"**/", entry].concat(), path);
+        return match is_pattern(entry) {
+            true => names(directory, &[b"**/", entry].concat(), path),
+            false => path
+                .strip_suffix(entry)
+                .is_some_and(|it| it.ends_with(b"/")),
+        };
     }
     match is_pattern(entry) {
         true => {
@@ -81,6 +86,12 @@ mod tests {
             assert!(is_free(&entries, "b.js"));
             assert!(is_free(&entries, "lib/a.js"));
         }
+    }
+
+    #[test]
+    fn name_is_found_in_a_directory_with_brackets() {
+        assert!(names(b"/[p]", b"a.js", b"/[p]/lib/a.js"));
+        assert!(!names(b"/[p]", b"a.js", b"/[p]/lib/ba.js"));
     }
 
     #[test]

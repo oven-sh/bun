@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "6b9bb889bd65b790a1c2b4ca0bad8f9f58797d92";
+export const WEBKIT_VERSION = "cf78d39ec48c32db4e5969378c35108eea29c50e";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -36,7 +36,14 @@ import type { EngineSources } from "../aot.ts";
 import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
-import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
+import {
+  branchProtectionFlag,
+  computeCpuTargetFlags,
+  computeHardeningFlags,
+  fuzzilliCoverageFlags,
+  linuxIcuRoot,
+  usesBranchProtection,
+} from "../flags.ts";
 import { quote } from "../shell.ts";
 import {
   depBuildDir,
@@ -916,6 +923,7 @@ function icuBuild(wk: WebKitBuild): string[] {
         ...(cfg.sysroot !== undefined ? [`--sysroot=${cfg.sysroot}`] : []),
         ...computeCpuTargetFlags(cfg),
         ...computeHardeningFlags(cfg),
+        ...(usesBranchProtection(cfg) ? [branchProtectionFlag] : []),
       ],
       desc: "ICU (hardened-icu.sh)",
     });
@@ -2247,6 +2255,7 @@ export const webkit: Dependency = {
       const symbols = [
         ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
         ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
+        ...(usesBranchProtection(cfg) ? ["JSC__AOT__usesBranchTargetIdentification"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
       return { libs, includes, files, ...(requireDefined && { requireDefined }) };

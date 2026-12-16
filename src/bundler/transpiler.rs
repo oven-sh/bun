@@ -13,7 +13,8 @@ use bun_js_parser::lower::defer_requires::is_in_known_package;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
-use crate::options;
+use crate::defines::{DefineData, DefineDataExt as _};
+use crate::options::{self, RequestedNodeEnv};
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;
@@ -377,6 +378,44 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
+    pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        self.options.env.node_env = match requested {
+            RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
+            RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
+            RequestedNodeEnv::Production => options::ForceNodeEnv::Production,
+            RequestedNodeEnv::ProductionByDefault => match self.defined_node_env() {
+                Some(it) if it.eql_comptime(b"development") => options::ForceNodeEnv::Development,
+                _ => options::ForceNodeEnv::Production,
+            },
+        };
+    }
+
+    fn defined_node_env(&self) -> Option<bun_ast::StoreRef<bun_ast::E::String>> {
+        let key = options::default_user_defines::node_env::KEY;
+        let define = self.options.transform_options.define.as_ref()?;
+        let text = &define.values[define.keys.iter().rposition(|it| &**it == key)?];
+        // `configure_defines` reports what is wrong with the text.
+        let log = bun_ast::Log::init();
+        let data = DefineData::parse(key, text, false, false, &log, self.arena).ok()?;
+        data.value.e_string()
+    }
+
+    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
+    pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
+        self.set_node_env(requested);
+        if let Some(value) = self.options.env.node_env.value() {
+            let env = self.env_mut();
+            env.load_process();
+            env.map.put(b"NODE_ENV", value);
+            env.map.put(b"BUN_ENV", value);
+        }
+    }
+
+    /// Whether this is a production build, as opposed to `NODE_ENV=production` in the process.
+    pub fn builds_for_production(&self) -> bool {
+        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
+    }
+
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
@@ -392,9 +431,11 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut mode = match env_loader.is_production() {
-            true => options::ForceNodeEnv::Production,
-            false => options::ForceNodeEnv::Unspecified,
+        let mut mode = match self.options.env.node_env {
+            options::ForceNodeEnv::Unspecified if env_loader.is_production() => {
+                options::ForceNodeEnv::Production
+            }
+            mode => mode,
         };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
@@ -429,8 +470,12 @@ impl<'a> Transpiler<'a> {
 
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
-                if !node_env.is_empty() {
-                    if let Some(s) = node_env[0].data.value.e_string() {
+                let parts = [&b"process"[..], b"env", b"NODE_ENV"];
+                let mut node_env = node_env.iter();
+                if let Some(node_env) =
+                    node_env.find(|it| it.parts.iter().map(|it| &**it).eq(parts))
+                {
+                    if let Some(s) = node_env.data.value.e_string() {
                         if s.eql_comptime(b"production") {
                             mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
@@ -917,54 +962,7 @@ impl<'a> Transpiler<'a> {
         opts: api::TransformOptions,
         env_loader_: Option<*mut dot_env::Loader>,
     ) -> crate::Result<Transpiler<'a>> {
-        bun_ast::expr::data::Store::create();
-        bun_ast::stmt::data::Store::create();
-        // These two `create()`s are eager (not deferred to the first `parse()`)
-        // because option setup below needs the AST stores *unconditionally*:
-        // `from_api` → `defines_from_transform_options` always materialises at
-        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
-        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which asserts that the store exists). So there is no
-        // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `create()` only marks the store — the first
-        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
-        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
-        // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) allocates nothing.
-        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
-        // object-literal JSON is parsed below (during option setup) and the
-        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
-        // so its embedded `Vec<Property>` must stay on the global heap.
-        // `reset_store()`'s first call lazily `enter()`s (the side arena's
-        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
-        // *do* get the side arena from the first parsed file onward.
-
-        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
-
-        let env_loader: *mut dot_env::Loader = match env_loader_ {
-            Some(l) => l,
-            None => match dot_env::instance() {
-                Some(l) => l,
-                None => {
-                    // PORTING.md §Forbidden bars `Box::leak` even for
-                    // process-lifetime singletons. Transfer ownership into the
-                    // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner).
-                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
-                }
-            },
-        };
-
-        if dot_env::instance().is_none() {
-            dot_env::set_instance(env_loader);
-        }
-
-        // hide elapsed time when loglevel is warn or error
-        // SAFETY: caller contract — `env_loader` is either caller-owned or the
-        // leak above; no other live `&mut` to it at this point.
-        unsafe {
-            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
-        }
+        let env_loader = Self::prepare(log, opts.absolute_working_dir.as_deref(), env_loader_)?;
 
         // var pool = try arena.create(ThreadPool);
         // try pool.init(ThreadPool.InitConfig{
@@ -998,6 +996,65 @@ impl<'a> Transpiler<'a> {
             // .thread_pool = pool,
             env: env_loader,
         })
+    }
+
+    /// The part of [`Transpiler::init`] that the rest of the process relies on: the AST stores of this thread, the
+    /// `FileSystem` and the env loader.
+    pub fn prepare(
+        log: &bun_ast::Log,
+        absolute_working_dir: Option<&[u8]>,
+        env_loader_: Option<*mut dot_env::Loader>,
+    ) -> crate::Result<*mut dot_env::Loader> {
+        bun_ast::expr::data::Store::create();
+        bun_ast::stmt::data::Store::create();
+        // These two `create()`s are eager (not deferred to the first `parse()`)
+        // because option setup below needs the AST stores *unconditionally*:
+        // `from_api` → `defines_from_transform_options` always materialises at
+        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
+        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
+        // resets it — which asserts that the store exists). So there is no
+        // "transpile nothing" spawn that skips them. They are *cheap*, though:
+        // `create()` only marks the store — the first
+        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
+        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
+        // never written to here (the `Stmt` store — `load_defines` only emits
+        // `E::String` expression nodes) allocates nothing.
+        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
+        // object-literal JSON is parsed below (during option setup) and the
+        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
+        // so its embedded `Vec<Property>` must stay on the global heap.
+        // `reset_store()`'s first call lazily `enter()`s (the side arena's
+        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
+        // *do* get the side arena from the first parsed file onward.
+
+        Fs::FileSystem::init(absolute_working_dir)?;
+
+        let env_loader: *mut dot_env::Loader = match env_loader_ {
+            Some(l) => l,
+            None => match dot_env::instance() {
+                Some(l) => l,
+                None => {
+                    // PORTING.md §Forbidden bars `Box::leak` even for
+                    // process-lifetime singletons. Transfer ownership into the
+                    // global singleton via `heap::alloc` (the AtomicPtr becomes
+                    // the owner).
+                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
+                }
+            },
+        };
+
+        if dot_env::instance().is_none() {
+            dot_env::set_instance(env_loader);
+        }
+
+        // hide elapsed time when loglevel is warn or error
+        // SAFETY: caller contract — `env_loader` is either caller-owned or the
+        // leak above; no other live `&mut` to it at this point.
+        unsafe {
+            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
+        }
+
+        Ok(env_loader)
     }
 
     /// `'p` is the parse's own lifetime (arena, path, virtual source), not the `Transpiler`'s.

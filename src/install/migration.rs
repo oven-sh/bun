@@ -11,7 +11,7 @@ use bun_sys::{self, Fd, File, O};
 use crate::bin::Bin;
 use crate::dependency::{self, Behavior, Dependency};
 use crate::external_slice::ExternalSlice;
-use crate::install::{self as Install, PackageManager, Subcommand};
+use crate::install::{self as Install, PackageID, PackageManager, Subcommand};
 use crate::lockfile::{
     Format as LockfileFormat, LoadResult, LoadResultErr, LoadResultOk, LoadStep, Lockfile,
     Migrated, Package,
@@ -302,7 +302,7 @@ pub(crate) fn parse_root_overrides(
     if json.as_property(b"overrides").is_none() && json.as_property(b"resolutions").is_none() {
         return Ok(());
     }
-    let root_dependencies = manager.lockfile.packages.items_dependencies()[0];
+    let root_dependencies = manager.lockfile.packages.items_dependencies()[PackageID::ROOT];
     let (mut builder, lf) = manager.lockfile.string_builder_split();
     lf.overrides.parse_append(
         &mut manager.workspace_package_json_cache,
@@ -562,7 +562,7 @@ pub(crate) fn warn_unlocked_dependencies(
     let unlocked = {
         let unbound = (lockfile.buffers.dependencies.iter())
             .zip(lockfile.buffers.resolutions.iter())
-            .filter(|(_, resolution)| **resolution == crate::INVALID_PACKAGE_ID)
+            .filter(|(_, resolution)| resolution.is_none())
             .map(|(dep, _)| dep);
         // Peers and optional dependencies are not always locked, and a workspace is no entry.
         dropped.iter().chain(unbound).filter(|dep| {
@@ -587,7 +587,7 @@ pub(crate) fn warn_unlocked_dependencies(
 /// packages (`Package::from_npm`); folder, tarball, git, and workspace packages
 /// install unconditionally, so a migrated lockfile must not constrain them.
 pub(crate) fn clear_non_registry_platform_constraints(lockfile: &mut Lockfile) {
-    for i in 0..lockfile.packages.len() {
+    for i in PackageID::range(0..lockfile.packages.len()) {
         match lockfile.packages.items_resolution()[i].tag {
             resolution::Tag::Root | resolution::Tag::Npm => {}
             _ => {

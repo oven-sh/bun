@@ -911,8 +911,12 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     output.isolated_hash = c.generate_isolated_hash(chunk, output);
 
     if c.options.source_maps != options::SourceMapOption::None {
-        output.source_map =
-            c.generate_source_map_for_chunk(chunk, output, &compile_results_for_source_map)?;
+        output.source_map = c.generate_source_map_for_chunk(
+            chunks,
+            chunk,
+            output,
+            &compile_results_for_source_map,
+        )?;
     }
 
     // Free the renamer now that printing is done; nothing reads it after

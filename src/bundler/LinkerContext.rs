@@ -938,6 +938,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn generate_source_map_for_chunk(
         &self,
+        chunks: &[Chunk],
         chunk: &Chunk,
         output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
@@ -949,14 +950,18 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
             chunk_abs_dir.set(dir);
+            // An inline map ends up in the page.
+            let pages = (is_in_html && !has_map_file).then_some(chunks);
+            let page = pages.into_iter().flatten().find(|it| {
+                matches!(it.content, crate::chunk::Content::Html)
+                    && it.entry_point.entry_point_id() == chunk.entry_point.entry_point_id()
+            });
             // The final hash is not known yet, but any hash gives as many directories.
-            let mut template = chunk.template.clone();
+            let mut template = page.map_or(&chunk.template, |it| &it.template).clone();
             template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
-            if has_map_file || !is_in_html {
-                chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
-            }
+            chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
         }
 
         results.generate_source_map(

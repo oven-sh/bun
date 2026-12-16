@@ -129,8 +129,12 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     // TODO: meta contents
 
     if chunk.content.sourcemap(&c.options) != options::SourceMapOption::None {
-        output.source_map =
-            c.generate_source_map_for_chunk(chunk, output, &compile_results_for_source_map)?;
+        output.source_map = c.generate_source_map_for_chunk(
+            chunks,
+            chunk,
+            output,
+            &compile_results_for_source_map,
+        )?;
     }
 
     output.isolated_hash = c.generate_isolated_hash(chunk, output);

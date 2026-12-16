@@ -641,6 +641,30 @@ console.log(greet("world"));`,
       expect(JSON.parse(atob(map)).sources).toEqual(["../index.ts"]);
     });
 
+    test.each(["[name]-[hash].[ext]", "[dir]/[name]-[hash].[ext]", "assets/js/[name]-[hash].[ext]"])(
+      "the sources of an inline map are relative to its page, with chunks named %s",
+      async chunk => {
+        using dir = tempDir("compile-browser-sourcemap-pages", {
+          ...fixture,
+          "pages/about.html": `<script src="./about.ts"></script>`,
+          "pages/about.ts": `console.log("about");`,
+        });
+        await Bun.build({
+          entrypoints: [`${dir}/index.html`, `${dir}/pages/about.html`],
+          outdir: `${dir}/dist`,
+          compile: true,
+          target: "browser",
+          sourcemap: "inline",
+          naming: { chunk },
+        });
+        const sources = ["index.html", "pages/about.html"].map(async page => {
+          const html = await Bun.file(`${dir}/dist/${page}`).text();
+          return JSON.parse(atob(html.match(/sourceMappingURL=data:application\/json;base64,(\S+)/)![1])).sources;
+        });
+        expect(await Promise.all(sources)).toEqual([["../index.ts"], ["../../pages/about.ts"]]);
+      },
+    );
+
     test("CLI --sourcemap=linked writes a .map file and links it from the inline script", async () => {
       using dir = tempDir("compile-browser-sourcemap-linked", fixture);
       const outdir = `${dir}/dist`;

@@ -152,6 +152,20 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
     output: "2\n2",
   },
+  "the name of a function or class in a constant condition": {
+    code: `
+      var Conditional = true ? class Conditional {} : class Other {};
+      var other = true && function And() {};
+      var object = { key: false || class Or {} };
+      let assigned;
+      assigned = null ?? function Nullish() {};
+      var { property = true ? class Default {} : null } = {};
+      var comma = (0, class Comma {});
+      console.log(Conditional.name, other.name, object.key.name, assigned.name, property.name, comma.name);
+      console.log(JSON.stringify((true ? () => {} : null).name));`,
+    output: 'Conditional And Or Nullish Default Comma\n""',
+    runs: ["run", "--minify-syntax"],
+  },
   "a backslash before a letter that is not ASCII": {
     code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
     output: JSON.stringify(["é\\é", "\\é\\\\é\\\u2028"]),

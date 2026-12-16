@@ -524,6 +524,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) called_binary: Option<js_ast::StoreRef<E::Binary>>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) unused_function_names: Vec<(js_ast::StoreRef<E::Function>, js_ast::LocRef)>,
+    pub(crate) unused_class_names: Vec<(js_ast::StoreRef<E::Class>, js_ast::LocRef)>,
     pub(crate) loop_body: js_ast::StmtData,
     pub(crate) is_control_flow_dead: bool,
     /// Visiting an export that `replace_exports` deletes. Its uses are not counted (the code is
@@ -5699,7 +5701,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         if was_function_or_class {
             self.keep_expr_symbol_name(expr, original_name)
-        } else if expr.is_anonymous_named() {
+        } else if expr.is_anonymous_named() && !self.restore_unused_name(&expr) {
             Expr {
                 loc: expr.loc,
                 data: prefill::data::ZERO,
@@ -5708,6 +5710,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             expr
         }
+    }
+
+    fn restore_unused_name(&mut self, expr: &Expr) -> bool {
+        let dropped = match expr.data {
+            js_ast::ExprData::EFunction(func) => {
+                let mut names = self.unused_function_names.iter();
+                names.find(|it| it.0 == func).map(|it| it.1)
+            }
+            js_ast::ExprData::EClass(class) => {
+                let mut names = self.unused_class_names.iter();
+                names.find(|it| it.0 == class).map(|it| it.1)
+            }
+            _ => None,
+        };
+        if dropped.is_some() && !self.options.features.minify_identifiers {
+            match expr.data {
+                js_ast::ExprData::EFunction(mut func) => func.func.name = dropped,
+                js_ast::ExprData::EClass(mut class) => class.class_name = dropped,
+                _ => {}
+            }
+        }
+        dropped.is_some()
     }
 
     pub(crate) fn value_for_this(&mut self, loc: bun_ast::Loc) -> Option<Expr> {
@@ -9249,6 +9273,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             called_binary: None,
             derived_constructor: None,
             has_await_binding: false,
+            unused_function_names: Vec::new(),
+            unused_class_names: Vec::new(),
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),
             define,

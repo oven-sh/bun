@@ -1949,12 +1949,14 @@ impl<'a> Resolver<'a> {
         let is_package_path_ =
             kind != ast::ImportKind::EntryPointRun && is_package_path_not_absolute(import_path);
         // An entry point needs no "./" if it is an exact match for an existing file.
+        // esbuild takes one without an extension too, but that may be the executable of the last `--compile`.
         let names_file = || {
             let path = bun_paths::Path::resolve(&[source_dir, import_path]);
-            matches!(
-                bun_sys::exists_at_type(FD::cwd(), &path),
-                Ok(bun_sys::ExistsAtType::File)
-            )
+            !bun_paths::extension(import_path).is_empty()
+                && matches!(
+                    bun_sys::exists_at_type(FD::cwd(), &path),
+                    Ok(bun_sys::ExistsAtType::File)
+                )
         };
         let check_relative =
             !is_package_path_ || kind.is_from_css() || (kind.is_entry_point() && names_file());

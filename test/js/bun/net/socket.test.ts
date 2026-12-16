@@ -896,17 +896,20 @@ describe.concurrent("socket", () => {
 
   // Every turn of the loop has a handler that holds it for more than a period, and then sets a timeout. That call
   // counts the periods up to now, so the current period begins after the poll of the turn. The sweep of the turn is
-  // still for the periods that had begun at that poll: a loop that is always this busy fires its timeouts too.
+  // still for the period that the poll was in: a loop that is always this busy fires its timeouts too. It is not for
+  // the period that the handler began, in which the loop has not polled: the second timeout is due a period after
+  // the first, and fires in a later turn.
   it("a loop whose handlers hold it in every turn and set timeouts still fires the timeouts that are due", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
-        import { advanceSocketSweepClock, sweepSocketTimers } from "bun:internal-for-testing";
+        import { advanceSocketSweepClock, getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
         const HELD_TURNS = 6;
         const done = Promise.withResolvers();
-        let accepted, busyClient, heldTurns = 0, idleTimeouts = 0;
+        const firedInTurn = { first: [], second: [] };
+        let accepted, busyClient, heldTurns = 0;
         using server = Bun.listen({
           hostname: "127.0.0.1",
           port: 0,
@@ -917,12 +920,12 @@ describe.concurrent("socket", () => {
               // As if this handler had blocked for 5 seconds, and then answered: a response sets the timeout again.
               advanceSocketSweepClock(5000, true);
               socket.timeout(60);
-              if (++heldTurns === HELD_TURNS) return done.resolve(idleTimeouts);
+              if (++heldTurns === HELD_TURNS) return done.resolve();
               // The next turn of the loop has the same handler.
               busyClient.write("x");
             },
             timeout(socket) {
-              if (socket.data === "idle") idleTimeouts++;
+              firedInTurn[socket.data]?.push(getEventLoopStats().iteration);
             },
           },
         });
@@ -935,13 +938,19 @@ describe.concurrent("socket", () => {
           socket.timeout(0);
           return [socket, client];
         }
-        const [idle] = await connect("idle");
+        const [first] = await connect("first");
+        const [second] = await connect("second");
         [, busyClient] = await connect("busy");
-        // A period begins, and the timeout of the idle socket is due at its end.
+        // A period begins. The two timeouts are due at its end, and a period after that.
         sweepSocketTimers(1);
-        idle.timeout(1);
+        first.timeout(1);
+        second.timeout(5);
         busyClient.write("x");
-        console.log(JSON.stringify({ heldTurns: HELD_TURNS, idleTimeouts: await done.promise }));
+        await done.promise;
+        console.log(JSON.stringify({
+          timeouts: { first: firedInTurn.first.length, second: firedInTurn.second.length },
+          secondInALaterTurn: firedInTurn.second[0] > firedInTurn.first[0],
+        }));
         process.exit(0);
         `,
       ],
@@ -949,7 +958,7 @@ describe.concurrent("socket", () => {
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(JSON.parse(stdout)).toEqual({ heldTurns: 6, idleTimeouts: 1 });
+    expect(JSON.parse(stdout)).toEqual({ timeouts: { first: 1, second: 1 }, secondInALaterTurn: true });
     expect(exitCode).toBe(0);
   });
 

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -1185,12 +1186,15 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &ParsedSource,
+        source: &mut ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
+        let sources_of_texts = RefCell::new(Vec::new());
+        let note_source_of_text =
+            |file: &[u8]| sources_of_texts.borrow_mut().push(to_native(file).to_vec());
         // A coverage report has no lines for what a string holds.
-        match source.kind == SourceKind::Program
+        let change = match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1202,11 +1206,19 @@ impl LoadHost<'_> {
                         true => self.disk.read(file).map(Cow::into_owned),
                         false => None,
                     },
+                    note_source_of_text: match self.input.options.lists_modules {
+                        true => Some(&note_source_of_text),
+                        false => None,
+                    },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        }
+        };
+        source
+            .sources_of_texts
+            .extend(sources_of_texts.into_inner());
+        change
     }
 
     /// A coverage report counts the lines of a factory.

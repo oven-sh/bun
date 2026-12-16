@@ -394,6 +394,11 @@ impl EventLoop {
         entered
     }
 
+    /// For a callback whose checkpoint is held: its `enterWith()` store must not reach the next callback.
+    pub fn leave_callback_async_context(&self) {
+        Bun__leaveCallbackAsyncContext(self.vm_ref().global());
+    }
+
     pub fn defers_checkpoint(&self) -> bool {
         self.defers_checkpoint.get()
     }

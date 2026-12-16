@@ -278,8 +278,22 @@ pub(crate) extern "C" fn Bun__NodeHTTPSocket__globalObject(
 
 /// A read that the JS socket gets before the HTTP parser does.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__NodeHTTPSocket__onData(handle: &SocketHandleRef, data: FfiSlice<'_>) {
-    with_handle!(handle.clone(), |this| fold(this.on_data(data.as_slice())))
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__onData(
+    handle: &SocketHandleRef,
+    data: FfiSlice<'_>,
+    holds_checkpoint: bool,
+) {
+    let event_loop = VirtualMachine::get().event_loop();
+    let _held = holds_checkpoint.then(|| event_loop.hold_checkpoints());
+    with_handle!(handle.clone(), |this| fold(this.on_data(data.as_slice())));
+    if holds_checkpoint {
+        event_loop.leave_callback_async_context();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__NodeHTTPSocket__runHeldCheckpoint() {
+    let _ = VirtualMachine::get().event_loop().maybe_drain_microtasks();
 }
 
 #[unsafe(no_mangle)]

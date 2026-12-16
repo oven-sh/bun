@@ -1,8 +1,8 @@
 /**
- * The steps that publish and check engine archives (scripts/build/ENGINE.md). Run with bun, for its S3 client.
+ * The steps that publish and check engine archives (scripts/build/ENGINE.md). Run with bun.
  *
  *   plan                     add a step for each of $ENGINE_STEPS whose archive the store lacks
- *   publish <build args…>    compile, sign and upload one
+ *   publish <name> <args…>   compile, sign and upload one
  *
  * `[engine check]` does the same with a store and a signing key that last for one build:
  *
@@ -21,6 +21,7 @@ import {
   defaultStoreFile,
   fetchRecord,
   readStore,
+  releaseTag,
   signRecord,
   unusableKey,
   verifiedRecord,
@@ -34,6 +35,8 @@ import {
   readSecret,
   reportAnnotationToBuildkite,
 } from "../../scripts/buildkite.ts";
+import { repository as bunRepository } from "../../scripts/check-release.ts";
+import { uploadRelease, type EngineRelease } from "./engine-release.ts";
 
 async function run(...cmd: string[]): Promise<void> {
   const exitCode = await Bun.spawn(cmd, { env: process.env, stdio: ["ignore", "inherit", "inherit"] }).exited;
@@ -58,36 +61,53 @@ async function compile(args: string[]): Promise<{ key: string; path: string }> {
   return archiveOf(args);
 }
 
-async function upload(
+export function signedFiles(
   { key, path }: { key: string; path: string },
   store: EngineStore,
   privateKey: string,
-  write: (name: string, content: Blob) => Promise<unknown>,
-): Promise<void> {
+): EngineRelease["files"] {
   const sha256 = sha256OfFile(path);
   const record = JSON.stringify(signRecord(key, sha256, privateKey));
   if (!verifiedRecord(store, key, record)) throw new Error("engine-store.json does not list the signing key");
-  await write(`${sha256}.tar.gz`, Bun.file(path));
-  // Last: a build that finds the record counts on the archive.
-  await write(`${key}.json`, new Blob([record]));
+  return [
+    [`${sha256}.tar.gz`, Bun.file(path)],
+    // Last: a build that finds the record counts on the archive.
+    [`${key}.json`, new Blob([record])],
+  ];
 }
 
-function realStore(): EngineStore {
+function realStore(): EngineStore & { repository: string } {
   if (!isMainBranch() || isPullRequest()) throw new Error("Only main publishes engines");
   const store = readStore(defaultStoreFile);
-  if (store === undefined) throw new Error(`${defaultStoreFile} has no url`);
-  return store;
+  if (store === undefined) throw new Error(`${defaultStoreFile} has no public key`);
+  const repository = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/download$/.exec(store.url)?.[1];
+  if (repository === undefined) throw new Error(`${store.url} is not where a GitHub repository has its releases`);
+  return { ...store, repository };
 }
 const has = async (store: EngineStore, key: string) =>
   verifiedRecord(store, key, (await fetchRecord(store, key)) ?? "") !== undefined;
+
+/** GitHub asks for at least a minute after a secondary rate limit. */
+async function retrying<T>(attempt: () => Promise<T>): Promise<T> {
+  for (const seconds of [60, 120, 240]) {
+    try {
+      return await attempt();
+    } catch (error) {
+      console.warn(`${(error as Error).message}\nTrying again in ${seconds}s`);
+      await Bun.sleep(seconds * 1000);
+    }
+  }
+  return attempt();
+}
 
 async function plan(): Promise<void> {
   const store = realStore();
   const steps = [];
   for (const { args, step } of JSON.parse(getEnv("ENGINE_STEPS")) as { args: string; step: object }[]) {
     const { key } = archiveOf(args.split(" "));
+    if (await retrying(() => has(store, key))) continue;
     // The build of the next push asks before this one has uploaded.
-    if (!(await has(store, key))) steps.push({ ...step, concurrency: 1, concurrency_group: `engine/${key}` });
+    steps.push({ ...step, concurrency: 1, concurrency_group: `engine/${key}` });
   }
   console.log(`${steps.length} engines to publish`);
   if (steps.length === 0) return;
@@ -95,18 +115,32 @@ async function plan(): Promise<void> {
   await run("buildkite-agent", "pipeline", "upload", "build/engine-steps.json");
 }
 
-async function publish(args: string[]): Promise<void> {
+async function publish(name: string, args: string[]): Promise<void> {
   const store = realStore();
-  if (await has(store, archiveOf(args).key)) return;
+  const { key } = archiveOf(args);
+  if (await retrying(() => has(store, key))) return;
   const archive = await compile(args);
-  const bucket = new Bun.S3Client({
-    endpoint: readSecret("ENGINE_STORE_ENDPOINT"),
-    bucket: readSecret("ENGINE_STORE_BUCKET"),
-    accessKeyId: readSecret("ENGINE_STORE_ACCESS_KEY_ID"),
-    secretAccessKey: readSecret("ENGINE_STORE_SECRET_ACCESS_KEY"),
+  const commit = getEnv("BUILDKITE_COMMIT");
+  const release: EngineRelease = {
+    repository: store.repository,
+    tag: releaseTag(archive.key),
+    name: `${name} at ${commit.slice(0, 10)}`,
+    body: [
+      `- Source and licenses: https://github.com/${bunRepository}/tree/${commit}`,
+      `- Options: \`${args.join(" ")}\``,
+      `- Build: ${getEnv("BUILDKITE_BUILD_URL")}`,
+    ].join("\n"),
+    files: signedFiles(archive, store, readSecret("ENGINE_STORE_SIGNING_KEY")),
+  };
+  const app = {
+    api: "https://api.github.com",
+    clientId: readSecret("ENGINE_STORE_APP_CLIENT_ID"),
+    privateKey: Buffer.from(readSecret("ENGINE_STORE_APP_PRIVATE_KEY_BASE64"), "base64"),
+  };
+  await retrying(async () => {
+    await uploadRelease(app, release);
+    if (!(await has(store, archive.key))) throw new Error(`${store.url} does not serve what was uploaded`);
   });
-  await upload(archive, store, readSecret("ENGINE_STORE_SIGNING_KEY"), (name, content) => bucket.write(name, content));
-  if (!(await has(store, archive.key))) throw new Error(`${store.url} does not serve what was uploaded`);
 }
 
 // Not under build/: the checkout has that name, and `artifact download` takes the two for one directory.
@@ -119,7 +153,9 @@ async function publishForTrial(args: string[]): Promise<string> {
   const archive = await compile(args);
   await Bun.write(join(trialStore, "store.json"), JSON.stringify(store));
   await Bun.write(join(trialStore, "engine-key.txt"), Bun.file(join(dirname(archive.path), "engine-key.txt")));
-  await upload(archive, store, privateKey, (name, content) => Bun.write(join(trialStore, name), content));
+  for (const [name, content] of signedFiles(archive, store, privateKey)) {
+    await Bun.write(join(trialStore, name), content);
+  }
   return archive.path;
 }
 
@@ -228,7 +264,7 @@ async function report(targets: string[]): Promise<void> {
 if (import.meta.main) {
   const [command, ...args] = process.argv.slice(2);
   if (command === "plan") await plan();
-  else if (command === "publish") await publish(args);
+  else if (command === "publish") await publish(args[0]!, args.slice(1));
   else if (command === "check") await check(args);
   else if (command === "report") await report(args);
   else if (command === "take") await take(args[0]!, args[1]!);

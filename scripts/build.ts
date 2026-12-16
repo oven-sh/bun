@@ -185,6 +185,7 @@ async function main(): Promise<void> {
         JSON.stringify(cfg.engineStore),
         cfg.cacheDir,
         engine.key,
+        ...(cfg.buildkite ? ["--wait"] : []),
       ];
       const found = spawnSync(process.execPath, lookUp, {
         env: commandEnv({}, false),

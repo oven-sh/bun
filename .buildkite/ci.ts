@@ -1768,11 +1768,13 @@ function getEngineStep(name: string, command: string, args: string, platform = b
 
 /** The pipeline that publishes engine archives (scripts/build/ENGINE.md). */
 function getEngineStorePipeline(): Pipeline {
+  // A change to the allocator builds the most platforms.
+  const platforms = getPlatformsOfBuild({ buildPlatforms, changedFiles: ["src/malloc/"] }).buildPlatforms;
   const engines = [
-    ...buildPlatforms.map(platform => ({ name: getTargetKey(platform), args: getBuildArgs(platform, {}) })),
+    ...platforms.map(platform => ({ name: getTargetKey(platform), args: getBuildArgs(platform, {}) })),
     ...getDeveloperEngines(),
   ];
-  const steps = engines.map(({ name, args }) => ({ args, step: getEngineStep(name, "publish", args) }));
+  const steps = engines.map(({ name, args }) => ({ args, step: getEngineStep(name, "publish", `${name} ${args}`) }));
   const plan = getEngineStep("all", "plan", "");
   const agents = getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" });
   return {

@@ -1,6 +1,6 @@
 /**
- * Where engine archives are published (ENGINE.md). The store is not trusted: `<key>.json` is a signed record of which
- * archive a key stands for, and the archive is `<sha256>.tar.gz`.
+ * Where engine archives are published (ENGINE.md): a GitHub release for each key. The store is not trusted:
+ * `<key>.json` is a signed record of which archive a key stands for, and the archive is `<sha256>.tar.gz`.
  */
 
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
@@ -20,10 +20,17 @@ export interface EngineRecord {
 
 export const defaultStoreFile: string = join(import.meta.dirname, "engine-store.json");
 
+/** `undefined` without a public key: nothing in the store could be taken. */
 export function readStore(file: string): EngineStore | undefined {
-  const { url, publicKeys } = JSON.parse(readFileSync(file, "utf8")) as { url: string | null; publicKeys: string[] };
-  return url === null ? undefined : { url: url.replace(/\/$/, ""), publicKeys };
+  const { url, publicKeys } = JSON.parse(readFileSync(file, "utf8")) as EngineStore;
+  return publicKeys.length === 0 ? undefined : { url: url.replace(/\/$/, ""), publicKeys };
 }
+
+// GitHub refuses a tag of 40 hex digits.
+export const releaseTag = (key: string): string => `engine-${key}`;
+
+export const assetUrl = (store: EngineStore, key: string, name: string): string =>
+  `${store.url}/${releaseTag(key)}/${name}`;
 
 const signed = (key: string, sha256: string) => Buffer.from(`bun engine archive 1\n${key}\n${sha256}\n`);
 
@@ -51,7 +58,7 @@ export function verifiedRecord(store: EngineStore, key: string, text: string): E
 
 /** Unverified. `undefined` if the store has none. */
 export async function fetchRecord(store: EngineStore, key: string): Promise<string | undefined> {
-  const response = await fetch(`${store.url}/${key}.json`, { signal: AbortSignal.timeout(5000) });
+  const response = await fetch(assetUrl(store, key, `${key}.json`), { signal: AbortSignal.timeout(5000) });
   const text = await response.text();
   if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`HTTP ${response.status}`);

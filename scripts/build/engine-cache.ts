@@ -11,7 +11,7 @@ import { pins } from "./ci-images/spec.ts";
 import { MIN_OSX_DEPLOYMENT_TARGET, type Config } from "./config.ts";
 import { buildsIcu, builtIcu } from "./deps/icu.ts";
 import type { EngineList } from "./engine-cli.ts";
-import { cachedRecord, engineCacheDir, unusableKey } from "./engine-store.ts";
+import { assetUrl, cachedRecord, engineCacheDir, unusableKey } from "./engine-store.ts";
 import { computeDepFlags } from "./flags.ts";
 import type { Edge, Graph } from "./graph.ts";
 import { jscTreePath } from "./jsc-tree.ts";
@@ -155,7 +155,7 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): Engine
       [manifest, ...outputs],
       generated,
       join(engineCacheDir(cfg.cacheDir), name),
-      `${cfg.engineStore!.url}/${name}`,
+      assetUrl(cfg.engineStore!, key, name),
       record.sha256,
     );
     n.phony("WebKit", outputs);

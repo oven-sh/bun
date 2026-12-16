@@ -1,13 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, hash, verify } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { uploadRelease } from "../../.buildkite/scripts/engine-release.ts";
+import { signedFiles } from "../../.buildkite/scripts/engine.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
 import { sha256OfFile } from "../../scripts/build/download.ts";
 import { emitEngineCache } from "../../scripts/build/engine-cache.ts";
 import { lookUpEngine } from "../../scripts/build/engine-lookup.ts";
-import { cachedRecord, signRecord, unusableFile, unusableKey } from "../../scripts/build/engine-store.ts";
+import {
+  assetUrl,
+  cachedRecord,
+  readStore,
+  releaseTag,
+  signRecord,
+  unusableFile,
+  unusableKey,
+} from "../../scripts/build/engine-store.ts";
 import { computeDepFlags } from "../../scripts/build/flags.ts";
 import { Graph } from "../../scripts/build/graph.ts";
 
@@ -110,6 +120,7 @@ describe("the store", () => {
     expect(await lookUpEngine(engineStore, miss.cfg.cacheDir, miss.key, expect.unreachable)).toBe(true);
     const hit = graphOf(String(dir), { engineStore });
     expect([miss, hit].map(({ n }) => n.description(n.target("VM.o")))).toEqual(["cc", "engine unpack"]);
+    expect(hit.n.commandLine(hit.n.target("VM.o"))).toContain(`${engineStore.url}/engine-${hit.key}/${sha256}.tar.gz`);
     expect(hit.n.target("bun")).toEqual(miss.n.target("bun"));
     expect(graphOf(String(dir), { engineStore: { ...engineStore, publicKeys: [] } }).fromArchive).toBe(false);
 
@@ -127,6 +138,26 @@ describe("the store", () => {
       undefined,
       undefined,
     ]);
+  });
+
+  test("it is off without a public key", () => {
+    using dir = tempDir("engine-off", {
+      "store.json": JSON.stringify({ url: "https://store.invalid", publicKeys: [] }),
+    });
+    expect(readStore(join(String(dir), "store.json"))).toBeUndefined();
+  });
+
+  test.each([
+    [[503, 429, 200], true],
+    [[503, 503, 503], false],
+    [[404], false],
+  ])("a build with three attempts asks until it has an answer: %j", async (statuses, found) => {
+    using dir = tempDir("engine-retry", {});
+    let requests = 0;
+    using server = serve(() => Response.json(signRecord("k", sha256, privateKey), { status: statuses[requests++] }));
+    const store = { url: server.url.origin, publicKeys };
+    const retry = { attempts: 3, backoffMs: () => 0 };
+    expect([await lookUpEngine(store, String(dir), "k", () => {}, retry), requests]).toEqual([found, statuses.length]);
   });
 
   const invalid = [" has no valid signature"];
@@ -155,7 +186,129 @@ describe("the store", () => {
       1,
       undefined,
     ]);
-    expect(warnings).toEqual(expected.map(text => `${store.url}/k.json${text}`));
+    expect(warnings).toEqual(expected.map(text => `${store.url}/engine-k/k.json${text}`));
+  });
+});
+
+describe.concurrent("publishing", () => {
+  const appKeys = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  const appKey = Buffer.from(appKeys.privateKey.export({ format: "pem", type: "pkcs1" }));
+  const archiveName = `${hash("sha256", "archive")}.tar.gz`;
+
+  /** `fault` spoils the first upload. */
+  function fakeGithub(fault?: "502" | "truncated") {
+    const dir = tempDir("engine-publish", { "k.tar.gz": "archive" });
+    const assets = new Map<string, string>();
+    const writes: string[] = [];
+    let tag: string | undefined;
+    const status = (status: number) => new Response(null, { status });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname, searchParams } = new URL(request.url);
+        const name = searchParams.get("name") ?? pathname.split("/").at(-1)!;
+        const route = `${request.method} ${pathname}`;
+        const body = await request.text();
+        if (route === `GET /download/${tag}/${name}` && assets.get(name)) return Response.redirect(`/blob/${name}`);
+        if (route === `GET /blob/${name}`) return new Response(assets.get(name));
+        if (pathname.startsWith("/download/")) return status(404);
+
+        const bearer = request.headers.get("authorization")!.slice("Bearer ".length);
+        if (bearer !== "token") {
+          const [header, claims, signature] = bearer.split(".");
+          const signed = Buffer.from(`${header}.${claims}`);
+          if (!verify("sha256", signed, appKeys.publicKey, Buffer.from(signature, "base64url"))) return status(401);
+          if (JSON.parse(Buffer.from(claims, "base64url").toString()).iss !== "client") return status(401);
+          if (route === "GET /repos/o/r/installation") return Response.json({ id: 7 });
+          const isScoped = body === `{"repositories":["r"],"permissions":{"contents":"write"}}`;
+          if (route === "POST /app/installations/7/access_tokens" && isScoped) return Response.json({ token: "token" });
+          return status(403);
+        }
+
+        const release = Response.json({ assets_url: `${origin}/assets`, upload_url: `${origin}/upload{?name,label}` });
+        const asset = (name: string) => ({
+          name,
+          url: `${origin}/assets/${name}`,
+          digest: assets.get(name) ? `sha256:${hash("sha256", assets.get(name)!)}` : null,
+        });
+        if (request.method !== "GET") writes.push(`${request.method} ${name}`);
+        switch (route) {
+          case `GET /repos/o/r/releases/tags/${tag}`:
+            return release;
+          case "POST /repos/o/r/releases":
+            if (tag !== undefined) return status(422);
+            tag = JSON.parse(body).tag_name;
+            return release;
+          case "GET /assets":
+            return Response.json([...assets.keys()].map(asset));
+          case `DELETE /assets/${name}`:
+            return status(assets.delete(name) ? 204 : 404);
+          case "POST /upload": {
+            if (assets.has(name) || !request.headers.has("content-length")) return status(422);
+            const spoiled = fault;
+            fault = undefined;
+            assets.set(name, spoiled === "502" ? "" : spoiled === "truncated" ? body.slice(1) : body);
+            return spoiled === "502" ? status(502) : Response.json(asset(name));
+          }
+          default:
+            return status(404);
+        }
+      },
+    });
+    const storeOf = ({ publicKeys }: { publicKeys: string[] }) => ({
+      url: `${server.url.origin}/download`,
+      publicKeys,
+    });
+    return {
+      assets,
+      /** Resolves to the requests that changed something. */
+      async publish(signer: ReturnType<typeof keyPair>) {
+        writes.length = 0;
+        const files = signedFiles(
+          { key: "k", path: join(String(dir), "k.tar.gz") },
+          storeOf(signer),
+          signer.privateKey,
+        );
+        await uploadRelease(
+          { api: server.url.origin, clientId: "client", privateKey: appKey },
+          { repository: "o/r", tag: releaseTag("k"), name: "name", body: "body", files },
+        );
+        return [...writes];
+      },
+      async download(signer: ReturnType<typeof keyPair>) {
+        const store = storeOf(signer);
+        expect(await lookUpEngine(store, String(dir), "k", expect.unreachable)).toBe(true);
+        const { sha256 } = cachedRecord(store, String(dir), "k")!;
+        return await (await fetch(assetUrl(store, "k", `${sha256}.tar.gz`))).text();
+      },
+      [Symbol.dispose]() {
+        server.stop(true);
+        dir[Symbol.dispose]();
+      },
+    };
+  }
+
+  test("a build finds what was published, and a new signing key replaces only the record", async () => {
+    using github = fakeGithub();
+    const [first, second] = [keyPair(), keyPair()];
+    expect(await github.publish(first)).toEqual(["POST releases", `POST ${archiveName}`, "POST k.json"]);
+    expect(await github.download(first)).toBe("archive");
+    expect(await github.publish(first)).toEqual([]);
+    expect(await github.publish(second)).toEqual(["DELETE k.json", "POST k.json"]);
+    expect(await github.download(second)).toBe("archive");
+  });
+
+  test.each([
+    ["502", "HTTP 502"],
+    ["truncated", `GitHub has ${archiveName} as`],
+  ] as const)("a failed upload (%s) gets no record, and the next attempt replaces it", async (fault, message) => {
+    using github = fakeGithub(fault);
+    const signer = keyPair();
+    await expect(github.publish(signer)).rejects.toThrow(message);
+    expect([...github.assets.keys()]).toEqual([archiveName]);
+    expect(await github.publish(signer)).toEqual([`DELETE ${archiveName}`, `POST ${archiveName}`, "POST k.json"]);
+    expect(await github.download(signer)).toBe("archive");
   });
 });
 

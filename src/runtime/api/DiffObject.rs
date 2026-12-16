@@ -42,13 +42,14 @@ impl JsUnit for u8 {
 }
 impl JsUnit for u16 {
     fn of(string: &String) -> Cow<'_, [u16]> {
-        match string.code_units() {
-            CodeUnits::U16(utf16) => Cow::Borrowed(utf16),
-            CodeUnits::U8(latin1) => Cow::Owned(latin1.iter().map(|&unit| unit.into()).collect()),
+        if string.is_utf16() {
+            Cow::Borrowed(string.utf16())
+        } else {
+            Cow::Owned(string.latin1().iter().map(|&unit| unit.into()).collect())
         }
     }
     fn extend(out: &mut Vec<u16>, string: &String, range: Range<usize>) {
-        match string.code_units() {
+        match units(string) {
             CodeUnits::U8(latin1) => out.extend(latin1[range].iter().map(|&unit| u16::from(unit))),
             CodeUnits::U16(utf16) => out.extend_from_slice(&utf16[range]),
         }
@@ -81,6 +82,14 @@ macro_rules! by_width {
             $function::<u8>($($argument),*)
         }
     };
+}
+
+fn units(string: &String) -> CodeUnits<'_> {
+    if string.is_utf16() {
+        CodeUnits::U16(string.utf16())
+    } else {
+        CodeUnits::U8(string.latin1())
+    }
 }
 
 fn clone_units<T: Unit>(units: &[T]) -> String {
@@ -232,9 +241,10 @@ impl<'s> Texts<'s> {
 #[cold]
 fn without_cr(texts: [&String; 2]) -> Option<Box<[String; 2]>> {
     let texts = texts.map(|text| {
-        let stripped = match text.code_units() {
-            CodeUnits::U16(utf16) => strip_trailing_cr(utf16).map(|it| clone_units(&it)),
-            CodeUnits::U8(latin1) => strip_trailing_cr(latin1).map(|it| clone_units(&it)),
+        let stripped = if text.is_utf16() {
+            strip_trailing_cr(text.utf16()).map(|it| clone_units(&it))
+        } else {
+            strip_trailing_cr(text.latin1()).map(|it| clone_units(&it))
         };
         stripped.unwrap_or_else(|| text.clone())
     });
@@ -243,8 +253,8 @@ fn without_cr(texts: [&String; 2]) -> Option<Box<[String; 2]>> {
 
 #[inline(never)]
 fn text_runs(split: Split, old: &String, new: &String, compare: Compare) -> Option<Vec<Run>> {
-    let b = new.code_units();
-    let edits = compare.diff(split, old.code_units(), b)?;
+    let b = units(new);
+    let edits = compare.diff(split, units(old), b)?;
     let kept_at_end = |from| match b {
         CodeUnits::U8(b) => split.count(&b[from..]),
         CodeUnits::U16(b) => split.count(&b[from..]),
@@ -410,7 +420,7 @@ fn hunk_with<L>(hunk: patch::PatchHunk<L>, line: impl FnMut(L) -> String) -> Hun
 }
 
 fn hunks_of(old: &String, new: &String, context: usize, compare: Compare) -> Option<Vec<Hunk>> {
-    let (a, b) = (old.code_units(), new.code_units());
+    let (a, b) = (units(old), units(new));
     let edits = compare.diff(Split::Lines, a, b)?;
     let hunks = patch::hunks(a, b, &edits, context).map(|hunk| {
         hunk_with(hunk, |line| match line {
@@ -450,7 +460,7 @@ fn format_patch<T: JsUnit>(
     context: usize,
     compare: Compare,
 ) -> Option<String> {
-    let (a, b) = (old.code_units(), new.code_units());
+    let (a, b) = (units(old), units(new));
     let edits = compare.diff(Split::Lines, a, b)?;
     let mut out = Vec::new();
     // As `diff -u`: no differences, no output.

@@ -1871,11 +1871,16 @@ impl EString {
 
     // `eql`, split by operand type.
     pub fn eql_string(&self, other: &EString) -> bool {
-        match (self.code_units(), other.code_units()) {
-            (CodeUnits::U8(a), CodeUnits::U8(b)) => strings::eql_long(a, b),
-            (CodeUnits::U8(a), CodeUnits::U16(b)) => strings::utf16_eql_string(b, a),
-            (CodeUnits::U16(a), CodeUnits::U8(b)) => strings::utf16_eql_string(a, b),
-            (CodeUnits::U16(a), CodeUnits::U16(b)) => a == b,
+        if self.is_utf8() {
+            if other.is_utf8() {
+                strings::eql_long(&self.data, &other.data)
+            } else {
+                strings::utf16_eql_string(other.slice16(), &self.data)
+            }
+        } else if other.is_utf8() {
+            strings::utf16_eql_string(self.slice16(), &other.data)
+        } else {
+            self.slice16() == other.slice16()
         }
     }
 

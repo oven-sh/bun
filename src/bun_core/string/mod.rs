@@ -1490,10 +1490,12 @@ impl<'a> EncodedSlice<'a> {
 
     /// Copies the bytes into a fresh `WTF::StringImpl`.
     fn to_owned_string(self) -> String {
-        match self.raw_code_units() {
-            CodeUnits::U16(utf16) => String::clone_utf16(utf16),
-            CodeUnits::U8(utf8) if self.is_utf8() => String::clone_utf8(utf8),
-            CodeUnits::U8(latin1) => String::clone_latin1(latin1),
+        if self.is_16bit() {
+            String::clone_utf16(self.utf16_slice())
+        } else if self.is_utf8() {
+            String::clone_utf8(self.slice())
+        } else {
+            String::clone_latin1(self.slice())
         }
     }
 }

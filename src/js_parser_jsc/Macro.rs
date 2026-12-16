@@ -10,7 +10,7 @@ use bun_bundler::entry_points::MacroEntryPoint;
 use bun_bundler::transpiler::ParserHost;
 use bun_collections::{HashMap, VecExt};
 use bun_core::Output;
-use bun_core::strings::{self, CodeUnits};
+use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 use bun_options_types::schema::api::TransformOptions;
@@ -562,9 +562,10 @@ impl Conversion {
             Tag::String => {
                 let string = value.to_bun_string(global)?;
                 // JS-sourced WTF strings are never UTF-8-tagged.
-                Node::String(match string.code_units() {
-                    CodeUnits::U16(utf16) => utf16.to_vec(),
-                    CodeUnits::U8(latin1) => latin1.iter().map(|&b| u16::from(b)).collect(),
+                Node::String(if string.is_utf16() {
+                    string.utf16().to_vec()
+                } else {
+                    string.latin1().iter().map(|&b| u16::from(b)).collect()
                 })
             }
             Tag::Private if value.js_type() == jsc::JSType::DOMWrapper => {

@@ -390,7 +390,9 @@ impl Finder<'_, '_> {
                 first = kept;
             } else if let Ok(index) = values.binary_search_by_key(&first, |it| it.0) {
                 return Some(values[index].1);
-            } else if matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+            } else if (matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+                || (matches!(hir[first].kind, ExprKind::Call(_))
+                    && self.decisions.is_constant_in_bun_run(hir, first)))
                 && let Some(printed) = self.print(self.decisions.decision(first))
             {
                 return printed
@@ -652,15 +654,18 @@ impl Finder<'_, '_> {
             && written.is_some_and(|written| written != &printed[..])
         {
             let in_front = self.byte_at(start.wrapping_sub(1));
+            let behind = self.byte_at(self.hir[self.skip_type_assertions_around(expression)].end);
             if self.needs_parentheses(expression, &printed) {
                 printed = [b"(", &printed[..], b")"].concat();
             } else if printed.starts_with(b"-") && in_front == Some(b'-') {
                 printed.insert(0, b' ');
-            } else if printed.iter().all(u8::is_ascii_digit) {
-                let asserted = self.skip_type_assertions_around(expression);
-                if self.byte_at(self.hir[asserted].end) == Some(b'.') {
-                    printed.push(b' ');
-                }
+            } else if printed.iter().all(u8::is_ascii_digit) && behind == Some(b'.') {
+                printed.push(b' ');
+            }
+            if behind.is_some_and(|it| it.is_ascii_lowercase())
+                && !matches!(printed.last(), Some(b'"' | b')' | b']' | b'}'))
+            {
+                printed.push(b' ');
             }
             self.keep_apart_from_keyword(start);
             self.replace(start, end, printed.into_boxed_slice());

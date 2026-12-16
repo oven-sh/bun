@@ -2779,6 +2779,7 @@ impl VirtualMachine {
             t.resolver.package_manager_log = is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
+            t.resolver.care_about_path_attributes = false;
         });
 
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())

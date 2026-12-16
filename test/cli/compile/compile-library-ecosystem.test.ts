@@ -681,7 +681,7 @@ export { json, text };
 export { default as again } from "./inner/one.json" with { type: "text" };`,
     "ns.json",
     "ns.text.length",
-    "ns.again",
+    "ns.again.length",
   ],
   "import-meta.ts": [
     `Object.assign(import.meta, { a: 1 });\nexport const a = (import.meta as object as { a: number }).a;`,

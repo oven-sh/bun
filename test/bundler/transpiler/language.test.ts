@@ -41,6 +41,67 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(typeof inBlock, typeof inSwitch);`,
     output: "function 1\nundefined undefined",
   },
+  "a function in a block of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function g() { if (!Date) { function f() { return 2; } } return f(); }
+      function h() { { function f() { return 3; } } return f(); }
+      console.log(g(), h());
+      export = f;`,
+    output: "1 1",
+  },
+  "a function in a switch of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function inCase(x) { switch (x) { case 0: function f() { return 2; } } return f(); }
+      function fromCase(x) { switch (x) { case 0: function f() { return 3; } case 1: return f(); } }
+      function inValue() { switch (f()) { case 1: return f(); case 2: function f() { return 4; } } }
+      function nested(x) {
+        label: switch (x) {
+          case 1: switch (f()) { case 5: function f() { return 5; } case 1: break label; }
+          default: return "wrong";
+        }
+        return f();
+      }
+      console.log(inCase(0), inCase(1), fromCase(0), fromCase(1), inValue(), nested(1));
+      export = f;`,
+    output: "1 1 3 3 4 1",
+  },
+  "a function beside eval in a switch of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function g(x) { switch (x) { case 0: function f() { return eval("2"); } } return f(); }
+      console.log(g(0), g(1));
+      export = f;`,
+    output: "1 1",
+    runs: ["run", "--format=cjs"],
+  },
+  "a function in a block of a file with `import x = require()`": {
+    file: "entry.cts",
+    code: `
+      import path = require("path");
+      function f() { return path.sep.length; }
+      function g() { if (!Date) { function f() { return 2; } } return f(); }
+      console.log(g());`,
+    output: "1",
+  },
+  "a function named arguments in a block": {
+    file: "entry.cjs",
+    code: `
+      function* a() { yield arguments.length; { function arguments() {} } yield typeof arguments; }
+      async function b() { const n = arguments.length; if (n) function arguments() {} return n + typeof arguments; }
+      async function* c(x) { yield arguments.length; switch (x) { case 0: function arguments() {} case 1: yield typeof arguments; } yield typeof arguments; }
+      const o = { *d() { yield arguments.length; { yield arguments(); function arguments() { return 3; } } yield arguments(); } };
+      function e() { const n = arguments.length; { function arguments() {} } return n + typeof arguments; }
+      (async () => {
+        console.log(...a(1, 2), await b(1, 2), ...(await Array.fromAsync(c(0, 2))), ...(await Array.fromAsync(c(1, 2))), ...o.d(1, 2), e(1, 2));
+      })();`,
+    output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
+    runs: ["run"],
+  },
   "a function that gets no name": {
     code: `
       var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;
@@ -125,6 +186,23 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "2 1",
     runs: ["run"],
   },
+  "top-level await beside a type that calls something await": {
+    file: "entry.mts",
+    code: `
+      declare function run(await: boolean): void;
+      declare function await(): void;
+      declare const await: any;
+      declare class A { m(await: boolean): void; }
+      declare namespace N { const await: any; }
+      declare global { var await: any; }
+      abstract class B { abstract m(await: boolean): void; }
+      function f(await: boolean): void;
+      function f(value: boolean) {}
+      const x = await Promise.resolve(1);
+      console.log(x);`,
+    output: "1",
+    runs: ["run"],
+  },
   "await in the field of a class in an async function": {
     file: "entry.cjs",
     code: `var await = 1; async function f() { return class { x = await; }; } f().then(C => console.log(new C().x));`,
@@ -135,9 +213,31 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
     output: "2\n2",
   },
+  "the name of a function or class in a constant condition": {
+    code: `
+      var Conditional = true ? class Conditional {} : class Other {};
+      var other = true && function And() {};
+      var object = { key: false || class Or {} };
+      let assigned;
+      assigned = null ?? function Nullish() {};
+      var { property = true ? class Default {} : null } = {};
+      var comma = (0, class Comma {});
+      console.log(Conditional.name, other.name, object.key.name, assigned.name, property.name, comma.name);
+      console.log(JSON.stringify((true ? () => {} : null).name));`,
+    output: 'Conditional And Or Nullish Default Comma\n""',
+    runs: ["run", "--minify-syntax"],
+  },
   "a backslash before a letter that is not ASCII": {
     code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
     output: JSON.stringify(["é\\é", "\\é\\\\é\\\u2028"]),
+  },
+  "a line continuation in a tagged template": {
+    code: `console.log(JSON.stringify((x => [x.length, x[0], x.raw[0]])\`$\\\u2028{1}$\\\u2029\\\u2028{2}\\0\\\u20291\`));`,
+    output: JSON.stringify([1, "${1}${2}\u00001", "$\\\u2028{1}$\\\u2029\\\u2028{2}\\0\\\u20291"]),
+  },
+  "a backslash before a letter that is not ASCII in a regular expression": {
+    code: `console.log(/^\\é[\\é]\\\\é$/.test("éé\\\\é"));`,
+    output: "true",
   },
   "for await (async of x)": {
     code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,

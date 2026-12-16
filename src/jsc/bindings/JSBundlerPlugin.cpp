@@ -48,7 +48,7 @@ extern "C" void OnBeforeParseResult__reset(OnBeforeParseResult* result);
 /// These are native callbacks to be run after their associated JS version is run
 extern "C" void JSBundlerPlugin__addError(void*, void*, JSC::EncodedJSValue, uint8_t);
 extern "C" void JSBundlerPlugin__onLoadAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue);
-extern "C" void JSBundlerPlugin__onResolveAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
+extern "C" void JSBundlerPlugin__onResolveAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
 extern "C" JSC::EncodedJSValue JSBundlerPlugin__onDefer(void*, JSC::JSGlobalObject*);
 
 JSC_DECLARE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter);
@@ -492,10 +492,20 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onResolveAsync, (JSC::JSGlobalO
             context,
             JSValue::encode(callFrame->argument(1)),
             JSValue::encode(callFrame->argument(2)),
-            JSValue::encode(callFrame->argument(3)));
+            JSValue::encode(callFrame->argument(3)),
+            JSValue::encode(callFrame->argument(4)),
+            JSValue::encode(callFrame->argument(5)));
     }
 
     return JSC::JSValue::encode(JSC::jsUndefined());
+}
+
+extern "C" void* JSBundlerPlugin__heldRequest(JSC::EncodedJSValue encodedPlugin, BundlerPlugin::RequestID id, bool isLoad)
+{
+    auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin));
+    if (!pluginObject) [[unlikely]]
+        return nullptr;
+    return pluginObject->plugin.heldRequest(isLoad ? BundlerPlugin::RequestKind::Load : BundlerPlugin::RequestKind::Resolve, id);
 }
 
 extern "C" JSC::EncodedJSValue JSBundlerPlugin__appendDeferPromise(Bun::JSBundlerPlugin* pluginObject)
@@ -561,6 +571,8 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "currentRequest"_s, "dataForOnLoad"_s, "dataForOnResolve"_s, "runOnResolveCallbacks"_s })
+        this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }
 
@@ -744,7 +756,7 @@ extern "C" void JSBundlerPlugin__freezeFilters(Bun::JSBundlerPlugin* plugin)
     plugin->plugin.filtersFrozen = true;
 }
 
-extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedBuildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection)
+extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedBuildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection, bool throwOnError)
 {
     auto& vm = plugin->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -763,6 +775,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundler
     arguments.append(JSValue::decode(encodedBuildPromise));
     arguments.append(JSValue::decode(encodedBuildResult));
     arguments.append(JSValue::decode(encodedRejection));
+    arguments.append(jsBoolean(throwOnError));
 
     // TODO: use AsyncContextFrame?
     auto result

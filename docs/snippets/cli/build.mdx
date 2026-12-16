@@ -10,6 +10,15 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>
+</ParamField>
+
+<ParamField path="--tsconfig-raw" type="string">
+  Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
+  <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -64,12 +73,34 @@ bun build <entry points>
   functions and classes keep their <code>name</code>
 </ParamField>
 
+<ParamField path="--input-sourcemaps" type="boolean">
+  Follow the sourcemaps of input files back to their original sources
+</ParamField>
+
 <ParamField path="--banner" type="string">
   Add a banner to the output (e.g. <code>"use client"</code> for React Server Components)
 </ParamField>
 
 <ParamField path="--footer" type="string">
   Add a footer to the output (e.g. <code>// built with bun!</code>)
+</ParamField>
+
+<ParamField path="--allow-overwrite" type="boolean">
+  Allow output files to overwrite input files
+</ParamField>
+
+<ParamField path="--legal-comments" type="string">
+  Where to put license comments. One of <code>none</code>, <code>inline</code>, <code>eof</code>, <code>linked</code>,
+  or <code>external</code>. <code>--compile</code> does not support the last two
+</ParamField>
+
+<ParamField path="--line-limit" type="number">
+  Break lines soon after they reach this many bytes
+</ParamField>
+
+<ParamField path="--abs-paths" type="string">
+  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>.{" "}
+  <code>--aot</code> does not support <code>metafile</code>
 </ParamField>
 
 <ParamField path="--format" type="string" default="esm">
@@ -132,6 +163,10 @@ bun build <entry points>
   How to treat dependencies: <code>external</code> or <code>bundle</code>
 </ParamField>
 
+<ParamField path="--preserve-symlinks" type="boolean">
+  Resolve the imports of a symlinked file from where the link is
+</ParamField>
+
 <ParamField path="--no-bundle" type="boolean">
   Transpile only — do not bundle
 </ParamField>
@@ -141,6 +176,15 @@ bun build <entry points>
 </ParamField>
 
 ### Minification & Optimization
+
+<ParamField path="--tree-shaking" type="string">
+  Remove unused top-level code: <code>true</code> or <code>false</code>. Defaults to <code>true</code> unless{" "}
+  <code>--no-bundle</code> is used
+</ParamField>
+
+<ParamField path="--drop-labels" type="string">
+  Remove statements with these labels, e.g. <code>--drop-labels=DEV,TEST</code>
+</ParamField>
 
 <ParamField path="--emit-dce-annotations" type="boolean" default="true">
   Re-emit Dead Code Elimination annotations. Disabled when <code>--minify-whitespace</code> is used
@@ -152,7 +196,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--minify" type="boolean">
-  Enable all minification options
+  Minify syntax, whitespace and identifiers
 </ParamField>
 
 <ParamField path="--minify-syntax" type="boolean">
@@ -165,6 +209,11 @@ bun build <entry points>
 
 <ParamField path="--minify-identifiers" type="boolean">
   Minify variable and function identifiers
+</ParamField>
+
+<ParamField path="--minify-restructure" type="boolean">
+  Also rewrite branches, loops and calls. Changes what <code>fn.toString()</code> returns. Not part of{" "}
+  <code>--minify</code>
 </ParamField>
 
 <ParamField path="--keep-names" type="boolean">
@@ -266,6 +315,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   <code>[native code]</code>
 </ParamField>
 
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
+</ParamField>
+
 <ParamField path="--compile-inspector" type="boolean">
   With <code>--aot</code>: let a debugger attach to the executable. Makes it larger and slower
 </ParamField>
@@ -293,7 +347,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
@@ -317,7 +371,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-dotenv" type="boolean" default="true">
-  Enable autoloading of <code>.env</code> files in the standalone executable
+  Enable autoloading of <code>.env</code> files in the standalone executable. Off by default with <code>--aot</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-dotenv" type="boolean">
@@ -325,7 +379,8 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-bunfig" type="boolean" default="true">
-  Enable autoloading of <code>bunfig.toml</code> in the standalone executable
+  Enable autoloading of <code>bunfig.toml</code> in the standalone executable. Off by default with <code>--aot</code> or{" "}
+  <code>--trim</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-bunfig" type="boolean">

@@ -110,11 +110,11 @@ test("path.win32.relative() between a device and its root directory", () => {
   }
 });
 
-test("path.win32.relative() ignores the case of Latin, Greek and Cyrillic letters", () => {
-  for (const name of ["JOSÉ", "ŁÓDŹ", "ČŸ", "ΩΜΕΓΑ", "ПЁТР"]) {
+test("path.win32.relative() ignores case where both Node and NTFS do", () => {
+  for (const name of ["JOSÉ", "ŁÓDŹ", "ČŸ", "ΩΜΕΓΑ", "ПЁТР", "ΕΛΈΝΗ", "ȘTEFAN", "Ґанок", "VIỆT", "ԱՐԱՄ", "Ａ"]) {
     assert.strictEqual(path.win32.relative(`c:\\${name}`, `c:\\${name.toLowerCase()}\\a`), "a");
   }
-  for (const [from, to] of ["k\u212a", "\u0130\u0131", "×÷", "日本"]) {
+  for (const [from, to] of ["k\u212a", "\u0130\u0131", "×÷", "日本", "Σς", "ẞß", "i\u0130", "\u01c5\u01c6"]) {
     assert.strictEqual(path.win32.relative(`c:\\${from}`, `c:\\${to}`), `..\\${to}`);
   }
 });

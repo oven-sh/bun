@@ -716,16 +716,26 @@ pub(crate) fn relative_latin1(from: &[u8], to: &[u8]) -> Relative {
     relative_ignoring_case(from, to)
 }
 
-/// The basic Latin, Greek and Cyrillic pairs. Node's `toLowerCase()` also merges names that Windows keeps apart, such as "k" and U+212A.
+/// Node's `toLowerCase()`, limited to the pairs in NTFS's `$UpCase`. Windows keeps the others apart, such as "k" and U+212A.
 #[cold]
 #[inline(never)]
 fn fold_case(unit: u16) -> u16 {
     match unit {
+        0x130 | 0x1C5 | 0x1C8 | 0x1CB | 0x1F2 | 0x37F | 0x3F4 | 0x1E9E | 0x2C2F | 0x2C70
+        | 0x2C7E | 0x2C7F | 0xA660 => unit,
         0xC0..=0xD6 | 0xD8..=0xDE | 0x391..=0x3A1 | 0x3A3..=0x3AB | 0x410..=0x42F => unit + 0x20,
-        0x100..=0x12F | 0x132..=0x137 | 0x14A..=0x177 => unit | 1,
-        0x139..=0x148 | 0x179..=0x17E => unit + (unit & 1),
-        0x178 => 0xFF,
-        0x400..=0x40F => unit + 0x50,
+        0x100..=0x38F
+        | 0x3CF..=0x40F
+        | 0x460..=0x522
+        | 0x531..=0x556
+        | 0x10A0..=0x10C5
+        | 0x1E00..=0x1FFC
+        | 0x2132..=0x2CE2
+        | 0xA640..=0xA696
+        | 0xA722..=0xA78B
+        | 0xFF21..=0xFF3A => char::from_u32(unit.into())
+            .and_then(|it| it.to_lowercase().next())
+            .map_or(unit, |it| it as u16),
         _ => unit,
     }
 }
@@ -742,7 +752,7 @@ fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
                 if (a | b) < 0x80 {
                     a != b && (a as u8).eq_ignore_ascii_case(&(b as u8))
                 } else {
-                    a != b && (a | b) < 0x800 && fold_case(a) == fold_case(b)
+                    a != b && fold_case(a) == fold_case(b)
                 }
             });
             match differing_in_case.count() {

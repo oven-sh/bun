@@ -113,6 +113,8 @@ struct ExportScanner {
                 skipLiteral('`');
             else if ((c == '+' || c == '-') && peek() == c)
                 at++;
+            else if (c == '!' && start && !isASCIIWhitespace(text[start - 1]))
+                continue; // TypeScript's `a! / b`
             else {
                 if (c == '(')
                     parentheses.append(follows({ "for", "if", "while", "with" }));
@@ -172,6 +174,12 @@ String scanExports(VM& vm, std::span<const uint8_t> bytes, IdentifierSet& seen, 
     return reexport;
 }
 
+// Not JSX, whose text the scanner would take for code.
+bool canScanExportsOnDisk(const String& path)
+{
+    return isAbsolutePath(path) && (path.endsWith(".js"_s) || path.endsWith(".cjs"_s) || path.endsWith(".ts"_s) || path.endsWith(".cts"_s));
+}
+
 }
 
 bool loadsTextFromDisk(Zig::GlobalObject* globalObject)
@@ -196,15 +204,15 @@ void addStaticExportNames(Zig::GlobalObject* globalObject, String path, const So
         return false;
     });
 
+    path = path.left(path.find('?'));
     // readEntireFile() does not ask the permission model.
-    bool readsFile = !Bun__Permission__isEnabled() && loadsTextFromDisk(globalObject);
+    bool readsFile = !Bun__Permission__isEnabled() && loadsTextFromDisk(globalObject) && canScanExportsOnDisk(path);
     // The second choice: it is transpiled, so dead code is gone, and an earlier require() has released it.
     if (!readsFile && !loaded.isNull()) {
         if (auto text = UTF8View::tryCreate(loaded.view()))
             scanExports(vm, text->bytes(), seen, names);
     }
-    path = path.left(path.find('?'));
-    for (HashSet<String> visited; readsFile && isAbsolutePath(path) && (path.endsWith(".js"_s) || path.endsWith(".cjs"_s)) && visited.add(path).isNewEntry;) {
+    for (HashSet<String> visited; readsFile && canScanExportsOnDisk(path) && visited.add(path).isNewEntry;) {
         auto bytes = FileSystem::readEntireFile(path);
         String specifier = bytes ? scanExports(vm, bytes->span(), seen, names) : String();
         // Resolving a package could install it.

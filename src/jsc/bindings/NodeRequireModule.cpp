@@ -246,7 +246,9 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
     args.append(jsString(vm, key.string()));
     args.append(jsString(vm, moduleFilename(requirer)));
     args.append(jsBoolean(Bun__Node__TraceRequireModule == 2));
-    bool mayNeedToBeCommonJS = requireModuleMode() == RequireModule::Disabled ? key.string().endsWith(".js"_s) : requireModuleMode() == RequireModule::LikeNode && key.string().endsWith(".cjs"_s);
+    bool mayNeedToBeCommonJS = requireModuleMode() == RequireModule::Disabled
+        ? key.string().endsWith(".js"_s) || key.string().endsWith(".cjs"_s)
+        : requireModuleMode() == RequireModule::LikeNode && key.string().endsWith(".cjs"_s);
     if (Bun__pretendsToBeNode && mayNeedToBeCommonJS && loadsTextFromDisk(globalObject)) {
         MarkedArgumentBuffer checkArgs;
         checkArgs.append(args.at(0));

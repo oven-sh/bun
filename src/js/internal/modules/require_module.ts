@@ -5,13 +5,15 @@ const defaults = () => require("internal/modules/defaults");
 
 /** Throws the SyntaxError that the file has as a CommonJS module. */
 function throwIfInvalidCommonJS(filename: string, checker: unknown) {
+  if (!isAbsolute(filename) || filename.includes("?")) return;
   if (filename.endsWith(".js") && defaults().getPackageType(filename) === "module") return;
   let source: string;
   try {
     source = require("node:fs").readFileSync(filename, "utf8");
-  } catch {
+  } catch (error: any) {
     // The module is not on disk.
-    return;
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return;
+    throw error;
   }
   const syntax = require("internal/main/syntax");
   syntax.setChecker(checker);

@@ -115,8 +115,8 @@ struct CompileSettings {
     accepts_legacy_octal: bool,
     /// `Options::ignores_pure_comments`
     ignores_pure_comments: bool,
-    /// `Options::keeps_comma_statements`
-    keeps_comma_statements: bool,
+    /// `Options::is_for_coverage`
+    is_for_coverage: bool,
 }
 
 /// True if `path` ends in `.json` and no `script_kind` overrides that.
@@ -306,7 +306,7 @@ fn parse_file_as(
                 && (it.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none())
         }),
         ignores_pure_comments: how.compile.is_some_and(|it| it.ignores_pure_comments),
-        keeps_comma_statements: how.compile.is_some_and(|it| it.keeps_comma_statements),
+        is_for_coverage: how.compile.is_some_and(|it| it.is_for_coverage),
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
         end_of_head: how.end_of_head,

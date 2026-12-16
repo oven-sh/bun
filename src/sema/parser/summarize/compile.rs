@@ -81,7 +81,7 @@ pub fn with_file_as_written<R>(
     });
     how.dialect.module_or_script = true;
     if let Some(compile) = &mut how.compile {
-        compile.keeps_comma_statements = true;
+        compile.is_for_coverage = true;
     }
     with_own_atoms(take_scratch(), how, text, then)
 }
@@ -107,7 +107,7 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         compile: Some(CompileSettings {
             accepts_legacy_octal: options.accepts_legacy_octal,
             ignores_pure_comments: options.ignores_pure_comments,
-            keeps_comma_statements: false,
+            is_for_coverage: false,
         }),
         reads_as_bun_run: true,
         skips_function_blocks: false,

@@ -1135,14 +1135,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return self.function_block(context, Prologue::Directives);
         }
         // `@` starts a statement that isn't an expression statement, so this is a block whose `{` is missing.
-        if self.token() == T::At {
+        let is_at_decorated_statement = self.token() == T::At && !self.options.is_for_coverage;
+        if is_at_decorated_statement {
             self.fail_unless_recovering();
         }
         // `isStartOfExpressionStatement`
         if self.recovers()
             && !matches!(self.token(), T::Semicolon | T::Function | T::Class)
             && self.is_start_of_statement()
-            && (self.token() == T::At || !self.is_start_of_expression())
+            && (is_at_decorated_statement || !self.is_start_of_expression())
         {
             return self.function_block(context, Prologue::Directives);
         }

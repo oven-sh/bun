@@ -673,8 +673,8 @@ impl FetchTasklet {
             js_err = err.to_js(&global_this);
             js_err.ensure_still_alive();
         }
-        // if we are buffering resolve the promise
-        if let Some(response) = self.native_response.get().as_deref() {
+        // A ref of its own: erroring the body's stream runs script, which can get to `abandon_response_body`.
+        if let Some(response) = self.native_response.get().clone() {
             // body value now owns the error
             let body = response.get_body_value();
             body.to_error_instance(err, &global_this)?;

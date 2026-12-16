@@ -9,7 +9,7 @@ const USELESS_EXPORT: &Message =
 /// `export {}`, with or without `from`. For oxlint only without: `export {} from "a"` loads a module, like an `import`.
 fn is_empty_export(stmt: Stmt) -> bool {
     matches!(stmt.kind(), StmtKind::ExportNamed(export) if export.items().is_empty())
-        && !(stmt.file().language().is_oxlint && stmt.module_specifier_span().is_some())
+        && !(stmt.file().language().is_oxlint() && stmt.module_specifier_span().is_some())
 }
 
 fn is_other_export_or_import(stmt: Stmt) -> bool {

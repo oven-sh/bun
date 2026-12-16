@@ -111,11 +111,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub(super) fn is_type_function_file(&self, file: FileId) -> bool {
-        self.file_trust(file).is_trusted() || self.files().module(file).is_lib
+        self.file_trust(file).is_trusted() || self.files().module(file).is_lib()
     }
 
     pub(super) fn is_transparent_alias(&self, alias: Sym) -> bool {
-        self.c.p.aot_symbols().int32_alias() == Some(alias)
+        self.c.p.aot_symbols.int32_alias() == Some(alias)
             || self.is_declared_in_type_function_files(alias)
     }
 

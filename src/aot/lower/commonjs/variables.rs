@@ -2,7 +2,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, CommonJsVariable, Parent, ScopeKind};
 use bun_sema::fold::{Decisions, FoldedValue};
 use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, StmtId, StmtKind, UnOp};
-use bun_sema::import_sites::WHERE_FILE_LIES;
+use bun_sema::import_sites::{ImportSiteKind, ResolvedForm, WHERE_FILE_LIES, is_escaped_in_url};
 use bun_sema::program::{CompiledModule, FileId};
 use bun_sema::util::FxHashMap;
 use smallvec::SmallVec;
@@ -11,7 +11,7 @@ use crate::builtins::id::BuiltinId;
 use crate::builtins::resolve::{
     ModuleField, ModuleObjectOwner, ModuleObjectUse, redeclares_what_wrapper_hands_in,
 };
-use crate::builtins::table::{self, Platforms, Scope};
+use crate::builtins::table::{self, Scope};
 use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::ir::generated::CommonJsParameter;
 use crate::ir::{FunctionKey, PropertyKeyId, TypeId, ValueId, VariableId, VariableKey};
@@ -20,7 +20,7 @@ use crate::load::contents::worker_entries::{
     join_to_url_of_module, read_file_url, resolve_paths, with_forward_slashes, write_url_of_module,
     write_url_of_path,
 };
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::load::sources::parsed_source;
 use crate::lower::context::CreatedRequire;
 use crate::lower::member::PropertyName;
@@ -63,6 +63,8 @@ pub(in crate::lower) fn undeclared_wrapper_parameters(
     parameters.filter(move |&variable| !redeclared.iter().any(|entry| entry.1 == variable))
 }
 
+/// The names that the wrapped body of a file holds in slots of its own. A name that the text never stores to, and
+/// reaches by nothing but the name, is what it is in a file without a wrapper.
 #[derive(Copy, Clone, Default, Debug)]
 pub(in crate::lower) struct WrapperSlots(u8);
 
@@ -107,12 +109,19 @@ pub(in crate::lower) enum BodyForm {
     Wrapped,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+enum SourcePathUse {
+    #[default]
+    HasNone,
+    Unnamed,
+    Named,
+}
+
 #[derive(Copy, Clone, Default, Debug)]
 pub(in crate::lower) struct CommonJsState {
     form: BodyForm,
     keeps_first_exports: bool,
-    has_source_path: bool,
-    names_source_path: bool,
+    source_path: SourcePathUse,
     is_seen_by_direct_eval: [bool; 3],
 }
 
@@ -149,14 +158,20 @@ impl FileLowering<'_, '_, '_, '_> {
                 .atom_bytes(it.path)
                 .starts_with(WHERE_FILE_LIES)
         });
-        let names_source_path = has_source_path
-            && (knows_where_files_lie
-                || bound.ident_bindings().iter().any(|&(name, binding)| {
-                    matches!(
-                        binding,
-                        Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
-                    ) && !self.decisions().is_dead_expr(name)
-                }));
+        let source_path = if !has_source_path {
+            SourcePathUse::HasNone
+        } else if knows_where_files_lie
+            || bound.ident_bindings().iter().any(|&(name, binding)| {
+                matches!(
+                    binding,
+                    Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
+                ) && !self.decisions().is_dead_expr(name)
+            })
+        {
+            SourcePathUse::Named
+        } else {
+            SourcePathUse::Unnamed
+        };
         if !self.is_commonjs_module() {
             let mut evals = bound.runtime.eval_scopes().iter();
             let has_direct_eval = evals.any(|&(call, _)| !self.decisions().is_dead_expr(call));
@@ -168,19 +183,25 @@ impl FileLowering<'_, '_, '_, '_> {
                     })
             });
             return CommonJsState {
-                has_source_path,
-                names_source_path,
+                source_path,
                 is_seen_by_direct_eval,
                 ..CommonJsState::default()
             };
         }
-        if keeps_wrapper(hir, bound, self.decisions(), self.builtins) {
+        if self.inputs.modules.may_run_as_original(self.file)
+            || keeps_wrapper(hir, bound, self.decisions(), self.builtins)
+        {
             return CommonJsState {
                 form: BodyForm::Wrapped,
                 keeps_first_exports: false,
-                has_source_path,
-                names_source_path: names_source_path
-                    || (has_source_path && reads_paths_out_of_sight(bound, self.decisions())),
+                source_path: match source_path {
+                    SourcePathUse::Unnamed if reads_paths_out_of_sight(bound, self.decisions()) => {
+                        SourcePathUse::Named
+                    }
+                    SourcePathUse::HasNone | SourcePathUse::Unnamed | SourcePathUse::Named => {
+                        source_path
+                    }
+                },
                 ..CommonJsState::default()
             };
         }
@@ -194,8 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.inputs.modules,
                 self.builtins,
             ),
-            has_source_path,
-            names_source_path,
+            source_path,
             ..CommonJsState::default()
         }
     }
@@ -204,13 +224,25 @@ impl FileLowering<'_, '_, '_, '_> {
         self.modules.commonjs.form
     }
 
-    fn has_values_of_each_run(&self) -> bool {
-        self.body_form() == BodyForm::Plain && self.inputs.modules.may_be_reevaluated(self.file)
+    /// Where a direct eval may have stored into `require`, a closure of an earlier run compares its callee with what each run was given.
+    pub(in crate::lower) fn keeps_requires_of_runs(&self) -> bool {
+        let mut sites = self.compiled.analysis.import_sites.iter();
+        self.body_form() == BodyForm::Wrapped
+            && self.inputs.modules.may_be_reevaluated(self.file)
+            && sites.any(|site| matches!(site.kind, ImportSiteKind::Require(_)))
     }
 
+    fn has_values_of_each_run(&self) -> bool {
+        (self.body_form() == BodyForm::Plain || self.inputs.modules.may_run_as_original(self.file))
+            && self.inputs.modules.may_be_reevaluated(self.file)
+    }
+
+    /// Without an `arguments` object, the source can reach the wrapper's arguments only by name. The wrapped body then
+    /// creates those values at its own entry, so `module` and `require` are not passed to any call.
     pub(super) fn is_passed_by_wrapper(&self, variable: CommonJsVariable) -> bool {
         variable == CommonJsVariable::Exports
             || self.scopes.arguments_object(CodeUnit::File) != ArgumentsObject::None
+            || self.inputs.modules.may_run_as_original(self.file)
     }
 
     fn find_plain_source(&self, variable: CommonJsVariable) -> VariableSource {
@@ -239,7 +271,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 return match self.scopes.arguments_object(CodeUnit::File) {
                     ArgumentsObject::Mapped => VariableSource::MappedWrapperParameter,
                     ArgumentsObject::None | ArgumentsObject::Unmapped
-                        if self.scopes.wrapper_slots().contains(variable) =>
+                        if self.scopes.wrapper_slots().contains(variable)
+                            && self.is_read_by_name(variable) =>
                     {
                         VariableSource::WrapperParameter
                     }
@@ -280,6 +313,13 @@ impl FileLowering<'_, '_, '_, '_> {
                 }
             }
         }
+    }
+
+    /// The scope walk passes over the names in a specifier that the build reads, as in `require(__filename)`.
+    fn is_read_by_name(&self, variable: CommonJsVariable) -> bool {
+        let slot = ScopeSlot::CommonJs(variable);
+        let stored = BindingRef::Slot(module::file_scope(self), slot);
+        variable == CommonJsVariable::Exports || self.scopes.placement(stored).is_some()
     }
 
     fn find_path_text(&self, owner: FileId, builtin: BuiltinId) -> Option<Vec<u8>> {
@@ -359,7 +399,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn has_source_path(&self) -> bool {
-        self.modules.commonjs.has_source_path
+        self.modules.commonjs.source_path != SourcePathUse::HasNone
     }
 
     fn find_source_path_text(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
@@ -389,8 +429,8 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(text) = self.find_source_path_text_if_named(CommonJsVariable::Dirname) else {
             return spellings;
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        let joined = with_separators_of_host(&text, is_windows);
+        let style = PathStyle::of(self.inputs.options.platform);
+        let joined = with_separators_of_host(&text, style);
         let is_other_text = joined != text;
         spellings.push(text);
         if is_other_text {
@@ -404,10 +444,10 @@ impl FileLowering<'_, '_, '_, '_> {
         candidates: &[SpelledModule],
     ) -> Vec<(Vec<u8>, usize)> {
         let mut found: Vec<(Vec<u8>, usize)> = Vec::new();
-        if !self.has_source_path() {
+        if is_name_of_text(self.inputs.sources.public_path(self.file)) {
             return found;
         }
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
+        let style = PathStyle::of(self.inputs.options.platform);
         let mut directories: SmallVec<[Vec<u8>; 3]> = SmallVec::new();
         directories.extend(self.find_path_text(self.file, BuiltinId::ImportMetaDir));
         directories.extend(self.find_spellings_of_source_directory());
@@ -419,15 +459,17 @@ impl FileLowering<'_, '_, '_, '_> {
             let directory = with_forward_slashes(directory.clone());
             for (place, candidate) in candidates.iter().enumerate() {
                 let written = spelling_of(candidate);
-                let names_folder =
-                    bun_core::strings::without_trailing_slash(&written).len() < written.len();
+                let names_folder = written
+                    .last()
+                    .is_some_and(|&last| bun_paths::portable::is_sep(last));
                 let Some(mut joined) = resolve_paths(&[directory.clone(), written]) else {
                     continue;
                 };
+                // `./rules/` is the folder. `./rules` is rules.json where that file lies beside it.
                 if names_folder && joined.last() != Some(&b'/') {
                     joined.push(b'/');
                 }
-                let joined = with_separators_of_host(&joined, is_windows);
+                let joined = with_separators_of_host(&joined, style);
                 let seen = match directories.iter().find(|it| joined.starts_with(it)) {
                     Some(cut) => {
                         let rest = with_forward_slashes(joined[cut.len()..].to_vec());
@@ -466,7 +508,7 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn find_url_and_name_joined_to_own_url(
         &self,
         spelled: &SpelledModule,
-        is_url: bool,
+        form: ResolvedForm,
     ) -> [Option<Vec<u8>>; 2] {
         let ModuleRef::File(file) = spelled.module else {
             return [None, None];
@@ -477,17 +519,54 @@ impl FileLowering<'_, '_, '_, '_> {
             true => join_to_url_of_module(sources.public_path(self.file), name),
             false => None,
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        [write_url_of_module(sources.public_path(file)), joined].map(|url| match is_url {
-            true => url,
-            false => Some(with_separators_of_host(&read_file_url(&url?)?, is_windows)),
+        let style = PathStyle::of(self.inputs.options.platform);
+        [write_url_of_module(sources.public_path(file)), joined].map(|url| match form {
+            ResolvedForm::Url | ResolvedForm::UrlObject => url,
+            ResolvedForm::Path => Some(with_separators_of_host(&read_file_url(&url?)?, style)),
         })
     }
 
+    /// `new URL()` escapes the segments that it is given. Those appended to its text stay as they are.
+    pub(in crate::lower) fn find_escaped_urls(
+        &self,
+        spelled: &SpelledModule,
+        form: ResolvedForm,
+    ) -> Vec<Vec<u8>> {
+        let name = self.queries.atom_bytes(spelled.spelling);
+        let mut urls = Vec::new();
+        if form == ResolvedForm::Path
+            || !matches!(spelled.module, ModuleRef::File(_))
+            || !is_relative_path(name)
+        {
+            return urls;
+        }
+        let own_path = self.inputs.sources.public_path(self.file);
+        let mut escaped = Vec::with_capacity(name.len());
+        let mut segment_has_escape = false;
+        for (index, &byte) in name.iter().enumerate() {
+            if is_escaped_in_url(byte) {
+                escaped.push(b'%');
+                escaped.extend(bun_core::fmt::hex_byte_upper(byte));
+                segment_has_escape = true;
+            } else {
+                escaped.push(byte);
+            }
+            let rest = &name[index + 1..];
+            let ends_segment = rest.first().is_none_or(|&next| next == b'/');
+            if ends_segment && std::mem::take(&mut segment_has_escape) {
+                urls.extend(join_to_url_of_module(
+                    own_path,
+                    &[&escaped[..], rest].concat(),
+                ));
+            }
+        }
+        urls
+    }
+
     fn find_source_path_text_if_named(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
-        match self.modules.commonjs.names_source_path {
-            true => self.find_source_path_text(variable),
-            false => None,
+        match self.modules.commonjs.source_path {
+            SourcePathUse::Named => self.find_source_path_text(variable),
+            SourcePathUse::HasNone | SourcePathUse::Unnamed => None,
         }
     }
 
@@ -666,9 +745,30 @@ pub(in crate::lower) fn keeps_wrapper(
     })
 }
 
+/// What `prepare` finds, for the parts of the file.
+#[derive(Clone)]
+pub(in crate::lower) struct SharedState {
+    commonjs: CommonJsState,
+    path_comparisons: Vec<super::PathComparison>,
+}
+
+impl SharedState {
+    pub(in crate::lower) fn of(file: &FileLowering<'_, '_, '_, '_>) -> SharedState {
+        SharedState {
+            commonjs: file.modules.commonjs,
+            path_comparisons: file.modules.path_comparisons.clone(),
+        }
+    }
+
+    pub(in crate::lower) fn give(self, file: &mut FileLowering<'_, '_, '_, '_>) {
+        file.modules.commonjs = self.commonjs;
+        file.modules.path_comparisons = self.path_comparisons;
+    }
+}
+
 pub(in crate::lower) fn prepare(file: &mut FileLowering<'_, '_, '_, '_>) {
     file.modules.commonjs = file.compute_state();
-    if file.modules.commonjs.names_source_path {
+    if file.modules.commonjs.source_path == SourcePathUse::Named {
         file.modules.path_comparisons = file.find_path_comparisons();
     }
 }
@@ -842,12 +942,34 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .then(|| self.get_commonjs_variable(CommonJsVariable::Module))
     }
 
+    pub(in crate::lower) fn find_require_of_run(&mut self) -> Option<ValueId> {
+        let variable = CommonJsVariable::Require;
+        let stored = BindingRef::Slot(module::file_scope(self.file), ScopeSlot::CommonJs(variable));
+        (self.is_function_of_file_that_runs_again()
+            && self.file.body_form() == BodyForm::Plain
+            && !is_stored(self.file, variable)
+            && self.reaches_stored(stored))
+        .then(|| self.get_commonjs_variable(variable))
+    }
+
     fn find_source(&self, variable: CommonJsVariable) -> VariableSource {
         match variable {
             CommonJsVariable::Module | CommonJsVariable::Require
-                if self.is_function_of_file_that_runs_again() =>
+                if self.is_function_of_file_that_runs_again()
+                    && self.file.body_form() == BodyForm::Plain =>
             {
                 VariableSource::WrapperParameter
+            }
+            CommonJsVariable::Filename | CommonJsVariable::Dirname => {
+                let slot = ScopeSlot::CommonJs(variable);
+                let stored = BindingRef::Slot(module::file_scope(self.file), slot);
+                match self.file.find_source(variable) {
+                    // A computed path may begin at a directory that the function doesn't name.
+                    VariableSource::WrapperParameter if !self.reaches_stored(stored) => {
+                        self.file.find_plain_source(variable)
+                    }
+                    source => source,
+                }
             }
             _ => self.file.find_source(variable),
         }
@@ -969,6 +1091,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Scope::Module,
             "a built-in of the realm is a Builtin value"
         );
+        if self.file.inputs.modules.has_instances(self.file.file) {
+            match builtin {
+                BuiltinId::ImportMeta => return self.emit_instance_import_meta(),
+                BuiltinId::ImportMetaUrl => {
+                    let meta = self.emit_instance_import_meta();
+                    let key = text_key(self.file, b"url");
+                    return self.emit_get(meta, PropertyName::Constant(key));
+                }
+                _ => {}
+            }
+        }
         let path = match self.file.is_commonjs_module() {
             true => find_wrapper_path(self.file.builtins, builtin),
             false => None,

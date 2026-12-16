@@ -6,6 +6,7 @@ use crate::hir::{
     Expr, ExprId, ExprKind, File, Flags, ImportEqualsId, ImportId, NodeData, PatKind, TypeNodeKind,
 };
 use crate::util::{FxHashMap, PositionSet};
+use bun_sort::SortByNumber;
 
 pub(super) struct ImportUses {
     pub is_import: PositionSet,
@@ -189,7 +190,7 @@ fn add_uses_in_replaced_bodies(hir: &File<'_>, bound: &Bound<'_>, uses: &mut Imp
             operands_of_types.push(operand);
         }
     }
-    operands_of_types.sort_unstable();
+    operands_of_types.sort_numbers();
     for (e, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
         if let ExprKind::Ident(name) = node.kind
             && let Some(&symbol) = imports.get(&name)
@@ -214,6 +215,7 @@ pub(super) fn compute_import_uses(
     for index in 0..hir.exprs.len() {
         let e = ExprId(index as u32);
         if bound.is_evaluated_ident(e)
+            && !hir.is_in_known_evaluation(hir[e].pos)
             && let Binding::Symbol(symbol) = bound.binding(e)
         {
             let is_live = !decisions.is_dead_expr(e);

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 34b28730976f3729b1f08385ac19a7f622a31d5c76459e81ae77e00f2e40eba8.
+// Written against that file with the SHA-256 a0ca4ed32292bf4cd2a40fef6a821268228ec9c3f22cd6b046f31120f990d0a0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -40,7 +40,7 @@ interface StdioWriteStream extends $Node.Writable {
   fd: number;
   _type: "tty" | "fs";
   _isStdio: boolean;
-  _handle?: { fd: number; setBlocking(blocking: boolean): number };
+  _handle?: { fd: number; setBlocking(blocking: boolean): number; ref(): void; unref(): void; hasRef(): boolean };
   /** `tty.WriteStream` only. */
   _refreshSize(): void;
   destroySoon: $Node.Writable["destroy"];
@@ -117,7 +117,16 @@ export function getStdioWriteStream(
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
-    stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    let hasRef = true;
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      // Dummies, so that code written for Node does not throw: they only keep the flag that hasRef() returns, and nothing else
+      // reads it. An idle stream never holds the event loop, and a pending write always does.
+      ref: () => void (hasRef = true),
+      unref: () => void (hasRef = false),
+      hasRef: () => hasRef,
+    };
   }
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.
@@ -155,9 +164,9 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
     $debug("ref();", reader ? "already has reader" : "getting reader");
+    // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
     source.updateRef(forceUnref ? false : true);
-    source?.setFlowing?.(true);
 
     if (needsInternalReadRefresh) {
       needsInternalReadRefresh = false;
@@ -165,18 +174,21 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     }
   }
 
-  function disown() {
+  function disown(wasHeldByAnotherReader = !reader && native.locked) {
     $debug("unref();");
-    source?.setFlowing?.(false);
 
+    // A reader of Bun.stdin.stream() that came after pause() keeps the source.
+    if (reader || wasHeldByAnotherReader || !native.locked) source?.setFlowing?.(false);
+    if (wasHeldByAnotherReader) source?.updateRef?.(false);
     if (reader) {
       // releaseLock() rejects any in-flight internalRead() with a TypeError; that
       // rejection is handled there by observing that `reader` was cleared here.
       reader.releaseLock();
       reader = undefined;
       $debug("released reader");
+      // A paused source keeps nothing alive; its ref is for the next reader of Bun.stdin.stream().
+      source?.updateRef?.(!forceUnref);
     }
-    source?.updateRef?.(false);
   }
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
@@ -204,9 +216,8 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   stream.fd = fd;
 
-  // The descriptor belongs to the process: reading resumes after 'end' (see the
-  // 'resume' handler) and children inherit it. Destroying stdin, which the
-  // 'end' handler below does, must not close it.
+  // The descriptor belongs to the process and children inherit it. Destroying
+  // stdin, which the 'end' handler below does, must not close it.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
     cb(err);
   };
@@ -311,6 +322,8 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   stream.on("resume", () => {
     if (stream.isPaused()) return; // fake resume
+    // After EOF, _undestroy() would clear `ended` and 'end' would never be emitted.
+    if (stream_reachedEof) return;
     $debug('on("resume");');
     own();
     stream._undestroy();
@@ -320,11 +333,12 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
+    const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
       // Only disown if the stream is still paused (not resumed in the meantime)
       if (!stream.readableFlowing) {
         stream._readableState.reading = false;
-        disown();
+        disown(wasHeldByAnotherReader);
       }
     });
   });
@@ -724,6 +738,7 @@ export function createOnWarning(
     // process.stderr.write, not console.error: under an inspector Session console.* emits
     // Runtime.consoleAPICalled, and a throwing listener there is surfaced via emitWarning,
     // so console.error would re-enter and loop. writeWarning reads process.stderr per call, as Node does.
+    // The global console of a compiled program publishes nothing to node:diagnostics_channel, so this does not either.
     // A compiled program may write without making the stream, whose modules put the operators of node:stream on Readable.prototype.
     if (IS_COMPILED_AHEAD_OF_TIME && !redirectPath) require("internal/streams/load_all").rest?.();
     const wroteInPlaceOfStream = writeWarning(message + "\n", redirectPath);
@@ -758,7 +773,6 @@ export function createOnWarning(
     }
     const detail = warning.detail;
     if (typeof detail === "string") msg += `\n${detail}`;
-    writeOut(msg);
     if (!trace && !traceWarningHelperShown) {
       traceWarningHelperShown = true;
       const argv0: unknown = processObject.argv0 || "node";
@@ -779,8 +793,9 @@ export function createOnWarning(
             : $bindgen("node_path.bind.ts", "basenamePosix")
         )(argv0 as string);
       }
-      writeOut(`(Use \`${program} --trace-warnings ...\` to show where the warning was created)`);
+      msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
     }
+    writeOut(msg);
   };
 }
 

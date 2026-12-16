@@ -27,14 +27,14 @@ declare function $tryPutIndex(a: unknown[], k: number, value: unknown): boolean;
 declare function $tryCopyFilledElements(out: unknown[], from: unknown[], count: number): boolean;
 // Sorts a list of numbers by value, downward where `direction` is negative. False, with nothing stored, where the list holds anything else, NaN or -0. The list is writable.
 declare function $sortNumbers(a: unknown[], direction: number): boolean;
+// Sorts a list by `keys`, one number for each of its values: upward, or downward where `direction` is negative. Equal keys keep their order. False, with nothing stored, where a key is no number or NaN, or the list is not writable in place.
+declare function $sortByKeys(a: unknown[], keys: unknown[], direction: number): boolean;
+// A list with room for the keys of `n` values, which the next sort may use too.
+declare function $sortKeyArray<T>(n: number): T[];
 // The first `count` values of an array that this file made into one that the program holds. False, with nothing stored, where that one has no writable storage for them.
 declare function $tryPutElements(a: unknown[], from: unknown[], count: number): boolean;
 
 // The comparator sees the same calls in the same order as in arrayStableSort of JavaScriptCore's runtime/StableSort.h.
-
-function isCallable(value: unknown): boolean {
-  return typeof value === "function";
-}
 
 function isDoubleArray(array: unknown[]): boolean {
   return $arrayStorageKind(array) === $arrayStorageDouble;
@@ -382,6 +382,11 @@ function putRestOfSortedValues<T>(
   index: number,
   undefinedCount: number,
 ): void {
+  if (index < count && (isContiguousArray(array) || isDoubleArray(array)) && 0 in array) {
+    array[0] = array[0];
+    const areStored: boolean = $tryPutElements(array, from, count);
+    if (areStored) index = count;
+  }
   for (; index < count; index++) {
     const value = $getContiguousIndex<T>(from, index);
     const isStored: boolean = $tryPutIndex(array, index, value);
@@ -443,7 +448,10 @@ function sortListOfAnyKind<T>(array: T[], length: number, comparator: unknown): 
 // The values of a list that holds neither a hole nor undefined, in an array that the comparator never sees. A number is boxed once here, not for every call.
 // Any other list is sorted here, and the answer is undefined.
 function takeValuesOrSort<T>(array: T[], comparator: unknown): T[] | undefined {
-  if (!isCallable(comparator)) {
+  if (typeof comparator !== "function") {
+    // Native code would list a frame of its own above the one of sort().
+    if (comparator !== undefined)
+      $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
     (array as any).sort(comparator);
     return undefined;
   }
@@ -545,29 +553,101 @@ function mergeIntoTypedArray(view: any, from: number[], endOfRun: number, compar
   for (let index = 0; index < count; index = (index + 1) | 0) view[index] = $getOwnContiguousIndex<number>(from, index);
 }
 
-function sortTypedArrayNatively(view: any, comparator: unknown): void {
-  const sorted = $call<any>(Int32Array.prototype.toSorted, view, comparator);
+function putIntoTypedArray(view: any, sorted: any): void {
   if ($isTypedArrayOutOfBounds(view)) return;
   const length = $typedArrayLength(view);
   const kept = length < sorted.length ? $call<any>(Int32Array.prototype.subarray, sorted, 0, length) : sorted;
   $call<void>(Int32Array.prototype.set, view, kept);
 }
 
-// Of numbers. As in sort(), insertValues() is copied with the comparator.
+function sortTypedArrayNatively(view: any): void {
+  putIntoTypedArray(view, $call<any>(Int32Array.prototype.toSorted, view));
+}
+
+function positionsInOrder(source: any, count: number, comparator: unknown): number[] {
+  const positions: number[] = $newContiguousArray<number>(count);
+  for (let index = 0; index < count; index = (index + 1) | 0) $putOwnContiguousIndex(positions, index, index);
+  const compare = (left: number, right: number): unknown =>
+    $call<unknown>(comparator, undefined, source[left | 0], source[right | 0]);
+  const inOrder = count < 8 ? 1 : countValuesInOrder<number>(positions, compare) | 0;
+  const limit = inOrder > 8 ? inOrder : count < 64 ? count : 64;
+  insertValues<number>(positions, inOrder, limit, compare);
+  let end = (limit - 1) | 0;
+  if (((end + 1) | 0) < count) end = extendValueRun<number>(positions, end, count, compare);
+  if (((end + 1) | 0) < count) mergeFurtherRuns<number>(positions, count, end, compare, mergeTypedRuns);
+  return positions;
+}
+
+// Of more elements than a list has room for.
+function manyPositionsInOrder(source: any, length: number, comparator: unknown): Uint32Array {
+  let from = new Uint32Array(length);
+  let to = new Uint32Array(length);
+  for (let index = 0; index < length; index++) from[index] = index;
+  for (let width = 1; width < length; width *= 2) {
+    for (let low = 0; low < length; low += width * 2) {
+      const middle = Math.min(low + width, length);
+      const end = Math.min(middle + width, length);
+      let left = +low;
+      let right = +middle;
+      for (let target = +low; target < end; target++) {
+        const takesRight =
+          left >= middle ||
+          (right < end && isLess($call<unknown>(comparator, undefined, source[+from[right]!], source[+from[left]!])));
+        to[target] = takesRight ? from[right++]! : from[left++]!;
+      }
+    }
+    const merged = to;
+    to = from;
+    from = merged;
+  }
+  return from;
+}
+
+// NaN and very long arrays: the positions are sorted, and the elements copied byte by byte, so each NaN stays the one it was.
+function sortedCopyByPositions(view: any, comparator: unknown): any {
+  // Behind the values, the scratch array of a merge holds 73 more.
+  const mostValuesInArray = 0x10000000 - 73;
+  const length = $typedArrayLength(view);
+  const source = $call<any>(Int32Array.prototype.toReversed, view);
+  $call<void>(Int32Array.prototype.reverse, source);
+  const positions: any =
+    length > mostValuesInArray
+      ? manyPositionsInOrder(source, length, comparator)
+      : positionsInOrder(source, length | 0, comparator);
+  const sorted = $call<any>(Int32Array.prototype.toReversed, source);
+  const size = source.byteLength / length;
+  const from = new Uint8Array(source.buffer);
+  const to = new Uint8Array(sorted.buffer);
+  for (let index = 0; index < length; index++) {
+    const position = positions[index] * size;
+    for (let byte = 0; byte < size; byte++) to[index * size + byte] = from[position + byte]!;
+  }
+  return sorted;
+}
+
+function sortByPositions(view: any, comparator: unknown): void {
+  putIntoTypedArray(view, sortedCopyByPositions(view, comparator));
+}
+
+// As in sort(), insertValues() is copied with the comparator.
 $overriddenName = "sort";
 export function sortTypedArray(this: any, comparator: unknown): any {
   // Behind the values, the scratch array of a merge holds 73 more.
   const mostValuesInArray = 0x10000000 - 73;
-  if (!isCallable(comparator) && comparator !== undefined)
+  if (typeof comparator !== "function" && comparator !== undefined)
     $throwTypeError("TypedArray.prototype.sort requires the comparator argument to be a function or undefined");
   const length = $typedArrayLength(this);
   if (length < 2) return this;
+  if (comparator === undefined) {
+    $callNoInline<void>(sortTypedArrayNatively, undefined, this);
+    return this;
+  }
   const from =
-    comparator === undefined || length > mostValuesInArray
+    length > mostValuesInArray
       ? undefined
       : $callNoInline<number[] | undefined>(copyTypedArrayElements, undefined, this, length | 0);
   if (from === undefined) {
-    $callNoInline<void>(sortTypedArrayNatively, undefined, this, comparator);
+    $callNoInline<void>(sortByPositions, undefined, this, comparator);
     return this;
   }
   const count = from.length | 0;
@@ -576,6 +656,42 @@ export function sortTypedArray(this: any, comparator: unknown): any {
   insertValues<number>(from, inOrder, limit, comparator);
   $callNoInline<void>(mergeIntoTypedArray, undefined, this, from, (limit - 1) | 0, comparator);
   return this;
+}
+
+$overriddenName = "toSorted";
+export function toSortedTypedArray(this: any, comparator: unknown): any {
+  // Behind the values, the scratch array of a merge holds 73 more.
+  const mostValuesInArray = 0x10000000 - 73;
+  if (typeof comparator !== "function" && comparator !== undefined)
+    $throwTypeError("TypedArray.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const length = $typedArrayLength(this);
+  if (comparator === undefined) return $call<any>(Int32Array.prototype.toSorted, this);
+  const sorted = $call<any>(Int32Array.prototype.toReversed, this);
+  if (length < 2) return sorted;
+  const from =
+    length > mostValuesInArray
+      ? undefined
+      : $callNoInline<number[] | undefined>(copyTypedArrayElements, undefined, this, length | 0);
+  if (from === undefined) return $callNoInline<any>(sortedCopyByPositions, undefined, this, comparator);
+  const count = from.length | 0;
+  const inOrder = count < 8 ? 1 : $callNoInline<number>(countValuesInOrder, undefined, from, comparator) | 0;
+  const limit = inOrder > 8 ? inOrder : count < 64 ? count : 64;
+  insertValues<number>(from, inOrder, limit, comparator);
+  $callNoInline<void>(mergeIntoTypedArray, undefined, sorted, from, (limit - 1) | 0, comparator);
+  return sorted;
+}
+
+// The call with a second argument is the one that native code serves.
+$overriddenName = "sort";
+export function sortBigInts(this: any, comparator: unknown): any {
+  if ($typedArrayLength(this) < 20) return $call<any>(Int32Array.prototype.sort, this, comparator, true);
+  return $call<any>(sortTypedArray, this, comparator);
+}
+
+$overriddenName = "toSorted";
+export function toSortedBigInts(this: any, comparator: unknown): any {
+  if ($typedArrayLength(this) < 20) return $call<any>(Int32Array.prototype.toSorted, this, comparator, true);
+  return $call<any>(toSortedTypedArray, this, comparator);
 }
 
 // Stores the first number of a list where it already lies. True says that the storage is writable, of the same kind and as long as before.
@@ -597,7 +713,61 @@ function trySortManyNumbers<T>(array: T[], kind: number, count: number, directio
   if (kind !== $arrayStorageInt32 && kind !== $arrayStorageContiguous) return false;
   if (!$hasContiguousIndex(array, 0)) return false;
   const first: unknown = $getContiguousIndex<unknown>(array, 0);
-  if (typeof first !== "number" || !isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  if (typeof first !== "number") return false;
+  const isStored: boolean = $tryPutIndex(array, 0, first);
+  if (!isStored) {
+    // The conversions of what isn't a number run before a frozen array throws.
+    if (kind === $arrayStorageContiguous) {
+      for (let index = 1; index < count; index = (index + 1) | 0) {
+        if (!$hasContiguousIndex(array, index)) return false;
+        const value: unknown = $getContiguousIndex<unknown>(array, index);
+        if (typeof value !== "number") return false;
+      }
+    }
+    if (!isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  }
+  return $sortNumbers(array, direction);
+}
+
+// Boxed numbers. Nothing moves before all of them are known to be numbers that compare.
+function trySortBoxedNumbers<T>(array: T[], count: number, isDescending: boolean): boolean {
+  for (let index = 0; index < count; index = (index + 1) | 0) {
+    if (!$hasContiguousIndex(array, index)) return false;
+    const value: unknown = $getOwnContiguousIndex<unknown>(array, index);
+    if (typeof value !== "number" || value !== value) return false;
+  }
+  if (!isWritableBehindFirstStore<T>(array, $arrayStorageContiguous, count, $getOwnContiguousIndex<number>(array, 0)))
+    return false;
+  for (let index = 1; index < count; index = (index + 1) | 0) {
+    const value: number = $getOwnContiguousIndex<number>(array, index);
+    let position = index;
+    while (position > 0) {
+      const before: number = $getOwnContiguousIndex<number>(array, (position - 1) | 0);
+      if (!(isDescending ? before < value : value < before)) break;
+      $putOwnContiguousIndex(array, position, before);
+      position = (position - 1) | 0;
+    }
+    if (position !== index) $putOwnContiguousIndex(array, position, value);
+  }
+  return true;
+}
+
+function trySortTenOrMoreBoxedNumbers<T>(array: T[], count: number, isDescending: boolean): boolean {
+  const direction = isDescending ? -1 : 1;
+  if ($hasContiguousIndex(array, 0)) {
+    const first: unknown = $getContiguousIndex<unknown>(array, 0);
+    if (typeof first === "number") {
+      const isStored: boolean = $tryPutIndex(array, 0, first);
+      if (isStored && $sortNumbers(array, direction)) return true;
+    }
+  }
+  for (let index = 0; index < count; index = (index + 1) | 0) {
+    if (!$hasContiguousIndex(array, index)) return false;
+    const value: unknown = $getOwnContiguousIndex<unknown>(array, index);
+    if (typeof value !== "number" || value !== value) return false;
+  }
+  if (!isWritableBehindFirstStore<T>(array, $arrayStorageContiguous, count, $getOwnContiguousIndex<number>(array, 0)))
+    return false;
   return $sortNumbers(array, direction);
 }
 
@@ -609,7 +779,10 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
   const count = array.length;
   const kind = $arrayStorageKind(array);
   // Up to this length sort() sorts by insertion as well.
-  if (count > forceRunLength) return trySortManyNumbers<T>(array, kind, count, isDescending ? -1 : 1);
+  if (count >= 10) {
+    if (count > forceRunLength) return trySortManyNumbers<T>(array, kind, count, isDescending ? -1 : 1);
+    if (kind === $arrayStorageContiguous && trySortTenOrMoreBoxedNumbers<T>(array, count, isDescending)) return true;
+  }
   if (kind === $arrayStorageDouble) {
     // In this storage NaN means a hole: a list that holds NaN has boxed values, and goes to sort() with nothing moved.
     const first: number = $getOwnDoubleIndex(array, 0);
@@ -623,11 +796,22 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
         if (!(isDescending ? before < value : value < before)) break;
         $putOwnDoubleIndex(array, position, before);
         position = (position - 1) | 0;
+        if (position > 0) {
+          const next: number = $getOwnDoubleIndex(array, (position - 1) | 0);
+          if (isDescending ? next < value : value < next) {
+            $putOwnDoubleIndex(array, position, next);
+            position = (position - 1) | 0;
+            $putOwnDoubleIndex(array, position, value);
+            continue;
+          }
+        }
+        $putOwnDoubleIndex(array, position, value);
+        break;
       }
-      if (position !== index) $putOwnDoubleIndex(array, position, value);
     }
     return true;
   }
+  if (kind === $arrayStorageContiguous) return trySortBoxedNumbers<T>(array, count, isDescending);
   if (kind !== $arrayStorageInt32) return false;
   if (!$hasContiguousIndex(array, 0) || !isWritableBehindFirstStore<T>(array, kind, count, $getOwnInt32Index(array, 0)))
     return false;
@@ -640,8 +824,18 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
       if (!(isDescending ? before < value : value < before)) break;
       $putOwnInt32Index(array, position, before);
       position = (position - 1) | 0;
+      if (position > 0) {
+        const next: number = $getOwnInt32Index(array, (position - 1) | 0);
+        if (isDescending ? next < value : value < next) {
+          $putOwnInt32Index(array, position, next);
+          position = (position - 1) | 0;
+          $putOwnInt32Index(array, position, value);
+          continue;
+        }
+      }
+      $putOwnInt32Index(array, position, value);
+      break;
     }
-    if (position !== index) $putOwnInt32Index(array, position, value);
   }
   return true;
 }
@@ -657,6 +851,85 @@ $visibility = "Private";
 export function sortByReversedDifference<T>(array: T[], comparator: unknown): T[] {
   if (array.length < 2 || trySortNumbersInPlace<T>(array, true)) return array;
   return $call<T[]>(sort, array, comparator);
+}
+
+// A sorted copy of a list of numbers, downward where `direction` is negative. Undefined where the list holds anything else, NaN or -0.
+function copySortedNumbers<T>(array: T[], direction: number): T[] | undefined {
+  const length = array.length;
+  if (length < 2 || (!isContiguousArray(array) && !isDoubleArray(array))) return undefined;
+  const from: T[] = $newContiguousArray<T>(length);
+  const isCopied: boolean = $tryCopyFilledElements(from, array, length);
+  if (!isCopied) return undefined;
+  const isSorted: boolean = $sortNumbers(from, direction | 0);
+  return isSorted ? $truncateNewArray<T>(from, length) : undefined;
+}
+
+// The compiler calls these two in the place of toSorted() where it sees such a comparator.
+$visibility = "Private";
+export function toSortedByDifference<T>(array: T[], comparator: unknown): T[] {
+  const sorted = copySortedNumbers<T>(array, 1);
+  return sorted === undefined ? $call<T[]>(toSorted, array, comparator) : sorted;
+}
+
+$visibility = "Private";
+export function toSortedByReversedDifference<T>(array: T[], comparator: unknown): T[] {
+  const sorted = copySortedNumbers<T>(array, -1);
+  return sorted === undefined ? $call<T[]>(toSorted, array, comparator) : sorted;
+}
+
+// The compiler copies sortByKeys() where a comparator is the difference of what one expression answers for each of its values, `(a, b) => rank(a) - rank(b)` (AOTWalkSortKeys.cpp). In the copy that expression stands in the place of the call of the comparator.
+// The copy does nothing that can be seen before $sortByKeys(). Where it would, and where it throws, it is left, and the program's own call is made. So nobody calls it.
+$visibility = "Private";
+export function sortByKeys<T>(array: T[], comparator: unknown, direction: number): T[] {
+  const kind = $arrayStorageKind(array);
+  const count = array.length;
+  if ((kind !== $arrayStorageContiguous && kind !== $arrayStorageInt32) || count < 2)
+    $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
+  const keys: unknown[] = $sortKeyArray<unknown>(count);
+  let index = 0;
+  for (; index < count && $hasContiguousIndex(array, index); index = (index + 1) | 0) {
+    const value: T = $getOwnContiguousIndex<T>(array, index);
+    if (value === undefined)
+      $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
+    const key: unknown = $call<unknown>(comparator, undefined, value);
+    if (typeof key !== "number")
+      $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
+    $putOwnContiguousIndex(keys, index, key);
+  }
+  if (index < count)
+    $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
+  const isSorted: boolean = $sortByKeys(array, keys, direction | 0);
+  if (!isSorted) $throwTypeError("Array.prototype.sort requires the comparator argument to be a function or undefined");
+  return array;
+}
+
+$visibility = "Private";
+export function toSortedByKeys<T>(array: T[], comparator: unknown, direction: number): T[] {
+  const kind = $arrayStorageKind(array);
+  const count = array.length;
+  if ((kind !== $arrayStorageContiguous && kind !== $arrayStorageInt32) || count < 2)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const keys: unknown[] = $sortKeyArray<unknown>(count);
+  let index = 0;
+  for (; index < count && $hasContiguousIndex(array, index); index = (index + 1) | 0) {
+    const value: T = $getOwnContiguousIndex<T>(array, index);
+    if (value === undefined)
+      $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+    const key: unknown = $call<unknown>(comparator, undefined, value);
+    if (typeof key !== "number")
+      $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+    $putOwnContiguousIndex(keys, index, key);
+  }
+  if (index < count)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const sorted: T[] = $newContiguousArray<T>(count);
+  const isCopied: boolean = $tryCopyFilledElements(sorted, array, count);
+  if (!isCopied)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const isSorted: boolean = $sortByKeys(sorted, keys, direction | 0);
+  if (!isSorted)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  return $truncateNewArray<T>(sorted, count);
 }
 
 // Storage of another kind need not be as long as the list, as behind `a[300_000_000] = 1`, and the list may be longer than storage in one piece can be.
@@ -688,7 +961,7 @@ function toSortedListOfOtherStorage<T>(array: T[], length: number, comparator: u
 }
 
 export function toSorted<T>(this: T[], comparator: unknown): T[] {
-  if (!isCallable(comparator)) return (this as any).toSorted(comparator);
+  if (typeof comparator !== "function") return (this as any).toSorted(comparator);
   const length = this.length;
   if (isContiguousArray(this)) {
     const from: T[] = $newContiguousArray<T>(length);

@@ -38,7 +38,13 @@ pub(crate) fn trim_executable(
     } else {
         UsedFeatures {
             names_bun_build: used_features.contains(&Feature::Bundler),
-            features: used_features.into_iter().map(named_use_of).collect(),
+            can_reach_test_runner: used_features.contains(&Feature::Test),
+            // The caller lists features, not the functions that the program comes to.
+            features: (used_features.into_iter())
+                .chain([Feature::BuiltinFunctions])
+                .map(named_use_of)
+                .collect(),
+            builtin_functions: Vec::new(),
             causes: Vec::new(),
             locales: UsedLocales::Unknown(None),
             starts_workers_from_unseen_code: true,

@@ -77,9 +77,7 @@ fn with_program_that_loads_code_from_disk(
     };
     let files = [("main.js", main)];
     with_loaded_build_and_options(&files, &default_settings(), options, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         check(
             &bound.projects.application.graph,
@@ -880,7 +878,7 @@ fn commonjs_file_requires_module_of_its_jsx() {
         };
         assert_eq!(request.target, program.module(JSX_RUNTIME));
         assert_eq!(
-            request.kind,
+            request.kind(),
             crate::ir::generated::ModuleRequestKind::Require
         );
         let runtime = SiteAnswer::Module(program.module(JSX_RUNTIME));
@@ -995,14 +993,17 @@ fn star_over_a_file_mentioned_above_other_stars_bears_its_place() {
         let finished: Vec<ModuleRequest> = requests.drafts[others as usize..]
             .iter()
             .map(|draft| ModuleRequest {
-                is_star_export: draft.is_star_export,
+                star_export: match draft.is_star_export {
+                    true => StarExport::Static,
+                    false => StarExport::None,
+                },
                 star_place: draft.star_place,
                 ..ModuleRequest::import(draft.target)
             })
             .collect();
         let in_order: Vec<(ModuleRef, bool)> = list_in_order_of_stars(&finished)
             .iter()
-            .map(|it| (it.target, it.is_star_export))
+            .map(|it| (it.target, it.is_star_export()))
             .collect();
         assert_eq!(
             in_order,

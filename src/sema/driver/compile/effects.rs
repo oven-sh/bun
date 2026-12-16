@@ -1,5 +1,5 @@
 use super::{BuildDiagnostic, BunTypes, WithoutBunTypes};
-use crate::host::UncachedDisk;
+use crate::host::{UncachedDisk, from_native};
 use crate::{Category, Diagnostic, MessageChain};
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
@@ -9,9 +9,9 @@ use bun_sema::check::aot::{DiagnosticClass, DiagnosticSubject, Effect, FileOrigi
 use bun_sema::hir::FileKind;
 use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::program::{
-    CodeAnswer, ComputedTargets, FileId, FileRole, Files, ReadingNoTrees, Sym,
+    CodeAnswer, ComputedTargets, FileId, FileRole, Files, ReadingWithoutKeeping, Sym,
 };
-use bun_sema::resolve::{CodeHost, Host, is_relative, join};
+use bun_sema::resolve::{CodeHost, Host, is_relative, is_same_path, join};
 
 pub(super) fn compute_origins(
     files: &Files<'_>,
@@ -29,6 +29,7 @@ pub(super) fn compute_origins(
     if texts.is_empty() {
         return origins;
     }
+    // Text that the program also loads as code counts as code. Files that only text loads are there for its sake.
     let entry_points = files.entry_points().iter().copied();
     let entry_points: Vec<FileId> = entry_points.filter(|file| !is_text(file)).collect();
     let is_loaded_by_program = find_files_loaded_from(files, entry_points);
@@ -143,6 +144,7 @@ const ENDINGS_OF_A_RELATIVE_IMPORT: [&[u8]; 10] = [
     b".json",
 ];
 
+const UNTYPED_MODULE_CODE: u32 = 7016;
 const AUGMENTATION_OF_UNKNOWN_MODULE_CODE: u32 = 2664;
 const UMD_GLOBAL_IN_MODULE_CODE: u32 = 2686;
 const THIS_IS_UNDEFINED_CODES: [u32; 2] = [2407, 2532];
@@ -151,6 +153,7 @@ const USED_BEFORE_ASSIGNED_CODE: u32 = 2454;
 const USES_OF_WHAT_HAS_NO_DECLARATION_CODES: [u32; 2] = [2347, 2709];
 
 const UNKNOWN_TYPE_LIBRARY_CODE: u32 = 2688;
+const UNREADABLE_FILE_CODE: u32 = 5083;
 const UNUSED_EXPECT_ERROR_CODE: u32 = 2578;
 const BODY_TOO_LARGE_FOR_FLOW_ANALYSIS_CODE: u32 = 2563;
 
@@ -165,7 +168,10 @@ const UNKNOWN_NAME_CODES: [u32; 25] = [
 
 const DECLARATION_OF_ANOTHER_KIND_CODES: [u32; 2] = [2315, 2749];
 
+/// True if the error says that a name is not found. Which of these codes it has depends on what else is in scope to suggest
+/// ("Did you mean ..") or to advise ("install the types for ..").
 pub fn says_that_name_is_not_found(code: u32) -> bool {
+    // 2550 and 2812 are about a member. 2693 and 2708: the name is only a type or a namespace, not a value.
     matches!(code, 2693 | 2708)
         || !matches!(code, 2550 | 2812) && UNKNOWN_NAME_CODES.contains(&code)
 }
@@ -217,7 +223,7 @@ impl ProgramOrigins<'_, '_> {
         if UNKNOWN_MODULE_CODES.contains(&code) {
             match diagnostic.subject {
                 DiagnosticSubject::ModuleSpecifier(specifier) => {
-                    self.is_import_that_the_build_loads(diagnostic.file, specifier)
+                    self.is_import_that_the_build_loads(diagnostic, specifier)
                 }
                 DiagnosticSubject::None | DiagnosticSubject::MemberContainer(_) => false,
             }
@@ -252,13 +258,23 @@ impl ProgramOrigins<'_, '_> {
         let Some(name) = name.and_then(|name| files.atoms.lookup(name)) else {
             return false;
         };
-        if !files.hir(container.file).is_js || !files.module(container.file).is_module() {
+        if !files.hir(container.file).is_js() || !files.module(container.file).is_module() {
             return false;
         }
         let module = files.file_symbol(container.file);
         name != known::export_equals
             && files.export(module, known::export_equals).is_some()
             && files.export(module, name).is_some()
+    }
+
+    fn is_in_known_evaluation(&self, diagnostic: &Diagnostic) -> bool {
+        let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
+            return false;
+        };
+        let hir = files.hir(file);
+        !diagnostic.has_undefined_range
+            && (hir.is_in_known_evaluation(diagnostic.start)
+                || hir.is_in_copied_factory(diagnostic.start))
     }
 
     fn is_in_jsdoc_comment(&self, diagnostic: &Diagnostic) -> bool {
@@ -292,12 +308,14 @@ impl ProgramOrigins<'_, '_> {
             && is_about_exact_optional_property(diagnostic.code, &diagnostic.message_chain)
     }
 
+    // A file without `import` or `export` is a script to `tsc` and a module to a build, which types it as it runs.
+    // What is an error only in a module stops nothing there.
     fn comes_of_running_a_script_as_a_module(&self, diagnostic: &Diagnostic) -> bool {
         let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
             return false;
         };
         let hir = files.hir(file);
-        if !hir.is_script_for_project || diagnostic.has_undefined_range {
+        if hir.script_for_project.is_none() || diagnostic.has_undefined_range {
             return false;
         }
         let name = || files.atoms.lookup(diagnostic.args.first()?);
@@ -314,6 +332,7 @@ impl ProgramOrigins<'_, '_> {
         }
     }
 
+    // A plugin may write a file once every other module is loaded. The folder was listed before that.
     fn is_import_of_file_written_since_the_load(&self, diagnostic: &Diagnostic) -> bool {
         let (Some(files), Some(file), DiagnosticSubject::ModuleSpecifier(specifier)) =
             (self.files, diagnostic.file, diagnostic.subject)
@@ -331,8 +350,32 @@ impl ProgramOrigins<'_, '_> {
         endings.any(|ending| disk.is_file(&[&path[..], ending].concat()))
     }
 
-    fn is_import_that_the_build_loads(&self, file: Option<FileId>, specifier: Atom) -> bool {
-        let (Some(files), Some(file)) = (self.files, file) else {
+    // A build reads its whole project for what a file may declare for every other. What is wrong in a file that the code
+    // doesn't refer to stops nothing, and neither does such a file that can't be read: another program may be writing it.
+    // A file that the configuration names one by one has to be there.
+    fn is_unreadable_file_that_no_code_refers_to(&self, diagnostic: &Diagnostic) -> bool {
+        let (Some(files), None, UNREADABLE_FILE_CODE, Some(path)) = (
+            self.files,
+            diagnostic.file,
+            diagnostic.code,
+            diagnostic.args.first(),
+        ) else {
+            return false;
+        };
+        let file = files.by_path.get(&from_native(path));
+        file.is_some_and(|file| {
+            let module = files.module(file);
+            let is_named_by_configuration = (files.options.file_specs.iter())
+                .any(|(_, named)| is_same_path(named, module.file_name(), files.case_sensitivity));
+            !is_named_by_configuration
+                && !module.is_lib()
+                && !module.is_from_external_library
+                && !files.is_reached_from_code(file)
+        })
+    }
+
+    fn is_import_that_the_build_loads(&self, diagnostic: &Diagnostic, specifier: Atom) -> bool {
+        let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
             return false;
         };
         let Some(compiled) = files.compiled(file) else {
@@ -343,12 +386,20 @@ impl ProgramOrigins<'_, '_> {
             .import_sites
             .iter()
             .zip(compiled.code_answers);
-        sites.into_iter().any(|(site, answer)| {
-            site.specifier == ImportSpecifier::Constant(specifier)
-                && !matches!(
-                    answer,
-                    CodeAnswer::Erased | CodeAnswer::Computed(_) | CodeAnswer::NotFound(_)
-                )
+        let mut answers = sites
+            .filter(|(site, _)| site.specifier == ImportSpecifier::Constant(specifier))
+            .map(|(_, answer)| answer)
+            .peekable();
+        if answers.peek().is_none() {
+            let first = files.hir(file).text.get(diagnostic.start as usize);
+            let names_module = matches!(first, Some(b'"' | b'\''));
+            return names_module && diagnostic.code == UNTYPED_MODULE_CODE;
+        }
+        answers.any(|answer| {
+            !matches!(
+                answer,
+                CodeAnswer::Erased | CodeAnswer::Computed(_) | CodeAnswer::NotFound(_)
+            )
         })
     }
 
@@ -356,14 +407,19 @@ impl ProgramOrigins<'_, '_> {
         self.apply_effects_to_check(diagnostics, false)
     }
 
+    /// With `keeps_dependency_errors`, a type error in the source of a dependency is returned with `Effect::WithdrawsTrust`.
+    /// It passes the filters that an error in the program's own files passes. Nothing is demoted for it.
     pub(super) fn apply_effects_to_check(
         &self,
         mut diagnostics: Vec<Diagnostic>,
         keeps_dependency_errors: bool,
     ) -> Vec<BuildDiagnostic> {
-        let _reading = ReadingNoTrees::begin();
+        let _reading = ReadingWithoutKeeping::begin();
         crate::sort_and_deduplicate(&mut diagnostics);
         let with_effects = diagnostics.into_iter().filter_map(|mut diagnostic| {
+            if self.is_in_known_evaluation(&diagnostic) {
+                return None;
+            }
             let origin = self.origin_of(&diagnostic);
             if diagnostic.class == DiagnosticClass::EarlyError {
                 diagnostic.category = Category::Error;
@@ -395,6 +451,7 @@ impl ProgramOrigins<'_, '_> {
                 {
                     return None;
                 }
+                // The checker gave up, but the program has no error: the body keeps its declared types.
                 Effect::StopsBuild | Effect::Warns
                     if diagnostic.code == BODY_TOO_LARGE_FOR_FLOW_ANALYSIS_CODE =>
                 {
@@ -411,6 +468,11 @@ impl ProgramOrigins<'_, '_> {
                     return None;
                 }
                 Effect::StopsBuild if diagnostic.code == UNUSED_EXPECT_ERROR_CODE => Effect::Warns,
+                Effect::StopsBuild
+                    if self.is_unreadable_file_that_no_code_refers_to(&diagnostic) =>
+                {
+                    Effect::Warns
+                }
                 Effect::StopsBuild if is_for_lack_of_bun_types => return None,
                 Effect::Warns if origin == FileOrigin::TestedSource && is_for_lack_of_bun_types => {
                     return None;

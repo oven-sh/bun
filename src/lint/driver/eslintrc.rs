@@ -19,12 +19,23 @@ pub(crate) const NAMES: [&[u8]; 7] = [
     b"package.json",
 ];
 
-/// `ESLINT_USE_FLAT_CONFIG`: `Some(false)` means only these files are read, `Some(true)` means none of them are.
-pub(crate) fn uses_flat_config() -> Option<bool> {
-    match bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"ESLINT_USE_FLAT_CONFIG"))? {
-        b"true" => Some(true),
-        b"false" => Some(false),
-        _ => None,
+/// Which of ESLint's config files a run reads.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigFiles {
+    Flat,
+    /// [`NAMES`]
+    Eslintrc,
+    Both,
+}
+
+impl ConfigFiles {
+    /// `ESLINT_USE_FLAT_CONFIG`
+    pub(crate) fn from_env() -> ConfigFiles {
+        match bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"ESLINT_USE_FLAT_CONFIG")) {
+            Some(b"true") => ConfigFiles::Flat,
+            Some(b"false") => ConfigFiles::Eslintrc,
+            _ => ConfigFiles::Both,
+        }
     }
 }
 

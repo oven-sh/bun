@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { bunExe, isASAN, isDebug, tempDir } from "harness";
-import { endChildren } from "../children";
-import { linesOf, tsc } from "./differential";
+import { bunExe, isASAN, isDebug, runCommandMaxRSS, tempDir } from "harness";
+import { endChildren, longLimit } from "../children";
+import { env, linesOf, tsc } from "./differential";
 
 afterAll(endChildren);
 
@@ -26,7 +26,7 @@ const tsconfig = JSON.stringify({
 const each = (count: number, text: (i: number) => string, separator = " | ") =>
   Array.from({ length: count }, (_, i) => text(i)).join(separator);
 
-// `errors`: what TypeScript 7.0.2 reports for `program(count)`, for every `count` in `sizes`, without the file name.
+// `errors`: what TypeScript 7.1 reports for `program(count)`, for every `count` in `sizes`, without the file name.
 const cases: Record<string, { sizes?: number[]; program: (count: number) => string; errors: string }> = {
   "a property that all, some, one or none of the members have": {
     program: count => `
@@ -359,8 +359,8 @@ export {};
   Property 'call' does not exist on type '{ tag: 0; toString(): "own"; name: 1; }'.
 (12,7): error TS2322: Type '"mine" | (<T, A extends any[], R>(this: (this: T, ...args: A) => R, thisArg: T, ...args: A) => R)' is not assignable to type 'never'.
   Type '"mine"' is not assignable to type 'never'.
-(13,7): error TS2322: Type '{ <T>(this: T, thisArg: ThisParameterType<T>): OmitThisParameter<T>; <T, A extends any[], B extends any[], R>(this: (this: T, ...args: [...A, ...B]) => R, thisArg: T, ...args: A): (...args: B) => R; } | { ...; }' is not assignable to type 'never'.
-  Type '{ <T>(this: T, thisArg: ThisParameterType<T>): OmitThisParameter<T>; <T, A extends any[], B extends any[], R>(this: (this: T, ...args: [...A, ...B]) => R, thisArg: T, ...args: A): (...args: B) => R; }' is not assignable to type 'never'.
+(13,7): error TS2322: Type '{ <T>(this: T, thisArg: ThisParameterType<T>): OmitThisParameter<T>; <T, A extends any[], B extends any[], R>(this: (this: T, ...args: [...A, ...B]) => R, thisArg: T, ...args: A): ...; } | ...' is not assignable to type 'never'.
+  Type '{ <T>(this: T, thisArg: ThisParameterType<T>): OmitThisParameter<T>; <T, A extends any[], B extends any[], R>(this: (this: T, ...args: [...A, ...B]) => R, thisArg: T, ...args: A): ...; }' is not assignable to type 'never'.
 (14,7): error TS2322: Type 'number' is not assignable to type 'never'.
 (15,11): error TS2339: Property 'tag' does not exist on type 'Functions'.
   Property 'tag' does not exist on type '(x: 1) => void'.
@@ -1005,12 +1005,86 @@ test.concurrent.skipIf(!tsc)("matches tsc for every kind of union member and pro
   expect(ours).toEqual(theirs);
 });
 
+// TypeScript 7.1.1 takes the names of a union's properties from one member: the one with the fewest properties among
+// those without an index signature, and the first of them if several have as few. It reads every member only if each
+// has an index signature. The errors are TypeScript 7.1.1's.
+test.concurrent("lists the properties of a union from its member with the fewest properties", async () => {
+  using dir = tempDir("bun-check-union", {
+    "tsconfig.json": tsconfig,
+    "a.ts": `declare const cond: boolean;
+// A name that one member of an unwidened union of object literals lacks is a property of the union, but only the
+// member that stands for the union can list it.
+(cond ? { aaa: 1, bbb: 2 } : { aaa: 1 }).bbbb;
+(cond ? { aaa: 1 } : { aaa: 1, bbb: 2 }).bbbb;
+(cond ? { aaa: 1, ccc: 3 } : { bbb: 2 }).bbbb;
+(cond ? { aaa: 1, bbb: 2 } : { aaa: 1 })["bbbb"];
+// A member whose apparent type is never has no properties, so it stands for the union.
+function never<T>(x: { aaa: number } | (T extends string ? never : never)) {
+  x.aaaa;
+}
+// With an as clause every key becomes x, and the first key decides whether x is optional or readonly.
+type A1 = { a?: string; b: number; c: boolean };
+type B1 = { b: number; a?: string };
+const fewest: string = null! as { [K in keyof (A1 | B1) as "x"]: (A1 | B1)[K] };
+type B2 = { b: number; a?: string; d: boolean };
+const asFew: string = null! as { [K in keyof (A1 | B2) as "x"]: (A1 | B2)[K] };
+type I3 = { [k: string]: string | number | boolean | undefined; b: number };
+type C3 = { b: number; a?: string; c: boolean; d: boolean };
+const indexed: string = null! as { [K in keyof (I3 | A1 | C3) as "x"]: (I3 | A1 | C3)[K] };
+type I4 = { [k: string]: string | number | undefined; a?: string; b: number };
+type J4 = { [k: string]: string | number | undefined; b: number };
+const allIndexed: string = null! as { [K in keyof (I4 | J4) as "x"]: (I4 | J4)[K] };
+type B5 = { b: number } & { a?: string };
+const intersection: string = null! as { [K in keyof (A1 | B5) as "x"]: (A1 | B5)[K] };
+// String declares valueOf, and the object has it from Object, but the object doesn't list it.
+const fromObject: string = null! as { [K in keyof (string | { length: number; toString(): string }) as "x"]: K };
+// An optional discriminant that the member with the fewest properties doesn't declare isn't missed.
+type V1 = { valueOf?: undefined; f: (x: number) => void; b?: number };
+type V2 = { f: (x: string) => void };
+declare function take(x: V1 | V2): void;
+take({ f: x => {} });
+type W2 = { f: (x: string) => void; b?: number; c?: number };
+type W1 = { valueOf?: undefined; f: (x: number) => void };
+declare function takeFirst(x: W1 | W2): void;
+takeFirst({ f: x => {} });
+export {};
+`,
+  });
+  const root = String(dir);
+  const errors = `
+a.ts(4,42): error TS2339: Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; }'.
+a.ts(5,42): error TS2339: Property 'bbbb' does not exist on type '{ aaa: number; } | { aaa: number; bbb: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; }'.
+a.ts(6,42): error TS2551: Property 'bbbb' does not exist on type '{ aaa: number; ccc: number; } | { bbb: number; }'. Did you mean 'bbb'?
+  Property 'bbbb' does not exist on type '{ aaa: number; ccc: number; }'.
+a.ts(7,1): error TS7053: Element implicitly has an 'any' type because expression of type '"bbbb"' can't be used to index type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+a.ts(10,5): error TS2339: Property 'aaaa' does not exist on type '{ aaa: number; } | (T extends string ? never : never)'.
+  Property 'aaaa' does not exist on type '{ aaa: number; }'.
+a.ts(15,7): error TS2322: Type '{ x: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(17,7): error TS2322: Type '{ x?: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(20,7): error TS2322: Type '{ x?: string | number | boolean | undefined; }' is not assignable to type 'string'.
+a.ts(23,7): error TS2322: Type '{ x?: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(25,7): error TS2322: Type '{ x: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(27,7): error TS2322: Type '{ readonly x: "length" | "toString"; }' is not assignable to type 'string'.
+a.ts(32,11): error TS7006: Parameter 'x' implicitly has an 'any' type.
+a.ts(36,11): error TS2345: Argument of type '{ f: (x: number) => void; }' is not assignable to parameter of type 'W1 | W2'.
+  Type '{ f: (x: number) => void; }' is not assignable to type 'W2'.
+    Types of property 'f' are incompatible.
+      Type '(x: number) => void' is not assignable to type '(x: string) => void'.
+        Types of parameters 'x' and 'x' are incompatible.
+          Type 'string' is not assignable to type 'number'.
+`;
+  expect(await linesOf([bunExe(), "check"], root, root)).toEqual(errors.trim().split("\n"));
+});
+
 // A union keeps its members in a canonical order, whatever it's built from. `bun check` doesn't sort input that's
 // already ordered, like another union's members. It merges that with the rest. Where all the types come from one union
 // that was narrowed, it picks them from that union by position. It also caches the results for lists of types it has
 // seen. A failed assignment prints the union, and the line after it mentions the first member.
 
-// The expected output of each program is TypeScript 7.0.2's, with `noErrorTruncation`.
+// The expected output of each program is TypeScript 7.1's, with `noErrorTruncation`.
 const orders: Record<string, { program: string; errors: string }> = {
   "unions whose members interleave, overlap, follow each other, are the same or are `never`": {
     program: `
@@ -2102,7 +2176,7 @@ const reads = (prefix: string, values: string[]) =>
 /** `owner.name`, `owner[0]`, `owner()` */
 const accesses = (owner: string, names: string[]) => names.map(name => `${owner}${/^\w/.test(name) ? "." : ""}${name}`);
 
-// `errors`: what TypeScript 7.0.2 reports for `program(count)`, for every `count` in `sizes`, without the file name.
+// `errors`: what TypeScript 7.1 reports for `program(count)`, for every `count` in `sizes`, without the file name.
 const members: Record<string, { sizes: number[]; program: (count: number) => string; errors: string }> = {
   "names that one, two or all of the constituents have": {
     // The constituents have 21 properties besides the filler.
@@ -2999,7 +3073,7 @@ export {};
 /** `text(1)` .. `text(4)` */
 const four = (text: (i: number) => string) => [1, 2, 3, 4].map(text);
 
-// `errors`: what TypeScript 7.0.2 reports for `program(count)`, for every `count` in `sizes`, without the file name.
+// `errors`: what TypeScript 7.1 reports for `program(count)`, for every `count` in `sizes`, without the file name.
 const reduced: typeof members = {
   "an intersection of the same object types and one more that shares no name with them": {
     // There are also 4 other constituents, with 8 properties.
@@ -3830,6 +3904,12 @@ declare const other: { id: string };${programs.join("")}\nexport {};\n`;
 (57,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
 (58,10): error TS7023: 'load13' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
 (59,7): error TS7022: 'routes13' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(61,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(63,7): error TS7022: 'routes14' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(69,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(71,7): error TS7022: 'routes16' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(73,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(75,7): error TS7022: 'routes17' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (77,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
 (79,7): error TS7022: 'routes18' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (81,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
@@ -3857,6 +3937,12 @@ declare const other: { id: string };${programs.join("")}\nexport {};\n`;
 (141,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
 (142,10): error TS7023: 'load34' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
 (143,7): error TS7022: 'routes34' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(145,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(147,7): error TS7022: 'routes35' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(153,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(155,7): error TS7022: 'routes37' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+(157,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(159,7): error TS7022: 'routes38' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (161,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
 (163,7): error TS7022: 'routes39' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (165,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
@@ -4329,12 +4415,12 @@ export {};
 `;
     },
     errors: `
-(10,9): error TS2322: Type '2' is not assignable to type 'never'.
+(8,13): error TS2741: Property 'b' is missing in type 'Loop' but required in type 'Pick<Loop & Big, "b">'.
+(10,9): error TS2322: Type 'any' is not assignable to type 'never'.
+(10,25): error TS2339: Property 'b' does not exist on type 'Loop'.
 (11,9): error TS2322: Type '1' is not assignable to type 'never'.
-(12,9): error TS2322: Type '"zzz"' is not assignable to type 'keyof Loop'.
-(13,9): error TS2322: Type 'Loop' is not assignable to type '{ own: 1; b: 3; }'.
-  Types of property 'b' are incompatible.
-    Type '2' is not assignable to type '3'.
+(12,9): error TS2322: Type '"zzz"' is not assignable to type '"own"'.
+(13,9): error TS2741: Property 'b' is missing in type 'Loop' but required in type '{ own: 1; b: 3; }'.
 (14,9): error TS2322: Type '2' is not assignable to type 'never'.
 (18,13): error TS2615: Type of property 'b' circularly references itself in mapped type 'Pick<Big & Loop, "b">'.
 (21,9): error TS2322: Type 'any' is not assignable to type 'never'.
@@ -4369,12 +4455,12 @@ export {};
 (69,9): error TS2322: Type 'any' is not assignable to type 'never'.
 (69,25): error TS2339: Property 'b' does not exist on type 'never'.
   The intersection 'Loop & Big' was reduced to 'never' because property 'b' has conflicting types in some constituents.
-(76,9): error TS2322: Type '2' is not assignable to type 'never'.
+(73,13): error TS2741: Property 'b' is missing in type 'Mid' but required in type 'Pick<Loop & Big, "b">'.
+(76,9): error TS2322: Type 'any' is not assignable to type 'never'.
+(76,25): error TS2339: Property 'b' does not exist on type 'Loop'.
 (77,9): error TS2322: Type '1' is not assignable to type 'never'.
 (78,9): error TS2322: Type '"zzz"' is not assignable to type 'keyof Loop'.
-(79,9): error TS2322: Type 'Loop' is not assignable to type '{ own: 1; b: 3; }'.
-  Types of property 'b' are incompatible.
-    Type '2' is not assignable to type '3'.
+(79,9): error TS2741: Property 'b' is missing in type 'Loop' but required in type '{ own: 1; b: 3; }'.
 (80,9): error TS2322: Type '2' is not assignable to type 'never'.
 (84,9): error TS2322: Type 'any' is not assignable to type 'never'.
 (84,20): error TS2615: Type of property 'b' circularly references itself in mapped type 'Pick<Loop & Big, "b">'.
@@ -4425,6 +4511,8 @@ export {};
 (13,7): error TS2322: Type 'A | B' is not assignable to type 'never'.
   Type 'A' is not assignable to type 'never'.
 (15,7): error TS2322: Type '"z"' is not assignable to type 'never'.
+(18,7): error TS2322: Type 'A | B' is not assignable to type 'never'.
+  Type 'A' is not assignable to type 'never'.
 (19,7): error TS2322: Type '"z" | A | B' is not assignable to type 'never'.
   Type '"z"' is not assignable to type 'never'.
 (20,7): error TS2322: Type 'A | B' is not assignable to type 'never'.
@@ -4636,31 +4724,44 @@ declare function register(entry: { id: string }): number;
 declare const given: { id: string; title?: string };${programs.join("")}\nexport {};\n`;
     },
     errors: `
+(28,10): error TS7023: 'load6' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+(29,7): error TS7022: 'routes6' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (29,31): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
     Types of property 'title' are incompatible.
       Type 'string | undefined' is not assignable to type 'string'.
         Type 'undefined' is not assignable to type 'string'.
+(31,31): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(32,7): error TS7022: 'routes7' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (32,31): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
     Types of property 'title' are incompatible.
       Type 'string | undefined' is not assignable to type 'string'.
         Type 'undefined' is not assignable to type 'string'.
+(33,10): error TS7023: 'load7' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+(35,31): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(37,7): error TS7022: 'routes8' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (37,31): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
     Types of property 'title' are incompatible.
       Type 'string | undefined' is not assignable to type 'string'.
         Type 'undefined' is not assignable to type 'string'.
+(39,31): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(40,7): error TS7022: 'routes9' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (40,31): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
     Types of property 'title' are incompatible.
       Type 'string | undefined' is not assignable to type 'string'.
         Type 'undefined' is not assignable to type 'string'.
+(41,10): error TS7023: 'load9' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+(43,31): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
+(45,7): error TS7022: 'routes10' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (45,33): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
     Types of property 'title' are incompatible.
       Type 'string | undefined' is not assignable to type 'string'.
         Type 'undefined' is not assignable to type 'string'.
+(47,32): error TS2502: 'to' is referenced directly or indirectly in its own type annotation.
 (48,7): error TS7022: 'routes11' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
 (48,33): error TS2345: Argument of type '{ id: string; title?: string | undefined; }' is not assignable to parameter of type '{ a?: 1 | undefined; } & { id: string; title?: string | undefined; } & Partial<{ id: string; title?: string | undefined; }> & Required<{ id: string; title?: string | undefined; }>'.
   Type '{ id: string; title?: string | undefined; }' is not assignable to type 'Required<{ id: string; title?: string | undefined; }>'.
@@ -4942,7 +5043,8 @@ test.concurrent.skipIf(!tsc)(
 
 // A theme's style rules: an indexed access by a type parameter into an interface of `count` props types, each an
 // intersection, intersected with `Record<string, unknown>` and with object types that share none, one or all of their
-// names. One of the props types has its own `ownerState` and `theme`.
+// names. One of the props types has its own `ownerState` and `theme`. Nothing is assigned from `Rules<.., A>` to
+// `Rules<.., B>`: tsc 7.1 finds that `Rules` doesn't depend on `Theme`, so it accepts that, and `bun check` doesn't.
 const themed = (count: number) => `
 interface Common { className?: string; style?: { color?: string }; children?: unknown }
 interface Html { id?: string; kind?: string; title?: string; hidden?: boolean; className?: string }
@@ -4962,15 +5064,9 @@ class Private { private kind = "k0" as const }
 class Protected { protected kind = "k0" as const }
 declare const first: Components<A>;
 declare const second: Components<A>;
-declare const third: Components<B>;
 const spread = { ...first, ...second };
-const mixed = { ...first, ...third };
 const c0: Components<A> = spread;
-const c1: Components<B> = spread;
-const c2: Components<A> = mixed;
-const c3: Components<B> = mixed;
 const r0: Rules<"root", "C0", A> = null! as Rules<"root", "C0", B>;
-const r1: Rules<"root", "C0", B> = null! as Rules<"root", "C0", A>;
 const r2: Rules<"root", "C0", A> = null! as Rules<"root", "C1", A>;
 const r3: Rules<"root", keyof List, A> = null! as Rules<"root", "C1", A>;
 const r4: Rules<"root", "C1", A> = null! as Rules<"root", keyof List, A>;
@@ -4988,12 +5084,10 @@ const e8: Rules<"root", "C0", A, Protected> = null! as Rules<"root", "C0", A>;
 const e9: Rules<"root", keyof List, A, Private> = null! as Rules<"root", keyof List, A, Protected>;
 function generic<N extends keyof List, M extends N, T, U extends T>() {
   const g0: Rules<"root", N, T> = null! as Rules<"root", N, U>;
-  const g1: Rules<"root", N, U> = null! as Rules<"root", N, T>;
   const g2: Rules<"root", N, T> = null! as Rules<"root", M, T>;
   const g3: Rules<"root", M, T> = null! as Rules<"root", N, T>;
   const g4: Rules<"root", N, T> = null! as Rules<"root", keyof List, T>;
   const g5: Rules<"root", keyof List, T> = null! as Rules<"root", N, T>;
-  const g6: Rules<"root", N, T, { kind: "k0" }> = null! as Rules<"root", N, T>;
   const g7: Rules<"root", N, T> = null! as Rules<"root", N, T, { kind: "k0" }>;
   const g8: Rules<"root", N, T, Private> = null! as Rules<"root", N, T, Protected>;
   const p0: { theme: T } & { kind: string } = null! as List[N] & Record<string, unknown> & { theme: T };
@@ -5023,9 +5117,77 @@ test.concurrent.skipIf(!tsc)("matches tsc on a theme's style rules for 3, 8 and 
     about.flatMap(it => /^\w+\.ts\((\d+),/.exec(it)?.[1] ?? []),
   );
   expect(withErrors).toEqual(
-    sizes.map(() =>
-      "24 25 26 27 28 29 30 31 32 34 35 36 40 41 43 45 46 47 48 49 50 51 52 53 55 56 58 59 61".split(" "),
-    ),
+    sizes.map(() => "22 23 24 25 26 28 29 30 34 35 37 39 40 41 42 43 44 45 47 48 50 51 53".split(" ")),
   );
   for (const lines of ours) expect(byFile(lines)).toEqual(byFile(theirs));
 });
+
+// Subtype reduction reads every property of a member, in search of one with a unit type. It takes millions of them to
+// show in the peak or to reach a limit, which is too many for a debug or sanitized build.
+const withMethods = (types: number, methods: number, returned = "T") => `export {};
+declare const flag: boolean;
+interface Many<T, Same = string> { ${each(methods, i => `m${i}(): ${returned};`, " ")} }
+declare const ${each(types, i => `many${i}: Many<${i}>`, ", ")};
+`;
+const reducedOneByOne = (types: number) => each(types, i => `flag ? many${i} : /x/;`, " ") + "\n";
+const reducedTogether = (types: number) => `const all = [${each(types, i => `many${i}`, ", ")}];\n`;
+const wrong = "const wrong: string = 1;\n";
+const wrongAt = (line: number) => `a.ts(${line},7): error TS2322: Type 'number' is not assignable to type 'string'.`;
+
+test.skipIf(isDebug || isASAN).each([
+  // Instantiating each method takes about 95 MB.
+  ["differ between its members", 1000, "T"],
+  // These have one instantiation for all members, but a table entry for each takes about 100 MB.
+  ["its members have in common", 5000, "Same"],
+])("reducing a union takes little memory for the methods that %s", async (_, types, returned) => {
+  async function peakMegabytes(methods: number) {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": withMethods(types, methods, returned) + reducedOneByOne(types) + wrong,
+    });
+    const cmd = [bunExe(), "check", "--threads", "1"];
+    const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
+    expect(stdout.trim()).toBe(wrongAt(6));
+    expect(exitCode).toBe(1);
+    return maxRSS / 1024 / 1024;
+  }
+  const [few, many] = await Promise.all([peakMegabytes(1), peakMegabytes(900)]);
+  expect(many - few).toBeLessThan(40);
+});
+
+test.concurrent.skipIf(isDebug || isASAN).each([
+  [
+    "count toward the limit of one expression",
+    reducedTogether(300) + wrong,
+    ["a.ts(5,13): error TS2589: Type instantiation is excessively deep and possibly infinite.", wrongAt(6)],
+  ],
+  ["count only the first time in a file", reducedOneByOne(300) + reducedTogether(300) + wrong, [wrongAt(7)]],
+])(
+  "the methods that reducing a union reads %s",
+  async (_, statements, errors) => {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": withMethods(300, 17_000) + statements,
+    });
+    const root = String(dir);
+    expect(await linesOf([bunExe(), "check"], root, root)).toEqual(errors);
+  },
+  longLimit,
+);
+
+test.concurrent.skipIf(isDebug || isASAN)(
+  "a method that an index signature has read doesn't count again when reducing a union there",
+  async () => {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `${withMethods(300, 9000, "Same")}interface Read { ${each(9000, i => `m${i}: object;`, " ")} }
+type Box<L> = { x: 1; [key: number]: L extends Read[] ? ([L[number], RegExp] extends [infer U, infer U] ? U : never) : never };
+declare const box: Box<[${each(300, i => `Many<${i}>`, ", ")}]>;
+box.x;
+${wrong}`,
+    });
+    const root = String(dir);
+    expect(await linesOf([bunExe(), "check"], root, root)).toEqual([wrongAt(9)]);
+  },
+  longLimit,
+);

@@ -17,9 +17,9 @@ use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, Decision, FoldedValue, TreeNode, push_children};
 use bun_sema::hir::{
     self, BinOp, Chain, ClassId, EnumId, EnumMemberId, ExprId, ExprKind, Flags, FnBody,
-    ImportEqualsId, ImportEqualsTarget, JsxId, MemberId, MemberKey, MemberKind, ModifierId,
-    ModifierKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, Span, StmtId,
-    StmtKind, UnOp, VarDeclId, VarKind,
+    ImportEqualsId, ImportEqualsTarget, ImportPhase, JsxId, MemberId, MemberKey, MemberKind,
+    ModifierId, ModifierKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, Span,
+    StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Files, Sym};
@@ -73,6 +73,7 @@ impl Primitive {
     }
 }
 
+/// `&&`, `||`, `??` or `+`, where both operands can run.
 fn primitive_of_operator(op: BinOp, left: Primitive, right: Primitive) -> Primitive {
     match (op, left, right) {
         (BinOp::And | BinOp::Or, left, right) => left.merge(right),
@@ -87,14 +88,21 @@ fn primitive_of_operator(op: BinOp, left: Primitive, right: Primitive) -> Primit
     }
 }
 
-fn is_read_without_code(builtin: BuiltinId, is_global: bool) -> bool {
+/// The place of a builtin in the path that names it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceInPath {
+    Member,
+    Global,
+}
+
+fn is_read_without_code(builtin: BuiltinId, place: PlaceInPath) -> bool {
     let entry = table::entry(builtin);
     match entry.kind {
         BuiltinKind::DataProperty => {
-            is_global && entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED)
+            place == PlaceInPath::Global && entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED)
         }
         BuiltinKind::Accessor | BuiltinKind::NativeBinding => false,
-        _ => is_global || !entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED),
+        _ => place == PlaceInPath::Global || !entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED),
     }
 }
 
@@ -172,6 +180,7 @@ pub(crate) struct Removable<'a, 's> {
     hoists_classes: bool,
     modules: Option<(&'a ModuleGraph, FileId)>,
     member_constants: RefCell<FxHashMap<EnumMemberId, Option<Primitive>>>,
+    /// Every member with a lower number has an entry in `member_constants`.
     settled_members: Cell<u32>,
     parents_above_long_chains: RefCell<FxHashMap<ExprId, Parent>>,
     is_value_taken: Cell<bool>,
@@ -642,7 +651,7 @@ impl<'a, 's> Removable<'a, 's> {
         }
         let node = &hir[member];
         let converts_key = self.member_key(member)?;
-        if self.has_decorator(node.modifiers) || node.flags.contains(Flags::ACCESSOR) {
+        if self.has_decorator(node.modifiers) {
             return None;
         }
         let is_removable = match node.kind {
@@ -724,6 +733,7 @@ impl<'a, 's> Removable<'a, 's> {
         })
     }
 
+    /// A chain of operators nests on the left, as deep as it is long.
     fn binary_chain(&self, mut op: BinOp, mut left: ExprId, mut right: ExprId) -> bool {
         let mut outer: SmallVec<[(BinOp, ExprId, ExprId, bool); 2]> = SmallVec::new();
         let is_innermost_removable = loop {
@@ -858,7 +868,7 @@ impl<'a, 's> Removable<'a, 's> {
                     let is_global = object.is_some_and(|object| {
                         table::entry(object.id).holder == Some(BuiltinId::GlobalThis)
                     });
-                    !self.hir[import].is_deferred && !is_global
+                    self.hir[import].phase == ImportPhase::Evaluation && !is_global
                 }
                 _ => false,
             },
@@ -874,6 +884,7 @@ impl<'a, 's> Removable<'a, 's> {
         let Some(Binding::Symbol(symbol)) = self.find_static_binding(object) else {
             return false;
         };
+        // `lib.f; var lib = require("./x.mjs");` reads a member of undefined.
         self.has_initializer_run_at(object, symbol)
             && self.modules.is_some_and(|(modules, file)| {
                 matches!(modules.member(file, member), Some(Member::Binding(_)))
@@ -900,10 +911,10 @@ impl<'a, 's> Removable<'a, 's> {
         (is_locked || (members.is_empty() && is_name_left_out()))
             && members.iter().all(|member| {
                 is_left_out |= is_unused && is_read_left_out_by_bun_run(member.id);
-                is_read_without_code(member.id, false)
+                is_read_without_code(member.id, PlaceInPath::Member)
                     && (is_left_out || !table::entry(member.id).is_added_at_first_read)
             })
-            && is_read_without_code(global.id, true)
+            && is_read_without_code(global.id, PlaceInPath::Global)
     }
 
     fn is_guarded_free_name(&self, value: ExprId, guard: ExprId, is_yes_branch: bool) -> bool {
@@ -1043,6 +1054,8 @@ impl<'a, 's> Removable<'a, 's> {
         if let Some(&constant) = self.member_constants.borrow().get(&member) {
             return constant;
         }
+        // An initializer names members that are written in front of it, which have lower numbers. They are settled from
+        // the first on, so a question about one member never stands inside a question about another, however long the chain.
         for earlier in (self.settled_members.get()..=member.0).map(EnumMemberId) {
             if !self.member_constants.borrow().contains_key(&earlier) {
                 self.member_constants.borrow_mut().insert(earlier, None);

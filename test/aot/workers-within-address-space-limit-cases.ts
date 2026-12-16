@@ -1,8 +1,10 @@
-import { afterAll, describe as describeAnywhere, expect, test } from "bun:test";
+import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { hasGuardedPages, locksEnvironment } from "./hardened";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { without } from "./harness/capabilities";
 import { unsupported } from "./harness/compiler";
+import { afterAll, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { inTurn } from "./harness/shared-builds";
 
@@ -586,8 +588,9 @@ const symbols: symbol[] = new Array(last);
 let count = 0;
 while (count < first) symbols[count++] = Symbol();
 // No piece as large as a table of that many Symbols stays free, and there is room for whatever is small.
+// Letting go of the buffers of 256 MB makes room for the table. The allocator keeps its arenas of 128 MB, where the smaller ones are, and none of those holds it.
 const held: ArrayBuffer[] = [];
-for (const megabytes of [64, 32, 16, 8]) {
+for (const megabytes of [256, 64, 32, 16, 8]) {
   try {
     for (;;) held.push(new ArrayBuffer(megabytes * 1024 * 1024));
   } catch {}
@@ -692,11 +695,13 @@ async function runEach(runs: Run[], program: string, ...args: string[]) {
   const which = one ? { PROGRAM: String(one.programs.indexOf(program)) } : {};
   const runProgram = programsThatWait.has(program) ? run : runCommand;
   const results: { stdout: string; stderr: string; exitCode: number | null }[] = [];
+  // With --hardened-malloc=on a thread has pages in each heap, so as many Workers need more address space.
+  const scale = hasHardenedMalloc && program.includes("Worker(") ? 1.5 : 1;
   for (const run of runs) {
-    const command = run.limitInKB ? `ulimit -v ${run.limitInKB} && exec ./program "$@"` : `exec ./program "$@"`;
+    const command = run.limitInKB ? `ulimit -v ${run.limitInKB * scale} && exec ./program "$@"` : `exec ./program "$@"`;
     const start = () =>
       runProgram(["sh", "-c", command, "sh", ...args], String(folder), { ...env, ...run.env, ...which });
-    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB >= 2 * GB ? oneAtATime(start) : start());
+    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB * scale >= 2 * GB ? oneAtATime(start) : start());
     results.push({ stdout, stderr, exitCode });
   }
   return results;
@@ -858,7 +863,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "a Worker starts in the room of Workers that were just terminated at 8 of the 128 places where the cells begin",
       async () => {
         const places = Array.from({ length: 8 }, (_, i) => String(16 * i + 1));
@@ -998,7 +1003,7 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
-    inPart(test.skipIf(!isLinux || isASAN || !without("a locked environment")))(
+    inPart(test.skipIf(!isLinux || isASAN || !without("locked environment")))(
       "the main thread exits while a Worker of its own waits for room, and that one never starts, where the exit waits for every thread",
       async () => {
         const [result] = await runEach(
@@ -1011,10 +1016,12 @@ export function workersWithinAddressSpaceLimit(part: number, parts: number) {
       240_000,
     );
 
+    // sizeOfAllocationsAtStart of JavaScriptCore's AddressSpaceBudget.h is larger with --hardened-malloc=on.
+    const smallestLimitInMB = hasHardenedMalloc ? 528 : 416;
     inPart(test.skipIf(!isLinux || isASAN || isDebug))(
-      "a small program runs within 416 MB",
+      `a small program runs within ${smallestLimitInMB} MB`,
       async () => {
-        expect(await runWithin(416 * 1024, `console.log("runs", 1 + 1);\n`)).toEqual({
+        expect(await runWithin(smallestLimitInMB * 1024, `console.log("runs", 1 + 1);\n`)).toEqual({
           stdout: "runs 2\n",
           stderr: "",
           exitCode: 0,

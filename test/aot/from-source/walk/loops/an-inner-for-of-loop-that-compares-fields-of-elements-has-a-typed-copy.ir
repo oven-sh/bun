@@ -1,0 +1,13 @@
+# f1 = count
+# -- source: an-inner-for-of-loop-that-compares-fields-of-elements-has-a-typed-copy.mjs
+# function count(rows) { let found = 0; for (const row of rows) for (const item of row.items) if (item.kind === 3) found++; return found; }
+# const rows = JSON.parse('[{"items":[{"kind":3},{"kind":"3"},{}]},{"items":[]},{"items":[{"kind":1},{"kind":3,"x":1}]}]');
+# print(count(rows), count([{ items: "ab" }, { items: new Set([{ kind: 3 }]) }, { items: [{ get kind() { return 3; } }] }]));
+# -- end of source
+# The inner loop stands under the handler that closes the outer iterator.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK: GetValueAtSiteOrAbsent {{*}}key="kind"
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 2 2
+# ANSWERS-NEXT: exited with 0

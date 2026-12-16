@@ -63,28 +63,27 @@ fn directive_beside_strictness_of_file_and_classes() {
 }
 
 #[test]
-fn directive_of_function_is_a_bare_string_at_the_head() {
+fn directive_of_function_starts_with_a_string_and_types_may_follow_it() {
     for (text, expected) in [
-        (r#"function f() { "use strict" as any }"#, &[false][..]),
-        (r#"function f() { "use strict"! }"#, &[false]),
+        (r#"function f() { "use strict" as any }"#, &[true][..]),
+        (r#"function f() { "use strict"! }"#, &[true]),
         (r#"function f() { <any>"use strict" }"#, &[false]),
-        (
-            r#"function f() { "use strict" satisfies string }"#,
-            &[false],
-        ),
-        (r#"function f() { "use strict" as const }"#, &[false]),
-        (r#"function f() { "a" as any; "use strict" }"#, &[false]),
+        (r#"function f() { "use strict" satisfies string }"#, &[true]),
+        (r#"function f() { "use strict" as const }"#, &[true]),
+        (r#"function f() { ("use strict") }"#, &[false]),
+        (r#"function f() { ("use strict" as any) }"#, &[false]),
+        (r#"function f() { "a" as any; "use strict" }"#, &[true]),
         (
             r#"function f() { type A = 1; "use strict"; return () => 1 }"#,
-            &[false, false],
+            &[true, true],
         ),
         (
             r#"function f() { "use strict" } function g() { type A = 1; "use strict" }"#,
-            &[true, false],
+            &[true, true],
         ),
         (
             r#"function f() { "use strict" } function g() { declare const a: 1; "use strict" }"#,
-            &[true, false],
+            &[true, true],
         ),
     ] {
         assert_eq!(function_strictness(text), expected, "{text}");
@@ -180,10 +179,10 @@ fn text_starts_after_modifiers() {
 fn signatures_are_not_strict() {
     let text = "'use strict'; type A = () => B; interface C { m(): B; [k: string]: B }";
     let (file, _) = parsed(text, typescript());
-    assert!(file.is_strict);
+    assert!(file.is_strict());
     assert_eq!(file.fns.len(), 3);
     for signature in &file.fns {
-        assert!(!signature.is_strict && !signature.is_strict_by_syntax);
+        assert_eq!(signature.strictness, Strictness::Sloppy);
     }
 }
 
@@ -223,22 +222,20 @@ fn component_strictness() {
         (in_strict_file, false, [true, true]),
     ] {
         let options = Options {
-            is_javascript: true,
-            is_jsx: true,
+            language: Language::Jsx,
             dialect: Dialect::flow_parser(false),
             compiles,
             ..Options::default()
         };
         let (file, _) = parsed(text, options);
-        let strict: Vec<bool> = file.fns.iter().map(|it| it.is_strict).collect();
+        let strict: Vec<bool> = file.fns.iter().map(|it| it.is_strict()).collect();
         assert_eq!(strict, expected, "{text}");
     }
 }
 
 fn javascript(dialect: Dialect) -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         dialect,
         ..Options::default()
     }

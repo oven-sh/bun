@@ -121,7 +121,7 @@ impl ExportNode {
 /// The local state of upstream's `create`.
 struct Exports<'a, 'c> {
     cx: &'c Cx<'a, Export>,
-    is_oxlint: bool,
+    tool: Tool,
     /// Upstream's `namespace`: the index in `named` for each (parent, is a type, name).
     index_by_key: FxHashMap<(u32, bool, &'a [u8]), usize>,
     named: Vec<NamedExport<'a>>,
@@ -313,7 +313,7 @@ impl<'a> Exports<'a, '_> {
     /// `ExportAllDeclaration`. `node` is its span, `source` is the value and span of its `source`.
     fn export_all(&mut self, node: Span, source: (&'a [u8], Span), parent: u32) {
         let (cx, mut any) = (self.cx, false);
-        if self.is_oxlint {
+        if self.tool == Tool::Oxlint {
             let Some(remote) = get_loaded_module(cx.file(), source.0) else {
                 return;
             };
@@ -338,7 +338,7 @@ impl<'a> Exports<'a, '_> {
                 cx.report(source.1, PARSE_ERRORS)
                     .data("source", source.0)
                     .data("errors", errors)
-                    .on_exit(false);
+                    .when(When::Entering);
                 return;
             }
             maps.for_each(remote_exports, &mut |_, name| {
@@ -350,20 +350,20 @@ impl<'a> Exports<'a, '_> {
         }
         if !any {
             // oxlint's message has no trailing period.
-            let message = if self.is_oxlint {
+            let message = if self.tool == Tool::Oxlint {
                 OXLINT_NO_NAMED_EXPORT
             } else {
                 NO_NAMED_EXPORTS
             };
             cx.report(source.1, message)
                 .data("module_name", source.0)
-                .on_exit(false);
+                .when(When::Entering);
         }
     }
 
     /// `Program:exit`
     fn report(&mut self) {
-        let (cx, is_oxlint) = (self.cx, self.is_oxlint);
+        let (cx, tool) = (self.cx, self.tool);
         for NamedExport { name, nodes } in &mut self.named {
             // `removeTypescriptFunctionOverloads`
             nodes.retain(|node| node.parent != ParentType::TsDeclareFunction);
@@ -371,7 +371,7 @@ impl<'a> Exports<'a, '_> {
             let Some((first, rest)) = nodes.split_first().filter(|it| !it.1.is_empty()) else {
                 continue;
             };
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 // oxlint reports it once, and only if one of them is in an `export { .. }` list.
                 if nodes
                     .iter()
@@ -417,20 +417,20 @@ impl Rule for Export {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint reads the other files' module records, which are complete only after every file has been read.
-        (!file.language().is_oxlint || !is_waiting_for_modules(file)).then_some(())
+        (!file.language().is_oxlint() || !is_waiting_for_modules(file)).then_some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let (cx, file) = (&*cx, cx.file());
-        let is_oxlint = file.language().is_oxlint;
-        let maps = if !is_oxlint && file.has_stmts([StmtTag::ExportStar]) {
+        let tool = file.language().tool();
+        let maps = if tool == Tool::Eslint && file.has_stmts([StmtTag::ExportStar]) {
             ExportMaps::of(file)
         } else {
             None
         };
         let mut exports = Exports {
             cx,
-            is_oxlint,
+            tool,
             index_by_key: FxHashMap::default(),
             named: Vec::new(),
             maps: maps.as_ref(),
@@ -438,7 +438,7 @@ impl Rule for Export {
             all_export_names: Vec::new(),
             order: HashOrder::new(),
         };
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             exports.add_module_record(&ModuleRecord::new(file));
         } else {
             // typescript-eslint's parser accepts these in any block.

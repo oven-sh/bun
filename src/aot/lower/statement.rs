@@ -1,9 +1,14 @@
 mod declarations;
 mod loops;
+mod loose_loops;
+mod suspending_loops;
 
-use bun_sema::bind::ScopeId;
-use bun_sema::hir::{ExprId, ExprKind, IdList, StmtId, StmtKind};
+use bun_sema::bind::{Decl, ScopeId};
+use bun_sema::hir::{ExprId, ExprKind, IdList, PatKind, StmtId, StmtKind, UnOp, VarDeclId};
 
+pub(in crate::lower) use self::loose_loops::LooseLoop;
+pub(in crate::lower) use self::suspending_loops::{SuspendingArm, SuspendingPart};
+use super::context::TypeofVariable;
 use super::control::BreakTargetKind;
 use super::{FunctionLowering, commonjs, dispose, module, scope};
 use crate::builtins::SourceDialect;
@@ -18,8 +23,10 @@ pub(in crate::lower) fn statements_behind(list: IdList<StmtId>, index: u32) -> I
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_statements(&mut self, statements: IdList<StmtId>) {
         let hir = self.file.hir;
+        let typeof_variables_around = self.typeof_variables.len();
         for index in 0..statements.len {
             let statement = hir.id_at(statements, index as usize);
+            self.enter_suspending_rest(statement);
             self.move_environments_put_off(statements.start + index);
             if self.file.decisions().is_dead_stmt(statement) {
                 self.count_statement(statement);
@@ -31,11 +38,45 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             if dispose::find_resource_declarations(hir, statement).is_some() {
                 let rest = IdList::new(statements.start + index, statements.len - index);
                 self.lower_statements_with_resources(rest);
-                return;
+                break;
             }
             self.file.queries.note_idle_between_statements();
+            self.begin_appended_piece(statements, index);
             self.lower_statement_in_list(statement, statements_behind(statements, index));
+            self.end_appended_piece(statement);
         }
+        self.typeof_variables.truncate(typeof_variables_around);
+    }
+
+    fn note_typeof_variable(&mut self, declaration: VarDeclId) {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let decl = hir[declaration];
+        let (PatKind::Ident(_), Some(initializer)) = (hir[decl.pat].kind, decl.init.some()) else {
+            return;
+        };
+        let initializer = self.file.skip_type_syntax(initializer);
+        let ExprKind::Unary {
+            op: UnOp::Typeof,
+            operand,
+        } = hir[initializer].kind
+        else {
+            return;
+        };
+        let operand = self.file.skip_type_syntax(operand);
+        let operand = match hir[operand].kind {
+            ExprKind::Ident(_) => scope::find_tested_local(self, operand)
+                .filter(|&operand| !bound.is_stable_binding(operand)),
+            _ => None,
+        };
+        let assigned_operand = operand.map(|operand| {
+            let value = self.read_local(operand);
+            (operand, self.builder.value_behind_tests(value))
+        });
+        self.typeof_variables.push(TypeofVariable {
+            symbol: bound.declared_symbol(Decl::Var(decl.pat)),
+            assigned_operand,
+            is_operand_unchanged: false,
+        });
     }
 
     pub(crate) fn lower_file_statements(&mut self) {
@@ -52,7 +93,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(crate) fn lower_statement(&mut self, statement: StmtId) {
+        let typeof_variables_around = self.typeof_variables.len();
         self.lower_statement_in_list(statement, IdList::EMPTY);
+        self.typeof_variables.truncate(typeof_variables_around);
     }
 
     pub(in crate::lower) fn lower_statement_in_list(
@@ -128,6 +171,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         self.set_position(stmt.start);
         match stmt.kind {
+            _ if self.try_lower_loop_by_case(statement) => {}
             StmtKind::Empty
             | StmtKind::Debugger
             | StmtKind::Directive { .. }
@@ -145,6 +189,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             StmtKind::Var(declarations) => {
                 for declaration in declarations.iter() {
                     self.lower_variable_declaration_in_list(declaration, behind);
+                    self.note_typeof_variable(declaration);
                 }
             }
             StmtKind::Fn(function) => {
@@ -159,7 +204,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             StmtKind::ExportAssign(expression) => self.lower_export_assignment(expression),
             StmtKind::ExportDefault(expression) => self.lower_export_default(statement, expression),
             StmtKind::Return(expression) => self.lower_return(expression),
-            StmtKind::If { test, yes, no } => self.lower_if(test, yes, no),
+            StmtKind::If { test, yes, no } => match self.suspending_arm {
+                Some(arm) if arm.part == SuspendingPart::Arm && arm.statement == statement => {
+                    self.lower_suspending_arm(arm, (test, yes, no), behind);
+                }
+                _ => self.lower_if(test, yes, no),
+            },
             StmtKind::For { init, .. } => self.lower_for(statement, init),
             StmtKind::While { test, body } => self.lower_while(statement, test, body),
             StmtKind::DoWhile { body, test } => self.lower_do_while(statement, body, test),
@@ -238,6 +288,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         {
             return;
         }
+        if let Some(answer) = self.find_answer_of_case(test) {
+            let taken = if answer { yes } else { no };
+            if taken.is_some() {
+                self.lower_statement(taken);
+            }
+            return;
+        }
         let decisions = self.file.decisions();
         let has_live_else = no.is_some() && !decisions.is_dead_stmt(no);
         if decisions.is_dead_stmt(yes) {
@@ -258,8 +315,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let then_block = self.create_block_of_arm(yes);
         let after = self.create_block();
         let else_block = no.some().map(|no| self.create_block_of_arm(no));
+        self.begin_late_continue(test, yes);
         self.lower_condition(test, then_block, else_block.unwrap_or(after));
         self.lower_if_arm(then_block, yes, after);
+        self.end_late_continue(test, yes);
         if let Some(else_block) = else_block {
             self.lower_if_arm(else_block, no, after);
         }
@@ -288,6 +347,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_labeled(&mut self, statement: StmtId, body: StmtId) {
+        if self.file.decisions().is_dead_stmt(body) {
+            return;
+        }
         let after = self.create_block();
         self.push_break_target(statement, BreakTargetKind::Label, after);
         self.lower_statement(body);

@@ -1,7 +1,7 @@
 //! TypeScript syntax errors that TypeScript leaves to its checker, but that oxc reports from its parser or its semantic
 //! pass: `function f(a?, b) {}`, `declare let a = 1`, `class A { abstract m() {} }`.
 //!
-//! With `Dialect::oxc`, our parser finds most of them as it parses. `bun_sema_parser`'s `oxc.rs` has the conditions and
+//! With `ParserFamily::Oxc`, our parser finds most as it parses. `bun_sema_parser`'s `oxc.rs` has the conditions and
 //! messages, and documents how an error is encoded. This file has the errors that depend on a node's surroundings. Each
 //! check is either gated on a `hir::rare` bit that the parser sets, or scans a list that's empty in almost every file.
 //!
@@ -19,7 +19,7 @@ use crate::tokens::{skip_trivia, token_len};
 use crate::utils::oxlint::is_strict_mode;
 use bun_sema::bind::{FnOwner, Parent};
 use bun_sema::hir::{
-    self, Diagnostic, DiagnosticKind, ExprKind, Flags, FnKind, JSDocTypeKind, ModifierKind,
+    self, Diagnostic, DiagnosticKind, ExprKind, Fixity, Flags, FnKind, JSDocTypeKind, ModifierKind,
     ModuleName, PatKind, StmtKind, TypeNodeKind, VarKind, rare,
 };
 use std::borrow::Cow;
@@ -339,7 +339,7 @@ fn jsdoc_types<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     for (i, raw) in file.hir.types.iter().enumerate() {
         let TypeNodeKind::JSDoc {
             kind: kind @ (JSDocTypeKind::Nullable | JSDocTypeKind::NonNullable),
-            is_postfix,
+            fixity,
             ..
         } = raw.kind
         else {
@@ -362,17 +362,17 @@ fn jsdoc_types<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
             continue;
         }
         let span = Span::new(raw.pos, raw.end);
-        let inner = match is_postfix {
-            true => Span::new(raw.pos, raw.end - 1),
-            false => Span::new(raw.pos + 1, raw.end),
+        let inner = match fixity {
+            Fixity::Postfix => Span::new(raw.pos, raw.end - 1),
+            Fixity::Prefix => Span::new(raw.pos + 1, raw.end),
         };
         let (sign, more) = match kind {
             JSDocTypeKind::Nullable => ('?', " | null | undefined"),
             _ => ('!', ""),
         };
-        let (code, side) = match is_postfix {
-            true => (17019, "end"),
-            false => (17020, "start"),
+        let (code, side) = match fixity {
+            Fixity::Postfix => (17019, "end"),
+            Fixity::Prefix => (17020, "start"),
         };
         let message = format!("'{sign}' at the {side} of a type is not valid TypeScript syntax.");
         let inner = bstr::BStr::new(file.slice(inner));
@@ -412,13 +412,19 @@ fn type_predicates<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Loop {
+    ForIn,
+    ForOf,
+}
+
 /// A declaration in a `for-in` or `for-of` head that has an initializer or a type annotation.
 fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxError>) {
     let hir = &file.hir;
     for (i, raw) in hir.stmts.iter().enumerate() {
-        let (left, word) = match raw.kind {
-            StmtKind::ForIn { left, .. } => (left, "in"),
-            StmtKind::ForOf { left, .. } => (left, "of"),
+        let (left, kind) = match raw.kind {
+            StmtKind::ForIn { left, .. } => (left, Loop::ForIn),
+            StmtKind::ForOf { left, .. } => (left, Loop::ForOf),
             _ => continue,
         };
         let Some(head) = hir.stmts.get(left.idx()) else {
@@ -443,36 +449,44 @@ fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxErro
         if only.init.is_some() {
             let is_lexical = only.kind != VarKind::Var;
             // Annex B allows `for (var a = 1 in b)` in sloppy mode.
-            let is_accepted = word == "in"
+            let is_accepted = kind == Loop::ForIn
                 && !is_lexical
                 && matches!(name.kind, PatKind::Ident(_))
                 && (!has_scopes
                     || !is_strict_mode(Node::Stmt(Stmt::from_raw(file, i as u32)).scope(), file));
             if !is_accepted {
-                let message =
-                    format!("for-{word} loop variable declaration may not have an initializer");
-                let stage = match word == "in" && is_lexical {
+                let message = match kind {
+                    Loop::ForIn => "for-in loop variable declaration may not have an initializer",
+                    Loop::ForOf => "for-of loop variable declaration may not have an initializer",
+                };
+                let stage = match kind == Loop::ForIn && is_lexical {
                     true => Stage::Parser,
                     false => Stage::Semantic,
                 };
                 all.push(error(
                     0,
                     Span::new(head.start, head.loc.end),
-                    &message,
+                    message,
                     stage,
                 ));
             }
         }
         if only.ty.is_some() {
-            let code = if word == "in" { 2404 } else { 2483 };
-            let message = format!(
-                "The left-hand side of a 'for...{word}' statement cannot use a type annotation."
-            );
+            let (code, message) = match kind {
+                Loop::ForIn => (
+                    2404,
+                    "The left-hand side of a 'for...in' statement cannot use a type annotation.",
+                ),
+                Loop::ForOf => (
+                    2483,
+                    "The left-hand side of a 'for...of' statement cannot use a type annotation.",
+                ),
+            };
             let help = "This iterator's type will be inferred from the iterable. You can safely remove the type annotation.";
             let found = error(
                 code,
                 Span::new(name.pos, name.end),
-                &message,
+                message,
                 Stage::Semantic,
             );
             all.push(found.help(Cow::Borrowed(help)));

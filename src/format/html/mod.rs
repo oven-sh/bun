@@ -532,7 +532,7 @@ pub fn format_with(
             return Err(FormatError::SyntaxError);
         }
         let from = out.len() - if has_bom { BOM.len() } else { 0 };
-        write_with_line_ending(&text, options.line_ending.resolve(original).as_bytes(), out);
+        write_with_line_ending(&text, options.line_ending.resolve(original), out);
         // `options.cursor_offset` is relative to `original`.
         return Ok(crate::cursor::cursor_in_formatted_text(
             original,

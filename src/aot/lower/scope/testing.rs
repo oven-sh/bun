@@ -7,7 +7,7 @@ use bun_sema::program::{FileId, Files};
 use super::lexical_owners::compute_lexical_owners;
 use super::walk::{ScopeWalk, walk_file};
 use super::{ScopeAnalysis, ScopeInput, analyze_scopes};
-use crate::builtins::{ImportTargets, ResolveInput, SourceDialect, resolve_file};
+use crate::builtins::{ImportTargets, LanguageMembers, ResolveInput, SourceDialect, resolve_file};
 use crate::compile::testing::{
     with_lowering_inputs, with_lowering_inputs_of_entry_that_runs_again,
     with_lowering_inputs_of_test_run,
@@ -64,7 +64,7 @@ fn test_scope_input<R>(
             modules: inputs.modules,
             builtins: file_inputs.expect("the entry point is lowered").builtins,
             fields_under_signed_members: &[],
-            holds_registry: &|_| false,
+            find_registries: None,
             max_captures: max_captures(),
             names_lie_on_object_prototype: inputs.names_lie_on_object_prototype(),
         })
@@ -90,8 +90,7 @@ pub(in crate::lower) fn with_runtime_dialect_input<R>(
             dialect: SourceDialect::Runtime,
             replaced: &[],
             runs_tests: false,
-            holds_language: false,
-            is_text_asked: true,
+            language_members: LanguageMembers::AskedOfText,
         });
         test(&ScopeInput {
             file,
@@ -101,7 +100,7 @@ pub(in crate::lower) fn with_runtime_dialect_input<R>(
             modules: inputs.modules,
             builtins: &builtins,
             fields_under_signed_members: &[],
-            holds_registry: &|_| false,
+            find_registries: None,
             max_captures: max_captures(),
             names_lie_on_object_prototype: false,
         })

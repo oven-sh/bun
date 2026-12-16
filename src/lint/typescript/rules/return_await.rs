@@ -72,7 +72,7 @@ fn resources_of<'a>(file: &'a File<'a>) -> Resources<'a> {
 
 /// True if a `using` declaration before `node` is in scope, looking no further than the function. tsgolint doesn't
 /// treat a class static block as a function.
-fn affects_explicit_resource_management<'a>(node: Expr<'a>, resources: &Resources<'a>, is_oxlint: bool) -> bool {
+fn affects_explicit_resource_management<'a>(node: Expr<'a>, resources: &Resources<'a>, tool: Tool) -> bool {
     if resources.is_empty() {
         return false;
     }
@@ -89,7 +89,7 @@ fn affects_explicit_resource_management<'a>(node: Expr<'a>, resources: &Resource
             return true;
         }
         if let Node::Func(func) = ancestor
-            && !(is_oxlint && func.kind() == FnKind::StaticBlock)
+            && !(tool == Tool::Oxlint && func.kind() == FnKind::StaticBlock)
         {
             return false;
         }
@@ -99,12 +99,12 @@ fn affects_explicit_resource_management<'a>(node: Expr<'a>, resources: &Resource
 
 /// True if `node` is in a `try` statement of its function where an exception affects the control flow: in a `try`
 /// block, or in a `catch` block followed by a `finally`.
-fn affects_explicit_error_handling(node: Expr<'_>, is_oxlint: bool) -> bool {
+fn affects_explicit_error_handling(node: Expr<'_>, tool: Tool) -> bool {
     let mut child = Node::Expr(node);
     for ancestor in child.ancestors() {
         match ancestor {
             // tsgolint stops at `ast.IsFunctionLike`, which doesn't include a class static block.
-            Node::Func(func) if !(is_oxlint && func.kind() == FnKind::StaticBlock) => return false,
+            Node::Func(func) if !(tool == Tool::Oxlint && func.kind() == FnKind::StaticBlock) => return false,
             Node::Stmt(statement) => {
                 if let StmtKind::Try {
                     block,
@@ -149,7 +149,7 @@ fn remove_await<'a>(fixer: Fixer<'a>, node: Expr<'a>) -> Vec<Fix> {
 fn insert_await<'a>(fixer: Fixer<'a>, node: Expr<'a>) -> Vec<Fix> {
     // tsgolint uses typescript-go's precedences, where `f<T>` is a member expression.
     let is_instantiation =
-        node.file().language().is_oxlint && matches!(node.kind(), ExprKind::Instantiation { .. });
+        node.file().language().is_oxlint() && matches!(node.kind(), ExprKind::Instantiation { .. });
     match is_instantiation || is_higher_precedence_than_await(node) {
         true => vec![fixer.insert_before(node, "await ")],
         false => vec![fixer.insert_before(node, "await ("), fixer.insert_after(node, ")")],
@@ -193,10 +193,10 @@ impl ReturnAwait {
         // It's a thenable.
         let affects_error_handling = *affects_error_handling.get_or_insert_with(|| {
             let file = cx.file();
-            let is_oxlint = file.language().is_oxlint;
+            let tool = file.language().tool();
             let resources = cx.state.get_or_insert_with(|| resources_of(file));
-            affects_explicit_error_handling(returned, is_oxlint)
-                || affects_explicit_resource_management(returned, resources, is_oxlint)
+            affects_explicit_error_handling(returned, tool)
+                || affects_explicit_resource_management(returned, resources, tool)
         });
         let (should_await_in_current_context, fix_or_suggest) = match affects_error_handling {
             true => (self.error_handling_context, FixOrSuggest::Suggest),
@@ -205,7 +205,7 @@ impl ReturnAwait {
         match should_await_in_current_context {
             WhetherToAwait::Await if !is_await => {
                 // tsgolint also adds the `await` in a class static block, where it's a syntax error.
-                let is_in_class_static_block = cx.language().is_oxlint
+                let is_in_class_static_block = cx.language().is_oxlint()
                     && Node::Expr(node).enclosing_function().is_some_and(|func| func.kind() == FnKind::StaticBlock);
                 let fix_or_suggest = match is_in_class_static_block {
                     true => FixOrSuggest::None,
@@ -284,7 +284,7 @@ impl Rule for ReturnAwait {
         let StmtKind::Return(Some(argument)) = statement.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let mut functions = Node::Stmt(statement).ancestors().filter_map(Node::as_func);
         if functions
             .find(|func| func.kind() != FnKind::StaticBlock)

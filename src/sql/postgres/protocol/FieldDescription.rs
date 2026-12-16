@@ -19,13 +19,11 @@ impl FieldDescription {
         types::Tag::from_oid(self.type_oid)
     }
 
-    pub(crate) fn decode_internal<Container: super::new_reader::ReaderContext>(
-        reader: &mut NewReader<Container>,
-    ) -> Result<Self, AnyPostgresError> {
+    pub(crate) fn decode_internal(reader: &NewReader<'_>) -> Result<Self, AnyPostgresError> {
         let name = reader.read_z()?;
 
         // Field name (null-terminated string)
-        let field_name = ColumnIdentifier::init(name).map_err(|_| AnyPostgresError::OutOfMemory)?;
+        let field_name = ColumnIdentifier::init(name.into());
         // Table OID (4 bytes)
         // If the field can be identified as a column of a specific table, the object ID of the table; otherwise zero.
         let table_oid = reader.int4()?;
@@ -40,7 +38,7 @@ impl FieldDescription {
 
         // Data type size (2 bytes) The data type size (see pg_type.typlen). Note that negative values denote variable-width types.
         // Type modifier (4 bytes) The type modifier (see pg_attribute.atttypmod). The meaning of the modifier is type-specific.
-        reader.skip(6)?;
+        reader.skip(6);
 
         // Format code (2 bytes)
         // The format code being used for the field. Currently will be zero (text) or one (binary). In a RowDescription returned from the statement variant of Describe, the format code is not yet known and will always be zero.

@@ -1,4 +1,5 @@
 import * as b from "../../../codegen/bindgen-lib.ts";
+import { SocketAddress } from "../../socket/SocketAddress.bind.ts";
 
 const js = { capability: "js", throws: true } as const;
 const objectIfOpen = { returns: b.any.returning("object", "undefined"), ...js } as const;
@@ -10,20 +11,26 @@ const writesState = { writes: ["TypedArrayElements", "ExternalState"] } as const
 /** `internalBinding("quic").Endpoint` of Node. */
 export const QuicEndpoint = b.class({
   rustPath: "crate::node::quic::QuicEndpoint",
+  thisValue: "this_value",
   construct: { passStructure: true, args: { options: b.any }, capability: "js", throws: true, length: 0 },
   proto: {
     address,
     closeGracefully: { capability: "js", passThis: true },
-    connect: { ...objectIfOpen, args: { address: b.any, options: b.any, sessionTicket: b.any }, passThis: true },
+    connect: {
+      ...objectIfOpen,
+      args: { address: SocketAddress, options: b.any, sessionTicket: b.any },
+      passThis: true,
+    },
     listen: { ...js, args: { options: b.any }, passThis: true },
     markBusy: { args: { busy: b.bool.loose }, ...writesState },
     releaseSocket: { capability: "js" },
-    setSNIContexts: { ...js, args: { entries: b.any, replace: b.any } },
+    setSNIContexts: { ...js, args: { entries: b.any, replace: b.bool } },
   },
 });
 
 export const QuicSession = b.class({
   rustPath: "crate::node::quic::QuicSession",
+  thisValue: "this_value",
   proto: {
     applicationOptions: { returns: b.any.returning("object"), ...js },
     destroy: { ...js, args: { options: b.any } },
@@ -43,6 +50,7 @@ export const QuicSession = b.class({
 
 export const QuicStream = b.class({
   rustPath: "crate::node::quic::QuicStream",
+  thisValue: "this_value",
   proto: {
     abortForDestroy: { args: { stopSendingCode: b.any, resetCode: b.any }, capability: "js" },
     attachSource: { ...js, args: { source: b.any } },
@@ -50,9 +58,9 @@ export const QuicStream = b.class({
     endWrite: { capability: "js" },
     getPriority: { returns: b.u32 },
     getReader: { returns: b.self, passThis: true },
-    initStreamingSource: writesState,
+    initStreamingSource: { capability: "heap", throws: true, ...writesState },
     pull: { ...js, args: { callback: b.any } },
-    resetStream: { args: { code: b.any }, capability: "js" },
+    resetStream: { args: { code: b.any }, returns: b.bool, capability: "js" },
     sendHeaders: { ...js, args: { kind: b.any, headers: b.any, flags: b.any }, returns: b.any.returning("boolean") },
     setPriority: { ...js, args: { priority: b.any } },
     setWakeup: { args: { callback: b.any }, capability: "js" },

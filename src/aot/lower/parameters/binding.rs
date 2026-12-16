@@ -3,6 +3,7 @@ use bun_sema::bind::{
 };
 use bun_sema::hir::{self, FnId, FnKind, ParamId, PatId, PatKind};
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use crate::ir::generated::FunctionFlags;
@@ -72,7 +73,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let end = copies.partition_point(|copy| copy.function <= source);
         for copy in &copies[start..end] {
             let name = bound.symbol(copy.variable).name;
-            let value = self.get_binding(Binding::Symbol(copy.parameter), name);
+            let copied = match copy.parameter.some() {
+                Some(parameter) => Binding::Symbol(parameter),
+                None => Binding::Arguments(unit),
+            };
+            let value = self.get_binding(copied, name);
             scope::initialize_binding(self, Binding::Symbol(copy.variable), name, value);
         }
         self.instantiate_functions(top);
@@ -101,7 +106,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 (Some(local), _) => self.builder.read_variable(local.variable),
                 (None, Some(placement)) => match placement.storage {
                     Storage::Field { scope, .. } => self.get_environment(scope),
-                    Storage::Local | Storage::Variable(_) => continue,
+                    Storage::Local | Storage::Variable(_) | Storage::Instance { .. } => continue,
                 },
                 (None, None) => continue,
             };
@@ -134,7 +139,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let is_initialized = local.dead_zone != DeadZone::Uninitialized;
                 is_initialized.then(|| self.builder.read_variable(local.variable))
             }
-            Storage::Local | Storage::Variable(_) => None,
+            Storage::Local | Storage::Variable(_) | Storage::Instance { .. } => None,
         }
     }
 }
@@ -166,7 +171,7 @@ pub(in crate::lower) fn parameter_symbols(
             }
         }
     }
-    symbols.sort_unstable();
+    symbols.sort_numbers();
     symbols
 }
 

@@ -73,7 +73,9 @@ pub(in crate::lower) fn find_declaration_called_by_name(
         return None;
     };
     let declared = hir[function];
-    if declared.kind != FnKind::Decl || !declared.is_strict || matches!(declared.body, FnBody::None)
+    if declared.kind != FnKind::Decl
+        || !declared.is_strict()
+        || matches!(declared.body, FnBody::None)
     {
         return None;
     }

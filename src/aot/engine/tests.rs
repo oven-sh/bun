@@ -49,6 +49,7 @@ fn request_for(options: &AotOptions, thread_count: NonZeroUsize) -> EngineReques
         identity: IDENTITY,
         image_form: None,
         thread_count,
+        lists_inlined_strings: false,
     }
 }
 
@@ -68,7 +69,9 @@ fn expected_record(change: impl FnOnce(&mut CompileOptions)) -> CompileOptions {
     let mut record = CompileOptions {
         executable_identity: IDENTITY.0,
         thread_count: 7,
-        excluded_code: ExcludedCode::CODE_OUTSIDE_IMAGE | ExcludedCode::LIBRARY_TEXT,
+        excluded_code: ExcludedCode::CODE_OUTSIDE_IMAGE
+            | ExcludedCode::LIBRARY_TEXT
+            | ExcludedCode::UNLISTED_GLOBALS,
         ..zeroed()
     };
     record.target.reference_width = ReferenceWidth::Narrow;
@@ -136,7 +139,10 @@ fn options_fill_record() {
     );
     assert_eq!(
         filled_record(|options| options.omits_builtin_modules = true),
-        expected_record(|record| record.excluded_code = ExcludedCode::CODE_OUTSIDE_IMAGE)
+        expected_record(|record| {
+            record.excluded_code =
+                ExcludedCode::CODE_OUTSIDE_IMAGE | ExcludedCode::UNLISTED_GLOBALS;
+        })
     );
     assert_eq!(
         filled_record(|options| {
@@ -159,7 +165,9 @@ fn options_fill_record() {
     );
     assert_eq!(
         filled_record(|options| options.loads_code_from_disk = true),
-        expected_record(|record| record.excluded_code = ExcludedCode::LIBRARY_TEXT)
+        expected_record(|record| {
+            record.excluded_code = ExcludedCode::LIBRARY_TEXT | ExcludedCode::UNLISTED_GLOBALS;
+        })
     );
     assert_eq!(
         filled_record(|options| options.embeds_function_source = false),
@@ -176,6 +184,10 @@ fn options_fill_record() {
     assert_eq!(
         filled_record(|options| options.runs_in_several_realms = true),
         expected_record(|record| record.output = OutputOptions::RUNS_IN_SEVERAL_REALMS)
+    );
+    assert_eq!(
+        filled_record(|options| options.records_order = true),
+        expected_record(|record| record.output = OutputOptions::RECORDS_ORDER)
     );
 }
 
@@ -324,6 +336,16 @@ fn thread_count_saturates() {
 #[test]
 fn default_options_ask_for_no_report() {
     assert_eq!(reports_of(&AotOptions::default()), ReportSet::default());
+}
+
+#[test]
+fn metafile_lists_inlined_strings() {
+    let options = AotOptions::default();
+    let mut request = request_for(&options, NonZeroUsize::MIN);
+    request.lists_inlined_strings = true;
+    let mut record = default_record();
+    fill_record(&mut record, &request);
+    assert_eq!(record.reports, ReportSet::INLINED_STRINGS);
 }
 
 #[test]
@@ -486,22 +508,15 @@ fn callbacks_return_function_source() {
         None,
         Some(ModuleSource::new(b"/p/b.js", TEXT)),
     ]);
-    let mut owner = ProgramOwner {
-        program: None,
-        frees_on_pool_thread: false,
-        texts: &texts,
-    };
-    let owner = (&raw mut owner).cast::<c_void>();
-    // SAFETY: `owner` is a `ProgramOwner` that outlives the calls, and nothing changes its `texts`.
-    let sizes = [0, 1, 2, 3].map(|module| unsafe { function_source_size(owner, module) });
+    let sizes = [0, 1, 2, 3].map(|module| function_source_size(&texts, module));
     assert_eq!(sizes, [TEXT.len(), 0, 0, 0]);
     let mut destination = [0u8; TEXT.len()];
     for module in [1, 2, 3] {
-        // SAFETY: as above, and the function source of the module is empty.
-        unsafe { copy_function_source(owner, module, destination.as_mut_ptr()) };
+        // SAFETY: the function source of the module is empty.
+        unsafe { copy_function_source(&texts, module, destination.as_mut_ptr()) };
         assert_eq!(destination, [0; TEXT.len()]);
     }
-    // SAFETY: as above, and `destination` has room for the size that was returned.
-    unsafe { copy_function_source(owner, 0, destination.as_mut_ptr()) };
+    // SAFETY: `destination` has room for the size that was returned.
+    unsafe { copy_function_source(&texts, 0, destination.as_mut_ptr()) };
     assert_eq!(destination, TEXT);
 }

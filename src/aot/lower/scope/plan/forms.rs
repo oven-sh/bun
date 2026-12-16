@@ -5,7 +5,7 @@ use bun_sema::util::SharedSort;
 use super::{Context, NormalizedUses};
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
-use crate::lower::scope::analysis::{ArgumentsObjects, sort_unique};
+use crate::lower::scope::analysis::{ArgumentsObjects, shared_sort_unique, sort_unique};
 use crate::lower::scope::lexical_owners::find_container_binding;
 use crate::lower::scope::walk::EvalUse;
 use crate::lower::scope::{ArgumentsObject, BindingForm, BindingRef, ScopeSlot, WalkedFunctionId};
@@ -93,7 +93,10 @@ pub(super) fn normalize_uses(
     let mut is_in_order = true;
     for &(user, used) in &walk.uses {
         let is_kept = match used {
-            BindingRef::Symbol(symbol) => matches!(forms[symbol.idx()], BindingForm::Stored),
+            BindingRef::Symbol(symbol) => {
+                matches!(forms[symbol.idx()], BindingForm::Stored)
+                    && context.find_instance_field(symbol).is_none()
+            }
             BindingRef::Slot(_, ScopeSlot::CommonJs(_)) => !has_mapped_wrapper_parameters,
             BindingRef::Slot(..) => true,
         };
@@ -146,7 +149,7 @@ pub(super) fn normalize_uses(
                 && context.is_module_level_scope[context.declaring_scope(symbol).idx()]
         };
         let (variables, others): (Vec<SymbolId>, Vec<SymbolId>) = bound
-            .ids(eval.file_symbols)
+            .ids(eval.names_of_file())
             .partition(is_variable_of_module);
         let mut is_body_met = vec![false; walk.functions.len()];
         let mut uses_of_names: Vec<(WalkedFunctionId, BindingRef)> = Vec::new();
@@ -169,7 +172,7 @@ pub(super) fn normalize_uses(
                 });
             }
         }
-        sort_unique(&mut eval_uses_of_names);
+        shared_sort_unique(&mut eval_uses_of_names);
         eval_uses = merge_unique(&eval_uses, &eval_uses_of_names);
         if is_in_order {
             sort_unique(&mut uses_of_names);
@@ -303,6 +306,9 @@ fn normalize_binding(
             BindingForm::ContainerMember { container } => {
                 symbol = find_container_binding(bound, top_scope(context, user), container);
             }
+            BindingForm::Import if context.is_read_through_instance(symbol) => {
+                return Some(context.instance_slot());
+            }
             BindingForm::NotAValue | BindingForm::Import => return None,
             BindingForm::Callee { function } => {
                 let walked = walk.function_of_fn[function.idx()]?;
@@ -315,6 +321,9 @@ fn normalize_binding(
             BindingForm::MappedArgument { unit, .. } => {
                 let scope = bound.top_scope(context.input.hir, unit);
                 return Some(BindingRef::Slot(scope, ScopeSlot::Arguments));
+            }
+            BindingForm::Stored if context.find_instance_field(symbol).is_some() => {
+                return Some(context.instance_slot());
             }
             BindingForm::Stored => return Some(BindingRef::Symbol(symbol)),
         }

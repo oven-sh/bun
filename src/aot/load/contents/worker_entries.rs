@@ -10,28 +10,30 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, Decl, Parent, SymbolId};
 use bun_sema::fold::{Constant, FoldedValue, ends_in_name_with_extension};
 use bun_sema::hir::{
-    BinOp, CallId, ExportSpecId, ExprId, ExprKind, File, MemberKey, NodeData, PatId, PatKind,
-    PropKey, PropKind, StmtId, StmtKind, UnOp,
+    BinOp, CallId, ClassId, ExportSpecId, ExprId, ExprKind, File, MemberKey, NodeData, PatId,
+    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use bun_sema::import_sites::{
-    ENCODERS, Encoder, ImportSiteKind, ImportSpecifier, ResolvedForm, is_exported,
+    ENCODERS, Encoder, ImportSiteKind, ImportSpecifier, ResolvedForm, find_heritage_constructed,
+    find_heritage_of_super_call, find_values_of_parameter, is_exported,
 };
 use bun_sema::program::HostModuleId;
 use bun_sema::resolve::{
     CodeResolution, ComputedCandidate, ComputedResolution, ExternalKind, FinishedFile,
     SiteResolution,
 };
-use bun_sema::util::SharedSort;
+use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::to_native;
 
-use super::NodeWorkerOutOfSight;
 use super::entry_points::is_relative_path;
 use super::load_names::{is_made_of_texts, is_part_of_longer_text, is_written_as_value};
 use super::scan::ContentsScan;
+use super::{NodeWorkerOutOfSight, WorkerConstructorUse};
 use crate::builtins::table::{self, BuiltinFlags, Origin};
 use crate::builtins::{BuiltinId, BuiltinName, Intrinsic, Resolved, RuntimeModule};
 use crate::load::is_in_node_modules;
-use crate::load::module_paths::{read_path_above_root, with_separators_of_host};
+use crate::load::module_paths::read_path_above_root;
+use crate::load::plugin_modules::is_module_of_plugin;
 use crate::module_keys::is_name_of_text;
 use crate::options::PathOptions;
 
@@ -39,9 +41,19 @@ use crate::options::PathOptions;
 pub(crate) enum WorkerNameForm {
     AsWritten,
     FromOwnFolder,
+    WithoutExtension,
     OwnFile,
     Resolved(ResolvedForm),
     EmbeddedFile(u32),
+}
+
+#[derive(Copy, Clone)]
+enum NameWrittenElsewhere {
+    AsWritten(Atom),
+    FromOwnFolder(Atom),
+    WithoutExtension(Atom),
+    Resolved(Atom, ResolvedForm),
+    OwnFile,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -51,13 +63,13 @@ pub(crate) struct WorkerStart {
     pub name: ImportSpecifier,
     pub form: WorkerNameForm,
     pub place: PlaceOfName,
-    pub is_on_trust: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum PlaceOfName {
-    Constructor,
+    Constructor { is_on_trust: bool },
     Preload,
+    ForkedProcess,
     Elsewhere,
 }
 
@@ -68,6 +80,8 @@ struct WorkerBuiltins {
     own_url: Option<BuiltinId>,
     name_of_own_url: Option<BuiltinName>,
     threads: Option<RuntimeModule>,
+    child_processes: Option<RuntimeModule>,
+    cluster: Option<RuntimeModule>,
     encoders: [(Option<BuiltinId>, Encoder); 2],
     blob_constructor: Option<BuiltinId>,
     object_url_maker: Option<BuiltinId>,
@@ -99,6 +113,8 @@ fn worker_builtins() -> &'static WorkerBuiltins {
             own_url: own_url.map(table::canonical_id),
             name_of_own_url,
             threads: table::module_by_specifier(b"node:worker_threads"),
+            child_processes: table::module_by_specifier(b"node:child_process"),
+            cluster: table::module_by_specifier(b"node:cluster"),
             encoders: ENCODERS.map(|(name, encode)| (find_global(name), encode)),
             blob_constructor: find_global(b"Blob"),
             object_url_maker: object_url_maker.map(table::canonical_id),
@@ -190,6 +206,7 @@ fn begins_with_scheme(text: &[u8]) -> bool {
     text[0].is_ascii_alphabetic() && text[..end].iter().all(is_of_scheme)
 }
 
+/// Returns the path that a relative URL names. The run time drops the query and the fragment.
 fn decode_relative_url(url: &[u8]) -> Option<Vec<u8>> {
     let end = strings::index_of_any(url, b"?#").unwrap_or(url.len());
     let mut rest = &url[..end];
@@ -226,6 +243,13 @@ fn is_plain_relative_path(text: &[u8]) -> bool {
         && !begins_with_scheme(text)
 }
 
+fn may_be_path_without_extension(text: &[u8]) -> bool {
+    strings::contains_char(text, b'/')
+        && !text.ends_with(b"/")
+        && !text.iter().any(u8::is_ascii_whitespace)
+        && is_plain_relative_path(text)
+}
+
 pub(super) fn is_url_with_code(text: &[u8]) -> bool {
     let Some(written) = text.strip_prefix(b"data:") else {
         return false;
@@ -246,31 +270,166 @@ pub(super) fn is_url_with_code(text: &[u8]) -> bool {
 impl ContentsScan<'_, '_> {
     pub(super) fn look_at_construction(&mut self, expression: ExprId) {
         let &FinishedFile { hir, bound, .. } = self.request;
-        let ExprKind::New(call) = hir[expression].kind else {
-            return;
+        let (call, callee) = match hir[expression].kind {
+            ExprKind::New(call) => (call, hir[call].callee),
+            ExprKind::Call(call) => match find_heritage_of_super_call(hir, bound, expression) {
+                Some(heritage) => (call, heritage),
+                None => return,
+            },
+            _ => return,
         };
         if bound.parent_of_expr(expression) == Parent::None {
             return;
         }
-        match self.find_constructor_called(call) {
-            Some(Constructor::Worker) => self.add_start_of_worker(expression, call),
+        match self.find_constructor(callee) {
+            Some(Constructor::Worker) => self.add_start_of_worker(expression, call, callee),
             Some(Constructor::Url) if !self.is_worker_argument(expression) => {
                 if let Some((name_node, name)) = self.find_file_named_by_own_url(call) {
-                    let name = ImportSpecifier::Constant(name);
-                    let form = WorkerNameForm::FromOwnFolder;
-                    self.add_name_written_elsewhere(expression, name_node, name, form);
+                    let name = NameWrittenElsewhere::FromOwnFolder(name);
+                    self.add_name_written_elsewhere(expression, name_node, name);
                 }
             }
             Some(Constructor::Url) | None => {}
         }
     }
 
+    pub(super) fn may_have_module_that_forks(&self) -> bool {
+        let builtins = worker_builtins();
+        let modules = [builtins.child_processes, builtins.cluster];
+        let mut sites = 0..self.request.resolutions.len();
+        sites.any(|site| {
+            let mut modules = modules.into_iter().flatten();
+            modules.any(|module| self.loads_module(Some(site), module))
+        })
+    }
+
+    pub(super) fn look_at_fork(&mut self, expression: ExprId, call: CallId) {
+        let &FinishedFile {
+            hir, bound, atoms, ..
+        } = self.request;
+        let Some(argument) = hir.ids(hir[call].args).next() else {
+            return;
+        };
+        if bound.parent_of_expr(expression) == Parent::None {
+            return;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        let is_export = |module: Option<RuntimeModule>, names: &[&[u8]]| {
+            let export = module.and_then(|module| self.find_export_named(callee, module));
+            export.is_some_and(|export| names.contains(&atoms.bytes(export)))
+        };
+        let builtins = worker_builtins();
+        if is_export(builtins.child_processes, &[b"fork"]) {
+            let mut others = hir.ids(hir[call].args).skip(1);
+            let directory = others.find_map(|it| self.find_setting(it, b"cwd"));
+            self.add_file_forked(expression, argument, directory);
+        } else if is_export(builtins.cluster, &[b"setupPrimary", b"setupMaster"])
+            && let Some(file) = self.find_setting(argument, b"exec")
+        {
+            let directory = self.find_setting(argument, b"cwd");
+            self.add_file_forked(expression, file, directory);
+        }
+    }
+
+    fn find_setting(&self, settings: ExprId, name: &[u8]) -> Option<ExprId> {
+        let &FinishedFile { hir, atoms, .. } = self.request;
+        let ExprKind::Object(settings) = hir[self.find_value_under_name(settings)].kind else {
+            return None;
+        };
+        let mut settings = settings.iter().map(|setting| hir[setting]);
+        let found = settings.rfind(|setting| {
+            matches!(setting.key, PropKey::Name(key) if atoms.bytes(key) == name)
+                && matches!(setting.kind, PropKind::Init | PropKind::Shorthand)
+        });
+        found.map(|setting| setting.value)
+    }
+
+    /// Where a child that starts in `directory` finds the file that it names `name`.
+    fn find_file_below(&self, directory: ExprId, name: Atom) -> Option<(Atom, WorkerNameForm)> {
+        let atoms = self.request.atoms;
+        let (directory, form) =
+            self.find_file_named_by_value(self.find_value_under_name(directory))?;
+        let (directory, name) = (atoms.bytes(directory), atoms.bytes(name));
+        let is_rooted = |path: &[u8]| path.starts_with(b"/") || begins_with_scheme(path);
+        if !matches!(
+            form,
+            WorkerNameForm::AsWritten | WorkerNameForm::FromOwnFolder
+        ) || directory.is_empty()
+            || is_rooted(name)
+        {
+            return None;
+        }
+        let start: &[u8] = match is_relative_path(directory) || is_rooted(directory) {
+            true => b"",
+            false => b"./",
+        };
+        Some((atoms.intern(&[start, directory, b"/", name].concat()), form))
+    }
+
+    fn add_file_forked(&mut self, fork: ExprId, argument: ExprId, directory: Option<ExprId>) {
+        let &FinishedFile {
+            hir,
+            bound,
+            analysis,
+            ..
+        } = self.request;
+        let mut files = vec![self.find_file_forked(argument, directory)];
+        if matches!(files[0].1, ImportSpecifier::Unknown) && files[0].2 == WorkerNameForm::AsWritten
+        {
+            let argument = hir.skip_type_assertions(argument);
+            let passed = find_values_of_parameter(hir, bound, &analysis.decisions, argument);
+            let passed = passed.into_iter().flatten();
+            files.extend(passed.map(|value| self.find_file_forked(value, directory)));
+        }
+        for (name_node, name, form) in files {
+            self.found.worker_starts.push(WorkerStart {
+                at: fork,
+                name_node,
+                name,
+                form,
+                place: PlaceOfName::ForkedProcess,
+            });
+        }
+    }
+
+    fn find_file_forked(
+        &self,
+        argument: ExprId,
+        directory: Option<ExprId>,
+    ) -> (ExprId, ImportSpecifier, WorkerNameForm) {
+        let hir = self.request.hir;
+        let is_unknown = |found: &(ImportSpecifier, WorkerNameForm)| {
+            *found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+        };
+        let mut name_node = argument;
+        let mut found = self.find_name_given_to_worker(argument);
+        if is_unknown(&found)
+            && let ExprKind::Call(call) = hir[self.find_value_under_name(argument)].kind
+            && self.spells_same_file(call)
+            && let Some(url) = hir.ids(hir[call].args).next()
+        {
+            name_node = url;
+            found = self.find_name_given_to_worker(self.find_value_under_name(url));
+        }
+        if is_unknown(&found)
+            && let Some((path, form)) =
+                self.find_file_named_by_value(self.find_value_under_name(argument))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        if let (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten) = found
+            && let Some((path, form)) = directory.and_then(|it| self.find_file_below(it, name))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        (name_node, found.0, found.1)
+    }
+
     fn add_name_written_elsewhere(
         &mut self,
         at: ExprId,
         name_node: ExprId,
-        name: ImportSpecifier,
-        form: WorkerNameForm,
+        written: NameWrittenElsewhere,
     ) {
         let request = self.request;
         if is_in_node_modules(request.path)
@@ -281,13 +440,30 @@ impl ContentsScan<'_, '_> {
         {
             return;
         }
+        let (name, form) = match written {
+            NameWrittenElsewhere::AsWritten(name) => {
+                (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten)
+            }
+            NameWrittenElsewhere::FromOwnFolder(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::FromOwnFolder,
+            ),
+            NameWrittenElsewhere::WithoutExtension(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::WithoutExtension,
+            ),
+            NameWrittenElsewhere::Resolved(name, form) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::Resolved(form),
+            ),
+            NameWrittenElsewhere::OwnFile => (ImportSpecifier::Unknown, WorkerNameForm::OwnFile),
+        };
         self.found.worker_starts.push(WorkerStart {
             at,
             name_node,
             name,
             form,
             place: PlaceOfName::Elsewhere,
-            is_on_trust: false,
         });
     }
 
@@ -296,8 +472,8 @@ impl ContentsScan<'_, '_> {
         let decisions = &request.analysis.decisions;
         for &(path, name) in decisions.paths_written_from_own_directory() {
             if !is_part_of_longer_text(request, path) {
-                let name = ImportSpecifier::Constant(name);
-                self.add_name_written_elsewhere(path, path, name, WorkerNameForm::FromOwnFolder);
+                let name = NameWrittenElsewhere::FromOwnFolder(name);
+                self.add_name_written_elsewhere(path, path, name);
             }
         }
     }
@@ -321,21 +497,33 @@ impl ContentsScan<'_, '_> {
             return;
         };
         if hir[written].args.len() == 1 && is_relative_path(atoms.bytes(name)) {
-            let form = WorkerNameForm::Resolved(form);
-            self.add_name_written_elsewhere(call, site.specifier_node, site.specifier, form);
+            let name = NameWrittenElsewhere::Resolved(name, form);
+            self.add_name_written_elsewhere(call, site.specifier_node, name);
         }
     }
 
     pub(super) fn look_at_relative_path(&mut self, expression: ExprId, text: Atom) {
         let request = self.request;
         let bytes = request.atoms.bytes(text);
-        if is_relative_path(bytes)
-            && ends_in_name_with_extension(bytes)
+        let written = match is_relative_path(bytes) && ends_in_name_with_extension(bytes) {
+            true => Some(NameWrittenElsewhere::AsWritten(text)),
+            false => may_be_path_without_extension(bytes)
+                .then_some(NameWrittenElsewhere::WithoutExtension(text)),
+        };
+        if let Some(written) = written
+            && !is_module_of_plugin(request.path)
             && is_made_of_texts(request, expression)
             && !is_part_of_longer_text(request, expression)
         {
-            let (name, form) = (ImportSpecifier::Constant(text), WorkerNameForm::AsWritten);
-            self.add_name_written_elsewhere(expression, expression, name, form);
+            self.add_name_written_elsewhere(expression, expression, written);
+        }
+    }
+
+    pub(super) fn look_at_folder_of_template(&mut self, begins_with: Atom) {
+        let text = self.request.atoms.bytes(begins_with);
+        let folders = &mut self.found.folders_of_templates;
+        if is_relative_path(text) && text.ends_with(b"/") && !folders.contains(&begins_with) {
+            folders.push(begins_with);
         }
     }
 
@@ -412,10 +600,7 @@ impl ContentsScan<'_, '_> {
         let holder = holder.filter(|&name| self.is_stable_unexported_name(name));
         match holder.map(|name| bound.initialized_binding(name)) {
             Some(Binding::Symbol(symbol)) => self.holders_of_own_file.push(symbol),
-            _ => {
-                let (name, form) = (ImportSpecifier::Unknown, WorkerNameForm::OwnFile);
-                self.add_name_written_elsewhere(value, held, name, form);
-            }
+            _ => self.add_name_written_elsewhere(value, held, NameWrittenElsewhere::OwnFile),
         }
     }
 
@@ -555,8 +740,11 @@ impl ContentsScan<'_, '_> {
         if self.request.bound.parent_of_expr(expression) == Parent::None {
             return;
         }
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on |= !self.is_constructed_or_only_tested(expression);
+        let seen = match self.is_constructed_or_only_tested(expression) {
+            true => WorkerConstructorUse::Named,
+            false => WorkerConstructorUse::HandedOn,
+        };
+        self.found.worker_constructor.raise_to(seen);
     }
 
     fn find_node_of_site(&self, kind: ImportSiteKind) -> NodeData {
@@ -571,8 +759,7 @@ impl ContentsScan<'_, '_> {
     }
 
     fn note_node_worker_handed_on(&mut self, at: NodeData) {
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on = true;
+        self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         self.found
             .node_workers_out_of_sight
             .push(NodeWorkerOutOfSight {
@@ -655,8 +842,7 @@ impl ContentsScan<'_, '_> {
             escapes_at = escapes.then_some(bound_at);
         }
         if is_loaded_by_uncertain_name {
-            self.found.names_worker_constructor = true;
-            self.found.hands_worker_constructor_on = true;
+            self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         }
         if let Some(at) = escapes_at {
             return self.note_node_worker_handed_on(at);
@@ -680,7 +866,7 @@ impl ContentsScan<'_, '_> {
             }
             let is_handed_on = match self.is_node_worker(expression) {
                 true => {
-                    self.found.names_worker_constructor = true;
+                    (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
                     !self.is_constructed_or_only_tested(expression)
                 }
                 false => {
@@ -725,7 +911,7 @@ impl ContentsScan<'_, '_> {
             analysis,
             ..
         } = self.request;
-        if !self.found.hands_worker_constructor_on {
+        if !self.found.worker_constructor.is_handed_on() {
             return;
         }
         for expression in (0..hir.exprs.len() as u32).map(ExprId) {
@@ -741,15 +927,48 @@ impl ContentsScan<'_, '_> {
                 && bound.parent_of_expr(expression) != Parent::None
                 && self.find_constructor_called(call).is_none()
             {
-                self.add_start_of_worker(expression, call);
+                self.add_start_of_worker(expression, call, hir[call].callee);
             }
         }
     }
 
     fn find_constructor_called(&self, call: CallId) -> Option<Constructor> {
-        let hir = self.request.hir;
+        self.find_constructor(self.request.hir[call].callee)
+    }
+
+    /// `class A extends Worker {}`: `new A(..)` hands its arguments to `Worker`.
+    fn find_inherited_constructor(&self, mut callee: ExprId) -> ExprId {
+        let &FinishedFile { hir, bound, .. } = self.request;
+        let mut met: FxHashSet<ClassId> = FxHashSet::default();
+        loop {
+            callee = hir.skip_type_assertions(callee);
+            let class = match hir[callee].kind {
+                ExprKind::Class(class) => Some(class),
+                ExprKind::Ident(_) => match self.find_symbol_read(callee) {
+                    Some(symbol) if bound.is_stable_binding(symbol) => {
+                        match bound.binding_initializer(hir, symbol) {
+                            BindingInitializer::Class(class) => Some(class),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            // A ring of classes constructs nothing.
+            match class
+                .filter(|it| met.insert(*it))
+                .and_then(|class| find_heritage_constructed(hir, bound, class))
+            {
+                Some(heritage) => callee = heritage,
+                None => return callee,
+            }
+        }
+    }
+
+    fn find_constructor(&self, callee: ExprId) -> Option<Constructor> {
         let known = worker_builtins();
-        let callee = hir.skip_type_assertions(hir[call].callee);
+        let callee = self.find_inherited_constructor(callee);
         let builtin = self.find_builtin_that_may_be_named(callee);
         match builtin.map(table::canonical_id) {
             Some(id) if Some(id) == known.constructor => Some(Constructor::Worker),
@@ -758,9 +977,9 @@ impl ContentsScan<'_, '_> {
         }
     }
 
-    fn add_start_of_worker(&mut self, construction: ExprId, call: CallId) {
+    fn add_start_of_worker(&mut self, construction: ExprId, call: CallId, callee: ExprId) {
         let hir = self.request.hir;
-        self.found.names_worker_constructor = true;
+        (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
         let mut arguments = hir.ids(hir[call].args);
         let Some(argument) = arguments.next() else {
             return;
@@ -771,7 +990,7 @@ impl ContentsScan<'_, '_> {
         }
         let (name, form) = self.find_name_given_to_worker(argument);
         let is_code_known = self.add_code_given_to_worker(argument, options, &name);
-        let callee = hir.skip_type_assertions(hir[call].callee);
+        let callee = self.find_inherited_constructor(callee);
         let builtin = self.find_builtin_that_may_be_named(callee);
         let is_of_web = builtin.is_some_and(|builtin| {
             Some(table::canonical_id(builtin)) == worker_builtins().constructor
@@ -803,8 +1022,7 @@ impl ContentsScan<'_, '_> {
             name_node: argument,
             name,
             form,
-            place: PlaceOfName::Constructor,
-            is_on_trust,
+            place: PlaceOfName::Constructor { is_on_trust },
         });
     }
 
@@ -838,22 +1056,81 @@ impl ContentsScan<'_, '_> {
 
     fn add_files_preloaded(&mut self, construction: ExprId, preload: ExprId) {
         let hir = self.request.hir;
-        let preload = self.find_value_under_name(preload);
-        let names: Vec<ExprId> = match hir[preload].kind {
-            ExprKind::Array(names) => hir.ids(names).collect(),
-            _ => vec![preload],
-        };
-        for name_node in names {
-            if let Some(text) = self.find_constant_text(name_node) {
+        let mut values = vec![self.find_value_under_name(preload)];
+        let mut looked_at = 0;
+        while let Some(&value) = values.get(looked_at) {
+            looked_at += 1;
+            let held: Vec<ExprId> = match hir[value].kind {
+                ExprKind::Array(held) => hir.ids(held).collect(),
+                ExprKind::Spread(held) => vec![held],
+                ExprKind::Cond { branches, .. } => {
+                    let branches = hir.branches(branches);
+                    vec![branches.yes, branches.no]
+                }
+                _ => Vec::new(),
+            };
+            for held in held {
+                let held = self.find_value_under_name(held);
+                if !values.contains(&held) {
+                    values.push(held);
+                }
+            }
+            if let Some((name, form)) = self.find_file_named_by_value(value) {
                 self.found.worker_starts.push(WorkerStart {
                     at: construction,
-                    name_node,
-                    name: ImportSpecifier::Constant(text),
-                    form: WorkerNameForm::AsWritten,
+                    name_node: value,
+                    name: ImportSpecifier::Constant(name),
+                    form,
                     place: PlaceOfName::Preload,
-                    is_on_trust: false,
                 });
             }
+        }
+    }
+
+    fn find_file_named_by_value(&self, written: ExprId) -> Option<(Atom, WorkerNameForm)> {
+        let &FinishedFile {
+            hir,
+            analysis,
+            atoms,
+            ..
+        } = self.request;
+        if let Some(text) = self.find_constant_text(written) {
+            return Some((text, WorkerNameForm::AsWritten));
+        }
+        let mut paths = analysis.decisions.paths_written_from_own_directory().iter();
+        if let Some(&(_, path)) = paths.find(|it| it.0 == written) {
+            return Some((path, WorkerNameForm::FromOwnFolder));
+        }
+        let url = match (hir[written].kind, hir.member_key(written)) {
+            (ExprKind::Call(call), _) if self.spells_same_file(call) => {
+                hir.ids(hir[call].args).next()?
+            }
+            (_, Some((url, MemberKey::Name(name))))
+                if matches!(atoms.bytes(name), b"href" | b"pathname") =>
+            {
+                url
+            }
+            _ => written,
+        };
+        let url = self.find_value_under_name(url);
+        if let Some(load) = self.find_load_at(url) {
+            let site = &analysis.import_sites[load];
+            return match (site.kind, site.specifier) {
+                (ImportSiteKind::RequireResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Path)))
+                }
+                (ImportSiteKind::ImportMetaResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Url)))
+                }
+                _ => None,
+            };
+        }
+        match hir[url].kind {
+            ExprKind::New(call) if self.find_constructor_called(call) == Some(Constructor::Url) => {
+                let (_, name) = self.find_file_by_url(call)?;
+                Some((name, WorkerNameForm::FromOwnFolder))
+            }
+            _ => None,
         }
     }
 
@@ -896,6 +1173,7 @@ impl ContentsScan<'_, '_> {
             if self.spells_own_file(argument) {
                 return (ImportSpecifier::Unknown, WorkerNameForm::OwnFile);
             }
+            // A Worker of a package may never start, and its file may load by names that open the program.
             if is_in_node_modules(self.request.path) {
                 return (ImportSpecifier::Unknown, WorkerNameForm::AsWritten);
             }
@@ -924,6 +1202,7 @@ impl ContentsScan<'_, '_> {
         }
     }
 
+    /// A function that stores a path of its parameter may get the `import.meta` of another file.
     pub(super) fn look_at_path_stored(&mut self, op: Option<BinOp>, target: ExprId) {
         let &FinishedFile { hir, bound, .. } = self.request;
         let target = hir.skip_type_assertions(target);
@@ -1050,6 +1329,7 @@ impl ContentsScan<'_, '_> {
         analysis.import_site_index(ImportSiteKind::Import(import))
     }
 
+    /// The name of a file whose URL is spelled as the path of that file.
     fn find_file_named_by_own_url(&self, call: CallId) -> Option<(ExprId, Atom)> {
         let (written, name) = self.find_file_by_url(call)?;
         let text = self.find_constant_text(written)?;
@@ -1370,11 +1650,7 @@ fn is_absolute(path: &[u8]) -> bool {
 }
 
 pub(crate) fn with_forward_slashes(mut path: Vec<u8>) -> Vec<u8> {
-    for byte in &mut path {
-        if *byte == b'\\' {
-            *byte = b'/';
-        }
-    }
+    strings::replace_char_in_place(&mut path, b'\\', b'/');
     path
 }
 
@@ -1565,7 +1841,7 @@ pub(crate) fn find_file_named_as_in_executable(
 }
 
 pub(crate) fn source_path_of(path: &[u8]) -> Vec<u8> {
-    with_separators_of_host(to_native(path), cfg!(windows))
+    bun_paths::to_native(to_native(path)).into_owned()
 }
 
 #[cfg(test)]

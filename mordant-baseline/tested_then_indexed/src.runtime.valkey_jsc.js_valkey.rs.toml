@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_indexed:src/runtime/valkey_jsc/js_valkey.rs" = 1

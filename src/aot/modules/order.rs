@@ -4,6 +4,7 @@ mod tests;
 use super::exports::{ExportTables, Resolution};
 use super::interop::{ImportPhase, ModuleKind, RequireResult};
 use super::module_set::ModuleSet;
+use super::quiet_files::{inner_module_runs_its_own_code_alone, runs_its_own_code_alone};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::spelled_files::{
     TextThatSpellsFile, find_texts_that_spell_files, is_every_file_found_by_name,
@@ -13,6 +14,7 @@ use super::spelled_files::{
 use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules};
 use super::{BindInput, ModuleRef};
 use crate::ir::for_each_mut;
+use crate::known_helpers;
 use crate::load::{EntryPointKind, SourceKind};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
@@ -30,6 +32,7 @@ use bun_sema::import_sites::{
 };
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 
@@ -44,6 +47,8 @@ pub(super) enum SitePosition {
 pub(super) enum SiteKey {
     Call(ExprId),
     ImportEquals(ImportEqualsId),
+    /// The call makes a function that evaluates the module.
+    Request(ExprId),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -147,12 +152,12 @@ pub(super) struct EvaluationOrder {
     is_on_cycle: Vec<bool>,
     is_half_at_link: Vec<bool>,
     needs_loader: Vec<bool>,
-    leaves_cycles_to_loader: bool,
+    defers_cycles_to_loader: bool,
 }
 
 impl EvaluationOrder {
-    pub(super) fn leaves_cycles_to_loader(&self) -> bool {
-        self.leaves_cycles_to_loader
+    pub(super) fn defers_cycles_to_loader(&self) -> bool {
+        self.defers_cycles_to_loader
     }
 
     fn has(&self, set: &[bool], module: ModuleRef) -> bool {
@@ -201,6 +206,7 @@ pub(super) struct OrderParts {
     pub is_required_at_any_time: Vec<bool>,
     pub is_loaded_by_loader: Vec<bool>,
     pub is_required_during_load: Vec<bool>,
+    /// CommonJS files that run in a `require()` whose error the program may catch.
     pub may_fail_in_require: Vec<bool>,
     pub is_importable_during_evaluation: Vec<bool>,
     pub makes_values_at_load: Vec<bool>,
@@ -662,6 +668,20 @@ fn plan_file_sites(
             start: hir[call].pos,
         });
     }
+    for (call, inner) in modules.wrapped.requests_in(file) {
+        planned.sites.push(PlannedSite {
+            key: SiteKey::Request(call),
+            referrer: text.enclosing_module(call),
+            target: ModuleRef::Inner {
+                file,
+                callback: inner.callback,
+            },
+            position: SitePosition::Late,
+            is_proven: true,
+            evaluates: true,
+            start: hir[call].pos,
+        });
+    }
     planned.sites.shared_sort_by_key(|site| site.start);
     planned
 }
@@ -680,6 +700,7 @@ fn collect_edges(
     modules: &ModuleSet,
     numbers: &ModuleNumbers,
     planned: &[(FileId, FileSites)],
+    other_loads_of: &dyn Fn(&FileSites) -> &[(ModuleRef, ModuleRef)],
 ) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
     let mut all = vec![Vec::<u32>::new(); numbers.len()];
     let mut importers = vec![Vec::new(); numbers.len()];
@@ -705,7 +726,7 @@ fn collect_edges(
         for site in &file_sites.sites {
             add(site.referrer, site.target);
         }
-        for &(referrer, target) in &file_sites.other_loads {
+        for &(referrer, target) in other_loads_of(file_sites) {
             add(referrer, target);
         }
     }
@@ -729,6 +750,43 @@ fn find_reached(edges: &[Vec<u32>], mut pending: Vec<u32>) -> Vec<bool> {
         }
     }
     is_reached
+}
+
+/// The files in whose evaluation code of others may run, which may find them half-done.
+fn find_files_that_let_others_run(
+    input: &BindInput<'_, '_>,
+    scans: &Scans,
+    modules: &ModuleSet,
+    numbers: &ModuleNumbers,
+    edges: &[Vec<u32>],
+    is_exposed: &[bool],
+) -> Vec<bool> {
+    let mut lets_others_run = vec![true; edges.len()];
+    if input.runs_tests || !is_exposed.contains(&true) {
+        return lets_others_run;
+    }
+    for &file in &modules.compiled_files {
+        if is_exposed[file.idx()] {
+            lets_others_run[file.idx()] = !runs_its_own_code_alone(input, scans.of(file), file);
+        }
+    }
+    for (number, &(file, callback)) in (numbers.file_count..).zip(&numbers.inner_modules) {
+        if is_exposed[number]
+            && let Some(inner) = modules.wrapped.of_callback(file, callback)
+        {
+            lets_others_run[number] =
+                !inner_module_runs_its_own_code_alone(input, &modules.wrapped, file, inner);
+        }
+    }
+    let mut importers = vec![Vec::new(); edges.len()];
+    for (importer, targets) in (0u32..).zip(edges) {
+        for &target in targets {
+            importers[target as usize].push(importer);
+        }
+    }
+    let seeds = (0u32..).zip(&lets_others_run);
+    let seeds = seeds.filter(|&(_, &lets_others_run)| lets_others_run);
+    find_reached(&importers, seeds.map(|(module, _)| module).collect())
 }
 
 struct FilesStartedByTestRunner {
@@ -903,9 +961,9 @@ fn find_loads_seen_by_program(
         })
         .filter_map(|target| Some(kind_of(target)?.0.0))
         .collect();
-    let runs_where_caught = find_reached(edges, caught);
+    let runs_if_caught = find_reached(edges, caught);
     for &(_, file) in &imports {
-        seen.may_fail_in_require[file.idx()] = runs_where_caught[file.idx()];
+        seen.may_fail_in_require[file.idx()] = runs_if_caught[file.idx()];
     }
     let mut component_of = None;
     let mut components_that_lead_back = Vec::new();
@@ -1012,7 +1070,8 @@ fn find_loads_seen_by_program(
     seen
 }
 
-fn find_files_that_come_to_several_types(
+/// The files whose loads come to statements that ask for a data file under several types.
+fn find_multiple_type_importers(
     input: &BindInput<'_, '_>,
     scans: &Scans,
     modules: &ModuleSet,
@@ -1050,18 +1109,18 @@ fn find_files_that_come_to_several_types(
             loaders[loaded.idx()].push(loader.0);
         }
     }
-    let mut comes_to_several = vec![false; count];
+    let mut reaches_several = vec![false; count];
     for statements in typed.values_mut() {
-        statements.sort_unstable();
-        let mut comes_to_one = vec![false; count];
+        statements.sort_numbers();
+        let mut reaches_one = vec![false; count];
         for of_type in statements.chunk_by(|a, b| a.0 == b.0) {
             let comes = find_reached(&loaders, of_type.iter().map(|it| it.1).collect());
             for (module, _) in comes.into_iter().enumerate().filter(|it| it.1) {
-                comes_to_several[module] |= core::mem::replace(&mut comes_to_one[module], true);
+                reaches_several[module] |= core::mem::replace(&mut reaches_one[module], true);
             }
         }
     }
-    Some(comes_to_several)
+    Some(reaches_several)
 }
 
 fn find_prefix_roots(
@@ -1108,7 +1167,9 @@ pub(super) fn compute_order(
     for_each_mut(&mut planned, input.in_parallel, &|(file, file_sites)| {
         *file_sites = plan_file_sites(files, scans.of(*file), modules, *file, input.runs_tests);
     });
-    let (edges, importers) = collect_edges(scans, modules, &numbers, &planned);
+    let (edges, importers) = collect_edges(scans, modules, &numbers, &planned, &|file_sites| {
+        &file_sites.other_loads
+    });
     let is_code_of_program = find_program_code(input, scans, modules, &numbers);
     let needs_loader_itself = |&&file: &&FileId| {
         let scan = scans.of(file);
@@ -1158,7 +1219,7 @@ pub(super) fn compute_order(
     let written_and_found = files.entry_points().iter();
     let found = written_and_found.skip(input.written_entry_point_count);
     let mut found_by_load: Vec<u32> = found.map(|file| file.0).collect();
-    found_by_load.sort_unstable();
+    found_by_load.sort_numbers();
     let is_started = |kind: EntryPointKind, file: FileId| match kind {
         EntryPointKind::Main => true,
         EntryPointKind::Additional => {
@@ -1179,26 +1240,52 @@ pub(super) fn compute_order(
         entry.kind == EntryPointKind::Additional && !is_every_file_found && !is_spelled(entry.file)
     });
     let mut started_behind_first: Vec<u32> = started_behind_first.map(|it| it.file.0).collect();
-    started_behind_first.sort_unstable();
+    started_behind_first.sort_numbers();
     let started: Vec<u32> = started.map(|entry| entry.file.0).collect();
     let candidates = planned.iter().flat_map(|it| &it.1.required_candidates);
     let mut candidates: Vec<(u32, u32)> = candidates
         .filter_map(|&(referrer, target)| Some((number_of(referrer)?, number_of(target)?)))
         .collect();
-    candidates.sort_unstable();
+    candidates.sort_numbers();
     let started_by_runner =
         FilesStartedByTestRunner::find(&edges, &candidates, &started, started_behind_first);
-    let is_required_at_any_time = started_by_runner
-        .find_reached(&edges, required_at_any_time.filter_map(number_of).collect());
+    let required_at_once: Vec<u32> = required_at_any_time.filter_map(number_of).collect();
+    let is_required_at_any_time = started_by_runner.find_reached(&edges, required_at_once.clone());
     let linked_late: Vec<u32> = late_targets.filter_map(number_of).collect();
     let late_targets = linked_late.iter().copied();
     let late_targets = late_targets.chain(required_late.filter_map(number_of));
     let is_exposed = started_by_runner.find_reached(&edges, late_targets.collect());
     let (is_on_cycle, component_of) = find_modules_on_cycles(&edges);
-    let is_half = is_on_cycle.iter().zip(&is_exposed);
+    let lets_others_run =
+        find_files_that_let_others_run(input, scans, modules, &numbers, &edges, &is_exposed);
+    let is_found_half_done = is_exposed.iter().zip(&lets_others_run);
+    let is_half = is_on_cycle.iter().zip(is_found_half_done);
     let mut is_half: Vec<bool> = is_half
-        .map(|(&on_cycle, &exposed)| on_cycle || exposed)
+        .map(|(&on_cycle, (&exposed, &lets_others_run))| on_cycle || (exposed && lets_others_run))
         .collect();
+    if !known_helpers::imports_drain_microtasks(files) {
+        // An import() call runs no file before the body around it has ended, and the body of a CommonJS module never waits.
+        let loads_at_once = collect_edges(scans, modules, &numbers, &planned, &|file_sites| {
+            &file_sites.required_candidates
+        });
+        let edges = &loads_at_once.0;
+        let is_exposed = started_by_runner.find_reached(edges, required_at_once);
+        let is_on_cycle = find_modules_on_cycles(edges).0;
+        let files_of_commonjs = modules.compiled_files.iter().filter(|file| {
+            is_code_of_program[file.idx()] && scans.of(**file).interop.kind == ModuleKind::CommonJs
+        });
+        let inner_modules = (file_count..).zip(numbers.inner_modules());
+        let inner_modules = inner_modules.filter(|(number, (file, callback))| {
+            let inner = modules.wrapped.of_callback(*file, *callback);
+            is_code_of_program[*number]
+                && inner.is_some_and(|inner| inner.kind == InnerModuleKind::CommonJs)
+        });
+        let of_commonjs = files_of_commonjs.map(|file| file.idx());
+        for module in of_commonjs.chain(inner_modules.map(|(number, _)| number)) {
+            is_half[module] =
+                is_on_cycle[module] || (is_exposed[module] && lets_others_run[module]);
+        }
+    }
     let waits = needs_loader.contains(&true);
     let mut is_half_at_link: Vec<bool> = importers
         .iter()
@@ -1242,8 +1329,8 @@ pub(super) fn compute_order(
         &planned,
         &found_by_made_names,
     );
-    let leaves_cycles_to_loader = loads.is_loaded_by_loader.contains(&true);
-    if let Some(comes) = find_files_that_come_to_several_types(input, scans, modules) {
+    let defers_cycles_to_loader = loads.is_loaded_by_loader.contains(&true);
+    if let Some(comes) = find_multiple_type_importers(input, scans, modules) {
         let is_loaded_by_loader = loads.is_loaded_by_loader.iter_mut();
         for (is_loaded, (comes, is_code)) in
             is_loaded_by_loader.zip(comes.iter().zip(&is_code_of_program))
@@ -1301,7 +1388,7 @@ pub(super) fn compute_order(
         is_on_cycle,
         is_half_at_link,
         needs_loader,
-        leaves_cycles_to_loader,
+        defers_cycles_to_loader,
     };
     let mut sites = PlannedSites {
         by_file: vec![Vec::new(); file_count],

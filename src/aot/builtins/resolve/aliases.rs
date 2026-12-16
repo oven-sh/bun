@@ -1,5 +1,5 @@
 use super::module_cache::name_of_module_cache;
-use super::resolver::{AliasSource, ExprState, HolderKind, ResolvedValue, Resolver};
+use super::resolver::{AliasSource, ExprState, HolderKind, PartOfFile, ResolvedValue, Resolver};
 use super::{BuiltinPath, ResolveInput};
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, BuiltinKind, Scope};
 use bun_sema::atom::Atom;
@@ -67,6 +67,8 @@ impl Resolver<'_, '_> {
         }
     }
 
+    /// `var a; (a = process) === null || a === void 0 ? void 0 : a.env`: what `process?.env` is compiled down to.
+    /// A variable that is declared without a value and stored to at one place holds that value or `undefined`.
     fn find_only_value_stored_to(&self, symbol: SymbolId) -> Option<ExprId> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         if bound.binding_stability(symbol) != BindingStability::Stored
@@ -96,6 +98,8 @@ impl Resolver<'_, '_> {
             && !self.is_stable(symbol)
     }
 
+    /// Only a namespace of the realm is followed through a store: `process`, `Bun`, `console`, `Math`. Not the global
+    /// object, nothing of the test runner, neither table of the loader.
     pub(super) fn is_followed_through_a_store(&self, value: ResolvedValue) -> bool {
         let id = value.path.id;
         let entry = table::entry(table::canonical_id(id));
@@ -127,8 +131,13 @@ impl Resolver<'_, '_> {
 
     pub(super) fn collect_declared_aliases(&mut self) {
         let input = self.input;
-        if let Some(facts) = self.facts {
-            self.add_declared_aliases_of_part(facts);
+        if let Some(PartOfFile {
+            ranges,
+            facts: Some(facts),
+            ..
+        }) = self.part
+        {
+            self.add_declared_aliases_of_part(ranges, facts);
             self.collect_entity_aliases();
             return;
         }
@@ -213,7 +222,7 @@ impl Resolver<'_, '_> {
                 initializer,
                 members,
             } => {
-                if let Some(cache) = self.find_module_cache_taken_off(source) {
+                if let Some(cache) = self.find_extracted_module_cache(source) {
                     return Some(cache.stored());
                 }
                 let mut value = match self.value_of(*initializer) {
@@ -228,7 +237,7 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn find_module_cache_taken_off(&self, source: &AliasSource) -> Option<ResolvedValue> {
+    fn find_extracted_module_cache(&self, source: &AliasSource) -> Option<ResolvedValue> {
         match source {
             AliasSource::Initializer {
                 initializer,
@@ -237,7 +246,7 @@ impl Resolver<'_, '_> {
                 [name]
                     if name == name_of_module_cache() && self.value_of(*initializer).is_none() =>
                 {
-                    self.find_module_cache_of_made_require(*initializer)
+                    self.find_created_require_cache(*initializer)
                 }
                 _ => None,
             },
@@ -294,7 +303,7 @@ impl Resolver<'_, '_> {
     fn is_source_of_object_only_held(&self, source: &AliasSource) -> bool {
         match source {
             AliasSource::Initializer { initializer, .. } => {
-                self.find_module_cache_taken_off(source).is_some()
+                self.find_extracted_module_cache(source).is_some()
                     || self.find_object_only_held_by(*initializer).is_some()
             }
             AliasSource::Known(_) => false,

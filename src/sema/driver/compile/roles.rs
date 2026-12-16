@@ -21,6 +21,7 @@ pub fn decide_roles<'s>(
     for demotion in &demoted {
         roles[demotion.file.idx()] = FileRole::Inferred;
     }
+    // Its semantic errors are dropped, so its types are not held to be true.
     for &file in files.compiled_files() {
         let is_trusted = roles[file.idx()] == FileRole::Checked;
         if is_trusted && loaded.origin(file) == FileOrigin::EvaluatedText {
@@ -59,11 +60,10 @@ pub fn decide_roles<'s>(
         candidates.clone(),
         &FileWork {
             requested: &|file| requested_diagnostics(loaded.origin(file), false),
-            after_file: None,
+            questions: None,
             after_commit: &|_| {},
             frees_tree: &|_| false,
             is_last_pass: &|| false,
-            note_cycles_entered: None,
             cycles_entered_before: &Default::default,
             first_round: ROLE_ROUNDS,
             left_out_bodies: request.left_out_bodies,

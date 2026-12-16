@@ -15,6 +15,7 @@ import { initWebSocket } from "./client/websocket";
 import "./debug";
 import { MessageId } from "./generated";
 import {
+  compileModuleSources,
   emitEvent,
   fullReload,
   loadModuleAsync,
@@ -22,6 +23,7 @@ import {
   onServerSideReload,
   replaceModules,
   setRefreshRuntime,
+  waitForSourcesOf,
 } from "./hmr-module";
 import { td } from "./shared";
 
@@ -143,7 +145,7 @@ const handlers = {
     const reader = new DataViewReader(view, 1);
 
     // The code generating each list is annotated with equivalent "List n"
-    // comments in dev_server/finalize.rs's finalize_bundle_inner function.
+    // comments in dev_server/finalize.rs's finalize_bundle function.
 
     // List 1
     const serverSideRoutesUpdated = new Set();
@@ -367,6 +369,10 @@ try {
     const refreshRuntime = await loadModuleAsync(refresh, false, null);
     setRefreshRuntime(refreshRuntime);
   }
+
+  compileModuleSources({ ...unloadedModuleRegistry });
+  const compiling = waitForSourcesOf(config.main);
+  if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);
 

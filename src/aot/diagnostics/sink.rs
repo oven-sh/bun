@@ -76,6 +76,7 @@ impl Diagnostics {
         self.add_with_locator(locator.as_mut(), diagnostic);
     }
 
+    /// Renders a warning as `add` would, for a caller that may emit it later.
     pub(crate) fn render(view: ProgramView<'_, '_>, warning: Diagnostic) -> Option<Msg> {
         let mut kept = Diagnostics::new();
         kept.add(Some(view), warning);
@@ -89,6 +90,14 @@ impl Diagnostics {
         diagnostic: Diagnostic,
     ) {
         let code = diagnostic.code;
+        // The program has no place for a warning about a string that it evaluates.
+        if let (Some(locator), Some(span)) = (locator.as_deref(), diagnostic.span)
+            && diagnostic.severity != Severity::Error
+            && let hir = locator.view().files().hir(span.file)
+            && (hir.is_in_known_evaluation(span.start) || hir.is_in_copied_factory(span.start))
+        {
+            return;
+        }
         let origin = match (locator.as_deref(), diagnostic.span) {
             (Some(locator), Some(span)) => locator.view().origin(span.file),
             (None, Some(_)) | (Some(_) | None, None) => FileOrigin::NoFile,
@@ -138,7 +147,7 @@ impl Diagnostics {
 
     pub(crate) fn add_load_messages(&mut self, messages: &LoadMessages) {
         let lists = std::mem::take(&mut *messages.lists.lock());
-        for message in lists.log.msgs {
+        for message in lists.log.msgs.take() {
             self.add_message(0, message);
         }
         self.internal_errors.extend(lists.internal_errors);
@@ -224,15 +233,15 @@ impl DiagnosticBuffer {
     }
 }
 
-pub fn log_diagnostic(log: &mut Log, code: Code, arguments: &[&[u8]]) {
+pub fn log_diagnostic(log: &Log, code: Code, arguments: &[&[u8]]) {
     let diagnostic = Diagnostic::new(code, None, arguments);
     write_message(log, to_message(None, &diagnostic));
 }
 
-pub(super) fn write_message(log: &mut Log, message: Msg) {
+pub(super) fn write_message(log: &Log, message: Msg) {
     match message.kind {
-        Kind::Err => log.errors += 1,
-        Kind::Warn => log.warnings += 1,
+        Kind::Err => log.errors.update(|n| n + 1),
+        Kind::Warn => log.warnings.update(|n| n + 1),
         Kind::Note | Kind::Debug | Kind::Verbose => {}
     }
     log.add_msg(message);
@@ -284,7 +293,7 @@ pub(super) fn append_location(message: &mut Vec<u8>, path: &[u8], line: u32, col
 }
 
 fn append_source_text(message: &mut Vec<u8>, files: &Files<'_>, span: Span) {
-    let text = &files.module(span.file).hir.text[..];
+    let text = &files.hir(span.file).text[..];
     let end = (span.end as usize).min(span.start as usize + MAX_PRINTED_SOURCE_BYTES);
     let Some(source) = text
         .get(span.start as usize..end)

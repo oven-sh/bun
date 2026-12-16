@@ -1,0 +1,2 @@
+[bun_sema]
+"tested_then_indexed:src/sema/check/errors_declaration_emit.rs" = 2

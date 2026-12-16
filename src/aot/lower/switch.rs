@@ -1,6 +1,9 @@
 mod dispatch;
+mod loops_by_case;
 #[cfg(test)]
 mod tests;
+
+pub(in crate::lower) use self::loops_by_case::KnownCase;
 
 use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
@@ -48,11 +51,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         let switched_by_kind = self.find_operand_switched_by_kind(expr, cases);
         let subject = match switched_by_kind {
-            Some(operand) => Subject {
-                value: self.lower_typeof_operand(operand),
-                local: None,
-                field: None,
-            },
+            Some(operand) => {
+                let value = self.lower_typeof_operand(operand);
+                let local = scope::find_tested_local(self, operand);
+                Subject {
+                    value,
+                    local: local.filter(|&local| self.read_local(local) == value),
+                    field: None,
+                }
+            }
             None => Subject {
                 value: self.lower_expression(expr),
                 local: scope::find_tested_local(self, expr),
@@ -91,6 +98,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 }
             }
         }
+        let target_of_case = match switched_by_kind {
+            Some(_) => None,
+            None => self.find_target_of_case(expr, &tests, default_target),
+        };
         match switched_by_kind {
             Some(_) => {
                 let names = tests.iter().filter_map(|test| match test.constant {
@@ -98,14 +109,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     _ => None,
                 });
                 let names: Vec<(Atom, BlockId)> = names.collect();
-                self.jump_by_typeof(subject.value, &names, default_target);
+                self.jump_by_typeof(subject.value, subject.local, &names, default_target);
             }
-            None => self.emit_dispatch(subject, &tests, default_target),
+            None => match target_of_case {
+                Some(target) => self.jump(target),
+                None => self.emit_dispatch(subject, &tests, default_target),
+            },
         }
         for (index, group) in groups.iter().enumerate() {
             self.continue_in(group.body);
             self.count_case(cases.at(group.end as usize - 1));
-            self.lower_statements(hir[cases.at(group.end as usize - 1)].body);
+            if target_of_case.is_none() || !self.builder.is_unreachable() {
+                self.lower_statements(hir[cases.at(group.end as usize - 1)].body);
+            }
             let next = groups.get(index + 1).map_or(after, |next| next.body);
             self.jump(next);
         }

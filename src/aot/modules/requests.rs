@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule};
+use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule, StarExport};
 use super::exports::ExportTables;
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, NumberedFailures, PendingFailure, SitePart,
@@ -35,6 +35,7 @@ use bun_sema::program::{
 };
 use bun_sema::resolve::{CodeFailure, ExternalKind};
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::collections::hash_map::Entry;
 
@@ -241,8 +242,10 @@ pub(super) fn leave_imports_of_test_files_to_loader(
         false => FxHashSet::default(),
     };
     leave_calls_of_test_run_to_loader(input, scans);
+    let entry_points = input.files.entry_points();
+    let test_files = &entry_points[..entry_points.len().min(input.written_entry_point_count)];
     let importers = match given_to_several_types.is_empty() {
-        true => input.files.entry_points(),
+        true => test_files,
         false => input.files.compiled_files(),
     };
     let mut statements = Vec::new();
@@ -250,8 +253,7 @@ pub(super) fn leave_imports_of_test_files_to_loader(
         let Some(scan) = scans.find(importer) else {
             continue;
         };
-        let is_test_file =
-            given_to_several_types.is_empty() || input.files.entry_points().contains(&importer);
+        let is_test_file = given_to_several_types.is_empty() || test_files.contains(&importer);
         let sites = input.files.analysis(importer).import_sites.iter();
         for (index, (site, answer)) in sites.zip(&scan.sites).enumerate() {
             let is_statement = matches!(site_form(site.kind), SiteForm::Declaration);
@@ -324,6 +326,38 @@ pub(super) fn leave_imports_of_test_files_to_loader(
         scan.externals
             .push((specifier, ExternalKind::UncompiledCode));
     }
+}
+
+pub(super) fn find_files_that_load_themselves(
+    input: &BindInput<'_, '_>,
+    scans: &Scans,
+) -> Vec<bool> {
+    let files = input.files;
+    let mut edges: Vec<Vec<u32>> = vec![Vec::new(); files.modules.len()];
+    for &file in files.compiled_files() {
+        let sites = files.analysis(file).import_sites.iter();
+        for (site, answer) in sites.zip(&scans.of(file).sites) {
+            let loads = matches!(
+                site.kind,
+                ImportSiteKind::JsxRuntime
+                    | ImportSiteKind::JsxPackage
+                    | ImportSiteKind::Import(_)
+                    | ImportSiteKind::ExportFrom(_)
+                    | ImportSiteKind::ExportStar(_)
+                    | ImportSiteKind::ImportEquals(_)
+                    | ImportSiteKind::Require(_)
+                    | ImportSiteKind::ImportMetaRequire(_)
+            );
+            if let (true, &ScannedSite::Module(ModuleRef::File(target))) = (loads, answer) {
+                edges[file.idx()].push(target.0);
+            }
+        }
+    }
+    let (component_of, components) = strongly_connected_components(&edges);
+    let lies_on_cycle = |(file, loaded): (usize, &Vec<u32>)| {
+        components[component_of[file] as usize].len() > 1 || loaded.contains(&(file as u32))
+    };
+    edges.iter().enumerate().map(lies_on_cycle).collect()
 }
 
 fn find_forms_given_to_several_types(
@@ -810,7 +844,11 @@ impl FileScanner<'_, '_> {
 
     fn collect_requests(&self, sites: &[ScannedSite]) -> Vec<RequestDraft> {
         let mut requests = RequestList::default();
-        for (site, answer) in self.compiled.analysis.import_sites.iter().zip(sites) {
+        let answered = self.compiled.analysis.import_sites.iter().zip(sites);
+        // A source is bound when the file is linked: a module in a cycle with the file may read it.
+        let of_phases =
+            (answered.clone()).filter(|it| it.0.kind.phase_of_written_module(self.hir).is_some());
+        for (site, answer) in of_phases.chain(answered) {
             let target = match answer {
                 ScannedSite::Module(target) => *target,
                 _ => continue,
@@ -844,7 +882,7 @@ impl FileScanner<'_, '_> {
     }
 }
 
-fn find_type_attribute(
+pub(crate) fn find_type_attribute(
     files: &Files<'_>,
     hir: &hir::File<'_>,
     site: &ImportSite,
@@ -858,7 +896,10 @@ fn find_type_attribute(
     };
     let written = hir.import_attribute(attributes, bun_sema::atom::known::r#type);
     let written = written.map(|it| files.atoms.bytes(it));
-    written.and_then(bun_ast::Loader::from_string)
+    let loader = written.and_then(bun_ast::Loader::from_type_attribute)?;
+    (site.specifier_of_re_export())
+        .is_none_or(|it| !loader.is_ignored_by_re_export_of(files.atoms.bytes(it)))
+        .then_some(loader)
 }
 
 pub(super) fn is_replaced_by_object(target: ModuleRef) -> bool {
@@ -935,9 +976,9 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 }
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
-    match hir[import].is_deferred {
-        true => ImportPhase::Defer,
-        false => ImportPhase::Evaluation,
+    match hir[import].phase {
+        hir::ImportPhase::Evaluation | hir::ImportPhase::Source => ImportPhase::Evaluation,
+        hir::ImportPhase::Defer => ImportPhase::Defer,
     }
 }
 
@@ -948,7 +989,7 @@ pub(super) fn import_call_type_kind(
     call: ExprId,
 ) -> Option<ImportTypeKind> {
     let has_options = match hir[call].kind {
-        ExprKind::ImportCall { args } => args.len() > 1,
+        ExprKind::ImportCall { args, .. } => args.len() > 1,
         _ => true,
     };
     if !has_options {
@@ -1082,13 +1123,17 @@ pub(super) fn finish_requests(
                 && (!mocked_modules.contains(&ModuleRef::File(file)) || reaches_another_mock()));
         let finish_request = |draft: &RequestDraft| ModuleRequest {
             phase: draft.phase,
-            is_star_export: draft.is_star_export,
+            star_export: if !draft.is_star_export {
+                StarExport::None
+            } else if follows_every_star || tables.has_dynamic_names(draft.target) {
+                StarExport::Dynamic
+            } else {
+                StarExport::Static
+            },
             star_place: match is_any_mock_named {
                 true => draft.star_place,
                 false => NO_STAR_PLACE,
             },
-            is_dynamic_star_export: draft.is_star_export
-                && (follows_every_star || tables.has_dynamic_names(draft.target)),
             ..ModuleRequest::import(draft.target)
         };
         match scans.find(file) {
@@ -1112,7 +1157,7 @@ pub(super) fn finish_requests(
         let files = modules.record_files.iter().zip(&finished.files);
         let files = files.filter(|(_, requests)| has_late_star(requests));
         finished.files_with_late_stars = files.map(|(&file, _)| file).collect();
-        finished.files_with_late_stars.sort_unstable();
+        finished.files_with_late_stars.sort_numbers();
     }
     let mut seen = FxHashSet::default();
     for (requests, &file) in finished.files.iter_mut().zip(&modules.record_files) {

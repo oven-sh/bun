@@ -1,6 +1,6 @@
 use bun_sema::bind::CommonJsVariable;
 use bun_sema::check::aot::{ClassDeclaration, ClassRef, FunctionRef, ObjectOrigin, TypeIdentity};
-use bun_sema::hir::MemberId;
+use bun_sema::hir::{ExprId, FnId, MemberId};
 use bun_sema::program::{FileId, Sym};
 
 use crate::builtins::RuntimeModule;
@@ -19,9 +19,35 @@ pub enum FunctionKey {
     ImplicitConstructor(ClassRef),
     InstanceInitializer(ClassRef),
     StaticInitializer(ClassRef),
-    AccessorGetter { file: FileId, member: MemberId },
-    AccessorSetter { file: FileId, member: MemberId },
-    PrivateNameTest { file: FileId, member: MemberId },
+    AccessorGetter {
+        file: FileId,
+        member: MemberId,
+    },
+    AccessorSetter {
+        file: FileId,
+        member: MemberId,
+    },
+    PrivateNameTest {
+        file: FileId,
+        member: MemberId,
+    },
+    ModuleRequest {
+        file: FileId,
+        call: ExprId,
+    },
+    /// The getter that a helper defines on a copy. `helper` is the one that it would create, `getter` the one that it would enter.
+    CopiedGetter {
+        file: FileId,
+        helper: FnId,
+        getter: FnId,
+    },
+    /// Constructs what Object.create() makes below the literal that the variable holds.
+    PrototypeMaker(Sym),
+    /// The setter without any effect that a helper of a bundler lays beside its getters.
+    ExportSetter {
+        file: FileId,
+        call: ExprId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -41,10 +67,16 @@ pub enum LayoutKey {
         file: FileId,
         call: u32,
     },
+    PrototypeMaker(Sym),
     Container(Sym),
     Environment {
         file: FileId,
         environment: u32,
+    },
+    ModuleInstance(FileId),
+    MorePrivateNames {
+        class: ClassRef,
+        first: MemberId,
     },
 }
 
@@ -56,6 +88,7 @@ pub enum ClassSlot {
     StaticField(MemberId),
     PrivateMethod(MemberId),
     DecoratorState,
+    TokenOfMorePrivateNames(MemberId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -90,7 +123,16 @@ pub enum VariableKey {
     MockOfRuntimeModule(RuntimeModule),
     RequiresMadeForOwnFile(FileId),
     RequiresMadeForOtherFolders(FileId),
+    /// The requires that the real createRequire() made in the file for a written path other than the file's own.
     RequiresMadeForPaths(FileId),
+    InstanceOf(FileId),
+    InstanceAllocator(FileId),
+    HasSeveralInstances(FileId),
+    /// `true` as soon as a direct eval of the file has been handed a text.
+    EvaluationMark(FileId),
+    /// A static field that assignments add to a class: `C.name = value`.
+    AddedStatic(Sym),
+    PrototypeMaker(Sym),
 }
 
 impl FunctionKey {
@@ -103,7 +145,11 @@ impl FunctionKey {
             | FunctionKey::Instantiation(file)
             | FunctionKey::AccessorGetter { file, .. }
             | FunctionKey::AccessorSetter { file, .. }
-            | FunctionKey::PrivateNameTest { file, .. } => file,
+            | FunctionKey::PrivateNameTest { file, .. }
+            | FunctionKey::ModuleRequest { file, .. }
+            | FunctionKey::CopiedGetter { file, .. }
+            | FunctionKey::ExportSetter { file, .. } => file,
+            FunctionKey::PrototypeMaker(variable) => variable.file,
             FunctionKey::Source(function) | FunctionKey::Signature(function) => function.file,
             FunctionKey::ClassSignature(class)
             | FunctionKey::ImplicitConstructor(class)
@@ -124,6 +170,7 @@ impl LayoutKey {
         )
     }
 
+    /// The second word of an identity tells files apart. True if it alone tells these two apart.
     pub fn differs_in_files_alone(&self, other: &LayoutKey) -> bool {
         match (*self, *other) {
             (
@@ -152,7 +199,7 @@ impl LayoutKey {
 
     pub fn home_file(&self) -> Option<FileId> {
         match *self {
-            LayoutKey::Class(class) => Some(class.file),
+            LayoutKey::Class(class) | LayoutKey::MorePrivateNames { class, .. } => Some(class.file),
             LayoutKey::ConstructorFunction(function) => Some(function.file),
             LayoutKey::Library(_) => None,
             LayoutKey::ObjectType { origin, .. } => match origin {
@@ -164,8 +211,9 @@ impl LayoutKey {
             },
             LayoutKey::UntypedLiteral { file, .. }
             | LayoutKey::CreatedObject { file, .. }
-            | LayoutKey::Environment { file, .. } => Some(file),
-            LayoutKey::Container(symbol) => Some(symbol.file),
+            | LayoutKey::Environment { file, .. }
+            | LayoutKey::ModuleInstance(file) => Some(file),
+            LayoutKey::Container(symbol) | LayoutKey::PrototypeMaker(symbol) => Some(symbol.file),
         }
     }
 }
@@ -179,13 +227,20 @@ impl VariableKey {
             | VariableKey::ModulePath { file, .. }
             | VariableKey::MockOf(file)
             | VariableKey::InstantiationState(file)
+            | VariableKey::EvaluationMark(file)
             | VariableKey::RequiresMadeForOwnFile(file)
             | VariableKey::RequiresMadeForOtherFolders(file)
             | VariableKey::RequiresMadeForPaths(file)
-            | VariableKey::EnvironmentMadeAhead(file) => Some(file),
+            | VariableKey::EnvironmentMadeAhead(file)
+            | VariableKey::InstanceOf(file)
+            | VariableKey::InstanceAllocator(file)
+            | VariableKey::HasSeveralInstances(file) => Some(file),
             VariableKey::InnerModuleExports(callback) => Some(callback.file),
             VariableKey::PrivateState { state, .. } => Some(state.file),
             VariableKey::RequiredAnswer(holder) => Some(holder.file),
+            VariableKey::AddedStatic(symbol) | VariableKey::PrototypeMaker(symbol) => {
+                Some(symbol.file)
+            }
             VariableKey::SyntheticExport(_)
             | VariableKey::Copy(_)
             | VariableKey::MockOfRuntimeModule(_) => None,
@@ -242,6 +297,19 @@ mod tests {
                 file: FILE,
                 member: MEMBER,
             },
+            FunctionKey::ModuleRequest {
+                file: FILE,
+                call: ExprId(3),
+            },
+            FunctionKey::CopiedGetter {
+                file: FILE,
+                helper: FnId(1),
+                getter: FnId(2),
+            },
+            FunctionKey::ExportSetter {
+                file: FILE,
+                call: ExprId(3),
+            },
         ];
         for key in keys {
             assert_eq!(key.home_file(), FILE, "{key:?}");
@@ -277,6 +345,11 @@ mod tests {
                 file: FILE,
                 environment: 0,
             },
+            LayoutKey::ModuleInstance(FILE),
+            LayoutKey::MorePrivateNames {
+                class: CLASS,
+                first: MEMBER,
+            },
         ];
         keys.extend(origins.map(|origin| LayoutKey::ObjectType {
             origin,
@@ -301,6 +374,7 @@ mod tests {
             ClassSlot::StaticField(MEMBER),
             ClassSlot::PrivateMethod(MEMBER),
             ClassSlot::DecoratorState,
+            ClassSlot::TokenOfMorePrivateNames(MEMBER),
         ];
         for slot in slots {
             let key = VariableKey::ClassSlot { class: CLASS, slot };

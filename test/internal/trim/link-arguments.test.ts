@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunExe, isCI, tempDir } from "harness";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -33,7 +33,8 @@ import { run } from "../../aot/harness/run";
 import { packageOf } from "../icu-data-package.ts";
 import { feature, modelOf } from "./toy-graph.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const [Extra, Unguarded] = [128, 129];
 const model: FeatureModel = modelOf(feature("Extra", Extra), feature("Unguarded", Unguarded));

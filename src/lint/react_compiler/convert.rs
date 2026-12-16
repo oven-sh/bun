@@ -21,8 +21,8 @@ use bun_ast::{
 };
 use bun_lint::ast::walk::{Visitor, walk_node};
 use bun_lint::ast::{
-    BinOp, Call, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, Jsx, Key,
-    KeyKind, List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
+    BinOp, Call, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, ImportPhase, Jsx,
+    Key, KeyKind, List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
     StmtKind, Template, UnOp, VarDecl, VarKind,
 };
 use bun_lint::semantic::{Declaration, Symbol};
@@ -49,10 +49,10 @@ pub(crate) enum Root {
     Arrow(E::Arrow),
 }
 
-pub(crate) struct Converted {
+pub(crate) struct Converted<'a> {
     pub(crate) root: Root,
     pub(crate) spans: Vec<Span>,
-    pub(crate) symbols: Vec<JsSymbol>,
+    pub(crate) symbols: Vec<JsSymbol<'a>>,
     /// For each of `symbols`: true if it's bound outside the function, or not bound at all.
     pub(crate) is_outside: Vec<bool>,
     pub(crate) import_bindings: Vec<(Ref, VariableBinding)>,
@@ -79,6 +79,12 @@ pub(crate) struct WrappedDefault {
     pub(crate) kind: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsxKind {
+    Element,
+    Fragment,
+}
+
 /// A diagnostic that the flavor's own lowering records and Bun's doesn't.
 pub(crate) enum Recorded {
     /// A read of a function's implicit `arguments`.
@@ -87,7 +93,7 @@ pub(crate) enum Recorded {
     DynamicImport(Span),
     /// JSX as the default of a parameter or in a pattern. Bun's lowering sees a call, which can be
     /// evaluated earlier if its operands can.
-    DefaultIsJsx { span: Span, is_fragment: bool },
+    DefaultIsJsx { span: Span, jsx_kind: JsxKind },
     /// An `<fbt>` with more than one `<fbt:plural>` in it, at any depth. Bun's lowering sees JSX as
     /// a call and knows nothing about fbt.
     DuplicateFbtTags {
@@ -139,7 +145,7 @@ impl<'a> Visitor<'a> for FbtTags<'a> {
     fn exit(&mut self, _: Node<'a>) {}
 }
 
-impl Converted {
+impl Converted<'_> {
     /// The range of the node that was given `Loc { start: index }`.
     pub(crate) fn span_of(&self, index: u32) -> Option<Span> {
         self.spans.get(index as usize).copied()
@@ -160,7 +166,7 @@ pub(crate) struct Converter<'a, 'x> {
     /// The range of the function being compiled.
     root: Span,
     spans: Vec<Span>,
-    symbols: Vec<JsSymbol>,
+    symbols: Vec<JsSymbol<'a>>,
     is_outside: Vec<bool>,
     import_bindings: Vec<(Ref, VariableBinding)>,
     by_symbol: FxHashMap<usize, Ref>,
@@ -182,7 +188,7 @@ pub(crate) fn convert<'a>(
     arena: &Arena,
     func: Func<'a>,
     flavor: Flavor,
-) -> Converts<Converted> {
+) -> Converts<Converted<'a>> {
     let stack = bun_core::StackCheck::init();
     let mut converter = Converter {
         file,
@@ -262,10 +268,10 @@ impl<'a> Converter<'a, '_> {
 
     // ───────────────────────────── symbols ─────────────────────────────
 
-    fn new_symbol(&mut self, name: &[u8], kind: SymbolKind, is_outside: bool) -> Ref {
+    fn new_symbol(&mut self, name: &'a [u8], kind: SymbolKind, is_outside: bool) -> Ref {
         let index = self.symbols.len() as u32;
         self.symbols.push(JsSymbol {
-            original_name: StoreStr::new(name),
+            original_name: name,
             kind,
             ..JsSymbol::default()
         });
@@ -531,7 +537,7 @@ impl<'a> Converter<'a, '_> {
                 is_async: func.is_async(),
                 has_rest_arg,
                 prefer_expr,
-                has_react_hooks_suppression: false,
+                flags: Default::default(),
             })
         })
     }
@@ -566,7 +572,11 @@ impl<'a> Converter<'a, '_> {
         if let ExprKind::Jsx(jsx) = value.skip_type_wrappers().kind() {
             self.recorded.push(Recorded::DefaultIsJsx {
                 span: value.span(),
-                is_fragment: jsx.is_fragment(),
+                jsx_kind: if jsx.is_fragment() {
+                    JsxKind::Fragment
+                } else {
+                    JsxKind::Element
+                },
             });
         }
         let converted = self.expr(value)?;
@@ -672,8 +682,8 @@ impl<'a> Converter<'a, '_> {
 
     // ───────────────────────────── keys and properties ─────────────────────────────
 
-    fn string(&mut self, value: &[u8], span: Span) -> Converts<JsExpr> {
-        Ok(JsExpr::init(E::EString::init(value), self.loc(span)))
+    fn string(&mut self, value: &[u8], span: Span) -> JsExpr {
+        JsExpr::init(E::EString::init(value), self.loc(span))
     }
 
     /// `at` overrides the span of a key that isn't computed.
@@ -683,14 +693,14 @@ impl<'a> Converter<'a, '_> {
         let computed = flags::PropertySet::only(flags::Property::IsComputed);
         Ok(match key.kind() {
             KeyKind::Ident(name) | KeyKind::String(name) => {
-                (self.string(name.bytes(), span)?, flags::PROPERTY_NONE)
+                (self.string(name.bytes(), span), flags::PROPERTY_NONE)
             }
             KeyKind::Number(name) => match number(name) {
                 Some(value) => (
                     JsExpr::init(E::Number::new(value), self.loc(span)),
                     flags::PROPERTY_NONE,
                 ),
-                None => (self.string(name.bytes(), span)?, flags::PROPERTY_NONE),
+                None => (self.string(name.bytes(), span), flags::PROPERTY_NONE),
             },
             KeyKind::Private(name) => {
                 let ref_ = self.ref_of_name(Named::Private, name);
@@ -706,7 +716,7 @@ impl<'a> Converter<'a, '_> {
                     Flavor::Oxlint => flags::PROPERTY_NONE,
                     Flavor::Eslint => computed,
                 };
-                (self.string(name.bytes(), span)?, flags)
+                (self.string(name.bytes(), span), flags)
             }
             KeyKind::ComputedNumber(name) => {
                 let span = key.inner_span(self.file);
@@ -715,7 +725,7 @@ impl<'a> Converter<'a, '_> {
                         JsExpr::init(E::Number::new(value), self.loc(span)),
                         computed,
                     ),
-                    None => (self.string(name.bytes(), span)?, computed),
+                    None => (self.string(name.bytes(), span), computed),
                 }
             }
             KeyKind::Computed(expr) => (self.expr(expr)?, computed),
@@ -823,7 +833,7 @@ impl<'a> Converter<'a, '_> {
                 (Some(key), flags)
             }
             None => (
-                Some(self.string(b"constructor", member.span())?),
+                Some(self.string(b"constructor", member.span())),
                 flags::PROPERTY_NONE,
             ),
         };
@@ -946,6 +956,7 @@ impl<'a> Converter<'a, '_> {
                         JsExpr::init(
                             E::Call {
                                 target: tag,
+                                kind: E::CallKind::of(&tag),
                                 args: self.exprs(template.exprs())?,
                                 ..E::Call::default()
                             },
@@ -1002,15 +1013,19 @@ impl<'a> Converter<'a, '_> {
                     loc,
                 )
             }
-            ExprKind::Call(call) => JsExpr::init(
-                E::Call {
-                    target: self.expr(call.callee())?,
-                    args: self.exprs(call.args())?,
-                    optional_chain: Self::chain(call.chain()),
-                    ..E::Call::default()
-                },
-                loc,
-            ),
+            ExprKind::Call(call) => {
+                let target = self.expr(call.callee())?;
+                JsExpr::init(
+                    E::Call {
+                        target,
+                        kind: E::CallKind::of(&target),
+                        args: self.exprs(call.args())?,
+                        optional_chain: Self::chain(call.chain()),
+                        ..E::Call::default()
+                    },
+                    loc,
+                )
+            }
             ExprKind::New(call) => JsExpr::init(
                 E::New {
                     target: self.expr(call.callee())?,
@@ -1090,11 +1105,16 @@ impl<'a> Converter<'a, '_> {
                 let keyword = Span::new(span.start, span.start + "import".len() as u32);
                 self.recorded.push(Recorded::DynamicImport(keyword));
                 let missing = JsExpr::init(E::Missing {}, loc);
+                let phase = match expr.import_call_phase() {
+                    Some(ImportPhase::Defer) => bun_ast::ImportPhase::Defer,
+                    Some(ImportPhase::Source) => bun_ast::ImportPhase::Source,
+                    Some(ImportPhase::Evaluation) | None => bun_ast::ImportPhase::Evaluation,
+                };
                 JsExpr::init(
                     E::Import {
                         expr: args.get(0).map_or(Ok(missing), |it| self.expr(it))?,
                         options: args.get(1).map_or(Ok(missing), |it| self.expr(it))?,
-                        import_record_index: u32::MAX,
+                        import_record_index: E::Import::no_record(phase),
                         namespace_ref: Ref::NONE,
                     },
                     loc,
@@ -1162,7 +1182,7 @@ impl<'a> Converter<'a, '_> {
             });
         }
         Ok(E::Template {
-            tag,
+            tag: tag.map(E::TemplateTag::new),
             parts: leak(parts),
             head: contents(0),
         })
@@ -1174,7 +1194,7 @@ impl<'a> Converter<'a, '_> {
         match tag.kind() {
             // A name that starts with a lowercase letter is a host element.
             ExprKind::Ident(name) if !name.bytes().first().is_some_and(u8::is_ascii_uppercase) => {
-                self.string(name.bytes(), tag.span())
+                Ok(self.string(name.bytes(), tag.span()))
             }
             _ => self.expr(tag),
         }

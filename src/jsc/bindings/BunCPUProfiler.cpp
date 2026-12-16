@@ -945,6 +945,11 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 
 } // namespace Bun
 
+extern "C" bool Bun__isCPUProfilerRunning()
+{
+    return Bun::isCPUProfilerRunning();
+}
+
 extern "C" void Bun__startCPUProfiler(JSC::VM* vm)
 {
     Bun::startCPUProfiler(*vm);
@@ -956,9 +961,9 @@ extern "C" void Bun__stopCPUProfiler(JSC::VM* vm, BunString* outJSON, BunString*
     WTF::String textResult;
     Bun::stopCPUProfiler(*vm, outJSON ? &jsonResult : nullptr, outText ? &textResult : nullptr);
     if (outJSON)
-        *outJSON = Bun::toStringRef(jsonResult);
+        *outJSON = Bun::toStringRef(jsonResult).leak();
     if (outText)
-        *outText = Bun::toStringRef(textResult);
+        *outText = Bun::toStringRef(textResult).leak();
 }
 
 // Returns the sampling profiler's text report: top functions, then top bytecodes.
@@ -976,5 +981,5 @@ extern "C" void Bun__SamplingProfiler__report(JSC::VM* vm, BunString* out)
         profiler->reportTopFunctions(report);
         profiler->reportTopBytecodes(report);
     }
-    *out = Bun::toStringRef(report.toString());
+    *out = Bun::toStringRef(report.toString()).leak();
 }

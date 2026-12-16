@@ -85,6 +85,7 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         forms: parts.forms,
         use_counts: walk.use_counts.clone(),
         calls_by_name: walk.calls_by_name.clone(),
+        functions_calling_themselves: walk.functions_calling_themselves.clone(),
         made_at_first_read: walk.made_at_first_read.clone(),
         is_made_at_first_read,
         created_at_each_read: walk.created_at_each_read.clone(),
@@ -95,10 +96,10 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         initial_functions: parts.placements.initial_functions,
         lexical_owners: parts.lexical_owners,
         arguments_objects: parts.arguments_objects,
+        functions_that_name_arguments_once: walk.functions_that_name_arguments_once.clone(),
         initialized_holders,
         registries: parts.registries,
-        has_wrapper_parameters: walk.has_wrapper_parameters,
-        wrapper_slots: walk.wrapper_slots,
+        wrapper: walk.wrapper,
     }
 }
 
@@ -259,7 +260,7 @@ fn compute_function_summaries(
             captures: start..captures.len() as u32,
         });
     }
-    summaries.sort_unstable_by_key(|summary| summary.key);
+    summaries.shared_sort_by_key(|summary| summary.key);
     debug_assert!(summaries.is_sorted_by(|first, second| first.key < second.key));
     (summaries, captures)
 }
@@ -278,8 +279,10 @@ fn index_source_functions(context: &Context<'_, '_>, summaries: &[FunctionSummar
 
 fn argument_reads(context: &Context<'_, '_>, function: FnId) -> impl Iterator<Item = ArgumentRead> {
     let walked = context.walk.function_of_fn[function.idx()];
-    let reads = context.walk.argument_reads.iter();
-    let reads = reads.filter(move |read| Some(read.0) == walked);
+    let reads = &context.walk.argument_reads[..];
+    let in_front = |walked| reads.partition_point(|read| read.0 < walked);
+    let reads = reads[walked.map_or(reads.len(), in_front)..].iter();
+    let reads = reads.take_while(move |read| Some(read.0) == walked);
     reads.map(|read| read.1)
 }
 
@@ -313,7 +316,7 @@ fn compute_entry_flags(
         FunctionKey::ModuleBody(_) => {
             let has = |slot: ScopeSlot| has_slot(&parts.placements, context.file_scope, slot);
             let mut flags = compute_arguments_entry_flags(parts, CodeUnit::File);
-            if has(ScopeSlot::This) && context.walk.has_wrapper_parameters {
+            if has(ScopeSlot::This) && context.walk.wrapper.has_parameters() {
                 flags |= FunctionFlags::HAS_THIS;
             }
             if has(ScopeSlot::Callee) {

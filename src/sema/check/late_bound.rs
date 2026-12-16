@@ -22,6 +22,7 @@ pub(super) enum LateBoundConflict {
 
 /// A symbol with `CheckFlagsLate`. If `combineSymbolTables` merged it with an early-bound symbol,
 /// this is the clone of the early-bound symbol instead.
+#[derive(Clone)]
 struct LateBoundSymbol {
     /// `symbol.Flags`
     flags: SymFlags,
@@ -29,13 +30,16 @@ struct LateBoundSymbol {
     declarations: Arc<Vec<(FileId, Decl)>>,
     /// `symbol.ValueDeclaration`
     value_declaration: Option<(FileId, Decl)>,
-    /// `getMergedSymbol(symbol).CheckFlags&CheckFlagsLate != 0`. `cloneSymbol` doesn't copy the flag.
-    is_late: bool,
+    /// The declaration whose name is `links.nameType`: `lateBindMember` stores it in every call, so it is the one of
+    /// the last call, even if that one isn't in `symbol.Declarations`. `None` if `getMergedSymbol(symbol)` doesn't have
+    /// `CheckFlagsLate`, which `cloneSymbol` doesn't copy.
+    named_by: Option<(FileId, Decl)>,
     flags_of_declarations: std::cell::Cell<Option<SymFlags>>,
 }
 
 /// The symbols that `getResolvedMembersOrExportsOfSymbol` adds to the binder's table for one side
 /// of a container (members or exports).
+#[derive(Clone)]
 pub(super) struct LateBoundSymbols {
     symbols: Vec<LateBoundSymbol>,
     /// Maps a declaration to its symbol's index in `symbols`.
@@ -61,17 +65,17 @@ pub(super) type LateBoundMembers = Option<std::rc::Rc<LateBoundSymbols>>;
 
 const RECENT_SIDES: usize = 64;
 
-const NO_SIDE: (Sym, bool) = (
+const NO_SIDE: (Sym, ClassSide) = (
     Sym {
         file: FileId(u32::MAX),
         id: SymbolId::NONE,
     },
-    false,
+    ClassSide::Instance,
 );
 
 pub(super) struct LateBoundSides {
-    known: FxHashMap<(Sym, bool), LateBoundMembers>,
-    recent_without_members: [(Sym, bool); RECENT_SIDES],
+    known: FxHashMap<(Sym, ClassSide), LateBoundMembers>,
+    recent_without_members: [(Sym, ClassSide); RECENT_SIDES],
 }
 
 impl Default for LateBoundSides {
@@ -85,12 +89,12 @@ impl Default for LateBoundSides {
 
 impl LateBoundSides {
     #[inline]
-    fn recent_position_of(side: (Sym, bool)) -> usize {
-        (side.0.id.idx() * 2 + usize::from(side.1)) % RECENT_SIDES
+    fn recent_position_of(side: (Sym, ClassSide)) -> usize {
+        (side.0.id.idx() * 2 + side.1 as usize) % RECENT_SIDES
     }
 
     #[inline]
-    fn find(&mut self, side: (Sym, bool)) -> Option<LateBoundMembers> {
+    fn find(&mut self, side: (Sym, ClassSide)) -> Option<LateBoundMembers> {
         let recent = &mut self.recent_without_members[Self::recent_position_of(side)];
         if *recent == side {
             return Some(None);
@@ -102,15 +106,15 @@ impl LateBoundSides {
         Some(known.clone())
     }
 
-    fn get(&self, side: (Sym, bool)) -> Option<&LateBoundMembers> {
+    fn get(&self, side: (Sym, ClassSide)) -> Option<&LateBoundMembers> {
         self.known.get(&side)
     }
 
-    fn contains(&self, side: (Sym, bool)) -> bool {
+    fn contains(&self, side: (Sym, ClassSide)) -> bool {
         self.known.contains_key(&side)
     }
 
-    fn insert(&mut self, side: (Sym, bool), members: LateBoundMembers) {
+    fn insert(&mut self, side: (Sym, ClassSide), members: LateBoundMembers) {
         let recent = &mut self.recent_without_members[Self::recent_position_of(side)];
         if *recent == side {
             *recent = NO_SIDE;
@@ -120,7 +124,7 @@ impl LateBoundSides {
 
     pub(super) fn retain(
         &mut self,
-        is_kept: impl FnMut(&(Sym, bool), &mut LateBoundMembers) -> bool,
+        is_kept: impl FnMut(&(Sym, ClassSide), &mut LateBoundMembers) -> bool,
     ) {
         self.recent_without_members = [NO_SIDE; RECENT_SIDES];
         self.known.retain(is_kept);
@@ -171,13 +175,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let hir = self.hir(file);
         let (parent, name) = (bound.symbol(symbol).parent, bound.symbol(symbol).name);
-        let is_static = match declaration {
-            Decl::Member(member) => hir[member].flags.contains(Flags::STATIC),
-            Decl::Expando(_) => true,
-            Decl::ThisProperty(_) if parent.is_some() => {
-                bound.lookup(bound.symbol(parent).exports, name) == Some(symbol)
+        let side = match declaration {
+            Decl::Member(member) => ClassSide::of(hir[member].flags),
+            Decl::Expando(_) => ClassSide::Static,
+            Decl::ThisProperty(_)
+                if parent.is_some()
+                    && bound.lookup(bound.symbol(parent).exports, name) == Some(symbol) =>
+            {
+                ClassSide::Static
             }
-            _ => false,
+            _ => ClassSide::Instance,
         };
         // `getLateBoundSymbol` calls `hasLateBindableName` before it requests the parent's members,
         // while their links are still empty. So a name whose type needs those members is circular
@@ -194,13 +201,13 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return None;
         }
-        let side = (self.sym_among(file, bound, parent), is_static);
+        let container = self.sym_among(file, bound, parent);
         let requests_members_itself =
             name == known::computed && matches!(declaration, Decl::Member(_));
         if requests_members_itself {
-            self.late_binding_by_symbol.push(side);
+            self.late_binding_by_symbol.push((container, side));
         }
-        let late = self.late_bound_members(side.0, is_static);
+        let late = self.late_bound_members(container, side);
         if requests_members_itself {
             self.late_binding_by_symbol.pop();
         }
@@ -314,9 +321,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// `EmitResolver.IsLateBound`
     pub(super) fn is_late_bound(&mut self, file: FileId, m: MemberId) -> bool {
         match self.late_bound_symbol(file, Decl::Member(m)) {
-            Some((late, symbol)) => late.symbols[symbol].is_late,
+            Some((late, symbol)) => late.symbols[symbol].named_by.is_some(),
             None => self.is_late_bound_by_another_call(file, m),
         }
+    }
+
+    /// The declaration whose name is `links.nameType` of `getSymbolOfDeclaration(declaration)`. `None` if that symbol
+    /// isn't late-bound, or if `combineSymbolTables` merged it into an early-bound symbol, whose clone has no
+    /// `nameType`.
+    pub(super) fn declaration_naming_late_bound_symbol(
+        &mut self,
+        file: FileId,
+        declaration: Decl,
+    ) -> Option<(FileId, Decl)> {
+        let (late, symbol) = self.late_bound_symbol(file, declaration)?;
+        late.symbols[symbol].named_by
     }
 
     /// `symbol.Flags`, `symbol.ValueDeclaration` and `symbol.Declarations` of a property's symbol.
@@ -333,6 +352,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => files.decls_of(sym),
         };
         let Some(&(file, first)) = declarations.first() else {
+            cold_path();
             return (property.flags, None, List::default());
         };
         let bound = match file == sym.file {
@@ -342,6 +362,7 @@ impl<'p, 's> Checker<'p, 's> {
         let early = bound.symbol_of_declaration(first);
         match self.late_bound_symbol_among(file, first, bound, early) {
             Some((late, symbol)) => {
+                cold_path();
                 let symbol = &late.symbols[symbol];
                 let declarations = list_of_declarations(&symbol.declarations);
                 (symbol.flags, symbol.value_declaration, declarations)
@@ -376,10 +397,12 @@ impl<'p, 's> Checker<'p, 's> {
         let symbol = bound.symbol_of_declaration(declaration);
         if symbol.is_some() && bound.symbol(symbol).name != known::computed {
             let parent = bound.symbol(symbol).parent;
-            let is_static = matches!(declaration, Decl::Member(member)
-                if self.hir(file)[member].flags.contains(Flags::STATIC));
+            let side = match declaration {
+                Decl::Member(member) => ClassSide::of(self.hir(file)[member].flags),
+                _ => ClassSide::Instance,
+            };
             if parent.is_some()
-                && !(self.late_bound_members).contains((files.sym(file, parent), is_static))
+                && !(self.late_bound_members).contains((files.sym(file, parent), side))
             {
                 return files.decls_of(files.sym(file, symbol));
             }
@@ -416,7 +439,7 @@ impl<'p, 's> Checker<'p, 's> {
         name: Atom,
         early: Sym,
     ) -> Option<Sym> {
-        let Some(late) = self.late_bound_members(container, true) else {
+        let Some(late) = self.late_bound_members(container, ClassSide::Static) else {
             return Some(early);
         };
         let mut replaced_aliases = late.replaced_aliases.iter();
@@ -437,8 +460,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let container = self.files().sym(file, symbol.parent);
-        let is_static = self.hir(file)[m].flags.contains(Flags::STATIC);
-        let late = self.late_bound_members(container, is_static);
+        let late = self.late_bound_members(container, ClassSide::of(self.hir(file)[m].flags));
         late.is_some_and(|late| {
             late.bound_by_another_call
                 .contains(&(file, Decl::Member(m)))
@@ -449,24 +471,24 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn late_bound_members(
         &mut self,
         container: Sym,
-        is_static: bool,
+        side: ClassSide,
     ) -> LateBoundMembers {
-        match self.late_bound_members.find((container, is_static)) {
+        match self.late_bound_members.find((container, side)) {
             Some(known) => known,
-            None => self.resolve_late_bound_members(container, is_static),
+            None => self.resolve_late_bound_members(container, side),
         }
     }
 
     #[inline(never)]
-    fn resolve_late_bound_members(&mut self, container: Sym, is_static: bool) -> LateBoundMembers {
-        let side = (container, is_static);
+    fn resolve_late_bound_members(&mut self, container: Sym, side: ClassSide) -> LateBoundMembers {
+        let side_key = (container, side);
         let files = self.files();
         // `links[resolutionKind] = earlySymbols` runs before the late-bound members are added, so a
         // recursive query gets only the early-bound members. If `symbol.Members` is nil, the links
         // stay nil too and a recursive query starts over. `symbol.Exports` is never nil: it has
         // `prototype`, or the symbol that `addLateBoundAssignmentDeclarationToSymbol` adds.
-        if is_static || files.has_members_table(container) {
-            self.late_bound_members.insert(side, None);
+        if side == ClassSide::Static || files.has_members_table(container) {
+            self.late_bound_members.insert(side_key, None);
         }
         // `getMembersOfDeclaration`: the members with a dynamic name, each with its `decl.Symbol().Flags`.
         let mut computed: Vec<(FileId, Decl, PropKey, SymFlags)> = Vec::new();
@@ -496,14 +518,14 @@ impl<'p, 's> Checker<'p, 's> {
             };
             for m in members.iter().filter(|&m| is_dynamic(hir[m].key)) {
                 if let Some(flags) = flags_of_member(&hir[m])
-                    && hir[m].flags.contains(Flags::STATIC) == is_static
+                    && ClassSide::of(hir[m].flags) == side
                 {
                     computed.push((file, Decl::Member(m), hir[m].key, flags.0));
                 }
             }
         }
         // `checkObjectLiteral` uses the exports as the binder produced them.
-        if is_static
+        if side == ClassSide::Static
             && !files.flags(container).contains(SymFlags::OBJECT_LITERAL)
             && let Some(assignments) = files.export(container, known::assignment_declaration)
         {
@@ -519,9 +541,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        let early_symbol = |name: Atom| match is_static {
-            true => files.export(container, name),
-            false => files.member(container, name),
+        let early_symbol = |name: Atom| match side {
+            ClassSide::Static => files.export(container, name),
+            ClassSide::Instance => files.member(container, name),
         };
         // `lateBindMember`. `late_symbols` is its `lateSymbols` table: name to index in `late`.
         let mut late: Vec<LateBoundSymbol> = Vec::new();
@@ -532,10 +554,21 @@ impl<'p, 's> Checker<'p, 's> {
         let mut bound_by_another_call = Vec::new();
         let mut conflicts = Vec::new();
         // A call that started over hasn't stored anything in the links either, so only the outermost call is recorded.
-        let is_outermost = !self.late_binding.iter().any(|it| (it.1, it.2) == side);
+        let is_outermost = !self.late_binding.iter().any(|it| (it.1, it.2) == side_key);
+        let can_start_over = side == ClassSide::Instance
+            && !computed.is_empty()
+            && !files.has_members_table(container);
         if is_outermost {
-            self.late_binding
-                .push((self.stack.len(), container, is_static));
+            if can_start_over
+                && let Some(index) =
+                    (self.p.members_bound_in_several_calls).get(&self.task, &container)
+            {
+                let known = self.p.late_bound_tables.lock()[index as usize].clone();
+                let known: LateBoundMembers = Some(std::rc::Rc::new(known));
+                self.late_bound_members.insert(side_key, known.clone());
+                return known;
+            }
+            self.late_binding.push((self.stack.len(), container, side));
         }
         for &(file, declaration, key, flags) in &computed {
             // `hasLateBindableName`
@@ -575,12 +608,14 @@ impl<'p, 's> Checker<'p, 's> {
                     flags: SymFlags::empty(),
                     declarations: Arc::default(),
                     value_declaration: None,
-                    is_late: true,
+                    named_by: Some((file, declaration)),
                     flags_of_declarations: Default::default(),
                 });
             }
-            // `addDeclarationToLateBoundSymbol`
             let symbol = &mut late[index];
+            // `setNameType`
+            symbol.named_by = Some((file, declaration));
+            // `addDeclarationToLateBoundSymbol`
             if symbol.declarations.is_empty() || !flags.contains(SymFlags::REPLACEABLE_BY_METHOD) {
                 symbol.flags |= flags;
                 Arc::make_mut(&mut symbol.declarations).push((file, declaration));
@@ -630,7 +665,7 @@ impl<'p, 's> Checker<'p, 's> {
             match resolved_target {
                 AliasTarget::Symbol(resolved) if resolved == target => {
                     let merged = &mut late[index];
-                    merged.is_late = false;
+                    merged.named_by = None;
                     merged.flags |= target_flags;
                     Arc::make_mut(&mut merged.declarations).splice(0..0, files.decls_of(target));
                     let target_value_declaration = files.value_declaration(target);
@@ -641,7 +676,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 AliasTarget::Symbol(resolved) if !is_excluded(files.flags(resolved)) => {
-                    late[index].is_late = false;
+                    late[index].named_by = None;
                     replaced_aliases.push((name, Some(resolved)));
                 }
                 // "return source"
@@ -653,13 +688,15 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // This table replaces the one from a call that started over, but keeps the conflicts that call reported.
-        if let Some(Some(replaced)) = self.late_bound_members.get(side) {
+        // This table replaces the one from a call that started over, but keeps the conflicts that call reported, and
+        // the declarations that call bound keep its symbols.
+        let replaced = self.late_bound_members.get(side_key).cloned().flatten();
+        if let Some(replaced) = &replaced {
             conflicts.extend(replaced.conflicts.iter().cloned());
         }
         let is_empty = late.is_empty() && bound_by_another_call.is_empty();
         let late: LateBoundMembers = (!is_empty).then(|| {
-            let symbol_of = late
+            let mut symbol_of: FxHashMap<(FileId, Decl), u32> = late
                 .iter()
                 .zip(0..)
                 .flat_map(|(symbol, index)| {
@@ -668,6 +705,13 @@ impl<'p, 's> Checker<'p, 's> {
                 })
                 .chain(unlisted)
                 .collect();
+            if let Some(replaced) = &replaced {
+                let first = late.len() as u32;
+                late.extend(replaced.symbols.iter().cloned());
+                for (&declaration, &index) in &replaced.symbol_of {
+                    symbol_of.entry(declaration).or_insert(first + index);
+                }
+            }
             std::rc::Rc::new(LateBoundSymbols {
                 symbols: late,
                 symbol_of,
@@ -676,7 +720,20 @@ impl<'p, 's> Checker<'p, 's> {
                 conflicts,
             })
         });
-        self.late_bound_members.insert(side, late.clone());
+        self.late_bound_members.insert(side_key, late.clone());
+        if is_outermost
+            && can_start_over
+            && let Some(late) = &late
+            && !late.bound_by_another_call.is_empty()
+        {
+            let index = {
+                let mut tables = self.p.late_bound_tables.lock();
+                tables.push(LateBoundSymbols::clone(late));
+                tables.len() as u32 - 1
+            };
+            let table = &self.p.members_bound_in_several_calls;
+            table.insert(&self.task, container, index, Stored::new());
+        }
         late
     }
 }

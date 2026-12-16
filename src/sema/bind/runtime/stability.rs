@@ -1,5 +1,6 @@
 use super::bits::has_bit;
 use super::declaration_kinds::pattern_root;
+use super::lookup::is_global_of_script;
 use super::queries::{find_entry, find_symbol};
 use super::references::is_loop_head;
 use super::{
@@ -9,6 +10,7 @@ use super::{
 use crate::atom::Atom;
 use crate::bind::{Bound, BoundBuilder, ClassOwner, Decl, FnOwner, Parent, PatParent, SymbolId};
 use crate::hir::*;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone)]
@@ -22,6 +24,7 @@ struct StabilityPass<'a, 's> {
     hir: &'a File<'s>,
     bound: &'a BoundBuilder,
     initializers: Vec<Initializers>,
+    initialized_first: Vec<SymbolId>,
 }
 
 pub(super) fn compute_stability(input: &mut RuntimeInput<'_, '_>) {
@@ -29,6 +32,7 @@ pub(super) fn compute_stability(input: &mut RuntimeInput<'_, '_>) {
         hir: input.hir,
         bound: &*input.bound,
         initializers: vec![Initializers::None; input.bound.symbols.len()],
+        initialized_first: Vec::new(),
     };
     pass.add_patterns();
     pass.add_functions();
@@ -45,14 +49,28 @@ pub(super) fn compute_stability(input: &mut RuntimeInput<'_, '_>) {
             *recorded = BindingStability::Stored;
         }
     }
+    // Any code may store to the globals of a script, and read them.
+    let mut scripts = input.hir.global_code();
+    scripts.retain(|it| it.1 == GlobalCode::Script);
+    for (function, _) in scripts {
+        let scope = &pass.bound.scopes[pass.bound.fns[function.idx()].scope.idx()];
+        for &(_, local) in pass.bound.table(scope.locals) {
+            if is_global_of_script(pass.hir, pass.bound, local) {
+                stabilities[local.idx()] = BindingStability::Stored;
+            }
+        }
+    }
     let initializers = pass.initializers.iter().map(|recorded| match *recorded {
         Initializers::One(decl) => Some(decl),
         Initializers::None | Initializers::Several => None,
     });
     let initializers = initializers.collect();
+    let mut initialized_first = pass.initialized_first;
+    initialized_first.sort_by_u32(|symbol| symbol.0);
     let stability = &mut input.bound.runtime.stability;
     stability.stabilities = stabilities;
     stability.initializers = initializers;
+    stability.initialized_first = initialized_first;
     let has_mapped_argument = stability
         .stabilities
         .contains(&BindingStability::MappedArgument);
@@ -172,6 +190,9 @@ impl StabilityPass<'_, '_> {
             None => Decl::Var(name),
         };
         self.add(symbol, decl);
+        if hir[declaration].flags.contains(Flags::INITIALIZED_FIRST) {
+            self.initialized_first.push(symbol);
+        }
         if is_var && (is_head || is_repeated(hir, bound, statement)) {
             self.add_repeated(symbol);
         }

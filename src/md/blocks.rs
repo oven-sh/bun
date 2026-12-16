@@ -2,7 +2,7 @@ use crate::autolinks::is_list_item_mark;
 use crate::compat;
 use crate::helpers;
 use crate::parser::{self, Parser};
-use crate::types::{self, BlockType, Container, Line, OFF, VerbatimLine};
+use crate::types::{self, BlockType, Container, HtmlBlockType, Line, OFF, VerbatimLine};
 
 type BlockHeader = parser::BlockHeader;
 
@@ -28,12 +28,12 @@ impl Parser<'_> {
         }
 
         self.end_current_block()?;
-        if self.track {
-            self.renderer.ptr.line_starts(&self.line_starts);
+        if let Some(track) = &self.track {
+            self.renderer.ptr.line_starts(&track.line_starts);
         }
 
         // Build ref def hashtable
-        self.build_ref_def_hashtable()?;
+        self.build_ref_def_hashtable();
 
         // Process all blocks
         self.line_beg = OFF::MAX;
@@ -53,8 +53,8 @@ impl Parser<'_> {
     ) -> Result<(), parser::Error> {
         let mut off = off_start;
         self.line_beg = off_start;
-        if self.track {
-            self.line_starts.push(off_start);
+        if let Some(track) = &mut self.track {
+            track.line_starts.push(off_start);
         }
         let mut total_indent: u32 = 0;
         let mut n_parents: u32 = 0;
@@ -165,7 +165,7 @@ impl Parser<'_> {
         loop {
             if self.is_directive_end {
                 line.r#type = LineType::Blank;
-                self.html_block_type = 0;
+                self.html_block_type = None;
                 break;
             }
 
@@ -178,8 +178,8 @@ impl Parser<'_> {
                     if self.is_closing_code_fence(off, pivot_line.data) {
                         line.r#type = LineType::Blank; // ending fence treated as blank
                         self.last_line_has_list_loosening_effect = false;
-                        if let Some(cb_off) = self.current_block {
-                            self.get_block_header_at(cb_off).flags |= types::BLOCK_CLOSED;
+                        if let Some(block) = &mut self.current_block {
+                            block.flags |= types::BLOCK_CLOSED;
                         }
                         break;
                     }
@@ -200,29 +200,28 @@ impl Parser<'_> {
             }
 
             // Check for HTML block continuation (BEFORE blank line check, like md4c)
-            if effective_pivot_type == LineType::Html && self.html_block_type > 0 {
+            if effective_pivot_type == LineType::Html
+                && let Some(block_type) = self.html_block_type
+            {
                 if n_parents < self.n_containers {
                     // HTML block is implicitly ended when enclosing container closes
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                 } else {
-                    if self.is_html_block_end_condition(off, self.html_block_type)
+                    if self.is_html_block_end_condition(off, block_type)
                         && !(line.indent > 0
-                            && self.html_block_type >= 6
+                            && block_type.ends_at_blank_line()
                             && compat::only_a_line_without_blanks_ends_html(&self.flags))
                     {
-                        // Save type before clearing (md4c uses a local variable)
-                        let ended_type = self.html_block_type;
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
 
-                        // Types 6 and 7 end conditions also serve as blank lines
-                        if ended_type == 6 || ended_type == 7 {
+                        if block_type.ends_at_blank_line() {
                             line.r#type = LineType::Blank;
                             line.indent = 0;
                             is_empty = true;
                             break;
                         }
-                        if let Some(cb_off) = self.current_block {
-                            self.get_block_header_at(cb_off).flags |= types::BLOCK_CLOSED;
+                        if let Some(block) = &mut self.current_block {
+                            block.flags |= types::BLOCK_CLOSED;
                         }
                     }
                     line.r#type = LineType::Html;
@@ -250,16 +249,15 @@ impl Parser<'_> {
                         && n_brothers + n_children == 0
                         && self.containers[(n_parents - 1) as usize].ch != b'>';
 
-                    // HTML block types 6 and 7 end on a blank line
-                    if self.html_block_type >= 6 {
-                        self.html_block_type = 0;
-                    }
+                    self.html_block_type.take_if(|it| it.ends_at_blank_line());
 
                     // md4c issue #6: Track empty list items that start with 2+ blank lines.
                     // A list item can begin with at most one blank line.
                     if n_parents > 0
                         && self.containers[(n_parents - 1) as usize].ch != b'>'
-                        && !self.containers[(n_parents - 1) as usize].is_task
+                        && self.containers[(n_parents - 1) as usize]
+                            .task_mark
+                            .is_none()
                         && n_brothers + n_children == 0
                         && self.current_block.is_none()
                         && self.last_header_opens_list_item
@@ -306,10 +304,11 @@ impl Parser<'_> {
                 && (self.text[off as usize] == b'=' || self.text[off as usize] == b'-')
                 && n_parents == self.n_containers
             {
-                let setext_result = self.is_setext_underline(off);
-                if setext_result.is_setext && !self.current_block_is_only_ref_defs() {
+                if let Some(level) = self.match_setext_underline(off)
+                    && !self.current_block_is_only_ref_defs()
+                {
                     line.r#type = LineType::Setextunderline;
-                    line.data = setext_result.level;
+                    line.data = level;
                     break;
                 }
             }
@@ -329,8 +328,7 @@ impl Parser<'_> {
 
             // Check for brother container (another list item in same list)
             if n_parents < self.n_containers && n_brothers + n_children == 0 {
-                let cont_result = self.is_container_mark(line.indent, off);
-                if cont_result.is_container {
+                if let Some(cont_result) = self.match_container_mark(line.indent, off) {
                     if self.is_container_compatible(
                         &self.containers[n_parents as usize],
                         &cont_result.container,
@@ -367,7 +365,7 @@ impl Parser<'_> {
                         self.containers[n_parents as usize].mark_end = container.mark_end;
 
                         // HTML block ends when a new sibling container starts
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
 
                         n_brothers += 1;
                         continue;
@@ -385,8 +383,7 @@ impl Parser<'_> {
 
             // Check for new container block
             if line.indent < self.code_indent_offset {
-                let cont_result = self.is_container_mark(line.indent, off);
-                if cont_result.is_container {
+                if let Some(cont_result) = self.match_container_mark(line.indent, off) {
                     container = cont_result.container;
                     container.mark_beg = off;
                     container.mark_end = cont_result.off;
@@ -447,7 +444,7 @@ impl Parser<'_> {
                             }
 
                             n_children += 1;
-                            self.push_container(&container)?;
+                            self.push_container(&container);
                             continue;
                         }
                     } else {
@@ -490,7 +487,7 @@ impl Parser<'_> {
                         }
 
                         n_children += 1;
-                        self.push_container(&container)?;
+                        self.push_container(&container);
                         continue;
                     }
                 }
@@ -501,8 +498,7 @@ impl Parser<'_> {
                 && off < self.size
                 && self.text[off as usize] == b'#'
             {
-                let atx_result = self.is_atx_header_line(off);
-                if atx_result.is_atx {
+                if let Some(atx_result) = self.match_atx_header_line(off) {
                     line.r#type = LineType::Atxheader;
                     line.data = atx_result.level;
                     line.beg = atx_result.content_beg;
@@ -543,10 +539,9 @@ impl Parser<'_> {
                     || self.text[off as usize] == b'~'
                     || (self.text[off as usize] == b'$' && self.flags.math_blocks))
             {
-                let fence_result = self.is_opening_code_fence(off);
-                if fence_result.is_fence {
+                if let Some(fence_data) = self.match_opening_code_fence(off) {
                     line.r#type = LineType::Fencedcode;
-                    line.data = fence_result.fence_data;
+                    line.data = fence_data;
                     line.enforce_new_block = true;
                     break;
                 }
@@ -558,20 +553,22 @@ impl Parser<'_> {
                 && self.text[off as usize] == b'<'
                 && !self.flags.no_html_blocks
             {
-                self.html_block_type = self.is_html_block_start_condition(off);
+                self.html_block_type = self.match_html_block_start(off);
 
-                // Type 7 can't interrupt paragraph
-                if self.html_block_type == 7 && effective_pivot_type == LineType::Text {
+                // A complete tag can't interrupt paragraph
+                if self.html_block_type == Some(HtmlBlockType::CompleteTag)
+                    && effective_pivot_type == LineType::Text
+                {
                     if n_parents < self.n_containers
                         && n_brothers + n_children == 0
                         && compat::complete_tag_ends_lazy_paragraph(&self.flags)
                     {
                         n_parents = self.n_containers;
                     } else {
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
                     }
                 }
-                if self.html_block_type > 0
+                if self.html_block_type.is_some()
                     && effective_pivot_type == LineType::Text
                     && n_brothers + n_children == 0
                     && compat::tag_does_not_end_a_list(&self.flags)
@@ -580,14 +577,14 @@ impl Parser<'_> {
                     n_parents = self.n_containers;
                 }
 
-                if self.html_block_type > 0 {
-                    line.data = if self.html_block_type <= 5 {
-                        types::BLOCK_HTML_UNTIL_TEXT
-                    } else {
+                if let Some(block_type) = self.html_block_type {
+                    line.data = if block_type.ends_at_blank_line() {
                         0
+                    } else {
+                        types::BLOCK_HTML_UNTIL_TEXT
                     };
-                    if self.is_html_block_end_condition(off, self.html_block_type) {
-                        self.html_block_type = 0;
+                    if self.is_html_block_end_condition(off, block_type) {
+                        self.html_block_type = None;
                         line.data |= types::BLOCK_CLOSED;
                     }
                     line.enforce_new_block = true;
@@ -616,19 +613,19 @@ impl Parser<'_> {
                     starts_container: &|line_beg| self.starts_container_in_paragraph(line_beg),
                 });
                 if let Some(end) = end {
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                     line.data = types::BLOCK_EXTENSION | types::BLOCK_CLOSED;
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
                     let end = end.clamp(off, self.size);
-                    while self.track
+                    while let Some(track) = &mut self.track
                         && let Some(len) = bun_core::strings::index_of_char_usize(
                             &self.text[off as usize..end as usize],
                             b'\n',
                         )
                     {
                         off += len as OFF + 1;
-                        self.line_starts.push(off);
+                        track.line_starts.push(off);
                     }
                     off = end;
                     break;
@@ -651,25 +648,23 @@ impl Parser<'_> {
                     || self.text[off as usize] == b':')
                 && n_parents == self.n_containers
             {
-                let tbl_result = self.is_table_underline(off);
-                if tbl_result.is_underline
+                if let Some(col_count) = self.match_table_underline(off)
                     && self.current_block.is_some()
-                    && self.current_block_lines.len() >= 1
+                    && let [lines_before @ .., header_line] = self.current_block_lines()
                 {
                     // GFM: validate that header row column count matches delimiter row column count.
-                    let header_line = self.current_block_lines[self.current_block_lines.len() - 1];
                     let header_cols =
                         self.count_table_row_columns(header_line.beg, header_line.end);
                     let is_header_too_far_in = header_line.indent >= self.code_indent_offset
                         && compat::indented_line_is_no_table_header(&self.flags);
-                    let interrupts_paragraph = self.current_block_lines.len() > 1
+                    let interrupts_paragraph = !lines_before.is_empty()
                         && compat::table_does_not_interrupt_a_paragraph(&self.flags);
-                    if (header_cols == tbl_result.col_count
+                    if (header_cols == col_count
                         || compat::table_header_has_any_number_of_cells(&self.flags))
                         && !is_header_too_far_in
                         && !interrupts_paragraph
                     {
-                        line.data = tbl_result.col_count;
+                        line.data = col_count;
                         line.r#type = LineType::Tableunderline;
                         break;
                     }
@@ -714,9 +709,8 @@ impl Parser<'_> {
                     } else {
                         &mut container
                     };
-                    task_container.is_task = true;
-                    task_container.task_mark_off = OFF::try_from(tmp + 1).expect("int cast");
-                    off = OFF::try_from(tmp + 3).expect("int cast");
+                    task_container.task_mark = Some(self.text[(tmp + 1) as usize]);
+                    off = tmp + 3;
                     while off < self.size && helpers::is_blank(self.text[off as usize]) {
                         off += 1;
                     }
@@ -797,7 +791,6 @@ impl Parser<'_> {
         }
 
         // Flush current leaf block before any container transitions
-        // so that VerbatimLine data stays contiguous after its BlockHeader.
         if (n_children == 0 && n_parents + n_brothers < self.n_containers)
             || n_brothers > 0
             || n_children > 0
@@ -814,23 +807,17 @@ impl Parser<'_> {
         // Enter brother containers
         if n_brothers > 0 {
             // Close old LI, open new LI
-            self.push_container_bytes(
+            self.push_container_block(
                 BlockType::Li,
-                if self.containers[n_parents as usize].is_task {
-                    self.text[self.containers[n_parents as usize].task_mark_off as usize] as u32
-                } else {
-                    0
-                },
+                self.containers[n_parents as usize]
+                    .task_mark
+                    .map_or(0, u32::from),
                 types::BLOCK_CONTAINER_CLOSER,
                 (self.line_beg, self.container_end(n_parents), 0),
             )?;
-            self.push_container_bytes(
+            self.push_container_block(
                 BlockType::Li,
-                if container.is_task {
-                    self.text[container.task_mark_off as usize] as u32
-                } else {
-                    0
-                },
+                container.task_mark.map_or(0, u32::from),
                 types::BLOCK_CONTAINER_OPENER,
                 (
                     self.containers[n_parents as usize].mark_beg,
@@ -838,15 +825,14 @@ impl Parser<'_> {
                     self.containers[n_parents as usize].mark_indent,
                 ),
             )?;
-            self.containers[n_parents as usize].is_task = container.is_task;
-            self.containers[n_parents as usize].task_mark_off = container.task_mark_off;
+            self.containers[n_parents as usize].task_mark = container.task_mark;
         }
 
         if n_children > 0 {
             self.enter_child_containers(n_children)?;
         }
 
-        if self.track {
+        if self.track.is_some() {
             let count = match is_empty {
                 true => self.containers_up_to_quote(),
                 false => self.n_containers,
@@ -870,7 +856,7 @@ impl Parser<'_> {
 
         // Blank line ends current leaf block.
         // Note: blank lines inside fenced code blocks are typed .fencedcode by analyzeLine,
-        // and blank lines inside HTML blocks type 1-5 are typed .html by analyzeLine.
+        // and blank lines inside HTML blocks that they don't end are typed .html by analyzeLine.
         // Only closing fences and actual block-ending blank lines reach here as .blank.
         if line.r#type == LineType::Blank {
             self.end_current_block()?;
@@ -884,18 +870,17 @@ impl Parser<'_> {
         // Opening code fence: start block but don't include fence line as content
         if line.r#type == LineType::Fencedcode && line.enforce_new_block {
             self.end_current_block()?;
-            self.start_new_block(line)?;
+            self.start_new_block(line);
             self.fence_indent = line.indent;
 
             // Extract info string position and store in block data
-            if let Some(cb_off) = self.current_block {
+            if let Some(hdr) = &mut self.current_block {
                 let fence_count = line.data >> 8;
                 let mut info_beg: OFF = line.beg + fence_count;
                 // Skip whitespace before info string
                 while info_beg < line.end && helpers::is_blank(self.text[info_beg as usize]) {
                     info_beg += 1;
                 }
-                let hdr = self.get_block_header_at(cb_off);
                 hdr.data = info_beg;
                 hdr.flags |= types::BLOCK_FENCED_CODE;
             }
@@ -910,8 +895,8 @@ impl Parser<'_> {
         // Single-line blocks
         if line.r#type == LineType::Hr || line.r#type == LineType::Atxheader {
             self.end_current_block()?;
-            self.start_new_block(line)?;
-            self.add_line_to_current_block(line)?;
+            self.start_new_block(line);
+            self.add_line_to_current_block(line);
             self.end_current_block()?;
             *pivot_line = Line {
                 r#type: LineType::Blank,
@@ -922,8 +907,7 @@ impl Parser<'_> {
 
         // Setext underline changes current block to header
         if line.r#type == LineType::Setextunderline {
-            if let Some(cb_off) = self.current_block {
-                let blk = self.get_block_at(cb_off);
+            if let Some(blk) = &mut self.current_block {
                 blk.block_type = BlockType::H;
                 blk.data = line.data;
                 blk.flags |= types::BLOCK_SETEXT_HEADER;
@@ -940,15 +924,12 @@ impl Parser<'_> {
 
         // Table underline
         if line.r#type == LineType::Tableunderline {
-            if let Some(cb_off) = self.current_block {
-                if self.current_block_lines.len() > 1 {
+            if let Some(blk) = &mut self.current_block {
+                if let [_, .., last_line] = self.block_lines[self.current_block_first_line..] {
                     // GFM: table interrupts paragraph. Split: lines 0..N-2 stay as paragraph,
                     // last line becomes table header.
-                    let last_line = self.current_block_lines[self.current_block_lines.len() - 1];
                     // Remove the last line from current paragraph block
-                    let _ = self.current_block_lines.pop();
-                    let hdr = self.get_block_header_at(cb_off);
-                    hdr.n_lines -= 1;
+                    let _ = self.block_lines.pop();
                     // End the paragraph
                     self.end_current_block()?;
                     // Start a new table block with the saved header line
@@ -960,18 +941,17 @@ impl Parser<'_> {
                         data: line.data,
                         ..Line::default()
                     };
-                    self.start_new_block(&header_as_line)?;
-                    self.add_line_to_current_block(&header_as_line)?;
+                    self.start_new_block(&header_as_line);
+                    self.add_line_to_current_block(&header_as_line);
                 } else {
                     // Single line paragraph: convert directly to table
-                    let blk = self.get_block_at(cb_off);
                     blk.block_type = BlockType::Table;
                     blk.data = line.data;
                 }
             }
             // Change pivot to table
             pivot_line.r#type = LineType::Table;
-            self.add_line_to_current_block(line)?;
+            self.add_line_to_current_block(line);
             return Ok(());
         }
 
@@ -982,19 +962,19 @@ impl Parser<'_> {
 
         // Start new block if needed
         if self.current_block.is_none() {
-            self.start_new_block(line)?;
+            self.start_new_block(line);
             *pivot_line = *line;
         }
 
         // Add line to current block
-        self.add_line_to_current_block(line)?;
+        self.add_line_to_current_block(line);
 
         // Ensure we alternate line buffers to avoid aliasing
         *line_idx ^= 1;
         Ok(())
     }
 
-    pub(crate) fn start_new_block(&mut self, line: &Line) -> Result<(), parser::Error> {
+    pub(crate) fn start_new_block(&mut self, line: &Line) {
         let block_type: BlockType = match line.r#type {
             LineType::Hr => BlockType::Hr,
             LineType::Atxheader => BlockType::H,
@@ -1009,85 +989,60 @@ impl Parser<'_> {
             BlockType::Html => (line.data, 0),
             _ => (0, line.data),
         };
-        let aligned = self.append_block_header(BlockHeader {
+        debug_assert!(self.current_block.is_none());
+        self.current_block = Some(BlockHeader {
             block_type,
-            _pad: [0; 3],
             flags,
             data,
             n_lines: 0,
-        })?;
-
-        self.current_block = Some(aligned);
-        self.current_block_lines.clear();
-        Ok(())
+        });
+        self.current_block_first_line = self.block_lines.len();
     }
 
-    pub(crate) fn add_line_to_current_block(
-        &mut self,
-        line: &Line,
-    ) -> Result<(), bun_alloc::AllocError> {
-        if let Some(cb_off) = self.current_block {
-            let hdr = self.get_block_header_at(cb_off);
-            hdr.n_lines += 1;
-            self.current_block_lines.push(VerbatimLine {
+    pub(crate) fn add_line_to_current_block(&mut self, line: &Line) {
+        if self.current_block.is_some() {
+            self.block_lines.push(VerbatimLine {
                 beg: line.beg,
                 end: line.end,
                 indent: line.indent,
             });
         }
-        Ok(())
     }
 
     pub(crate) fn end_current_block(&mut self) -> Result<(), parser::Error> {
-        if let Some(cb_off) = self.current_block {
-            // Capture the header fields, drop the &mut borrow, then access
-            // other &self fields.
-            let (is_setext, hdr_n_lines) = {
-                let hdr = self.get_block_header_at(cb_off);
-                (
-                    hdr.block_type == BlockType::H && (hdr.flags & types::BLOCK_SETEXT_HEADER) != 0,
-                    hdr.n_lines,
-                )
-            };
-            if is_setext
-                && hdr_n_lines > 0
-                && self.current_block_lines.len() > 0
-                && self.current_block_lines[0].beg < self.size
-                && self.text[self.current_block_lines[0].beg as usize] == b'['
-            {
-                self.consume_ref_defs_from_current_block();
-            }
-            let hdr = self.get_block_header_at(cb_off);
-
-            // All lines consumed (`current_block_is_only_ref_defs` keeps such a
-            // block from becoming a heading)
-            if is_setext && hdr.n_lines == 0 {
-                hdr.flags |= types::BLOCK_REF_DEF_ONLY;
-            }
-
-            // Write accumulated lines to block_bytes
-            let line_bytes: &[u8] = bun_core::slice_as_bytes(&self.current_block_lines);
-            // The block's lines land in `block_bytes` too (12 bytes per
-            // line), not just its header, so this growth needs the same cap.
-            parser::check_block_bytes_len(self.block_bytes.len() + line_bytes.len())?;
-            self.block_bytes.extend_from_slice(line_bytes);
-            self.current_block = None;
+        let Some(mut hdr) = self.current_block.take() else {
+            return Ok(());
+        };
+        let is_setext =
+            hdr.block_type == BlockType::H && (hdr.flags & types::BLOCK_SETEXT_HEADER) != 0;
+        if is_setext
+            && let Some(first) = self.current_block_lines().first()
+            && self.ch(first.beg) == b'['
+        {
+            self.consume_ref_defs_from_current_block();
         }
-        Ok(())
+        // Every line has at least one byte of the input, whose size is an `OFF`.
+        hdr.n_lines = (self.block_lines.len() - self.current_block_first_line) as u32;
+
+        // All lines consumed (`current_block_is_only_ref_defs` keeps that from being a heading)
+        if is_setext && hdr.n_lines == 0 {
+            hdr.flags |= types::BLOCK_REF_DEF_ONLY;
+        }
+        self.append_block_header(hdr)
     }
 
     /// Whether nothing of the current block is left once its reference
     /// definitions are taken away: then there is nothing for a line under it to
     /// make a heading of.
     fn current_block_is_only_ref_defs(&mut self) -> bool {
-        let Some(first) = self.current_block_lines.first() else {
+        let Some(first) = self.current_block_lines().first() else {
             return false;
         };
         if self.ch(first.beg) != b'[' {
             return false;
         }
         self.buffer.clear();
-        for vline in &self.current_block_lines {
+        for vline in &self.block_lines[self.current_block_first_line..] {
             if !self.buffer.is_empty() {
                 self.buffer.push(b'\n');
             }
@@ -1110,14 +1065,9 @@ impl Parser<'_> {
     }
 
     pub(crate) fn consume_ref_defs_from_current_block(&mut self) {
-        if self.current_block_lines.is_empty() {
-            return;
-        }
-
         // Merge lines into buffer for ref def parsing
         self.buffer.clear();
-        for idx in 0..self.current_block_lines.len() {
-            let vline = self.current_block_lines[idx];
+        for vline in &self.block_lines[self.current_block_first_line..] {
             if vline.beg > vline.end || vline.end > self.size {
                 continue;
             }
@@ -1153,7 +1103,7 @@ impl Parser<'_> {
             // First definition wins
             let label = norm_label.into_boxed_slice();
             if !self.ref_def_labels.contains(&label) {
-                let _ = self.ref_def_labels.insert(&label);
+                self.ref_def_labels.insert(&label);
                 self.ref_defs.push(crate::ref_defs::RefDef {
                     dest: dest_dupe,
                     title: title_dupe,
@@ -1169,11 +1119,10 @@ impl Parser<'_> {
             if end_pos >= merged.len() && (end_pos == pos || merged[end_pos - 1] != b'\n') {
                 newlines += 1;
             }
-            if self.track {
-                let first = self.current_block_lines.get(lines_consumed as usize);
-                let last = self
-                    .current_block_lines
-                    .get((lines_consumed + newlines).saturating_sub(1) as usize);
+            if self.track.is_some() {
+                let lines = &self.block_lines[self.current_block_first_line..];
+                let first = lines.get(lines_consumed as usize);
+                let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);
                 if let (Some(first), Some(last)) = (first, last) {
                     self.renderer.ptr.definition(&types::Definition {
                         beg: first.beg,
@@ -1181,7 +1130,7 @@ impl Parser<'_> {
                         label: result.label,
                         dest: result.dest,
                         title: result.title,
-                        lines: &self.current_block_lines
+                        lines: &lines
                             [lines_consumed as usize..(lines_consumed + newlines) as usize],
                     });
                 }
@@ -1193,28 +1142,10 @@ impl Parser<'_> {
         // Restore buffer for reuse.
         self.buffer = merged;
 
-        if lines_consumed > 0 {
-            if let Some(cb_off) = self.current_block {
-                let hdr_n_lines = self.get_block_header_at(cb_off).n_lines;
-                if lines_consumed >= hdr_n_lines {
-                    // All lines consumed
-                    self.current_block_lines.clear();
-                    self.get_block_header_at(cb_off).n_lines = 0;
-                } else {
-                    // Remove first lines_consumed lines
-                    let total = self.current_block_lines.len();
-                    let remaining = total - lines_consumed as usize;
-                    // SAFETY: ranges overlap (src after dst); copy_within handles memmove semantics
-                    self.current_block_lines
-                        .copy_within(lines_consumed as usize..total, 0);
-                    self.current_block_lines.truncate(remaining);
-                    self.get_block_header_at(cb_off).n_lines = hdr_n_lines - lines_consumed;
-                }
-            }
-        }
+        let first = self.current_block_first_line;
+        let end = (first + lines_consumed as usize).min(self.block_lines.len());
+        self.block_lines.drain(first..end);
     }
-
-    // get_block_header_at / get_block_at moved to parser.rs (shared by containers.rs).
 }
 
 use crate::types::LineType;

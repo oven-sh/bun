@@ -257,11 +257,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// Whether "switch (test)" jumps to "case value:" when it gets that far.
-    fn case_matches(&mut self, test: Expr, case: &Case) -> Option<bool> {
-        match ExprData::eql::<_, StrictEql>(&test.data, &case.value?.data, self) {
-            Equality::Equal => Some(true),
-            Equality::NotEqual => Some(false),
-            Equality::Unknown | Equality::RequireMainAndModule => None,
+    fn compare_to_case(&mut self, test: Expr, case: &Case) -> Equality {
+        match case.value {
+            Some(value) => ExprData::eql::<_, StrictEql>(&test.data, &value.data, self),
+            None => Equality::Unknown,
         }
     }
 
@@ -271,12 +270,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let taken = s
             .cases
             .iter()
-            .position(|case| self.case_matches(s.test, case) == Some(true));
+            .position(|case| matches!(self.compare_to_case(s.test, case), Equality::Equal));
         let mut is_fall_through = false;
         let dead_cases = s.cases.iter().enumerate().map(|(i, case)| {
             let can_match = match taken {
                 Some(taken) if i > taken || case.value.is_none() => false,
-                _ => self.case_matches(s.test, case) != Some(false),
+                _ => !matches!(self.compare_to_case(s.test, case), Equality::NotEqual),
             };
             let is_live = can_match || is_fall_through;
             is_fall_through = is_live && case_body_could_have_fall_through(&case.body);

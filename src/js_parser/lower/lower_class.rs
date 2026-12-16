@@ -762,7 +762,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// `_computedKey = Reflect.ownKeys({ [key]: 0 })[0]`, so that each later use has the same
     /// property key. Not a runtime helper: an undecorated `accessor` is printed without imports.
+    /// Where the file has a `Reflect` of its own, such as the class, the key stays as it is.
     fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
+        let is_bound = |symbol: &js_ast::Symbol| symbol.kind != SymbolKind::Unbound;
+        if p.symbol_in_scope(b"Reflect").is_some_and(is_bound) {
+            return self.capture(p, b"_computedKey", key);
+        }
         let loc = key.loc;
         let reflect = Expr::init_identifier(p.find_symbol(loc, b"Reflect").r#ref, loc);
         let holder = object(&[(key, number(0, loc))], loc);

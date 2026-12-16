@@ -1460,6 +1460,11 @@ describe("ES Decorators", () => {
          class A { @dec static [key2] = () => 0 } report(name === symbol, A[symbol]?.name);`,
         [1, null, true, "[s]"],
       ],
+      [
+        "class named Reflect",
+        "{ class Reflect { @dec static ['a' + count] = 1; static accessor ['b' + count] = 2 } report(Reflect.a0, Reflect.b0); }",
+        [0, "a0", 1, 2],
+      ],
       ["number", "class A { @dec static [count + 1] = () => 0 } report(A[1]?.name);", [0, "1", "1"]],
     ])("%s", async (_, code, expected) => {
       const { stdout, stderr, exitCode } = await runDecorator(prelude + code);

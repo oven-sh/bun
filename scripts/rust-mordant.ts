@@ -12,15 +12,15 @@
  *
  * Usage:
  *   bun run rust:mordant               # lint; exits 101 when the baseline is too low or too high
- *   bun run rust:mordant --lower-baseline  # take fixed findings out of mordant-baseline.toml
+ *   bun run rust:mordant --lower-baseline  # take fixed findings out of mordant-baseline
  *   bun run rust:mordant -p bun_paths  # extra args go to `cargo mordant`
- *   bun run rust:mordant:baseline      # regenerate mordant-baseline.toml
+ *   bun run rust:mordant:baseline      # regenerate mordant-baseline
  *   bun run rust:mordant:test          # mordant's own tests and lints
  *   bun run rust:mordant --build       # only build mordant
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -153,18 +153,20 @@ for (const [section, entries] of Object.entries(write("all", TARGETS))) {
   }
 }
 
-// As mordant writes it: sections and keys in byte order, a blank line between sections.
-const text = Object.keys(merged)
-  .sort()
-  .map(section => {
-    const entries = merged[section];
-    const lines = Object.keys(entries)
-      .sort()
-      .map(key => `${JSON.stringify(key)} = ${entries[key]}`);
-    // A binary's section is `crate (bin name)`, which is not a bare key.
-    const header = /^[A-Za-z0-9_-]+$/.test(section) ? section : JSON.stringify(section);
-    return `[${header}]\n${lines.join("\n")}\n`;
-  })
-  .join("\n");
-writeFileSync(join(repo, "mordant-baseline.toml"), text);
-console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline.toml (${Object.keys(merged).length} sections)`);
+// As mordant writes it: a file for each key, with the sections in byte order.
+const baseline = join(repo, "mordant-baseline");
+for (const entry of readdirSync(baseline, { withFileTypes: true })) {
+  if (entry.isDirectory()) rmSync(join(baseline, entry.name), { recursive: true });
+}
+for (const section of Object.keys(merged).sort()) {
+  // A binary's section is `crate (bin name)`, which is not a bare key.
+  const header = /^[A-Za-z0-9_-]+$/.test(section) ? section : JSON.stringify(section);
+  for (const [key, count] of Object.entries(merged[section])) {
+    const colon = key.indexOf(":");
+    const dir = join(baseline, key.slice(0, colon));
+    const file = join(dir, `${key.slice(colon + 1).replace(/[/\\:]/g, ".")}.toml`);
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(file, `${existsSync(file) ? "\n" : ""}[${header}]\n${JSON.stringify(key)} = ${count}\n`);
+  }
+}
+console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline (${Object.keys(merged).length} sections)`);

@@ -2175,6 +2175,48 @@ fn a_stale_baseline_fails_when_asked_and_can_be_lowered() {
 }
 
 #[test]
+fn a_baseline_can_be_a_directory_with_a_file_for_each_entry() {
+    let discards = |n| "    \"1\".parse::<u8>().ok();\n".repeat(n);
+    let main = |n| format!("{EITHER}fn main() {{\n    each();\n{}}}\n", discards(n));
+    let files = [
+        ("src/main.rs", &*main(2)),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_directory", &files);
+    let write = [("MORDANT_BASELINE_WRITE", "1")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    let discarded = root.join("known/discarded_error/src.main.rs.toml");
+    let options = root.join("known/options_as_enum/src.main.rs.toml");
+    let text = |n| format!("[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = {n}\n");
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+    assert!(options.exists());
+    fs::write(root.join("known/README.md"), "kept").expect("write a note");
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+
+    // An edit of one file is seen without a change to the code.
+    fs::write(&discarded, text(1)).expect("lower the count");
+    let out = stderr_over(&cargo_mordant(&root));
+    assert!(out.contains("and the baseline allows 1"), "{out}");
+    fs::write(&discarded, text(3)).expect("raise the count");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(
+        out.contains("--> known/discarded_error/src.main.rs.toml:2:1"),
+        "{out}"
+    );
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+
+    fs::write(root.join("src/main.rs"), main(0)).expect("fix the findings");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(out.contains("help: remove this file"), "{out}");
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert!(!root.join("known/discarded_error").exists());
+    assert!(options.exists() && root.join("known/README.md").exists());
+    fs::remove_file(&options).expect("remove an entry");
+    stderr_over(&cargo_mordant(&root));
+}
+
+#[test]
 fn a_baseline_is_exact_at_the_largest_count_of_any_target() {
     let main = "fn main() {\n    \"1\".parse::<u8>().ok();\n    #[cfg(windows)]\n    \
                 \"2\".parse::<u8>().ok();\n}\n";

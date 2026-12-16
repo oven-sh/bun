@@ -774,18 +774,21 @@ async function releaseRepository(dir: string) {
 }
 
 describe.skipIf(!git)("the commits a release branch was cut from", () => {
-  it("are the commit of the release branch it was cut from and the commit where it left main, nearest first", async () => {
-    using dir = tempDir("release-bases", {});
-    const { url, m2, m4, p1, p2, q1 } = await releaseRepository(String(dir));
+  type Commits = Awaited<ReturnType<typeof releaseRepository>>;
+  // One clone each, and a test each: git is slow to start on Windows.
+  it.each<[shape: string, of: (commits: Commits) => string, bases: (commits: Commits) => string[]]>([
     // 1.4.5: the commit of the tag before it is where it left main.
-    expect(getReleaseBaseCommits(p1, url)).toEqual([m2]);
-    // Cut from the tag of another release branch: that release first.
-    expect(getReleaseBaseCommits(p2, url)).toEqual([p1, m2]);
-    // Cut from a newer commit of main than the last release. Not that release: main's builds around the commit
-    // where the branch left it are of nearer source than a tag any number of commits before it.
-    expect(getReleaseBaseCommits(q1, url)).toEqual([m4]);
-    // A commit of main with nothing picked: not itself, which is asked for as the commit being built.
-    expect(getReleaseBaseCommits(m4, url)).toEqual([]);
+    ["the commit where it left main, which is the release before it", c => c.p1, c => [c.m2]],
+    ["the commit of the release branch it was cut from, then where that one left main", c => c.p2, c => [c.p1, c.m2]],
+    // Not that release: main's builds around the commit where the branch left it are of nearer source than a tag
+    // any number of commits before it.
+    ["the commit where it left main, and not the release that main had before it", c => c.q1, c => [c.m4]],
+    // Not itself, which is asked for as the commit being built.
+    ["none for a commit of main with nothing picked", c => c.m4, () => []],
+  ])("are %s", async (_shape, of, bases) => {
+    using dir = tempDir("release-bases", {});
+    const commits = await releaseRepository(String(dir));
+    expect(getReleaseBaseCommits(of(commits), commits.url)).toEqual(bases(commits));
   });
 
   it("fails with what git said when the commit or the repository cannot be read", async () => {
@@ -859,13 +862,20 @@ describe.skipIf(!git)("the pipeline that tells the build jobs of a release branc
     },
   );
 
-  it.concurrent("tells a build of main and of any other branch nothing, and only main traces", async () => {
+  it.concurrent("tells the build jobs of main nothing, and traces an order file as before", async () => {
     using dir = tempDir("release-pipeline", { "origin.git": {} });
     const root = String(dir);
-    const { url, m4, q1 } = await releaseRepository(join(root, "origin.git"));
-    const [main, other] = await Promise.all([generate(root, "main", m4, url), generate(root, "fix", q1, url)]);
-    expect(main).toMatchObject({ bases: [undefined], traces: everyTarget, blocking: [] });
-    expect(other).toMatchObject({ bases: [undefined], traces: [] });
+    const { url, m4 } = await releaseRepository(join(root, "origin.git"));
+    const pipeline = await generate(root, "main", m4, url);
+    expect(pipeline).toMatchObject({ bases: [undefined], traces: everyTarget, blocking: [] });
+  });
+
+  it.concurrent("tells the build jobs of any other branch nothing, and traces no order file", async () => {
+    using dir = tempDir("release-pipeline", { "origin.git": {} });
+    const root = String(dir);
+    const { url, q1 } = await releaseRepository(join(root, "origin.git"));
+    const pipeline = await generate(root, "fix", q1, url);
+    expect(pipeline).toMatchObject({ bases: [undefined], traces: [] });
   });
 
   it.concurrent("still writes the pipeline of a release branch when the history cannot be read", async () => {

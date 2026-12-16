@@ -231,6 +231,30 @@ fn is_extreme(value: f32) -> bool {
     value.is_finite() && value != 0.0 && !(value * value).is_normal()
 }
 
+/// Without comments, and with the parentheses that the end of the file implies. It has no strings.
+#[cold]
+fn text_of_math_function(mut source: &[u8]) -> Box<[u8]> {
+    let mut text = Vec::with_capacity(source.len());
+    let mut unclosed = 0usize;
+    while let [byte, rest @ ..] = source {
+        source = rest;
+        match (byte, rest) {
+            (b'/', [b'*', comment @ ..]) => {
+                source =
+                    bun_core::strings::split_once(comment, b"*/").map_or(&[], |(_, after)| after);
+                text.push(b' ');
+                continue;
+            }
+            (b'(', _) => unclosed += 1,
+            (b')', _) => unclosed = unclosed.saturating_sub(1),
+            _ => {}
+        }
+        text.push(*byte);
+    }
+    text.resize(text.len() + unclosed, b')');
+    text.into()
+}
+
 impl<V: Clone> Clone for Calc<V> {
     fn clone(&self) -> Self {
         self.deep_clone()
@@ -397,6 +421,24 @@ impl<V: CalcValue> Calc<V> {
             }
             _ => Calc::Sum(sum),
         }
+    }
+
+    /// `parse`, but the function stays as written if folding it may overflow. Browsers fold in an `f64`.
+    #[inline]
+    pub(crate) fn try_to_reduce_calc_expression<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> Option<Self> {
+        input.skip_whitespace();
+        if matches!(input.next_byte()?, b'0'..=b'9' | b'.' | b'-') {
+            return None;
+        }
+        let (start, extreme_numbers) = (input.position(), input.input.extreme_calc_numbers);
+        let calc = input.try_parse(Self::parse).ok()?;
+        if input.input.extreme_calc_numbers == extreme_numbers || matches!(calc, Calc::Number(_)) {
+            return Some(calc);
+        }
+        let text = text_of_math_function(input.slice_from(start));
+        Some(Calc::Function(Box::new(MathFunction::AsWritten(text))))
     }
 
     pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
@@ -696,7 +738,8 @@ impl<V: CalcValue> Calc<V> {
         // A sum can have any number of functions, so they are multiplied once.
         let mut factor = 1.0;
         loop {
-            input.input.has_extreme_calc |= node.has_extreme_number() || is_extreme(factor);
+            input.input.extreme_calc_numbers +=
+                u64::from(node.has_extreme_number() || is_extreme(factor));
             let start = input.state();
             let tok = match input.next() {
                 Ok(vv) => vv,
@@ -709,7 +752,7 @@ impl<V: CalcValue> Calc<V> {
             if matches!(tok, css::Token::Delim(c) if *c == b'*' as u32) {
                 // At least one of the operands must be a number.
                 let rhs = Self::parse_value(input, parse_ident)?;
-                input.input.has_extreme_calc |= rhs.has_extreme_number();
+                input.input.extreme_calc_numbers += u64::from(rhs.has_extreme_number());
                 if let (Calc::Sum(sum), &Calc::Number(n)) = (&mut node, &rhs) {
                     sum.map_values(Self::mul_f32, n);
                     factor *= n;
@@ -723,7 +766,7 @@ impl<V: CalcValue> Calc<V> {
                 }
             } else if matches!(tok, css::Token::Delim(c) if *c == b'/' as u32) {
                 let rhs = Self::parse_value(input, parse_ident)?;
-                input.input.has_extreme_calc |= rhs.has_extreme_number();
+                input.input.extreme_calc_numbers += u64::from(rhs.has_extreme_number());
                 if let Calc::Number(val) = rhs {
                     if val != 0.0 {
                         if let Calc::Sum(sum) = &mut node {
@@ -754,6 +797,19 @@ impl<V: CalcValue> Calc<V> {
         input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
     ) -> CssResult<'bump, Self> {
+        let start = input.state();
+        match input.next() {
+            Ok(css::Token::Number(number)) => return Ok(Calc::Number(number.value)),
+            Ok(css::Token::OpenParen) => {
+                return input.parse_nested_block(|i| Self::parse_sum(i, parse_ident));
+            }
+            Ok(css::Token::Dimension(_) | css::Token::Percentage { .. }) => {
+                input.reset(&start);
+                return Ok(Calc::Value(Box::new(input.try_parse(V::parse)?)));
+            }
+            _ => input.reset(&start),
+        }
+
         // Parse nested calc() and other math functions.
         match input.try_parse(Self::parse) {
             Ok(calc) => match calc {
@@ -785,14 +841,6 @@ impl<V: CalcValue> Calc<V> {
                     return Err(e);
                 }
             }
-        }
-
-        if input.try_parse(|p| p.expect_parenthesis_block()).is_ok() {
-            return input.parse_nested_block(|i| Self::parse_sum(i, parse_ident));
-        }
-
-        if let Ok(num) = input.try_parse(|p| p.expect_number()) {
-            return Ok(Calc::Number(num));
         }
 
         if let Ok(constant) = input.try_parse(Constant::parse) {
@@ -1255,6 +1303,8 @@ pub enum MathFunction<V> {
     Sign(Calc<V>),
     /// The `hypot()` function.
     Hypot(Vec<Calc<V>>),
+    /// Any of them, as its source text.
+    AsWritten(Box<[u8]>),
 }
 
 impl<V: PartialEq + Clone> PartialEq for MathFunction<V> {
@@ -1263,6 +1313,7 @@ impl<V: PartialEq + Clone> PartialEq for MathFunction<V> {
         // closes without `CalcValue`.
         match (self, other) {
             (MathFunction::Calc(a), MathFunction::Calc(b)) => a == b,
+            (MathFunction::AsWritten(a), MathFunction::AsWritten(b)) => a == b,
             (MathFunction::Min(a), MathFunction::Min(b)) => a == b,
             (MathFunction::Max(a), MathFunction::Max(b)) => a == b,
             (
@@ -1351,6 +1402,7 @@ impl<V> MathFunction<V> {
             MathFunction::Abs(abs) => MathFunction::Abs(abs.deep_clone()),
             MathFunction::Sign(sign) => MathFunction::Sign(sign.deep_clone()),
             MathFunction::Hypot(hyp) => MathFunction::Hypot(hyp.clone()),
+            MathFunction::AsWritten(text) => MathFunction::AsWritten(text.clone()),
         }
     }
 
@@ -1361,6 +1413,7 @@ impl<V> MathFunction<V> {
         V: CalcValue,
     {
         match self {
+            MathFunction::AsWritten(text) => dest.write_bytes(text),
             MathFunction::Calc(calc) => {
                 dest.write_str("calc(")?;
                 calc.to_css(dest)?;
@@ -1438,6 +1491,7 @@ impl<V> MathFunction<V> {
     {
         use crate::compat::Feature as F;
         match self {
+            MathFunction::AsWritten(_) => false,
             MathFunction::Calc(c) => {
                 F::CalcFunction.is_compatible(browsers) && c.is_compatible(browsers)
             }

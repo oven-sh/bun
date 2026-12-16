@@ -159,7 +159,6 @@ macro_rules! define_properties {
                 options: &css::ParserOptions,
             ) -> css::Result<'bump, Property<'bump>> {
                 let state = input.state();
-                input.input.has_extreme_calc = false;
 
                 match property_id {
                     // In a module a bad value is an error.
@@ -523,7 +522,7 @@ fn parse_value<'bump, T: css::generic::ParseWithOptions<'bump>>(
     options: &css::ParserOptions,
 ) -> Option<T> {
     let value = T::parse_with_options(input, options).ok()?;
-    can_use_parsed_value(input).then_some(value)
+    input.expect_exhausted().is_ok().then_some(value)
 }
 
 /// `parse_value` for a property whose lengths and percentages have the range `[0,∞]`.
@@ -534,11 +533,7 @@ fn parse_non_negative<'bump, T: css::generic::ParseWithOptions<'bump>>(
     let value = input
         .parse_with_non_negative(true, |i| T::parse_with_options(i, options))
         .ok()?;
-    can_use_parsed_value(input).then_some(value)
-}
-
-fn can_use_parsed_value(input: &mut css::Parser) -> bool {
-    !input.input.has_extreme_calc && input.expect_exhausted().is_ok()
+    input.expect_exhausted().is_ok().then_some(value)
 }
 
 /// `composes` outside a CSS module: parsing it would import the file it names.

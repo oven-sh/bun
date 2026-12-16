@@ -424,15 +424,15 @@ impl Length {
     }
 
     pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Length> {
-        match input.try_parse(Calc::<Length>::parse) {
+        match Calc::<Length>::try_to_reduce_calc_expression(input) {
             // PERF: I don't like this redundant allocation
-            Ok(Calc::Value(v)) => return Ok(*v),
+            Some(Calc::Value(v)) => return Ok(*v),
             // `calc(0)` is a number, and unlike `0` not a length.
-            Ok(Calc::Number(_)) => {
+            Some(Calc::Number(_)) => {
                 return Err(input.new_custom_error(css::ParserError::invalid_value));
             }
-            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
-            Err(_) => {}
+            Some(calc) => return Ok(Self::Calc(Box::new(calc))),
+            None => {}
         }
 
         let len = LengthValue::parse(input)?;

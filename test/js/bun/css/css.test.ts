@@ -271,7 +271,12 @@ describe("css tests", () => {
       minify_test(`a{left:calc(${source})}`, `a{left:calc(${source})}`);
     }
     minify_test("a{width:calc(1e30px*1e30);height:calc(2*1.0px)}", "a{width:calc(1e30px*1e30);height:2px}");
-    minify_test("@media (width:calc(1px/1e-40)){a{top:1.0px}}", "@media (width:3.40282e38px){a{top:1px}}");
+    minify_test("@media (width:calc(1px/1e-40)){a{top:1.0px}}", "@media (width:calc(1px/1e-40)){a{top:1px}}");
+    minify_test(
+      "a{margin:0.50px /**/ min(1e30px,/* </style> ) */1%) calc(2*1px)}",
+      "a{margin:.5px min(1e30px, 1%) 2px}",
+    );
+    minify_test("a{top:calc((1e30px/* (", "a{top:calc((1e30px ))}");
   });
 
   describe("calc has one term for each unit", () => {

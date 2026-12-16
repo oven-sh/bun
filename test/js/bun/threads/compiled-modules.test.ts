@@ -1015,7 +1015,7 @@ test.concurrent(
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
-    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual({
@@ -1070,7 +1070,7 @@ test.concurrent.each([
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     if (!(await compileWithPackagesOnDisk(join(String(own), entry), outfile))) return;
-    const env = { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = { ...envWithoutFalseLeak, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["2,true,2\n", "", 0]);
   },
@@ -1155,7 +1155,7 @@ test.concurrent(
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
-    const env = { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = { ...envWithoutFalseLeak, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
     async function output(how: string) {
       await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env, stderr: "pipe" });
       return [how, await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])];
@@ -1194,7 +1194,7 @@ test.concurrent(
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
-    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n1\n", "", 0]);
   },
   120_000,
@@ -1242,7 +1242,7 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     if (!(await compileWithPackagesOnDisk(join(String(own), "main.cjs"), outfile))) return;
-    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
       "0,39,function\n0,39,function\n",
       "",

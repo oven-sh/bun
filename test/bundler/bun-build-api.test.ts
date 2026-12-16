@@ -205,6 +205,42 @@ describe("Bun.build", () => {
     expect(await loggedByMatches(String(dir), pattern)).toEqual(want);
   });
 
+  test.concurrent("an entry point with **/src/** follows a link named src below a directory named src", async () => {
+    using dir = tempDir("bun-build-api-glob-nested-link", {
+      "src/x/a.ts": `console.log("real")`,
+      "store/b.ts": `console.log("linked")`,
+    });
+    symlinkSync(join(String(dir), "store"), join(String(dir), "src/x/src"), "junction");
+    expect(await loggedByMatches(String(dir), "**/src/**/*.ts")).toEqual(["real", "linked"]);
+  });
+
+  test.concurrent.each([
+    "src/**/*.js --outdir=out",
+    "src/**/*.js --outdir=out --library",
+    ...(unsupported
+      ? []
+      : ["src/**/*.js --outfile=out --compile --aot", "src/**/*.html --outdir=out --compile --aot --target=browser"]),
+  ])("an entry point with ** follows a link to a directory only with --aot: bun build %s", async args => {
+    using dir = tempDir("bun-build-cli-glob-links", {
+      "package.json": `{ "name": "app" }`,
+      "src/a.js": "",
+      "src/a.html": "",
+      "linked/b.js": `import "./missing.js";`,
+      "linked/b.html": `<script src="./missing.js"></script>`,
+    });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args.split(" ")],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stderr.text(), proc.exited])).toEqual(
+      args.includes("--aot") ? [expect.stringContaining(`Could not resolve: "./missing.js"`), 1] : ["", 0],
+    );
+  });
+
   // A symlink to a file needs a privilege on Windows.
   test.skipIf(isWindows)("an entry point with ** matches a link to a file", async () => {
     using dir = tempDir("bun-build-api-glob-file-link", { "src/a": {}, "file.ts": `console.log("file")` });

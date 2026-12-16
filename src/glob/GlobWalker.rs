@@ -756,8 +756,12 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             };
 
                             let active = match self.walker.globstar {
-                                Globstar::FollowsSymlinks => active,
-                                Globstar::StopsAtSymlinks => self.walker.after_globstars(&active),
+                                Globstar::StopsAtSymlinks
+                                    if self.walker.is_symlink(symlink_full_path_z) =>
+                                {
+                                    self.walker.after_globstars(&active)
+                                }
+                                Globstar::StopsAtSymlinks | Globstar::FollowsSymlinks => active,
                             };
                             let DirMatch { child, add_dir } =
                                 self.walker.eval_dir(&active, entry_name);
@@ -1524,9 +1528,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             {
                 child.set(self.normalize_idx(idx + bump));
                 // At `**/X` boundaries, keep the outer `**` alive unless
-                // idx+2 is itself `**` (whose recursion already covers it)
+                // idx+2 is itself `**` (whose recursion already covers it, if it follows a link named X)
                 // or the entry is hidden (a `**` must not traverse dotdirs).
-                if bump == 2 && !hidden && comps[idx + 2].syntax_hint != SyntaxHint::Double {
+                if bump == 2
+                    && !hidden
+                    && (comps[idx + 2].syntax_hint != SyntaxHint::Double
+                        || matches!(self.globstar, Globstar::StopsAtSymlinks))
+                {
                     child.set(idx);
                 }
             }
@@ -1586,6 +1594,12 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             }
         }
         subset
+    }
+
+    /// Windows lists every reparse point as a link, a OneDrive folder too, and `A::lstatat` follows links there.
+    fn is_symlink(&self, path: &[u8]) -> bool {
+        Syscall::lstat(&Path::resolve(&[&self.cwd, path]))
+            .is_ok_and(|it| S::ISLNK(it.st_mode as u32))
     }
 
     /// `active` when each `**` in it matches nothing more.

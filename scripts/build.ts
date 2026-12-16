@@ -208,7 +208,7 @@ async function main(): Promise<void> {
       return leave(built.exitCode, result.unlock);
     }
 
-    // No build traces its own binary: the order file is the one a main build's trace-order step published
+    // No build traces its own binary: the order file is the one an earlier build's trace-order step published
     // (see "Symbol ordering file" in ci.ts).
     if (orderFileEligible(result.cfg, orderCtx) && result.output.exe && !inherited) {
       reportNothingToInherit(result.cfg);

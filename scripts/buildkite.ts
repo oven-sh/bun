@@ -3,9 +3,9 @@
 // meta-data, artifacts, annotations and log groups.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { userInfo } from "node:os";
-import { basename, dirname, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import {
   getAbi,
   getAbiVersion,
@@ -216,12 +216,82 @@ export function isMainBranch(): boolean {
   return !isFork() && getBranch() === getMainBranch();
 }
 
+/** `X.Y.Z` when `branch` is named `release/bun-vX.Y.Z`. */
+export function releaseBranchVersion(branch: string | undefined): string | undefined {
+  return /^release\/bun-v(\d+\.\d+\.\d+)$/.exec(branch ?? "")?.[1];
+}
+
 /** `X.Y.Z` when this is a build of `release/bun-vX.Y.Z`. */
 export function getReleaseVersion(): string | undefined {
   if (isFork() || isPullRequest()) {
     return undefined;
   }
-  return /^release\/bun-v(\d+\.\d+\.\d+)$/.exec(getBranch() ?? "")?.[1];
+  return releaseBranchVersion(getBranch());
+}
+
+/**
+ * The variable in which the pipeline of a release branch hands its build jobs what `getReleaseBaseCommits()` found:
+ * commits, nearest first, with a comma between them. scripts/build/ci.ts chooses a symbol order file by them.
+ */
+export const orderFileBaseCommitsEnv = "BUN_ORDER_FILE_BASE_COMMITS";
+
+/**
+ * The commits that `commit`, a commit of a release branch, was cut from, nearest first: the commit of the newest
+ * `bun-v*` tag in its history when that is a release of another release branch, and the commit where it left
+ * `main`. A release tag that `main` has is left out: it is before the commit where the branch left `main`, and
+ * the builds of `main` around that commit are of nearer source.
+ *
+ * `repository` is cloned without trees and files: the checkout of a job can be one commit deep.
+ */
+export function getReleaseBaseCommits(commit: string, repository: string, main = "main"): string[] {
+  const clone = mkdtempSync(join(tmpdir(), "release-bases-"));
+  const git = (...args: string[]): string => {
+    const { error, status, stdout, stderr } = spawnSync("git", args, {
+      encoding: "utf8",
+      maxBuffer: Infinity,
+      timeout: 60_000,
+    });
+    if (error || status !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${error?.message ?? stderr.trim()}`);
+    }
+    return stdout.trim();
+  };
+  try {
+    git(
+      "clone",
+      "--quiet",
+      "--bare",
+      "--filter=tree:0",
+      "--no-tags",
+      "--single-branch",
+      `--branch=${main}`,
+      repository,
+      clone,
+    );
+    git("--git-dir", clone, "fetch", "--quiet", "--no-tags", "origin", commit, "refs/tags/bun-v*:refs/tags/bun-v*");
+
+    const distance = (from: string, to: string) =>
+      Number(git("--git-dir", clone, "rev-list", "--count", `${from}..${to}`));
+    const fork = git("--git-dir", clone, "merge-base", commit, main);
+    const bases = new Set([fork]);
+    try {
+      const tag = git("--git-dir", clone, "describe", "--tags", "--abbrev=0", "--match=bun-v*", commit);
+      const release = git("--git-dir", clone, "rev-parse", "--verify", `${tag}^{commit}`);
+      // Not in the history of `fork`: a commit of a release branch.
+      if (distance(fork, release) > 0) bases.add(release);
+    } catch {
+      // No release tag in its history.
+    }
+    // A build of `commit` itself is not what it was cut from.
+    bases.delete(commit);
+
+    return [...bases]
+      .map(base => ({ base, distance: distance(base, commit) }))
+      .sort((a, b) => a.distance - b.distance)
+      .map(({ base }) => base);
+  } finally {
+    rmSync(clone, { recursive: true, force: true });
+  }
 }
 
 /** The fields of the GitHub Actions event payload (`GITHUB_EVENT_PATH`) that are read here. */

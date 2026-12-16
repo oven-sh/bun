@@ -1,10 +1,22 @@
 import { afterAll, afterEach, describe, expect, it, jest } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isMusl, isWindows, nodeExe, tempDir } from "harness";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   candidateBuilds,
   orderFileEligible,
+  orderFileShare,
+  reportOrderFileShare,
   type BuildLookups,
   type OrderFileContext,
 } from "../../../../scripts/build/ci.ts";
@@ -20,6 +32,7 @@ import {
   writesLinkerMap,
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
+import { getReleaseBaseCommits } from "../../../../scripts/buildkite.ts";
 import {
   demangleRust,
   generateOrderFile,
@@ -312,6 +325,8 @@ describe("finding an earlier build to inherit from", () => {
     location?: (build: number) => string;
   }) {
     const requested: string[] = [];
+    /** What was asked of `<pipeline>/builds/latest`. */
+    const redirected: string[] = [];
     const lookups: BuildLookups = {
       async build(url) {
         requested.push(url);
@@ -320,12 +335,15 @@ describe("finding an earlier build to inherit from", () => {
         if (Number.isNaN(number)) return undefined;
         return { id: `id-${number}`, number, branch_name: main.includes(number) ? "main" : "some-pr" };
       },
-      redirect: async () => (newestPassed === undefined ? null : location(newestPassed)),
+      async redirect(url) {
+        redirected.push(url.slice(pipeline.length));
+        return newestPassed === undefined ? null : location(newestPassed);
+      },
     };
     const found: (number | undefined)[] = [];
     const start = ctx({ buildUrl: `${pipeline}/builds/1000`, buildNumber: 1000, ...from });
     for await (const build of candidateBuilds(start, lookups)) found.push(build.number);
-    return { found, requested };
+    return { found, requested, redirected };
   }
 
   it("tries the nearest builds first, whose file matches this link best", async () => {
@@ -360,6 +378,553 @@ describe("finding an earlier build to inherit from", () => {
 
   it("finds nothing when the branch has no passed build either", async () => {
     expect((await walk({ main: [] })).found).toEqual([]);
+  });
+
+  it("asks for nothing but main's builds when it is not a build of a release branch", async () => {
+    // A pull request whose branch has the name of a release branch is not one: orderFileContext() leaves
+    // `releaseBranch` out, and what it was told about commits is not read.
+    const from = { commit: "pick-2", baseCommits: ["v1.4.4"] };
+    const { found, requested, redirected } = await walk({ main: [990, 950, 700], newestPassed: 950, from });
+    expect(found).toEqual([990, 950]);
+    expect(redirected).toEqual(["/builds/latest?branch=main&state=passed"]);
+    // Each number below this build, as far as the probe reaches, and the newest passed build.
+    expect(requested).toEqual([
+      ...Array.from({ length: 200 }, (_, i) => `${pipeline}/builds/${999 - i}.json`),
+      `${pipeline}/builds/950.json`,
+    ]);
+  });
+
+  // #49829, #50863: 1.4.5 was built from release/bun-v1.4.5, the 1.4.4 commit and 24 picked ones, four weeks after
+  // 1.4.4. It linked with the file of the nearest build of main, a Rust toolchain later, and defined 0 of that
+  // file's 14018 Rust names.
+  describe("for a build of a release branch", () => {
+    const release = "release/bun-v1.4.5";
+    type Build = {
+      number: number;
+      branch: string;
+      commit: string;
+      state: "passed" | "failed" | "canceled" | "running" | "skipped";
+    };
+    /** The builds that Buildkite had when the first build of the 1.4.5 branch that linked, #143044, started. */
+    const before143044: Build[] = [
+      // The 1.4.4 commit, which the branch was cut from: 12244 build numbers before the first build of the branch.
+      { number: 130816, branch: "main", commit: "v1.4.4", state: "passed" },
+      { number: 143039, branch: "main", commit: "main-four-weeks-on", state: "passed" },
+      { number: 143042, branch: release, commit: "pick-22", state: "canceled" },
+    ];
+    const before143060: Build[] = [
+      ...before143044,
+      { number: 143044, branch: release, commit: "pick-23", state: "passed" },
+    ];
+
+    /** A Buildkite that has `builds`, and every other number is a build of a pull request. */
+    function buildkite(builds: Build[]) {
+      const redirected: string[] = [];
+      const read: number[] = [];
+      const lookups: BuildLookups = {
+        async build(url) {
+          const number = Number(/\/builds\/(\d+)\.json$/.exec(url)?.[1]);
+          read.push(number);
+          const build = builds.find(build => build.number === number);
+          return { id: `id-${number}`, number, branch_name: build?.branch ?? "some-pr" };
+        },
+        async redirect(url) {
+          const { search, searchParams: query } = new URL(url);
+          redirected.push(search);
+          const state = query.get("state");
+          // As buildkite.com answers: `finished` is a build that passed, failed or was cancelled.
+          const ended = (build: Build) => build.state !== "running" && build.state !== "skipped";
+          const newest = builds
+            .filter(build => !query.has("commit") || build.commit === query.get("commit"))
+            .filter(build => !query.has("branch") || build.branch === query.get("branch"))
+            .filter(build => (state === "finished" ? ended(build) : state === null || build.state === state))
+            .reduce<Build | undefined>((a, b) => (a && a.number > b.number ? a : b), undefined);
+          // Buildkite repeats the query on the Location, and answers 403 with none when it has no such build.
+          return newest ? `${pipeline}/builds/${newest.number}${search}` : null;
+        },
+      };
+      return { lookups, redirected, read };
+    }
+
+    const building = (buildNumber: number, commit: string | undefined, baseCommits: string[] | undefined) =>
+      ctx({
+        buildUrl: `${pipeline}/builds/${buildNumber}`,
+        buildNumber,
+        releaseBranch: release,
+        ...(commit && { commit }),
+        ...(baseCommits && { baseCommits }),
+      });
+
+    async function walk(builds: Build[], from: OrderFileContext) {
+      const { lookups, redirected } = buildkite(builds);
+      const found: string[] = [];
+      for await (const build of candidateBuilds(from, lookups)) found.push(`#${build.number} ${build.branch}`);
+      return { found, redirected };
+    }
+
+    /** The first build that is offered, why, and what was asked of Buildkite to find it. */
+    async function first(builds: Build[], from: OrderFileContext) {
+      const { lookups, redirected, read } = buildkite(builds);
+      const walked = candidateBuilds(from, lookups);
+      const { value } = await walked.next();
+      // The caller found the file and stops.
+      await walked.return(undefined);
+      return { build: value && `#${value.number} ${value.branch}`, why: value?.why, redirected, read };
+    }
+
+    it("takes the file of the commit it was cut from when the branch has no build with one", async () => {
+      const from = building(143044, "pick-23", ["v1.4.4"]);
+      // The cancelled build of the branch has no file: it never reached its trace-order steps.
+      const { found } = await walk(before143044, from);
+      expect(found.slice(0, 2)).toEqual([`#143042 ${release}`, "#130816 main"]);
+      // If #130816 has none either: the builds of main below it, and then main's nearest build to this one.
+      expect(found.at(-1)).toBe("#143039 main");
+
+      const branchOnly = before143044.filter(build => build.branch !== release);
+      expect(await first(branchOnly, from)).toEqual({
+        build: "#130816 main",
+        why: `a build of the commit ${release} was cut from`,
+        // Nothing built this commit, the branch has no build that ended, and then the commit it was cut from.
+        redirected: [
+          "?commit=pick-23&state=finished",
+          "?branch=main&commit=pick-23",
+          "?branch=release%2Fbun-v1.4.5&state=finished",
+          "?commit=v1.4.4&state=finished",
+        ],
+        read: [130816],
+      });
+    });
+
+    it("takes the file of an earlier build of its own branch first", async () => {
+      // The build that shipped as 1.4.5: #143044 passed 58 minutes before it started.
+      const from = building(143060, "pick-24", ["v1.4.4"]);
+      expect((await walk(before143060, from)).found.slice(0, 2)).toEqual([`#143044 ${release}`, "#130816 main"]);
+      expect(await first(before143060, from)).toEqual({
+        build: `#143044 ${release}`,
+        why: `the newest finished build of ${release}`,
+        redirected: [
+          "?commit=pick-24&state=finished",
+          "?branch=main&commit=pick-24",
+          "?branch=release%2Fbun-v1.4.5&state=finished",
+        ],
+        read: [143044],
+      });
+    });
+
+    it("takes the file of an earlier build of its own commit before any other", async () => {
+      // "Rebuild" of the build that shipped, which Buildkite has as failed: it linked and its trace steps ran.
+      const shipped: Build = { number: 143060, branch: release, commit: "pick-24", state: "failed" };
+      const { found } = await walk([...before143060, shipped], building(143070, "pick-24", ["v1.4.4"]));
+      expect(found.slice(0, 3)).toEqual([`#143060 ${release}`, `#143044 ${release}`, "#130816 main"]);
+    });
+
+    it("takes the file of a build of its branch that failed a test: that build linked and published", async () => {
+      // The build that shipped as 1.4.5 is a failed one. A build of the next picked commit is nearer to it than
+      // to the passed build before it, and than to the commit the branch was cut from.
+      const shipped: Build = { number: 143060, branch: release, commit: "pick-24", state: "failed" };
+      const { found } = await walk([...before143060, shipped], building(143080, "pick-25", ["v1.4.4"]));
+      expect(found.slice(0, 3)).toEqual([`#143060 ${release}`, `#143044 ${release}`, "#130816 main"]);
+    });
+
+    it("goes on to the passed build of its branch when the newest one was cancelled, however far back", async () => {
+      // Further back than the probe by number reaches.
+      const builds: Build[] = [
+        { number: 130816, branch: "main", commit: "v1.4.4", state: "passed" },
+        { number: 142000, branch: release, commit: "pick-21", state: "passed" },
+        { number: 142500, branch: release, commit: "pick-22", state: "canceled" },
+        { number: 143039, branch: "main", commit: "main-four-weeks-on", state: "passed" },
+      ];
+      const { found } = await walk(builds, building(143060, "pick-24", ["v1.4.4"]));
+      expect(found).toEqual([`#142500 ${release}`, `#142000 ${release}`, "#130816 main", "#143039 main"]);
+    });
+
+    // What reportOrderFileShare() tells the person who sees its warning.
+    it("inherits from the build before it on the branch once that one has finished or was cancelled", async () => {
+      const from = building(143080, "pick-25", ["v1.4.4"]);
+      const earlier = (state: Build["state"]): Build[] => [
+        ...before143044,
+        { number: 143060, branch: release, commit: "pick-24", state },
+      ];
+      for (const state of ["passed", "failed", "canceled"] as const) {
+        expect((await first(earlier(state), from)).build).toBe(`#143060 ${release}`);
+      }
+      // Not while it runs: it is offered only after every build that has ended.
+      const { found } = await walk(earlier("running"), from);
+      expect(found.slice(0, 2)).toEqual([`#143042 ${release}`, "#130816 main"]);
+      expect(found).toContain(`#143060 ${release}`);
+    });
+
+    it("takes a build of the release branch it was cut from, then of the commit that one left main at", async () => {
+      // 1.4.6 as the 1.4.5 tag plus picked commits: the 1.4.5 commit has builds on the branch of 1.4.5 alone.
+      const shipped: Build = { number: 143060, branch: release, commit: "v1.4.5", state: "failed" };
+      const from = { ...building(150000, "pick-25", ["v1.4.5", "v1.4.4"]), releaseBranch: "release/bun-v1.4.6" };
+      const { found } = await walk([...before143060, shipped], from);
+      expect(found).toEqual([`#143060 ${release}`, "#130816 main", "#143039 main"]);
+    });
+
+    // Main cancels most of its builds for the next push, many of them before their trace-order steps.
+    describe("cut from a commit of main whose build has no file", () => {
+      const next = "release/bun-v1.5.0";
+      const main: Build[] = [
+        { number: 130816, branch: "main", commit: "v1.4.4", state: "passed" },
+        { number: 148880, branch: "main", commit: "three-before", state: "passed" },
+        { number: 148895, branch: "main", commit: "two-before", state: "canceled" },
+        { number: 148902, branch: "main", commit: "one-before", state: "canceled" },
+        { number: 148910, branch: "main", commit: "cut-here", state: "canceled" },
+        // Where main is when the release is built, weeks later: further than the probe by number reaches back.
+        { number: 149990, branch: "main", commit: "main-weeks-on", state: "passed" },
+      ];
+      const at = (commit: string, baseCommits: string[]) => ({
+        ...building(150000, commit, baseCommits),
+        releaseBranch: next,
+      });
+
+      it("takes the builds of main just before that one, and not main's nearest build to this one", async () => {
+        const { found } = await walk(main, at("pick-1", ["cut-here"]));
+        expect(found).toEqual(["#148910 main", "#148902 main", "#148895 main", "#148880 main", "#149990 main"]);
+
+        const { lookups } = buildkite(main);
+        const reasons: string[] = [];
+        for await (const build of candidateBuilds(at("pick-1", ["cut-here"]), lookups)) reasons.push(build.why);
+        expect(reasons.slice(0, 2)).toEqual([
+          `a build of the commit ${next} was cut from`,
+          `a build of main just before the commit ${next} was cut from`,
+        ]);
+      });
+
+      it("does the same when nothing was picked: the branch is at a commit of main", async () => {
+        const { found } = await walk(main, at("cut-here", []));
+        expect(found).toEqual(["#148910 main", "#148902 main", "#148895 main", "#148880 main", "#149990 main"]);
+      });
+
+      it.each(["running", "skipped"] as const)("does the same when main's build of the commit is %s", async state => {
+        // Not a finished build, so the lookup by commit alone does not find it.
+        const builds = main.map(build => (build.number === 148910 ? { ...build, state } : build));
+        const { found, redirected } = await walk(builds, at("cut-here", []));
+        expect(found.slice(0, 2)).toEqual(["#148910 main", "#148902 main"]);
+        expect(redirected.slice(0, 2)).toEqual(["?commit=cut-here&state=finished", "?branch=main&commit=cut-here"]);
+      });
+    });
+
+    it("takes main's build of a commit when a branch that publishes no file built it later", async () => {
+      const builds: Build[] = [
+        { number: 130816, branch: "main", commit: "v1.4.4", state: "passed" },
+        { number: 131000, branch: "someone/experiment", commit: "v1.4.4", state: "passed" },
+      ];
+      const { build, redirected } = await first(builds, building(143044, "pick-23", ["v1.4.4"]));
+      expect(build).toBe("#130816 main");
+      expect(redirected.slice(-2)).toEqual(["?commit=v1.4.4&state=finished", "?branch=main&commit=v1.4.4"]);
+    });
+
+    it("offers main's build of a commit after a later build of it on a release branch, and asks only then", async () => {
+      // The branch of 1.4.4 was built at the 1.4.4 commit before a release branch had trace-order steps.
+      const builds: Build[] = [
+        { number: 130816, branch: "main", commit: "v1.4.4", state: "passed" },
+        { number: 131000, branch: "release/bun-v1.4.4", commit: "v1.4.4", state: "passed" },
+      ];
+      const from = building(143044, "pick-23", ["v1.4.4"]);
+      expect((await walk(builds, from)).found).toEqual(["#131000 release/bun-v1.4.4", "#130816 main"]);
+      const { build, redirected } = await first(builds, from);
+      expect(build).toBe("#131000 release/bun-v1.4.4");
+      expect(redirected).not.toContain("?branch=main&commit=v1.4.4");
+    });
+
+    it("does not offer a build twice: the branch was made at a recent commit of main", async () => {
+      const builds: Build[] = [{ number: 143039, branch: "main", commit: "cut-here", state: "passed" }];
+      expect((await walk(builds, building(143044, "cut-here", []))).found).toEqual(["#143039 main"]);
+      expect((await walk(builds, building(143044, "pick-1", ["cut-here"]))).found).toEqual(["#143039 main"]);
+    });
+
+    it("looks at its own branch, then at main as any build does, when it was not told its commit or its bases", async () => {
+      // BUILDKITE_COMMIT was not a commit hash, and the pipeline could not read the history.
+      const { found, redirected } = await walk(before143060, building(143060, undefined, undefined));
+      expect(found).toEqual([`#143044 ${release}`, `#143042 ${release}`, "#143039 main"]);
+      expect(redirected).toEqual([
+        "?branch=release%2Fbun-v1.4.5&state=finished",
+        "?branch=release%2Fbun-v1.4.5&state=passed",
+        "?branch=main&state=passed",
+      ]);
+    });
+  });
+});
+
+describe("what a build is told about itself for choosing an order file", () => {
+  it("tells a build of a release branch its branch, its commit and its bases, and any other build none of them", async () => {
+    const ci = join(import.meta.dir, "../../../../scripts/build/ci.ts");
+    const script = `
+      import { orderFileContext } from ${JSON.stringify(ci)};
+      const commit = "a7733435cf40429e3b35c36072769df2052b80f1";
+      const base = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
+      const builds = {
+        main: { BUILDKITE_BRANCH: "main", BUILDKITE_COMMIT: commit },
+        "pull request": { BUILDKITE_BRANCH: "fix", BUILDKITE_PULL_REQUEST: "123", BUILDKITE_COMMIT: commit },
+        "pull request named as a release": {
+          BUILDKITE_BRANCH: "release/bun-v1.4.5",
+          BUILDKITE_PULL_REQUEST: "123",
+          BUILDKITE_COMMIT: commit,
+          BUN_ORDER_FILE_BASE_COMMITS: base,
+        },
+        "merge queue": { BUILDKITE_BRANCH: "gh-readonly-queue/main/pr-123-" + base, BUILDKITE_COMMIT: commit },
+        release: { BUILDKITE_BRANCH: "release/bun-v1.4.5", BUILDKITE_COMMIT: commit, BUN_ORDER_FILE_BASE_COMMITS: base },
+        "release without a commit hash": {
+          BUILDKITE_BRANCH: "release/bun-v1.4.5",
+          BUILDKITE_COMMIT: "HEAD",
+          BUN_ORDER_FILE_BASE_COMMITS: "main," + base + ",,38afee6",
+        },
+      };
+      const own = ["BUILDKITE_BRANCH", "BUILDKITE_PULL_REQUEST", "BUILDKITE_COMMIT", "BUN_ORDER_FILE_BASE_COMMITS"];
+      const contexts = {};
+      for (const [name, env] of Object.entries(builds)) {
+        for (const key of own) delete process.env[key];
+        Object.assign(process.env, { BUILDKITE_PULL_REQUEST: "false" }, env);
+        contexts[name] = orderFileContext();
+      }
+      console.log(JSON.stringify(contexts));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: {
+        ...bunEnv,
+        BUILDKITE: "true",
+        BUILDKITE_REPO: "https://github.com/oven-sh/bun.git",
+        BUILDKITE_PULL_REQUEST_REPO: "",
+        BUILDKITE_PIPELINE_DEFAULT_BRANCH: "main",
+        BUILDKITE_BUILD_URL: "https://buildkite.com/bun/bun/builds/143060",
+        BUILDKITE_BUILD_NUMBER: "143060",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const asToday = {
+      buildkite: true,
+      buildUrl: "https://buildkite.com/bun/bun/builds/143060",
+      mainBranch: "main",
+      buildNumber: 143060,
+    };
+    const base = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
+    expect(JSON.parse(stdout)).toEqual({
+      main: asToday,
+      "pull request": asToday,
+      "pull request named as a release": asToday,
+      "merge queue": asToday,
+      release: {
+        ...asToday,
+        releaseBranch: "release/bun-v1.4.5",
+        commit: "a7733435cf40429e3b35c36072769df2052b80f1",
+        baseCommits: [base],
+      },
+      "release without a commit hash": { ...asToday, releaseBranch: "release/bun-v1.4.5", baseCommits: [base] },
+    });
+    expect(exitCode).toBe(0);
+  });
+});
+
+const git = Bun.which("git");
+
+async function runGit(dir: string, args: string[], stdin?: string) {
+  await using proc = Bun.spawn({
+    cmd: [git!, "-C", dir, ...args],
+    env: bunEnv,
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")} exited ${exitCode}:\n${stderr}`);
+  return stdout.trim();
+}
+
+/**
+ * A repository as a pipeline sees the real one:
+ *
+ *   main     m1 - m2 - m3 - m4          bun-v1.0.0 is m2
+ *                  \         \
+ *                   p1 - p2   q1        bun-v1.0.1 is p1, a commit of no branch of its own
+ */
+async function releaseRepository(dir: string) {
+  let marks = 0;
+  const commit = (ref: string, from?: number) =>
+    `commit ${ref}\nmark :${++marks}\ncommitter T <t@example.com> ${1700000000 + marks} +0000\ndata 0\n` +
+    `${from ? `from :${from}\n` : ""}\n`;
+  const stream =
+    commit("refs/heads/main") + // m1 :1
+    commit("refs/heads/main", 1) + // m2 :2
+    commit("refs/heads/main", 2) + // m3 :3
+    commit("refs/heads/main", 3) + // m4 :4
+    commit("refs/heads/release/bun-v1.0.2", 2) + // p1 :5
+    commit("refs/heads/release/bun-v1.0.2", 5) + // p2 :6
+    commit("refs/heads/release/bun-v1.1.0", 4) + // q1 :7
+    "reset refs/tags/bun-v1.0.0\nfrom :2\n\nreset refs/tags/bun-v1.0.1\nfrom :5\n\n" +
+    // Not a release of bun: a tag that is nearer than bun-v1.0.0 and is not looked at.
+    "reset refs/tags/canary\nfrom :3\n\n";
+  const run = (args: string[], stdin?: string) => runGit(dir, args, stdin);
+  await run(["init", "--quiet", "--bare", "--initial-branch=main"]);
+  // As on github.com: a fetch may leave the trees out, and may ask for a commit by its hash.
+  await run(["config", "uploadpack.allowFilter", "true"]);
+  await run(["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  await run(["fast-import", "--quiet"], stream);
+  const [m2, m4, p1, p2, q1] = await Promise.all(
+    ["main~2", "main", "release/bun-v1.0.2~1", "release/bun-v1.0.2", "release/bun-v1.1.0"].map(rev =>
+      run(["rev-parse", rev]),
+    ),
+  );
+  return { url: pathToFileURL(dir).href, m2: m2!, m4: m4!, p1: p1!, p2: p2!, q1: q1! };
+}
+
+describe.skipIf(!git)("the commits a release branch was cut from", () => {
+  it("are the commit of the release branch it was cut from and the commit where it left main, nearest first", async () => {
+    using dir = tempDir("release-bases", {});
+    const { url, m2, m4, p1, p2, q1 } = await releaseRepository(String(dir));
+    // 1.4.5: the commit of the tag before it is where it left main.
+    expect(getReleaseBaseCommits(p1, url)).toEqual([m2]);
+    // Cut from the tag of another release branch: that release first.
+    expect(getReleaseBaseCommits(p2, url)).toEqual([p1, m2]);
+    // Cut from a newer commit of main than the last release. Not that release: main's builds around the commit
+    // where the branch left it are of nearer source than a tag any number of commits before it.
+    expect(getReleaseBaseCommits(q1, url)).toEqual([m4]);
+    // A commit of main with nothing picked: not itself, which is asked for as the commit being built.
+    expect(getReleaseBaseCommits(m4, url)).toEqual([]);
+  });
+
+  it("fails with what git said when the commit or the repository cannot be read", async () => {
+    using dir = tempDir("release-bases", {});
+    const { url } = await releaseRepository(String(dir));
+    expect(() => getReleaseBaseCommits("0123456789012345678901234567890123456789", url)).toThrow(/0123456789/);
+    expect(() => getReleaseBaseCommits("main", `${url}-is-not-a-repository`)).toThrow(/is-not-a-repository/);
+  });
+});
+
+// .buildkite/ci.ts, run as the first step of a build runs it, off Buildkite: it writes the pipeline and uploads
+// nothing. The branch comes from the environment of a GitHub Action, which scripts/buildkite.ts also reads.
+describe.skipIf(!git)("the pipeline that tells the build jobs of a release branch what it was cut from", () => {
+  const generator = join(import.meta.dir, "../../../../.buildkite/ci.ts");
+  type Step = { key?: string; env?: Record<string, string>; soft_fail?: boolean; depends_on?: unknown; steps?: Step[] };
+
+  /** Generate the pipeline of `branch` at `commit`, with the repository at `origin` in the place of github.com's. */
+  async function generate(root: string, branch: string, commit: string, origin: string) {
+    const work = join(root, `checkout-${branch.replaceAll("/", "-")}`);
+    await runGit(root, ["clone", "--quiet", join(root, "origin.git"), work]);
+    await runGit(work, ["checkout", "--quiet", "--detach", commit]);
+    mkdirSync(join(work, ".buildkite"));
+    const env: Record<string, string | undefined> = {
+      ...bunEnv,
+      GITHUB_ACTIONS: "true",
+      GITHUB_REF_NAME: branch,
+      GITHUB_HEAD_REF: "main",
+      GITHUB_EVENT_NAME: "push",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: `url.${origin}.insteadOf`,
+      GIT_CONFIG_VALUE_0: "https://github.com/oven-sh/bun",
+    };
+    for (const name of Object.keys(env)) {
+      if (name === "CI" || name === "GITHUB_EVENT_PATH" || name.startsWith("BUILDKITE")) delete env[name];
+    }
+    await using proc = Bun.spawn({ cmd: [bunExe(), generator], cwd: work, env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+
+    const pipeline = JSON.parse(readFileSync(join(work, ".buildkite", "ci.json"), "utf8")) as { steps: Step[] };
+    const steps = pipeline.steps.flatMap(step => step.steps ?? [step]);
+    const builds = steps.filter(step => step.key?.endsWith("-build-bun"));
+    const traces = steps.filter(step => step.key?.endsWith("-trace-order"));
+    expect(builds.length).toBeGreaterThan(0);
+    return {
+      // What each build-bun step is told, once for all of them if they agree.
+      bases: [...new Set(builds.map(step => step.env?.BUN_ORDER_FILE_BASE_COMMITS))],
+      traces: traces.map(step => step.key).sort(),
+      // A release does not wait for a trace, and a trace that fails does not fail it.
+      blocking: [
+        ...traces.filter(step => !step.soft_fail),
+        ...steps.filter(step => JSON.stringify(step.depends_on ?? "").includes("trace-order")),
+      ].map(step => step.key),
+      stdout,
+    };
+  }
+
+  const everyTarget = ["darwin-aarch64", "linux-aarch64", "linux-x64", "windows-aarch64", "windows-x64"].map(
+    target => `${target}-trace-order`,
+  );
+
+  it.concurrent(
+    "hands each build-bun step the commits, and traces an order file for the branch's next build",
+    async () => {
+      using dir = tempDir("release-pipeline", { "origin.git": {} });
+      const root = String(dir);
+      const { url, m2, p1, p2 } = await releaseRepository(join(root, "origin.git"));
+      const pipeline = await generate(root, "release/bun-v1.0.2", p2, url);
+      expect(pipeline).toMatchObject({ bases: [`${p1},${m2}`], traces: everyTarget, blocking: [] });
+    },
+  );
+
+  it.concurrent("tells a build of main and of any other branch nothing, and only main traces", async () => {
+    using dir = tempDir("release-pipeline", { "origin.git": {} });
+    const root = String(dir);
+    const { url, m4, q1 } = await releaseRepository(join(root, "origin.git"));
+    const [main, other] = await Promise.all([generate(root, "main", m4, url), generate(root, "fix", q1, url)]);
+    expect(main).toMatchObject({ bases: [undefined], traces: everyTarget, blocking: [] });
+    expect(other).toMatchObject({ bases: [undefined], traces: [] });
+  });
+
+  it.concurrent("still writes the pipeline of a release branch when the history cannot be read", async () => {
+    using dir = tempDir("release-pipeline", { "origin.git": {} });
+    const root = String(dir);
+    const { url, p2 } = await releaseRepository(join(root, "origin.git"));
+    const pipeline = await generate(root, "release/bun-v1.0.2", p2, `${url}-is-not-a-repository`);
+    expect(pipeline).toMatchObject({ bases: [undefined], traces: everyTarget, blocking: [] });
+    expect(pipeline.stdout).toContain("symbol order file: cannot read what this branch was cut from");
+  });
+});
+
+describe("how many of the inherited order file's names the binary defines", () => {
+  const binary = ["main", "JSC__VM__create", "_RNvCs2ma9oXRBwyq_8bun_core4init"];
+
+  it("counts the Rust names apart: a file of another toolchain loses all of them and keeps its C names", () => {
+    const otherToolchain = ["main", "JSC__VM__create", "_RNvCsjZsWSsG1nxk_8bun_core4init", "removed_since"];
+    expect(orderFileShare(otherToolchain, binary, false)).toEqual({
+      listed: 4,
+      defined: 2,
+      rustListed: 1,
+      rustDefined: 0,
+    });
+    expect(orderFileShare(binary, binary, false)).toEqual({ listed: 3, defined: 3, rustListed: 1, rustDefined: 1 });
+    expect(orderFileShare([], binary, false)).toEqual({ listed: 0, defined: 0, rustListed: 0, rustDefined: 0 });
+  });
+
+  it("does not take a C name that starts with R for a Rust name on macOS, where every name has a `_` in front", () => {
+    const machO = ["_main", "_RC4_set_key", "_RSA_new", "__RNvCs2ma9oXRBwyq_8bun_core4init"];
+    expect(orderFileShare(machO, machO, true)).toEqual({ listed: 4, defined: 4, rustListed: 1, rustDefined: 1 });
+  });
+
+  it("lists no symbols, and loads nothing to list them with, when it is not a build of a release branch", async () => {
+    using dir = tempDir("order-file-report", { "linker.order": "main\nJSC__VM__create\n" });
+    let reads = 0;
+    const read = async () => (reads++, binary);
+    const config = cfg({ buildDir: String(dir) });
+    // A build of main, of a pull request, of the merge queue: orderFileContext() gives none of them a release branch.
+    expect(await reportOrderFileShare(config, join(String(dir), "bun-profile"), ctx(), read)).toBeUndefined();
+    expect(reads).toBe(0);
+
+    const release = ctx({ releaseBranch: "release/bun-v1.4.5" });
+    expect(await reportOrderFileShare(config, join(String(dir), "bun-profile"), release, read)).toEqual({
+      listed: 2,
+      defined: 2,
+      rustListed: 0,
+      rustDefined: 0,
+    });
+    expect(reads).toBe(1);
+  });
+
+  it("does not fail the build when the binary's symbols cannot be listed", async () => {
+    using dir = tempDir("order-file-report", { "linker.order": "main\n" });
+    const read = async () => {
+      throw new Error("nm is not installed");
+    };
+    const release = ctx({ releaseBranch: "release/bun-v1.4.5" });
+    const exe = join(String(dir), "bun-profile");
+    expect(await reportOrderFileShare(cfg({ buildDir: String(dir) }), exe, release, read)).toBeUndefined();
   });
 });
 
@@ -420,6 +985,63 @@ async function readTraceHeader(path: string) {
   const [magic, version, , , entries] = new BigUint64Array(await Bun.file(path).slice(0, 40).arrayBuffer());
   return { magic, version, entries: Number(entries) };
 }
+
+// Through nm, as after a real link. Not on windows: there the names come from the link's maps, which
+// "windows symbol maps" below reads.
+describe.skipIf(isWindows || !compiler)("the report on the inherited order file after the link of a release", () => {
+  const ci = join(import.meta.dir, "../../../../scripts/build/ci.ts");
+  const underscore = darwin ? "_" : "";
+
+  /** Link a binary that defines `bun_core::init` under one crate hash, and report on an order file that lists `listed`. */
+  async function report(listed: string[]) {
+    using dir = tempDir("order-file-report", {
+      "fixture.c": `
+        int _RNvCs2ma9oXRBwyq_8bun_core4init(void) { return 1; }
+        int JSC__VM__create(void) { return 2; }
+        int main(void) { return _RNvCs2ma9oXRBwyq_8bun_core4init() + JSC__VM__create(); }
+      `,
+      "linker.order": listed.map(name => `${underscore}${name}\n`).join(""),
+      "report.ts": `
+        import { reportOrderFileShare } from ${JSON.stringify(ci)};
+        const [buildDir] = process.argv.slice(2);
+        const cfg = { buildDir, nm: undefined, darwin: process.platform === "darwin" };
+        const ctx = { buildkite: false, buildUrl: undefined, mainBranch: "main", buildNumber: 1, releaseBranch: "release/bun-v1.4.5" };
+        await reportOrderFileShare(cfg, buildDir + "/bun-profile", ctx);
+      `,
+    });
+    const root = String(dir);
+    await compile([join(root, "fixture.c"), "-o", join(root, "bun-profile")]);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(root, "report.ts"), root],
+      // Not as a step of a build: that would post the annotation to it.
+      env: { ...bunEnv, BUILDKITE: "false" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout.trim();
+  }
+
+  it.concurrent("counts the names of a file of this build's source", async () => {
+    expect(await report(["main", "JSC__VM__create", "_RNvCs2ma9oXRBwyq_8bun_core4init"])).toBe(
+      "+ symbol order: bun-profile defines 3 of the 3 names in its order file (100.0%), and 1 of the 1 Rust names " +
+        "(100.0%)",
+    );
+  });
+
+  it.concurrent("says that a file of other source is one, and what repairs it", async () => {
+    expect(await report(["main", "JSC__VM__create", "_RNvCsjZsWSsG1nxk_8bun_core4init"])).toBe(
+      "~ symbol order: bun-profile defines 2 of the 3 names in its order file (66.7%), and 0 of the 1 Rust names " +
+        "(0.0%). The file is of other source than this build, or of another Rust toolchain: see which build it was " +
+        'inherited from under "Inherit symbol order file". The binary is correct. The functions it runs at start-up ' +
+        "are not next to each other, so it keeps more of itself in memory. The trace-order steps of this build " +
+        "publish a file that fits. Another build of release/bun-v1.4.5 inherits it if it starts after this build " +
+        "has finished, passed or not, or was cancelled after those steps.",
+    );
+  });
+});
 
 describe("order file generator", () => {
   it.skipIf(!supported)("refuses a build directory with no binary to trace", async () => {

@@ -265,6 +265,9 @@ pub mod Runtime {
         // TODO: make this a bitset of all unsupported features
         pub lower_using: bool,
 
+        /// Only the bundler sets this: `__importSource` is in its runtime alone.
+        pub lower_import_source: bool,
+
         /// The printer escapes everything that is not ASCII.
         pub ascii_only: bool,
 
@@ -333,6 +336,7 @@ pub mod Runtime {
                 standard_decorators: false,
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
+                lower_import_source: false,
                 ascii_only: false,
                 inline_script: false,
                 bundler_feature_flags: None,

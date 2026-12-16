@@ -77,6 +77,10 @@ fn main() {
         return reach(worlds, rest);
     }
     let is_on = |lint: &Lint| rest.is_empty() || lint.is_in(rest);
+    let worlds = worlds.map(|mut world| {
+        world.root = ".".into();
+        world
+    });
     for judged in judge(worlds, &config(), &is_on) {
         let finding = judged.finding;
         let line = |at: &mordant_world::Location| {

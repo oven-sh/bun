@@ -46,6 +46,12 @@ pub(crate) fn name_eql(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+/// True if `name=value` assigns to the exported `variable`, where [`name_eql`] holds. On Windows `PATH=` does where it is
+/// spelled `Path`, but a script's own `path` or `temp` is not the `Path` or `TEMP` of the environment.
+fn assigns_to(name: &[u8], variable: &[u8]) -> bool {
+    name == variable || !name.iter().any(u8::is_ascii_lowercase)
+}
+
 impl<'a> EnvMap<'a> {
     pub(crate) fn init() -> Self {
         EnvMap {
@@ -95,18 +101,19 @@ impl<'a> EnvMap<'a> {
         self.map.get(&EnvStr::Slice(key)).map(EnvStr::slice)
     }
 
-    /// True if `name=value` assigns to a variable of this map. On Windows `PATH=` does where it is spelled `Path`, but
-    /// a script's own `path` or `temp` is not the `Path` or `TEMP` of the environment.
+    /// True if `name=value` assigns to a variable of this map.
     pub(crate) fn is_assigned_by(&self, name: &EnvStr<'a>) -> bool {
-        let Some(index) = self.map.get_index(name) else {
-            return false;
-        };
-        let (name, key) = (name.slice(), self.map.keys()[index].slice());
-        name == key || !name.iter().any(u8::is_ascii_lowercase)
+        let index = self.map.get_index(name);
+        index.is_some_and(|index| assigns_to(name.slice(), self.map.keys()[index].slice()))
     }
 
-    pub(crate) fn remove(&mut self, key: &EnvStr<'a>) -> Option<EnvStr<'a>> {
-        self.map.remove(key)
+    /// Takes the script's own variable that `export name` is about.
+    pub(crate) fn take_for_export(&mut self, name: &EnvStr<'a>) -> Option<EnvStr<'a>> {
+        let index = self.map.get_index(name)?;
+        match assigns_to(self.map.keys()[index].slice(), name.slice()) {
+            true => self.map.remove(name),
+            false => None,
+        }
     }
 
     pub(crate) fn clone(&self) -> Self {

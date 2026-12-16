@@ -3900,10 +3900,11 @@ describe.each(isWindows ? ["PATH", "Path"] : ["PATH"])("with an inherited %s", i
     },
   );
 
-  test("a variable named path is not PATH", async () => {
+  test.each(["", "export PATH;", "export PATH=$VALUE;"])("a variable named path is not PATH: %s", async raw => {
     const print = { raw: `${$.escape(basename(BUN))} -p 'process.env.PATH.includes("not-a-folder")'` };
-    const { stdout, stderr, exitCode } = await $`path=not-a-folder; echo $path; ${print}`
-      .env({ ...env, [inherited]: dirname(BUN) })
+    const VALUE = dirname(BUN);
+    const { stdout, stderr, exitCode } = await $`path=not-a-folder; ${{ raw }} echo $path; ${print}`
+      .env({ ...env, [inherited]: VALUE, VALUE })
       .quiet()
       .nothrow();
     expect({ stdout: stdout.toString().split(/\r?\n/), stderr: stderr.toString(), exitCode }).toEqual({

@@ -1658,7 +1658,7 @@ impl<'a> ShellExecEnv<'a> {
     /// `export label=value`, or `export label` without a value. `shell_env` is read before `export_env`, so a name is
     /// only in one of them.
     pub(crate) fn export_var(&mut self, label: EnvStr<'a>, value: Option<EnvStr<'a>>) {
-        let unexported = self.shell_env.remove(&label);
+        let unexported = self.shell_env.take_for_export(&label);
         match value.or(unexported) {
             Some(value) => self.export_env.insert(label, value),
             None if self.export_env.contains(&label) => {}

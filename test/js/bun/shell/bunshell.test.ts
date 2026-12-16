@@ -20,7 +20,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
-import { join, sep } from "path";
+import { basename, dirname, join, sep } from "path";
 import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
@@ -1437,7 +1437,7 @@ booga"
     });
 
     test("export NAME takes the value that its own command gives to NAME", async () => {
-      const print = { raw: `${BUN} -p 'process.env.VAR'` };
+      const print = { raw: `${$.escape(BUN)} -p 'process.env.VAR'` };
       const { stdout, stderr, exitCode } =
         await $`VAR=1 export VAR; ${print}; echo $VAR; VAR=2 export VAR; ${print}; VAR=3 export VAR=4; ${print}`
           .env(bunEnv)
@@ -1797,6 +1797,53 @@ describe("deno_task", () => {
       .stdout("1 testing test this out\n")
       .runAsTest("exported vars 2");
 
+    const print = { raw: `${$.escape(BUN)} -p '[process.env.VAR, process.env.OTHER].join()'` };
+
+    TestBuilder.command`VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of a variable that has a value");
+
+    TestBuilder.command`export VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of an exported variable keeps its value");
+
+    TestBuilder.command`export VAR=1; VAR=2; ${print}; echo $VAR; OTHER=3; ${print}`
+      .env({ ...bunEnv, OTHER: "0" })
+      .stdout("2,0\n2\n2,3\n")
+      .runAsTest("an assignment to an exported variable is exported");
+
+    TestBuilder.command`VAR=1; export VAR=2; echo $VAR; ${print}; VAR=3; echo $VAR; ${print}`
+      .env(bunEnv)
+      .stdout("2\n2,\n3\n3,\n")
+      .runAsTest("export with a value replaces the variable's value");
+
+    TestBuilder.command`export VAR; VAR=1; ${print}; (VAR=2; ${print}); ${print}`
+      .env(bunEnv)
+      .stdout("1,\n2,\n1,\n")
+      .runAsTest("a variable that is exported before it has a value");
+
+    test("cd sets PWD and OLDPWD after an assignment to them", async () => {
+      using dir = tempDir("shell-cd-assigned", { "sub/.keep": "" });
+      const { PWD, OLDPWD, ...env } = bunEnv as Record<string, string>;
+      const { stdout, stderr, exitCode } =
+        await $`PWD=x; OLDPWD=y; echo $PWD $OLDPWD; pwd; cd sub; pwd; echo $OLDPWD; echo $PWD`
+          .cwd(String(dir))
+          .env(env)
+          .quiet()
+          .nothrow();
+      const [assigned, before, after, oldpwd, pwd] = stdout.toString().split(/\r?\n/);
+      expect({ assigned, oldpwd, pwd, stderr: stderr.toString(), exitCode }).toEqual({
+        assigned: "x y",
+        oldpwd: before,
+        pwd: after,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(after).not.toBe(before);
+    });
+
     // `export` is a declaration utility: a `NAME=value` operand expands like
     // an assignment, with no field splitting of the substitution output.
     TestBuilder.command`export NAME=$(echo "hello world") && echo "NAME=[$NAME] world=[$world]"`
@@ -1853,12 +1900,11 @@ describe("deno_task", () => {
         ["export B=1 a-b D=2", notValid("a-b"), 1, { A: "one", B: "1", D: "2" }],
         ["export a-b A=", notValid("a-b"), 1, { A: "" }],
 
-        // A bare NAME stores an empty value. After a refused word it is left alone.
+        // Nor does it stop a bare NAME, which keeps its value.
         ["export a-b A", notValid("a-b"), 1, { A: "one" }],
         ["export B=1 -n A", notValid("-n"), 1, { A: "one", B: "1" }],
-        ["X=5; export a-b X", notValid("a-b"), 1, { A: "one" }],
-        // Before a refused word it is stored, as it is without one.
-        ["export A a-b", notValid("a-b"), 1, { A: "" }],
+        ["X=5; export a-b X", notValid("a-b"), 1, { A: "one", X: "5" }],
+        ["export A a-b", notValid("a-b"), 1, { A: "one" }],
 
         // `export` has no option but `-p`. Any other refuses the whole command.
         ["export -x", invalidOption("-x"), 1, { A: "one" }],
@@ -4073,6 +4119,56 @@ test.skipIf(isWindows)("external command resolution uses the PATH from the shell
     expect(stdout.toString()).toBe("from-onlyintool\n");
     expect(exitCode).toBe(0);
   }
+});
+
+// On Windows the variable is usually spelled `Path`.
+describe.each(isWindows ? ["PATH", "Path"] : ["PATH"])("with an inherited %s", inherited => {
+  const { PATH, Path, ...rest } = bunEnv as Record<string, string>;
+  const env = { ...rest, [inherited]: process.env.PATH! };
+  const scripts = [
+    "PATH=$VALUE; onlyintool",
+    "PATH=$VALUE onlyintool",
+    "export PATH=$VALUE; onlyintool",
+    ...(isWindows ? ["path=$VALUE onlyintool"] : []),
+  ];
+  test.concurrent.each(scripts.flatMap(script => [["$", script] as const, ["bun exec", script] as const]))(
+    "commands are looked up where PATH says: %s %s",
+    async (api, script) => {
+      using dir = tempDir(
+        "shell-assigned-path",
+        isWindows
+          ? { "onlyintool.cmd": "@echo from-onlyintool\r\n" }
+          : { "onlyintool": "#!/bin/sh\necho from-onlyintool\n" },
+      );
+      if (!isWindows) chmodSync(join(String(dir), "onlyintool"), 0o755);
+      // A .cmd file is run by cmd.exe, which the rest of PATH has.
+      const VALUE = isWindows ? `${dir};${process.env.PATH}` : String(dir);
+      const command = api === "$" ? { raw: script } : { raw: `${$.escape(BUN)} exec ${$.escape(script)}` };
+      const { stdout, stderr, exitCode } = await $`${command}`
+        .env({ ...env, VALUE })
+        .quiet()
+        .nothrow();
+      expect({ stdout: stdout.toString().trim(), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: "from-onlyintool",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.each(["", "export PATH;", "export PATH=$VALUE;"])("a variable named path is not PATH: %s", async raw => {
+    const print = { raw: `${$.escape(basename(BUN))} -p 'process.env.PATH.includes("not-a-folder")'` };
+    const VALUE = dirname(BUN);
+    const { stdout, stderr, exitCode } = await $`path=not-a-folder; ${{ raw }} echo $path; ${print}`
+      .env({ ...env, [inherited]: VALUE, VALUE })
+      .quiet()
+      .nothrow();
+    expect({ stdout: stdout.toString().split(/\r?\n/), stderr: stderr.toString(), exitCode }).toEqual({
+      stdout: ["not-a-folder", "false", ""],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 test.if(isWindows)("an operand that starts with // is on the drive of the shell's cwd", async () => {

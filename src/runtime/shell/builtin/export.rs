@@ -29,15 +29,9 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yiel
         }
         let shell = Builtin::shell_mut(interp, cmd);
         let (name, value) = match bun_core::strings::index_of_char_usize(s, b'=') {
-            Some(eq) if eq > 0 => (&s[..eq], &s[eq + 1..]),
-            None if is_valid_var_name(s) => {
-                // A bare NAME without a value stores an empty one (#45371). Do not do that after a refused word.
-                if !errors.is_empty() {
-                    continue;
-                }
-                // `A=1 export A`
-                (&s[..], shell.cmd_local_env.get(s).unwrap_or_default())
-            }
+            Some(eq) if eq > 0 => (&s[..eq], Some(&s[eq + 1..])),
+            // `A=1 export A`
+            None if is_valid_var_name(s) => (&s[..], shell.cmd_local_env.get(s)),
             refused => {
                 errors.extend_from_slice(b"export: `");
                 errors.extend_from_slice(if refused.is_some() { b"=" } else { s });
@@ -46,8 +40,8 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yiel
             }
         };
         let label = EnvStr::init_ref_counted(name.into());
-        let val = EnvStr::init_ref_counted(value.into());
-        shell.export_env.insert(label, val);
+        let value = value.map(|value| EnvStr::init_ref_counted(value.into()));
+        shell.export_var(label, value);
     }
     if errors.is_empty() {
         return Builtin::done(interp, cmd, 0);

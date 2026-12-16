@@ -359,9 +359,6 @@ pub(crate) struct ShellInterpreter {
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
     pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
-    /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
-    #[cfg(windows)]
-    inherited_path: Cell<Option<&'static [u8]>>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -538,8 +535,6 @@ impl ShellInterpreter {
             exit_code: Cell::new(None),
             this_value: JsRef::empty(),
             estimated_size_for_gc: 0,
-            #[cfg(windows)]
-            inherited_path: Cell::new(None),
         };
 
         // ── optional cwd override ───────────────────────────────────────────
@@ -647,9 +642,6 @@ impl Interpreter<'_> {
             Ok(i) => Box::new(i),
             Err(e) => e.throw_mini(),
         };
-
-        #[cfg(windows)]
-        interp.inherited_path.set(env_loader.get(b"PATH"));
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -1024,11 +1016,6 @@ impl ShellInterpreter {
             .borrow_mut()
             .as_mut()
             .expect("set until drop_interp"))
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn inherited_path(&self) -> Option<&[u8]> {
-        self.inherited_path.get()
     }
 
     pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
@@ -1642,16 +1629,17 @@ impl<'a> ShellExecEnv<'a> {
         // `init()` with `in_init = true`) still exports the resolved cwd.
         if !in_init {
             let oldpwd = EnvStr::Refcounted(self.__prev_cwd.clone());
-            self.export_env.insert(EnvStr::Slice(b"OLDPWD"), oldpwd);
+            self.export_var(EnvStr::Slice(b"OLDPWD"), Some(oldpwd));
         }
         let pwd = EnvStr::Refcounted(self.__cwd.clone());
-        self.export_env.insert(EnvStr::Slice(b"PWD"), pwd);
+        self.export_var(EnvStr::Slice(b"PWD"), Some(pwd));
 
         Ok(())
     }
 
     /// Routes `label = value` into an env map depending on where the
-    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell).
+    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell, or
+    /// export if `FOO` is exported).
     pub(crate) fn assign_var(
         &mut self,
         label: EnvStr<'a>,
@@ -1660,7 +1648,21 @@ impl<'a> ShellExecEnv<'a> {
     ) {
         match assign_ctx {
             AssignCtx::Cmd => self.cmd_local_env.insert(label, value),
+            AssignCtx::Shell if self.export_env.is_assigned_by(&label) => {
+                self.export_env.insert(label, value)
+            }
             AssignCtx::Shell => self.shell_env.insert(label, value),
+        }
+    }
+
+    /// `export label=value`, or `export label` without a value. `shell_env` is read before `export_env`, so a name is
+    /// only in one of them.
+    pub(crate) fn export_var(&mut self, label: EnvStr<'a>, value: Option<EnvStr<'a>>) {
+        let unexported = self.shell_env.take_for_export(&label);
+        match value.or(unexported) {
+            Some(value) => self.export_env.insert(label, value),
+            None if self.export_env.contains(&label) => {}
+            None => self.export_env.insert(label, EnvStr::Slice(b"")),
         }
     }
 

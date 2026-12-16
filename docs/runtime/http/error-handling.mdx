@@ -3,9 +3,7 @@ title: Error Handling
 description: Learn how to handle errors in Bun's development server
 ---
 
-`Bun.serve()` runs in production mode by default. When a request handler throws, Bun logs the error and responds with a plain `500`.
-
-To turn on development mode, pass `development: true`.
+`Bun.serve()` runs in production mode unless you opt into development with `development: true`, `--hot` or `--watch`.
 
 ```ts title="server.ts" icon="/icons/typescript.svg"
 Bun.serve({
@@ -24,6 +22,8 @@ bun --hot server.ts                     # development, also with --watch
 NODE_ENV=production bun --hot server.ts # production
 NODE_ENV=development bun server.ts      # production
 ```
+
+In production mode, when a request handler throws, Bun logs the error and responds with a plain `500`.
 
 In development mode, when a request handler throws and no `error` handler returns a response, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
 

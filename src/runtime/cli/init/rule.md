@@ -74,7 +74,8 @@ Bun.serve({
       // handle close
     }
   },
-  development: {
+  // `bun --hot` and `bun --watch` are the development commands.
+  development: Bun.env.NODE_ENV !== "production" && process.execArgv.some(flag => flag === "--hot" || flag === "--watch") && {
     hmr: true,
     console: true,
   }

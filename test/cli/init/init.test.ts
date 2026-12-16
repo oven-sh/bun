@@ -491,6 +491,35 @@ afterAll(() => {
     30_000,
   );
 
+  test.each(["--react", "--react=tailwind", "--react=shadcn"])(
+    "bun init %s writes a server that is in development under --hot only",
+    async flag => {
+      await using temp = tempDir("bun-init-server-mode", {});
+      const lastLine = async (variables: string[], ...args: string[]) => {
+        const env = Object.fromEntries(variables.map(it => it.split("=")));
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: temp,
+          stdio: ["ignore", "pipe", "inherit"],
+          env: { ...initEnv, PORT: "0", ...env },
+        });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect({ args, exitCode }).toEqual({ args, exitCode: 0 });
+        return stdout.trim().split("\n").at(-1);
+      };
+      await lastLine([], "init", flag);
+      fs.appendFileSync(path.join(temp, "src/index.ts"), "console.log(server.development);\nprocess.exit(0);\n");
+      const started = [
+        await lastLine([], "src/index.ts"),
+        await lastLine([], "--hot", "src/index.ts"),
+        await lastLine([], "--watch", "src/index.ts"),
+        await lastLine(["NODE_ENV=production"], "--hot", "src/index.ts"),
+      ];
+      expect(started).toEqual(["false", "true", "true", "false"]);
+    },
+    30_000,
+  );
+
   // Every template declares `typescript: "^7"`, so the `bun install` that
   // `bun init` runs installs TypeScript 7. Typecheck and build with that
   // exact install. https://github.com/oven-sh/bun/issues/33050

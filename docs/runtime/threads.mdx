@@ -516,6 +516,8 @@ pool.close();
 
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it, unless it's [inside a bundle](#modules-inside-a-bundle). A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
 
+In a compiled program, a `.cjs` or `.cts` file without exports can run twice if threads both import it (with `import` or `import()`) and `require()` it, and two `require()` calls can get different objects. Either only import such a file or only require it.
+
 Only the main thread can create a `Bun.ModuleGraph` or resolve a package through [auto-install](/runtime/auto-install). On a thread, a package that isn't in `node_modules` isn't found, even if the main thread has already imported it. Run `bun install` first.
 
 `bun compile` doesn't follow a `require` that you pass to a thread as an argument, so the file is missing when the program runs. Call `require()` by its name inside the thread's function.
@@ -784,7 +786,7 @@ Such a timer, or one that the listener starts from `setImmediate()`, can fire if
 
 A thread that is ending can cancel the timers of an async `Bun.build()` plugin of another thread on the same native thread, and that build then hangs. Run such builds on the main thread.
 
-`beforeExit` can fire more than once if a thread has ended and its unref'd child process exits at that moment.
+`beforeExit` can fire more than once in a program that has started threads, for example if an unref'd child process of a thread that has ended exits at that moment. Use `process.once()` for a listener that must run only once.
 
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 

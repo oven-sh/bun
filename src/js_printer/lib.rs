@@ -5100,9 +5100,11 @@ pub(crate) mod __gated_printer {
         fn is_in_first_word_of_returned_value(&self) -> bool {
             let text = self.writer.slice();
             !self.options.minify_whitespace
-                && (text.iter().rposition(u8::is_ascii_whitespace))
-                    .and_then(|space| text.get(..space))
-                    .is_some_and(|it| it.ends_with(b"return") || it.ends_with(b"=>"))
+                && (text
+                    .iter()
+                    .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
+                .and_then(|end| text.get(..=end))
+                .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
         }
 
         /// The target of a call, or the tag of a template.

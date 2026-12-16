@@ -27,11 +27,13 @@ describe("bundler", () => {
           function inBlock(f) { { function f() { return "called"; } return f(); } }
           console.log(block(1), pattern({ f: 1 }), rest(1), inSwitch(1), nested(1), variable(1), evaluates(1), arrow());
           console.log(ofOuter(1), inBlock(1));
+          const named = function own(n) { { function own() { return "inner"; } } return n ? own() : "outer"; };
+          console.log(named(1));
         `,
       },
       format,
       run: {
-        stdout: "number number object number number number number number\nfunction called",
+        stdout: "number number object number number number number number\nfunction called\ninner",
         runtime: "node",
       },
     });

@@ -3489,7 +3489,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && outer[args].0 == js_ast::scope::Kind::FunctionArgs
                         && let Some(parameter) = outer[args].1.get_hashed(hash.unwrap(), name)
                         && self.symbols[parameter.ref_.inner_index() as usize].kind
-                            != js_ast::symbol::Kind::Arguments
+                            == js_ast::symbol::Kind::Hoisted
                     {
                         let _ = self
                             .hoisted_ref_for_sloppy_mode_block_fn

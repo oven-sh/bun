@@ -6379,7 +6379,7 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                self.choose_special_loader(&mut resolve_result, import_record);
+                self.choose_special_loader(&source.path, &mut resolve_result, import_record);
 
                 let Some(path) = resolve_result.path_const() else {
                     import_record.path.is_disabled = true;

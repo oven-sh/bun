@@ -41,6 +41,7 @@ impl<'a> BundleV2<'a> {
     /// For the modules whose extension does not say how to load them, whoever resolved them.
     pub(crate) fn choose_special_loader(
         &mut self,
+        importer: &fs::Path,
         result: &mut ResolveResult<'a>,
         record: &mut ImportRecord<'a>,
     ) {
@@ -58,6 +59,15 @@ impl<'a> BundleV2<'a> {
             let name = self.graph.heap.alloc_slice_copy(&name_of_disabled(&path));
             *result = ResolveResult::default();
             result.path_pair.primary = fs::Path::init_with_namespace(name, DISABLED_NAMESPACE);
+            // esbuild has one module for all importers. Their chunks then import each other, which
+            // changes the order that they run in.
+            if self.transpiler.options.code_splitting {
+                let suffix = self
+                    .graph
+                    .heap
+                    .alloc_slice_copy(&[b"?", importer.pretty].concat());
+                result.path_pair.primary.set_ignored_suffix(suffix);
+            }
             result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
             record.loader = Some(Loader::Empty);
         }

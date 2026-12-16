@@ -412,6 +412,20 @@ describe("bundler", () => {
     },
     run: { stdout: "{} {}" },
   });
+  itBundled("packagejson/BrowserDisabledDoesNotReorderChunks", {
+    files: {
+      "/a.js": `import "./first.js"; import "./second.js"`,
+      "/b.js": `import "./first.js"; import "./second.js"`,
+      "/c.js": `import "./second.js"`,
+      "/first.js": `import * as ws from "ws"; globalThis.a = ws; console.log("first")`,
+      "/second.js": `import * as ws from "ws"; globalThis.b = ws; console.log("second")`,
+      "/package.json": `{ "browser": { "ws": false } }`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: "first\nsecond" },
+  });
   itBundled("packagejson/BrowserDisabledForOneImporter", {
     files: {
       "/entry.js": `console.log({ ...require("pkg") }, require("dep"))`,

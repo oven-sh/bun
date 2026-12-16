@@ -274,7 +274,21 @@ fn parse(args: &[&ZStr]) -> Options {
         true => Some(false),
         false => bun_sema_driver::tristate(&command_line.compiler_options, b"pretty"),
     };
-    options.runs_external_code = command_line.runs_external_code && is_allowed_to_run_code(args, 0);
+    options.runs_external_code = command_line.runs_external_code
+        && is_allowed_to_run_code_with_values(
+            args,
+            0,
+            &clap::option_values(
+                TABLE.params(),
+                clap::ParseOptions {
+                    short_aliases: bun_sema_driver::SHORT_OPTION_NAMES,
+                    unknown_long_flags_are_positional: true,
+                    suppress_warnings: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_default(),
+        );
     if options.aot {
         compile_check::check_arguments(&command_line);
     }
@@ -324,11 +338,20 @@ pub(crate) fn runtime_options(parsed: &clap::Args<clap::Help>, for_build: bool) 
 /// The parsers of the command line also count what `BUN_OPTIONS` has, for `bun check` after a word that reads like the
 /// command, as in `--env-file check --runExternalCode`.
 pub(crate) fn is_allowed_to_run_code(args: &[&ZStr], passed_on: usize) -> bool {
+    is_allowed_to_run_code_with_values(args, passed_on, &[])
+}
+
+pub(crate) fn is_allowed_to_run_code_with_values(
+    args: &[&ZStr],
+    passed_on: usize,
+    values: &[&[u8]],
+) -> bool {
     // The arguments from `BUN_OPTIONS` follow the name of the program.
     let typed = (bun_core::argv().len()).saturating_sub(1 + bun_core::bun_options_argc());
     let typed = &args[args.len().saturating_sub(typed)..];
     let own = &typed[..typed.len().saturating_sub(passed_on)];
     (own.iter().map(|arg| arg.as_bytes()))
+        .filter(|arg| !values.iter().any(|value| core::ptr::eq(*arg, *value)))
         .take_while(|arg| *arg != b"--")
         .any(bun_sema_driver::is_run_external_code_flag)
 }

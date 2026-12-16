@@ -1633,9 +1633,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     ctx.passthrough = slice_to_owned(args.remaining());
     ctx.runs_external_code = args.flag(b"--runExternalCode")
-        && super::check_command::is_allowed_to_run_code(
+        && super::check_command::is_allowed_to_run_code_with_values(
             bun_core::argv().as_slice().get(1..).unwrap_or_default(),
             ctx.passthrough.len(),
+            &clap::option_values(table.params(), parsing_options(cmd)).unwrap_or_default(),
         );
     super::check_command::set_command_runs_external_code(ctx.runs_external_code);
 

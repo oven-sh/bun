@@ -984,6 +984,20 @@ describe.concurrent("--check", () => {
     stdout.includes("ran 1") || existsSync(join(String(dir), "out/main.js"));
 
   describe.each(commands)("%s", (name, command) => {
+    test.skipIf(name === "bun build --dts").each([
+      ["--runExternalCode", false],
+      ["--", true],
+    ] as const)("consumed project value %s does not change external-code permission", async (value, allowed) => {
+      using dir = project({ mapper, files });
+      await Bun.write(join(String(dir), value), readFileSync(join(String(dir), "tsconfig.json")));
+      const flags = ["--project", value, ...(allowed ? ["--runExternalCode"] : [])];
+      const { stdout, output, exitCode } = await run(dir, command(flags), { BUN_OPTIONS: "--runExternalCode" });
+      expect(namesOf(dir).length).toBe(allowed ? 1 : 0);
+      expect(hasRun(dir, stdout)).toBe(allowed);
+      expect(exitCode).toBe(allowed ? 0 : 1);
+      if (!allowed) expect(output).toContain(notAllowed);
+    });
+
     test("with --runExternalCode, it goes on if there are no errors", async () => {
       using dir = project({ mapper, files });
       const { stdout, output, exitCode } = await run(dir, command(["--runExternalCode"]));

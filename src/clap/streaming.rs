@@ -137,8 +137,8 @@ where
                                     && self
                                         .iter
                                         .remain()
-                                        .first()
-                                        .is_some_and(|value| matches!(*value, b"true" | b"false"))
+                                        .next()
+                                        .is_some_and(|value| matches!(value, b"true" | b"false"))
                                 {
                                     self.iter.next()
                                 } else {

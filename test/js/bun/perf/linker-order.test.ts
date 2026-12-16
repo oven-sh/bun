@@ -1866,13 +1866,7 @@ describe("an executable with parts of the profile's code left out", () => {
   };
 
   /** Runs `exe` under the tracer with `starts`, and returns the fixture's functions in the order the trace has them. */
-  async function traced(
-    root: string,
-    exe: string,
-    starts: Iterable<number>,
-    symbols: Map<number, string[]>,
-    calls: number[],
-  ) {
+  async function traced(root: string, exe: string, starts: number[], symbols: Map<number, string[]>, calls: number[]) {
     const [startsPath, trace] = [`${exe}.starts`, `${exe}.trace`];
     writeStarts(startsPath, starts);
     await using proc = Bun.spawn({
@@ -2001,58 +1995,61 @@ describe("an executable with parts of the profile's code left out", () => {
 
   // The real writer, and the tracer in what it wrote. A second with a release bun. Not with a debug or ASAN bun,
   // which is over a gigabyte to copy and compare: the release lanes write the same segments.
-  it.skipIf(isDebug || isASAN || !canTrace || isWindows)(
-    "the tracer arms the code that bun build --compile --aot kept",
-    async () => {
-      using dir = tempDir("orderfile-cut-compiled", { "app.js": "console.log(1);\n" });
-      const root = String(dir);
-      const compiled = join(root, "app");
-      const tracer = join(root, darwin ? "functrace.dylib" : "functrace.so");
-      await compile([
-        ...shared,
-        "-o",
-        tracer,
-        join(orderfile, "functrace.c"),
-        ...(darwin ? [] : ["-ldl", "-lpthread"]),
-      ]);
-      await using build = Bun.spawn({
-        cmd: [bunExe(), "build", "--compile", "--aot", join(root, "app.js"), "--outfile", compiled],
+  const realWriter = !(isDebug || isASAN || !canTrace || isWindows);
+  // A bun that was linked without a build id refuses --aot, before it looks for the entry point: then there is no
+  // such executable to trace, and the test is skipped, not passed. Asked only where the test would run.
+  const refusesAot =
+    realWriter &&
+    /^error: --aot (only supports|isn't available)/m.test(
+      Bun.spawnSync({
+        cmd: [bunExe(), "build", "--compile", "--aot", "./no-such-file.ts"],
+        cwd: import.meta.dir,
         env: bunEnv,
-        cwd: root,
-        stdout: "pipe",
+        stdout: "ignore",
         stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
-      // A bun that was linked without a build id refuses --aot, and so never writes such an executable.
-      if (/^error: --aot (only supports|isn't available)/m.test(stderr)) return;
-      expect({ compiled: /compile\s+\S*app\b/.test(stdout), stderr: stderr.includes("error"), exitCode }).toEqual({
-        compiled: true,
-        stderr: false,
-        exitCode: 0,
-      });
+      }).stderr.toString(),
+    );
+  it.skipIf(!realWriter || refusesAot)("the tracer arms the code that bun build --compile --aot kept", async () => {
+    using dir = tempDir("orderfile-cut-compiled", { "app.js": "console.log(1);\n" });
+    const root = String(dir);
+    const compiled = join(root, "app");
+    const tracer = join(root, darwin ? "functrace.dylib" : "functrace.so");
+    await compile([...shared, "-o", tracer, join(orderfile, "functrace.c"), ...(darwin ? [] : ["-ldl", "-lpthread"])]);
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--aot", join(root, "app.js"), "--outfile", compiled],
+      env: bunEnv,
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    expect({ compiled: /compile\s+\S*app\b/.test(stdout), stderr: stderr.includes("error"), exitCode }).toEqual({
+      compiled: true,
+      stderr: false,
+      exitCode: 0,
+    });
 
-      // Cut where this bun was linked for --trim, as a release is; else all of bun's code and the program's.
-      const match = matchCode(bunExe(), compiled);
-      // A stripped bun names no function, but where it starts is in its header.
-      const entry = entryPoint(bunExe());
-      expect({ kind: match.kind, entry: match.kind !== "cut" || match.has(entry) }).toEqual({
-        kind: expect.stringMatching(/^(cut|identical)$/),
-        entry: true,
-      });
+    // Cut where this bun was linked for --trim, as a release is; else all of bun's code and the program's.
+    const match = matchCode(bunExe(), compiled);
+    // A stripped bun names no function, but where it starts is in its header.
+    const entry = entryPoint(bunExe());
+    expect({ kind: match.kind, entry: match.kind !== "cut" || match.has(entry) }).toEqual({
+      kind: expect.stringMatching(/^(cut|identical)$/),
+      entry: true,
+    });
 
-      const [starts, trace] = [join(root, "starts.bin"), join(root, "trace.bin")];
-      writeStarts(starts, [entry]);
-      await using proc = Bun.spawn({
-        cmd: [compiled],
-        env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const ran = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(ran).toEqual(["1\n", "", 0]);
-      expect(readTrace(trace, "app")).toEqual([entry]);
-    },
-  );
+    const [starts, trace] = [join(root, "starts.bin"), join(root, "trace.bin")];
+    writeStarts(starts, [entry]);
+    await using proc = Bun.spawn({
+      cmd: [compiled],
+      env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const ran = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(ran).toEqual(["1\n", "", 0]);
+    expect(readTrace(trace, "app")).toEqual([entry]);
+  });
 });
 
 describe("an optional workload group", () => {

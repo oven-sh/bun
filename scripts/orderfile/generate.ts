@@ -148,6 +148,8 @@ interface WorkloadGroup {
   workloads: Workload[];
   /** Names of the workloads the order file is not worth publishing without. */
   required: string[];
+  /** How many of the other workloads may fail before the group does. Defaults to a tenth of its runs. */
+  tolerated?: number;
   /** What the group wrote that nothing after it needs, to remove once its runs are over. */
   scratch?: string;
 }
@@ -1113,6 +1115,10 @@ function appWorkloads(
  *   off.
  * - As a program file (`--no-compile-runtime`) that bun itself runs with
  *   `--aot-program-file`, for the first program.
+ *
+ * The first program is the start that every such program pays for, and the
+ * group is not worth tracing without it. Any other that does not build or run
+ * costs the order file what only it enters.
  */
 function aotWorkloads(
   bunProfile: string,
@@ -1132,19 +1138,37 @@ function aotWorkloads(
     if (build.status !== 0) throw new Error(`${label} failed\n${build.stdout}${build.stderr}`);
   };
 
-  const workloads = (executables ? programs : []).map(({ name, source }): Workload => {
+  const workloads: Workload[] = [];
+  const required: string[] = [];
+  for (const [i, { name, source }] of (executables ? programs : []).entries()) {
     const exe = join(cwd, `orderfile-aot-${name}`);
     const label = `bun build --compile --aot (${name})`;
-    compile(label, source, [], exe);
-    return { name: `aot ${name}`, exe, starts: writeStartsFor(bunProfile, exe, symbols, label), args: [], cwd };
-  });
+    try {
+      compile(label, source, [], exe);
+      workloads.push({
+        name: `aot ${name}`,
+        exe,
+        starts: writeStartsFor(bunProfile, exe, symbols, label),
+        args: [],
+        cwd,
+      });
+    } catch (error) {
+      if (i === 0) throw error;
+      console.warn(
+        `warning: what only aot ${name} enters is missing from the order file:\n${(error as Error).message}`,
+      );
+      continue;
+    }
+    if (i === 0) required.push(`aot ${name}`);
+  }
 
   const { name, source } = programs[0]!;
   const file = join(cwd, `${name}.aot`);
   compile(`bun build --compile --aot --no-compile-runtime (${name})`, source, ["--no-compile-runtime"], file);
   workloads.push({ name: `aot ${name} (program file)`, args: ["--aot-program-file", file], cwd });
+  required.push(`aot ${name} (program file)`);
 
-  return { group: "aot", required: workloads.map(workload => workload.name), workloads, scratch: cwd };
+  return { group: "aot", required, tolerated: workloads.length - required.length, workloads, scratch: cwd };
 }
 
 /**
@@ -1496,13 +1520,19 @@ export async function generateOrderFile(options: GenerateOptions): Promise<Gener
         {
           concurrency: GROUP_CONCURRENCY,
           required: new Set(step.required),
-          maxFailures: Math.floor(names.length * MAX_GROUP_FAILURES),
+          maxFailures: step.tolerated ?? Math.floor(names.length * MAX_GROUP_FAILURES),
           timeoutMs: GROUP_TIMEOUT_MS,
           interrupted,
         },
       ).finally(() => {
+        if (!step.scratch) return;
         // An executable built from the profile is a few hundred megabytes, and the next group builds another.
-        if (step.scratch) rmSync(step.scratch, { recursive: true, force: true });
+        // A removal that fails costs that room until the generator ends, and not the traces the runs left.
+        try {
+          rmSync(step.scratch, { recursive: true, force: true });
+        } catch (error) {
+          console.warn(`warning: could not remove ${step.scratch}: ${(error as Error).message}`);
+        }
       });
       // The group's executable was compared with the profile byte for byte (sameCode, matchCode);
       // what only shows at run time (a load address the tracer got wrong) shows here.

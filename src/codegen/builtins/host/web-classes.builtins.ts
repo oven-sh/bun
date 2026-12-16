@@ -326,16 +326,15 @@ const membersOfMessage = (className: string) => ({
 });
 
 const partWithoutCode = b.union(b.primitiveValue, bytes, b.instance("Blob"));
-// A value that is neither an array nor bytes makes the constructor throw.
+// A value that is neither iterable nor bytes makes the constructor throw.
 const partsWithoutCode = b.union(
   b.primitiveValue,
   bytes,
   b.instance("Array").holding({ element: partWithoutCode }).pristine("Storage"),
 ).optional;
-const joinedParts = [
-  b.readsContents(),
-  b.runsTransitively("Iterate", "OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
-];
+const partProtocols = ["OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")] as const;
+const joinedParts = [b.readsContents(), b.runsTransitively(...partProtocols)];
+const iteratedParts = [b.readsContents(), b.runsTransitively("Iterate", ...partProtocols)];
 const blobOptions = [b.runs("PrototypeChain"), b.runsTransitively("ToPrimitive", b.named("endings", "type"))];
 
 const blobConstruction = [
@@ -353,11 +352,19 @@ const blobConstruction = [
     uses: { parts: stateRead, options: blobOptions },
     reads: externalState,
   },
+  // collect_parts() in Blob.rs asks no array for its iterator.
+  {
+    ...operandCodeOnly,
+    args: { parts: b.instance("Array"), options: anythingOrAbsent },
+    returns: b.instance("Blob").fresh,
+    uses: { parts: joinedParts, options: blobOptions },
+    reads: operandHeaps,
+  },
   {
     ...operandCodeOnly,
     args: { parts: anythingOrAbsent, options: anythingOrAbsent },
     returns: b.instance("Blob").fresh,
-    uses: { parts: joinedParts, options: blobOptions },
+    uses: { parts: iteratedParts, options: blobOptions },
     reads: operandHeaps,
   },
 ] satisfies b.FunctionField[];

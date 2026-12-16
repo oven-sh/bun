@@ -1,6 +1,6 @@
 // edition:2024
 // A raw pointer that is null when there is nothing to point to.
-#![allow(mordant_checks, mordant_enums, mordant_duplication, mordant_errors, mordant_unsafe)]
+#![allow(mordant_checks, mordant_enums, mordant_duplication, mordant_errors, mordant_unsafe, never_set)]
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;

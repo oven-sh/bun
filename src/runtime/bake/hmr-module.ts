@@ -48,8 +48,8 @@ const wasmCompileOptions = { builtins: ["js-string"], importedStringConstants: "
 interface ModuleSource {
   /** What the bundle held for the Id when the source was made. */
   unloaded: UnloadedModule | undefined;
-  /** Modules wait for it. They do not wait for a source that only `import.source()` has asked for. */
-  blocksModules?: boolean;
+  /** Hot updates wait for it. They do not wait for a source that only `import.source()` has asked for. */
+  blocksUpdates?: boolean;
   /** Client. Never rejects. */
   pending?: Promise<void>;
   module?: WebAssembly.Module;
@@ -169,7 +169,9 @@ export class HMRModule {
   }
 
   /** Lowered from `.e_import` (import(id)) */
-  dynamicImport(id: Id, opts?: ImportCallOptions) {
+  dynamicImport(id: Id, opts?: ImportCallOptions): Promise<any> {
+    const compiling = waitForSourcesOf(id);
+    if (compiling) return compiling.then(() => this.dynamicImport(id, opts));
     const found = loadModuleAsync(id, true, this);
     if (found) {
       if ((found as HMRModule).id === id) return Promise.resolve(getEsmExports(found as HMRModule));
@@ -652,28 +654,43 @@ async function fetchModuleSource(url: string) {
 }
 
 /**
- * Compiles what `modules` import with `import source` before any of them runs, so that they stay synchronous.
- * The source of a file that changed is added to `modules`. Returns a promise if there is something to wait for.
+ * Starts to compile what `modules` import with `import source`. Loading a module does not wait, so its caller has to.
+ * The source of a file that changed is added to `modules`.
  */
-export function compileModuleSources(modules: Record<Id, UnloadedModule>): Promise<void> | undefined {
+export function compileModuleSources(modules: Record<Id, UnloadedModule>) {
   for (const [id, unloaded] of Object.entries(modules)) {
     if (moduleSources.has(id) && urlOfWasmFile(id)) {
-      ensureModuleSource(id).blocksModules = true;
+      ensureModuleSource(id).blocksUpdates = true;
       modules[sourceIdPrefix + id] = unloadedModuleRegistry[sourceIdPrefix + id];
     }
-    if (!Array.isArray(unloaded)) continue;
-    const deps = unloaded[ESMProps.imports];
-    for (let i = 0; i < deps.length; i += 2 + (deps[i + 1] as number)) {
-      const dep = deps[i] as Id;
-      if (dep.startsWith(sourceIdPrefix)) ensureModuleSource(dep.slice(sourceIdPrefix.length)).blocksModules = true;
+    for (const dep of staticImportsOf(unloaded)) {
+      if (dep.startsWith(sourceIdPrefix)) ensureModuleSource(dep.slice(sourceIdPrefix.length)).blocksUpdates = true;
     }
   }
-  return waitForModuleSources();
+}
+
+function* staticImportsOf(unloaded: UnloadedModule | undefined) {
+  if (!Array.isArray(unloaded)) return;
+  const deps = unloaded[ESMProps.imports];
+  for (let i = 0; i < deps.length; i += 2 + (deps[i + 1] as number)) yield deps[i] as Id;
+}
+
+/** Returns a promise if `root` imports, through statements alone, a source that is not compiled yet. */
+export function waitForSourcesOf(root: Id): Promise<void> | undefined {
+  if (![...moduleSources.values()].some(source => source.pending)) return;
+  const ids = new Set([root]);
+  for (const id of ids) {
+    for (const dep of staticImportsOf(unloadedModuleRegistry[id])) {
+      const pending = dep.startsWith(sourceIdPrefix) && moduleSources.get(dep.slice(sourceIdPrefix.length))?.pending;
+      if (pending) return pending.then(() => waitForSourcesOf(root));
+      ids.add(dep);
+    }
+  }
 }
 
 function waitForModuleSources(): Promise<void> | undefined {
-  for (const { pending, blocksModules } of moduleSources.values()) {
-    if (pending && blocksModules) return pending.then(waitForModuleSources);
+  for (const { pending, blocksUpdates } of moduleSources.values()) {
+    if (pending && blocksUpdates) return pending.then(waitForModuleSources);
   }
 }
 
@@ -899,7 +916,8 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
 export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
   Object.assign(unloadedModuleRegistry, modules);
 
-  const compiling = compileModuleSources(modules);
+  compileModuleSources(modules);
+  const compiling = waitForModuleSources();
   if (compiling) await compiling;
 
   emitEvent("bun:beforeUpdate", null);

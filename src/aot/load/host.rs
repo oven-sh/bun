@@ -828,6 +828,24 @@ impl<'a> LoadHost<'a> {
         matches!(module.text, StoredText::OfPlugin(_)).then_some(module.loader)
     }
 
+    /// `None`: no plugin of the build loads `path`.
+    fn is_web_assembly_of_plugin(&self, path: &[u8]) -> Option<bool> {
+        if self.input.options.aot.runs_in_place || !self.is_read_by_plugin(path) {
+            return None;
+        }
+        let file = self.modules_with_queries.file_behind(path);
+        let default_loader = self.default_loader(file);
+        // A plugin that waits for `defer()` answers after the import is resolved.
+        if matches!(
+            self.plugins.read(file, default_loader),
+            ModuleText::Deferred
+        ) {
+            return (default_loader == Loader::File).then_some(true);
+        }
+        let loader = self.plugin_loader(path)?;
+        Some(loader == Loader::Wasm || (loader == Loader::File && file.ends_with(b".wasm")))
+    }
+
     fn loader_in_place_of_typed_file(&self, path: &[u8]) -> Option<Loader> {
         if is_host_path(path) || is_declaration_file_name(path) {
             return None;
@@ -1573,7 +1591,11 @@ impl CodeHost for LoadHost<'_> {
                 Imported::DeferredNamespaceFromLoader
             }
             (hir::ImportPhase::Defer, _) => Imported::DeferredNamespace,
-            (_, Some(path)) if is_web_assembly(path) => {
+            (_, Some(path))
+                if self
+                    .is_web_assembly_of_plugin(path)
+                    .unwrap_or_else(|| is_web_assembly(path)) =>
+            {
                 if runs_in_place {
                     Imported::SourceOfFileInPlace {
                         path: to_native(path),

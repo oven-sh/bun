@@ -4,7 +4,8 @@
 
 use bstr::ByteSlice;
 use bun_ast::{
-    ImportPhase, ImportRecordFlags, ImportRecordTag, Index, Loader, SideEffects, Target,
+    ImportKind, ImportPhase, ImportRecord, ImportRecordFlags, ImportRecordTag, Index, Loader, Ref,
+    SideEffects, Target,
 };
 use bun_core::strings;
 use bun_js_printer::DevServerWasmFile;
@@ -23,23 +24,62 @@ const NAMESPACE: &[u8] = b"wasm-source";
 const COMPILE_OPTIONS: &str =
     r#"{ builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants" }"#;
 
-/// `link_browser_module` fills in the import and the path.
-/// A framework would inline `import.meta.url`, and `--define` may replace a bare `URL`.
-/// In Bun, `compileStreaming` does not keep the process alive, so a `file:` URL does without it.
-fn browser_module() -> String {
+/// `import.source()` for a browser. Globals go through `globalThis`, so that a bundle neither reserves nor `--define`s them.
+/// A bare name that no import map has is relative to the page, as an asset under a relative public path is.
+/// In Bun, `compileStreaming` does not keep the process alive, so a bundle on disk does without it.
+pub(crate) fn runtime_helper() -> String {
     format!(
-        r#"import "bun:wrap";
-var path = "";
-export default await (async ({{ url }}, g) => {{
-  const response = await g.fetch(new g.URL(path, url));
-  if (!response.ok) throw new TypeError(`Failed to fetch WebAssembly module "${{response.url}}": ${{response.status}}`);
-  const options = {COMPILE_OPTIONS};
-  return url.startsWith("http") && response.headers.get("Content-Type") === "application/wasm"
-    ? WebAssembly.compileStreaming(response, options)
-    : WebAssembly.compile(await response.arrayBuffer(), options);
-}})(import.meta, globalThis);
+        r#"
+var __sources;
+export var __importSource = async (specifier, meta) => {{
+  var g = globalThis, url = `${{specifier}}`, base = meta.url;
+  if (!/^(\.{{0,2}}\/|[a-z][a-z\d+.-]+:)/i.test(url))
+    try {{
+      url = meta.resolve(url);
+    }} catch (error) {{
+      if (!(base = g.document?.baseURI)) throw error;
+    }}
+  url = new g.URL(url, base).href;
+  return (__sources ||= {{}})[url] ||= g.fetch(url).then(async response => {{
+    if (!response.ok) throw new g.TypeError(`Failed to fetch WebAssembly module "${{response.url}}": ${{response.status}}`);
+    var options = {COMPILE_OPTIONS};
+    return base.startsWith("http") && response.headers.get("Content-Type") === "application/wasm"
+      ? g.WebAssembly.compileStreaming(response, options)
+      : g.WebAssembly.compile(await response.arrayBuffer(), options);
+  }}).catch(error => {{
+    delete __sources[url];
+    throw error;
+  }});
+}};
 "#
     )
+}
+
+/// For a file of the bundle, `link_browser_module` fills in the first import and the path.
+fn browser_module(url: Option<&[u8]>) -> String {
+    format!(
+        r#"{}import {{ __importSource }} from "bun:wrap";
+var path = {};
+export default await __importSource(path, import.meta);
+"#,
+        if url.is_none() {
+            "import \"bun:wrap\";\n"
+        } else {
+            ""
+        },
+        bun_core::fmt::format_json_string_utf8(url.unwrap_or_default(), Default::default()),
+    )
+}
+
+/// It is outside the bundle although nobody made it external: a URL, or a call that is left to fail at run time.
+fn is_fetched_by_specifier(record: &ImportRecord) -> bool {
+    let is_url = [&b"data:"[..], b"http://", b"https://", b"//"]
+        .iter()
+        .any(|it| record.path.text.starts_with(it));
+    let is_missing =
+        record.path.is_disabled || record.flags.contains(ImportRecordFlags::WAS_UNRESOLVED);
+    !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+        && (is_url || (is_missing && record.kind == ImportKind::Dynamic))
 }
 
 /// The server code of a framework runs from memory, and what its build copies is public.
@@ -85,38 +125,64 @@ impl BundleV2<'_> {
 
     /// Runs when every file is parsed, because an `onLoad` plugin may choose the loader. `validate_imports` reports what this leaves.
     pub(crate) fn bundle_source_phase_imports(&mut self) -> Result<(), crate::Error> {
-        if self.graph.estimated_file_loader_count == 0
-            || self.transpiler.options.output_format != Format::Esm
-        {
+        if self.transpiler.options.output_format != Format::Esm {
             return Ok(());
         }
 
-        let mut imports = Vec::new();
+        let (mut imports, mut imports_of_urls) = (Vec::new(), Vec::new());
         for (importer, records) in self.graph.ast.items_import_records().iter().enumerate() {
             for (index, record) in records.iter().enumerate() {
-                let file = record.source_index;
-                if record.phase == ImportPhase::Source
-                    && file.is_valid()
-                    && self.is_wasm_file(file.get() as usize)
-                {
-                    imports.push((importer, index, file.get() as usize));
+                if record.phase != ImportPhase::Source {
+                    continue;
+                }
+                let file = record.source_index.get() as usize;
+                if record.source_index.is_invalid() {
+                    if self.graph.ast.items_target()[importer] == Target::Browser
+                        && is_fetched_by_specifier(record)
+                    {
+                        imports_of_urls.push((importer, index, record.path.text));
+                    }
+                } else if self.is_wasm_file(file) {
+                    imports.push((importer, index, file));
                 }
             }
+        }
+
+        let mut modules_of_urls: Vec<(&[u8], u32)> = Vec::new();
+        for (importer, index, url) in imports_of_urls {
+            let module = match modules_of_urls.iter().find(|it| it.0 == url) {
+                Some(&(_, module)) => module,
+                None => {
+                    // A chunk may be named after the module.
+                    let name = format!("url-{:x}", bun_wyhash::hash(url));
+                    let module = self.enqueue_module_of_source(
+                        name.as_bytes(),
+                        browser_module(Some(url)),
+                        Target::Browser,
+                    )?;
+                    modules_of_urls.push((url, module));
+                    module
+                }
+            };
+            self.bundle_source_of_record(importer, index, Some(module));
         }
 
         let mut generated: Vec<(usize, u32)> = Vec::new();
         for (importer, index, file) in imports {
             self.graph.input_files.items_flags_mut()[file] |= InputFileFlags::IS_IMPORTED_AS_SOURCE;
             let module = self.ensure_module_of_source(file, &mut generated)?;
-            let record = &mut self.graph.ast.items_import_records_mut()[importer][index];
-            record.flags |= ImportRecordFlags::IMPORTS_BUNDLED_SOURCE;
-            record.loader = None;
-            if let Some(module) = module {
-                record.phase = ImportPhase::Evaluation;
-                record.source_index = Index::init(module);
+            self.bundle_source_of_record(importer, index, module);
+            if module.is_none() {
+                for (&binding, import) in self.graph.ast.items_named_imports()[importer].iter() {
+                    if import.import_record_index as usize == index {
+                        self.graph
+                            .files_of_source_bindings
+                            .insert(binding, file as u32);
+                    }
+                }
             }
         }
-        if generated.is_empty() {
+        if generated.is_empty() && modules_of_urls.is_empty() {
             return Ok(());
         }
 
@@ -124,14 +190,45 @@ impl BundleV2<'_> {
         if self.transpiler.log().has_errors() {
             return Err(crate::Error::BuildFailed);
         }
-        for (file, module) in generated {
+        for module in generated
+            .iter()
+            .map(|it| it.1)
+            .chain(modules_of_urls.iter().map(|it| it.1))
+        {
             self.graph.input_files.items_side_effects_mut()[module as usize] =
                 SideEffects::NoSideEffectsPureData;
+            // The metafile lists every other use of the runtime under this name.
+            for record in self.graph.ast.items_import_records_mut()[module as usize].iter_mut() {
+                record.path.text = b"bun:wrap";
+            }
+        }
+        for (file, module) in generated {
             if self.graph.ast.items_target()[file] == Target::Browser {
                 self.link_browser_module(module as usize, file);
             }
         }
         Ok(())
+    }
+
+    fn bundle_source_of_record(&mut self, importer: usize, index: usize, module: Option<u32>) {
+        let record = &mut self.graph.ast.items_import_records_mut()[importer][index];
+        record.flags |= ImportRecordFlags::IMPORTS_BUNDLED_SOURCE;
+        record.loader = None;
+        if let Some(module) = module {
+            record.phase = ImportPhase::Evaluation;
+            record.source_index = Index::init(module);
+            record.path.is_disabled = false;
+            record.flags -= ImportRecordFlags::WAS_UNRESOLVED
+                | ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS;
+        }
+    }
+
+    /// Two `export *` that give such bindings under one name are not ambiguous.
+    pub(crate) fn bind_the_same_source(&self, a: Ref, b: Ref) -> bool {
+        let files = &self.graph.files_of_source_bindings;
+        files
+            .get(&a)
+            .is_some_and(|file| files.get(&b) == Some(file))
     }
 
     /// In the text, the specifier would go to plugins, and the random placeholder into source maps and minified names.
@@ -185,14 +282,26 @@ impl BundleV2<'_> {
         }
 
         let text = match target {
-            Target::Browser => browser_module(),
+            Target::Browser => browser_module(None),
             _ => inline_module(&sources[file].contents),
         };
         let name = match &sources[file].path {
             path if path.is_file() => self.path_with_pretty_initialized(path, target)?.pretty,
             path => path.text,
         };
-        let mut path = fs::Path::init_with_namespace(name, NAMESPACE);
+        let module = self.enqueue_module_of_source(name, text, target)?;
+        generated.push((file, module));
+        Ok(Some(module))
+    }
+
+    fn enqueue_module_of_source(
+        &mut self,
+        name: &[u8],
+        text: String,
+        target: Target,
+    ) -> Result<u32, bun_alloc::AllocError> {
+        let mut path =
+            fs::Path::init_with_namespace(self.graph.heap.alloc_slice_copy(name), NAMESPACE);
         path.pretty = self
             .graph
             .heap
@@ -202,15 +311,13 @@ impl BundleV2<'_> {
             contents: text.into_bytes().into(),
             ..Default::default()
         };
-        let module = self.enqueue_parse_task2(
+        self.enqueue_parse_task2(
             &mut source,
             Loader::Js,
             target,
             ModuleType::Esm,
             Default::default(),
-        )?;
-        generated.push((file, module));
-        Ok(Some(module))
+        )
     }
 
     /// Makes each import that keeps its phase an external import of the copy. Until now it made the file reachable.

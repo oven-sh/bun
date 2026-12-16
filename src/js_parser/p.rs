@@ -1457,6 +1457,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.check_dynamic_specifier(arg, arg.loc, "import()");
         self.reject_phase_import_without_record_in_dev_server(state.import_phase, state.loc);
+        if state.import_phase == bun_ast::ImportPhase::Source
+            && let Some(call) =
+                self.lower_source_import_without_record(arg, state.import_options, state.loc)
+        {
+            return call;
+        }
 
         self.new_expr(
             E::Import {
@@ -1467,6 +1473,40 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             state.loc,
         )
+    }
+
+    /// `import.source(a, b)` to `__importSource(a, import.meta, b)`, for a browser.
+    pub(crate) fn lower_source_import_without_record(
+        &mut self,
+        specifier: Expr,
+        import_options: Expr,
+        loc: bun_ast::Loc,
+    ) -> Option<Expr> {
+        let format = self.options.output_format;
+        if !self.options.features.lower_import_source || format == options::Format::InternalBakeDev
+        {
+            return None;
+        }
+        let warn = |text: &'static [u8]| {
+            if !self.is_control_flow_dead && !self.is_revisit_for_substitution {
+                let range = js_lexer::range_of_identifier(self.source, loc);
+                self.log().add_range_warning(Some(self.source), range, text);
+            }
+        };
+        if format != options::Format::Esm {
+            warn(b"import.source() stays as written unless the output format is \"esm\", and a browser may not parse it");
+            return None;
+        }
+        if specifier.data.as_e_string().is_some() {
+            warn(b"This import.source() is not bundled because its options may have side effects");
+        }
+        let args = [
+            specifier,
+            self.new_expr(E::ImportMeta {}, loc),
+            import_options,
+        ];
+        let args = &args[..args.len() - usize::from(import_options.is_missing())];
+        Some(self.call_runtime(loc, b"__importSource", ExprNodeList::from_slice(args)))
     }
 
     /// The dev server has no loader for `import.defer()`, and a browser may not parse the syntax itself.

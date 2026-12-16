@@ -23,6 +23,7 @@ import {
   onServerSideReload,
   replaceModules,
   setRefreshRuntime,
+  waitForSourcesOf,
 } from "./hmr-module";
 import { td } from "./shared";
 
@@ -369,7 +370,8 @@ try {
     setRefreshRuntime(refreshRuntime);
   }
 
-  const compiling = compileModuleSources({ ...unloadedModuleRegistry });
+  compileModuleSources({ ...unloadedModuleRegistry });
+  const compiling = waitForSourcesOf(config.main);
   if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);

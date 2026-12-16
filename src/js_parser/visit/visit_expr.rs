@@ -1833,6 +1833,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             e_.phase_without_record().unwrap_or_default(),
             e.loc,
         );
+        if e_.phase_without_record() == Some(bun_ast::ImportPhase::Source)
+            && let Some(call) = p.lower_source_import_without_record(e_.expr, e_.options, e.loc)
+        {
+            *e = call;
+        }
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
     }

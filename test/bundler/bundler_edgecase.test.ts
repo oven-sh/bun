@@ -4623,7 +4623,7 @@ describe("bundler", () => {
       },
     });
   }
-  // A call whose specifier is not a string at build time has no import record. Every format keeps it as written.
+  // A call whose specifier is not a string at build time has no import record. Only ESM for a browser lowers `import.source()`.
   const computedPhaseImports = {
     "/entry.js": /* js */ `
       const wasm = "./add.wasm";
@@ -4642,6 +4642,15 @@ describe("bundler", () => {
     itBundled(`edgecase/ComputedPhaseImportCallIsKept+${format}`, {
       files: computedPhaseImports,
       format,
+      target: format === "esm" ? "bun" : "browser",
+      bundleWarnings:
+        format === "esm"
+          ? undefined
+          : {
+              "/entry.js": [
+                'import.source() stays as written unless the output format is "esm", and a browser may not parse it',
+              ],
+            },
       onAfterBundle(api) {
         api.expectFile("/out.js").toContain("import.source(wasm)");
         api.expectFile("/out.js").toContain("import.defer(dep)");

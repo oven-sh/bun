@@ -81,6 +81,9 @@ pub struct Graph<'a> {
 
     pub(crate) estimated_file_loader_count: u32,
 
+    /// The WebAssembly file of each `import source` binding that stays in the output.
+    pub(crate) files_of_source_bindings: ArrayHashMap<bun_ast::Ref, IndexInt>,
+
     /// For Bake, a count of the CSS asts is used to make precise
     /// pre-allocations without re-iterating the file listing.
     pub(crate) css_file_count: u32,
@@ -201,6 +204,7 @@ impl<'a> Graph<'a> {
             server_component_boundaries: server_component_boundary::List::default(),
             html_imports: Vec::new(),
             estimated_file_loader_count: 0,
+            files_of_source_bindings: ArrayHashMap::new(),
             css_file_count: 0,
             kit_referenced_server_data: false,
             kit_referenced_client_data: false,

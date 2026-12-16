@@ -3416,6 +3416,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         if self.ast.items_named_imports()
                             [ambiguous_tracker.data.source_index.get() as usize]
                             .contains(&ambiguous_tracker.data.import_ref)
+                            && !self
+                                .bundle
+                                .graph
+                                .files_of_source_bindings
+                                .contains(&ambiguous_tracker.data.import_ref)
                         {
                             let ambig =
                                 self.match_import_with_export(ambiguous_tracker.data, re_exports);
@@ -3505,7 +3510,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // If there is a potential ambiguity, all results must be the same
         for ambig in &ambiguous_results {
-            if *ambig != result {
+            if *ambig != result && !self.bundle.bind_the_same_source(ambig.r#ref, result.r#ref) {
                 if result.kind == ambig.kind
                     && ambig.kind == MatchImportKind::Normal
                     && ambig.name_loc.start != 0

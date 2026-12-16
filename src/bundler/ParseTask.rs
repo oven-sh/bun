@@ -562,10 +562,18 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
-            [include_str!("../runtime.js"), require, using, preload]
-                .concat()
-                .into_bytes()
-                .into_boxed_slice()
+            // A server bundle shares its runtime with its pages.
+            let import_source = crate::source_phase_imports::runtime_helper();
+            [
+                include_str!("../runtime.js"),
+                require,
+                using,
+                preload,
+                &import_source,
+            ]
+            .concat()
+            .into_bytes()
+            .into_boxed_slice()
         });
 
         let parse_task = ParseTask {
@@ -2122,6 +2130,7 @@ pub mod parse_worker {
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
+        opts.features.lower_import_source = target == options::Target::Browser;
         opts.features.ascii_only = target.is_bun();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();

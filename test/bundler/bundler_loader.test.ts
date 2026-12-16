@@ -1147,6 +1147,25 @@ describe("source phase imports", () => {
       outdir: "/out",
       run: { stdout: "true" },
     });
+    itBundled(`source-phase/${target}+one source behind two export stars`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import { same } from "./all.js";
+          import * as all from "./all.js";
+          console.log(new WebAssembly.Instance(same).exports.run(3, 4), Object.keys(all).join());
+        `,
+        "/all.js": `export * from "./a.js"; export * from "./b.js"; export * from "./c.js";`,
+        "/a.js": `import source same from "./add.wasm"; import source other from "./sub.wasm"; export { same, other };`,
+        "/b.js": `import source same from "./add.wasm"; import source other from "./mul.wasm"; export { same, other };`,
+        "/c.js": `export { same } from "./b.js";`,
+        "/add.wasm": add,
+        "/sub.wasm": sub,
+        "/mul.wasm": mul,
+      },
+      outdir: "/out",
+      run: { stdout: "7 same" },
+    });
     itBundled(`source-phase/${target}+unused`, {
       target,
       files: {
@@ -1260,8 +1279,59 @@ describe("source phase imports", () => {
     onAfterBundle(api) {
       const { inputs, outputs } = JSON.parse(api.readFile("/meta.json"));
       expect(outputs).toContainKey(inputs["entry.js"].imports[0].path);
+      expect(inputs["wasm-source:add.wasm"].imports).toMatchObject([{ path: "add.wasm" }, { path: "bun:wrap" }]);
     },
     run: { stdout: "[object WebAssembly.Module]" },
+  });
+  for (const [name, options] of Object.entries({
+    plain: {},
+    minified: { splitting: true, minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+  })) {
+    itBundled(`source-phase/browser+not a file of the bundle+${name}`, {
+      ...options,
+      files: {
+        "/entry.js": /* js */ `
+          import source add from "./add.wasm";
+          import url from "./add.wasm";
+          import source sub from "data:application/wasm;base64,${sub.toString("base64")}";
+          import source mul from "https://example.com/mul.wasm";
+          import { load } from "./load.cjs";
+          console.log([add, sub, mul].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+          console.log(add === (await import.source(url)), mul === (await import.source("https://example.com/mul.wasm")));
+          console.log(await load("https://example.com/late.wasm").catch(error => error.name));
+          console.log(String(await load("https://example.com/late.wasm")));
+          await import.source(url, console.log("options"));
+          try {
+            await import.source("./missing.wasm");
+          } catch (error) {
+            console.log(error.code);
+          }
+        `,
+        "/load.cjs": `module.exports = { load: url => import.source(url) };`,
+        "/add.wasm": add,
+      },
+      runtimeFiles: {
+        "/run.js": /* js */ `
+          const { fetch } = globalThis;
+          let failures = 1;
+          globalThis.fetch = async url => {
+            if (!String(url).startsWith("https:")) return fetch(url);
+            const status = String(url).endsWith("late.wasm") && failures-- > 0 ? 404 : 200;
+            return new Response(Buffer.from("${mul.toString("base64")}", "base64"), { status });
+          };
+          await import("./out/entry.js");
+        `,
+      },
+      outdir: "/out",
+      onAfterBundle: api => api.expectFile("/out/entry.js").not.toMatch(/import[ .]source/),
+      run: { file: "/run.js", stdout: "7,-1,12\ntrue true\nTypeError\n[object WebAssembly.Module]\noptions\nENOENT" },
+    });
+  }
+  itBundled("source-phase/browser+options with side effects", {
+    files: { "/entry.js": `import.source("./add.wasm", options());`, "/add.wasm": add },
+    bundleWarnings: {
+      "/entry.js": ["This import.source() is not bundled because its options may have side effects"],
+    },
   });
   const required = { "/entry.js": `require("./lib.js");`, "/lib.js": oneImport["/entry.js"], "/add.wasm": add };
   itBundled("source-phase/bun+require", { target: "bun", files: required, outdir: "/out", run: { stdout: "7" } });

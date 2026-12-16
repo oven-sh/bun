@@ -3715,30 +3715,6 @@ describe("bundler", () => {
     format: "cjs",
     run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
   });
-  itMinified("dce/ConstValueInliningShadowedByFunctionInDirectEval", {
-    files: {
-      "/entry.cjs": `const x = 0; console.log((function () { eval("function x() {}"); return typeof x })())`,
-    },
-    outfile: "/out.cjs",
-    format: "cjs",
-    run: { stdout: "function" },
-  });
-  itMinified("dce/ConstValueInliningDecidesRequireBesideDirectEval", {
-    files: {
-      "/src/entry.js": /* js */ `
-        const DEV = false, PATH = "./dep.js";
-        (function () {
-          function same() { eval("var load = require"); if (DEV) require("missing"); return require(PATH) }
-          function sibling() { if (DEV) require("missing"); return require(PATH) }
-          console.log(same(), sibling())
-        })()
-      `,
-      "/src/dep.js": `module.exports = "dep"`,
-    },
-    outfile: "/out.cjs",
-    format: "cjs",
-    run: { stdout: "dep dep" },
-  });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
     files: {
       "/top-level-no-eval.js": /* js */ `

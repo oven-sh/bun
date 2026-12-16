@@ -325,7 +325,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
-    pub(crate) eval_redeclares_constant: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
     /// How many `this` expressions the visit pass has seen.
     pub(crate) this_expr_count: u32,
@@ -2127,26 +2126,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Whether `code` has `var x` or `function x` for a constant `x`.
-    #[cold]
-    pub(crate) fn redeclares_constant(&self, code: &[u8]) -> bool {
-        let after = |keyword| strings::split(code, keyword).skip(1);
-        after(b"var ").chain(after(b"function ")).any(|rest| {
-            let name = rest
-                .iter()
-                .take_while(|&&c| js_lexer::is_identifier_continue(c.into()));
-            (self.symbol_in_scope(&rest[..name.count()]))
-                .is_some_and(|it| it.kind == js_ast::symbol::Kind::Constant)
-        })
-    }
-
     /// A sloppy `eval("var x")` in a function between here and the declaration of `x` shadows it.
     #[inline(never)]
     fn could_be_shadowed_by_direct_eval(&self, ref_: Ref) -> bool {
-        // Unlike in esbuild, a bundle has to see that declaration: `if (DEV) require("x")` beside `eval("require")` has to build.
-        if !self.module_scope().contains_direct_eval
-            || (self.options.bundle && !self.eval_redeclares_constant)
-        {
+        if !self.module_scope().contains_direct_eval {
             return false;
         }
         let name = self.load_name_from_ref(ref_);
@@ -8612,7 +8595,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,
-            eval_redeclares_constant: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,
             this_expr_count: 0,
             parse_pass_symbol_uses: None,

@@ -1244,7 +1244,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetSourceMapsSupport,
     }
 
     Bun__VM__setSourceMapsSupport(bunVM(globalObject), support);
-    JSC::forgetLastEvalOrigin(globalObject->vm());
+    JSC::invalidateEvalOriginCache(globalObject->vm());
     defaultGlobalObject(globalObject)->m_sourceMapsSupportObject.clear();
     return JSC::JSValue::encode(JSC::jsUndefined());
 }

@@ -290,7 +290,7 @@ export default b.declarations(
     corrections: b.f64,
     dequantize: b.string,
   }),
-  b.static(cpp("UtilInspect.cpp", "jsFunctionGetSourceConstructorName"), {
+  b.static(cpp("UtilInspect.cpp", "jsFunctionGetOriginalConstructorName"), {
     args: { value: b.any },
     returns: b.union(b.string, b.undefined),
     uses: { value: b.inspected },

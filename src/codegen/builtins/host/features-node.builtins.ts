@@ -422,7 +422,7 @@ export default b.declarations(
     ...nativeBindings(
       "NewCppFunction",
       "UtilInspect.cpp",
-      "jsFunctionGetSourceConstructorName",
+      "jsFunctionGetOriginalConstructorName",
       "jsFunctionPreviewEntries",
     ),
     ...nativeBindings("Bindgen", "MIMEType.bind.ts", "MIMEParams", "MIMEType"),

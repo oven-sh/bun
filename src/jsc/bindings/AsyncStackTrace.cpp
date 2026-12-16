@@ -220,7 +220,7 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
         } else {
             results.append(JSC::StackFrame(vm, owner, asyncFunction, /* isAsyncFrame */ true));
         }
-        if (JSC::Options::useReceiverInStackTrace()) [[unlikely]]
+        if (JSC::Options::useV8StackTraces()) [[unlikely]]
             results.last().setThisValue(vm, owner, generator->internalField(JSC::JSAsyncFunctionGenerator::Field::This).get());
     };
 

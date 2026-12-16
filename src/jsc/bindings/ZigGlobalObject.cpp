@@ -412,7 +412,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             if (Bun__pretendsToBeNode && !runsCompiledCode) [[unlikely]] {
                 JSC::Options::useTailCalls() = false;
                 JSC::Options::useV8ErrorMessages() = true;
-                JSC::Options::useReceiverInStackTrace() = true;
+                JSC::Options::useV8StackTraces() = true;
                 JSC::Options::keepModuleVariablesAcrossAwait() = true;
             }
             JSC::Options::evalMode() = evalMode;
@@ -514,7 +514,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             }
             if (JSC::isFeatureRemoved(Bun::Feature::Tools)) [[unlikely]] {
                 JSC::Options::useV8ErrorMessages() = false;
-                JSC::Options::useReceiverInStackTrace() = false;
+                JSC::Options::useV8StackTraces() = false;
             }
 #if defined(BUN_DISABLE_WEBASSEMBLY)
             // After the loop: BUN_JSC_useWasm=1 does not bring it back, and BUN_JSC_useWasm=0 stays a valid name.
@@ -1677,7 +1677,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
     } else {
         thisObject->m_errorConstructorPrepareStackTraceValue.set(vm, thisObject, value);
     }
-    JSC::forgetLastEvalOrigin(vm);
+    JSC::invalidateEvalOriginCache(vm);
 
     return true;
 }

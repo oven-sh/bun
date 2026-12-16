@@ -3195,14 +3195,14 @@ function getProxyDetails(proxy: unknown, withHandler = true) {
   if (withHandler) return [target, handler];
   else return target;
 }
-const getSourceConstructorName: (value: object) => string | undefined = $newCppFunction(
+const getOriginalConstructorName: (value: object) => string | undefined = $newCppFunction(
   "UtilInspect.cpp",
-  "jsFunctionGetSourceConstructorName",
+  "jsFunctionGetOriginalConstructorName",
   1,
 );
 function internalGetConstructorName(val): string {
   if (!val || typeof val !== "object") throw new Error("Invalid object");
-  const ctorName = getSourceConstructorName(val) ?? val.constructor?.name;
+  const ctorName = getOriginalConstructorName(val) ?? val.constructor?.name;
   if (ctorName) return ctorName;
   const str = ObjectPrototypeToString.$call(val);
   const m = StringPrototypeMatch.$call(str, /^\[object ([^\]]+)\]/); // e.g. [object Boolean]

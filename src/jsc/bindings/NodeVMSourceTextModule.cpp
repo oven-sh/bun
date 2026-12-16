@@ -168,7 +168,7 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
     JSModuleLoader* loader = moduleLoader(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
     ModuleAnalyzer analyzer(globalObject, loader, Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
-    analyzer.nameRequestsWithAttributes();
+    analyzer.includeAttributesInRequestNames();
 
     RETURN_IF_EXCEPTION(scope, nullptr);
     ASSERT(node != nullptr);
@@ -223,7 +223,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
 
     for (unsigned i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
-        String specifier = ModuleAnalyzer::specifierOfRequest(request.m_specifier);
+        String specifier = ModuleAnalyzer::specifierFromRequestName(request.m_specifier);
 
         JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
         requestObject->putDirect(vm, specifierIdentifier, JSC::jsString(vm, specifier));
@@ -267,7 +267,7 @@ AbstractModuleRecord* NodeVMSourceTextModule::moduleRecord(JSGlobalObject* globa
 // How Node names what a request asks for: the specifier, and the attributes that select the module.
 static void appendModuleCacheKey(MessageBuilder& message, const AbstractModuleRecord::ModuleRequest& request)
 {
-    message.append("ModuleCacheKey(\""_s, ModuleAnalyzer::specifierOfRequest(request.m_specifier), "\""_s);
+    message.append("ModuleCacheKey(\""_s, ModuleAnalyzer::specifierFromRequestName(request.m_specifier), "\""_s);
     auto keys = sortedAttributeKeys(request);
     for (auto& key : keys)
         message.append(key == keys.first() ? ", {"_s : ", "_s, String(key.get()), ": "_s, request.m_attributes->attributes().get(key));
@@ -444,7 +444,7 @@ static bool checkModuleGraphIsLinked(JSGlobalObject* globalObject, ThrowScope& s
             auto iter = loaded.find(JSC::ModuleMapKey { request.m_specifier.impl(), request.type() });
             if (iter == loaded.end()) {
                 MessageBuilder message;
-                message.append("request for '"_s, ModuleAnalyzer::specifierOfRequest(request.m_specifier), "' can not be resolved on module '"_s, record->moduleKey().string(), "' that is not linked"_s);
+                message.append("request for '"_s, ModuleAnalyzer::specifierFromRequestName(request.m_specifier), "' can not be resolved on module '"_s, record->moduleKey().string(), "' that is not linked"_s);
                 throwError(globalObject, scope, ErrorCode::ERR_VM_MODULE_LINK_FAILURE, message);
                 return false;
             }

@@ -87,7 +87,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
 
     m_functionName.set(vm, this, stackFrame.functionName());
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
-    if (JSC::Options::useReceiverInStackTrace()) [[unlikely]] {
+    if (JSC::Options::useV8StackTraces()) [[unlikely]] {
         auto names = frameNames(vm, frame);
         auto stringOrNull = [&](const String& string) { return string.isEmpty() ? jsNull() : JSValue(jsString(vm, string)); };
         m_typeName.set(vm, this, stringOrNull(names.typeName));

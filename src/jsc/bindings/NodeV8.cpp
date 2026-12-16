@@ -227,7 +227,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject,
 {
     auto& vm = JSC::getVM(globalObject);
     size_t limit = heapSizeLimit(vm);
-    size_t old = limit ? vm.heap.bytesUnderSizeLimit() : vm.heap.size();
+    size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : vm.heap.size();
     JSObject* sizes = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     auto put = [&](ASCIILiteral name, size_t value) {
         sizes->putDirect(vm, Identifier::fromString(vm, name), jsNumber(value));

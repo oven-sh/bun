@@ -71,7 +71,7 @@ static size_t allowanceForExternalStrings(VM& vm, NOESCAPE const auto& forEachSt
 
 static bool isNearHeapSizeLimit(VM& vm, size_t limit)
 {
-    return vm.heap.bytesUnderSizeLimit() > limit - limit / 32;
+    return vm.heap.bytesCountedTowardSizeLimit() > limit - limit / 32;
 }
 
 class AllowanceObserver final : public HeapObserver {

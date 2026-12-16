@@ -193,14 +193,14 @@ JSC::VM& vmForBytecodeCache()
         s_vmForBytecodeCache = vmPtr.get();
         vmPtr->heap.acquireAccess();
         // What a build started as `node` writes is run by `bun`.
-        vmPtr->codeCache()->generatesForThisProcess = false;
+        vmPtr->codeCache()->setGeneratesForThisProcess(false);
     }
     return *s_vmForBytecodeCache;
 }
 
 extern "C" void Bun__BytecodeCacheVM__setGeneratesForThisProcess(bool value)
 {
-    vmForBytecodeCache().codeCache()->generatesForThisProcess = value;
+    vmForBytecodeCache().codeCache()->setGeneratesForThisProcess(value);
 }
 
 void ensureBuiltinNamesForBytecodeCache(JSC::VM& vm)

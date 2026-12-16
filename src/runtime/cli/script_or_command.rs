@@ -9,6 +9,26 @@ use bun_core::{Global, env_var};
 use super::check_command::working_directory;
 use super::command::Tag;
 
+/// A command whose name a project can have for a script of its own.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FormerScript {
+    Check,
+    Lint,
+    Fmt,
+    Compile,
+}
+
+impl FormerScript {
+    pub(crate) fn name(self) -> &'static [u8] {
+        match self {
+            FormerScript::Check => b"check",
+            FormerScript::Lint => b"lint",
+            FormerScript::Fmt => b"fmt",
+            FormerScript::Compile => b"compile",
+        }
+    }
+}
+
 /// The kind of thing `bun <command>` runs.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Runs {
@@ -23,11 +43,11 @@ pub(crate) enum Runs {
 pub(crate) struct Unparsable(String);
 
 impl Unparsable {
-    fn stop(&self, command: &[u8]) -> ! {
+    fn stop(&self, command: FormerScript) -> ! {
         bun_core::pretty_error!("{}", self.0);
         bun_core::note!(
             "package.json may have a \"{}\" script, so nothing was run\n  Fix the file, or pass <b>--no-script<r> to skip the script",
-            bstr::BStr::new(command),
+            bstr::BStr::new(command.name()),
         );
         Global::exit(2);
     }
@@ -281,15 +301,15 @@ pub(crate) fn is_long_flag_about_scripts(name: &[u8]) -> bool {
 /// `--doctor` and `--explain` are here because the migration guides send people to them who still have `"lint": "eslint ."`.
 /// `--no-script` is for tools that run these commands in projects they know nothing about.
 /// `bun compile --library` says to run `bun build --library`, and a script can ignore the flag and exit with code 0.
-fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
+fn asks_the_command(command: FormerScript, arg: &[u8]) -> bool {
     match name_of(arg) {
         // `bun fmt` takes that for "off", and goes on to write files.
         _ if arg.ends_with(b"=false") => false,
         b"--help" | b"-h" | b"--no-script" => true,
-        b"--help-all" | b"--doctor" => command != b"check" && command != b"compile",
-        b"--aot" => command == b"check",
-        b"--library" => command == b"compile",
-        b"--explain" => command == b"lint",
+        b"--help-all" | b"--doctor" => matches!(command, FormerScript::Lint | FormerScript::Fmt),
+        b"--aot" => command == FormerScript::Check,
+        b"--library" => command == FormerScript::Compile,
+        b"--explain" => command == FormerScript::Lint,
         _ => false,
     }
 }
@@ -297,14 +317,14 @@ fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
 /// Whether `bun <command>` runs something from the project, as it did before `command` became a built-in command.
 #[cold]
 #[inline(never)]
-pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
+pub(crate) fn is_of_the_project(command: FormerScript) -> bool {
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
     // `bun --cwd lint dev`: `lint` is a directory.
-    let Some(at) = place_of_command(command) else {
+    let Some(at) = place_of_command(command.name()) else {
         return true;
     };
     let of_command = &args[at..];
-    let before: Vec<_> = flags_before(command)
+    let before: Vec<_> = flags_before(command.name())
         .into_iter()
         .map(|arg| arg.as_bytes())
         .collect();
@@ -316,7 +336,7 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&before);
+    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&args[..at]);
     if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }
@@ -344,9 +364,9 @@ pub(crate) fn directory_of_cwd(given: &[u8]) -> bun_paths::Path {
 }
 
 /// Decides what `bun <command>` runs, without looking at `command`'s own arguments.
-pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
+pub(crate) fn runs(command: FormerScript) -> Result<Runs, Unparsable> {
     let mut given = None;
-    if let Some(args) = super::arguments::checked_command_arguments(command) {
+    if let Some(args) = super::arguments::checked_command_arguments(command.name()) {
         if args.flag(b"--workspaces")
             || args.flag(b"--parallel")
             || args.flag(b"--sequential")
@@ -390,13 +410,13 @@ pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
     let dir = without_trailing_slash(nearest.as_ref().map_or(&cwd, |it| it.0));
     // In that script, and in what it runs, it is the command: `"lint": "bun lint"`.
     let running = env_var::BUN_INTERNAL_SCRIPTS_OF_COMMANDS::get();
-    if running
-        .is_some_and(|running| running_package_scripts(running).any(|it| it == (command, dir)))
-    {
+    if running.is_some_and(|running| {
+        running_package_scripts(running).any(|it| it == (command.name(), dir))
+    }) {
         return Ok(Runs::Command);
     }
     let by_an_older_bun =
-        env_var::BUN_INTERNAL_CHECK_SCRIPTS::get().filter(|_| command == b"check");
+        env_var::BUN_INTERNAL_CHECK_SCRIPTS::get().filter(|_| command == FormerScript::Check);
     if by_an_older_bun.is_some_and(|running| running_check_scripts(running).any(|it| it == dir)) {
         return Ok(Runs::Command);
     }
@@ -417,17 +437,18 @@ pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
 }
 
 /// `bun run` puts the directory of the `package.json` in `PATH`, in front of every `node_modules/.bin`.
-fn is_executable_beside_package_json(name: &[u8], dir: &[u8], cwd: &[u8]) -> bool {
+fn is_executable_beside_package_json(command: FormerScript, dir: &[u8], cwd: &[u8]) -> bool {
     // On macOS a directory that can be searched is executable for `which`.
-    name != b"check"
-        && bun_which::which(dir, cwd, name).is_some_and(|found| {
+    command != FormerScript::Check
+        && bun_which::which(dir, cwd, command.name()).is_some_and(|found| {
             bun_sys::exists_at_type(bun_core::Fd::cwd(), &found).ok()
                 == Some(bun_sys::ExistsAtType::File)
         })
 }
 
-/// Whether the `package.json` at `path`, which has `contents`, has the script `name`.
-fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsable> {
+/// Whether the `package.json` at `path`, which has `contents`, has a script with the name of `command`.
+fn has_script(command: FormerScript, path: &[u8], contents: &[u8]) -> Result<bool, Unparsable> {
+    let name = command.name();
     // Most have no such string in them, and no escape that could spell it.
     let quoted = |quote: &[u8]| [quote, name, quote].concat();
     let spellings: [&[u8]; 4] = [&quoted(b"\""), &quoted(b"'"), b"\\u", b"\\x"];
@@ -442,7 +463,7 @@ fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsa
             .and_then(|scripts| scripts.expr.as_property(name))
             .is_some_and(|script| matches!(script.expr.data, bun_ast::ExprData::EString(_)))),
         // `bun check` writes nothing.
-        Err(_) if name == b"check" => Ok(false),
+        Err(_) if command == FormerScript::Check => Ok(false),
         Err(_) => {
             let mut said = String::new();
             let _ = log.print(&mut said);
@@ -488,12 +509,13 @@ pub(super) const LAUNCHER_SUFFIXES: &[&[u8]] = match cfg!(windows) {
     false => &[b""],
 };
 
-/// Whether `bun <name>` in `cwd` finds a file or an installed executable.
+/// Whether `bun <command>` in `cwd` finds a file or an installed executable.
 /// Not for `check`, which has been a command for longer.
-fn is_file_or_executable(name: &[u8], cwd: &[u8]) -> bool {
-    if name == b"check" {
+fn is_file_or_executable(command: FormerScript, cwd: &[u8]) -> bool {
+    if command == FormerScript::Check {
         return false;
     }
+    let name = command.name();
     if is_runnable_file(name, cwd) {
         return true;
     }
@@ -573,12 +595,12 @@ fn running_check_scripts(mut running: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The command whose script `name` is, or runs with: `bun run lint` runs `prelint`, `lint` and
 /// `postlint`.
-fn command_of_script(name: &[u8]) -> Option<&'static [u8]> {
+fn command_of_script(name: &[u8]) -> Option<FormerScript> {
     match name {
-        b"check" | b"precheck" | b"postcheck" => Some(b"check"),
-        b"lint" | b"prelint" | b"postlint" => Some(b"lint"),
-        b"fmt" | b"prefmt" | b"postfmt" => Some(b"fmt"),
-        b"compile" | b"precompile" | b"postcompile" => Some(b"compile"),
+        b"check" | b"precheck" | b"postcheck" => Some(FormerScript::Check),
+        b"lint" | b"prelint" | b"postlint" => Some(FormerScript::Lint),
+        b"fmt" | b"prefmt" | b"postfmt" => Some(FormerScript::Fmt),
+        b"compile" | b"precompile" | b"postcompile" => Some(FormerScript::Compile),
         _ => None,
     }
 }
@@ -586,7 +608,7 @@ fn command_of_script(name: &[u8]) -> Option<&'static [u8]> {
 /// The directory of the package whose `command` script another package manager has started, with
 /// this process in it. npm, pnpm and yarn say which script they run. Not all say of which package:
 /// then it is the one that this process is started in, not each one whose scripts it runs.
-fn package_of_inherited_script(command: &[u8]) -> Option<Vec<u8>> {
+fn package_of_inherited_script(command: FormerScript) -> Option<Vec<u8>> {
     if env_var::npm_lifecycle_event::get().and_then(command_of_script) != Some(command) {
         return None;
     }
@@ -605,15 +627,20 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
     use std::io::Write;
     let key = b"BUN_INTERNAL_SCRIPTS_OF_COMMANDS";
     let mut running = env.get(key).unwrap_or_default().to_vec();
-    let mut note = |command: &[u8], dir: &[u8]| {
-        if !running_package_scripts(&running).any(|it| it == (command, dir)) {
-            running.extend_from_slice(command);
+    let mut note = |command: FormerScript, dir: &[u8]| {
+        if !running_package_scripts(&running).any(|it| it == (command.name(), dir)) {
+            running.extend_from_slice(command.name());
             let _ = write!(running, ":{}:", dir.len());
             running.extend_from_slice(dir);
         }
     };
     // `name` takes the place of what another package manager has said, for what the script runs.
-    for command in [&b"check"[..], b"lint", b"fmt", b"compile"] {
+    for command in [
+        FormerScript::Check,
+        FormerScript::Lint,
+        FormerScript::Fmt,
+        FormerScript::Compile,
+    ] {
         if let Some(inherited) = package_of_inherited_script(command) {
             note(command, &inherited);
         }

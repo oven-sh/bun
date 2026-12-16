@@ -234,7 +234,7 @@ impl<B: PathBackend, S: PathStyle> GenericPath<B, S> {
     pub fn set_extension<C: PathUnit>(&mut self, extension: &[C]) -> B::Output<()> {
         let (_, last) = last_component::<S>(self.as_slice());
         let name = &self.as_slice()[last.clone()];
-        if B::Unit::lit(b"..").starts_with(name) {
+        if B::Unit::DOT_DOT.starts_with(name) {
             return B::output(Ok(()));
         }
         B::output(self.try_replace_from(last.start + stem_len(name), extension))

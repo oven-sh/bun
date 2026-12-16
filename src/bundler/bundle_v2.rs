@@ -6409,6 +6409,17 @@ pub mod bv2_impl {
 
                         import_record.source_index = Index::INVALID;
 
+                        if path.namespace == crate::resolve_import::DISABLED_NAMESPACE
+                            && let Ok(path) = self.path_with_pretty_initialized(path, target)
+                            && loader != Loader::Html
+                            && (dev_server
+                                .is_file_cached(path.key_for_incremental_graph(), bake_graph))
+                            .is_some()
+                        {
+                            import_record.path = path;
+                            continue 'outer;
+                        }
+
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)

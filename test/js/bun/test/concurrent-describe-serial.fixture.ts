@@ -165,7 +165,7 @@ scenario("describe > describe > test", run => {
   });
 });
 
-// `task.concurrent` of a Vitest test is set when the test shares its group with the tests next to it.
+// `task.concurrent` of a Vitest test is `true` for a concurrent test and unset for a serial one.
 vitestDescribe.sequential("task.concurrent", () => {
   vitestTest("in describe.sequential", ({ task }) => {
     console.log(`task.concurrent | ${task.concurrent} | describe.sequential > test`);

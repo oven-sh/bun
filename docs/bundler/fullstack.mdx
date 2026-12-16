@@ -39,18 +39,14 @@ const server = serve({
       return Response.json(user);
     },
   },
-
-  // Enable development mode for:
-  // - Detailed error messages
-  // - Hot reloading (Bun v1.2.3+ required)
-  development: true,
 });
 
 console.log(`Listening on ${server.url}`);
 ```
 
 ```bash terminal icon="terminal"
-bun run app.ts
+bun --hot app.ts # development: detailed error messages and hot reloading
+bun app.ts       # production
 ```
 
 ## HTML Routes
@@ -574,6 +570,9 @@ import { Database } from "bun:sqlite";
 import homepage from "./public/index.html";
 import dashboard from "./public/dashboard.html";
 
+const isDevelopment =
+  process.env.NODE_ENV !== "production" && process.execArgv.some(flag => flag === "--hot" || flag === "--watch");
+
 // Initialize database
 const db = new Database("app.db");
 db.run(`
@@ -646,8 +645,7 @@ const server = serve({
     },
   },
 
-  // Enable development mode
-  development: {
+  development: isDevelopment && {
     hmr: true,
     console: true,
   },

@@ -237,7 +237,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 | LayoutKey::PrototypeMaker(_)
                 | LayoutKey::Container(_)
                 | LayoutKey::Environment { .. }
-                | LayoutKey::ModuleInstance(_) => {}
+                | LayoutKey::ModuleInstance(_)
+                | LayoutKey::MorePrivateNames { .. } => {}
             }
         }
         self.define_object_types();
@@ -315,6 +316,9 @@ pub(in crate::lower) fn own_fields(
         }
         LayoutKey::ObjectType { .. } => file.compute_object_type_fields(layout),
         LayoutKey::Container(symbol) => file.compute_container_fields(symbol),
+        LayoutKey::MorePrivateNames { class, first } => {
+            file.compute_more_private_fields(layout, class, first)
+        }
         _ => OwnFields::default(),
     };
     file.layouts.store_fields(layout, fields)

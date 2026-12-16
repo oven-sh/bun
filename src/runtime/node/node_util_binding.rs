@@ -7,9 +7,11 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_resolver::StandaloneModuleGraph as _;
+use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
 use bun_sys::UV_E;
 
-use crate::generated_bindgen::node_util_binding::UVError;
+use crate::cli::run_compiled::PROGRAM_FILE_FLAG;
+use crate::generated_bindgen::node_util_binding::{ForkInExecutable, UVError};
 use crate::node::types::Encoding;
 use bun_dotenv::env_loader as envloader;
 
@@ -73,10 +75,27 @@ fn as_relative_specifier(path: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> Option<BunString> {
-    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
-    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        return Some(BunString::EMPTY);
+pub(crate) fn module_to_fork_in_executable(
+    path: &[u8],
+    cwd: Option<&[u8]>,
+    has_be_bun: bool,
+) -> Option<ForkInExecutable> {
+    const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
+        own_module: None,
+        needs_be_bun: true,
+    };
+    let program_file =
+        (FILE_IN_PLACE_OF_EXECUTABLE.get()).filter(|file| file.start == ProgramFileStart::ByFlag);
+    // What an executable runs as `bun` starts `bun` too, whatever environment it passes on.
+    let is_bun = bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    if program_file.is_none() {
+        // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+        if has_be_bun {
+            return None;
+        }
+        if is_bun {
+            return Some(FILE_AS_BUN);
+        }
     }
     let vm = VirtualMachine::get();
     let graph = vm.standalone_module_graph?;
@@ -108,12 +127,13 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
         .or_else(|| {
             // `{ cwd: __dirname }` is the folder of the sources at the build.
             let (absolute, _) = from_directory_of_child.as_ref()?;
-            if bun_sys::exists(absolute) {
-                return None;
-            }
+            // A file that the executable holds is started there, as from the folder of the build: it may be unable to run the one on disk.
             let program = graph.compiled_program.as_ref();
             if program.is_some_and(|program| program.root_on_build_machine().is_some()) {
                 return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
+            }
+            if bun_sys::exists(absolute) {
+                return None;
             }
             let absolute = bun_paths::to_portable(absolute);
             let end = strings::last_index_of_char(&absolute, b'/')?;
@@ -126,14 +146,24 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
             bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
         });
     if let Some(module) = module {
-        return Some(BunString::clone_utf8(module));
+        let flag =
+            program_file.map(|file| [PROGRAM_FILE_FLAG, b"=", file.path.as_bytes()].concat());
+        let words = flag.into_iter().chain([[b"--bun-fork=", module].concat()]);
+        return Some(ForkInExecutable {
+            own_module: Some(words.map(|word| BunString::clone_utf8(&word)).collect()),
+            needs_be_bun: is_bun,
+        });
+    }
+    // `process.execPath` is `bun` already.
+    if program_file.is_some() && !is_bun {
+        return None;
     }
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
     if graph.compiled_program.is_none() && bun_paths::is_absolute(path) {
         return None;
     }
-    Some(BunString::EMPTY)
+    Some(FILE_AS_BUN)
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

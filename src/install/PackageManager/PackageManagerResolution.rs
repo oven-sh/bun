@@ -1,16 +1,15 @@
 use crate::lockfile::package::PackageColumns as _;
 
+use bun_collections::IdSlice;
 use bun_core::Output;
 use bun_core::strings;
 use bun_semver as semver;
 
 use crate::dependency;
-use crate::lockfile::{DependencyIDSlice, DependencySlice};
+use crate::lockfile::{DependencySlice, ResolutionSlice};
 use crate::npm;
 use crate::resolution::Kind as ResolutionKind;
-use crate::{
-    DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution, invalid_package_id,
-};
+use crate::{DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution};
 
 use super::PackageManager;
 use super::add_remove_with_filter::root_package_json_path;
@@ -73,19 +72,19 @@ impl PackageManager {
 
     pub(crate) fn assign_resolution(&mut self, dependency_id: DependencyID, package_id: PackageID) {
         // reshaped for borrowck — capture lengths before mutable borrows.
-        debug_assert!((dependency_id as usize) < self.lockfile.buffers.resolutions.len());
-        debug_assert!((package_id as usize) < self.lockfile.packages.len());
-        // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id as usize] == invalid_package_id);
+        debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
+        debug_assert!(package_id.index() < self.lockfile.packages.len());
+        // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
         self.lockfile.take_refreshing(dependency_id);
         let buffers = &mut self.lockfile.buffers;
-        buffers.resolutions.as_mut_slice()[dependency_id as usize] = package_id;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
         let string_buf = buffers.string_bytes.as_slice();
-        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id as usize];
+        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
         if dep.name.is_empty()
             || dep.name.slice(string_buf) == dep.version.literal.slice(string_buf)
         {
-            dep.name = self.lockfile.packages.items_name()[package_id as usize];
-            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id as usize];
+            dep.name = self.lockfile.packages.items_name()[package_id];
+            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id];
         }
     }
 
@@ -95,32 +94,30 @@ impl PackageManager {
         package_id: PackageID,
     ) {
         // reshaped for borrowck — capture lengths before mutable borrows.
-        debug_assert!((dependency_id as usize) < self.lockfile.buffers.resolutions.len());
-        debug_assert!((package_id as usize) < self.lockfile.packages.len());
-        debug_assert!(
-            self.lockfile.buffers.resolutions.as_slice()[dependency_id as usize]
-                == invalid_package_id
-        );
+        debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
+        debug_assert!(package_id.index() < self.lockfile.packages.len());
+        debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
         let buffers = &mut self.lockfile.buffers;
-        buffers.resolutions.as_mut_slice()[dependency_id as usize] = package_id;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
         let string_buf = buffers.string_bytes.as_slice();
-        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id as usize];
+        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
         if dep.name.is_empty()
             || dep.name.slice(string_buf) == dep.version.literal.slice(string_buf)
         {
-            dep.name = self.lockfile.packages.items_name()[package_id as usize];
-            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id as usize];
+            dep.name = self.lockfile.packages.items_name()[package_id];
+            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id];
         }
     }
 
     pub(crate) fn verify_resolutions(&mut self, log_level: LogLevel) {
         let lockfile = &self.lockfile;
-        let resolutions_lists: &[DependencyIDSlice] = lockfile.packages.items_resolutions();
-        let dependency_lists: &[DependencySlice] = lockfile.packages.items_dependencies();
+        let resolutions_lists: &IdSlice<PackageID, ResolutionSlice> =
+            lockfile.packages.items_resolutions();
+        let dependency_lists: &IdSlice<PackageID, DependencySlice> =
+            lockfile.packages.items_dependencies();
         let pkg_resolutions = lockfile.packages.items_resolution();
         let dependencies_buffer = lockfile.buffers.dependencies.as_slice();
         let resolutions_buffer = lockfile.buffers.resolutions.as_slice();
-        let end: PackageID = lockfile.packages.len() as PackageID;
 
         let mut any_failed = false;
         // Read for the first `catalog:` row without an entry.
@@ -128,16 +125,15 @@ impl PackageManager {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
 
         debug_assert_eq!(resolutions_lists.len(), dependency_lists.len());
-        for (parent_id, (resolution_list, dependency_list)) in resolutions_lists
-            .iter()
+        for ((parent_id, resolution_list), dependency_list) in resolutions_lists
+            .iter_enumerated()
             .zip(dependency_lists.iter())
-            .enumerate()
         {
             let res_slice = resolution_list.get(resolutions_buffer);
             let dep_slice = dependency_list.get(dependencies_buffer);
             debug_assert_eq!(res_slice.len(), dep_slice.len());
             for (package_id, failed_dep) in res_slice.iter().copied().zip(dep_slice.iter()) {
-                if package_id < end {
+                if package_id.within(pkg_resolutions).is_some() {
                     continue;
                 }
 
@@ -184,7 +180,7 @@ impl PackageManager {
                     {
                         // `bun add --catalog` refuses the name of the root and of a workspace.
                         let can_add = failed_dep.name_hash
-                            != lockfile.packages.items_name_hash()[0]
+                            != lockfile.packages.items_name_hash()[PackageID::ROOT]
                             && !lockfile.workspace_paths.contains(&failed_dep.name_hash);
                         let name = bstr::BStr::new(failed_dep.name.slice(string_buf));
                         let literal =

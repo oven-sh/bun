@@ -113,8 +113,8 @@ XML.parse(await Bun.file("feed.xml").bytes());
 
 ```ts
 try {
-  XML.parse("<a><b></a>");
-} catch (error) {
+  Bun.XML.parse("<a><b></a>");
+} catch (error: any) {
   console.error(error.message); // "XML Parse error: Expected closing tag </b> but found </a>"
 }
 ```

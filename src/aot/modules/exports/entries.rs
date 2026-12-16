@@ -171,7 +171,7 @@ impl EntryCollector<'_, '_> {
         for (declaration, item) in imported_items(self.files, self.hir, id) {
             let (name, part, range) = match item {
                 ImportedItem::Name { name, part, range } => (name, part, range),
-                ImportedItem::Namespace(_) => continue,
+                ImportedItem::Namespace => continue,
             };
             let symbol = self.bound.declared_symbol(declaration);
             let is_value = symbol.is_some()

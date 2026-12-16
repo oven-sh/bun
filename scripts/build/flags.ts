@@ -134,6 +134,8 @@ export const hardeningFlags = [
 //   (computeDepFlags).
 // ═══════════════════════════════════════════════════════════════════════════
 
+export const branchProtectionFlag = "-mbranch-protection=pac-ret+bti";
+
 export const globalFlags: Flag[] = [
   // ─── Cross-compilation target/sysroot ───
   // Generic — currently only Android sets these. Kept first so the
@@ -469,9 +471,9 @@ export const globalFlags: Flag[] = [
     desc: "No stack protector (pin the toolchain-independent default)",
   },
   {
-    flag: ["-mbranch-protection=pac-ret", "-DENABLE_RETURN_ADDRESS_SIGNING=1"],
-    when: c => c.hardened && c.hardenedMalloc && c.arm64,
-    desc: "Sign return addresses, as the WebKit prebuilt does (SIGNED_RETURN_ADDRESSES in its lanes.mjs)",
+    flag: [branchProtectionFlag, "-DENABLE_RETURN_ADDRESS_SIGNING=1", "-DENABLE_BRANCH_TARGET_IDENTIFICATION=1"],
+    when: usesBranchProtection,
+    desc: "Sign return addresses and emit BTI, as the WebKit prebuilt does (BRANCH_PROTECTION in its lanes.mjs)",
   },
   {
     flag: "-DBUN_HARDENED_MALLOC=1",
@@ -1532,6 +1534,18 @@ export const linkerFlags: Flag[] = [
     desc: "Hardened: the stack is not executable (lld's default, stated)",
   },
   {
+    flag: c => `-Wl,-T,${btiScriptPath(c)}`,
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "Code without BTI gets pages of its own, behind those that bin_entry/bti.rs maps with PROT_BTI",
+  },
+  {
+    flag: ["-Wl,-z,force-bti", "-Wl,-z,bti-report=none"],
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "The thunk of a call that spans more than 128 MB is an indirect branch: lld adds the BTI that its target may lack",
+  },
+  {
     flag: "-Wl,--gdb-index",
     when: c => c.linux && c.debugInfo !== "none",
     desc: "Fast gdb loading",
@@ -1826,6 +1840,15 @@ export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">
 /** A second, anonymous version script: the names in it are exported without a version. */
 export function libcFunctionsScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "libc-functions.lds");
+}
+
+/** pac-ret and BTI: in C, C++, Rust and WebKit, or in none. */
+export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMalloc" | "arm64">): boolean {
+  return cfg.hardened && cfg.hardenedMalloc && cfg.arm64;
+}
+
+export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "bti.lds");
 }
 
 /** The version scripts of an ELF link. */

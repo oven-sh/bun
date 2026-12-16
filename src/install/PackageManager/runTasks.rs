@@ -18,9 +18,7 @@ use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
 use crate::tarball_stream::TarballStream;
-use bun_install::{
-    DependencyID, ExtractTarball, INVALID_PACKAGE_ID, NetworkTask, PackageID, Repository,
-};
+use bun_install::{DependencyID, ExtractTarball, NetworkTask, Repository};
 // Import the *module* under the `Task` name so `Task::Id` resolves as a path.
 use super::{
     FailureCause, ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn,
@@ -28,7 +26,7 @@ use super::{
 };
 use super::{INBOX, THREAD_POOL, directories, enqueue};
 use crate::isolated_install::installer as store_installer;
-use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _};
+use crate::isolated_install::store::EntryColumns as _;
 use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess};
 use crate::network_task::{Authorization, ForTarballError, add_error_or_warning, stored_string};
 use crate::package_manifest_map::Value as ManifestEntry;
@@ -195,7 +193,7 @@ pub(crate) fn resolve_waiters_of_appended_package(
             bun_install::TaskCallbackContext::Dependency(id)
             | bun_install::TaskCallbackContext::RootDependency(id) => {
                 enqueue::name_resolved_row(
-                    &mut manager.lockfile.buffers.dependencies[id as usize].version,
+                    &mut manager.lockfile.buffers.dependencies[id].version,
                     pkg.name,
                     &pkg.resolution,
                 );
@@ -306,8 +304,7 @@ pub(crate) fn run_tasks(
                     if Environment::CI_ASSERT {
                         // .monotonic is okay because we should have already synchronized with the
                         // completed task thread by virtue of popping from the `UnboundedQueue`.
-                        let step = installer.store.entries.items_step()
-                            [task.entry_id.get() as usize]
+                        let step = installer.store.entries.items_step()[task.entry_id]
                             .load(Ordering::Relaxed);
                         assert!(step == store_installer::Step::Done as u32);
                     }
@@ -324,11 +321,10 @@ pub(crate) fn run_tasks(
             let Some(entry_id) = installer.pending_lifecycle_scripts.pop_front() else {
                 break;
             };
-            let node_id = installer.store.entries.items_node_id()[entry_id.get() as usize];
-            let dep_id = installer.store.nodes.items_dep_id()[node_id.get() as usize];
-            let pkg_id = installer.store.nodes.items_pkg_id()[node_id.get() as usize];
-            let optional = !manager.is_package_required(dep_id, pkg_id);
-            let list_val = (installer.tasks[entry_id.get() as usize].scripts.as_deref())
+            let optional = (installer.store.dep_id(entry_id)).is_some_and(|dep_id| {
+                !manager.is_package_required(dep_id, installer.store.pkg_id(entry_id))
+            });
+            let list_val = (installer.tasks[entry_id.index()].scripts.as_deref())
                 .expect("a queued entry has a scripts list")
                 .clone();
             let spawn_res = manager.spawn_package_lifecycle_scripts(
@@ -343,7 +339,7 @@ pub(crate) fn run_tasks(
             if let Err(err) = spawn_res {
                 // Relaxed is enough, because the task was popped from the queue and isn't running
                 // anymore.
-                installer.store.entries.items_step()[entry_id.get() as usize]
+                installer.store.entries.items_step()[entry_id]
                     .store(store_installer::Step::Done as u32, Ordering::Relaxed);
                 installer.on_task_fail(entry_id, &store_installer::TaskError::RunScripts(err));
             }
@@ -908,26 +904,27 @@ pub(crate) fn run_tasks(
                     manager.keep_arrived_package(task.id, resolution, data);
                     name_progress(manager, alias, EXTRACT);
                     continue;
-                } else if let Some(pkg) = manager.process_extracted_tarball_package(
-                    &mut package_id,
-                    resolution,
-                    data,
-                    log_level,
-                ) {
+                } else if let Some(pkg) =
+                    manager.process_extracted_tarball_package(resolution, data, log_level)
+                {
+                    package_id = Some(pkg.meta.id);
                     resolve_waiters_of_appended_package(manager, task.id, &pkg, install_peer)?;
-                } else if let Some(dependency_list_entry) =
-                    manager.task_queue.get_mut(&Task::Id::for_manifest(
-                        manager
-                            .lockfile
-                            .str(&manager.lockfile.packages.items_name()[package_id as usize]),
-                    ))
+                } else if let Some(package_id) = package_id
+                    && let Some(dependency_list_entry) =
+                        manager.task_queue.get_mut(&Task::Id::for_manifest(
+                            manager
+                                .lockfile
+                                .str(&manager.lockfile.packages.items_name()[package_id]),
+                        ))
                 {
                     // Peer dependencies do not initiate any downloads of their own, thus need to be resolved here instead
                     let dependency_list = core::mem::take(dependency_list_entry);
                     process_dependency_list(manager, &dependency_list, install_peer)?;
                 }
 
-                manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                if let Some(package_id) = package_id {
+                    manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                }
 
                 name_progress(manager, alias, EXTRACT);
             }
@@ -953,8 +950,7 @@ pub(crate) fn run_tasks(
                             else {
                                 continue;
                             };
-                            let res =
-                                manager.lockfile.packages.items_resolution()[package_id as usize];
+                            let res = manager.lockfile.packages.items_resolution()[package_id];
                             let git = res.git();
                             let checkout_id = Task::Id::for_git_checkout(
                                 manager.lockfile.str(&git.repo),
@@ -1018,10 +1014,10 @@ pub(crate) fn run_tasks(
                         // so the `&manager.lockfile` borrow doesn't extend across
                         // the `&mut manager` calls below.
                         let (dep_name_handle, requirement) = {
-                            let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
+                            let dep = &manager.lockfile.buffers.dependencies[dep_id];
                             (dep.name, dep.behavior.requirement())
                         };
-                        let res = manager.lockfile.packages.items_resolution()[package_id as usize];
+                        let res = manager.lockfile.packages.items_resolution()[package_id];
                         let git = *res.git();
                         let checkout_id = Task::Id::for_git_checkout(
                             manager.lockfile.str(&git.repo),
@@ -1102,7 +1098,6 @@ pub(crate) fn run_tasks(
             } => {
                 let alias = &git_checkout.name;
                 let resolution = &git_checkout.resolution;
-                let mut package_id: PackageID = INVALID_PACKAGE_ID;
 
                 let Some(data) = data else {
                     let err = task.err.unwrap_or(crate::Error::Failed);
@@ -1150,12 +1145,9 @@ pub(crate) fn run_tasks(
                     installer.on_package_extracted(task.id, data);
                 } else if manager.defers_remote_package(task.id, resolution) {
                     manager.keep_arrived_package(task.id, resolution, data);
-                } else if let Some(pkg) = manager.process_extracted_tarball_package(
-                    &mut package_id,
-                    resolution,
-                    data,
-                    log_level,
-                ) {
+                } else if let Some(pkg) =
+                    manager.process_extracted_tarball_package(resolution, data, log_level)
+                {
                     resolve_waiters_of_appended_package(manager, task.id, &pkg, install_peer)?;
                 }
 
@@ -1438,12 +1430,11 @@ pub(crate) fn fail_update_requests(
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
     let package_id = tarball.and_then(|subject| match subject {
         Task::Subject::Dependency(id) if lockfile.is_refreshing(id) => None,
-        Task::Subject::Dependency(id) => (resolutions.get(id as usize).copied())
-            .filter(|&package_id| package_id != INVALID_PACKAGE_ID),
+        Task::Subject::Dependency(id) => resolutions.get(id)?.get(),
         Task::Subject::Package { id, .. } => Some(id),
     });
     let was_for = |id: DependencyID| {
-        package_id.is_some_and(|package_id| resolutions.get(id as usize) == Some(&package_id))
+        package_id.is_some_and(|package_id| resolutions.get(id) == Some(&package_id.into()))
             || waiters.iter().any(|waiter| {
                 matches!(
                     waiter,
@@ -1462,10 +1453,10 @@ pub(crate) fn fail_update_requests(
             .into_iter()
             .any(|workspace_id| {
                 let lists = lockfile.packages.items_dependencies();
-                lists.get(workspace_id as usize).is_some_and(|list| {
-                    (list.off..list.off + list.len).any(|id| {
+                lists.get(workspace_id).is_some_and(|list| {
+                    list.ids().any(|id| {
                         dependencies
-                            .get(id as usize)
+                            .get(id)
                             .is_some_and(|dependency| request.matches(dependency, string_buf))
                             && was_for(id)
                     })
@@ -1635,7 +1626,7 @@ impl PackageManager {
             if Environment::CI_ASSERT {
                 unreachable!("a queued dependency waits for a task that is not pending");
             }
-            queue.finish_rows_before(head, head.rows.off + 1);
+            queue.finish_rows_before(head, head.rows.at(1));
             queue.waits_for = None;
         }
     }

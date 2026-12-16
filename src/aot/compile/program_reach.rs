@@ -37,6 +37,7 @@ use crate::ir::{InParallel, drop_each, for_each_mut};
 use crate::known_helpers::{self, Helper, KnownHelpers, resolve_callee};
 use crate::link::{Beside, run_steps_beside};
 use crate::load::Sources;
+use crate::load::contents::load_names::resolve_loads_through_imported_loaders;
 use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::react_compiler::POSITION;
 use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_source};
@@ -45,8 +46,8 @@ use crate::module_keys::is_code;
 use crate::modules::{
     Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse, ImportBinding,
     KnownMemberValues, KnownObjects, Member, ModuleExport, ModuleGraph, ModuleKind, ModuleRef,
-    ModuleRequest, RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity, View,
-    directory_of, is_enum,
+    ModuleRequest, NamesByStar, RequiredName, Shape, Site, SiteAnswer, SyntheticExportId, Validity,
+    View, directory_of, is_enum,
 };
 use crate::options::RemovableOptions;
 use crate::statistics::{Stage, StepClock};
@@ -393,6 +394,7 @@ struct FileScan<'a, 's> {
     module: u32,
     known_members: KnownMemberValues,
     units_reached_together: Vec<(u32, u32)>,
+    fills_of_namespaces: FxHashMap<SymbolId, u32>,
     units_placed_by_text: Vec<(u32, u32)>,
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
@@ -422,6 +424,7 @@ impl<'a, 's> FileScan<'a, 's> {
             module: 0,
             known_members: KnownMemberValues::default(),
             units_reached_together: Vec::new(),
+            fills_of_namespaces: FxHashMap::default(),
             units_placed_by_text: Vec::new(),
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
@@ -657,6 +660,87 @@ impl<'a, 's> FileScan<'a, 's> {
             .push(unit);
     }
 
+    /// The `ns` of `ns.name`, where the member is read off the variable behind a getter: it only has to be an object.
+    fn stands_in_front_of_variable(&self, reference: ExprId) -> bool {
+        let graph = self.input.graph;
+        let member = self.find_member_read_from(reference);
+        member.is_some_and(|(member, _)| {
+            !self.is_called(member)
+                && graph.member_binding(self.file, member).is_none()
+                && matches!(graph.member(self.file, member), Some(Member::Binding(_)))
+        })
+    }
+
+    fn begins_as_empty_object(&self, object: SymbolId) -> bool {
+        let hir = self.hir;
+        let BindingInitializer::Expression(value) = self.bound.binding_initializer(hir, object)
+        else {
+            return false;
+        };
+        matches!(
+            hir[hir.skip_type_assertions(value)].kind,
+            ExprKind::Object(properties) if properties.is_empty()
+        )
+    }
+
+    /// `__export(ns, { name: () => name })`: whoever reads the getters of the object reaches the statement that fills it.
+    fn add_fill_of_namespace(&mut self, removable: &Removable<'_, '_>, statement: StmtId) -> bool {
+        let Some(namespace) = self.find_namespace_filled_by(removable, statement) else {
+            return false;
+        };
+        let written_at = self.hir[statement].loc;
+        let fill = self.add_part(
+            Part::Statement(statement),
+            written_at.pos..written_at.end,
+            &[],
+        );
+        let is_exported = self.bound.is_named_by_export(namespace)
+            || !self.bound.symbol(namespace).export_symbol.is_none();
+        let unit = self.units.unit_of_symbol[&namespace];
+        let others = self.fills_of_namespaces.insert(namespace, fill);
+        if is_exported || others.is_some() {
+            let fills = [Some(fill), others].into_iter().flatten();
+            self.units_reached_together
+                .extend(fills.map(|fill| (unit, fill)));
+        }
+        true
+    }
+
+    fn find_namespace_filled_by(
+        &self,
+        removable: &Removable<'_, '_>,
+        statement: StmtId,
+    ) -> Option<SymbolId> {
+        let (hir, bound) = (self.hir, self.bound);
+        let StmtKind::Expr(expression) = hir[statement].kind else {
+            return None;
+        };
+        let ExprKind::Call(call) = hir[hir.skip_type_assertions(expression)].kind else {
+            return None;
+        };
+        let call = hir[call];
+        if call.chain != hir::Chain::No || call.args.len() != 2 {
+            return None;
+        }
+        let helpers = self.input.known_helpers;
+        let known = helpers.known_callee_in_any_file(self.input.files, self.file, call.callee)?;
+        let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));
+        let getters = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 1));
+        let (ExprKind::Ident(_), ExprKind::Object(_), Binding::Symbol(namespace)) =
+            (hir[object].kind, hir[getters].kind, bound.binding(object))
+        else {
+            return None;
+        };
+        let unit = *self.units.unit_of_symbol.get(&namespace)?;
+        let declared = &self.units.units[unit as usize];
+        (known.shape.helper() == Helper::Export
+            && self.begins_as_empty_object(namespace)
+            && matches!(declared.part, Part::Declarator(_))
+            && declared.region_around == self.region
+            && removable.stored_value(getters))
+        .then_some(namespace)
+    }
+
     fn add_stored_name(&self, node: ExprId, names: &mut SmallVec<[Atom; 1]>) -> bool {
         let graph = self.input.graph;
         match graph.member(self.file, node) {
@@ -814,7 +898,10 @@ impl<'a, 's> FileScan<'a, 's> {
                 continue;
             }
             if self.input.graph.erased(self.file, statement) {
-                self.add_part_of_object(statement);
+                let wrapped = self.input.graph.wrapped();
+                if !wrapped.holds_modules(self.file, statement) {
+                    self.add_part_of_object(statement);
+                }
                 continue;
             }
             match hir[statement].kind {
@@ -864,7 +951,9 @@ impl<'a, 's> FileScan<'a, 's> {
                     };
                     if removable.is_some_and(is_removable) {
                         self.add_statement_part(statement);
-                    } else if let Some(removable) = removable {
+                    } else if let Some(removable) = removable
+                        && !self.add_fill_of_namespace(removable, statement)
+                    {
                         self.add_export_store_part(removable, statement);
                     }
                 }
@@ -1446,6 +1535,20 @@ impl<'a, 's> FileScan<'a, 's> {
             if bound.is_in_type_query(reference) {
                 continue;
             }
+            let names_spread = graph.names_of_namespace_spread(self.file, reference);
+            for &(_, read) in names_spread.into_iter().flatten() {
+                let use_of_import = self.find_use_of_import(read);
+                let interest = self.interest_in_symbol(read, None);
+                for interest in use_of_import.into_iter().chain(interest) {
+                    self.add_interest(reference, interest);
+                }
+            }
+            if let Some(&fill) = self.fills_of_namespaces.get(&symbol)
+                && names_spread.is_none()
+                && !self.stands_in_front_of_variable(reference)
+            {
+                self.add_interest(reference, Interest::Piece(fill));
+            }
             if let Parent::Expr(parent) = bound.parent_of_expr(reference)
                 && let Some(read) = decisions.length_of_named_text(hir, parent)
                 && read.name == reference
@@ -1541,6 +1644,9 @@ impl<'a, 's> FileScan<'a, 's> {
         let read_without_expression = analysis.bindings_read_without_expression(hir, bound);
         for binding in read_without_expression {
             if let Binding::Symbol(symbol) = binding {
+                if let Some(&fill) = self.fills_of_namespaces.get(&symbol) {
+                    self.units.interests[TOP_LEVEL as usize].push(Interest::Piece(fill));
+                }
                 self.add_name_that_is_no_expression(symbol);
             }
         }
@@ -2570,6 +2676,8 @@ struct Walk<'a, 's> {
     names_looked_for: SharedSet<(FileId, Atom)>,
     names_read_from_objects: SharedSet<(FileId, Atom)>,
     names_asked_of_stars: SharedSet<(FileId, Atom)>,
+    /// By file.
+    names_by_star: Vec<OnceLock<NamesByStar>>,
     may_evaluate_text: OnceLock<bool>,
     bound_variables: SharedSet<Sym>,
     reached_bindings: ShardedMap<Sym, bool>,
@@ -2655,6 +2763,7 @@ impl<'a, 's> Walk<'a, 's> {
             MayBeMain::NoCommonJsFile
         };
         let every_file_has_module_object = input.graph.lists_files_in_cache();
+        let names_by_star = files.iter().map(|_| OnceLock::new()).collect();
         Walk {
             input,
             files,
@@ -2670,6 +2779,7 @@ impl<'a, 's> Walk<'a, 's> {
             names_looked_for: SharedSet::default(),
             names_read_from_objects: SharedSet::default(),
             names_asked_of_stars: SharedSet::default(),
+            names_by_star,
             may_evaluate_text: OnceLock::new(),
             bound_variables: SharedSet::default(),
             reached_bindings: ShardedMap::default(),
@@ -3657,11 +3767,9 @@ impl Reacher<'_, '_, '_> {
                 read(star, name);
             }
             if graph.is_brought_by_star(file, name) {
-                for &source in graph.files_named_by_stars(file) {
-                    if graph.lists_export(ModuleRef::File(source), name, atoms) {
-                        read(source, name);
-                    }
-                }
+                let names =
+                    walk.names_by_star[file.idx()].get_or_init(|| graph.list_names_by_star(file));
+                names.files_that_list(name).for_each(|it| read(it, name));
             }
             if !graph.has_dynamic_names(file) || !graph.takes_export_from_star(file, name, atoms) {
                 continue;
@@ -4825,10 +4933,17 @@ pub(crate) fn find_left_out_code_seeding_last(
             && parsed_source(input.files, *file)
                 .is_some_and(|source| source.builtins.mentions_evaluator())
     };
+    let loads_without_site = |file: &FileId| {
+        left_out.files.binary_search(file).is_err()
+            && (resolve_loads_through_imported_loaders(input.files, *file)
+                || parsed_source(input.files, *file)
+                    .is_some_and(|source| source.contents.names.loads_by_unknown_name_without_site))
+    };
     left_out.holds_every_load_by_unknown_name = !loads.is_any_reached
         && !loads_isolated_code
         && !input.files.compiled_files().iter().any(loads_outside_units)
-        && !input.files.compiled_files().iter().any(evaluates_text);
+        && !input.files.compiled_files().iter().any(evaluates_text)
+        && !input.files.compiled_files().iter().any(loads_without_site);
     left_out.files_alive_through_last_seeds_alone = (not_alive_in_front.into_iter())
         .filter(|file| left_out.files.binary_search(file).is_err())
         .collect();

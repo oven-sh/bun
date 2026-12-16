@@ -1,7 +1,5 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("ModuleNotFound")]
-    ModuleNotFound,
     #[error("MacroNotFound")]
     MacroNotFound,
     #[error("MacroLoadError")]
@@ -24,7 +22,6 @@ impl Error {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::ModuleNotFound => "ModuleNotFound",
             Self::MacroNotFound => "MacroNotFound",
             Self::MacroLoadError => "MacroLoadError",
             Self::MacroFailed => "MacroFailed",

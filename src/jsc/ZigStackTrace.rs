@@ -26,15 +26,14 @@ impl Default for SourceLines<'_> {
     }
 }
 
-/// Which stack a trace's frames come from, as in headers-handwritten.h. C++ alone names `Error` and `Throw`.
-#[repr(u8)]
+/// `ZigStackTraceSource` of headers-handwritten.h: which stack a trace's frames come from.
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum ZigStackTraceSource {
-    /// None, or the text of `error.stack`.
-    None,
-    Error,
-    Throw,
+struct ZigStackTraceSource(u8);
+
+impl ZigStackTraceSource {
+    /// Neither the error's nor the throw's, but the text of `error.stack`, if any.
+    const NONE: Self = Self(0);
 }
 
 /// Represents a JavaScript stack trace
@@ -84,7 +83,7 @@ impl<'a> ZigStackTrace<'a> {
             frames_ptr: frames_slice.as_mut_ptr(),
             frames_len: frames_slice.len().min(usize::from(u8::MAX)) as u8,
             frames_cap: frames_slice.len().min(usize::from(u8::MAX)) as u8,
-            frames_source: ZigStackTraceSource::None,
+            frames_source: ZigStackTraceSource::NONE,
 
             referenced_source_provider: None,
         }
@@ -134,7 +133,7 @@ impl<'a> ZigStackTrace<'a> {
         let frames = self.frames();
         let made = frames.iter().take_while(|it| !it.is_of_throw).count();
         let (made, thrown) = frames.split_at(made);
-        if self.frames_source == ZigStackTraceSource::None
+        if self.frames_source == ZigStackTraceSource::NONE
             && ZigStackFrame::lists_throw(made, thrown)
         {
             let length = made.len() as u8;

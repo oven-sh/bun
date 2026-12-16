@@ -1,7 +1,7 @@
 //! The writes and the reads of slots in one body.
 
 use super::types::{Kind, Types};
-use super::{Known, Part, Slot};
+use super::{Known, Part, Slot, number};
 use crate::flow::{Origin, Origins};
 use crate::ir::*;
 use crate::{FieldId, World};
@@ -24,6 +24,8 @@ pub(super) struct Found {
     /// Functions that are used as values.
     pub(super) values: Vec<Def>,
     pub(super) made_from_bytes: Vec<Def>,
+    /// Get numbers of another type than their own, which this is.
+    pub(super) converted: Vec<(Slot, Ty)>,
 }
 
 struct Scan<'a> {
@@ -111,25 +113,9 @@ impl Scan<'_> {
         parts.filter_map(|it| self.slot(place, it)).collect()
     }
 
-    fn number(&self, bits: u128, ty: Ty) -> Known {
-        match *self.world.ty(ty) {
-            TyKind::Char => Known::Char(char::from_u32(bits as u32).unwrap_or_default()),
-            TyKind::Int(Sign::Signed, width) => {
-                let width = if width == 0 {
-                    self.world.pointer_bits
-                } else {
-                    width
-                };
-                let unused = u128::BITS - u32::from(width);
-                Known::Number((bits << unused) as i128 >> unused)
-            }
-            _ => Known::Number(bits as i128),
-        }
-    }
-
     fn known(&self, value: &Value, ty: Ty, item: Option<Def>) -> Source {
         match (value, self.types.inner(ty)) {
-            (&Value::Int(bits), None) => Source::Known(self.number(bits, ty), item),
+            (&Value::Int(bits), None) => Source::Known(number(self.world, bits, ty), item),
             (Value::Bytes(start, len, hash), _) => {
                 let rest = (start.len() as u64 != *len).then_some(*hash);
                 Source::Known(Known::Text(start.clone(), rest), item)
@@ -216,6 +202,10 @@ impl Scan<'_> {
         if self.types.lends_cell(self.world.place_ty(self.body, to)) && !self.is_seen_through(to) {
             self.escape(from);
         }
+        let made = self.types.innermost(self.world.place_ty(self.body, to));
+        if made != self.types.innermost(self.ty(from)) {
+            (self.found.converted).extend(self.slot(to, None).map(|it| (it, made)));
+        }
         self.flow(from, |this, part| this.slot(to, part));
         if self.slots(to).is_empty() {
             self.open(to);
@@ -286,8 +276,10 @@ impl Scan<'_> {
     fn aggregate(&mut self, kind: Aggregate, items: &[Operand], to: &Place) {
         let wraps = self.types.inner(self.world.place_ty(self.body, to));
         for (item, index) in items.iter().zip(0..) {
+            if self.types.lends_cell(self.ty(item)) {
+                self.escape(item);
+            }
             self.flow(item, |this, part| match (kind, wraps, part) {
-                _ if this.types.lends_cell(this.ty(item)) => None,
                 (Aggregate::Adt { variant, .. }, Some((_, lacks_it)), _) => {
                     this.slot(to, part).filter(|_| Some(variant) != lacks_it)
                 }
@@ -342,10 +334,16 @@ impl Scan<'_> {
             }
             ("replace" | "swap", [cell, it, ..]) if on_cell => {
                 self.flow(it, |this, _| held(this, cell));
+                if types.lends_cell(self.ty(it)) {
+                    self.flow(cell, |this, _| held(this, it));
+                }
                 self.assign(cell, dest);
             }
             ("compare_exchange" | "compare_exchange_weak", [cell, old, new, ..]) if on_cell => {
-                self.compare(cell, old, at);
+                match self.is_constant(old) {
+                    true => self.test(cell, at),
+                    false => self.link(cell, old),
+                }
                 self.flow(new, |this, _| held(this, cell));
                 self.assign(cell, dest);
             }
@@ -358,7 +356,9 @@ impl Scan<'_> {
             ("default", []) => {
                 let source = match types.kind(made) {
                     _ if world.adt_path(made) == "core::option::Option" => Source::Absent,
-                    Some(Kind::Number) => Source::Known(Known::Number(0), None),
+                    Some(Kind::Number) => {
+                        Source::Known(number(world, 0, types.innermost(made)), None)
+                    }
                     Some(Kind::Text) => Source::Known(Known::Text(Box::default(), None), None),
                     None => return self.open(dest),
                 };
@@ -538,6 +538,9 @@ pub(super) fn scan(types: &Types<'_>, func: &Func, body: &Body) -> Found {
         .filter(|it| world.str(it.name).contains("assert"));
     (found.tested).retain(|(_, at)| !assertions.clone().any(|it| it.at.contains(at.lo)));
     for (decl, local) in body.locals.iter().zip(0..) {
+        if body.is_arg(local) && types.lends_cell(decl.ty) {
+            (found.writes).push((Slot::Local(func.def, local, None), Source::Open));
+        }
         if let Some(name) = decl.name {
             let slots = types
                 .parts(decl.ty)

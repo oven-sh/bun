@@ -9,8 +9,10 @@ mod derived_constant;
 mod duplicate_body;
 mod enum_collapsed_to_bool;
 mod error_never_returned;
+mod found_then_looked_up;
 mod generic_body_not_generic;
 mod impossible_state;
+mod null_means_absent;
 mod option_bool_as_enum;
 mod tested_then_unwrapped;
 
@@ -53,6 +55,8 @@ config! {
     foreign_callback_runners: Patterns,
     /// The functions of the workspace that a foreign function calls before it returns.
     foreign_calls: Vec<ForeignCall>,
+    /// Functions without a body in the workspace that only read what they are given.
+    pure_functions: Patterns,
     /// How many statements of MIR the instances of generic code have to repeat for a finding.
     copied_code_min_statements: Option<u64>,
     /// Macros and functions that do nothing in an optimized build.
@@ -85,12 +89,16 @@ pub const LINTS: &[Lint] = &[
     enum_collapsed_to_bool::LINT,
     error_never_returned::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    found_then_looked_up::LINT,
     generic_body_not_generic::LINT,
+    null_means_absent::LINT,
     closed_sets::NUMBER_AS_ENUM,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
     duplicate_body::REIMPLEMENTED_HELPER,
     closed_sets::STRINGLY_STATE,
+    tested_then_unwrapped::ASSERTED,
+    tested_then_unwrapped::INDEXED,
     tested_then_unwrapped::LINT,
 ];
 
@@ -150,7 +158,23 @@ pub(crate) fn passes<'a>(
         Box::<error_never_returned::ErrorNeverReturned>::default(),
     );
     add(
-        &[tested_then_unwrapped::LINT],
+        &[null_means_absent::LINT],
+        Box::new(null_means_absent::NullMeansAbsent {
+            config,
+            verdicts: Default::default(),
+            users: Default::default(),
+        }),
+    );
+    add(
+        &[found_then_looked_up::LINT],
+        Box::new(found_then_looked_up::FoundThenLookedUp {
+            pure: &config.pure_functions,
+            found: Default::default(),
+            untested: Default::default(),
+        }),
+    );
+    add(
+        tested_then_unwrapped::LINTS,
         Box::<tested_then_unwrapped::TestedThenUnwrapped>::default(),
     );
     passes

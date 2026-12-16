@@ -1,0 +1,2 @@
+[bun_csrf]
+"tested_then_indexed:src/csrf/lib.rs" = 1

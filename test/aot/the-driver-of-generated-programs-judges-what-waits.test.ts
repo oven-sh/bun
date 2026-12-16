@@ -125,7 +125,7 @@ describe("compile/aot/the driver of generated programs", () => {
     expect(run.exitCode).toBe(0);
   }, 300_000);
 
-  test("keeps a null that became undefined beside a program that reads `this` of the module, which is null on both sides", async () => {
+  test("keeps a null that became undefined beside a program that reads `this` of the module, which is undefined on both sides", async () => {
     using folder = tempDir("aot-the-driver-knows-this-of-the-module", {
       "programs/p0.ts": aNullBecomesUndefinedBesideAMethod,
       "programs/p1.ts": readsThisOfTheModule,

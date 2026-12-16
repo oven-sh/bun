@@ -913,6 +913,23 @@ describe.concurrent("literals, in the front ends", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("--minify-restructure puts one behind a sign without making a literal of both", async () => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `
+        import { yes, same, nothing } from "./lib.js";
+        f(-same(1m), -same(-1m), same(-1m) ** a, same(-1m).a, -(yes ? 1m : 0), !same(0m), nothing(1m, -1m));
+        f(() => { \`\${-1m}\${+a}\`; }, () => { if (a) return -1m; return -(0, 1m); }, -1m === -1m);
+      `,
+      "lib.js": `export const yes = true; export function same(value) { return value; } export function nothing() {}`,
+    });
+    const flags = ["--minify-restructure", "--minify-whitespace"];
+    const { stdout, exitCode } = await spawn([bunExe(), "build", ...flags, "main.js"], String(dir), literals);
+    expect(stdout).toBe(
+      "f(-(0,1m),-(0,-1m),(-1m)**a,(-1m).a,-(0,1m),!1,void 0);f(()=>{`${-1m}`,+a},()=>a?-1m:-(0,1m),-1m===-1m);\n",
+    );
+    expect(exitCode).toBe(0);
+  });
+
   test.each(invalid)("bun build rejects %s", async source => {
     const { stdout, stderr, exitCode } = await transform(source);
     expect(stdout).toBe("");
@@ -970,6 +987,16 @@ describe.concurrent("literals, in the front ends", () => {
       [1, "no-self-assign"],
       [7, "no-dupe-else-if"],
     ]);
+  });
+
+  test.each([
+    [".oxlintrc.json", `{ "rules": { "no-implicit-coercion": "error" } }`],
+    ["eslint.config.js", `export default [{ files: ["*.ts"], rules: { "no-implicit-coercion": "error" } }];`],
+  ])("bun lint takes the signs of one for no coercion, with %s", async (name, configuration) => {
+    const source = "f(- -1m);\nf(- - -1m);\nf(- -(1m as any));\nf(- -a);\n";
+    using dir = tempDir("decimal-literal", { [name]: configuration, "a.ts": source });
+    const { stdout } = await spawn([bunExe(), "lint", "--format=unix", "a.ts"], String(dir), literals);
+    expect(stdout.match(/a\.ts:\d/g)).toEqual(["a.ts:4"]);
   });
 
   test("bun check", async () => {

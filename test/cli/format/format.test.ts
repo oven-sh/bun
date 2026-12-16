@@ -1609,6 +1609,14 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("an operator behind an assertion applies to the assertion with an oxfmt config", async () => {
+    // oxfmt 0.72 prints `(a || ((b + c) as number)) * d`, which is another value, and rejects the second.
+    const files = { ".oxfmtrc.json": "{}", "a.ts": "x = a || b + c as number * d;\nx = a + b as number * c;\n" };
+    const result = await format(files, ["a.ts"], { reads: ["a.ts"] });
+    expect(result.files["a.ts"]).toBe("x = a || ((b + c) as number) * d;\nx = ((a + b) as number) * c;\n");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

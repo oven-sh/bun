@@ -147,19 +147,8 @@ impl WebsocketHeader {
         self.0 = (self.0 & !(1u16 << Self::FINAL_SHIFT)) | ((v as u16) << Self::FINAL_SHIFT);
     }
 
-    pub fn write_header(self, writer: &mut impl std::io::Write, n: usize) -> std::io::Result<()> {
-        // packed structs are sometimes buggy
-        // lets check it worked right
-        if cfg!(debug_assertions) {
-            let buf = self.0.to_be_bytes();
-            let casted = u16::from_be_bytes(buf);
-            debug_assert!(casted == self.0);
-            debug_assert!(WebsocketHeader(casted) == self);
-        }
-
-        writer.write_all(&self.0.to_be_bytes())?;
-        debug_assert!(self.len() == Self::pack_length(n));
-        Ok(())
+    pub const fn to_bytes(self) -> [u8; 2] {
+        self.0.to_be_bytes()
     }
 
     pub const fn pack_length(length: usize) -> u8 {

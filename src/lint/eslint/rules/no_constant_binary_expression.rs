@@ -1,8 +1,8 @@
 use bun_core::decimal_options::DecimalOptions;
 use bun_lint::prelude::*;
 use bun_lint::utils::ast_utils::{
-    Constants, is_constant, is_constant_in, is_ecmascript_global, is_global_reference, is_literal,
-    is_reference_to_global_variable,
+    Constants, is_constant, is_constant_in, is_decimal_literal, is_ecmascript_global, is_global_reference,
+    is_literal, is_reference_to_global_variable,
 };
 use bun_lint::utils::eslint_utils::get_static_value;
 use smallvec::SmallVec;
@@ -217,16 +217,6 @@ fn has_constant_strict_boolean_comparison(mut e: Expr<'_>) -> bool {
             _ => return is_literal(e),
         };
     }
-}
-
-/// `1.5m`, behind any number of `-`.
-fn is_decimal_literal(mut e: Expr<'_>) -> bool {
-    while e.unary_op() == Some(UnOp::Minus)
-        && let Some(operand) = e.operand()
-    {
-        e = operand;
-    }
-    e.tag() == ExprTag::Decimal
 }
 
 /// ESLint's `isAlwaysNew`: `e` always results in a newly constructed object.

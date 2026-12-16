@@ -1042,7 +1042,7 @@ impl BlobExt for Blob {
 
             // When no JS overrides were supplied, hand the store's *base*
             // credentials to the upload.
-            return crate::webcore::__s3_client::upload_stream(
+            return Ok(crate::webcore::__s3_client::upload_stream(
                 if extra_options.is_some() {
                     aws_options.credentials.dupe()
                 } else {
@@ -1062,7 +1062,7 @@ impl BlobExt for Blob {
                 None,
                 aws_options.request_payer,
                 None,
-            );
+            ));
         }
 
         if !matches!(store.data, store::Data::File(_)) {
@@ -1152,7 +1152,7 @@ impl BlobExt for Blob {
                 let credentials_with_options =
                     s3.get_credentials_with_options(Some(options), global_this)?;
                 // `defer credentialsWithOptions.deinit()` → Drop handles slices.
-                return crate::webcore::s3::client::writable_stream(
+                return Ok(crate::webcore::s3::client::writable_stream(
                     credentials_with_options.credentials.dupe(),
                     path,
                     &cx,
@@ -1162,10 +1162,10 @@ impl BlobExt for Blob {
                     content_encoding_str.as_ref().map(|s| s.slice()),
                     credentials_with_options.storage_class,
                     credentials_with_options.request_payer,
-                );
+                ));
             }
 
-            return crate::webcore::s3::client::writable_stream(
+            return Ok(crate::webcore::s3::client::writable_stream(
                 s3.get_credentials().clone(),
                 path,
                 &cx,
@@ -1175,7 +1175,7 @@ impl BlobExt for Blob {
                 None,
                 None,
                 s3.request_payer,
-            );
+            ));
         }
 
         if options.is_object()
@@ -2637,8 +2637,7 @@ pub(crate) fn on_structured_clone_deserialize(
                 PathOrFileDescriptorSerializeTag::Fd => {
                     let fd = Fd(read_number(reader)?);
                     // Wire bytes are untrusted: enforce the same range as `FdJsc::from_js_validated`
-                    // so a crafted record cannot materialize an fd no JS could construct (fd == -1
-                    // hits `Fd::as_borrowed_fd`'s `raw != -1` assert on posix and aborts).
+                    // so a crafted record cannot materialize an fd no JS could construct.
                     #[cfg(not(windows))]
                     if fd.0 < 0 {
                         return Err(crate::Error::InvalidValue);
@@ -3154,7 +3153,7 @@ pub(crate) fn write_file_with_source_destination(
                         )?,
                         cx.global(),
                     )? {
-                        return s3_client::upload_stream(
+                        return Ok(s3_client::upload_stream(
                             if options.extra_options.is_some() {
                                 aws_options.credentials.dupe()
                             } else {
@@ -3172,7 +3171,7 @@ pub(crate) fn write_file_with_source_destination(
                             None,
                             aws_options.request_payer,
                             None,
-                        );
+                        ));
                     } else {
                         return Ok(JSPromise::rejected_promise(
                             cx.global(),
@@ -3227,7 +3226,7 @@ pub(crate) fn write_file_with_source_destination(
                     )?,
                     cx.global(),
                 )? {
-                    return s3_client::upload_stream(
+                    return Ok(s3_client::upload_stream(
                         if options.extra_options.is_some() {
                             aws_options.credentials.dupe()
                         } else {
@@ -3245,7 +3244,7 @@ pub(crate) fn write_file_with_source_destination(
                         None,
                         aws_options.request_payer,
                         None,
-                    );
+                    ));
                 } else {
                     return Ok(JSPromise::rejected_promise(
                         cx.global(),
@@ -3491,7 +3490,7 @@ pub(crate) fn write_file_internal(
                                 None,
                                 aws_options.request_payer,
                                 None,
-                            )?));
+                            )));
                         }
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "ReadableStream has already been used"
@@ -3505,7 +3504,7 @@ pub(crate) fn write_file_internal(
                         let BodyValue::Locked(locked) = (unsafe { &mut *body_value }) else {
                             unreachable!()
                         };
-                        locked.readable.has() || locked.on_start_streaming.is_some()
+                        locked.readable.has() || locked.body_source.is_some()
                     };
                     if streamable {
                         // SAFETY: exclusive borrow scoped to the call (may run JS).
@@ -3563,14 +3562,10 @@ pub(crate) fn write_file_internal(
                     let BodyValue::Locked(locked) = (unsafe { &mut *body_value }) else {
                         unreachable!()
                     };
-                    let producer_hook = locked.on_start_buffering.take().zip(locked.task);
-                    locked.task = Some(bun_core::heap::into_raw_nn(task).cast::<c_void>());
-                    locked.on_receive_value = Some(WriteFileWaitFromLockedValueTask::then_wrap);
-                    // Signalled last (see `PendingValue::on_start_buffering`):
-                    // `then_wrap` may run and `*body_value` be replaced inside.
-                    if let Some((on_start_buffering, producer_task)) = producer_hook {
-                        on_start_buffering(producer_task);
-                    }
+                    locked.set_on_receive_value(webcore::body::OnReceiveValue::WriteFile(
+                        task,
+                        WriteFileWaitFromLockedValueTask::then,
+                    ));
                     Ok(ControlFlow::Break(promise))
                 }
             }

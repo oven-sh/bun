@@ -5,21 +5,23 @@
 //! path streams instead of buffering the whole file.
 //!
 //! The caller writes status + headers first, then hands off body streaming by
-//! calling `start()`. Exactly one of `on_complete` / `on_error` fires, exactly
+//! calling `start()`. Exactly one of complete / abort / error fires, exactly
 //! once; after it fires the caller must not touch `resp` body methods again.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use bun_io::Closer;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
-use bun_sys::{self as sys, Fd, File, MaybeOwnedFile};
+use bun_removable_features::removable_body_behind_value;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bun_sys as sys;
+use bun_sys::{Fd, File, MaybeOwnedFile};
 use bun_uws::{AnyResponse, StoredResponse, WriteResult};
 
 use crate::server::jsc::VirtualMachine;
-use crate::server::{DirectoryRoute, FileRoute, PendingRequest};
+use crate::server::{AnyRequestContext, DirectoryRoute, FileRoute, PendingRequest};
 
 bun_output::declare_scope!(FileResponseStream, hidden);
 
@@ -84,7 +86,6 @@ bitflags::bitflags! {
     #[repr(transparent)]
     struct State: u8 {
         const RESPONSE_DONE = 1 << 0;
-        const ERRORED       = 1 << 1;
         const RESP_DETACHED = 1 << 2;
     }
 }
@@ -135,37 +136,28 @@ pub(crate) enum StreamOwner {
     /// A reload can remove the route from the route table meanwhile.
     FileRoute(PendingRequest<RefPtr<FileRoute>>),
     DirectoryRoute(PendingRequest<RefPtr<DirectoryRoute>>),
-    Ctx {
-        ctx: *mut c_void,
-        on_complete: fn(*mut c_void, AnyResponse),
-        /// Fires instead of `on_complete` when the client disconnects
-        /// mid-stream. If `None`, abort is reported via `on_complete`.
-        on_abort: Option<fn(*mut c_void, AnyResponse)>,
-        on_error: fn(*mut c_void, AnyResponse, sys::Error),
-    },
+    RequestContext(AnyRequestContext),
 }
 
-enum StreamEnd {
+#[derive(Clone, Copy)]
+enum StreamEnd<'a> {
     Complete,
-    Abort,
-    Error(sys::Error),
+    Abort(AnyResponse<'a>),
+    /// `force_close()` already ran.
+    Error,
 }
 
 impl StreamOwner {
-    fn deliver(self, resp: AnyResponse, end: StreamEnd) {
+    fn deliver(self, end: StreamEnd) {
         match self {
             StreamOwner::FileRoute(route) => drop(route),
             StreamOwner::DirectoryRoute(route) => drop(route),
-            StreamOwner::Ctx {
-                ctx,
-                on_complete,
-                on_abort,
-                on_error,
-            } => match end {
-                StreamEnd::Complete => on_complete(ctx, resp),
-                StreamEnd::Abort => on_abort.unwrap_or(on_complete)(ctx, resp),
-                StreamEnd::Error(err) => on_error(ctx, resp, err),
-            },
+            StreamOwner::RequestContext(ctx) => removable_body_behind_value!(Serve, {
+                match end {
+                    StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
+                    StreamEnd::Abort(resp) => ctx.on_abort(resp),
+                }
+            }),
         }
     }
 }
@@ -269,8 +261,8 @@ impl FileResponseStream {
             None => reader.start(event_loop, fd, pollable),
         };
         match start_result {
-            Ok(result) => self.on_read_result(result),
-            Err(err) => return self.fail_with(err),
+            Ok(result) => self.on_read_result(&result),
+            Err(_) => return self.fail(),
         }
 
         reader.update_ref(true);
@@ -305,9 +297,9 @@ impl FileResponseStream {
         self.state.set(self.state.get() | flags);
     }
 
-    fn deliver(&self, resp: AnyResponse, end: StreamEnd) {
+    fn deliver(&self, end: StreamEnd) {
         if let Some(owner) = self.owner.take() {
-            owner.deliver(resp, end);
+            owner.deliver(end);
         }
     }
 
@@ -319,7 +311,7 @@ impl FileResponseStream {
             .read_chunks(self.event_loop, event, |chunk, state| {
                 self.on_read_chunk(&chunk, state)
             });
-        self.on_read_result(result);
+        self.on_read_result(&result);
     }
 
     fn on_read_chunk(&self, chunk: &[u8], state: ReadState) -> bool {
@@ -333,7 +325,7 @@ impl FileResponseStream {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
             resp.end(chunk, self.should_close_connection());
-            self.deliver(resp, StreamEnd::Complete);
+            self.deliver(StreamEnd::Complete);
             return false;
         }
 
@@ -347,11 +339,11 @@ impl FileResponseStream {
         }
     }
 
-    fn on_read_result(&self, result: ReadResult) {
+    fn on_read_result(&self, result: &ReadResult) {
         match result {
             ReadResult::Pending => {}
             ReadResult::Done => self.finish(),
-            ReadResult::Err(err) => self.fail_with(err),
+            ReadResult::Err(_) => self.fail(),
         }
     }
 
@@ -367,7 +359,7 @@ impl FileResponseStream {
             return true;
         }
         // A paused POSIX reader ignores `read()`.
-        self.on_read_result(self.reader.unpause());
+        self.on_read_result(&self.reader.unpause());
         self.read(None);
         true
     }
@@ -437,9 +429,7 @@ impl FileResponseStream {
                     return true;
                 }
                 _ => {
-                    self.fail_with(
-                        sys::Error::from_code(errno, sys::Tag::sendfile).with_fd(self.fd.get()),
-                    );
+                    self.fail();
                     return false;
                 }
             }
@@ -474,19 +464,18 @@ impl FileResponseStream {
         self.detach_resp();
         let resp = self.resp.get();
         resp.end_send_file(self.sendfile.get().offset, self.should_close_connection());
-        self.deliver(resp, StreamEnd::Complete);
+        self.deliver(StreamEnd::Complete);
         // `end_send_file` bypasses every shouldCloseConnection() gate: it does
         // not go through internalEnd, and the onWritable gate is skipped
         // because this frame returns `false` to it. Run the gate here — after
-        // `on_complete`, which must see a live socket — so Connection: close
+        // `deliver`, because the owner must see a live socket — so Connection: close
         // and the graceful-stop close-when-idle mark actually close.
         //
         // `resp` is still valid here: usockets never frees a socket
         // synchronously — us_socket_close only links it onto the loop's
         // closed list, freed by us_internal_free_closed_sockets at the end of
         // the loop iteration — so the allocation outlives this frame no
-        // matter what `on_complete` did (the same invariant that makes
-        // passing `resp` to `on_complete` after the end sound). It is still
+        // matter what `deliver` did. It is still
         // *this* HTTP socket: an upgrade (us_socket_adopt) is only reachable
         // from a live in-flight request, and this one just completed. And if
         // anything in the frame closed it, the shim's leading
@@ -505,7 +494,7 @@ impl FileResponseStream {
             self.detach_resp();
             // An `abort` listener may close the fd, and epoll cannot remove a closed fd.
             self.reader.release_handle();
-            self.deliver(self.resp.get(), StreamEnd::Abort);
+            self.deliver(StreamEnd::Abort(self.resp.get()));
         }
         self.finish();
     }
@@ -519,13 +508,12 @@ impl FileResponseStream {
         ended_short || self.resp.get().should_close_connection()
     }
 
-    fn fail_with(&self, err: sys::Error) {
+    fn fail(&self) {
         if !self.state.get().contains(State::RESPONSE_DONE) {
-            self.insert_state(State::RESPONSE_DONE | State::ERRORED);
+            self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
-            let resp = self.resp.get();
-            resp.force_close();
-            self.deliver(resp, StreamEnd::Error(err));
+            self.resp.get().force_close();
+            self.deliver(StreamEnd::Error);
         }
         self.finish();
     }
@@ -560,7 +548,7 @@ impl FileResponseStream {
             // `end` writes a chunked body's final chunk, or `Content-Length: 0` if no
             // length was declared, and runs the uWS close check.
             resp.end(b"", self.should_close_connection());
-            self.deliver(resp, StreamEnd::Complete);
+            self.deliver(StreamEnd::Complete);
         }
     }
 }

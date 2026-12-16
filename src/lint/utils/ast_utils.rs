@@ -689,6 +689,16 @@ pub fn is_literal(e: Expr<'_>) -> bool {
     )
 }
 
+/// `1.5m`, behind any number of `-`.
+pub fn is_decimal_literal(mut e: Expr<'_>) -> bool {
+    while e.unary_op() == Some(UnOp::Minus)
+        && let Some(operand) = e.operand()
+    {
+        e = operand.skip_type_wrappers();
+    }
+    e.tag() == ExprTag::Decimal
+}
+
 /// `node.type === "MemberExpression"`: an `ExprKind::Dot` or an `ExprKind::Index`, but not the `a.b` in `<a.b />`,
 /// which is a `JSXMemberExpression`, or in the type `typeof a.b`, which is a `TSQualifiedName`.
 pub fn is_member_expression(e: Expr<'_>) -> bool {
@@ -1133,6 +1143,9 @@ pub fn get_binary_operator_precedence(op: BinOp) -> i32 {
     }
 }
 
+/// [`get_precedence`] of `-a` and `await a`
+pub const UNARY_PRECEDENCE: i32 = 16;
+
 /// ESLint's `getPrecedence`. The root of an optional chain is a `ChainExpression`, 18. TypeScript's expressions, which
 /// ESLint doesn't know, are -1.
 pub fn get_precedence(e: Expr<'_>) -> i32 {
@@ -1146,7 +1159,7 @@ pub fn get_precedence(e: Expr<'_>) -> i32 {
             op: UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec,
             ..
         } => 17,
-        ExprKind::Unary { .. } | ExprKind::Await(_) => 16,
+        ExprKind::Unary { .. } | ExprKind::Await(_) => UNARY_PRECEDENCE,
         ExprKind::Call(_) | ExprKind::ImportCall { .. } => 18,
         ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::NonNull(_)
             if is_chain_root(e) =>

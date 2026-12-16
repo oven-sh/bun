@@ -24,8 +24,8 @@ class Target {
 showHelperFrames("a class decorator", () => helpers.__legacyDecorateClassTS([fail], Target));
 showHelperFrames("a member decorator", () => helpers.__legacyDecorateClassTS([fail], Target.prototype, "method", null));
 showHelperFrames("a parameter decorator", () => helpers.__legacyDecorateParamTS(0, fail)(Target, "method"));
-showHelperFrames("the body of a file", () => helpers.__commonJS(fail)());
-showHelperFrames("the body of a module", () => helpers.__esm(fail)());
+showHelperFrames("the body of a file", () => helpers.__commonJSMin(fail)());
+showHelperFrames("the body of a module", () => helpers.__esmMin(fail)());
 showHelperFrames("a getter of an export", () => helpers.__export({}, new Proxy({ a: 1 }, { get: fail })));
 showHelperFrames("the keys of what is exported again", () => helpers.__reExport({}, new Proxy({}, { ownKeys: fail })));
 showHelperFrames("the keys of a required object", () => helpers.__toESM(new Proxy({}, { ownKeys: fail })));

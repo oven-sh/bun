@@ -498,7 +498,7 @@ impl<'a, 's> MetadataCollector<'a, 's> {
             } => {
                 let is_name = matches!(*result, Metadata::Name(_) | Metadata::QualifiedName(_));
                 if is_name && !name.is_empty() {
-                    *result = Metadata::Object;
+                    *result = Metadata::Mixed;
                 }
             }
             TypeNodeKind::IndexedAccess { obj, .. } => {

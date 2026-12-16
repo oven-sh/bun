@@ -892,6 +892,16 @@ fn direct_and_indirect_eval() {
             assert!(s.bound.eval_scope(calls(s)[0]).is_some(), "{path}: {text}");
         });
     }
+    for &text in UNREACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes(), [], "{text}");
+        });
+    }
+    for &text in REACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes().len(), 1, "{text}");
+        });
+    }
     for &text in INDIRECT_EVALS {
         analyzed("a.cjs", text, |s| {
             assert_eq!(s.bound.runtime.eval_scopes(), [], "{text}");

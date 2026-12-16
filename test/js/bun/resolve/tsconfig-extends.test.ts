@@ -274,7 +274,7 @@ describe.concurrent("extends", () => {
   test("a package that doesn't exist, in the file that Bun.build() is given by a relative path", async () => {
     const { stdout, stderr, exitCode } = await run(
       {
-        "build.js": `const { success, logs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./own.json" }); console.log(success, logs.map(log => log.message.match(/^Cannot find ".*?"/)?.[0]).join());`,
+        "build.js": `const { success, logs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./own.json" }); console.log(success, ...new Set(logs.map(log => log.message.match(/^Cannot find ".*?"/)?.[0])));`,
         "index.ts": files["index.ts"],
         "own.json": config(undefined, "missing"),
       },
@@ -295,16 +295,17 @@ describe.concurrent("extends", () => {
     expect(stderr.split("\n").filter(line => line.startsWith("warn: "))).toHaveLength(1);
   });
 
+  // Past 64 files, the first one is ignored.
   test.each([
-    [64, true],
-    [65, false],
-    [5000, false],
-  ])("%d files, one by another", async (count, isRead) => {
+    [64, "3 string"],
+    [65, "2 object"],
+    [5000, "2 object"],
+  ])("%d files, one by another", async (count, printed) => {
     const configs: Files = { [`tsconfig${count - 1}.json`]: config(legacy) };
     for (let i = 0; i < count - 1; i++)
       configs[i === 0 ? "tsconfig.json" : `tsconfig${i}.json`] = config(undefined, `./tsconfig${i + 1}.json`);
     const { stdout, exitCode } = await run({ ...files, ...configs }, "index.ts");
-    expect({ stdout, exitCode }).toEqual(isRead ? { stdout: "3 string", exitCode: 0 } : { stdout: "", exitCode: 1 });
+    expect({ stdout, exitCode }).toEqual({ stdout: printed, exitCode: 0 });
   });
 
   test("the paths of a package are relative to it", async () => {

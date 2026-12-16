@@ -171,8 +171,11 @@ const canReplaceKernelArchitecture =
   isLinux &&
   !obstacle &&
   !!Bun.which("unshare") &&
-  Bun.spawnSync({ cmd: [...withKernelArchitecture, "/proc/sys/kernel/arch", "true"], stdout: "ignore", stderr: "ignore" })
-    .success;
+  Bun.spawnSync({
+    cmd: [...withKernelArchitecture, "/proc/sys/kernel/arch", "true"],
+    stdout: "ignore",
+    stderr: "ignore",
+  }).success;
 
 describe.skipIf(!canReplaceKernelArchitecture || process.arch !== "x64")("an x64 executable", () => {
   test("may make memory executable where the kernel is of another architecture", async () => {

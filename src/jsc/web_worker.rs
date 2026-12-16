@@ -394,10 +394,7 @@ impl WebWorker {
         let mut env_loader = {
             let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            match parent.env_loader().clone_for_worker() {
-                Ok(loader) => loader,
-                Err(_) => return Err(StartError::Other(BunString::static_("Out of memory"))),
-            }
+            parent.env_loader().clone_for_worker()
         };
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {

@@ -1,0 +1,2 @@
+[bun_aot]
+"tested_then_indexed:src/aot/lower/call/evaluated_text.rs" = 1

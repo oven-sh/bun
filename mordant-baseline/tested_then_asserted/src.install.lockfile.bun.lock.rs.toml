@@ -1,0 +1,2 @@
+[bun_install]
+"tested_then_asserted:src/install/lockfile/bun.lock.rs" = 5

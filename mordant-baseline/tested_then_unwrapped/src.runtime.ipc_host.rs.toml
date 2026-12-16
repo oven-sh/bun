@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_unwrapped:src/runtime/ipc_host.rs" = 1

@@ -489,11 +489,11 @@ Type errors in the TypeScript of a package don't stop the build:
 - Bun can only check a package whose `strict` options and `lib` fit your own `tsconfig.json`. It reads the package's options from `compilerOptions` in its `package.json`, strict unless they say otherwise, and not from its `tsconfig.json`.
 - Plain `bun check` lists errors in a package's `.d.ts` files. `--aot` doesn't.
 
-Pass both commands the same `--define` flags. The build reports no errors in code that a define removes.
+Pass both commands the same `--define` and `--development` flags. The build reports no errors in code that they remove.
 
 ```bash terminal icon="terminal"
-bun check --aot --define 'process.env.NODE_ENV="production"' ./server.ts
-bun compile --define 'process.env.NODE_ENV="production"' ./server.ts
+bun check --aot --development ./server.ts
+bun compile --development ./server.ts
 ```
 
 It checks each file with the `tsconfig.json` that the build uses for it, so it takes neither `-b` nor [compiler options as flags](#compiler-options-as-flags). `-p` is the build's `--tsconfig-override`.
@@ -823,5 +823,6 @@ bun check [flags] [...files or directories]
 | `--explain`              | With `--aot`: list the code that compiled to a slow path            |
 | `--aot --all`            | Also list the type errors in the TypeScript of packages             |
 | `--define <k=v>`         | With `--aot`: replace `k` with `v`, like `bun compile --define`     |
+| `--development`          | With `--aot`: check a build with `--development`                    |
 | `--strict`, `--target`…  | Any compiler option, as for `tsc`. Overrides `tsconfig.json`        |
 | `-h`, `--help`           | Print the help menu                                                 |

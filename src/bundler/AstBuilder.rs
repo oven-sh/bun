@@ -118,6 +118,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             range: Range::default(),
             tag: Default::default(),
             phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: Default::default(),
             original_path: b"",
@@ -511,12 +512,14 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             top_level_await_keyword: Range::NONE,
             nested_scope_slot_counts: Default::default(),
             hashbang: b"".into(),
+            trivia: &bun_ast::trivia::Trivia::EMPTY,
             directives: bun_ast::StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             url_for_css: b"",
             tla_check: Default::default(),
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: u32::MAX,
+            const_values: Default::default(),
             ts_enums: Default::default(),
         })
     }

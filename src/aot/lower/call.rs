@@ -208,9 +208,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             None => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
-        if let Some((_, MemberKey::PrivateName(_))) = hir.member_key(inner) {
-            callee.function = self.emit_test_of_decorated_method(inner, callee.function);
-        }
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
         let arguments = match self.lower_arguments_behind_parameters(site) {
             Some(arguments) => arguments,

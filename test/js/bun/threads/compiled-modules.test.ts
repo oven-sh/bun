@@ -1700,6 +1700,40 @@ test.concurrent(
   120_000,
 );
 
+test.concurrent.each(["an import", "its root"])(
+  "a link throws if %s is half linked by a thread that waits for it",
+  async which => {
+    using own = tempDir("threads-half-linked", {
+      "helpers.cjs": helpers,
+      "main.cjs": `
+        const { signal, until } = require("./helpers.cjs");
+        const load = path => { try { return require(path).value; } catch (error) { return error.message; } };
+        require("./lists-exports.mjs");
+        let ofRoot;
+        Object.defineProperties(require("node:fs"), {
+          ReadStream: { get: () => (signal("link"), until("outer"), require("./outer.cjs"), ${which === "its root"} && (ofRoot = load("./second.mjs")), 1) },
+          WriteStream: { get: () => (until("done"), 1) },
+        });
+        const thread = new Thread(() => (until("link"), load("./outer.cjs")));
+        const ofBoth = load("./both.mjs");
+        signal("done");
+        console.log(${which === "its root" ? "ofRoot" : "ofBoth"}, thread.join());`,
+      "lists-exports.mjs": `import "node:fs";`,
+      "outer.cjs": `require("./helpers.cjs").signal("outer"); exports.value = require("./above.mjs").value;`,
+      "above.mjs": `export { value } from "./second.mjs";`,
+      "both.mjs": `import "./first.mjs"; export { value } from "./second.mjs";`,
+      "first.mjs": `import { ReadStream } from "node:fs"; export var value = ReadStream;`,
+      "second.mjs": `import { WriteStream } from "node:fs"; export var value = WriteStream;`,
+    });
+    expect(await run(bunExe(), "--useJSThreads", join(String(own), "main.cjs"))).toEqual({
+      stdout: "Cannot load a module that another thread is still linking 1",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
 const cyclesOfDeferredImports: [name: string, files: Record<string, string>, expected: string][] = [
   [
     "the thread that reads the namespace stops waiting, not the one that imports",
@@ -2030,16 +2064,15 @@ test.concurrent(
   120_000,
 );
 
+const mocksWithTwo = `vi.doMock("./mocked.mjs", () => ({ x: 2 }));`;
 test.concurrent.each([
-  [
-    "the factory of a mock",
-    `vi.doMock("./mocked.mjs", async () => (await pause(), { x: 2 }))`,
-    /^TypeError: Module ".*importer\.mjs" was reset while require\(\) was loading it$/,
-  ],
-  ["a top-level await", `vi.doUnmock("./mocked.mjs")`, /: require\(\) async module ".*importer\.mjs"/],
+  ["awaits it in the factory of a mock", `vi.doMock("./mocked.mjs", async () => (await pause(), { x: 2 }));`],
+  ["awaits it at the top level", `vi.doUnmock("./mocked.mjs");`],
+  ["joins it", `${mocksWithTwo} globalThis.inBody = () => (signal("loading"), thread.join());`],
+  ["polls for it", `${mocksWithTwo} globalThis.inBody = () => (signal("loading"), poll());`],
 ])(
-  "a thread's require() does not return the module of a load that began after resetModules() and waits for %s",
-  async (_, change, message) => {
+  "a thread's require() returns its own module if a load after resetModules() %s",
+  async (_, change) => {
     using tests = tempDir("threads-compiled-reset-in-require", {
       "helpers.cjs": helpers,
       "main.test.mjs": `
@@ -2051,25 +2084,85 @@ test.concurrent.each([
           await import("./importer.mjs");
           vi.resetModules();
           globalThis.inBody = () => (signal("body"), until("loading"));
-          const thread = new Thread(() => { try { return require("./importer.mjs").copy; } catch (error) { return error; } });
+          const done = new Int32Array(1);
+          const thread = new Thread(() => {
+            try { return require("./importer.mjs").copy; } catch (error) { return error.message; } finally { Atomics.store(done, 0, 1); }
+          });
           until("body");
 
-          const [called, gate] = [Promise.withResolvers(), Promise.withResolvers()];
-          globalThis.pause = () => (called.resolve(), gate.promise);
+          globalThis.pause = () => (signal("loading"), thread.asyncJoin());
+          const poll = () => {
+            for (const deadline = Date.now() + 20_000; !Atomics.load(done, 0); Bun.sleepSync(1)) {
+              if (Date.now() > deadline) throw new Error("require() has not returned");
+            }
+          };
           vi.resetModules();
-          ${change};
-          const later = import("./importer.mjs");
-          await called.promise;
-          signal("loading");
-          const required = String(await thread.asyncJoin());
-          gate.resolve();
-          expect([required, (await later).copy]).toEqual([expect.stringMatching(${message}), 2]);
+          ${change}
+          expect([(await import("./importer.mjs")).copy, await thread.asyncJoin()]).toEqual([2, 1]);
         }, 60_000);`,
-      "importer.mjs": `import { x } from "./mocked.mjs"; export var copy = x; inBody();`,
+      "importer.mjs": `import { x } from "./mocked.mjs"; const before = x; inBody(); export var copy = before;`,
       "mocked.mjs": `await pause(); export var x = Number("2");`,
     });
     expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
       endOfCompiledTestRun(1),
+    );
+  },
+  120_000,
+);
+
+test.concurrent(
+  "the main thread's require() returns its own module if a thread is loading the file again",
+  async () => {
+    using tests = tempDir("threads-compiled-reset-in-main-require", {
+      "helpers.cjs": helpers,
+      "main.test.mjs": `
+        import { expect, test, vi } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        test("reset", async () => {
+          globalThis.inBody = () => {};
+          vi.doMock("./mocked.mjs", () => ({ x: 1 }));
+          await import("./importer.mjs");
+          vi.resetModules();
+          const thread = new Thread(async () => (until("reset"), (await import("./importer.mjs")).copy));
+          globalThis.inBody = () => {
+            globalThis.inBody = () => {};
+            vi.resetModules();
+            vi.doMock("./mocked.mjs", () => (signal("loading"), until("required"), { x: 2 }));
+            signal("reset");
+            until("loading");
+          };
+          let required;
+          try { required = require("./importer.mjs").copy; } finally { signal("required"); }
+          expect([required, await thread.asyncJoin()]).toEqual([1, 2]);
+        }, 60_000);`,
+      "importer.mjs": `import { x } from "./mocked.mjs"; export var copy = x; inBody();`,
+      "mocked.mjs": `export var x = Number("0");`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
+  },
+  120_000,
+);
+
+test.concurrent(
+  "each run of a test file that only names Thread keeps its own imports",
+  async () => {
+    using tests = tempDir("threads-compiled-rerun", {
+      "main.test.mjs": `
+        import { expect, test } from "bun:test";
+        import { count } from "./counter.mjs";
+        globalThis.Base = globalThis.Thread || Object;
+        test("run", () => {
+          const readers = (globalThis.readers ??= []);
+          readers.push(() => count);
+          delete require.cache[require.resolve("./counter.mjs")];
+          expect(readers.map(read => read())).toEqual([1, 2].slice(0, readers.length));
+        });`,
+      "counter.mjs": `export const count = (globalThis.loads = (globalThis.loads ?? 0) + 1);`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--rerun-each=2")).toMatchObject(
+      endOfCompiledTestRun(2),
     );
   },
   120_000,

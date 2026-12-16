@@ -1365,8 +1365,11 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
     }
 
     // Evaluation may have evicted the entry (vi.resetModules()), so fall back to the one from before.
+    // With threads, a later load that has not finished can be in its place. That one may be waiting for this call.
     auto* entry = loader->registryEntry(key);
-    if (!entry)
+    bool hasThreads = JSC::threadsEnabled() && vm.group()->hasThreads();
+    bool wasEvicted = entryBefore && entry != entryBefore;
+    if (!entry || (hasThreads && wasEvicted && !isModuleEvaluated(entry->record()) && isModuleEvaluated(entryBefore->record())))
         entry = entryBefore;
     if (!entry || !entry->record()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, makeString("require() failed to evaluate module \""_s, keyString, "\". This is an internal consistentency error."_s));
@@ -1381,14 +1384,11 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
     // require(esm) cycle semantics. evaluationError() still surfaces a real
     // throw from the module body.
     auto* record = entry->record();
-    // After vi.resetModules() on the main thread, the entry can be that of a later load.
-    if (auto* module = JSC::threadsEnabled() && vm.isThreadVM() ? dynamicDowncast<JSC::JSModuleRecord>(record) : nullptr) [[unlikely]] {
-        JSC::waitForEvaluationByOtherThreads(globalObject, module);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (module->status() < JSC::CyclicModuleRecord::Status::Evaluating)
+    if (auto* module = hasThreads ? dynamicDowncast<JSC::JSModuleRecord>(record) : nullptr; module && module->status() != JSC::CyclicModuleRecord::Status::Evaluated) [[unlikely]] {
+        bool isInCycle = !wasEvicted && module->status() >= JSC::CyclicModuleRecord::Status::Evaluating
+            && (entryBefore || promise->status() == JSPromise::Status::Pending || JSC::isCyclicAcrossThreads(vm, module->cycleRoot() ? module->cycleRoot() : module));
+        if (!isInCycle)
             return throwVMTypeError(globalObject, scope, makeString("Module \""_s, keyString, "\" was reset while require() was loading it"_s));
-        if (module->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && !JSC::isCyclicAcrossThreads(vm, module->cycleRoot()))
-            return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }
     if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record)) {
         if (JSValue err = cyclic->evaluationError()) {

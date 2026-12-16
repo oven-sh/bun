@@ -181,6 +181,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Await and yield are not allowed in function arguments
         // `FnOrArrowDataParse` is `Clone`, so save/restore is a clone.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
 
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
@@ -355,6 +356,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         p.lexer.expect(T::TCloseParen)?;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         p.fn_or_arrow_data_parse.has_argument_decorators = arg_has_decorators;
 

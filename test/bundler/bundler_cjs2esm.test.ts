@@ -1735,7 +1735,7 @@ describe("bundler", () => {
     onAfterBundle(api) {
       const out = api.readFile("/out.js");
       expect(out).not.toContain("__export(");
-      expect(out).toMatch(/var require_lib = __commonJS\(\{\s*"[^"]+"\(exports\) \{/);
+      expect(out).toContain("var require_lib = __commonJS(function(exports) {");
     },
     run: {
       stdout: "function function enc:x",

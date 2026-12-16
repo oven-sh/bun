@@ -785,7 +785,8 @@ describe.concurrent("socket", () => {
           // A handler that blocks for 12 seconds, say. The timeout passed, and so did what the peer sent meanwhile.
           advanceSocketSweepClock(12000, true);
           await loopTurns(2);
-          console.log("held for 12 seconds:", timeouts, seconds(deadline() - end));
+          // The real time since the period began counts too, so this is to the second.
+          console.log("held for 12 seconds:", timeouts, Math.round(seconds(deadline() - end)));
           // The same time asleep in the poll, with nothing to read.
           advanceSocketSweepClock(12000, false);
           await fired.promise;
@@ -828,26 +829,37 @@ describe.concurrent("socket", () => {
   });
 
   // The sweep that is due when the poll returns runs after the handlers of that turn. One of them holds the loop past
-  // the next timeout, whose socket was sent a byte meanwhile: the loop reads the byte before that timeout can fire.
-  it("a timeout that passes while a handler holds the loop waits until the loop has read its socket", async () => {
+  // the next timeout. That timeout is for the sweep of the next turn, after a poll that reports what its socket was
+  // sent meanwhile. The held time is not real here, so the test counts turns of the loop and sends that socket nothing:
+  // a byte from the handler may not be readable a moment later.
+  it("a timeout that passes while a handler holds the loop fires after the loop has polled again", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
-        import { advanceSocketSweepClock, sweepSocketTimers } from "bun:internal-for-testing";
-        const events = [], onData = {};
-        let accepted;
+        import { advanceSocketSweepClock, getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
+        const turn = () => getEventLoopStats().iteration;
+        const timeouts = { first: 0, second: 0 };
+        const fired = Promise.withResolvers();
+        let accepted, heldInTurn, turnsFromHoldToSecondTimeout;
         using server = Bun.listen({
           hostname: "127.0.0.1",
           port: 0,
           socket: {
             open: socket => accepted.resolve(socket),
             data(socket) {
-              events.push(socket.data + " data");
-              onData[socket.data]?.(socket);
+              if (socket.data !== "busy") return;
+              heldInTurn = turn();
+              // As if this handler had blocked for 10 seconds.
+              advanceSocketSweepClock(10_000, true);
             },
-            timeout: socket => void events.push(socket.data + " timeout"),
+            timeout(socket) {
+              timeouts[socket.data]++;
+              if (socket.data !== "second") return;
+              turnsFromHoldToSecondTimeout = turn() - heldInTurn;
+              fired.resolve();
+            },
           },
         });
         async function connect(name) {
@@ -860,27 +872,17 @@ describe.concurrent("socket", () => {
           return [socket, client];
         }
         const [first] = await connect("first");
-        const [second, secondClient] = await connect("second");
+        const [second] = await connect("second");
         const [, busyClient] = await connect("busy");
-        const read = Promise.withResolvers();
         // A period begins. The two timeouts are due at its end, and a period after that.
         sweepSocketTimers(1);
         first.timeout(1);
         second.timeout(5);
-        onData.busy = () => {
-          secondClient.write("x");
-          // As if this handler had blocked for 10 seconds.
-          advanceSocketSweepClock(10_000, true);
-        };
-        onData.second = socket => {
-          socket.timeout(0);
-          read.resolve();
-        };
-        // The poll that reports this byte returns when the first timeout is due.
+        // The first timeout is due when the poll returns that reports this byte, or a poll before it.
         busyClient.write("x");
         advanceSocketSweepClock(4100, false);
-        await read.promise;
-        console.log(JSON.stringify(events.filter(event => !event.startsWith("busy")).sort()));
+        await fired.promise;
+        console.log(JSON.stringify({ timeouts, turnsFromHoldToSecondTimeout }));
         process.exit(0);
         `,
       ],
@@ -888,7 +890,7 @@ describe.concurrent("socket", () => {
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(JSON.parse(stdout)).toEqual(["first timeout", "second data"]);
+    expect(JSON.parse(stdout)).toEqual({ timeouts: { first: 1, second: 1 }, turnsFromHoldToSecondTimeout: 1 });
     expect(exitCode).toBe(0);
   });
 

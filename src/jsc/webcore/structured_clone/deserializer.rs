@@ -653,9 +653,9 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     #[inline]
-    fn close<T>(&mut self, container: JsLocal<'a, T>) -> Result<JsLocal<'a>> {
+    fn close<T>(&mut self, container: JsLocal<'a, T>) -> JsLocal<'a> {
         self.depth -= 1;
-        Ok(container.as_value())
+        container.as_value()
     }
 
     #[inline]
@@ -871,7 +871,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let shape = self.shapes.get(shape as usize).unwrap();
                 let object = shape.create_object(self.heap, self.values, at.values as usize);
                 self.objects.set(number as usize, object.upcast());
-                return self.close(object);
+                return Ok(self.close(object));
             }
             match self.predict_again(at) {
                 Some(list) => at.list = list,
@@ -934,7 +934,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         self.input = input;
         if pending.is_none() {
-            return self.close(self.made(number));
+            return Ok(self.close(self.made(number)));
         }
         self.close_pending(number, pending)
     }
@@ -963,7 +963,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         };
         self.scratch.names.truncate(pending.names as usize);
         self.objects.set(number as usize, object.upcast());
-        self.close(object)
+        Ok(self.close(object))
     }
 
     /// Adds `value`. Whether the object exists now, and has the properties so far.
@@ -1222,7 +1222,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
         }
         self.input = input;
-        self.close(object)
+        Ok(self.close(object))
     }
 
     #[cold]
@@ -1313,7 +1313,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             let index = self.input.u32()?;
             if index >= NON_INDEX_PROPERTIES {
                 if index == TERMINATOR {
-                    return self.close(array);
+                    return Ok(self.close(array));
                 }
                 if index == NON_INDEX_PROPERTIES {
                     return self.properties(number, Pending::NONE);
@@ -1368,7 +1368,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         if end == NON_INDEX_PROPERTIES {
             return self.properties(number, Pending::NONE);
         }
-        self.close(array)
+        Ok(self.close(array))
     }
 
     #[inline(never)]
@@ -1424,7 +1424,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input = input;
         self.add_entries(number, start)?;
         if self.input.skip_terminator() {
-            return self.close(self.made(number));
+            return Ok(self.close(self.made(number)));
         }
         self.properties(number, Pending::NONE)
     }
@@ -1945,9 +1945,9 @@ fn decode_element<'a>(bits: u64) -> Option<JsLocal<'a>> {
     let value = JSValue::from_encoded(bits as usize);
     Some(match value {
         _ if value.is_empty() => return None,
-        _ if value.is_int32() => JsLocal::int32(value.as_int32()),
-        _ if value.is_number() => JsLocal::number(value.as_double()),
-        _ if value.is_boolean() => JsLocal::boolean(value.as_boolean()),
+        _ if let Some(int) = value.get_int32() => JsLocal::int32(int),
+        _ if let Some(double) = value.get_double() => JsLocal::number(double),
+        _ if let Some(boolean) = value.get_boolean() => JsLocal::boolean(boolean),
         _ if value.is_null() => JsLocal::NULL,
         _ => JsLocal::UNDEFINED,
     })

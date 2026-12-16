@@ -64,13 +64,8 @@ pub struct Class {
     pub properties: StoreSlice<Property>,
     pub has_decorators: bool,
     pub should_lower_standard_decorators: bool,
-    /// `useDefineForClassFields: false` turned the instance fields into
-    /// assignments in the constructor.
-    pub assigns_fields_in_constructor: bool,
-    /// What the body reads the class name as when standard (TC39) class
-    /// decorators are lowered: the lowering assigns the decorated class to it.
-    /// `Ref::NONE` otherwise, including for TypeScript experimental decorators.
-    pub inner_class_ref: Ref,
+    /// As written. Lowering leaves it set.
+    pub has_auto_accessor: bool,
 }
 
 impl Default for Class {
@@ -85,8 +80,7 @@ impl Default for Class {
             properties: StoreSlice::EMPTY,
             has_decorators: false,
             should_lower_standard_decorators: false,
-            assigns_fields_in_constructor: false,
-            inner_class_ref: Ref::NONE,
+            has_auto_accessor: false,
         }
     }
 }
@@ -274,17 +268,14 @@ pub struct FnBody {
 }
 
 impl FnBody {
-    pub fn init_return_expr(
-        bump: &bun_alloc::Arena,
-        expr: ExprNodeIndex,
-    ) -> core::result::Result<FnBody, bun_alloc::AllocError> {
+    pub fn init_return_expr(bump: &bun_alloc::Arena, expr: ExprNodeIndex) -> FnBody {
         let stmts: &mut [Stmt] = bump.alloc_slice_fill_with(1, |_| {
             Stmt::alloc(crate::s::Return { value: Some(expr) }, expr.loc)
         });
-        Ok(FnBody {
+        FnBody {
             stmts: StoreSlice::new_mut(stmts),
             loc: expr.loc,
-        })
+        }
     }
 }
 

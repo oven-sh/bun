@@ -897,16 +897,16 @@ impl BunTest {
         result: JSValue,
         key: *const RefData,
         settlement: Settlement,
-    ) -> JsResult<()> {
+    ) {
         let _g = group_begin!();
 
         let Some(refdata) = Jest::runner().and_then(|runner| runner.bun_test_root.take_pending_then_ref(key)) else {
-            return Ok(());
+            return;
         };
         let has_one_ref = refdata.has_one_ref();
         let Some(this) = refdata.buntest_weak.upgrade() else {
             bun_core::scoped_log!(bun_test_group, "bunTestThenOrCatch -> the BunTest is no longer active");
-            return Ok(());
+            return;
         };
 
         if settlement == Settlement::Rejected && !refdata.timed_out.get() {
@@ -914,7 +914,7 @@ impl BunTest {
         }
         if !has_one_ref && settlement == Settlement::Fulfilled {
             bun_core::scoped_log!(bun_test_group, "bunTestThenOrCatch -> refdata has multiple refs; don't add result until the last ref");
-            return Ok(());
+            return;
         }
         if settlement == Settlement::Fulfilled {
             this.adopt_teardown(&refdata.phase, result);
@@ -922,7 +922,6 @@ impl BunTest {
 
         this.add_result(refdata.phase);
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
-        Ok(())
     }
 
     pub(crate) fn bun_test_then(
@@ -930,7 +929,8 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Fulfilled)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Fulfilled);
+        Ok(())
     }
 
     pub(crate) fn bun_test_catch(
@@ -938,7 +938,8 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Rejected)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Rejected);
+        Ok(())
     }
 
     fn on_done_error(global_this: &JSGlobalObject, done: &DoneCallback, error: JSValue) {
@@ -1091,7 +1092,7 @@ impl BunTest {
         while let Some(result) = this.result_queue.with_taken(VecDeque::pop_front) {
             global_this.clear_termination_exception();
             let step_result: StepResult = match this.phase.get() {
-                Phase::Collection => Collection::step(this, global_this, &result)?,
+                Phase::Collection => Collection::step(this, global_this, &result),
                 Phase::Execution => Execution::Execution::step(this, global_this, &result)?,
                 Phase::Done => StepResult::Complete,
             };
@@ -1207,7 +1208,7 @@ impl BunTest {
                     self.reporter.update_summary(|summary| summary.shuffled += 1);
                 }
                 self.execution.load_from_order(order);
-                debug::dump_order(self)?;
+                debug::dump_order(self);
                 Ok(Advance::Cont)
             }
             Phase::Execution => {

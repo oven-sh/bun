@@ -4,15 +4,13 @@ use core::mem::size_of;
 use std::collections::VecDeque;
 
 use bun_jsc::JsCell;
-#[cfg(windows)]
-use bun_ptr::CellExt as _;
-use bun_ptr::{Attached, Detach, RefPtr};
+use bun_ptr::{Attached, CellExt as _, Detach, OptionCellExt as _, RefPtr};
 #[cfg(not(windows))]
 use bun_uws_sys::thunk::ExtSlot;
 
 use crate::json_line_buffer::JSONLineBuffer;
 use bun_collections::VecExt;
-use bun_core::{Output, handle_oom};
+use bun_core::Output;
 use bun_core::{String as BunString, StringView, strings};
 use bun_io::KeepAlive;
 use bun_io::StreamBuffer;
@@ -362,11 +360,7 @@ mod advanced {
 
         let payload_length: usize = size_of::<IPCMessageType>() + size_of::<u32>() + size as usize;
 
-        // Propagate OOM so serializeAndSend
-        // returns `.failure` instead of silently discarding the Result.
-        writer
-            .ensure_unused_capacity(payload_length)
-            .map_err(|_| IPCSerializationError::OutOfMemory)?;
+        writer.ensure_unused_capacity(payload_length);
 
         writer.write_type_as_bytes_assume_capacity(message_type);
         writer.write_type_as_bytes_assume_capacity(size);
@@ -506,11 +500,7 @@ mod json {
             result_len += 1;
         }
 
-        // Propagate OOM so serializeAndSend
-        // returns `.failure` instead of silently discarding the Result.
-        writer
-            .ensure_unused_capacity(result_len)
-            .map_err(|_| IPCSerializationError::OutOfMemory)?;
+        writer.ensure_unused_capacity(result_len);
 
         if is_internal == IsInternal::Internal {
             writer.write_assume_capacity(&[2]);
@@ -903,7 +893,7 @@ pub(crate) struct SendQueue {
     ref_count: Cell<u32>,
     root: Cell<Option<core::ptr::NonNull<SendQueue>>>,
     pub(crate) queue: JsCell<VecDeque<SendHandle>>,
-    pub(crate) waiting_for_ack: JsCell<Option<SendHandle>>,
+    pub(crate) waiting_for_ack: Cell<Option<SendHandle>>,
 
     pub(crate) retry_count: Cell<u32>,
     pub(crate) keep_alive: KeepAlive,
@@ -915,7 +905,7 @@ pub(crate) struct SendQueue {
     pub(crate) incoming_fd: Cell<Option<ReceivedFd>>,
 
     #[cfg(windows)]
-    socket: JsCell<SocketUnion>,
+    socket: Cell<SocketUnion>,
     #[cfg(not(windows))]
     socket: bun_uws::SocketCell<false>,
     pub(crate) owner: Cell<Option<SendQueueOwner>>,
@@ -935,7 +925,7 @@ pub(crate) struct SendQueue {
 
 #[derive(Copy, Clone)]
 pub(crate) enum SendQueueOwner {
-    Subprocess(core::ptr::NonNull<crate::api::bun::subprocess::Subprocess<'static>>),
+    Subprocess(core::ptr::NonNull<crate::api::bun::subprocess::Subprocess>),
     Instance,
 }
 
@@ -987,7 +977,6 @@ impl SendQueueOwner {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
             SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }
                 .this_value
-                .get()
                 .try_get()
                 .unwrap_or_default(),
             SendQueueOwner::Instance => JSValue::ZERO,
@@ -1003,6 +992,7 @@ pub(crate) enum SendQueueOwnerKind {
 
 /// The pipe is in `SendQueue::windows`.
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 enum SocketUnion {
     Uninitialized,
     Open,
@@ -1030,7 +1020,7 @@ impl SendQueue {
             ref_count: Cell::new(1),
             root: Cell::new(None),
             queue: JsCell::new(VecDeque::new()),
-            waiting_for_ack: JsCell::new(None),
+            waiting_for_ack: Cell::new(None),
             retry_count: Cell::new(0),
             keep_alive: KeepAlive::default(),
             #[cfg(debug_assertions)]
@@ -1040,7 +1030,7 @@ impl SendQueue {
             incoming: JsCell::new(IncomingBuffer::init(mode)),
             incoming_fd: Cell::new(None),
             #[cfg(windows)]
-            socket: JsCell::new(SocketUnion::Uninitialized),
+            socket: Cell::new(SocketUnion::Uninitialized),
             #[cfg(not(windows))]
             socket: Default::default(),
             owner: Cell::new(owner),
@@ -1105,7 +1095,7 @@ impl SendQueue {
     #[inline]
     fn socket_is_open(&self) -> bool {
         #[cfg(windows)]
-        return matches!(*self.socket.get(), SocketUnion::Open);
+        return matches!(self.socket.get(), SocketUnion::Open);
         #[cfg(not(windows))]
         return !self.socket.get().is_detached();
     }
@@ -1226,7 +1216,7 @@ impl SendQueue {
                 self.write_in_progress.set(false);
                 let _entered = global.bun_vm().enter_event_loop_scope();
                 let mut answer = true;
-                let unacked = self.waiting_for_ack.with_mut(|w| w.take());
+                let unacked = self.waiting_for_ack.take();
                 // on_write_complete already dequeued everything fully written. Node doesn't look at how the other writes ended.
                 for item in unacked
                     .into_iter()
@@ -1279,7 +1269,7 @@ impl SendQueue {
     pub(crate) fn disconnect(&self) {
         if self.socket_is_open()
             && !self.pending_close.get()
-            && (self.waiting_for_ack.get().is_some()
+            && (self.waiting_for_ack.is_some()
                 || (self.has_queued_handle() && !self.is_cluster_channel()))
         {
             self.close_after_flush.set(true);
@@ -1331,7 +1321,7 @@ impl SendQueue {
                 if callback.is_callable() {
                     last.callbacks.push(callback, global)?;
                 }
-                handle_oom(last.data.write(&payload.list));
+                last.data.write(&payload.list);
             } else {
                 queue.push_back(SendHandle {
                     data: payload,
@@ -1348,7 +1338,7 @@ impl SendQueue {
         #[cfg(debug_assertions)]
         debug_assert!(self.has_written_version.get() == 1);
         let write_in_progress = self.write_in_progress.get();
-        let waiting_for_ack = self.waiting_for_ack.get().is_some();
+        let waiting_for_ack = self.waiting_for_ack.is_some();
         self.queue.with_mut(|queue| {
             if (queue.is_empty() || queue[0].data.cursor == 0) && !write_in_progress {
                 // prepend (we have not started sending the next message yet because we are waiting for the ack/nack)
@@ -1362,10 +1352,7 @@ impl SendQueue {
 
     pub(crate) fn on_ack_nack(&self, global: &JSGlobalObject, ack_nack: AckNack) {
         log!("SendQueue#onAckNack");
-        let waiting = self.waiting_for_ack.with_mut(|w| match w {
-            None => None,
-            Some(item) => Some(item.handle.is_some()),
-        });
+        let waiting = (self.waiting_for_ack).read(|w| w.as_ref().map(|item| item.handle.is_some()));
         let Some(has_handle) = waiting else {
             #[cfg(windows)]
             if self.write_in_progress.get()
@@ -1392,7 +1379,7 @@ impl SendQueue {
                 // retry sending the message
                 let item = self
                     .waiting_for_ack
-                    .with_mut(|w| w.take())
+                    .take()
                     .map(|mut item| {
                         item.data.cursor = 0;
                         #[cfg(windows)]
@@ -1413,7 +1400,7 @@ impl SendQueue {
             }
             let cluster_seq = self
                 .waiting_for_ack
-                .with_mut(|w| w.as_ref().and_then(|i| i.handle.as_ref()?.cluster_seq));
+                .read(|w| w.as_ref().and_then(|i| i.handle.as_ref()?.cluster_seq));
             if let Some(seq) = cluster_seq {
                 let cb = self.internal_msg_queue.with_mut(|q| {
                     let entry = q.callbacks.get(&seq).map(|s| s.get());
@@ -1445,7 +1432,7 @@ impl SendQueue {
             // (fall through to success code in order to consume the message and continue sending)
         }
         // consume the message and continue sending
-        if let Some(item) = self.waiting_for_ack.with_mut(|w| w.take()) {
+        if let Some(item) = self.waiting_for_ack.take() {
             self.retry_count.set(0);
             item.complete(global); // call the callback & deinit
         }
@@ -1454,7 +1441,7 @@ impl SendQueue {
     }
 
     fn should_ref(&self) -> bool {
-        if self.waiting_for_ack.get().is_some() {
+        if self.waiting_for_ack.is_some() {
             return true; // waiting to receive an ack/nack from the other side
         }
         if self.queue.get().is_empty() {
@@ -1514,7 +1501,7 @@ impl SendQueue {
             EmptyItem(SendHandle),
             Send,
         }
-        let waiting_for_ack = self.waiting_for_ack.get().is_some();
+        let waiting_for_ack = self.waiting_for_ack.is_some();
         let next = self.queue.with_mut(|queue| {
             let Some(first) = queue.front() else {
                 return Next::Nothing; // nothing to send
@@ -1584,13 +1571,11 @@ impl SendQueue {
                     // the message was fully written, but it had a handle.
                     // we must wait for ACK or NACK before sending any more messages.
                     let item = queue.pop_front();
-                    self.waiting_for_ack.with_mut(|w| {
-                        if w.is_some() {
-                            log!("[error] already waiting for ack. this should never happen.");
-                        }
-                        // shift the item off the queue and move it to waiting_for_ack
-                        *w = item;
-                    });
+                    if self.waiting_for_ack.is_some() {
+                        log!("[error] already waiting for ack. this should never happen.");
+                    }
+                    // shift the item off the queue and move it to waiting_for_ack
+                    self.waiting_for_ack.set(item);
                     Done::AwaitAck
                 } else {
                     // the message was fully sent, but there may be more items in the queue.
@@ -1642,7 +1627,7 @@ impl SendQueue {
         #[cfg(debug_assertions)]
         debug_assert!(self.has_written_version.get() == 0);
         debug_assert!(self.queue.get().is_empty());
-        debug_assert!(self.waiting_for_ack.get().is_none());
+        debug_assert!(self.waiting_for_ack.is_none());
         let bytes = get_version_packet(self.mode);
         if !bytes.is_empty() {
             self.queue.with_mut(|queue| {
@@ -1652,7 +1637,7 @@ impl SendQueue {
                     callbacks: CallbackList::None,
                 });
                 let last = queue.len() - 1;
-                handle_oom(queue[last].data.write(bytes));
+                queue[last].data.write(bytes);
             });
             log!("IPC call continueSend() from version packet");
             self.continue_send(global, ContinueSendReason::OnlyMessageAppended);
@@ -1672,7 +1657,7 @@ impl SendQueue {
         handle: Option<Handle>,
     ) -> SerializeAndSendResult {
         log!("SendQueue#serializeAndSend");
-        let indicate_backoff = self.waiting_for_ack.get().is_some() && !self.queue.get().is_empty();
+        let indicate_backoff = self.waiting_for_ack.is_some() && !self.queue.get().is_empty();
         let mode = self.mode;
         let mut payload = StreamBuffer::default();
         let payload_length = match serialize(mode, &mut payload, global, value, is_internal) {
@@ -2051,8 +2036,8 @@ fn handle_ipc_message(
     'handle_message: {
         if let DecodedIPCMessage::Data(msg_data) = &message {
             let msg_data = *msg_data;
-            if msg_data.is_object() {
-                let Some(cmd) = msg_data.fast_get(global_this, jsc::BuiltinName::cmd)? else {
+            if let Some(object) = msg_data.get_object() {
+                let Some(cmd) = object.fast_get(global_this, jsc::BuiltinName::cmd)? else {
                     break 'handle_message;
                 };
                 if cmd.is_string() {
@@ -2087,7 +2072,7 @@ fn handle_ipc_message(
                     handle: None,
                     callbacks: CallbackList::AckNack,
                 };
-                handle_oom(handle.data.write(packet));
+                handle.data.write(packet);
 
                 // Insert at appropriate position in send queue
                 send_queue.insert_message(handle);
@@ -2158,7 +2143,7 @@ fn handle_ipc_message(
                         handle: None,
                         callbacks: CallbackList::AckNack,
                     };
-                    handle_oom(reply.data.write(packet));
+                    reply.data.write(packet);
                     send_queue.insert_message(reply);
                     log!("IPC call continueSend() from internal $hasHandle ack");
                     send_queue.continue_send(global_this, ContinueSendReason::NewMessageAppended);
@@ -2286,7 +2271,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     send_queue.incoming.with_mut(|inc| match inc {
         // Scans only the new data for a newline.
         IncomingBuffer::Json(json_buf) => json_buf.append(data),
-        IncomingBuffer::Advanced(adv_buf) => handle_oom(adv_buf.write(data)),
+        IncomingBuffer::Advanced(adv_buf) => adv_buf.write(data),
     });
     loop {
         let step = send_queue.incoming.with_mut(|inc| match inc {

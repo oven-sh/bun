@@ -960,6 +960,7 @@ describe.concurrent("compile.aotHarden", () => {
         "--aot-testing=CheckHoistedCallsAtRunTime",
         "--aot-testing=CheckResultFreshnessAtRunTime",
         "--aot-check=VerifyEachStage",
+        "--aot-check=ClaimsOfFlow",
       ],
     ],
     [

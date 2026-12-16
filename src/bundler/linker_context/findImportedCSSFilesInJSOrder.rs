@@ -30,9 +30,6 @@ pub(crate) fn find_imported_css_files_in_js_order(
     _temp: &Arena,
     entry_point: Index,
 ) -> Vec<Index> {
-    if !(this.parse_graph().input_files.items_loader().iter()).any(|loader| loader.is_css()) {
-        return Vec::new();
-    }
     let mut visited = BitSet::init_empty(this.graph.files.len()).expect("oom");
     let mut order: Vec<Index> = Vec::new();
 
@@ -59,6 +56,7 @@ pub(crate) fn find_imported_css_files_in_js_order(
             Frame::Enter(source_index) => source_index,
         };
 
+        let source_index = (this.css_source_index(source_index.get())).unwrap_or(source_index);
         if visited.is_set(source_index.get() as usize) {
             continue;
         }

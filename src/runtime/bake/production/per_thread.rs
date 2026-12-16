@@ -101,8 +101,8 @@ impl PerThread {
         self.entry_points.files.values()[id.get() as usize]
     }
 
-    pub(crate) fn input_file(&self, id: OpaqueFileId) -> InputFile {
-        self.entry_points.files.keys()[id.get() as usize]
+    pub(crate) fn input_file(&self, id: OpaqueFileId) -> &InputFile {
+        &self.entry_points.files.keys()[id.get() as usize]
     }
 
     pub(crate) fn output_file(&self, id: OpaqueFileId) -> &OutputFile {

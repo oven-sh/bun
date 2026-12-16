@@ -1,24 +1,25 @@
 #![warn(unused_must_use)]
 use bun_collections::VecExt;
-use std::io::Write as _;
 
 use bstr::BStr;
 use bun_core::strings;
 
+use super::visit_define::end_substituted_optional_chain;
+use crate::defines::{DefineData, DefineExpr, DefineFlags};
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
-use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    Consumer, FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
-    ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
+    Consumer, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts, ReactRefresh, Ref,
+    StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast as js_ast;
 use bun_ast::flags as Flags;
-use bun_ast::{E, Expr, ExprNodeIndex, ExprNodeList, G, Stmt, Symbol};
+use bun_ast::simplify;
+use bun_ast::{E, Expr, ExprNodeList, G, Stmt, Symbol};
 
 // Local short-hands used heavily in the visitor bodies.
 use js_ast::ExprData as Data;
@@ -43,13 +44,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_expr_as(e, UsedAs::Value)
     }
 
-    pub(crate) fn visit_expr_as(&mut self, e: &mut Expr, used_as: UsedAs) {
-        if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
-            // The caller assumes `e` was visited, so replace it. Don't mutate it on a revisit
-            // because it can be part of a shared `define` value.
-            if !self.is_revisit_for_substitution {
-                e.data = Data::EMissing(E::Missing {});
+    #[inline(always)]
+    fn can_visit_deeper(&self) -> bool {
+        self.stack_check.is_safe_to_recurse() && !self.reported_stack_overflow.get()
+    }
+
+    /// Visits "x" in "x()" and "x.a", so never an assignment target. `visit_expr_as` does not
+    /// return the `ExprOut` itself because its arms would stop being tail calls.
+    #[inline(always)]
+    fn visit_expr_out(&mut self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
+        match e.data.tag() {
+            Tag::EIdentifier if self.can_visit_deeper() => Self::e_identifier(self, e, used_as),
+            Tag::EIndex if self.can_visit_deeper() => Self::e_index(self, e, used_as),
+            Tag::EDot if self.can_visit_deeper() => Self::e_dot(self, e, used_as),
+            _ => {
+                self.visit_expr_as(e, used_as);
+                ExprOut::default()
             }
+        }
+    }
+
+    pub(crate) fn visit_expr_as(&mut self, e: &mut Expr, used_as: UsedAs) {
+        if !self.can_visit_deeper() {
+            // The caller assumes `e` was visited, so replace it.
+            e.data = Data::EMissing(E::Missing {});
             self.report_stack_overflow(e.loc);
             return;
         }
@@ -66,17 +84,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Tag::ENewTarget => Self::e_new_target(self, e),
             Tag::EString => Self::e_string(self, e),
             Tag::ENumber => Self::e_number(self, e),
-            Tag::EThis => Self::e_this(self, e),
+            Tag::EThis => Self::e_this(self, e, used_as),
             Tag::EImportMeta => Self::e_import_meta(self, e, used_as),
             Tag::ESpread => Self::e_spread(self, e),
-            Tag::EIdentifier => Self::e_identifier(self, e, used_as),
+            Tag::EIdentifier => _ = Self::e_identifier(self, e, used_as),
             Tag::EJsxElement => Self::e_jsx_element(self, e),
             Tag::ETemplate => Self::e_template(self, e),
             Tag::EBinary => Self::e_binary(self, e),
-            Tag::EIndex => Self::e_index(self, e, used_as),
+            Tag::EIndex => _ = Self::e_index(self, e, used_as),
             Tag::EUnary => Self::e_unary(self, e),
-            Tag::EDot => Self::e_dot(self, e, used_as),
-            Tag::EIf => Self::e_if(self, e, used_as),
+            Tag::EDot => _ = Self::e_dot(self, e, used_as),
+            Tag::EIf => Self::e_if(self, e),
             Tag::EAwait => Self::e_await(self, e),
             Tag::EYield => Self::e_yield(self, e),
             Tag::EArray => Self::e_array(self, e, used_as),
@@ -95,21 +113,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // Private associated fns on this impl so they can see the const-generic
     // feature params.
 
-    fn e_new_target(_: &mut Self, _e: &mut Expr) {
+    fn e_new_target(p: &mut Self, _e: &mut Expr) {
         // The "Cannot use \"new.target\" here" range error is intentionally
         // not emitted: it is not necessary and it was causing breakages.
+        if !p.fn_only_data_visit.is_this_nested {
+            p.deoptimize_common_js_named_exports();
+        }
     }
 
-    fn e_string(_: &mut Self, _e: &mut Expr) {
-        // If you're using this, you're probably not using 0-prefixed legacy octal notation
-        // if e.LegacyOctalLoc.Start > 0 {
+    fn e_string(p: &mut Self, e: &mut Expr) {
+        p.check_for_legacy_octal_escape(e.loc);
     }
 
     fn e_number(_: &mut Self, _e: &mut Expr) {
         // idc about legacy octal loc
     }
 
-    fn e_this(p: &mut Self, e: &mut Expr) {
+    fn e_this(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+        // Substitute user-specified defines for a top-level "this"
+        if !p.fn_only_data_visit.is_this_nested
+            && let Some(DefineData {
+                expr: Some(value), ..
+            }) = p.define.get(&[b"this"])
+        {
+            *e = p.instantiate_define_expr(e.loc, value, used_as);
+            return;
+        }
+        Self::resolve_this(p, e);
+    }
+
+    #[inline]
+    pub(super) fn resolve_this(p: &mut Self, e: &mut Expr) {
         p.this_expr_count = p.this_expr_count.wrapping_add(1);
         if let Some(exp) = p.value_for_this(e.loc) {
             *e = exp;
@@ -127,6 +161,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if let js_ast::ExprData::EAwait(mut e_) = e.data {
             p.await_target = Some(e_.value.data);
             p.visit_expr(&mut e_.value);
+            p.fn_or_arrow_data_visit.has_await_or_yield = true;
+            if p.fn_or_arrow_data_visit.is_outside_fn_or_arrow && !p.keep_top_level_await(e.loc) {
+                *e = e_.value;
+            }
         }
     }
 
@@ -135,6 +173,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(val) = e_.value.as_mut() {
                 p.visit_expr(val);
             }
+            p.fn_or_arrow_data_visit.has_await_or_yield = true;
         }
     }
 
@@ -142,57 +181,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // e_* accessors on `expr::Data` return Option<StoreRef<T>> / Option<T>.
 
     fn e_import_meta(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
-        let expr = *e;
-
-        // `p.define: &'a Define` is `Copy`; hoist the reference so the
-        // `dots.get` borrow is tied to `'a`, not `&*p`, and `&mut self`
-        // helpers below can be called while iterating without laundering.
-        let defines = p.define;
-        if let Some(meta) = defines.dots.get(b"meta".as_slice()) {
-            for define in meta.as_slice() {
-                if !p.is_dot_define_match(expr, &define.parts) {
-                    continue;
-                }
-                // Substitute user-specified defines
-                *e = p.value_for_define(expr.loc, used_as, &define.data);
-                return;
-            }
-        }
-        p.note_import_meta(expr.loc);
-    }
-
-    fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
-        // The substitution revisit re-enters with an already-resolved `Ref`.
-        // `find_symbol` below only looks in `scope.members`, so a symbol that
-        // lives only in `scope.generated` (e.g. a React Compiler outlined
-        // function) would be re-bound to a fresh `Unbound` and the renamer
-        // would lose the link to its declaration.
-        if p.is_revisit_for_substitution {
+        // Substitute user-specified defines
+        if let Some(define) = p.find_dot_define(*e, b"meta", UsedAs::Value)
+            && let Some(value) = &define.data.expr
+        {
+            *e = p.instantiate_define_expr(e.loc, value, used_as);
             return;
         }
-        let expr = *e;
-        let mut e_ = expr
-            .data
-            .e_identifier()
-            .expect("infallible: variant checked");
+        p.note_import_meta(e.loc);
+    }
 
-        let name = p.load_name_from_ref(e_.ref_);
-        if p.is_strict_mode() && js_lexer::is_strict_mode_reserved_word(name) {
-            p.mark_strict_mode_feature(
-                StrictModeFeature::ReservedWord,
-                js_lexer::range_of_identifier(p.source, expr.loc),
-                name,
-            )
-            .expect("unreachable");
-        }
-
-        let result = p.find_symbol(expr.loc, name).expect("unreachable");
-
-        // Order matters: assigning a fresh `Ref` clears the packed user-bit
-        // flags (intentional — the parse-time ref carries no flags), so set
-        // `ref_` first, then derive the visit-time flags into the user bits.
-        e_.ref_ = result.r#ref;
-        e_.set_must_keep_due_to_with_stmt(result.is_inside_with_scope);
+    /// Finds the symbol for `name`, and records that it is read or assigned.
+    #[inline(always)]
+    pub(super) fn resolve_identifier(
+        p: &mut Self,
+        loc: bun_ast::Loc,
+        name: &'a [u8],
+        used_as: UsedAs,
+    ) -> E::Identifier {
+        let result = p.find_symbol(loc, name);
+        let mut e_ = E::Identifier::init(result.r#ref);
 
         if p.options.features.defers_requires
             && (p.while_loading.functions_around == 0
@@ -205,7 +213,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Handle assigning to a constant
         if used_as.is_assigned() {
             // A write to the name of a class with lowered class decorators goes to
-            // the class's own immutable binding, not to `inner_class_ref`.
+            // the class's own immutable binding, not to `inner_class_name_ref`.
             if let Some(&(inner_ref, name_ref)) = p
                 .decorated_class_names
                 .iter()
@@ -218,48 +226,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if p.symbols[result.r#ref.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
             {
-                // TODO: silence this for runtime transpiler
-                let r = js_lexer::range_of_identifier(p.source, expr.loc);
-                let notes: Box<[bun_ast::Data]> = Box::new([bun_ast::Data {
-                    text: {
-                        let mut v = Vec::new();
-                        write!(
-                            &mut v,
-                            "The symbol \"{}\" was declared a constant here:",
-                            BStr::new(name)
-                        )
-                        .unwrap();
-                        std::borrow::Cow::Owned(v)
-                    },
-                    location: bun_ast::Location::init_or_null(
-                        Some(p.source),
-                        js_lexer::range_of_identifier(p.source, result.declare_loc.unwrap()),
-                    ),
-                    ..Default::default()
-                }]);
-
-                let is_error = p.const_values.contains_key(&result.r#ref) || p.options.bundle;
-                match is_error {
-                    true => p.log().add_range_error_fmt_with_notes(
-                        Some(p.source),
-                        r,
-                        notes,
-                        format_args!(
-                            "Cannot assign to \"{}\" because it is a constant",
-                            BStr::new(name)
-                        ),
-                    ),
-
-                    false => p.log().add_range_error_fmt_with_notes(
-                        Some(p.source),
-                        r,
-                        notes,
-                        format_args!(
-                            "This assignment will throw because \"{}\" is a constant",
-                            BStr::new(name)
-                        ),
-                    ),
-                }
+                p.report_assignment_to_constant(loc, result.r#ref, result.declare_loc);
             } else if p.exports_ref.eql(e_.ref_) {
                 // Assigning to `exports` in a CommonJS module must be tracked to undo the
                 // `module.exports` -> `exports` optimization.
@@ -269,46 +236,57 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Self::record_assignment(&mut p.symbols, result.r#ref);
         }
 
-        let mut original_name: Option<&[u8]> = None;
+        e_.with_must_keep_due_to_with_stmt(result.is_inside_with_scope)
+    }
+
+    fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
+        let expr = *e;
+        let e_ = expr
+            .data
+            .e_identifier()
+            .expect("infallible: variant checked");
+
+        let name = p.load_name_from_ref(e_.ref_);
+        if p.is_strict_mode() && js_lexer::is_strict_mode_reserved_word(name) {
+            p.mark_strict_mode_feature(
+                StrictModeFeature::ReservedWord,
+                js_lexer::range_of_identifier(p.source, expr.loc),
+                name,
+            );
+        }
+
+        let mut e_ = Self::resolve_identifier(p, expr.loc, name, used_as);
+        let mut out = ExprOut::default();
 
         // Substitute user-specified defines for unbound symbols
         if p.symbols[e_.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
-            && !result.is_inside_with_scope
+            && !e_.must_keep_due_to_with_stmt()
             && used_as != UsedAs::DeleteTarget
         {
-            // `p.define: &'a Define` is `Copy`; hoist so the returned
-            // `&DefineData` is tied to `'a`, not `&*p`, and `&mut self`
-            // helpers (`value_for_define`) below need no lifetime laundering.
-            let defines = p.define;
-            if let Some(def) = defines.for_identifier(name) {
-                if !def.valueless() {
-                    let newvalue: Expr = p.value_for_define(expr.loc, used_as, def);
-
-                    // Don't substitute an identifier for a non-identifier if this is an
-                    // assignment target, since it'll cause a syntax error
-                    if matches!(newvalue.data.tag(), Tag::EIdentifier) || !used_as.is_assigned() {
-                        p.ignore_usage(e_.ref_);
-                        *e = newvalue;
-                        return;
-                    }
-
-                    original_name = def.original_name();
+            if let Some(DefineData { expr: value, flags }) = p.define.for_identifier(name) {
+                if let Some(value) = value
+                    && p.substitute_define(e, &[name], value, *flags, used_as)
+                {
+                    p.ignore_usage(e_.ref_);
+                    out.is_defined_as_property_access =
+                        matches!(value, DefineExpr::Parts(parts) if parts.len() > 1);
+                    return out;
                 }
 
                 // Copy the side effect flags over in case this expression is unused
-                if def.can_be_removed_if_unused() {
-                    e_.set_can_be_removed_if_unused(true);
-                }
-                if def.call_can_be_unwrapped_if_unused() == E::CallUnwrap::IfUnused
-                    && !p.options.ignore_dce_annotations
+                if flags.contains(DefineFlags::CAN_BE_REMOVED_IF_UNUSED) && !p.may_be_feature_test()
                 {
-                    e_.set_call_can_be_unwrapped_if_unused(true);
+                    e_.set_can_be_removed_if_unused(true);
                 }
 
                 // If the user passed --drop=console, drop all property accesses to console.
-                if def.method_call_must_be_replaced_with_undefined() && used_as.leads_to_call() {
-                    p.method_call_must_be_replaced_with_undefined = true;
-                }
+                out.call_must_be_replaced_with_undefined =
+                    flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
+            }
+
+            // See `bind_exports_and_module`
+            if p.exports_ref.eql(e_.ref_) || p.module_ref.eql(e_.ref_) {
+                e_.set_can_be_removed_if_unused(true);
             }
 
             // Substitute uncalled "require" for the require target
@@ -319,331 +297,67 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 *e = p.value_for_require(expr.loc);
-                return;
+                return out;
             }
         }
 
-        *e = p.handle_identifier(expr.loc, e_, original_name, used_as, true);
+        *e = p.handle_identifier(expr.loc, e_, used_as);
+        out
     }
-    // PERF(port:frame): keep these large, infrequently-taken arms out of the
-    // `visit_expr_as` dispatcher frame. Without `inline(never)` LLVM folds the
-    // big match arms into the recursive dispatcher, inflating its stack frame to
-    // ~968B; deep ASTs then thrash L1d on the spill/reload (the spill into that
-    // frame is the #2 hottest bun-native instruction under `bun --bun lint`).
+
+    #[cold]
     #[inline(never)]
-    fn e_jsx_element(p: &mut Self, e: &mut Expr) {
-        let expr = *e;
-        use crate::parser::{JSXImport, JSXTransformType, options};
-        let mut e_ = expr
-            .data
-            .e_jsx_element()
-            .expect("infallible: variant checked");
-        // JSX is not a type parameter — dispatch on the runtime
-        // `P::jsx_transform` field.
-        match p.jsx_transform {
-            JSXTransformType::React => {
-                let tag: Expr = 'tagger: {
-                    if let Some(mut _tag) = e_.tag {
-                        p.visit_expr(&mut _tag);
-                        break 'tagger _tag;
-                    }
-                    if p.options.jsx.runtime == options::JSX::Runtime::Classic {
-                        break 'tagger p
-                            .jsx_classic_member_expression(expr.loc, |jsx| &jsx.fragment);
-                    }
-                    break 'tagger p.jsx_import(JSXImport::Fragment, expr.loc);
-                };
+    fn report_assignment_to_constant(
+        &self,
+        loc: bun_ast::Loc,
+        ref_: Ref,
+        declare_loc: Option<bun_ast::Loc>,
+    ) {
+        let name = BStr::new(self.load_name_from_ref(ref_));
+        let r = js_lexer::range_of_identifier(self.source, loc);
+        let notes = Box::new([bun_ast::range_data(
+            Some(self.source),
+            js_lexer::range_of_identifier(self.source, declare_loc.unwrap_or(loc)),
+            format!("The symbol \"{name}\" was declared a constant here:").into_bytes(),
+        )]);
 
-                for property in e_.properties.slice_mut() {
-                    if property.kind != G::PropertyKind::Spread {
-                        p.visit_expr(property.key.as_mut().expect("infallible: prop has key"));
-                    }
-
-                    if let Some(v) = property.value.as_mut() {
-                        p.visit_expr(v);
-                    }
-
-                    if let Some(v) = property.initializer.as_mut() {
-                        p.visit_expr(v);
-                    }
-                }
-
-                let runtime = if p.options.jsx.runtime == options::JSX::Runtime::Automatic {
-                    options::JSX::Runtime::Automatic
-                } else {
-                    options::JSX::Runtime::Classic
-                };
-                let is_key_after_spread = e_.flags.contains(Flags::JSXElement::IsKeyAfterSpread);
-                let children_count = e_.children.len_u32();
-
-                // TODO: maybe we should split these into two different AST Nodes
-                // That would reduce the amount of allocations a little
-                if runtime == options::JSX::Runtime::Classic || is_key_after_spread {
-                    // Arguments to createElement()
-                    let mut args = ExprNodeList::init_capacity(2 + children_count as usize);
-                    VecExt::append(&mut args, tag);
-
-                    let num_props = e_.properties.len_u32();
-                    if num_props > 0 {
-                        // PropertyList = Vec<Property> is already arena-backed and the
-                        // JSX node is consumed; reuse in place.
-                        VecExt::append(
-                            &mut args,
-                            p.new_expr(
-                                E::Object {
-                                    properties: bun_alloc::AstAlloc::take(&mut e_.properties),
-                                    ..Default::default()
-                                },
-                                expr.loc,
-                            ),
-                        );
-                    } else {
-                        VecExt::append(&mut args, p.new_expr(E::Null {}, expr.loc));
-                    }
-
-                    let children_elements = &e_.children.slice()[0..children_count as usize];
-                    for child in children_elements {
-                        let mut arg = *child;
-                        p.visit_expr(&mut arg);
-                        if !matches!(arg.data, Data::EMissing(..)) {
-                            VecExt::append(&mut args, arg);
-                        }
-                    }
-
-                    let target: Expr = if runtime == options::JSX::Runtime::Classic {
-                        p.jsx_classic_member_expression(expr.loc, |jsx| &jsx.factory)
-                    } else {
-                        // jsxStringsToMemberExpression(factory) must run
-                        // unconditionally before the runtime check; it has the side-effect of
-                        // findSymbol(loc, factory[0]) which records usage of the factory ident.
-                        // The full helper is Pragma-shape-blocked, so replicate the side-effect
-                        // for the Automatic + key-after-spread path and discard the result.
-                        if let Some(first) = p.options.jsx.factory.first() {
-                            let name: &'a [u8] = p.arena.alloc_slice_copy(first);
-                            let _ = p.find_symbol(expr.loc, name).expect("unreachable");
-                        }
-                        p.jsx_import(JSXImport::CreateElement, expr.loc)
-                    };
-
-                    // Call createElement()
-                    *e = p.new_expr(
-                        E::Call {
-                            target,
-                            args,
-                            // Enable tree shaking
-                            can_be_unwrapped_if_unused: if !p.options.ignore_dce_annotations
-                                && !p.options.jsx.side_effects
-                            {
-                                E::CallUnwrap::IfUnused
-                            } else {
-                                E::CallUnwrap::Never
-                            },
-                            was_jsx_element: true,
-                            close_paren_loc: e_.close_tag_loc,
-                            ..Default::default()
-                        },
-                        expr.loc,
-                    );
-                    return;
-                }
-                // function jsxDEV(type, config, maybeKey, source, self) {
-                else if runtime == options::JSX::Runtime::Automatic {
-                    // --- These must be done in all cases --
-                    let maybe_key_value: Option<ExprNodeIndex> = if e_.key_prop_index > -1 {
-                        let idx = e_.key_prop_index as u32 as usize;
-                        e_.properties.ordered_remove(idx).value
-                    } else {
-                        None
-                    };
-
-                    // arguments needs to be like
-                    // {
-                    //    ...props,
-                    //    children: [el1, el2]
-                    // }
-
-                    {
-                        let mut last_child: u32 = 0;
-                        // Iterate by index to avoid a borrowck conflict on
-                        // `e_.children` (writes alias the buffer being iterated).
-                        for i in 0..children_count {
-                            let mut visited = e_.children.slice()[i as usize];
-                            p.visit_expr(&mut visited);
-                            e_.children.slice_mut()[last_child as usize] = visited;
-                            // if tree-shaking removes the element, we must also remove it here.
-                            last_child += u32::from(!matches!(
-                                e_.children.slice()[last_child as usize].data,
-                                Data::EMissing(..)
-                            ));
-                        }
-                        e_.children.truncate(last_child as usize);
-                    }
-
-                    let children_key = p.new_expr(prefill::string::CHILDREN, expr.loc);
-
-                    // Optimization: if the only non-child prop is a spread object
-                    // we can just pass the object as the first argument
-                    // this goes as deep as there are spreads
-                    // <div {{...{...{...{...foo}}}}} />
-                    // ->
-                    // <div {{...foo}} />
-                    // jsx("div", {...foo})
-                    let mut spread_object: Option<js_ast::StoreRef<E::Object>> = None;
-                    loop {
-                        let properties = match &spread_object {
-                            Some(object) => &object.properties,
-                            None => &e_.properties,
-                        };
-                        let [
-                            G::Property {
-                                kind: G::PropertyKind::Spread,
-                                value:
-                                    Some(Expr {
-                                        data: Data::EObject(inner),
-                                        ..
-                                    }),
-                                ..
-                            },
-                        ] = properties.slice()
-                        else {
-                            break;
-                        };
-                        spread_object = Some(*inner);
-                    }
-                    let mut props: G::PropertyList = match spread_object {
-                        // Another expression can reference the same spread object (e.g. a macro result), so copy its list.
-                        Some(object) => {
-                            let mut props = G::PropertyList::init_capacity(
-                                object.properties.len() + usize::from(!e_.children.is_empty()),
-                            );
-                            props.extend_from_slice(&object.properties);
-                            props
-                        }
-                        None => bun_alloc::AstAlloc::take(&mut e_.properties),
-                    };
-
-                    // Typescript defines static jsx as children.len > 1 or single spread
-                    // https://github.com/microsoft/TypeScript/blob/d4fbc9b57d9aa7d02faac9b1e9bb7b37c687f6e9/src/compiler/transformers/jsx.ts#L340
-                    let is_static_jsx = e_.children.len_u32() > 1
-                        || (e_.children.len_u32() == 1
-                            && matches!(e_.children.slice()[0].data, Data::ESpread(..)));
-
-                    if is_static_jsx {
-                        // Capture before `mem::take` zeroes `e_.children.len` (struct-literal
-                        // fields evaluate in written order; spec reads original len).
-                        let children_single_line = e_.children.len_u32() < 2;
-                        props.push(G::Property {
-                            key: Some(children_key),
-                            value: Some(p.new_expr(
-                                E::Array {
-                                    items: bun_alloc::AstAlloc::take(&mut e_.children),
-                                    is_single_line: children_single_line,
-                                    ..Default::default()
-                                },
-                                e_.close_tag_loc,
-                            )),
-                            ..Default::default()
-                        });
-                    } else if e_.children.len_u32() == 1 {
-                        props.push(G::Property {
-                            key: Some(children_key),
-                            value: Some(e_.children.slice()[0]),
-                            ..Default::default()
-                        });
-                    }
-
-                    // Either:
-                    // jsxDEV(type, arguments, key, isStaticChildren, source, self)
-                    // jsx(type, arguments, key)
-                    let args_len = if p.options.jsx.development {
-                        6usize
-                    } else {
-                        2usize + usize::from(maybe_key_value.is_some())
-                    };
-                    let mut args = ExprNodeList::init_capacity(args_len);
-                    VecExt::append(&mut args, tag);
-
-                    VecExt::append(
-                        &mut args,
-                        p.new_expr(
-                            E::Object {
-                                properties: props,
-                                ..Default::default()
-                            },
-                            expr.loc,
-                        ),
-                    );
-
-                    if let Some(key) = maybe_key_value {
-                        VecExt::append(&mut args, key);
-                    } else if p.options.jsx.development {
-                        // if (maybeKey !== undefined)
-                        VecExt::append(
-                            &mut args,
-                            Expr {
-                                loc: expr.loc,
-                                data: Data::EUndefined(E::Undefined {}),
-                            },
-                        );
-                    }
-
-                    if p.options.jsx.development {
-                        // is the return type of the first child an array?
-                        // It's dynamic
-                        // Else, it's static
-                        VecExt::append(
-                            &mut args,
-                            Expr {
-                                loc: expr.loc,
-                                data: Data::EBoolean(E::Boolean {
-                                    value: is_static_jsx,
-                                }),
-                            },
-                        );
-
-                        VecExt::append(&mut args, p.new_expr(E::Undefined {}, expr.loc));
-                        VecExt::append(
-                            &mut args,
-                            Expr {
-                                data: prefill::data::THIS,
-                                loc: expr.loc,
-                            },
-                        );
-                    }
-
-                    let jsx_target = p.jsx_import_automatic(expr.loc, is_static_jsx);
-                    *e = p.new_expr(
-                        E::Call {
-                            target: jsx_target,
-                            args,
-                            // Enable tree shaking
-                            can_be_unwrapped_if_unused: if !p.options.ignore_dce_annotations
-                                && !p.options.jsx.side_effects
-                            {
-                                E::CallUnwrap::IfUnused
-                            } else {
-                                E::CallUnwrap::Never
-                            },
-                            was_jsx_element: true,
-                            close_paren_loc: e_.close_tag_loc,
-                            ..Default::default()
-                        },
-                        expr.loc,
-                    );
-                    return;
-                } else {
-                    unreachable!();
-                }
-            }
-            _ => unreachable!(),
+        // Make this an error if the "const" may become a "var" or a property, which would not throw
+        if self.options.bundle
+            || self.is_exported_inside_namespace.contains_key(&ref_)
+            || ((self.will_wrap_module_in_try_catch_for_using || self.options.repl_mode)
+                && self
+                    .module_scope()
+                    .members
+                    .get(name)
+                    .is_some_and(|it| it.ref_ == ref_))
+        {
+            self.log().add_range_error_fmt_with_notes(
+                Some(self.source),
+                r,
+                notes,
+                format_args!("Cannot assign to \"{name}\" because it is a constant"),
+            );
+        } else if self.warns_about_weird_code() {
+            self.log().add_range_warning_fmt_with_notes(
+                Some(self.source),
+                r,
+                notes,
+                format_args!("This assignment will throw because \"{name}\" is a constant"),
+            );
         }
     }
+
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_template(p: &mut Self, e: &mut Expr) {
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
-            p.visit_callee(&mut tag.expr, UsedAs::TemplateTag);
+            p.visit_callee(&mut tag.expr, &mut tag.kind, UsedAs::TemplateTag);
+            if p.is_in_parameter_list() {
+                tag.kind = E::CallKind::AsPrinted;
+            }
+            tag.can_be_unwrapped_if_unused =
+                p.infers_pure_calls() && p.is_declared_without_side_effects(&tag.expr);
         }
 
         // Visit the interpolation values before the macro dispatch below: its
@@ -680,31 +394,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             return;
                         }
 
-                        // this ordering incase someone wants to use a macro in a node_module conditionally
-                        if p.options.features.no_macros {
-                            p.log()
-                                .add_error(Some(p.source), tag.loc, b"Macros are disabled");
-                            *e = p.new_expr(E::Undefined {}, tag.loc);
-                            return;
-                        }
-
-                        if let Some(reason) = p.macro_denied_reason() {
-                            p.log().add_error(Some(p.source), expr.loc, reason);
-                            *e = p.new_expr(E::Undefined {}, expr.loc);
-                            return;
-                        }
-
-                        p.macro_call_count += 1;
-                        let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                            tag.data
-                                .e_dot()
-                                .expect("infallible: variant checked")
-                                .name
-                                .slice()
-                        });
                         // We must visit it to convert inline_identifiers and record usage
-                        let Ok(macro_result) =
-                            p.call_macro(macro_ref_data.import_record_id, expr, name)
+                        let Ok(macro_result) = p.call_macro(macro_ref_data, expr, *tag, tag.loc)
                         else {
                             return;
                         };
@@ -733,41 +424,62 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// A macro that may not run logs an error and evaluates to `undefined`.
     fn call_macro(
-        &self,
-        import_record_id: u32,
+        &mut self,
+        macro_ref_data: crate::parser::MacroRefData<'a>,
         caller: Expr,
-        name: &[u8],
+        callee: Expr,
+        loc_if_disabled: bun_ast::Loc,
     ) -> Result<Expr, crate::Error> {
-        let record = &self.import_records.items()[import_record_id as usize];
-        self.options.macro_context.expect("macro_context").call(
-            self.arena,
-            record.path.text,
-            self.source.path.source_dir(),
-            self.log(),
-            self.source,
-            record.range,
-            caller,
-            name,
-        )
+        let log = self.log();
+        let path = &self.source.path;
+        let no_macros = self.options.features.no_macros;
+        let host = self.host.as_deref_mut().filter(|_| !no_macros);
+        let (loc, message): (_, &[u8]) = match host {
+            None => (loc_if_disabled, b"Macros are disabled"),
+            Some(_) if path.is_dependency() => (
+                caller.loc,
+                b"For security reasons, macros cannot be run from node_modules.",
+            ),
+            Some(_) if path.text.starts_with(b"data:") => (
+                caller.loc,
+                b"Macros cannot be run from a \"data:\" URL module.",
+            ),
+            Some(host) => {
+                self.macro_call_count += 1;
+                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
+                    let dot = callee.data.e_dot();
+                    dot.expect("infallible: variant checked").name.slice()
+                });
+                let record = &self.import_records.items()[macro_ref_data.import_record_id as usize];
+                return host.call_macro(
+                    self.arena,
+                    record.path.text,
+                    path.source_dir(),
+                    log,
+                    self.source,
+                    record.range,
+                    caller,
+                    name,
+                );
+            }
+        };
+        log.add_error(Some(self.source), loc, message);
+        Ok(self.new_expr(E::Undefined {}, loc))
     }
 
-    fn macro_denied_reason(&self) -> Option<&'static [u8]> {
-        let path = &self.source.path;
-        if path.is_dependency() {
-            Some(b"For security reasons, macros cannot be run from node_modules.")
-        } else if path.text.starts_with(b"data:") {
-            Some(b"Macros cannot be run from a \"data:\" URL module.")
-        } else {
-            None
-        }
+    /// No parentheses are added there: libraries end the list at the first ")" of `fn.toString()`.
+    fn is_in_parameter_list(&self) -> bool {
+        self.current_scope.kind == js_ast::scope::Kind::FunctionArgs
     }
 
     /// `` tag`é${x}` `` to `` tag(__rawTemplate(["é", ""])`\u00E9${0}`, x) ``. Escaped text would reach the tag in `strings.raw`.
     #[optimize(size)]
     #[inline(never)]
     fn call_tag_with_raw_strings(&mut self, expr: Expr) -> Option<Expr> {
-        if !self.options.features.ascii_only || !self.options.features.allow_runtime {
+        let features = &self.options.features;
+        if !features.allow_runtime {
             return None;
         }
         let mut template = expr.data.e_template()?;
@@ -776,16 +488,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return None;
         };
         let head = *head;
-        let mut is_ascii = strings::is_all_ascii(head.slice());
+        let needs_escape = |raw: &[u8]| {
+            (features.ascii_only && !strings::is_all_ascii(raw))
+                || (features.inline_script
+                    && strings::index_of_closing_tag(raw, b"/script").is_some())
+        };
+        let mut is_escaped = needs_escape(head.slice());
         for part in template.parts() {
             let E::TemplateContents::Raw(tail) = &part.tail else {
                 return None;
             };
-            is_ascii = is_ascii && strings::is_all_ascii(tail.slice());
+            is_escaped = is_escaped || needs_escape(tail.slice());
         }
-        if is_ascii {
+        if !is_escaped {
             return None;
         }
+        let arena = self.arena;
+        let escape = |raw: E::Str| {
+            E::TemplateContents::Raw(match strings::escape_closing_tag(raw.slice(), b"/script") {
+                std::borrow::Cow::Borrowed(_) => raw,
+                std::borrow::Cow::Owned(text) => E::Str::new(arena.alloc_slice_copy(&text)),
+            })
+        };
+        template.head = escape(head);
 
         let count = template.parts().len() + 1;
         let mut raw = bun_alloc::ArenaVec::<Expr>::with_capacity_in(count, self.arena);
@@ -795,6 +520,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for part in template.parts_mut() {
             if let E::TemplateContents::Raw(tail) = &part.tail {
                 raw.push(Expr::init(E::String::init(tail.slice()), part.tail_loc));
+                part.tail = escape(*tail);
             }
             args.push(part.value);
             part.value = Expr::init(E::Number::new(0.0), part.value.loc);
@@ -824,19 +550,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Visits the target of a call, or the tag of a template.
     #[inline(always)] // Not one more stack frame for each link of "a()()()"
-    fn visit_callee(&mut self, callee: &mut Expr, used_as: UsedAs) {
-        self.visit_expr_as(callee, used_as);
-        if self.options.features.test_role.injects_globals()
-            && drop_namespace_of_lowered_callee(&self.symbols, callee)
-        {
-            self.did_apply_test_feature = true;
+    fn visit_callee(
+        &mut self,
+        callee: &mut Expr,
+        kind: &mut E::CallKind,
+        used_as: UsedAs,
+    ) -> ExprOut {
+        let was_name = matches!(callee.data, Data::EIdentifier(..));
+        let out = self.visit_expr_out(callee, used_as);
+        if was_name && out.is_defined_as_property_access {
+            *kind = E::CallKind::AsPrinted;
         }
+        // Unlike in esbuild, this is "import_ns.fn()": CommonJS packages read "this" in their exports
+        if was_name && self.options.bundle && matches!(callee.data, Data::EImportIdentifier(_)) {
+            *kind = E::CallKind::AsPrinted;
+        }
+        // tsc calls a member of a namespace on the namespace
+        if TYPESCRIPT && was_name {
+            let is_member = match callee.data {
+                Data::EImportIdentifier(id) => {
+                    let symbol = &self.symbols[id.ref_.inner_index() as usize];
+                    symbol.kind != js_ast::symbol::Kind::Import && symbol.namespace_alias.is_some()
+                }
+                _ => kind.drops_this_of(callee),
+            };
+            if is_member {
+                *kind = E::CallKind::AsPrinted;
+            }
+        }
+        out
     }
 
     fn e_binary(p: &mut Self, e: &mut Expr) {
         let expr = *e;
         use crate::visit::visit_binary::BinaryExpressionVisitor;
         let e_ = expr.data.e_binary().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
 
         // The handling of binary expressions is convoluted because we're using
         // iteration on the heap instead of recursion on the call stack to avoid
@@ -910,7 +659,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *e = current;
     }
 
-    fn e_index(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_index(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_index().expect("infallible: variant checked");
 
@@ -930,24 +679,41 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
 
                     *e = dot;
-                    p.visit_expr_as(e, used_as);
-                    return;
+                    return Self::e_dot(p, e, used_as);
                 }
             }
         }
 
-        p.visit_expr_as(
+        // Substitute user-specified defines
+        let name = (e_.index.data.e_string()).map(|name| name.string(p.arena));
+        let mut is_dropped = false;
+        if let Some(define) = name.and_then(|name| p.find_dot_define(expr, name, used_as)) {
+            let DefineData { expr: value, flags } = &define.data;
+            if let Some(value) = value
+                && p.substitute_define(e, &define.parts, value, *flags, used_as)
+            {
+                return ExprOut::default();
+            }
+            is_dropped = flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
+        }
+
+        let mut out = p.visit_expr_out(
             &mut e_.target,
             match used_as {
                 UsedAs::DeleteTarget => UsedAs::Value,
                 _ => UsedAs::Object,
             },
         );
-
+        if out.call_must_be_replaced_with_undefined && matches!(name, Some(b"bind")) {
+            out = p.bind_dropped_function(&mut e_.target, used_as);
+        }
+        out.call_must_be_replaced_with_undefined |= is_dropped;
+        let link = &mut *e_;
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
-                let result = p.find_symbol(e_.index.loc, name).expect("unreachable");
+                let result = p.find_symbol(e_.index.loc, name);
                 private.ref_ = result.r#ref;
 
                 // Unlike regular identifiers, there are no unbound private identifiers
@@ -966,7 +732,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             BStr::new(name)
                         ),
                     );
-                } else {
+                } else if p.warns_about_weird_code() {
                     if used_as.is_assigned()
                         && (kind == js_ast::symbol::Kind::PrivateMethod
                             || kind == js_ast::symbol::Kind::PrivateStaticMethod)
@@ -1038,10 +804,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             && !p.options.features.is_library
                             && s.is_identifier(p.arena)
                         {
+                            let is_import_property_use = e_.optional_chain.is_none()
+                                && p.record_import_property_use(
+                                    &e_.target,
+                                    s.data.slice(),
+                                    used_as,
+                                );
                             let dot = p.new_expr(
                                 E::Dot {
                                     name: s.data,
                                     name_loc: unwrapped.loc,
+                                    is_import_property_use,
                                     target: e_.target,
                                     optional_chain: e_.optional_chain,
                                     ..Default::default()
@@ -1051,7 +824,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // don't call visit_expr on `dot` because we've already visited `target` above!
                             *e = dot;
-                            return;
+                            if e_.optional_chain.is_some() && p.should_mangle() {
+                                *e = p.fold_optional_chain(e_.target).unwrap_or(dot);
+                            }
+                            return out;
                         }
 
                         // Handle property rewrites to ensure things
@@ -1065,9 +841,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 s.data.slice(),
                                 unwrapped.loc,
                                 used_as,
+                                &mut out,
                             ) {
                                 *e = rewrite;
-                                return;
+                                if let Data::EImportIdentifier(id) = &mut e.data {
+                                    id.set_prefer_quoted_key(!p.options.features.minify_syntax);
+                                }
+                                return out;
                             }
                             e_.is_import_property_use =
                                 p.record_import_property_use(&e_.target, s.data.slice(), used_as);
@@ -1077,11 +857,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        if p.should_mangle() {
+            p.mangle_index(&mut e_);
+            if e_.optional_chain.is_some()
+                && let Some(folded) = p.fold_optional_chain(e_.target)
+            {
+                *e = folded;
+                return out;
+            }
+        }
+
         let target = e_.target.unwrap_inlined();
         let index = e_.index.unwrap_inlined();
 
-        // `[x][0] = v` writes into the temporary, not `x`.
-        if p.options.features.minify_syntax && !used_as.is_assigned() {
+        // `[x][0] = v`, `delete [x][0]` and `[x][0]()` use the temporary.
+        if p.options.features.minify_syntax
+            && !used_as.is_assigned_or_deleted()
+            && !used_as.is_callee()
+        {
             if let Some(number) = index.data.as_e_number() {
                 if number.value() >= 0.0
                     && number.value() < (usize::MAX as f64)
@@ -1105,7 +898,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     },
                                     expr.loc,
                                 );
-                                return;
+                                return out;
                             }
                         }
                     } else if let Some(array) = target.data.as_e_array() {
@@ -1115,6 +908,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let inlined = if array.items.len_u32() == 1 && int == 0 {
                             Some(*array.items.at(0))
                         } else if int < array.items.len_u32() as usize
+                            && !array
+                                .items
+                                .iter()
+                                .any(|item| matches!(item.data, Data::ESpread(_)))
                             && p.expr_can_be_removed_if_unused(&target)
                         {
                             Some(*array.items.at(int))
@@ -1122,22 +919,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             None
                         };
                         if let Some(inlined) = inlined {
+                            // "[null]?.[0].a" throws, and would look like a chain that was cut short
+                            if e_.optional_chain.is_some()
+                                && (inlined.is_missing()
+                                    || SideEffects::to_null_or_undefined(p, &inlined.data)
+                                        .is_some_and(|known| known.value))
+                            {
+                                return out;
+                            }
                             // ['a', , 'c'][1] -> undefined
                             if matches!(inlined.data, Data::EMissing(..)) {
                                 *e = p.new_expr(E::Undefined {}, inlined.loc);
-                                return;
+                                return out;
                             }
                             if inlined.can_be_inlined_from_property_access() {
-                                // "[obj.m][0]()" => "(0, obj.m)()"
-                                *e = if used_as == UsedAs::CallTarget
-                                    && inlined.has_value_for_this_in_call()
-                                {
-                                    p.new_expr(E::Number::new(0.0), expr.loc)
-                                        .join_with_comma(inlined)
-                                } else {
-                                    inlined
-                                };
-                                return;
+                                *e = inlined;
+                                return out;
                             }
                         }
                     }
@@ -1151,16 +948,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // errors.
         if p.options.bundle
             && used_as.is_assigned_or_deleted()
-            && matches!(e_.target.data.tag(), Tag::EIdentifier)
-            && p.symbols[e_
-                .target
-                .data
-                .e_identifier()
-                .expect("infallible: variant checked")
-                .ref_
-                .inner_index() as usize]
-                .kind
-                == js_ast::symbol::Kind::Import
+            && let Data::EIdentifier(id) = &e_.target.data
+            && p.symbols[id.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
             let r = js_lexer::range_of_identifier(p.source, e_.target.loc);
             p.log().add_range_error_fmt(
@@ -1168,16 +957,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 r,
                 format_args!(
                     "Cannot assign to property on import \"{}\"",
-                    BStr::new(
-                        p.symbols[e_
-                            .target
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                            .inner_index() as usize]
-                            .original_name,
-                    )
+                    BStr::new(p.symbols[id.ref_.inner_index() as usize].original_name)
                 ),
             );
         }
@@ -1185,6 +965,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `e_` is `StoreRef<E::Index>` — mutations above wrote through
         // DerefMut into the same arena slot `expr.data` already points at,
         // so `*e` is already up to date.
+        out
     }
 
     fn e_unary(p: &mut Self, e: &mut Expr) {
@@ -1194,6 +975,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Op::UnTypeof => {
                 let id_before = matches!(e_.value.data, Data::EIdentifier(..));
                 p.visit_expr(&mut e_.value);
+                p.fold_commonjs_check_in_esm(&mut e_.value);
                 let id_after = matches!(e_.value.data, Data::EIdentifier(..));
                 p.ignore_namespace_local_test_use(&e_.value);
 
@@ -1242,14 +1024,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
             Op::UnDelete => {
-                if matches!(e_.value.data, js_ast::ExprData::EIdentifier(_)) {
-                    p.mark_feature_under_kept_directive(
+                let was_identifier = matches!(e_.value.data, Data::EIdentifier(_));
+                p.visit_expr_as(&mut e_.value, UsedAs::DeleteTarget);
+
+                // A member of a namespace has become a property access
+                if was_identifier && !matches!(e_.value.data, Data::EDot(_)) {
+                    p.mark_feature_if_still_strict(
                         StrictModeFeature::DeleteBareName,
                         js_lexer::range_of_identifier(p.source, e_.value.loc),
                         b"",
                     );
                 }
-                p.visit_expr_as(&mut e_.value, UsedAs::DeleteTarget);
             }
             _ => {
                 let value_used_as = Op::unary_assign_target(e_.op).into();
@@ -1264,7 +1049,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if let Some(side_effects) = SideEffects::to_boolean(p, &e_.value.data) {
-                            if side_effects.side_effects == SideEffects::NoSideEffects
+                            if !side_effects.could_have_side_effects
                                 || p.expr_can_be_removed_if_unused(&e_.value)
                             {
                                 *e = p.new_expr(
@@ -1278,7 +1063,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if p.options.features.minify_syntax {
-                            if let Some(exp) = Expr::maybe_simplify_not(&e_.value, p.arena) {
+                            if let Some(exp) = e_.value.maybe_simplify_not() {
                                 *e = exp;
                                 return;
                             }
@@ -1293,7 +1078,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if p.should_fold_typescript_constant_expressions {
                             if let Some(value) = SideEffects::to_number(&e_.value.data) {
                                 *e = p.new_expr(
-                                    E::Number::new(f64::from(!float_to_int32(value))),
+                                    E::Number::new(f64::from(!js_ast::known_value::to_int32(
+                                        value,
+                                    ))),
                                     expr.loc,
                                 );
                                 return;
@@ -1356,46 +1143,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
     }
-    fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_dot().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
 
-        // `p.define: &'a Define` is `Copy`; hoist so the `dots.get` borrow is
-        // tied to `'a`, not `&*p`, and `&mut self` helpers below can be called
-        // while iterating without laundering.
-        let defines = p.define;
-        if let Some(parts) = defines.dots_for(e_.name.slice()) {
-            for define in parts.as_slice() {
-                if p.is_dot_define_match(expr, &define.parts) {
-                    if !used_as.is_assigned() {
-                        // Substitute user-specified defines
-                        if !define.data.valueless() {
-                            *e = p.value_for_define(expr.loc, used_as, &define.data);
-                            return;
-                        }
-
-                        if define.data.method_call_must_be_replaced_with_undefined()
-                            && used_as.leads_to_call()
-                        {
-                            p.method_call_must_be_replaced_with_undefined = true;
-                        }
-                    }
-
-                    // Copy the side effect flags over in case this expression is unused
-                    if define.data.can_be_removed_if_unused() {
-                        e_.can_be_removed_if_unused = true;
-                    }
-
-                    if define.data.call_can_be_unwrapped_if_unused() != E::CallUnwrap::Never
-                        && !p.options.ignore_dce_annotations
-                    {
-                        e_.call_can_be_unwrapped_if_unused =
-                            define.data.call_can_be_unwrapped_if_unused();
-                    }
-
-                    break;
-                }
+        // Check both user-specified defines and known globals
+        let mut is_dropped = false;
+        if let Some(define) = p.find_dot_define(expr, &e_.name, used_as) {
+            let DefineData { expr: value, flags } = &define.data;
+            if let Some(value) = value
+                && p.substitute_define(e, &define.parts, value, *flags, used_as)
+            {
+                return ExprOut::default();
             }
+
+            // Copy the side effect flags over in case this expression is unused
+            e_.can_be_removed_if_unused |= flags.contains(DefineFlags::CAN_BE_REMOVED_IF_UNUSED);
+            if flags.contains(DefineFlags::CALL_CAN_BE_UNWRAPPED_IF_TO_STRING_SAFE)
+                && e_.optional_chain.is_none()
+                && !p.options.ignore_dce_annotations
+            {
+                e_.call_can_be_unwrapped_if_unused = E::CallUnwrap::IfUnusedAndToStringSafe;
+            }
+            is_dropped = flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
         }
 
         // Track ".then().catch()" chains
@@ -1423,14 +1194,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        p.visit_expr_as(
+        let mut out = p.visit_expr_out(
             &mut e_.target,
             match used_as {
                 UsedAs::DeleteTarget => UsedAs::Value,
-                _ if used_as.leads_to_call() => UsedAs::ObjectOfCallTarget,
                 _ => UsedAs::Object,
             },
         );
+        if out.call_must_be_replaced_with_undefined && e_.name == b"bind" {
+            out = p.bind_dropped_function(&mut e_.target, used_as);
+        }
+        out.call_must_be_replaced_with_undefined |= is_dropped;
+        let link = &mut *e_;
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -1440,7 +1216,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 data: Data::ERequireResolveCallTarget,
                 loc: expr.loc,
             };
-            return;
+            return out;
         }
 
         // `ns?.foo` on an import()/require() namespace local reads `foo`.
@@ -1456,8 +1232,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: e_.name_loc,
                         ref_: js_ast::Ref::NONE,
                     },
-                )
-                .expect("oom");
+                );
                 p.note_tracked_namespace_use(id.ref_);
             }
         }
@@ -1469,9 +1244,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 e_.name.slice(),
                 e_.name_loc,
                 used_as,
+                &mut out,
             ) {
                 *e = _expr;
-                return;
+                return out;
             }
             e_.is_import_property_use =
                 p.record_import_property_use(&e_.target, e_.name.slice(), used_as);
@@ -1479,25 +1255,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if Self::ALLOW_MACROS {
                 if !p.options.features.is_macro_runtime {
                     if p.macro_call_count > 0
-                        && matches!(e_.target.data, Data::EObject(..))
-                        && e_
-                            .target
-                            .data
-                            .e_object()
-                            .expect("infallible: variant checked")
-                            .was_originally_macro
+                        && let Data::EObject(object) = e_.target.data
+                        && object.was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
                             *e = obj;
-                            return;
+                            return out;
                         }
                     }
                 }
             }
+        } else if p.should_mangle()
+            && let Some(folded) = p.fold_optional_chain(e_.target)
+        {
+            *e = folded;
         }
+        out
     }
 
-    fn e_if(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_if(p: &mut Self, e: &mut Expr) {
         let mut e_ = e.data.e_if().expect("infallible: variant checked");
 
         let prev_in_branch = p.in_branch_condition;
@@ -1511,6 +1287,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(side_effects) = SideEffects::to_boolean(p, &e_.test.data) else {
             p.visit_expr(&mut e_.yes);
             p.visit_expr(&mut e_.no);
+            if p.should_mangle() {
+                let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
+                if !mangled.can_be_const_value() || p.may_uncover_constants() {
+                    *e = mangled;
+                }
+            }
             return;
         };
 
@@ -1523,19 +1305,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(&mut e_.no);
             p.is_control_flow_dead = old;
 
-            if side_effects.side_effects == SideEffects::CouldHaveSideEffects {
+            if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
                     .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
-                    .join_with_comma(e_.yes);
-                return;
-            }
-
-            // "(1 ? fn : 2)()" => "fn()"
-            // "(1 ? this.fn : 2)" => "this.fn"
-            // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.yes.has_value_for_this_in_call() {
-                *e = p
-                    .new_expr(E::Number::new(0.0), e_.test.loc)
                     .join_with_comma(e_.yes);
                 return;
             }
@@ -1550,22 +1322,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(&mut e_.no);
 
             // "(a, false) ? b : c" => "a, c"
-            if side_effects.side_effects == SideEffects::CouldHaveSideEffects {
+            if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
                     .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
                     .join_with_comma(e_.no);
                 return;
             }
 
-            // "(1 ? fn : 2)()" => "fn()"
-            // "(1 ? this.fn : 2)" => "this.fn"
-            // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.no.has_value_for_this_in_call() {
-                *e = p
-                    .new_expr(E::Number::new(0.0), e_.test.loc)
-                    .join_with_comma(e_.no);
-                return;
-            }
             *e = e_.no;
         }
     }
@@ -1577,63 +1340,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.maybe_comma_spread_error(e_.comma_after_spread);
         }
         let items = e_.items.slice_mut();
-        let mut spread_item_count: usize = 0;
+        let mut has_spread_to_inline = false;
         for item in items {
             match &mut item.data {
                 Data::EMissing(..) => {}
                 Data::ESpread(spread) => {
                     p.visit_expr_as(&mut spread.value, used_as.of_item());
-
-                    spread_item_count += if let Data::EArray(arr) = &spread.value.data {
-                        arr.items.len_u32() as usize
-                    } else {
-                        0
-                    };
+                    has_spread_to_inline |= matches!(spread.value.data, Data::EArray(array) if !array.items.is_empty() || p.should_mangle());
                 }
                 Data::EBinary(e2) => {
                     if used_as.is_assigned() && e2.op == Op::BinAssign {
-                        let was_anonymous_named_expr = e2.right.is_anonymous_named();
-                        // Propagate name for anonymous decorated class expressions
-                        if was_anonymous_named_expr
-                            && matches!(e2.right.data, Data::EClass(..))
-                            && e2
-                                .right
-                                .data
-                                .e_class()
-                                .expect("infallible: variant checked")
-                                .should_lower_standard_decorators
-                            && matches!(e2.left.data.tag(), Tag::EIdentifier)
-                        {
-                            p.decorator_class_name = Some(
-                                p.load_name_from_ref(
-                                    e2.left
-                                        .data
-                                        .e_identifier()
-                                        .expect("infallible: variant checked")
-                                        .ref_,
-                                ),
-                            );
-                        }
+                        let written_target = e2.left;
                         p.visit_expr_as(&mut e2.left, UsedAs::AssignTarget);
-                        p.visit_expr(&mut e2.right);
-                        p.decorator_class_name = None;
-
-                        if matches!(e2.left.data.tag(), Tag::EIdentifier) {
-                            let name = p.symbols[e2
-                                .left
-                                .data
-                                .e_identifier()
-                                .expect("infallible: variant checked")
-                                .ref_
-                                .inner_index()
-                                as usize]
-                                .original_name;
-                            e2.right = p.maybe_keep_expr_symbol_name(
-                                e2.right,
-                                name,
-                                was_anonymous_named_expr,
-                            );
-                        }
+                        p.visit_value_of_target(&written_target, &mut e2.right);
                     } else {
                         p.visit_expr_as(item, used_as.of_item());
                     }
@@ -1645,8 +1364,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
-        if p.options.features.minify_syntax && spread_item_count > 0 && !used_as.is_assigned() {
-            if let Ok(items) = e_.inline_spread_of_array_literals(p.arena, spread_item_count) {
+        if p.options.features.minify_syntax && has_spread_to_inline && !used_as.is_assigned() {
+            if let Some(items) = simplify::inline_spreads_of_array_literals(&e_.items) {
                 e_.items = items;
             }
         }
@@ -1675,12 +1394,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && !property.flags.contains(Flags::Property::WasShorthand)
                     && !property.flags.contains(Flags::Property::IsMethod)
                     && !used_as.is_assigned()
-                    && key.data.is_string_value()
-                    && key
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .eql_comptime(b"__proto__")
+                    && let Data::EString(key_str) = key.data
+                    && key_str.eql_comptime(b"__proto__")
                 {
                     if has_proto {
                         let r = js_lexer::range_of_identifier(p.source, key.loc);
@@ -1697,10 +1412,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             // Extract the initializer for expressions like "({ a: b = c } = d)"
-            if used_as.is_assigned() && property.initializer.is_none() && property.value.is_some() {
-                if let Data::EBinary(bin) =
-                    &property.value.expect("infallible: prop has value").data
-                {
+            if used_as.is_assigned()
+                && property.initializer.is_none()
+                && let Some(value) = property.value
+            {
+                if let Data::EBinary(bin) = &value.data {
                     if bin.op == Op::BinAssign {
                         property.initializer = Some(bin.right);
                         property.value = Some(bin.left);
@@ -1709,84 +1425,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if let Some(value) = &mut property.value {
-                // Propagate name from property key for decorated anonymous class expressions
-                // e.g., { Foo: @dec class {} } should give the class .name = "Foo"
-                if !used_as.is_assigned()
-                    && matches!(value.data, Data::EClass(..))
-                    && value
-                        .data
-                        .e_class()
-                        .unwrap()
-                        .should_lower_standard_decorators
-                    && value
-                        .data
-                        .e_class()
-                        .expect("infallible: variant checked")
-                        .class_name
-                        .is_none()
-                    && let Some(key) = property.key
-                    && matches!(key.data, Data::EString(..))
-                {
-                    let key_str = key.data.e_string().expect("infallible: variant checked");
-                    // While E.rs has duplicate impls (E0034), reach the bytes directly
-                    // — class-name keys are parser-produced (UTF-8, no rope).
-                    p.decorator_class_name = if !key_str.is_utf16() {
-                        Some(key_str.data.slice())
-                    } else {
-                        None
-                    };
-                }
+                let written = *value;
+                p.propagate_name_of_key(property.key, value);
                 p.visit_expr_as(value, used_as.of_item());
-                p.decorator_class_name = None;
+                if property.kind == G::PropertyKind::Normal {
+                    p.keep_unnamed(written, value);
+                }
             }
 
-            if property.initializer.is_some() {
-                let was_anonymous_named_expr = property.initializer.unwrap().is_anonymous_named();
-                if was_anonymous_named_expr
-                    && matches!(property.initializer.unwrap().data, Data::EClass(..))
-                    && property
-                        .initializer
-                        .unwrap()
-                        .data
-                        .e_class()
-                        .unwrap()
-                        .should_lower_standard_decorators
-                {
-                    if let Some(val) = property.value {
-                        if matches!(val.data.tag(), Tag::EIdentifier) {
-                            p.decorator_class_name = Some(
-                                p.load_name_from_ref(
-                                    val.data
-                                        .e_identifier()
-                                        .expect("infallible: variant checked")
-                                        .ref_,
-                                ),
-                            );
-                        }
-                    }
-                }
-                p.visit_expr(property.initializer.as_mut().unwrap());
-                p.decorator_class_name = None;
-
-                if let Some(val) = property.value {
-                    if matches!(val.data.tag(), Tag::EIdentifier) {
-                        let name = p.symbols[val
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                            .inner_index() as usize]
-                            .original_name;
-                        property.initializer = Some(p.maybe_keep_expr_symbol_name(
-                            property.initializer.expect("unreachable"),
-                            name,
-                            was_anonymous_named_expr,
-                        ));
-                    }
+            if let Some(initializer) = &mut property.initializer {
+                match &property.value {
+                    Some(target) => p.visit_value_of_target(target, initializer),
+                    None => p.visit_expr(initializer),
                 }
             }
         }
-        let _ = has_spread;
+
+        if p.should_mangle() {
+            p.mangle_object(&mut e_, has_spread && !used_as.is_assigned());
+        }
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_import(p: &mut Self, e: &mut Expr) {
@@ -1803,18 +1460,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let prev_should_fold_typescript_constant_expressions = true;
         p.should_fold_typescript_constant_expressions = true;
 
-        p.visit_expr(&mut e_.expr);
+        p.visit_specifier(&mut e_.expr);
         p.visit_expr(&mut e_.options);
-
-        // Already transposed (this is a re-visit, e.g. after the minifier
-        // substituted the expression into a later use): the import record and
-        // its namespace tracking stand; transposing again would mint a second
-        // record for the same call.
-        if e_.import_record_index != u32::MAX {
-            p.should_fold_typescript_constant_expressions =
-                prev_should_fold_typescript_constant_expressions;
-            return;
-        }
 
         // Import transposition is able to duplicate the options structure, so
         // only perform it if the expression is side effect free.
@@ -1837,8 +1484,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let state = TransposeState {
                 consumer,
                 import_options: e_.options,
+                import_phase: e_.phase_without_record().unwrap_or_default(),
                 loc: e.loc,
-                import_loader: e_.import_record_loader(),
+                ..Default::default()
             };
 
             p.should_fold_typescript_constant_expressions =
@@ -1848,15 +1496,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return;
         }
+        // The call is not transposed, so it stays without an import record.
+        p.reject_phase_import_without_record_in_dev_server(
+            e_.phase_without_record().unwrap_or_default(),
+            e.loc,
+        );
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
     }
+
+    /// Minifying must not change what gets bundled: "(a, b) ? 'x' : 'y'" is two paths, and "String('x')" is none.
+    #[inline(never)]
+    fn visit_specifier(&mut self, specifier: &mut Expr) {
+        let restructure = core::mem::take(&mut self.options.features.minify_restructure);
+        self.visit_expr(specifier);
+        self.options.features.minify_restructure = restructure;
+    }
+
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
         let expr = *e;
         let mut e_ = expr.data.e_call().expect("infallible: variant checked");
+        js_ast::prefetch_after(&raw const *e_);
+        js_ast::prefetch_after(e_.args.as_ptr());
         let import_meta_glob = (p.has_import_meta && p.is_import_meta_glob_call(&e_))
             .then(|| p.read_import_meta_glob_call(&e_, expr.loc));
-        p.called_binary = e_.target.data.e_binary();
 
         p.then_catch_chain = ThenCatchChain {
             next_target: e_.target.data,
@@ -1872,7 +1535,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
-        p.visit_callee(&mut e_.target, UsedAs::CallTarget);
+        let call = &mut *e_;
+        let target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
+        end_substituted_optional_chain(&mut call.optional_chain, &call.target);
 
         // Copy the call side effect flag over if this is a known target
         // copy the small inline payloads out first so the `match &e_.target.data`
@@ -1922,6 +1587,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // TODO: Log a build note for this like esbuild does
                 }
             }
+            // Automatically mark immediately-invoked function expressions for eager compilation
+            Data::EFunction(mut function) => {
+                function.func.flags.insert(Flags::Function::IsParenthesized);
+            }
             Data::EDot(dot) => {
                 if dot.call_can_be_unwrapped_if_unused != E::CallUnwrap::Never
                     && e_.can_be_unwrapped_if_unused == E::CallUnwrap::Never
@@ -1929,6 +1598,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     e_.can_be_unwrapped_if_unused = dot.call_can_be_unwrapped_if_unused;
                 }
             }
+            Data::ESuper(_) => p.maybe_shim_super_ctor_call(&mut e_.target),
             _ => {}
         }
 
@@ -2065,7 +1735,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => None,
             };
 
-            possible_macro_ref.is_some() && p.macro_.refs.contains_key(&possible_macro_ref.unwrap())
+            possible_macro_ref.is_some_and(|ref_| p.macro_.refs.contains_key(&ref_))
         } else {
             false
         };
@@ -2095,9 +1765,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // When a value is targeted by `--drop`, it will be removed.
             // The HMR APIs in `import.meta.hot` are implicitly dropped when HMR is disabled.
             let mut method_call_should_be_replaced_with_undefined =
-                p.method_call_must_be_replaced_with_undefined;
+                target_out.call_must_be_replaced_with_undefined;
             if method_call_should_be_replaced_with_undefined {
-                p.method_call_must_be_replaced_with_undefined = false;
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses
                     Data::EIndex(..) | Data::EDot(..) | Data::EIdentifier(..) => {
@@ -2113,10 +1782,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            let visited_args = usize::from(
-                p.options.features.test_role.injects_globals()
-                    && p.visit_import_in_mock_path(&mut e_),
-            );
+            let visited_args = if matches!(
+                e_.target.data,
+                Data::ERequireCallTarget | Data::ERequireResolveCallTarget
+            ) && let [specifier] = e_.args.slice_mut()
+            {
+                p.visit_specifier(specifier);
+                1
+            } else {
+                usize::from(
+                    p.options.features.test_role.injects_globals()
+                        && p.visit_import_in_mock_path(&mut e_),
+                )
+            };
             let mut arg_used_as = if p.has_import_meta && is_object_keys_call(&p.symbols, &e_) {
                 UsedAs::ObjectKeysArgument
             } else {
@@ -2126,11 +1804,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
                 p.react_compiler_in_react_hoc = true;
             }
-            for arg in &mut e_.args.slice_mut()[visited_args..] {
-                p.visit_expr_as(arg, arg_used_as);
-                arg_used_as = UsedAs::Value;
-                p.react_compiler_candidate_name = None;
-                p.react_compiler_in_react_hoc = false;
+            if is_macro_ref && !p.assigned_macro_results.is_empty() {
+                p.visit_macro_args(e_.args.slice_mut());
+            } else {
+                for arg in &mut e_.args.slice_mut()[visited_args..] {
+                    p.visit_expr_as(arg, arg_used_as);
+                    arg_used_as = UsedAs::Value;
+                    p.react_compiler_candidate_name = None;
+                    p.react_compiler_in_react_hoc = false;
+                }
             }
 
             // Restore saved state.
@@ -2146,6 +1828,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
                 return;
             }
+        }
+
+        if p.infers_pure_calls()
+            && e_.can_be_unwrapped_if_unused == E::CallUnwrap::Never
+            && !p.may_be_feature_test()
+            && p.is_known_pure_call(&e_)
+            && !p.returns_result_of_script(&e_)
+        {
+            e_.can_be_unwrapped_if_unused = E::CallUnwrap::IfUnused;
         }
 
         if let Some(arguments) = import_meta_glob {
@@ -2216,8 +1907,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()");
             }
 
             if p.options.features.allow_runtime {
@@ -2260,8 +1950,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()");
             }
 
             return;
@@ -2309,30 +1998,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return;
                 }
 
-                if p.options.features.no_macros {
-                    p.log()
-                        .add_error(Some(p.source), expr.loc, b"Macros are disabled");
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                if let Some(reason) = p.macro_denied_reason() {
-                    p.log().add_error(Some(p.source), expr.loc, reason);
-                    *e = p.new_expr(E::Undefined {}, expr.loc);
-                    return;
-                }
-
-                let name: &[u8] = macro_ref_data.name.unwrap_or_else(|| {
-                    e_.target
-                        .data
-                        .e_dot()
-                        .expect("infallible: variant checked")
-                        .name
-                        .slice()
-                });
                 let start_error_count = p.log().msgs.len();
-                p.macro_call_count += 1;
-                let Ok(macro_result) = p.call_macro(macro_ref_data.import_record_id, expr, name)
+                let Ok(macro_result) = p.call_macro(macro_ref_data, expr, e_.target, expr.loc)
                 else {
                     if p.log().msgs.len() == start_error_count {
                         p.log().add_error(
@@ -2380,7 +2047,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     break 'try_record_hook;
                 }
                 if p.options.features.react_fast_refresh {
-                    p.handle_react_refresh_hook_call(&mut *e_, original_name);
+                    p.handle_react_refresh_hook_call(e_, original_name);
                 } else if
                 // If we're here it means we're in server component.
                 // Error if the user is using the `useState` hook as it
@@ -2420,6 +2087,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        if p.should_mangle() {
+            if let Some(mangled) = p.mangle_call(expr.loc, &mut e_)
+                && !p.hides_from_bundler(mangled)
+            {
+                *e = mangled;
+            } else if p.inlines_after_linking() {
+                p.record_symbol_call_use(&e_);
+            }
+            return;
+        }
+
         // Implement constant folding for 'string'.charCodeAt(n)
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
@@ -2453,6 +2131,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(arg);
         }
 
+        // "new foo(1, ...[2, 3], 4)" => "new foo(1, 2, 3, 4)"
+        if p.should_mangle()
+            && let Some(args) = simplify::inline_spreads_of_array_literals(&e_.args)
+        {
+            e_.args = args;
+        }
+
         if p.options.features.minify_syntax {
             if let Some(minified) = js_ast::known_global::KnownGlobal::minify_global_constructor(
                 p.arena,
@@ -2481,7 +2166,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => None,
         };
 
-        if target_ref.is_none() || !target_ref.unwrap().eql(p.bundler_feature_flag_ref) {
+        if !target_ref.is_some_and(|ref_| ref_.eql(p.bundler_feature_flag_ref)) {
             return None;
         }
 
@@ -2503,19 +2188,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let arg = e_.args.slice()[0];
 
         // Validate: argument must be a string literal
-        if !matches!(arg.data, Data::EString(..)) {
+        let Data::EString(flag_string) = arg.data else {
             p.log().add_error(
                 Some(p.source),
                 arg.loc,
                 b"feature() argument must be a string literal",
             );
             return Some(p.new_expr(E::Boolean { value: false }, loc));
-        }
+        };
 
         // Check if the feature flag is enabled
         // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
-        let flag_string = arg.data.e_string().expect("infallible: variant checked");
         if flag_string.is_utf16() {
             p.log().add_error(
                 Some(p.source),
@@ -2551,9 +2235,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_arrow(p: &mut Self, e: &mut Expr) {
         let expr = *e;
         let mut e_ = expr.data.e_arrow().expect("infallible: variant checked");
-        if p.is_revisit_for_substitution {
-            return;
-        }
 
         // The struct is `Copy`, so save/restore is a plain copy.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_visit;
@@ -2562,13 +2243,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let entered = p.while_loading.enter_function(expr.loc);
 
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc);
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
             p.outer_scopes.len() == 1,
-            e_.has_react_hooks_suppression,
+            e_.flags.contains(Flags::Arrow::HasReactHooksSuppression),
             e_.args.slice(),
             e_.has_rest_arg,
             dupe,
@@ -2583,14 +2263,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_unique_formal_parameters: true,
             },
         );
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc);
 
-        // hook_ctx_storage is a raw NonNull so a stack local is fine; we manually
-        // restore `prev` on every exit path below.
-        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-        let prev_hook_ctx = p.react_refresh.hook_ctx_storage;
-        p.react_refresh.hook_ctx_storage = Some(core::ptr::NonNull::from(&mut react_hook_data));
+        let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
         // bumpalo Vec cannot adopt an existing slice, so this copies.
         // PERF: profile if it shows up on a hot path (react-refresh only).
@@ -2607,7 +2282,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if e_.has_rest_arg {
                 flags |= bun_ast::flags::Function::HasRestArg;
             }
-            if e_.has_react_hooks_suppression {
+            if e_.flags.contains(Flags::Arrow::HasReactHooksSuppression) {
                 flags |= bun_ast::flags::Function::HasReactHooksSuppression;
             }
             p.react_compiler_pending = Some(bun_react_compiler::PendingCompile {
@@ -2621,8 +2296,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
-            .expect("unreachable");
+        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts);
         p.react_compiler_pending = None;
         if let Some(result) = p.react_compiler_result.take() {
             e_.args = result.args;
@@ -2640,39 +2314,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.fn_or_arrow_data_visit = old_fn_or_arrow_data;
         p.while_loading.functions_around -= entered;
 
-        // Restore before any further `p.*` call so the stack-local pointer
-        // never escapes this frame.
-        p.react_refresh.hook_ctx_storage = prev_hook_ctx;
+        if let HookCalls::Seen(hook) = p.react_refresh.replace_hook_calls(prev_hook_calls)
+            && let Some(mut nearest_stmt_list) = p.nearest_stmt_list.take()
+        {
+            nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+            p.nearest_stmt_list = Some(nearest_stmt_list);
 
-        if let Some(hook) = react_hook_data.as_mut() {
-            'try_mark_hook: {
-                if p.nearest_stmt_list.is_none() {
-                    break 'try_mark_hook;
-                }
-                let decl = p.get_react_refresh_hook_signal_decl(hook.signature_cb);
-                p.nearest_stmt_list_mut().unwrap().push(decl);
+            p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook.signature_cb);
+            e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
 
-                p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook);
-                e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
-
-                *e = p.get_react_refresh_hook_signal_init(hook, expr);
-                return;
-            }
+            *e = p.get_react_refresh_hook_signal_init(&hook, expr);
+            return;
         }
 
         // Collapse a single-`return` body to a shorthand expression body when
-        // minifying syntax while bundling: `(a) => { return a; }` becomes
+        // minifying syntax: `(a) => { return a; }` becomes
         // `(a) => a`. The printer (see js_printer EArrow) emits the shorthand
         // when `prefer_expr` is set and the lone statement is a `return` with a
         // value. A bare `return;` (no value) keeps the block body.
-        //
-        // Gated on `bundle` like the `e_function` name-drop below: the runtime
-        // transpiler forces `minify_syntax` on for `target.is_bun()`
-        // (see bundler/options.rs), so without this guard the collapse would
-        // also run for `bun run`/`bun test` and change an arrow's
-        // `Function.prototype.toString()` output.
-        if p.options.features.minify_syntax
-            && p.options.bundle
+        if (p.should_mangle() || (p.options.features.minify_syntax && p.options.bundle))
             && stmts_list.len() == 1
             && matches!(
                 stmts_list[0].data,
@@ -2688,30 +2348,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_function(p: &mut Self, e: &mut Expr) {
         let expr = *e;
         let mut e_ = expr.data.e_function().expect("infallible: variant checked");
-        if p.is_revisit_for_substitution {
-            return;
-        }
 
-        let mut react_hook_data: Option<crate::parser::HookContext> = None;
-        let prev_hook_ctx = p.react_refresh.hook_ctx_storage;
         // A method cannot be wrapped in a call. Like react-refresh/babel, ignore its hook calls.
         let is_method = e_
             .func
             .flags
             .contains(Flags::Function::IsUniqueFormalParameters);
-        p.react_refresh.hook_ctx_storage = if is_method {
-            None
+        let prev_hook_calls = p.react_refresh.replace_hook_calls(if is_method {
+            HookCalls::Ignored
         } else {
-            Some(core::ptr::NonNull::from(&mut react_hook_data))
-        };
+            HookCalls::NoneSeen
+        });
 
         // For function *expressions* the .function_args scope is pushed at the
         // `function` keyword loc, not at open_parens_loc. (s_function correctly
         // uses open_parens_loc.)
         e_.func = p.visit_func(core::mem::take(&mut e_.func), expr.loc, Form::Expression);
 
-        // Restore now so the stack-local pointer never escapes this frame.
-        p.react_refresh.hook_ctx_storage = prev_hook_ctx;
+        let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
 
         // Remove unused function names when minifying (only when bundling is enabled)
         // unless --keep-names is specified
@@ -2719,78 +2373,36 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.func.name.is_some()
-            && !e_.func.name.unwrap().ref_.is_empty()
-            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.func.name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
+            p.unused_expression_names.insert(e_.as_ptr().addr(), name);
             e_.func.name = None;
         }
 
-        let mut final_expr = expr;
-        let mut replaced = false;
-
-        if let Some(hook) = react_hook_data.as_mut() {
-            'try_mark_hook: {
-                if p.nearest_stmt_list.is_none() {
-                    break 'try_mark_hook;
-                }
-                let decl = p.get_react_refresh_hook_signal_decl(hook.signature_cb);
-                p.nearest_stmt_list_mut().unwrap().push(decl);
-                final_expr = p.get_react_refresh_hook_signal_init(hook, expr);
-                replaced = true;
-            }
-        }
-
-        if let Some(name) = e_.func.name {
-            final_expr = p.keep_expr_symbol_name(
-                final_expr,
-                p.symbols[name.ref_.inner_index() as usize].original_name,
-            );
-            replaced = true;
-        }
-
-        // Only write back through &mut when one of the wrapping branches fired; on the
-        // common fall-through `final_expr` is the entry snapshot and the 24B store is dead.
-        if replaced {
-            *e = final_expr;
+        if let HookCalls::Seen(hook) = hook_calls
+            && let Some(mut nearest_stmt_list) = p.nearest_stmt_list.take()
+        {
+            nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+            p.nearest_stmt_list = Some(nearest_stmt_list);
+            *e = p.get_react_refresh_hook_signal_init(&hook, expr);
         }
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_class(p: &mut Self, e: &mut Expr) {
         let expr = *e;
         let mut e_ = expr.data.e_class().expect("infallible: variant checked");
-        if p.is_revisit_for_substitution {
-            return;
+
+        let name_to_keep = p.name_to_keep.take();
+        let is_decorated = e_.should_lower_standard_decorators;
+        if let Some(lowering) =
+            p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression, name_to_keep)
+        {
+            *e = lowering.finish_expr(p, expr);
         }
-
-        // Save name from assignment context before visiting (nested visits may overwrite it)
-        let decorator_name_from_context = p.decorator_class_name;
-        p.decorator_class_name = None;
-
-        let _ = p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression);
-
-        // Lower standard decorators for class expressions
-        if e_.should_lower_standard_decorators {
-            *e = p.lower_standard_decorators_expr(expr, &mut e_, decorator_name_from_context);
+        if is_decorated {
             return;
-        }
-
-        // Only `lower_class` removes decorated `declare` and `abstract` fields, and it only runs for
-        // class statements. Remove them here because the printer can't print them.
-        if TYPESCRIPT && e_.has_decorators {
-            let properties = e_.properties.slice_mut();
-            let mut end: usize = 0;
-            for i in 0..properties.len() {
-                if matches!(
-                    properties[i].kind,
-                    G::PropertyKind::Declare | G::PropertyKind::Abstract
-                ) {
-                    continue;
-                }
-                properties.swap(end, i);
-                end += 1;
-            }
-            e_.properties.truncate(end);
         }
 
         // Remove unused class names when minifying (only when bundling is enabled)
@@ -2799,10 +2411,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.class_name.is_some()
-            && !e_.class_name.unwrap().ref_.is_empty()
-            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.class_name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
+            p.unused_expression_names.insert(e_.as_ptr().addr(), name);
             e_.class_name = None;
         }
     }

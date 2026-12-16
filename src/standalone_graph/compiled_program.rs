@@ -816,7 +816,7 @@ fn add_ancestor_directories(dirs: &mut StringArrayHashMap<()>, path: &[u8]) {
     let mut rest = path;
     while let Some(separator) = strings::last_index_of_char(rest, b'/') {
         rest = &rest[..separator];
-        if rest.len() <= root_length || dirs.get_or_put(rest).is_ok_and(|dir| dir.found_existing) {
+        if rest.len() <= root_length || dirs.insert(rest, ()).is_some() {
             return;
         }
     }
@@ -876,7 +876,7 @@ fn record_removed_path(key: &[u8]) {
 
 fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let below = path.strip_prefix(ancestor);
-    below.is_some_and(|it| it.is_empty() || it[0] == b'/')
+    below.is_some_and(|it| matches!(it.first(), None | Some(b'/')))
 }
 
 /// A file that nobody asked the build to embed, which the program has written on the disk.
@@ -1019,12 +1019,12 @@ impl FoundOnDisk {
             return self.paths.contains(folder);
         }
         if !bun_sys::exists(folder) {
-            let _ = missing.put(folder, ());
+            missing.put(folder, ());
             return false;
         }
         let mut around = Some(folder);
         while let Some(folder) = around.filter(|it| !self.paths.contains(it)) {
-            let _ = self.paths.put(folder, ());
+            self.paths.put(folder, ());
             around = bun_paths::dirname(folder);
         }
         true
@@ -1129,7 +1129,11 @@ fn is_shared_library_name(name: &[u8]) -> bool {
 const ALIGNMENT_OF_PROGRAMS: usize = 64 * 1024;
 
 #[cfg(unix)]
-fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) -> Option<*mut u8> {
+fn load_graph_file_at_its_address(
+    descriptor: Fd,
+    offset: usize,
+    size: usize,
+) -> crate::Result<*mut u8> {
     let reserved = bun_sys::Mmap::new(
         size + ALIGNMENT_OF_PROGRAMS,
         libc::PROT_NONE,
@@ -1137,32 +1141,33 @@ fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) ->
         Fd::from_native(-1),
         0,
     );
-    let reserved: *mut u8 = reserved.ok()?.into_raw().as_ptr().cast();
+    let reserved: *mut u8 = reserved?.into_raw().as_ptr().cast();
     let address = reserved.map_addr(|it| it.next_multiple_of(ALIGNMENT_OF_PROGRAMS));
     let (access, flags) = (
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_PRIVATE | libc::MAP_FIXED,
     );
     // SAFETY: the pages of the `size` bytes at `address` lie in what was reserved, to which nothing else refers.
-    unsafe { bun_sys::mmap(address, size, access, flags, descriptor, offset as _) }.ok()
+    Ok(unsafe { bun_sys::mmap(address, size, access, flags, descriptor, offset as _) }?)
 }
 
 #[cfg(windows)]
-fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) -> Option<*mut u8> {
-    (offset == 0).then(|| load_graph_file(descriptor, size))?
-}
-
-#[cfg(windows)]
-fn load_graph_file(descriptor: Fd, size: usize) -> Option<*mut u8> {
+fn load_graph_file_at_its_address(
+    descriptor: Fd,
+    offset: usize,
+    size: usize,
+) -> crate::Result<*mut u8> {
     use std::alloc::{Allocator as _, Global, Layout};
 
     const ALLOCATION_ALIGNMENT: usize = 64 * 1024;
-    let layout = Layout::from_size_align(size, ALLOCATION_ALIGNMENT).ok()?;
-    let base: *mut u8 = Global.allocate_zeroed(layout).ok()?.as_ptr().cast();
+    let layout = Layout::from_size_align(size, ALLOCATION_ALIGNMENT).map_err(|_| CORRUPTED)?;
+    let base = (Global.allocate_zeroed(layout)).map_err(|_| bun_alloc::AllocError)?;
+    let base: *mut u8 = base.as_ptr().cast();
     // SAFETY: `size` initialized bytes that nothing else refers to. They are never freed.
     let bytes = unsafe { core::slice::from_raw_parts_mut(base, size) };
     let file = bun_sys::File::borrow(&descriptor);
-    (file.pread_all(bytes, 0).ok()? == size).then_some(base)
+    let count = file.pread_all(bytes, offset as u64)?;
+    (count == size).then_some(base).ok_or(CORRUPTED)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1312,13 +1317,13 @@ impl StandaloneModuleGraph {
         descriptor: Fd,
         offset: usize,
     ) -> crate::Result<Option<&'static StandaloneModuleGraph>> {
-        let size = bun_sys::get_file_size(descriptor).map_err(|_| CORRUPTED)?;
+        let size = bun_sys::get_file_size(descriptor)?;
         let size = usize::try_from(size).map_err(|_| CORRUPTED)?;
         let size = size.checked_sub(offset).ok_or(CORRUPTED)?;
         if size < PAYLOAD_HEADER_SIZE {
             return Err(CORRUPTED);
         }
-        let base = load_graph_file_at_its_address(descriptor, offset, size).ok_or(CORRUPTED)?;
+        let base = load_graph_file_at_its_address(descriptor, offset, size)?;
         // SAFETY: `size >= PAYLOAD_HEADER_SIZE` bytes are readable at `base`.
         let length = u64::from_le_bytes(unsafe { base.cast::<[u8; PAYLOAD_HEADER_SIZE]>().read() });
         if length > (size - PAYLOAD_HEADER_SIZE) as u64 {
@@ -1587,8 +1592,11 @@ impl StandaloneModuleGraph {
             .map(|(key, file)| (&key[..], file.contents()))
     }
 
-    /// A file that `--asset` or an import put into the executable of a compiled program as it is.
+    /// A file that `--asset` or an import put into the executable of a compiled program as it is, or the "copy" loader into any executable.
     pub fn is_asset_of_compiled_program(&self, name: &[u8], file: &File) -> bool {
+        if file.loader == bun_ast::Loader::Copy {
+            return true;
+        }
         let Some(program) = self.compiled_program.as_ref() else {
             return false;
         };
@@ -1988,10 +1996,26 @@ impl StandaloneModuleGraph {
     }
 
     /// `path.join(import.meta.dir, "../a")` is `/$bunfs/a`; `import.meta.dir + "/../a"` is `/$bunfs/root/../a`.
+    /// `/$bunfs/root/_.._/a` is the path that the program gets for an embedded addon above the root.
     pub(crate) fn key_of_file_above_root(&self, name: &[u8]) -> Option<Vec<u8>> {
         let program = self.compiled_program.as_ref()?;
-        let is_below_root = name.starts_with(BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes());
-        if is_below_root && is_normalized_posix_path(name) {
+        let root = BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes();
+        let below_root = name.strip_prefix(root);
+        if let Some(path) = below_root.filter(|it| it.starts_with(b"_.._/")) {
+            let folders = path.as_chunks::<5>().0.iter();
+            let levels = folders.take_while(|&it| it == b"_.._/").count();
+            let written = [root, &b"../".repeat(levels)[..], &path[5 * levels..]].concat();
+            let is_folder = |folder: &[u8]| {
+                Self::key_under_own_root(program, folder).is_some_and(|key| self.find_dir(&key))
+            };
+            let mut folders_left = split_at_parent_steps(&written).skip(levels);
+            let leaves_file = !cfg!(windows) && !folders_left.all(is_folder);
+            if requests_directory(name) || leaves_file {
+                return None;
+            }
+            return Self::key_under_own_root(program, &written);
+        }
+        if below_root.is_some() && is_normalized_posix_path(name) {
             return None;
         }
         if requests_directory(name) || self.traverses_non_directory(name) {
@@ -2180,9 +2204,9 @@ impl StandaloneModuleGraph {
             if folder.is_some_and(|it| found.find_folder(it, &mut missing))
                 && let Some(version) = FileVersion::read(&path)
             {
-                let _ = found.paths.put(&path, ());
+                found.paths.put(&path, ());
                 let path = path.into_boxed_slice();
-                let _ = found.files.put(key, FileFoundOnDisk { path, version });
+                found.files.put(key, FileFoundOnDisk { path, version });
             }
         }
         for entry_point in &program.entry_points {
@@ -2475,13 +2499,13 @@ impl StandaloneModuleGraph {
         match Self::find_listed_source(program, folder_in_graph, folder, key_in_graph) {
             ListedSource::Found(path) => {
                 let below = Box::from(&path[folder.len()..]);
-                let _ = self.sources_on_disk.lock().put(folder, Some(below));
+                self.sources_on_disk.lock().put(folder, Some(below));
                 true
             }
             ListedSource::Absent => {
                 let mut sources = self.sources_on_disk.lock();
                 if !sources.contains(folder) {
-                    let _ = sources.put(folder, None);
+                    sources.put(folder, None);
                 }
                 false
             }
@@ -2694,7 +2718,7 @@ pub(crate) mod tests {
     ) -> crate::Result<Written> {
         let mut builder = StringBuilder::default();
         builder.cap = prefix_length + capacity(input);
-        builder.allocate().unwrap();
+        builder.allocate();
         let _ = builder.append_count(&vec![0xAA; prefix_length]);
         let image = append_image(&mut builder, input, ImagePlace::InGraph)?;
         let paths = append_entry_point_paths(&mut builder, input);
@@ -3170,6 +3194,7 @@ pub(crate) mod tests {
                 output_files: &[
                     entry_point_file(b"main.js", Some(0)),
                     asset(b"../lib/data.txt", b"the text"),
+                    asset(b"../../top/a.node", b"an addon"),
                     asset(b"inner/below.txt", b"below the root"),
                     asset(b"../elsewhere/sub/note.txt", b"a note"),
                     asset(b"../other/elsewhere/more.txt", b"more"),
@@ -3186,6 +3211,10 @@ pub(crate) mod tests {
                 let shown = String::from_utf8_lossy(name);
                 assert_eq!(file.map(|file| file.name), Some(key), "{levels} {shown}");
             }
+            let found = graph.find_ref(b"/$bunfs/root/_.._/lib/data.txt");
+            assert_eq!(found.map(|file| file.name), Some(key), "{levels}");
+            let addon = graph.find_library(b"/$bunfs/root/_.._/_.._/top/a.node");
+            assert!(addon.is_some(), "{levels}");
             assert!(graph.find_ref(b"/$bunfs/root/lib/data.txt").is_none());
             assert!(graph.find_ref(b"/$bunfs/root/data.txt/sub").is_none());
             let note = graph.find_ref(b"/$bunfs/root/elsewhere/sub/note.txt");
@@ -3218,6 +3247,7 @@ pub(crate) mod tests {
                 b"/$bunfs/root/../lib/./data.txt",
                 b"/$bunfs/root/../lib//data.txt",
                 b"/$bunfs/root/../lib/../lib/data.txt",
+                b"/$bunfs/root/_.._/lib/../lib/data.txt",
             ] {
                 let file = graph.find_ref(untidy);
                 let shown = String::from_utf8_lossy(untidy);
@@ -3229,6 +3259,11 @@ pub(crate) mod tests {
                     .is_none()
             );
             assert!(graph.find_ref(b"/$bunfs/root/../lib/data.txt/").is_none());
+            let climbs = &b"/$bunfs/root/_.._/none/../lib/data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            let climbs = &b"/$bunfs/root/_.._/lib/data.txt/../data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            assert!(graph.find_ref(b"/$bunfs/root/_.._/lib/data.txt/").is_none());
             let folder = &key[..key.len() - b"/data.txt".len()];
             let listed = graph.readdir(folder, false).unwrap();
             assert_eq!(

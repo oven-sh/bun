@@ -273,7 +273,7 @@ pub(crate) mod visited {
     // `HashMap<JSValue, ()>` is a foreign type, so we cannot impl the foreign
     // `ObjectPoolType` trait on it directly (orphan rule). A `#[repr(transparent)]`
     // newtype with `Deref`/`DerefMut` keeps every call site (`.clear()`,
-    // `.get_or_put()`, `.remove()`, `mem::take`) unchanged.
+    // `.insert()`, `.remove()`, `mem::take`) unchanged.
     #[repr(transparent)]
     #[derive(Default)]
     pub(crate) struct Map(pub(crate) HashMap<JSValue, ()>);
@@ -1124,8 +1124,7 @@ impl<'a> Formatter<'a> {
                 self.map_node = ManuallyDrop::new(Some(node));
             }
 
-            let entry = self.map.get_or_put(value).expect("unreachable");
-            if entry.found_existing {
+            if self.map.insert(value, ()).is_some() {
                 writer.write_all(
                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><cyan>[Circular]<r>").as_bytes(),
                 );
@@ -2078,10 +2077,7 @@ impl<'a> Formatter<'a> {
                             if let Some(children) = children_prop {
                                 let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
@@ -2171,7 +2167,7 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");
@@ -3706,10 +3702,9 @@ impl Formatter<'_> {
         let start = out.len();
         if value.is_empty_or_undefined_or_null() {
             out.extend_from_slice(if value.is_null() { b"null" } else { b"undefined" });
-        } else if value.is_boolean() {
-            out.extend_from_slice(if value.to_boolean() { b"true" } else { b"false" });
-        } else if value.is_number() {
-            let number = value.as_number();
+        } else if let Some(boolean) = value.get_boolean() {
+            out.extend_from_slice(if boolean { b"true" } else { b"false" });
+        } else if let Some(number) = value.get_number() {
             if number == 0.0 && number.is_sign_negative() {
                 out.push(b'-');
             }
@@ -4007,7 +4002,7 @@ impl Formatter<'_> {
         let function = member(global, collection, method)?;
         let max_width = self.max_width;
         let rest = if has_size && self.snapshot_format == SnapshotFormat::Vitest {
-            Some(member(global, collection, "size")?).filter(|size| size.is_number()).map(|size| size.as_number() - f64::from(max_width))
+            member(global, collection, "size")?.get_number().map(|size| size - f64::from(max_width))
         } else {
             None
         };
@@ -4092,7 +4087,7 @@ impl Formatter<'_> {
         let calls = member(global, member(global, mock_function, "mock")?, "calls")?;
         let length = member(global, calls, "length")?;
         // Vitest: `length !== 0`. Jest: `length > 0`.
-        let has_calls = if is_vitest { !length.is_number() || length.as_number() != 0.0 } else { to_number(global, length)? > 0.0 };
+        let has_calls = if is_vitest { length.get_number() != Some(0.0) } else { to_number(global, length)? > 0.0 };
         if !has_calls {
             return Ok(());
         }

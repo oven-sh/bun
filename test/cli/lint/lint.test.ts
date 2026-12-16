@@ -10,6 +10,7 @@ import {
   isMusl,
   isWindows,
   normalizeBunSnapshot,
+  reservePids,
   runCommandMaxRSS,
   tempDir,
   withoutAsanQuarantine,
@@ -4677,6 +4678,112 @@ maybe(() => { return f; });
           "@typescript-eslint/no-unnecessary-type-assertion 2:16",
         ]);
       });
+
+      const assertionConfigs: [string, Record<string, string>][] = [
+        [
+          "a bunfig.toml",
+          { "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n"typescript/no-unnecessary-type-assertion" = "error"\n` },
+        ],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              categories: { correctness: "off" },
+              rules: { "no-var": "error", "typescript/no-unnecessary-type-assertion": "error" },
+            }),
+          },
+        ],
+      ];
+
+      // TypeScript 7 rejects it, as oxlint does. typescript-eslint's parser reads `(a + b as T) * c`.
+      test.each(assertionConfigs)("`a + b as T * c` is linted with %s", async (_, config) => {
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          ...config,
+          "a.ts": "declare let a: number, b: number;\nexport var x = a + b as number * 2;\n",
+        };
+        for (const [flag, expected] of [
+          ["--no-type-aware", ["2:8 no-var"]],
+          ["--type-aware", ["2:8 no-var", "2:16 no-unnecessary-type-assertion"]],
+        ] as const) {
+          const { stdout, exitCode } = await lint(texts, [flag, "-f", "unix", "a.ts"]);
+          const reports = stdout.matchAll(/a\.ts:(\d+:\d+): .*\b(no-var|no-unnecessary-type-assertion)\b/g);
+          expect(Array.from(reports, it => `${it[1]} ${it[2]}`)).toEqual([...expected]);
+          expect(exitCode).toBe(1);
+        }
+      });
+
+      // typescript-eslint's fix leaves out the parentheses.
+      test.each(assertionConfigs)(
+        "a fix that removes an assertion keeps what it grouped, with %s",
+        async (_, config) => {
+          const rows = [
+            ["a + b as number * 2", "(a + b) * 2"],
+            ["c || a + b as number * 2", "c || (a + b) * 2"],
+            ["a ** b as number ** 2", "(a ** b) ** 2"],
+            ["-a as number ** 2", "(-a) ** 2"],
+            ["a++ as number ** 2", "a++ ** 2"],
+            ["a - b as number - c", "a - b - c"],
+            ["a * b as number + c", "a * b + c"],
+            ["c + (a as number) * b", "c + (a) * b"],
+            ["(a + b) as number * c", "(a + b) * c"],
+            ["(a + b as number) * c", "(a + b) * c"],
+            ["<number>any as number ** 2", "(<number>any) ** 2"],
+            // With an .oxlintrc.json, the fixes are applied once, and one of the two is left.
+            ["a + b as number as number * c", ".oxlintrc.json" in config ? "(a + b as number) * c" : "(a + b) * c"],
+            [
+              "a + b as number /* d */ as number * c",
+              `${".oxlintrc.json" in config ? "(a + b as number)" : "(a + b)"} /* d */ * c`,
+            ],
+            ["a + b as unknown as number * c", "(a + b) * c"],
+            ["(a + b) as unknown as number * c", "(a + b) * c"],
+            ["-a as unknown as number ** 2", "(-a) ** 2"],
+            ["(a) as unknown as number * c", "a * c"],
+            ["c * <number>(a + b as unknown)", "c * (a + b)"],
+            ["-<number>(a + b as unknown)", "-(a + b)"],
+            ["-<number>(-a as unknown)", "-(-a)"],
+            ["<number>(a + b as unknown) * c", "(a + b) * c"],
+            ["(a + b) as unknown as number", "a + b"],
+            ["f((a + b) as unknown as number)", "f(a + b)"],
+            ["f((a, b) as unknown as number)", "f((a, b))"],
+            ["-<number>-a", "-(-a)"],
+            ["+<number>++o.p", "+(++o.p)"],
+            ["+<number>(++o.p as unknown)", "+(++o.p)"],
+            ["a+<number>(++o.p as unknown)", "a+(++o.p)"],
+            ["-<number>+a", "-+a"],
+            ["typeof<number>a", "typeof(a)"],
+            ["c % <number>(any as number ** b as unknown)", "c % (any as number ** b)"],
+            ["c + <number>(any as number ** b as unknown) * a", "c + (any as number ** b) * a"],
+            ["c || <number>(any as number ** b as unknown)", "c || any as number ** b"],
+            ["(a + b as number) as unknown as number /* d */ as number * c", "(a + b) /* d */ * c"],
+            ["<number><unknown>(a ^ any as number) | c", "(a ^ any as number) | c"],
+            ["n! as number * c", "n! * c"],
+          ];
+          const file = (expressions: string[]) =>
+            [
+              "let a = 1, b = 2, c = 3, any: any = 4;",
+              "declare const n: number | undefined;",
+              "const f = (x: number) => x, o = { p: 1 };",
+              ...expressions.map((it, at) => `export const x${at} = ${it};`),
+              "",
+            ].join("\n");
+          const statements = (first: string, second: string) =>
+            `const a = 1, b = 2, c = 3\nconst d = c\n${first}\n${second}\n`;
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(rows.map(it => it[0])),
+            // Without a `;`, the new parentheses would call `c`.
+            "b.ts": statements("a + b as number * d", "a + b as unknown as number * d"),
+          };
+          const names = ["a.ts", "b.ts"];
+          const result = await lint(texts, ["--type-aware", "--fix", ...names], { reads: names });
+          expect(result.files["a.ts"]).toBe(file(rows.map(it => it[1])));
+          expect(result.files["b.ts"]).toBe(statements(";(a + b) * d", ";(a + b) * d"));
+          expect(result.exitCode).toBe(".oxlintrc.json" in config ? 1 : 0);
+        },
+      );
 
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {
@@ -13851,6 +13958,7 @@ foo(b)
         const pid = Number(readFileSync(file, "utf8"));
         try {
           expect(isRunning(pid)).toBe(true);
+          reservePids(pid);
           proc.kill("SIGKILL");
           await proc.exited;
           expect(await until(() => !isRunning(pid))).toBe(true);

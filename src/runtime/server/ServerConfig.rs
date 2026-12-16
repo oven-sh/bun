@@ -493,15 +493,14 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
         let Some(route_name) = segment.strip_prefix(b":") else {
             continue;
         };
-        if !route_name.is_empty() && route_name[0].is_ascii_digit() {
+        if route_name.first().is_some_and(u8::is_ascii_digit) {
             return Err(global.throw_todo(
                 b"Route parameter names cannot start with a number.\n\n\
                   If you run into this, please file an issue and we will add support for it.",
             ));
         }
 
-        let entry = bun_core::handle_oom(duped_route_names.get_or_put(route_name));
-        if entry.found_existing {
+        if duped_route_names.fetch_put(route_name, ()).is_some() {
             return Err(global.throw_todo(
                 b"Support for duplicate route parameter names is not yet implemented.\n\n\
                   If you run into this, please file an issue and we will add support for it.",
@@ -577,7 +576,7 @@ impl ServerConfig {
             bundler_options,
         };
 
-        let o = &vm.transpiler.get().options.transform_options;
+        let o = vm.transpiler.transform_options();
 
         match o.serve_env_behavior {
             DotEnvBehavior::prefix => {
@@ -650,8 +649,7 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
-            {
+            development: if let Some(hmr) = vm.transpiler.transform_options().serve_hmr {
                 if !hmr {
                     DevelopmentOption::DevelopmentWithoutHmr
                 } else {
@@ -673,7 +671,7 @@ impl ServerConfig {
             args.development = DevelopmentOption::Production;
         }
 
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
+        if vm.transpiler.is_production() || process_env_is_production(global)? {
             args.development = DevelopmentOption::Production;
         }
 
@@ -689,14 +687,14 @@ impl ServerConfig {
                 }
             }
 
-            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+            if let Some(port) = vm.transpiler.transform_options().port {
                 break 'brk port;
             }
 
             3000
         };
 
-        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.transform_options().origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 
@@ -790,7 +788,7 @@ impl ServerConfig {
                     continue;
                 }
 
-                if path.is_empty() || path[0] != b'/' {
+                if path.first() != Some(&b'/') {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Invalid route {}. Path must start with '/'",
                         bun_fmt::quote(&path),
@@ -956,7 +954,7 @@ impl ServerConfig {
             {
                 if args.development.is_hmr_enabled() {
                     let mut bundler_options = crate::bake::SplitBundlerOptions::default();
-                    let bake_framework = vm.bake_framework.get().get();
+                    let bake_framework = vm.bake_framework.get();
                     let transpiler = &vm.transpiler;
                     let framework = match bake_framework {
                         Some(object) if bake_pages => {

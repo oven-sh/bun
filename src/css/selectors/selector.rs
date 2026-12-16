@@ -748,7 +748,7 @@ pub(crate) mod serialize {
                 continue;
             }
 
-            let has_leading_nesting = first && matches!(compound[0], Component::Nesting);
+            let has_leading_nesting = matches!(compound[0], Component::Nesting);
             let first_index: usize = if has_leading_nesting { 1 } else { 0 };
             let compound_position = if first {
                 start
@@ -1253,11 +1253,8 @@ pub(crate) mod serialize {
             // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-autofill
             PseudoClass::Autofill(prefix) => write_prefixed(dest, *prefix, b"autofill")?,
 
-            PseudoClass::Local { selector } => serialize_selector(selector, dest, context, false)?,
-            PseudoClass::Global { selector } => {
-                let css_module = dest.css_module.take();
-                serialize_selector(selector, dest, context, false)?;
-                dest.css_module = css_module;
+            PseudoClass::Local { selector } | PseudoClass::Global { selector } => {
+                serialize_selector(selector, dest, context, false)?
             }
 
             // https://webkit.org/blog/363/styling-scrollbars/
@@ -1480,8 +1477,7 @@ pub(crate) mod serialize {
 }
 
 pub(crate) fn should_unwrap_is(selectors: &[parser::Selector]) -> bool {
-    if selectors.len() == 1 {
-        let first = &selectors[0];
+    if let [first] = selectors {
         if !has_type_selector(first) && is_simple(first) {
             return true;
         }

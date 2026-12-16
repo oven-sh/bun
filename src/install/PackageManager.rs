@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::collections::VecDeque;
@@ -11,7 +11,7 @@ use crate::bun_progress::{NodeId as ProgressNodeId, Progress};
 use crate::bun_schema::api as Api;
 use bun_collections::linear_fifo::{DynamicBuffer, StaticBuffer};
 use bun_collections::{
-    ArrayHashMap, HashMap, HiveArrayFallback, LinearFifo, StringArrayHashMap, index_sort,
+    ArrayHashMap, HashMap, HiveArrayFallback, IdSet, LinearFifo, StringArrayHashMap, index_sort,
 };
 use bun_core::{Global, Output};
 use bun_core::{SensitiveCString, ZBox};
@@ -198,6 +198,7 @@ Learn more about these at <magenta>https://bun.com/docs/cli/pm<r>.
 }
 
 use crate::lockfile_real::package as Package;
+use crate::migration::{ManifestSource, detect_and_load_other_lockfile};
 use crate::package_manager_task as Task;
 use crate::resolvers::folder_resolver::{
     Entry as FolderResolutionEntry, FolderResolution, Key as FolderResolutionKey,
@@ -206,7 +207,7 @@ use crate::resolvers::folder_resolver::{
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
     DependencyID, NetworkTask, PackageID, PackageManifestMap, PackageNameAndVersionHash,
-    PackageNameHash, PatchTask, PreinstallState, TaskCallbackContext, initialize_store,
+    PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -553,8 +554,8 @@ pub struct PackageManager {
     pub(crate) git_tasks: VecDeque<Unique<Task::Task>>,
     /// Git tasks whose `git_runner::GitSubprocess` is alive.
     pub(crate) running_git_tasks: AtomicU32,
-    /// Set by the first git task.
-    pub(crate) git_env: bun_ptr::JsCell<Option<crate::repository::GitEnv>>,
+    /// Set when `GitEnv::CONFIG_QUERY` exits.
+    pub(crate) git_env: OnceCell<crate::repository::GitEnv>,
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
@@ -585,7 +586,7 @@ pub struct PackageManager {
     pub lockfile: Box<Lockfile>, // OWNED
 
     pub options: Options,
-    pub(crate) preinstall_state: Vec<PreinstallState>,
+    pub(crate) preinstall_state: package_manager_lifecycle::PreinstallStates,
     pub(crate) postinstall_optimizer: crate::postinstall_optimizer::List,
 
     pub(crate) global_link_dir: Option<bun_sys::Dir>,
@@ -626,7 +627,7 @@ pub struct PackageManager {
     /// `<top_level_dir>/package.json`. Empty for auto-install, which does not call `init`.
     pub root_package_json_path: &'static ZStr,
 
-    // null means root. Used during `cleanWithLogger` to identifier which
+    // null means root. Used during `bind_update_requests` to identify which
     // workspace is adding/removing packages
     pub workspace_name_hash: Option<PackageNameHash>,
 
@@ -646,7 +647,7 @@ pub struct PackageManager {
     pub update_target_workspaces: Option<Box<[UpdateTargetWorkspace]>>,
 
     // `bun update <name>`: packages reachable from the workspaces in scope, see update_scope::plan_named.
-    pub(crate) named_update_reachable: Option<bun_collections::DynamicBitSet>,
+    pub(crate) named_update_reachable: Option<IdSet<PackageID>>,
 
     // bun update: patched packages a move was held back for; drained by update_transitive::print_kept_patched.
     pub(crate) kept_patched: Vec<PackageID>,
@@ -794,7 +795,7 @@ pub struct WorkspaceFilter {
 
 impl WorkspaceFilter {
     pub(crate) fn from_ids(mut ids: Vec<PackageID>) -> WorkspaceFilter {
-        index_sort::sort_indices_unstable(&mut ids, &mut |a, b| a.cmp(&b));
+        index_sort::sort_ids_unstable(&mut ids, |a, b| a.cmp(&b));
         ids.dedup();
         WorkspaceFilter {
             workspace_ids: ids.into_boxed_slice(),
@@ -1005,25 +1006,27 @@ impl PackageManager {
         self.root_package_id.id = None;
     }
 
-    /// Reshaped for borrowck — `Lockfile::load_from_cwd` takes the manager as
-    /// a separate argument while the receiver borrows `self.lockfile`, which
-    /// is a self-referential split borrow. Encapsulated here so callers stay
-    /// in safe code.
     pub fn load_lockfile_from_cwd<const ATTEMPT_OTHER: bool>(&mut self) -> lockfile::LoadResult {
         self.clear_cached_items_depending_on_lockfile_buffer();
-        let pm: *mut PackageManager = self;
-        // SAFETY: `self.lockfile` is `Box<Lockfile>` — its pointee lives in a
-        // separate heap allocation, so `&mut Lockfile` and `&mut PackageManager`
-        // never alias overlapping bytes. Both raw pointers below are derived
-        // from `self`, so the caller's borrow stays on the Stacked-Borrows stack.
-        // FIXME: a migration still reaches `manager.lockfile` while `*lf` is borrowed.
-        // `Package::parse_with_json` (yarn v1) reads it, and `populate_manifest_cache`
-        // (npm, pnpm, yarn) reads it and stores to `scratch.dependency_list_queue`.
-        unsafe {
-            let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-            let log = (*pm).log;
-            (*lf).load_from_cwd::<ATTEMPT_OTHER>(Some(&mut *pm), log)
+        let cwd = FileSystem::get().top_level_dir();
+        let migrate = ATTEMPT_OTHER.then_some(ManifestSource::Registry);
+        self.load_lockfile_from_dir(bun_sys::Fd::cwd(), cwd, self.log, migrate)
+    }
+
+    /// If `migrate` is set and there is no bun.lock or bun.lockb, migrates another package manager's lockfile.
+    pub fn load_lockfile_from_dir(
+        &mut self,
+        dir: bun_sys::Fd,
+        dir_path: &[u8],
+        log: &bun_ast::Log,
+        migrate: Option<ManifestSource>,
+    ) -> lockfile::LoadResult {
+        let result = self.lockfile.load_from_dir(dir, Some(&self.options), log);
+        if let (lockfile::LoadResult::NotFound, Some(manifest_source)) = (&result, migrate) {
+            let result = detect_and_load_other_lockfile(self, dir, dir_path, log, manifest_source);
+            return self.lockfile.finish_load(dir, result);
         }
+        result
     }
 
     /// `nothing` is the end of the error message for a missing lockfile, e.g. "nothing to update".
@@ -1041,7 +1044,7 @@ impl PackageManager {
         Global::exit(1);
     }
 
-    pub(crate) fn crash(&mut self) -> ! {
+    pub(crate) fn crash(&self) -> ! {
         if self.options.log_level != package_manager_options::LogLevel::Silent {
             let _ = self.log.print(Output::error_writer());
         }
@@ -1057,12 +1060,11 @@ impl PackageManager {
         false
     }
 
-    pub(crate) fn configure_env_for_scripts(&mut self) -> Result<(), Error> {
+    pub(crate) fn configure_env_for_scripts(&mut self) {
         if !self.has_configured_env_for_scripts {
-            configure_env_for_scripts_run(self)?;
+            configure_env_for_scripts_run(self);
             self.has_configured_env_for_scripts = true;
         }
-        Ok(())
     }
 
     /// The proxy settings in the environment.
@@ -1119,10 +1121,14 @@ impl PackageManager {
                 parked.wait(wakes);
                 continue;
             }
-            // No task reads it. It lets `self` escape, because exit handlers write to the manager.
-            let ctx = core::ptr::from_mut(self).cast::<c_void>();
-            self.event_loop.tick(ctx);
+            self.tick();
         }
+    }
+
+    pub(crate) fn tick(&mut self) {
+        // No task reads it. It lets `self` escape, because exit handlers write to the manager.
+        let ctx = core::ptr::from_mut(self).cast::<c_void>();
+        self.event_loop.tick(ctx);
     }
 
     pub(crate) fn ensure_temp_node_gyp_script(&mut self) -> Result<(), Error> {
@@ -1166,21 +1172,19 @@ impl PackageManager {
 // run-once wrappers
 // ──────────────────────────────────────────────────────────────────────────
 
-fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error> {
+fn configure_env_for_scripts_run(this: &mut PackageManager) {
     RunCommand::seed_script_env(this.env_mut());
 
     // Overwritten like npm does: an outer `bun run` in another project may have left a stale value.
     (this.env_mut().map).put(
         b"npm_config_local_prefix",
         FileSystem::get().top_level_dir(),
-    )?;
+    );
 
-    let init_cwd_entry = this.env_mut().map.get_or_put_without_value(b"INIT_CWD")?;
-    if !init_cwd_entry.found_existing {
-        *init_cwd_entry.value_ptr = dot_env::HashTableValue {
-            value: Box::<[u8]>::from(without_trailing_sep(FileSystem::get().top_level_dir())),
-        };
-    }
+    this.env_mut().map.put_default(
+        b"INIT_CWD",
+        without_trailing_sep(FileSystem::get().top_level_dir()),
+    );
 
     // The resolver-tier
     // `FileSystem` mirrors `bun_paths::fs::FileSystem` for `top_level_dir`.
@@ -1196,16 +1200,14 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
             if !env.has(b"JOBS") {
                 let mut int_buf = bun_core::fmt::ItoaBuf::new();
                 let jobs_str = bun_core::fmt::itoa(&mut int_buf, thread_count);
-                env.map
-                    .put_alloc_value(b"JOBS", jobs_str)
-                    .expect("unreachable");
+                env.map.put_alloc_value(b"JOBS", jobs_str);
             }
         }
     }
 
     {
         if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
-            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path)?;
+            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path);
         } else {
             'brk: {
                 let current_path = this.env().get(b"PATH").unwrap_or(b"");
@@ -1217,14 +1219,13 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
                 {
                     break 'brk;
                 }
-                this.env_mut().map.put(b"PATH", &path_var)?;
-                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path)?;
+                this.env_mut().map.put(b"PATH", &path_var);
+                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path);
             }
         }
     }
 
-    package_manager_lifecycle::resolve_bin_dirs_in_path(this.env_mut())?;
-    Ok(())
+    package_manager_lifecycle::resolve_bin_dirs_in_path(this.env_mut());
 }
 
 static ENSURE_TEMP_NODE_GYP_SCRIPT_ONCE: AtomicBool = AtomicBool::new(false);
@@ -1344,16 +1345,16 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     let mut path_var: Vec<u8> =
         Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
     path_var.extend_from_slice(existing_path);
-    if !existing_path.is_empty() && existing_path[existing_path.len() - 1] != DELIMITER {
+    if existing_path.last().is_some_and(|&it| it != DELIMITER) {
         path_var.push(DELIMITER);
     }
     path_var.extend_from_slice(&node_gyp_abs_dir);
-    manager.env_mut().map.put(b"PATH", &path_var)?;
+    manager.env_mut().map.put(b"PATH", &path_var);
 
     manager
         .env_mut()
         .map
-        .put_alloc_key_and_value(b"BUN_WHICH_IGNORE_CWD", &node_gyp_abs_dir)?;
+        .put_alloc_key_and_value(b"BUN_WHICH_IGNORE_CWD", &node_gyp_abs_dir);
 
     Ok(())
 }
@@ -1499,7 +1500,7 @@ fn allocate_package_manager(
         wr!(git_commits, GitCommitMap::default());
         wr!(git_tasks, VecDeque::new());
         wr!(running_git_tasks, AtomicU32::new(0));
-        wr!(git_env, bun_ptr::JsCell::new(None));
+        wr!(git_env, OnceCell::new());
         wr!(appended_task_packages, AppendedTaskPackageMap::default());
         wr!(network_dedupe_map, Default::default());
         wr!(network_tarball_batch, Vec::new());
@@ -1513,7 +1514,7 @@ fn allocate_package_manager(
         wr!(has_configured_env_for_scripts, false);
         wr!(root_lifecycle_scripts, None);
         wr!(node_gyp_tempdir_name, Box::default());
-        wr!(preinstall_state, Vec::new());
+        wr!(preinstall_state, Default::default());
         wr!(postinstall_optimizer, Default::default());
         wr!(global_link_dir, None);
         wr!(global_dir, None);
@@ -1743,23 +1744,20 @@ fn env_ignores_scripts(env: &dot_env::Loader) -> bool {
 /// Returns true if the configuration makes `bun install` in `cwd`, the working directory, skip
 /// lifecycle scripts even without `--ignore-scripts`. This is for `bun create`, which has no
 /// `PackageManager`. It resets the AST store.
-pub fn config_ignores_scripts(
-    ctx: Command::Context,
-    env: &dot_env::Loader,
-    cwd: &[u8],
-) -> Result<bool, Error> {
+#[must_use]
+pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd: &[u8]) -> bool {
     bun_bunfig::arguments::load_config(
         bun_options_types::command_tag::Tag::InstallCommand,
         None,
         ctx,
-    )?;
+    );
     if env_ignores_scripts(env) {
-        return Ok(true);
+        return true;
     }
     let no_bunfig = Api::BunInstall::default();
     let bunfig = ctx.install.as_deref().unwrap_or(&no_bunfig);
     if let Some(ignore_scripts) = bunfig.ignore_scripts {
-        return Ok(ignore_scripts);
+        return ignore_scripts;
     }
     initialize_store();
     let npmrc = load_npmrc_files(
@@ -1769,7 +1767,7 @@ pub fn config_ignores_scripts(
         &mut core::iter::once(bun_core::zstr!(".npmrc")),
         ini::NpmrcDiagnostics::Discard,
     );
-    Ok(npmrc.ignore_scripts.unwrap_or(false))
+    npmrc.ignore_scripts.unwrap_or(false)
 }
 
 /// Returns the cache directory set in the user's own `.bunfig.toml`, or else in their `.npmrc`.
@@ -1890,7 +1888,7 @@ fn path_as_typed(dir: &[u8]) -> Option<&'static [u8]> {
     let pwd = bun_core::env_var::PWD.platform_get()?;
     let typed = without_trailing_sep(pwd).strip_suffix(below_dir)?;
     if typed == dir
-        || !(below_dir.is_empty() || below_dir[0] == b'/')
+        || !matches!(below_dir.first(), None | Some(b'/'))
         || !bun_paths::is_absolute(typed)
         || strings::split_any(&typed[1..], b"/").any(|part| matches!(part, b"" | b"." | b".."))
     {
@@ -2144,7 +2142,7 @@ pub fn init(
     env.quiet_loaded_files = !cli.log_level.is_verbose();
     if !cli.env_files.is_empty() {
         // Load these before the cwd changes, because their paths are relative to it.
-        env.load_process()?;
+        env.load_process();
         env.load(
             &dot_env::DirEntryKeys(Vec::new()),
             cli.env_files,
@@ -2158,7 +2156,7 @@ pub fn init(
     if cli.global {
         // `globalDir` is only read from the user's own bunfig or from the `--config` file.
         if cli.config.is_some() {
-            bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx)?;
+            bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx);
         } else {
             bun_bunfig::arguments::load_global_bunfig(CONFIG_TAG, ctx);
         }
@@ -2327,7 +2325,7 @@ pub fn init(
     // `loadConfig` was moved down into `bun_bunfig`
     // (MOVE_DOWN b0) so install can call it directly — no fn-pointer hook.
     if !(cli.global && cli.config.is_some()) {
-        bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx)?;
+        bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx);
     }
     // Not from the fd's real path, so that relative paths never cross drives.
     let root_package_json_path =
@@ -2343,17 +2341,15 @@ pub fn init(
     let top_level_dir = fs.top_level_dir();
     // Returns the resolver's BSSMap-owned
     // `*EntriesOption` slot.
-    let entries_option = FileSystem::instance()
-        .read_directory(top_level_dir, 0, true)?
-        .try_entries()?;
+    let entries_option = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
 
-    env.load_process()?;
+    env.load_process();
     // This is read before the project's `.env` files are loaded, so they cannot set it.
     let env_ignores_scripts = env_ignores_scripts(env);
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
-        // `.data` must only be probed while `entries_mutex` is held.
+        // `.data` must only be probed while `entries` is locked.
         let env_probe_keys = {
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            let _entries_lock = fs.fs.entries.lock();
             dot_env::DirEntryKeys(
                 entries_option
                     .data
@@ -2454,9 +2450,9 @@ pub fn init(
             FolderResolutionKey::new(FolderResolutionKind::Folder, &normalized),
             FolderResolutionEntry {
                 abs_path: normalized.as_bytes().into(),
-                resolution: FolderResolution::PackageId(0),
+                resolution: FolderResolution::PackageId(PackageID::ROOT),
             },
-        )?;
+        );
     }
 
     {
@@ -2559,10 +2555,6 @@ pub fn init(
 
 pub(crate) fn init_with_runtime(
     log: &'static bun_ast::Log,
-    // Used read-only (`Options::load` only ever reads `config.*`).
-    // Upstream storage is `Option<NonNull<api::BunInstall>>` (bundler + resolver
-    // opts); taking `&mut` here would force a const→mut provenance launder at
-    // the resolver call site.
     bun_install: Option<&Api::BunInstall>,
     cli: &CommandLineArguments,
     env: &mut dot_env::Loader,
@@ -2604,7 +2596,7 @@ fn init_with_runtime_once(
     // leaves `holder::RAW_PTR` null rather than pointing at an uninitialized
     // manager. Returns the resolver's BSSMap-owned `*EntriesOption` slot.
     let top_level_dir = FileSystem::get().top_level_dir();
-    let root_dir = FileSystem::instance()
+    let root_dir = FileSystem::get()
         .read_directory(top_level_dir, 0, true)?
         .try_entries()?;
 
@@ -2754,26 +2746,20 @@ fn init_with_runtime_once(
     // path doesn't open()/read() a lockfile that isn't there.
     // `load_from_dir` fills the lockfile in place, so `Ok` keeps the loaded
     // value as-is.
-    // `Lockfile::load_from_dir(manager, …)` is a
-    // self-aliasing receiver+argument pair Rust forbids. Split-borrow by
-    // temporarily moving the boxed lockfile out so the `&mut PackageManager`
-    // passed in does not alias the `&mut Lockfile` receiver.
     manager.lockfile.init_empty();
     if let Ok(fs::EntriesOption::Entries(entries)) =
-        FileSystem::instance().read_directory(project_dir, 0, false)
+        FileSystem::get().read_directory(project_dir, 0, false)
         && {
-            // `.data` probes must hold `entries_mutex`.
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+            // `.data` probes must hold the `entries` lock.
+            let _entries_lock = FileSystem::get().fs.entries.lock();
             entries.has_comptime_query(b"bun.lock") || entries.has_comptime_query(b"bun.lockb")
         }
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
-        let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
-        match lockfile.load_from_dir::<false>(dir.fd(), project_dir, Some(&mut *manager), log) {
+        match (manager.lockfile).load_from_dir(dir.fd(), Some(&manager.options), log) {
             lockfile::LoadResult::Ok(_) => {}
-            _ => lockfile.init_empty(),
+            _ => manager.lockfile.init_empty(),
         }
-        manager.lockfile = lockfile;
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
         // directory, and `parse_with_json` makes them relative to the working directory.
         if manager.lockfile.packages.len() > 0 {
@@ -2790,10 +2776,10 @@ fn init_with_runtime_once(
                 use crate::resolution::Tag;
                 if matches!(row.version.tag(), Declared::Npm | Declared::DistTag)
                     && resolved_as
-                        .get(*package_id as usize)
+                        .get(*package_id)
                         .is_some_and(|it| !matches!(it.tag, Tag::Npm | Tag::Workspace | Tag::Root))
                 {
-                    *package_id = bun_install::INVALID_PACKAGE_ID;
+                    *package_id = bun_install::OptionalPackageID::NONE;
                 }
             }
             return Ok(());
@@ -2830,17 +2816,17 @@ fn parse_runtime_root(
         (entry.source.clone(), entry.root)
     };
     let mut root = lockfile::Package::default();
-    let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
+    let (lockfile, root_ctx, ctx) = manager.parse_context_split();
     let result = root
         .parse_with_json(
-            &mut lockfile,
-            manager,
+            lockfile,
+            ctx,
             &parse_log,
             &source,
             json,
             &mut (),
+            lockfile::package::PackageKind::Main(root_ctx),
             bun_install::Features {
-                kind: bun_install::PackageKind::Main,
                 dev_dependencies: true,
                 optional_dependencies: true,
                 workspaces: true,
@@ -2851,7 +2837,6 @@ fn parse_runtime_root(
             lockfile.append_package(&root)?;
             Ok(())
         });
-    manager.lockfile = lockfile;
     if parse_log.has_errors() {
         parse_log.append_to(log);
     }

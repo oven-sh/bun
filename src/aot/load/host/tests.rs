@@ -198,6 +198,7 @@ impl<'s> Fixture<'_, 's> {
                 true => CodeImportKind::EntryPoint,
                 false => CodeImportKind::Import,
             },
+            attributes: &[],
             form: CodeImportForm::Static,
         })
     }
@@ -471,6 +472,7 @@ fn bun_module_is_answered_by_id() {
                 directory: b"/project",
                 kind: CodeImportKind::Require,
                 form: CodeImportForm::Static,
+                attributes: &[],
             });
             assert_eq!(required, fs);
         }
@@ -648,6 +650,56 @@ fn macro_tag_stops_build() {
     let answer = "export function answer(texts: TemplateStringsArray) { return texts.length; }";
     let files = [("main.ts", main), ("answer.ts", answer)];
     with_loaded_build(&files, &default_settings(), |_, _| {});
+}
+
+#[test]
+#[should_panic(
+    expected = "/project/main.ts:1:1: TS100309: --aot does not support an \"import source\" statement yet"
+)]
+fn source_phase_import_stops_build() {
+    let main = "import source other from \"./other.ts\";\nconsole.log(other);";
+    let files = [("main.ts", main), ("other.ts", "export {};")];
+    with_loaded_build(&files, &default_settings(), |_, _| {});
+}
+
+#[test]
+#[should_panic(
+    expected = "/project/main.ts:1:21: TS100309: --aot does not support import.source() yet"
+)]
+fn source_phase_import_call_stops_build() {
+    let main = "const other = await import.source(\"./other.ts\");\nconsole.log(other);";
+    let files = [("main.ts", main), ("other.ts", "export {};")];
+    with_loaded_build(&files, &default_settings(), |_, _| {});
+}
+
+#[test]
+#[should_panic(
+    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
+)]
+fn deferred_import_call_of_an_imported_file_stops_build() {
+    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
+    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
+    let files = [
+        ("main.ts", main),
+        ("lib.ts", library),
+        ("other.ts", "export {};"),
+    ];
+    with_loaded_build(&files, &default_settings(), |_, _| {});
+}
+
+#[test]
+#[should_panic(
+    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
+)]
+fn deferred_import_call_stops_test_run() {
+    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
+    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
+    let files = [
+        ("main.ts", main),
+        ("lib.ts", library),
+        ("other.ts", "export {};"),
+    ];
+    with_loaded_test_run(&files, &default_settings(), |_, _| {});
 }
 
 #[test]
@@ -1350,7 +1402,7 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
         let as_page = to_host_loader_of_attribute(Loader::Html);
         let fragment = fixture.parse(b"/project/fragment.txt", as_page);
         let source = payload_of(&fragment);
-        let expected = (SourceKind::Data, Loader::Html);
+        let expected = (SourceKind::Program, Loader::Js);
         assert_eq!((source.kind, source.loader), expected);
         let said = source.parse_failure.as_deref();
         assert_eq!(said, Some(PAGE_NOT_NAMED_AS_ONE));

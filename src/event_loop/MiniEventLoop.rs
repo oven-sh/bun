@@ -10,7 +10,6 @@
 //! - Supports concurrent task execution via thread pools
 //! - Provides file polling capabilities for watching filesystem changes
 //! - Manages stdout/stderr streams without JavaScript bindings
-//! - Handles environment variable loading and management
 //!
 //! Use cases:
 //! - Build processes that need async I/O without JavaScript execution
@@ -27,7 +26,6 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
 use bun_core::UnwrapOrOom as _;
-use bun_dotenv::{self as dotenv, Loader as DotEnvLoader};
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
 use bun_ptr::Unique;
@@ -60,10 +58,6 @@ pub struct MiniEventLoop {
     pub loop_: &'static UwsLoop,
     #[cfg(not(windows))]
     file_polls: OnceCell<Box<FilePollStore>>,
-    /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
-    env: Option<NonNull<DotEnvLoader>>,
-    /// `init_global` allocated `env`.
-    owns_env: bool,
     #[cfg(not(windows))]
     has_file_polls_to_free: Cell<bool>,
     #[cfg(not(windows))]
@@ -75,24 +69,13 @@ thread_local! {
     static GLOBAL: Cell<Option<NonNull<MiniEventLoop>>> = const { Cell::new(None) };
 }
 
-/// Returns this thread's loop. `env` only counts for the call that makes it.
-pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEventLoop {
+/// Returns this thread's loop.
+pub fn init_global() -> &'static MiniEventLoop {
     if let Some(global) = GLOBAL.get() {
         // SAFETY: only `free_global` frees it, and its caller does not use the loop again.
         return unsafe { global.as_ref() };
     }
-    let mut global = MiniEventLoop::init();
-
-    // The process-global loader is stored as `AtomicPtr<Loader>`.
-    global.env = env
-        .map(NonNull::from)
-        .or_else(|| NonNull::new(dotenv::INSTANCE.load(Ordering::Acquire)));
-    if global.env.is_none() {
-        global.env = Some(bun_core::heap::into_raw_nn(Box::new(DotEnvLoader::init())));
-        global.owns_env = true;
-    }
-
-    let allocation = bun_core::heap::into_raw_nn(Box::new(global));
+    let allocation = bun_core::heap::alloc_nn(MiniEventLoop::init());
     // SAFETY: as above.
     let global: &'static MiniEventLoop = unsafe { allocation.as_ref() };
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);
@@ -118,25 +101,6 @@ pub unsafe fn free_global() {
 }
 
 impl MiniEventLoop {
-    /// Raw pointer to the `DotEnv::Loader` backref.
-    ///
-    /// Returns `None` until [`init_global`] populates it. Neither a `&`- nor
-    /// a `&mut`-returning accessor is provided: the loader may be shared via
-    /// the process-global `dotenv::INSTANCE` (and `Transpiler::env`), and
-    /// other safe paths materialize `&mut DotEnvLoader` from the same
-    /// allocation via raw deref.
-    /// Handing out a long-lived `&DotEnvLoader` here would let safe code hold
-    /// it across one of those `&mut` paths → aliased `&`/`&mut` UB. Callers
-    /// deref the returned `NonNull` for a tightly-scoped borrow under their
-    /// own SAFETY contract instead.
-    ///
-    /// SAFETY (invariant): when `Some`, points to a thread-/process-lifetime
-    /// loader set in `init_global` that outlives `self` (never freed).
-    #[inline]
-    pub(crate) fn env_ptr(&self) -> Option<NonNull<DotEnvLoader>> {
-        self.env
-    }
-
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
         if self.has_file_polls_to_free.get()
@@ -165,8 +129,6 @@ impl MiniEventLoop {
             loop_,
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
-            env: None,
-            owns_env: false,
             #[cfg(not(windows))]
             has_file_polls_to_free: Cell::new(false),
             #[cfg(not(windows))]
@@ -319,9 +281,5 @@ impl Drop for MiniEventLoop {
     fn drop(&mut self) {
         // `tasks.deinit()` is implicit via Queue's Drop.
         debug_assert!(self.inbox.tasks.is_empty());
-        if let Some(env) = self.env.take().filter(|_| self.owns_env) {
-            // SAFETY: `init_global` allocated it, and only this loop hands it out.
-            unsafe { bun_core::heap::destroy(env.as_ptr()) };
-        }
     }
 }

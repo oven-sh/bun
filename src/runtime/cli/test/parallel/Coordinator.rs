@@ -224,7 +224,7 @@ impl<'a> Coordinator<'a> {
                     sec: wait_ms / MS_PER_S,
                     nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
                 };
-                let loop_ = self.spawn.vm.event_loop().usockets_loop();
+                let loop_ = self.spawn.vm.event_loop().uws_loop();
                 loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
             } else {
                 self.spawn.vm.event_loop().auto_tick();
@@ -405,18 +405,18 @@ impl<'a> Coordinator<'a> {
             bstr::BStr::new(file_prefix),
             bstr::BStr::new(self.rel_path(file_idx).as_bytes())
         );
-        let _ = Output::error_writer().write_all(&header);
+        Output::error_writer().write_all(&header);
     }
 
     pub(crate) fn end_group(&mut self) {
         if self.last_header_idx.take().is_some() && Output::is_github_action() {
-            let _ = Output::error_writer().write_all(b"\n::endgroup::\n");
+            Output::error_writer().write_all(b"\n::endgroup::\n");
         }
     }
 
     fn break_dots(&self) {
         if self.reporter.last_printed_dot.take() {
-            let _ = Output::error_writer().write_all(b"\n");
+            Output::error_writer().write_all(b"\n");
         }
     }
 
@@ -430,9 +430,9 @@ impl<'a> Coordinator<'a> {
             self.ensure_header(idx);
         }
         let w = &mut self.workers[slot];
-        let _ = Output::error_writer().write_all(&w.captured);
+        Output::error_writer().write_all(&w.captured);
         if !strings::ends_with_char(&w.captured, b'\n') {
-            let _ = Output::error_writer().write_all(b"\n");
+            Output::error_writer().write_all(b"\n");
         }
         w.captured.clear();
     }
@@ -480,7 +480,7 @@ impl<'a> Coordinator<'a> {
                     self.break_dots();
                     self.ensure_header(idx);
                 }
-                let _ = Output::error_writer().write_all(formatted);
+                Output::error_writer().write_all(formatted);
                 self.reporter.last_printed_dot.set(is_dot);
                 Output::flush();
             }
@@ -499,8 +499,7 @@ impl<'a> Coordinator<'a> {
                 // fd 3 is writable from test JS, so a frame that doesn't
                 // decode is dropped rather than trusted.
                 if let Some(report) = wire::decode(rd.str()) {
-                    let merged =
-                        bun_core::handle_oom(self.coverage_files.get_or_put(&report.source_url));
+                    let merged = self.coverage_files.get_or_put(&report.source_url);
                     bun_core::handle_oom(merged.value_ptr.add(&report));
                 }
             }

@@ -1,10 +1,9 @@
 use bun_alloc::{AstAlloc, AstVec};
 
 use crate::base::Ref;
-use crate::nodes::StoreRef;
 use crate::symbol::{self, Symbol};
 use crate::ts::TSNamespaceScope;
-use crate::{Loc, StrictModeKind};
+use crate::{Loc, StrictModeKind, prefetch_after};
 
 /// One binding of a scope in a `Members::Table`: its name, the name's `Members::hash`, and the symbol.
 #[derive(Clone, Copy)]
@@ -354,9 +353,7 @@ pub struct Scope<'a> {
     pub is_after_const_local_prefix: bool,
 
     // This will be non-null if this is a TypeScript "namespace" or "enum"
-    // ARENA: allocated from p.arena, never freed per-field. `StoreRef` so
-    // callers read `scope.ts_namespace?.exported_members` safely.
-    pub ts_namespace: Option<StoreRef<TSNamespaceScope>>,
+    pub ts_namespace: Option<&'a mut TSNamespaceScope>,
 }
 
 impl Default for Scope<'_> {
@@ -384,6 +381,18 @@ impl<'a> Scope<'a> {
             strict_mode,
             is_after_const_local_prefix: false,
             ts_namespace: None,
+        }
+    }
+
+    /// For a walk over all scopes.
+    #[inline]
+    pub fn prefetch_later_scopes(&self) {
+        prefetch_after(self);
+        if let Some(child) = self.children.first() {
+            prefetch_after(child);
+        }
+        if let Members::Small(members) = &self.members {
+            prefetch_after(&raw const *members.slots);
         }
     }
 

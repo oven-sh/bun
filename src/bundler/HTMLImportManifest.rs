@@ -257,10 +257,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 // chunks, so its etag must change when those do. `isolated_hash`
                 // by design excludes those substitutions; the placeholder hash
                 // folds them in via `appendIsolatedHashesForImportedChunks`.
-                ch.template
-                    .placeholder
-                    .hash
-                    .map_or(ch.isolated_hash, |h| h.value),
+                ch.id().value,
                 ch.content.loader(),
                 if ch.entry_point.is_entry_point() {
                     OutputKind::EntryPoint
@@ -270,6 +267,18 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
             )?;
         }
     }
+
+    // An import of a copied file is external, so it gives the file no entry bits.
+    let page_imports_copy = |file: usize| {
+        let files = &bundle.graph.input_files;
+        let key = &files.items_unique_key_for_additional_file()[file];
+        files.items_loader()[file] == Loader::Copy
+            && (linker_graph.ast.items_import_records().iter())
+                .zip(file_entry_bits)
+                .filter(|(_, bits)| bits.has_intersection(&entry_point_bits))
+                .flat_map(|(records, _)| records.iter())
+                .any(|record| record.path.text.starts_with(key))
+    };
 
     for (i, output_file) in additional_output_files.iter().enumerate() {
         // Only print the file once.
@@ -283,7 +292,9 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
             }
             let bits: &AutoBitSet = &file_entry_bits[source_index.get() as usize];
 
-            if bits.has_intersection(&entry_point_bits) {
+            if bits.has_intersection(&entry_point_bits)
+                || page_imports_copy(source_index.get() as usize)
+            {
                 already_visited_output_file.set(i);
                 if !first {
                     writer.write_all(b",")?;

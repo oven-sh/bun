@@ -1,0 +1,2 @@
+[bun_aot]
+"reimplemented_helper:src/aot/lower/function/header.rs" = 1

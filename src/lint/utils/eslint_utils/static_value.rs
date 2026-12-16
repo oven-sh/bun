@@ -193,6 +193,11 @@ impl<'a> StaticValue<'a> {
         }
     }
 
+    /// `typeof value === "function"`
+    pub(super) fn is_callable(&self) -> bool {
+        matches!(self, StaticValue::Builtin(builtin) if builtin.is_callable())
+    }
+
     /// True if it's an object or a function, not a primitive value.
     pub fn is_object(&self) -> bool {
         matches!(

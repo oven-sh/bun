@@ -55,6 +55,8 @@ baseline = "mordant-baseline.toml"
 MORDANT_BASELINE_WRITE=1 cargo mordant --workspace
 ```
 
+In one file, branches that change neighbouring lines conflict. If the name is that of a directory (`mkdir mordant-baseline`, `baseline = "mordant-baseline"`), it gets a small file for each lint and file. Commit the `.keep` in it, so that git keeps the directory when the last finding is fixed.
+
 The baseline holds a count, not which findings. So a file that goes over shows every finding of that lint, with the count the baseline allows: the new one is among them.
 
 Regenerate and commit it after fixing a finding. When any crate goes over the baseline, `cargo mordant` prints one closing error and exits with status 101, so a CI job fails on the run itself. It also lists those crates in `target/mordant/over-baseline.txt`, rewritten on every run that gets that far, including one where cargo compiles nothing again, and deleted when no crate is over:
@@ -71,13 +73,13 @@ cargo mordant --workspace --keep-going --deny-stale-baseline
 
 ## Lints
 
-There are 55, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
+There are 58, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
 
 | Family         | Group                 | Lints |
 | -------------- | --------------------- | ----- |
-| State          | `mordant_state`       | `options_as_enum` `bool_cluster` `runtime_typestate` `always_unwrapped_option` `derived_field` `field_valid_only_when` `bool_beside_option` `option_bool_as_enum` `bool_tags_result` `parallel_vecs` `parallel_params` `stringly_state` `tuple_wants_struct` `some_still_unchecked` |
-| Checks         | `mordant_checks`      | `unchecked_construction` `defaulted_failure` `unchecked_input_len` `guard_blind_to_action` `stale_across_reentry` `error_collapsed_to_bool` `narrowed_two_ways` `cast_bypasses_from` `sentinel_integer` `bound_checked_only_in_debug` |
-| Errors         | `mordant_errors`      | `stringly_error` `stringified_error` `discarded_error` `unread_error_variant` |
+| State          | `mordant_state`       | `options_as_enum` `bool_cluster` `runtime_typestate` `always_unwrapped_option` `derived_field` `field_valid_only_when` `bool_beside_option` `option_bool_as_enum` `bool_tags_result` `parallel_vecs` `parallel_params` `stringly_state` `number_as_enum` `tuple_wants_struct` `some_still_unchecked` |
+| Checks         | `mordant_checks`      | `unchecked_construction` `defaulted_failure` `unchecked_input_len` `guard_blind_to_action` `stale_across_reentry` `error_collapsed_to_bool` `narrowed_two_ways` `cast_bypasses_from` `sentinel_integer` `bound_checked_only_in_debug` `tested_then_unwrapped` |
+| Errors         | `mordant_errors`      | `stringly_error` `stringified_error` `discarded_error` `unread_error_variant` `error_never_returned` |
 | Enums          | `mordant_enums`       | `wildcard_over_own_enum` `param_wider_than_callers` `return_wider_than_body` `enum_collapsed_to_bool` `bool_named_like_variant` |
 | Duplication    | `mordant_duplication` | `same_match_twice` `reimplemented_helper` `duplicate_body` `generic_body_not_generic` `const_param_copies_code` |
 | Naming         | `mordant_naming`      | `bare_bool_args` `arg_named_like_other_param` `interchangeable_aliases` `index_of_other_kind` `unit_mismatch` `bool_picks_one_of_two` |

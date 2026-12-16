@@ -259,7 +259,7 @@ impl InitCommand {
     }
 
     // TODO: unicode case folding
-    fn normalize_package_name(input: &[u8]) -> Result<Vec<u8>, Error> {
+    fn normalize_package_name(input: &[u8]) -> Vec<u8> {
         // toLowerCase
         let needs_normalize = 'brk: {
             for &c in input {
@@ -271,7 +271,7 @@ impl InitCommand {
         };
 
         if !needs_normalize {
-            return Ok(input.to_vec());
+            return input.to_vec();
         }
 
         let mut new = vec![0u8; input.len()];
@@ -283,7 +283,7 @@ impl InitCommand {
             }
         }
 
-        Ok(new)
+        new
     }
 
     pub(crate) fn exec(init_args: &[&ZStr]) -> Result<(), Error> {
@@ -298,7 +298,7 @@ impl InitCommand {
         let mut ca_store_flags: Vec<&[u8]> = Vec::new();
         for arg_ in init_args {
             let arg = arg_.as_bytes();
-            if parse_flags && !arg.is_empty() && arg[0] == b'-' {
+            if parse_flags && arg.first() == Some(&b'-') {
                 if arg == b"--help" || arg == b"-h" {
                     CLI::command::tag_print_help(CLI::Command::Tag::InitCommand, true);
                     Global::exit(0);
@@ -379,7 +379,7 @@ impl InitCommand {
             }
         }
 
-        let _ = Fs::FileSystem::init(None)?;
+        Fs::FileSystem::init(None)?;
         let pathname =
             Fs::PathName::init(Fs::FileSystem::get().top_level_dir_without_trailing_slash());
         let destination_dir = Fd::cwd();
@@ -419,7 +419,7 @@ impl InitCommand {
                     }
                 };
 
-                package_json_contents = MutableString::init(usize::lossless_from(size))?;
+                package_json_contents = MutableString::init(usize::lossless_from(size));
                 package_json_contents
                     .list
                     .resize(usize::lossless_from(size), 0);
@@ -439,14 +439,13 @@ impl InitCommand {
         }
 
         fields.name = 'brk: {
-            if let Ok(name) = Self::normalize_package_name(if !pathname.filename.is_empty() {
+            let name = Self::normalize_package_name(if !pathname.filename.is_empty() {
                 pathname.filename
             } else {
                 b""
-            }) {
-                if !name.is_empty() {
-                    break 'brk name;
-                }
+            });
+            if !name.is_empty() {
+                break 'brk name;
             }
             b"project".to_vec()
         };
@@ -556,7 +555,7 @@ impl InitCommand {
                             Err(crate::Error::Core(bun_core::Error::EndOfStream)) => return Ok(()),
                             Err(e) => return Err(e),
                         };
-                        fields.name = Self::normalize_package_name(&fields.name)?;
+                        fields.name = Self::normalize_package_name(&fields.name);
                         fields.entry_point = match Self::prompt(
                             bun_core::pretty_str!(stdout, "<r><cyan>entry point<r> "),
                             &fields.entry_point,
@@ -633,17 +632,17 @@ impl InitCommand {
 
         if !minimal {
             if !fields.name.is_empty() {
-                object.put_string(&bump, b"name", &fields.name)?;
+                object.put_string(&bump, b"name", &fields.name);
             }
             if !fields.entry_point.is_empty() {
                 if object.has_property(b"module") {
-                    object.put_string(&bump, b"module", &fields.entry_point)?;
-                    object.put_string(&bump, b"type", b"module")?;
+                    object.put_string(&bump, b"module", &fields.entry_point);
+                    object.put_string(&bump, b"type", b"module");
                 } else if object.has_property(b"main") {
-                    object.put_string(&bump, b"main", &fields.entry_point)?;
+                    object.put_string(&bump, b"main", &fields.entry_point);
                 } else {
-                    object.put_string(&bump, b"module", &fields.entry_point)?;
-                    object.put_string(&bump, b"type", b"module")?;
+                    object.put_string(&bump, b"module", &fields.entry_point);
+                    object.put_string(&bump, b"type", b"module");
                 }
             }
 
@@ -652,7 +651,7 @@ impl InitCommand {
                     &bump,
                     b"private",
                     bun_ast::Expr::init(bun_ast::E::Boolean { value: true }, bun_ast::Loc::EMPTY),
-                )?;
+                );
             }
         }
 
@@ -730,8 +729,8 @@ impl InitCommand {
                     scripts
                         .data
                         .as_e_object_mut()
-                        .put_string(&bump, b"typecheck", command)?;
-                    object.put(&bump, b"scripts", scripts)?;
+                        .put_string(&bump, b"typecheck", command);
+                    object.put(&bump, b"scripts", scripts);
                 }
             }
 
@@ -744,9 +743,9 @@ impl InitCommand {
                         &bump,
                         dep.name,
                         dep.version,
-                    )?;
+                    );
                 }
-                object.put(&bump, b"dependencies", dependencies_object)?;
+                object.put(&bump, b"dependencies", dependencies_object);
             }
 
             if needs_dev_dependencies {
@@ -756,9 +755,9 @@ impl InitCommand {
                     let dep = &dev_dependencies[index];
                     obj.data
                         .as_e_object_mut()
-                        .put_string(&bump, dep.name, dep.version)?;
+                        .put_string(&bump, dep.name, dep.version);
                 }
-                object.put(&bump, b"devDependencies", obj)?;
+                object.put(&bump, b"devDependencies", obj);
             }
 
             if needs_typescript_dependency {
@@ -766,8 +765,8 @@ impl InitCommand {
                 peer_dependencies
                     .data
                     .as_e_object_mut()
-                    .put_string(&bump, b"typescript", b"^7")?;
-                object.put(&bump, b"peerDependencies", peer_dependencies)?;
+                    .put_string(&bump, b"typescript", b"^7");
+                object.put(&bump, b"peerDependencies", peer_dependencies);
             }
         }
 
@@ -1355,11 +1354,11 @@ impl Template {
             let script_name = the_scripts[i];
             let script_command = the_scripts[i + 1];
 
-            scripts_json.data.e_object_mut().unwrap().put_string(
-                bump,
-                script_name,
-                script_command,
-            )?;
+            scripts_json
+                .data
+                .e_object_mut()
+                .unwrap()
+                .put_string(bump, script_name, script_command);
             i += 2;
         }
         Ok(())

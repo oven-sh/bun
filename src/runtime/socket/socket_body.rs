@@ -14,7 +14,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_ptr::{AsCtxPtr as _, RefPtr};
+use bun_ptr::{AsCtxPtr as _, CellExt as _, OptionCellExt as _, RefPtr};
 // do NOT `use bun_boringssl_sys::SSL` here — it shadows the
 // `const SSL: bool` generic param in `NewSocket<SSL>` below, making rustc
 // resolve `<SSL>` as a type arg (E0747). Use the qualified path instead.
@@ -222,7 +222,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
                 fold(handlers.call_error_handler(this_value, &[this_value, err_value]));
                 return refuse();
             }
-            if !result.is_boolean() || result.to_boolean() {
+            if result.get_boolean() != Some(false) {
                 // The server has an ALPNCallback and it answered: a string
                 // selects that protocol for this connection; anything else
                 // refuses it.
@@ -415,7 +415,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// Reference to the JS wrapper. Held strong while the socket is active so the
     /// wrapper cannot be garbage-collected out from under in-flight callbacks, and
     /// downgraded to weak once the socket is closed/inactive so GC can reclaim it.
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
     pub poll_ref: JsKeepAlive,
     pub(crate) ref_pollref_on_connect: Cell<bool>,
     /// What `timeout(seconds)` last asked for, or the 120 s of an accepted socket. uSockets keeps only when it's due.
@@ -431,7 +431,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// Bytes `on_data` received. A TLS socket counts plaintext.
     pub(crate) bytes_read: Cell<u64>,
 
-    pub(crate) native_callback: JsCell<NativeCallbacks>,
+    h2: Cell<Option<RefPtr<H2FrameParser>>>,
     /// `upgradeTLS` produces two `TLSSocket` wrappers over one
     /// `us_socket_t` (the encrypted view + the raw-bytes view node:net
     /// expects at index 0). The encrypted half holds a ref on the raw half
@@ -450,7 +450,7 @@ pub(super) type SocketHandler<'a, const SSL: bool> = uws::NewSocketHandler<'a, S
 impl<const SSL: bool> Drop for NewSocket<SSL> {
     fn drop(&mut self) {
         self.mark_inactive();
-        self.detach_native_callback();
+        self.detach_h2();
     }
 }
 
@@ -510,8 +510,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     ) -> Option<Consumer<SSL>> {
         let choose = |this: &RefPtr<Self>| {
             begin(this).then(|| {
-                let h2 = this.native_callback.get().h2();
-                h2.map_or_else(|| Consumer::Js(this.clone()), Consumer::H2)
+                this.h2()
+                    .map_or_else(|| Consumer::Js(this.clone()), Consumer::H2)
             })
         };
         // SAFETY: `choose` runs no script and closes nothing.
@@ -733,7 +733,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             flags: Cell::new(Flags::empty()),
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(handlers),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             ref_pollref_on_connect: Cell::new(true),
             timeout_seconds: Cell::new(0),
@@ -744,7 +744,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             bytes_read: Cell::new(0),
-            native_callback: JsCell::new(NativeCallbacks::None),
+            h2: Cell::new(None),
             twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
         })
@@ -763,17 +763,22 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.buffered_data_for_node_net.get().capacity() as usize + ssl_cost
     }
 
-    /// On `false` the rejected `callback` (and the ref it holds) is dropped.
-    pub(crate) fn attach_native_callback(&self, callback: NativeCallbacks) -> bool {
-        if !matches!(self.native_callback.get(), NativeCallbacks::None) {
+    /// On `false` the rejected `h2` (and the ref it holds) is dropped.
+    pub(crate) fn attach_h2(&self, h2: RefPtr<H2FrameParser>) -> bool {
+        if self.h2.is_some() {
             return false;
         }
-        self.native_callback.set(callback);
+        self.h2.set(Some(h2));
         true
     }
 
-    pub(crate) fn detach_native_callback(&self) {
-        if let NativeCallbacks::H2(h2) = self.native_callback.replace(NativeCallbacks::None) {
+    /// Not a borrow of `self`: the dispatch re-enters JS, which can `detach_h2`.
+    fn h2(&self) -> Option<bun_ptr::BackRef<H2FrameParser>> {
+        self.h2.read(|h2| h2.as_deref().map(bun_ptr::BackRef::new))
+    }
+
+    pub(crate) fn detach_h2(&self) {
+        if let Some(h2) = self.h2.take() {
             h2.on_native_close();
         }
     }
@@ -950,7 +955,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = cx.global();
         let arg = tos.to_js();
         // node:net rejects NaN with ERR_INVALID_ARG_TYPE, but `validate_integer_range` maps it to the default.
-        if arg.is_number() && arg.as_number().is_nan() {
+        if arg.get_number().is_some_and(f64::is_nan) {
             return Err(global.throw_invalid_property_type_value(b"tos", b"integer", arg));
         }
         let tos: i32 = global.validate_integer_range(
@@ -994,7 +999,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     fn closes_silently(&self) -> bool {
-        self.this_value.get().is_finalized() || self.flags.get().contains(Flags::CLOSED_SILENTLY)
+        self.this_value.is_finalized() || self.flags.get().contains(Flags::CLOSED_SILENTLY)
     }
 
     /// Completes a write from the event loop, like libuv, not inside the call that closed the handle or stopped its reads.
@@ -1055,7 +1060,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.begin_drain() {
             return Ok(());
         }
-        let Some(h2) = self.native_callback.get().h2() else {
+        let Some(h2) = self.h2() else {
             return self.emit_drain();
         };
         h2.on_native_writable();
@@ -1124,7 +1129,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         log_event("onTimeout", &handlers);
         let callback = handlers.on_timeout();
-        if self.this_value.get().is_finalized() {
+        if self.this_value.is_finalized() {
             return Ok(());
         }
         // the handlers must be kept alive for the duration of the function call
@@ -1294,7 +1299,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
 
         if vm.script_execution_status() != jsc::ScriptExecutionStatus::Running
-            || self.this_value.get().is_finalized()
+            || self.this_value.is_finalized()
         {
             drop(cleanup);
             return Ok(());
@@ -1333,7 +1338,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // Connection failed before open; allow the wrapper to be GC'd
             // regardless of whether this path is promise-backed (e.g. the
             // duplex TLS upgrade flow has no connect promise).
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             if let Some(promise) = handlers.take_promise() {
                 // reject the promise on connect() error
                 let js_promise = promise.as_promise().unwrap();
@@ -1348,7 +1353,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         this_value.ensure_still_alive();
         // Connection failed before open; allow the wrapper to be GC'd once this
         // callback returns. The on-stack `this_value` keeps it alive for the call.
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
 
         let err_for_promise = err.clone();
         let err_value = err.to_error_instance(&global);
@@ -1391,9 +1396,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             // `getThisValue` may not have been called yet (e.g. server-side
             // sockets without default data), in which case the ref is still
             // empty and there's nothing to upgrade.
-            if self.this_value.get().is_not_empty() {
-                self.this_value
-                    .with_mut(|r| r.upgrade(&handlers.global_object));
+            if self.this_value.is_not_empty() {
+                self.this_value.upgrade(&handlers.global_object);
             }
         }
     }
@@ -1471,7 +1475,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let code = self.settle_queue_for_close(code);
 
         self.socket.detach();
-        self.detach_native_callback();
+        self.detach_h2();
 
         // The kernel is still full of the tail, which a reset for unread input would drop.
         if code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL) {
@@ -1514,7 +1518,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.forget_socket_without_close_event();
             self.discard_queued_writes();
             self.bytes_read.set(0);
-            self.detach_native_callback();
+            self.detach_h2();
         }) else {
             return false;
         };
@@ -1563,7 +1567,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // Do this before touching `handlers`: for the last server-side
             // connection on a stopped listener, `mark_inactive` releases the
             // listener's own strong ref.
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             if let Some(handlers) = self.handlers_opt() {
                 if handlers.mark_inactive() {
                     // Nothing else is using these handlers. Drop this socket's
@@ -1724,10 +1728,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     pub(crate) fn get_this_value(self: &RefPtr<Self>, global: &JSGlobalObject) -> JSValue {
-        if let Some(value) = self.this_value.get().try_get() {
+        if let Some(value) = self.this_value.try_get() {
             return value;
         }
-        if self.this_value.get().is_finalized() {
+        if self.this_value.is_finalized() {
             // The JS wrapper was already garbage-collected. Creating a new one
             // here would result in a second `finalize` later.
             return JSValue::UNDEFINED;
@@ -1746,8 +1750,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// `get_this_value`, pinned: a Weak `node:net` handle GC'd mid-connect never fires `on_open`.
     pub(crate) fn this_value_for_connect(self: &RefPtr<Self>, global: &JSGlobalObject) -> JSValue {
         let value = self.get_this_value(global);
-        if self.this_value.get().is_not_empty() {
-            self.this_value.with_mut(|r| r.upgrade(global));
+        if self.this_value.is_not_empty() {
+            self.this_value.upgrade(global);
         }
         value
     }
@@ -1758,9 +1762,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// [`get_this_value`](Self::get_this_value).
     pub(crate) fn set_handlers(&self, global: &JSGlobalObject, handlers: Option<Rc<Handlers>>) {
         self.handlers.set(handlers);
-        if let (Some(handlers), Some(wrapper)) =
-            (self.handlers.get(), self.this_value.get().try_get())
-        {
+        if let (Some(handlers), Some(wrapper)) = (self.handlers.get(), self.this_value.try_get()) {
             Self::handlers_set_cached(wrapper, global, handlers.cell());
         }
     }
@@ -1815,7 +1817,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
     /// The GC finalizer's own close reports the never-finished handshake, and a finalizer may not inspect other cells mid-sweep.
     fn hears_handshake(&self) -> bool {
-        self.has_handlers() && !self.this_value.get().is_finalized()
+        self.has_handlers() && !self.this_value.is_finalized()
     }
 
     pub(crate) fn on_handshake(
@@ -2160,7 +2162,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // null means the previous teardown already ran it.
         self.closing.detach();
         if !self.has_handlers() {
-            self.detach_native_callback();
+            self.detach_h2();
             // The raw twin of `upgradeTLS` gets its close only from here, as below.
             if let Some(raw) = self.twin.take() {
                 fold(raw.on_close(socket, err));
@@ -2171,15 +2173,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         let _cell = handlers.keep_cell_alive();
         log_event("onClose", &handlers);
         // Like Node, an http2 session reports a failed read, not a send that the kernel rejected.
-        let err = if SSL
-            && matches!(self.native_callback.get(), NativeCallbacks::H2(_))
-            && socket.rejected_send_error() != 0
-        {
+        let err = if SSL && self.h2.is_some() && socket.rejected_send_error() != 0 {
             0
         } else {
             err
         };
-        self.detach_native_callback();
+        self.detach_h2();
         // A write whose send failed ends with that error, ahead of `close`. Any other queued write is canceled.
         let send_error = if err > 2 {
             socket.rejected_send_error()
@@ -2281,7 +2280,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.begin_read(data) {
             return Ok(());
         }
-        let Some(h2) = self.native_callback.get().h2() else {
+        let Some(h2) = self.h2() else {
             return self.emit_data(data);
         };
         h2.on_native_read(data)
@@ -2311,7 +2310,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         );
 
         let callback = handlers.on_data();
-        if callback.is_empty() || self.this_value.get().is_finalized() {
+        if callback.is_empty() || self.this_value.is_finalized() {
             return Ok(());
         }
 
@@ -2350,7 +2349,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let Some(listener) = handlers.listener() else {
             return JsLocal::UNDEFINED;
         };
-        match listener.this_value.get().try_get() {
+        match listener.this_value.try_get() {
             Some(listener) => JsLocal::new(heap, listener),
             None => JsLocal::UNDEFINED,
         }
@@ -3022,7 +3021,9 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn shutdown(&self, _: &mut JsScope<'_>, half_close: bool) {
         if half_close {
             self.socket.get().shutdown_read();
-        } else if !self.native_callback.get().defer_shutdown()
+        } else if !self
+            .h2
+            .read(|h2| h2.as_ref().is_some_and(|h2| h2.defer_shutdown()))
             && !self.waits_to_send_tail()
             && !self.tls_half_waits_to_send_tail()
         {
@@ -3138,7 +3139,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.socket.get().prepare_for_finalize();
             self.close_and_detach(uws::CloseCode::Failure);
         } else {
-            self.detach_native_callback();
+            self.detach_h2();
         }
     }
 
@@ -3327,9 +3328,9 @@ impl TCPSocket {
             self.update_flags(|f| f.remove(Flags::IS_ACTIVE));
             // Do NOT mark_inactive raw_handlers — ownership of the
             // active_connections=1 it holds is transferring to `raw`.
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
         }
-        self.detach_native_callback();
+        self.detach_h2();
 
         // The `raw` half — same `us_socket_t*`, ORIGINAL pre-upgrade
         // *Handlers, writes bypass SSL. Dispatch reaches it via the
@@ -3388,33 +3389,6 @@ impl TCPSocket {
 
 pub(crate) type TCPSocket = NewSocket<false>;
 pub(crate) type TLSSocket = NewSocket<true>;
-
-// ──────────────────────────────────────────────────────────────────────────
-// NativeCallbacks — direct callbacks on HTTP2 when available
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) enum NativeCallbacks {
-    H2(RefPtr<H2FrameParser>),
-    None,
-}
-
-impl NativeCallbacks {
-    /// Not a loan of `self`: the dispatch re-enters JS, which can `detach_native_callback`.
-    fn h2(&self) -> Option<bun_ptr::BackRef<H2FrameParser>> {
-        match self {
-            NativeCallbacks::H2(h2) => Some(bun_ptr::BackRef::new(h2)),
-            NativeCallbacks::None => None,
-        }
-    }
-
-    /// Returns true if the attached parser takes over the half-close and sends the FIN after its own output.
-    pub(crate) fn defer_shutdown(&self) -> bool {
-        match self {
-            NativeCallbacks::H2(h2) => h2.defer_shutdown(),
-            NativeCallbacks::None => false,
-        }
-    }
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // WriteResult
@@ -3551,9 +3525,9 @@ struct UpgradeOptions {
 impl UpgradeOptions {
     /// An explicit `isServer` wins over how the wrapped socket was created, as in Node.
     fn from_js(global: &JSGlobalObject, opts: JSValue, default_role: TlsRole) -> JsResult<Self> {
-        if !opts.is_object() {
+        let Some(object) = opts.get_object() else {
             return Err(global.throw(format_args!("Expected options object")));
-        }
+        };
         let role = match opts.get_truthy(global, "isServer")? {
             Some(value) if value.to_boolean() => TlsRole::Server,
             Some(_) => TlsRole::Client,
@@ -3607,7 +3581,7 @@ impl UpgradeOptions {
             return Err(global.throw(format_args!("Expected \"tls\" option")));
         };
 
-        let data = opts
+        let data = object
             .fast_get(global, jsc::BuiltinName::Data)?
             .unwrap_or_default();
         Ok(Self {

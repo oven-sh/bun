@@ -1,4 +1,4 @@
-import { describe } from "bun:test";
+import { describe, expect } from "bun:test";
 import { itBundled } from "../expectBundled";
 
 // Tests ported from:
@@ -6,7 +6,7 @@ import { itBundled } from "../expectBundled";
 
 // For debug, all files are written to $TEMP/bun-bundle-tests/lower
 
-describe.todo("bundler", () => {
+describe("bundler", () => {
   itBundled("lower/LowerOptionalCatchNameCollisionNoBundle", {
     // GENERATED
     files: {
@@ -191,7 +191,6 @@ describe.todo("bundler", () => {
     bundling: false,
   });
   itBundled("lower/LowerPrivateFieldAssignmentsNextNoBundle", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -260,7 +259,6 @@ describe.todo("bundler", () => {
     bundling: false,
   });
   itBundled("lower/LowerPrivateFieldOptionalChainNextNoBundle", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -459,7 +457,6 @@ describe.todo("bundler", () => {
     unsupportedJSFeatures: "es2020",
   });
   itBundled("lower/LowerPrivateGetterSetterNext", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         export class Foo {
@@ -572,7 +569,6 @@ describe.todo("bundler", () => {
     unsupportedJSFeatures: "es2020",
   });
   itBundled("lower/LowerPrivateMethodNext", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         export class Foo {
@@ -1207,7 +1203,6 @@ describe.todo("bundler", () => {
     unsupportedJSFeatures: "es2021",
   });
   itBundled("lower/LowerPrivateSuperStaticBundleESBuildIssue2158", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         export class Foo extends Object {
@@ -1219,6 +1214,7 @@ describe.todo("bundler", () => {
         }
       `,
     },
+    run: true,
   });
   itBundled("lower/LowerClassField2020NoBundle", {
     // GENERATED
@@ -1240,7 +1236,6 @@ describe.todo("bundler", () => {
     bundling: false,
   });
   itBundled("lower/LowerClassFieldNextNoBundle", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1277,7 +1272,6 @@ describe.todo("bundler", () => {
     bundling: false,
   });
   itBundled("lower/TSLowerClassPrivateFieldNextNoBundle", {
-    // GENERATED
     files: {
       "/entry.ts": /* ts */ `
         class Foo {
@@ -1502,7 +1496,6 @@ describe.todo("bundler", () => {
     unsupportedJSFeatures: "es2019",
   });
   itBundled("lower/LowerStrictModeSyntax", {
-    // GENERATED
     files: {
       "/entry.js": `import './for-in'`,
       "/for-in.js": /* js */ `
@@ -1512,9 +1505,13 @@ describe.todo("bundler", () => {
       `,
     },
     format: "esm",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toMatch(/a = b;\s*for \(a in \{\}\)[^]*x = y;\s*for \(x in \{\}\)/);
+    },
   });
   itBundled("lower/LowerForbidStrictModeSyntax", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         import './with'
@@ -1534,7 +1531,6 @@ describe.todo("bundler", () => {
   `, */
   });
   itBundled("lower/LowerPrivateClassFieldOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1544,10 +1540,10 @@ describe.todo("bundler", () => {
         console.log(new Foo().bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true" },
   });
   itBundled("lower/LowerPrivateClassMethodOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1557,10 +1553,10 @@ describe.todo("bundler", () => {
         console.log(new Foo().bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true" },
   });
   itBundled("lower/LowerPrivateClassAccessorOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1570,10 +1566,10 @@ describe.todo("bundler", () => {
         console.log(new Foo().bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true" },
   });
   itBundled("lower/LowerPrivateClassStaticFieldOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1589,10 +1585,10 @@ describe.todo("bundler", () => {
         console.log(FooThis.bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true\ntrue" },
   });
   itBundled("lower/LowerPrivateClassStaticMethodOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1608,10 +1604,10 @@ describe.todo("bundler", () => {
         console.log(FooThis.bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true\ntrue" },
   });
   itBundled("lower/LowerPrivateClassStaticAccessorOrder", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1627,10 +1623,12 @@ describe.todo("bundler", () => {
         console.log(FooThis.bar === 123)
       `,
     },
-    mode: "passthrough",
+    bundling: false,
+    run: { stdout: "true\ntrue" },
   });
   itBundled("lower/LowerPrivateClassBrandCheckUnsupported", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1646,10 +1644,9 @@ describe.todo("bundler", () => {
         }
       `,
     },
-    mode: "passthrough",
+    bundling: false,
   });
   itBundled("lower/LowerPrivateClassBrandCheckSupported", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class Foo {
@@ -1665,20 +1662,20 @@ describe.todo("bundler", () => {
         }
       `,
     },
-    mode: "passthrough",
+    bundling: false,
   });
   itBundled("lower/LowerTemplateObject", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         x = () => [
           tag\` + "\`x\`" +
       `,
     },
-    mode: "passthrough",
+    bundling: false,
   });
   itBundled("lower/LowerPrivateClassFieldStaticESBuildIssue1424", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class T {
@@ -1690,9 +1687,9 @@ describe.todo("bundler", () => {
         new T().d();
       `,
     },
+    run: { stdout: "a" },
   });
   itBundled("lower/LowerNullishCoalescingAssignmentESBuildIssue1493", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         export class A {
@@ -1705,7 +1702,6 @@ describe.todo("bundler", () => {
     },
   });
   itBundled("lower/StaticClassBlockESNext", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         class A {
@@ -1730,6 +1726,7 @@ describe.todo("bundler", () => {
   });
   itBundled("lower/StaticClassBlockES2021", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         class A {
@@ -1754,6 +1751,7 @@ describe.todo("bundler", () => {
   });
   itBundled("lower/LowerRegExpNameCollision", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         export function foo(RegExp) {
@@ -1764,6 +1762,7 @@ describe.todo("bundler", () => {
   });
   itBundled("lower/LowerForAwait2017", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         export default [
@@ -1774,10 +1773,11 @@ describe.todo("bundler", () => {
         ]
       `,
     },
-    mode: "passthrough",
+    bundling: false,
   });
   itBundled("lower/LowerForAwait2015", {
     // GENERATED
+    todo: true,
     files: {
       "/entry.js": /* js */ `
         export default [
@@ -1788,10 +1788,9 @@ describe.todo("bundler", () => {
         ]
       `,
     },
-    mode: "passthrough",
+    bundling: false,
   });
   itBundled("lower/LowerNestedFunctionDirectEval", {
-    // GENERATED
     files: {
       "/1.js": `if (foo) { function x() {} }`,
       "/2.js": `if (foo) { function x() {} eval('') }`,
@@ -1803,6 +1802,10 @@ describe.todo("bundler", () => {
       "/8.js": `'use strict'; if (foo) { eval(''); function x() {} }`,
     },
     entryPoints: ["/1.js", "/2.js", "/3.js", "/4.js", "/5.js", "/6.js", "/7.js", "/8.js"],
-    mode: "passthrough",
+    format: "cjs",
+    onAfterBundle(api) {
+      const declarations = [1, 2, 3, 4, 5, 6, 7, 8].filter(n => api.readFile(`/out/${n}.js`).includes("function x("));
+      expect(declarations).toEqual([2, 3, 4, 6, 7, 8]);
+    },
   });
 });

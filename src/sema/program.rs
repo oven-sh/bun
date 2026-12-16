@@ -1105,6 +1105,7 @@ pub struct Files<'s> {
     alias_symbol_links: ByNodeIndirect<Sym, AliasSymbolLinks, Frozen, &'s Session>,
     /// For `module_links` of a symbol that isn't a module.
     no_module_links: ModuleSymbolLinks<'s>,
+    files_referred_to_beside_imports: OnceLock<FxHashMap<FileId, Vec<FileId>>>,
     pub atoms: Interner<'s>,
     ambient_modules: ArenaHashMap<'s, Atom, Sym>,
     /// Keyed by the declared name, what `declare module "a.svg"` in a module creates from `declare module "*.svg"`.
@@ -1176,8 +1177,8 @@ pub struct Files<'s> {
     disputed_synthetic_defaults: &'s [Sym],
     /// The files that import those modules, sorted.
     files_disputing_synthetic_defaults: &'s [FileId],
-    /// Hash of those modules and of what each import says of them, in program order. 0 if nothing is disputed.
-    pub hash_of_disputed_synthetic_defaults: u64,
+    /// The `uses_of_synthetic_defaults` of those modules.
+    uses_of_disputed_synthetic_defaults: &'s [(Sym, FileId, SyntheticDefaultUse)],
     /// Some module has `ModuleSymbolLinks::asks_for_types`.
     resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
@@ -1477,6 +1478,7 @@ pub struct Run<'u> {
     provided: FxHashSet<Vec<u8>>,
     /// Only declaration files are shared. Every other file is parsed for each program and freed with it.
     only_declaration_files: bool,
+    only_folder: Option<&'static [u8]>,
     parses: AtomicUsize,
     bytes: AtomicUsize,
     /// The first `Host::origin` number that isn't taken.
@@ -1491,6 +1493,7 @@ impl<'u> Run<'u> {
             parsed: ShardedMap::new_in(session),
             provided,
             only_declaration_files: false,
+            only_folder: None,
             parses: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             origins: AtomicUsize::new(1),
@@ -1502,6 +1505,24 @@ impl<'u> Run<'u> {
         Run {
             only_declaration_files: true,
             ..self
+        }
+    }
+
+    pub fn of_libraries(
+        session: &'u Session,
+        atoms: Interner<'u>,
+        folder: &'static [u8],
+    ) -> Run<'u> {
+        Run {
+            session,
+            atoms,
+            parsed: ShardedMap::new_in(session),
+            provided: FxHashSet::default(),
+            only_declaration_files: true,
+            only_folder: Some(folder),
+            parses: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            origins: AtomicUsize::new(1),
         }
     }
 
@@ -1525,6 +1546,9 @@ impl<'u> Run<'u> {
         let is_shared = !self.only_declaration_files
             || crate::resolve::is_declaration_file_name(path) && host.script_kind(path).is_none();
         is_shared
+            && self
+                .only_folder
+                .is_none_or(|folder| path.starts_with(folder))
             && (self.provided.is_empty()
                 || !(self.provided).contains(&*to_path(path, host.case_sensitivity())))
     }
@@ -1560,7 +1584,10 @@ impl<'u> Run<'u> {
         self.parses.fetch_add(1, Ordering::Relaxed);
         let arena = self.session.arena();
         // Only this thread allocates in it.
-        let before = arena.allocated_bytes();
+        let before = match self.only_folder {
+            Some(_) => 0,
+            None => arena.allocated_bytes(),
+        };
         let text = text.unwrap_or_else(|| read_types_file(host, key.extent, path));
         let is_unreadable = text.is_empty() && host.read(path).is_none();
         let (mut hir, bound) = Files::parse_and_bind(
@@ -1589,8 +1616,10 @@ impl<'u> Run<'u> {
             is_shared: true,
         });
         path_parses.push((key, parse, is_unreadable));
-        let more = arena.allocated_bytes().saturating_sub(before);
-        self.bytes.fetch_add(more, Ordering::Relaxed);
+        if self.only_folder.is_none() {
+            let more = arena.allocated_bytes().saturating_sub(before);
+            self.bytes.fetch_add(more, Ordering::Relaxed);
+        }
         parse
     }
 }
@@ -7738,6 +7767,8 @@ impl<'s> Files<'s> {
                     }
                 }
                 if !added.is_empty() {
+                    // `imports` is in another order in every run, and `Resolution::links` hashes this list.
+                    added.shared_sort_by_key(|it| (atoms.bytes(it.0), it.1 as u8));
                     let mut redirected = module.redirected_imports.to_vec();
                     redirected.append(&mut added);
                     module.redirected_imports = few_in(redirected, own);
@@ -8209,11 +8240,12 @@ impl<'s> Files<'s> {
             alias_symbol_links: ByNodeIndirect::new_in(&symbols, session),
             phase: Phase::Loaded,
             no_module_links: ModuleSymbolLinks::empty_in(arena),
+            files_referred_to_beside_imports: OnceLock::new(),
             has_symbols_to_combine: AtomicBool::new(false),
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
             files_disputing_synthetic_defaults: &[],
-            hash_of_disputed_synthetic_defaults: 0,
+            uses_of_disputed_synthetic_defaults: &[],
             resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
@@ -8909,7 +8941,13 @@ impl<'s> Files<'s> {
         let parse = match run.filter(|run| run.has_file(host, path)) {
             Some(run) => {
                 let key = ParseKey {
-                    options: for_parsing,
+                    options: match run.only_folder {
+                        Some(_) => ParseOptions {
+                            experimental_decorators: false,
+                            ..for_parsing
+                        },
+                        None => for_parsing,
+                    },
                     script_kind: host.script_kind(path),
                     is_lib,
                     specifies_esm,
@@ -8917,8 +8955,10 @@ impl<'s> Files<'s> {
                     extent,
                 };
                 let parse = run.parse(host, path, key, text);
+                let mut hir = parse.hir.share(arena);
+                hir.legacy_decorators = for_parsing.experimental_decorators;
                 Parse {
-                    hir: parse.hir.share(arena),
+                    hir,
                     bound: parse.bound.share(arena),
                     is_shared: true,
                 }
@@ -9561,6 +9601,15 @@ impl<'s> Files<'s> {
         self.ranks
     }
 
+    /// True for a module that exports nothing and declares nothing global. False while the file has no symbols.
+    pub(crate) fn exposes_nothing(&self, file: FileId) -> bool {
+        let module = self.module(file);
+        module.adds_no_globals
+            && !module.facts.has_export_stars
+            && self.bound(file).symbols.len() != 0
+            && self.each_export(self.file_symbol(file)).len() == 0
+    }
+
     /// `Module::is_closed`
     #[cfg(any(test, feature = "test_support"))]
     pub fn is_closed(&self, file: FileId) -> bool {
@@ -10120,7 +10169,7 @@ impl<'s> Files<'s> {
     }
 
     /// `getMergedSymbol`
-    fn get_merged_symbol(&self, sym: Sym) -> Sym {
+    pub(crate) fn get_merged_symbol(&self, sym: Sym) -> Sym {
         self.merged_symbols.get(&sym).copied().unwrap_or(sym)
     }
 
@@ -11947,7 +11996,27 @@ impl<'s> Files<'s> {
             _ => return None,
         };
         let attributes = self.import_attributes(file, hir.attributes_of_statement(s));
-        self.module_of_specifier_with(file, spec, self.mode_of_import(file, mode), &attributes)
+        let module = self.module_of_specifier_with(
+            file,
+            spec,
+            self.mode_of_import(file, mode),
+            &attributes,
+        )?;
+        // Without a pattern, tsc has the types of what is in the file. A build must not publish them for its text.
+        let leaves_unparsed = |it: &ImportAttribute| {
+            self.atoms.bytes(it.name) == b"type"
+                && it.value.is_some_and(|value| {
+                    matches!(
+                        self.atoms.bytes(value),
+                        b"text" | b"file" | b"bytes" | b"base64" | b"dataurl"
+                    )
+                })
+        };
+        let is_untyped = self.options.build_files.publishes_types
+            && attributes.iter().any(leaves_unparsed)
+            && self.module(module.file).facts.kind != FileKind::Declaration
+            && self.attributes_of_module(module).is_empty();
+        (!is_untyped).then_some(module)
     }
 
     /// The module that the alias declaration `decl` of `file` imports from or requires.
@@ -12218,6 +12287,21 @@ impl<'s> Files<'s> {
         self.files_disputing_synthetic_defaults
     }
 
+    /// Hash of the disputed modules and of what each import says of them, in program order. 0 if nothing is disputed.
+    /// `other_path` replaces a file's path.
+    pub fn hash_of_disputed_synthetic_defaults(
+        &self,
+        other_path: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> u64 {
+        let path = |file: FileId| {
+            let path = self.module(file).file_name();
+            surface::hash_of_bytes(other_path(path).as_deref().unwrap_or(path))
+        };
+        (self.uses_of_disputed_synthetic_defaults.iter()).fold(0, |hash, &(value, file, answer)| {
+            surface::hash_of(&(hash, path(value.file), path(file), answer))
+        })
+    }
+
     fn find_disputed_synthetic_defaults(&mut self) {
         let mut uses = self.uses_of_synthetic_defaults();
         let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
@@ -12231,12 +12315,7 @@ impl<'s> Files<'s> {
         disputed.shared_sort_unstable();
         disputed.dedup();
         uses.retain(|it| disputed.binary_search(&it.0).is_ok());
-        let path = |file: FileId| self.module(file).file_name();
-        let described: Vec<_> = uses
-            .iter()
-            .map(|&(value, file, answer)| (path(value.file), path(file), answer))
-            .collect();
-        self.hash_of_disputed_synthetic_defaults = surface::hash_of(&described);
+        self.uses_of_disputed_synthetic_defaults = slice_in(&uses, self.arena);
         let mut files: Vec<FileId> = uses.iter().map(|it| it.1).collect();
         files.shared_sort_unstable();
         files.dedup();

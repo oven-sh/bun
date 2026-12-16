@@ -760,16 +760,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         (self.out.static_prologue).push(delete(member(this(loc), key)));
     }
 
-    /// Keeps what the key converts to, so that it is converted once and in source order.
-    /// Without decorators the class needs no runtime, and the key stays as in tsc.
+    /// `_computedKey = Reflect.ownKeys({ [key]: 0 })[0]`, so that each later use has the same
+    /// property key. Not a runtime helper: an undecorated `accessor` is printed without imports.
     fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
-        let key = match self.info.decorators {
-            Decorators::None => key,
-            Decorators::Standard | Decorators::Experimental => {
-                Self::call_runtime(p, key.loc, b"__propKey", &[key])
-            }
-        };
-        self.capture(p, b"_computedKey", key)
+        let loc = key.loc;
+        let reflect = Expr::init_identifier(p.find_symbol(loc, b"Reflect").r#ref, loc);
+        let holder = object(&[(key, number(0, loc))], loc);
+        let keys = call(dot(reflect, b"ownKeys", loc), &[holder], loc);
+        self.capture(p, b"_computedKey", member(keys, number(0, loc)))
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {

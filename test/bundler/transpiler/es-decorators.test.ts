@@ -1435,6 +1435,11 @@ describe("ES Decorators", () => {
       ["getter", "class A { @dec static get [key]() { return 1 } } report(keys(A), A.k0);", [1, "k0", ["k0"], 1]],
       ["accessor", "class A { @dec static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);", [1, "k0", ["k0"], 2]],
       [
+        "accessor in a class without decorators",
+        "class A { static accessor [key] = () => 0 } name = A.k0.name; A.k0 = 1; report(keys(A), A.k0);",
+        [1, "k0", ["k0"], 1],
+      ],
+      [
         "undecorated accessor next to a decorated field",
         "class A { @dec x = 1; static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
         [1, "x", ["k0"], 2],

@@ -226,6 +226,10 @@ impl<'bump> TokenList<'bump> {
                 TokenOrValue::Token(token) => match token {
                     Token::Whitespace(_)
                         if dest.minify && self.can_omit_whitespace(i, dest.in_unknown_rule) => {}
+                    Token::Ident(name) if self.ends_closing_style_tag(i, name) => {
+                        dest.write_char(b' ')?;
+                        token.to_css(dest)?;
+                    }
                     Token::Comma => dest.delim(b',', false)?,
                     // It escapes anything else.
                     Token::Delim(d) if *d == u32::from(b'\\') => dest.write_bytes(b"\\\n")?,
@@ -320,6 +324,15 @@ impl<'bump> TokenList<'bump> {
                 _ => false,
             },
         }
+    }
+
+    /// Whether the identifier `name` at `i` may print as the end of `</style`.
+    fn ends_closing_style_tag(&self, i: usize, name: &[u8]) -> bool {
+        let mut before = self.v[..i].iter().rev().filter(|t| !t.is_whitespace());
+        name.eq_ignore_ascii_case(b"style")
+            && ['/', '<'].into_iter().all(|delim| {
+                matches!(before.next(), Some(TokenOrValue::Token(Token::Delim(d))) if *d == delim as u32)
+            })
     }
 
     pub(crate) fn to_css_raw(&self, dest: &mut Printer) -> PrintResult<()> {
@@ -520,6 +533,14 @@ impl<'bump> TokenList<'bump> {
                     }
                 }
                 Token::Function(f) => {
+                    if f.eq_ignore_ascii_case(b"var") {
+                        let var = input.parse_nested_block(|input2| {
+                            let thevar = Variable::parse(input2, options, depth + 1)?;
+                            Ok(TokenOrValue::Var(thevar))
+                        })?;
+                        tokens.push(var);
+                        continue;
+                    }
                     if has_colors
                         && Self::parse_color_into(input, tokens, f, &state, options, depth)?
                     {
@@ -530,12 +551,6 @@ impl<'bump> TokenList<'bump> {
                     if is(b"url") && !input.flags.raw_url_tokens() {
                         input.reset(&state);
                         tokens.push(TokenOrValue::Url(Url::parse(input)?));
-                    } else if is(b"var") {
-                        let var = input.parse_nested_block(|input2| {
-                            let thevar = Variable::parse(input2, options, depth + 1)?;
-                            Ok(TokenOrValue::Var(thevar))
-                        })?;
-                        tokens.push(var);
                     } else if is(b"env") {
                         let env = input.parse_nested_block(|input2| {
                             let env =

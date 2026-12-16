@@ -493,7 +493,7 @@ describe.concurrent("a bunfig.toml without jsx and Bun.build() without jsx.devel
 
   // An import source that has only ./jsx-dev-runtime needs one of these beside tsconfig.json "react-jsx".
   test.each([
-    ["{}", `Could not resolve: "only/jsx-runtime". Maybe you need to "bun install"?`],
+    ["{}", `Could not resolve: "only/jsx-runtime"`],
     [stated, "dev jsxDEV"],
     [`{ jsx: { runtime: "react-jsxdev" } }`, "dev jsxDEV"],
     [nodeEnv("development"), "dev jsxDEV"],
@@ -855,8 +855,8 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       "real/base.json": JSON.stringify({ compilerOptions: { ...automatic, jsxFragmentFactory: "fromBase" } }),
       "real/bunfig.toml": `jsx = "react"\njsxFactory = "stated"\n`,
       "real/m.jsx": `export const m = [<div />, <></>];`,
-      // Through the link "real/app", "../tsconfig.json" is the tsconfig.json of the project.
-      "real/packages/app/tsconfig.json": JSON.stringify({ extends: "../tsconfig.json" }),
+      // A linked tsconfig.json extends from where it really is, not from the link "real/app".
+      "real/packages/app/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.json" }),
       "real/packages/app/p.jsx": `export const p = [<div />, <></>];`,
     });
     const real = join(String(dir), "real");

@@ -334,9 +334,6 @@ impl<'bump, R> ContainerRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@container ")?;
         dest.write_comma_separated(&self.queries, |d, query| query.to_css(d))?;
         dest.block(|d| {

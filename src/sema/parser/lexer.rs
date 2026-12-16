@@ -23,6 +23,9 @@ use bun_sema::resolve::ParserFamily;
 
 mod runtime_text;
 
+/// Set in a code of `Lexer::flagged` that is only reported in strict code.
+pub(crate) const IF_STRICT: u32 = 1 << 31;
+
 // The fields are laid out as declared: small ones that most accesses touch first, where x86-64 reaches them with a
 // one-byte offset.
 #[repr(C)]
@@ -1491,8 +1494,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Decodes `\1` to `\377`, `\8` or `\9` at `pos` in a string. Returns its end.
-    fn legacy_escape(&mut self, pos: usize, text: &mut Vec<u8>) -> Option<usize> {
+    /// Decodes `\1` to `\377`, `\8` or `\9` at `pos` in a string that `quote` ends. Returns its end.
+    fn legacy_escape(&mut self, pos: usize, quote: u8, text: &mut Vec<u8>) -> Option<usize> {
         let end = self.end_of_invalid_escape(pos);
         let digits = self.src.get(pos + 1..end)?;
         let (code, c) = match digits.first()? {
@@ -1503,8 +1506,20 @@ impl<'a> Lexer<'a> {
             &c @ (b'8' | b'9') => (1488, u32::from(c)),
             _ => return None,
         };
+        // `bun run` reports an octal escape of one or two digits before an `8`, a `9` or the end of the string or of
+        // the template piece.
+        let next = self.at(end);
+        let ends_here =
+            next == quote || (quote == b'`' && next == b'$' && self.at(end + 1) == b'{');
+        let is_reported_by_bun_run =
+            code == 1487 && digits.len() < 3 && (matches!(next, b'8' | b'9') || ends_here);
         if !self.flag(code, pos, end) {
             return None;
+        }
+        if is_reported_by_bun_run && (self.compiles() || self.accepts_legacy_octal) {
+            let condition = if quote == b'`' { 0 } else { IF_STRICT };
+            self.flagged
+                .push((code | condition, pos as u32, end as u32));
         }
         push_codepoint_wtf8_joined(text, c);
         Some(end)
@@ -1627,7 +1642,7 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'\\') => match self.escape(pos, &mut text) {
                     Some(end) => pos = end,
-                    None => match self.legacy_escape(pos, &mut text) {
+                    None => match self.legacy_escape(pos, quote, &mut text) {
                         Some(end) => pos = end,
                         None if self.recovers => pos = self.invalid_escape(pos, &mut text, true),
                         None => {
@@ -1770,7 +1785,7 @@ impl<'a> Lexer<'a> {
                     Some(end) => pos = end,
                     None if reports && self.takes_legacy_escapes_in_templates() => {
                         is_ascii = false;
-                        match self.legacy_escape(pos, &mut text) {
+                        match self.legacy_escape(pos, b'`', &mut text) {
                             Some(end) => pos = end,
                             None if self.recovers => {
                                 self.has_escape |= pos + 1 < src.len();
@@ -2700,13 +2715,10 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
             .map(|len| &text[..len])
             .filter(|entity| !entity.is_empty());
         let c = entity.and_then(|entity| match entity.strip_prefix(b"#") {
-            Some(number) => {
-                let parsed = match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
-                    Some(hex) => parse_entity_number(hex, 16),
-                    None => parse_entity_number(number, 10),
-                };
-                Some(parsed.unwrap_or(0xFFFD))
-            }
+            Some(number) => match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
+                Some(hex) => parse_entity_number(hex, 16),
+                None => parse_entity_number(number, 10),
+            },
             None => bun_ast::lexer_tables::JSX_ENTITY
                 .get(entity)
                 .map(|&c| c as u32),
@@ -2722,10 +2734,13 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
     push_wtf8(decoded, text);
 }
 
-/// Returns the code point for the digits of `&#..;`.
+/// Returns the code point for the digits of `&#..;`, or `None` if they are not digits.
 fn parse_entity_number(digits: &[u8], radix: u8) -> Option<u32> {
-    let number = bun_core::parse_int::<i32>(digits, radix).ok()?;
-    u32::try_from(number).ok().filter(|&c| c <= 0x10_FFFF)
+    match bun_core::parse_int::<i32>(digits, radix) {
+        Ok(c @ 0..=0x10_FFFF) => Some(c as u32),
+        Err(bun_core::strings::ParseIntError::InvalidCharacter) => None,
+        Ok(_) | Err(bun_core::strings::ParseIntError::Overflow) => Some(0xFFFD),
+    }
 }
 
 /// `ParsePseudoBigInt`: converts the base-`radix` digits `digits` to base 10.

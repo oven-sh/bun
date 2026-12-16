@@ -49,9 +49,9 @@ const JSX_CHILDREN: &[(&str, &[&str], &[&str])] = &[
 const JSX_ATTRIBUTES: &str = r#"const e = <a b="&amp;&#65;&bogus;" c="d"/>;"#;
 
 const JSX_ATTRIBUTE_TEXTS: &[(&str, &str)] = &[
-    ("const e = <a b=\"é\n  x\"/>;", "é x"),
-    ("const e = <a b=\"a &amp;\n  b\"/>;", "a & b"),
-    ("const e = <a b=\"a\\u\n  b\"/>;", "a\\u b"),
+    ("const e = <a b=\"é\n  x\"/>;", "é\n  x"),
+    ("const e = <a b=\"a &amp;\n  b\"/>;", "a &\n  b"),
+    ("const e = <a b=\"a\\u\n  b\"/>;", "a\\u\n  b"),
     ("const e = <a b=\"a\n  b\"/>;", "a\n  b"),
     (r#"const e = <a b=/**/"x\ty"/>;"#, r"x\ty"),
 ];
@@ -798,18 +798,50 @@ fn legacy_octal_forms_without_an_extension() {
 }
 
 #[test]
-fn legacy_octal_escapes_of_javascript_are_no_error() {
+fn octal_escapes_that_bun_run_reports() {
+    let reported = [
+        (r#"x = "\4";"#, 2),
+        (r#"x = '\1';"#, 2),
+        (r#"x = "a\04";"#, 3),
+        (r#"x = "\00";"#, 3),
+        (r#"x = "\08";"#, 2),
+        (r#"x = "\49a";"#, 2),
+        (r#"x = "\049a";"#, 3),
+        (r#"x = "\478";"#, 3),
+        (r#"x = { "\4": 1 };"#, 2),
+        (r#"function f() { "\4"; }"#, 2),
+    ];
+    let strict = [
+        ("", " export {}"),
+        ("", " await 0"),
+        ("'use strict'; ", ""),
+        ("function g() { 'use strict'; ", " }"),
+        ("class A { x = () => { ", " } }"),
+    ];
+    for (text, _) in reported {
+        let text = format!("class A {{ m() {{ 0 }} }} {text} function g() {{ 'use strict' }}");
+        parsed("a.js", &text, |_, hir| {
+            assert!(hir.diagnostics.is_empty(), "{text}: {:?}", hir.diagnostics);
+        });
+    }
+    let in_strict_code =
+        |(text, len)| strict.map(|(before, after)| (format!("{before}{text}{after}"), len));
+    for (text, len) in reported.into_iter().flat_map(in_strict_code) {
+        parsed("a.js", &text, |_, hir| {
+            let errors = of_class(hir, EarlyError);
+            let [error] = errors[..] else {
+                panic!("{text}: {errors:?}");
+            };
+            let start = text.find('\\').unwrap() as u32;
+            assert_eq!(
+                (error.code, error.start, error.end),
+                (1487, start, start + len),
+                "{text}"
+            );
+            assert_ne!(hir.rare_syntax & rare::LEGACY_OCTAL, 0, "{text}");
+        });
+    }
     let accepted = [
-        r#"x = "\4";"#,
-        r#"x = '\1';"#,
-        r#"x = "a\04";"#,
-        r#"x = "\00";"#,
-        r#"x = "\08";"#,
-        r#"x = "\49a";"#,
-        r#"x = "\049a";"#,
-        r#"x = "\478";"#,
-        r#"x = { "\4": 1 };"#,
-        r#"function f() { "\4"; }"#,
         r#"x = "\4a";"#,
         r#"x = "\4'";"#,
         r#"x = '\4"';"#,
@@ -846,8 +878,15 @@ fn html_like_comments() {
         };
         assert_eq!(op, BinOp::Gt);
     });
+    let module = format!("{HTML_CLOSE_COMMENT}\nexport {{}}");
+    parsed("a.js", &module, |_, hir| {
+        assert!(hir.diagnostics.is_empty())
+    });
     for text in ["a <!-- b", "a /* c */ <!-- b", "a\n<!-- b"] {
         parsed("a.js", text, |_, hir| {
+            assert!(hir.diagnostics.is_empty(), "{text}")
+        });
+        parsed("a.js", &format!("{text}\nexport {{}}"), |_, hir| {
             let errors = of_class(hir, EarlyError);
             let is_invalid_character = |error: &&Diagnostic| error.code == INVALID_CHARACTER;
             assert!(

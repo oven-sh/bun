@@ -313,7 +313,7 @@ pub(crate) fn parse_unparsed<'bump>(
     options: &css::ParserOptions,
 ) -> css::Result<'bump, Property<'bump>> {
     let mut unparsed = UnparsedProperty::parse(property_id, input, options)?;
-    if input.flags.css_modules() {
+    if input.flags.local_scope() {
         tag_names(&mut unparsed.value);
     }
     Ok(Property::Unparsed(unparsed))

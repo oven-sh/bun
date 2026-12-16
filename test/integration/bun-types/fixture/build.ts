@@ -65,9 +65,10 @@ Bun.build({
   compile: { aot: true, aotTypeErrors: "warn" },
 });
 
-// `jsx.runtime` takes three of the names that "jsx" has in tsconfig.json, as well as "automatic" and "classic".
+// `jsx.runtime` takes three of the names that "jsx" has in tsconfig.json, as well as "automatic", "classic" and "preserve".
 Bun.build({ entrypoints: ["hey"], jsx: { runtime: "automatic" } });
 Bun.build({ entrypoints: ["hey"], jsx: { runtime: "classic" } });
+Bun.build({ entrypoints: ["hey"], jsx: { runtime: "preserve" } });
 Bun.build({ entrypoints: ["hey"], jsx: { runtime: "react" } });
 Bun.build({ entrypoints: ["hey"], jsx: { runtime: "react-jsx" } });
 Bun.build({ entrypoints: ["hey"], jsx: { runtime: "react-jsxdev", development: false } });
@@ -75,7 +76,7 @@ Bun.build({ entrypoints: ["hey"], jsx: { runtime: "react-jsxdev", development: f
 Bun.build({
   entrypoints: ["hey"],
   // @ts-expect-error
-  jsx: { runtime: "preserve" },
+  jsx: { runtime: "react-native" },
 });
 
 Bun.build({
@@ -124,3 +125,19 @@ Bun.build({
     },
   ],
 });
+
+declare const builder: Bun.PluginBuilder;
+builder
+  .onStart(() => ({ warnings: [{ text: "a" }] }))
+  .onResolve({ filter: /a/ }, () => ({ external: true }))
+  .onResolve({ filter: /b/ }, ({ kind, resolveDir }) => builder.resolve("c", { kind, resolveDir }))
+  .onLoad({ filter: /a/ }, async () => ({ errors: [{ text: "a" }] }))
+  .onEnd(() => ({ errors: [{ text: "a" }] }));
+
+async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCallback, metafile: Bun.BuildMetafile) {
+  for (const { path, kind } of metafile.outputs.a!.imports) {
+    const resolved = await onResolve({ path, kind, importer: "", namespace: "file", resolveDir: "" });
+    const loaded = await onLoad({ path: resolved!.path, namespace: "file", loader: "js", defer: async () => {} });
+    loaded satisfies Bun.OnLoadResult;
+  }
+}

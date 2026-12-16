@@ -11,7 +11,6 @@
 // MAIN-NOT: captures=
 // MAIN-NOT: ToThis
 
-// The top-level `this` of a file with ES module syntax is `undefined`.
 export const top: unknown = this;
 
 export const arrow = (): unknown => this;

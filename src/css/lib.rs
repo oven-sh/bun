@@ -32,6 +32,7 @@ macro_rules! match_ignore_ascii_case {
 }
 
 // ─── leaf modules ─────────────────────────────────────────────────────────
+pub mod comments;
 #[path = "compat.rs"]
 pub mod compat;
 #[path = "logical.rs"]
@@ -231,7 +232,9 @@ impl VendorPrefix {
     #[inline]
     pub(crate) fn strip_from(name: &[u8]) -> (VendorPrefix, &[u8]) {
         use bun_core::strings::starts_with_case_insensitive_ascii as has;
-        if has(name, b"-webkit-") {
+        if !matches!(name, [b'-', second, ..] if *second != b'-') {
+            (VendorPrefix::NONE, name)
+        } else if has(name, b"-webkit-") {
             (VendorPrefix::WEBKIT, &name[8..])
         } else if has(name, b"-moz-") {
             (VendorPrefix::MOZ, &name[5..])

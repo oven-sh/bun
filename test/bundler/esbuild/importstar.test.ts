@@ -1161,7 +1161,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("importstar/ImportDefaultNamespaceComboESBuildIssue446", {
-    todo: true,
     files: {
       "/external-default2.js": /* js */ `
         import def, {default as default2} from 'external'
@@ -1212,20 +1211,24 @@ describe.concurrent("bundler", () => {
         console.log(def, ns.def)
       `,
       "/internal.js": `export default 123`,
-
+    },
+    runtimeFiles: {
+      "/node_modules/external/index.js": `export default 123`,
+      "/log-json.js": `const { log } = console; console.log = (...args) => log(JSON.stringify(args))`,
       "/test.js": /* js */ `
-        import "./external-default2.js";
-        import "./external-default.js";
-        import "./external-def.js";
-        import "./external-ns-default.js";
-        import "./external-ns-def.js";
-        import "./external-ns.js";
-        import "./internal-default2.js";
-        import "./internal-default.js";
-        import "./internal-def.js";
-        import "./internal-ns-default.js";
-        import "./internal-ns-def.js";
-        import "./internal-ns.js";
+        import "./log-json.js";
+        import "./out/external-default2.js";
+        import "./out/external-default.js";
+        import "./out/external-def.js";
+        import "./out/external-ns-default.js";
+        import "./out/external-ns-def.js";
+        import "./out/external-ns.js";
+        import "./out/internal-default2.js";
+        import "./out/internal-default.js";
+        import "./out/internal-def.js";
+        import "./out/internal-ns-default.js";
+        import "./out/internal-ns-def.js";
+        import "./out/internal-ns.js";
       `,
     },
     entryPoints: [
@@ -1243,27 +1246,29 @@ describe.concurrent("bundler", () => {
       "/internal-def.js",
     ],
     external: ["external"],
+    bundleWarnings: {
+      "/internal-def.js": [
+        `Import "def" will always be undefined because there is no matching export in "internal.js"`,
+      ],
+      "/internal-ns-def.js": [
+        `Import "def" will always be undefined because there is no matching export in "internal.js"`,
+      ],
+    },
     run: {
       file: "/test.js",
       stdout: `
-        [Function: child] [Function: child]
-        [Function: child] [Function: child]
-        [Function: child] undefined
-        [Function: child] [Function: child] [Function: child]
-        [Function: child] [Function: child] undefined
-        [Function: child] [Function: child]
-        123 123
-        123 123
-        123 undefined
-        123 Module {
-          "default": 123
-        } 123
-        123 Module {
-          "default": 123
-        } undefined
-        123 Module {
-          "default": 123
-        }
+        [123,123]
+        [123,123]
+        [123,null]
+        [123,{"default":123},123]
+        [123,{"default":123},null]
+        [123,{"default":123}]
+        [123,123]
+        [123,123]
+        [123,null]
+        [123,{"default":123},123]
+        [123,{"default":123},null]
+        [123,{"default":123}]
       `,
     },
   });

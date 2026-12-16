@@ -137,8 +137,8 @@ const cases: ResolutionCase[] = [
       "@scope/pkg": "global-a/@scope/pkg/index.js",
       // The extension order outside node_modules.
       "pair": "global-a/pair.ts",
-      // "exports" is not read in a NODE_PATH directory.
-      "with-exports": "global-a/with-exports/main.js",
+      "with-exports": "global-a/with-exports/exported.js",
+      // "exports" hides no file in a NODE_PATH directory.
       "with-exports/hidden": "global-a/with-exports/hidden.js",
       // A relative entry starts at the working directory, which is the root.
       "only-c": "global-c/only-c/index.js",

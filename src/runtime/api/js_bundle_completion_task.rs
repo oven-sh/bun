@@ -101,14 +101,11 @@ struct DeclarationOutputs {
     typed_files: TypedFiles,
 }
 
+#[derive(Clone, Copy)]
 enum TypedFiles {
-    /// No entry point is a TypeScript file.
-    None,
-    /// Not written, because of this option.
+    NoTypeScriptEntryPoint,
     SkippedFor(&'static str),
-    Written {
-        drops_source_maps: bool,
-    },
+    Written { drops_source_maps: bool },
 }
 
 /// The build's tie to the script that called `Bun.build`. When that script's context stops (its
@@ -157,6 +154,7 @@ impl JSBundleCompletionTask {
     /// Takes a process-keepalive ref and hands the build to the bundle thread. `call` is what `park` returned.
     pub(crate) fn schedule(
         config: JSBundlerConfig,
+        log: bun_ast::Log,
         global_this: &JSGlobalObject,
         context: jsc::ContextId,
         owner: BuildOwner,
@@ -201,7 +199,7 @@ impl JSBundleCompletionTask {
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
             cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
-            log: bun_ast::Log::init(),
+            log,
             result: Err(bun_bundler::Error::BuildFailed),
             plugins,
             declarations: None,
@@ -364,13 +362,20 @@ impl JSBundleCompletionTask {
     /// Returns true if the promises were handled and resolved from
     /// BundlePlugin.ts; false means the caller should resolve immediately.
     fn run_on_end_callbacks(
+        &self,
         global_this: &JSGlobalObject,
         plugin: &Plugin,
         promise: &JSPromise,
         build_result: JSValue,
         rejection: jsc::JsResult<JSValue>,
     ) -> jsc::JsResult<bool> {
-        let value = plugin.run_on_end_callbacks(global_this, promise, build_result, rejection)?;
+        let value = plugin.run_on_end_callbacks(
+            global_this,
+            promise,
+            build_result,
+            rejection,
+            self.config.throw_on_error,
+        )?;
         Ok(value != JSValue::UNDEFINED)
     }
 
@@ -400,8 +405,7 @@ impl JSBundleCompletionTask {
             } else {
                 Ok(JSValue::UNDEFINED)
             };
-            match Self::run_on_end_callbacks(global_this, plugin, promise, build_result, rejection)
-            {
+            match self.run_on_end_callbacks(global_this, plugin, promise, build_result, rejection) {
                 Ok(b) => b,
                 Err(e) => return promise.reject(global_this, Err(e)),
             }
@@ -679,6 +683,7 @@ impl JSBundleCompletionTask {
     }
 
     #[expect(clippy::boxed_local, reason = "reclaim point for the boxed task")]
+    #[optimize(size)]
     fn finish(mut self: Box<Self>, delivery: Delivery) -> bun_event_loop::JsResult<()> {
         // SAFETY: the box that `schedule` leaked for this task. A task gets here from the JS
         // thread's queue or from `abort_handle`, so on that thread.
@@ -761,8 +766,28 @@ impl JSBundleCompletionTask {
                 let dir = self.config.dir.list.clone();
                 let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-                let mut to_assign_on_sourcemap = JSValue::ZERO;
-                for (i, output_file) in output_files.iter_mut().enumerate() {
+                // For each source map, the index of the file that it belongs to.
+                let mut owners: Vec<Option<u32>> = vec![None; output_files.len()];
+                for (i, file) in output_files.iter().enumerate() {
+                    let source_map_index = match file.source_map_index {
+                        u32::MAX => continue,
+                        // Only the executable and the maps after it are left.
+                        _ if self.config.compile.is_some() => i + 1,
+                        index => index as usize,
+                    };
+                    if let Some(owner) = owners.get_mut(source_map_index) {
+                        *owner = Some(i as u32);
+                    }
+                }
+
+                // Scripts index `outputs`, so the maps of stylesheets go last. No owner moves.
+                let (css_maps, others): (Vec<usize>, Vec<usize>) = (0..output_files.len())
+                    .partition(|&i| {
+                        owners[i].is_some_and(|it| output_files[it as usize].loader.is_css())
+                    });
+
+                for (position, i) in (0..).zip(others.into_iter().chain(css_maps)) {
+                    let output_file = &mut output_files[i];
                     let path: Box<[u8]> = if !outdir.is_empty() {
                         let parts = [top_level_dir, &dir, &outdir, &output_file.dest_path];
                         paths::Path::resolve(&parts).as_bytes().into()
@@ -770,20 +795,15 @@ impl JSBundleCompletionTask {
                         output_file.dest_path.clone()
                     };
                     let result = output_file.to_js(Some(&path), global_this);
-                    if to_assign_on_sourcemap != JSValue::ZERO {
-                        crate::generated_bindgen::js_bundler::js_BuildArtifact::sourcemap_set_cached(
-                            to_assign_on_sourcemap,
-                            global_this,
-                            result,
-                        );
-                        to_assign_on_sourcemap = JSValue::ZERO;
+                    if let Some(owner) = owners[i].filter(|&owner| owner < i as u32) {
+                        let owner = match output_files_js.get_index(global_this, owner) {
+                            Ok(owner) => owner,
+                            Err(e) => return promise.reject(global_this, Err(e)),
+                        };
+                        crate::generated_bindgen::js_bundler::js_BuildArtifact::sourcemap_set_cached(owner, global_this, result);
                     }
 
-                    if output_file.source_map_index != u32::MAX {
-                        to_assign_on_sourcemap = result;
-                    }
-
-                    if let Err(e) = output_files_js.put_index(global_this, i as u32, result) {
+                    if let Err(e) = output_files_js.put_index(global_this, position, result) {
                         return promise.reject(global_this, Err(e));
                     }
                 }
@@ -819,7 +839,7 @@ impl JSBundleCompletionTask {
                 }
 
                 let did_handle_callbacks = if let Some(plugin) = plugins {
-                    match Self::run_on_end_callbacks(
+                    match self.run_on_end_callbacks(
                         global_this,
                         plugin,
                         promise,
@@ -881,6 +901,8 @@ impl JSBundleCompletionTask {
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
+        transpiler.options.jsx_preserve = config.jsx_preserve;
+        transpiler.options.drop_labels = config.drop_labels.keys().into();
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.loaders =
             options::loaders_from_transform_options(config.loaders.as_ref(), config.target);
@@ -927,6 +949,7 @@ impl JSBundleCompletionTask {
         transpiler.options.output_dir = Box::from(config.outdir.list.as_slice());
         transpiler.options.root_dir = Box::from(config.rootdir.list.as_slice());
         transpiler.options.minify_syntax = config.minify.syntax;
+        transpiler.options.minify_restructure = config.minify.restructure;
         transpiler.options.is_library = config.dts;
         transpiler.options.minify_whitespace = config.minify.whitespace;
         transpiler.options.minify_identifiers = config.minify.identifiers;
@@ -947,6 +970,7 @@ impl JSBundleCompletionTask {
             .emit_dce_annotations
             .unwrap_or(!config.minify.whitespace);
         transpiler.options.ignore_dce_annotations = config.ignore_dce_annotations;
+        transpiler.options.preserve_symlinks = config.preserve_symlinks;
         transpiler.options.deprecated_namespace_object_setters =
             config.deprecated_namespace_object_setters;
         transpiler.options.tree_shaking_override = config.tree_shaking;
@@ -976,7 +1000,7 @@ impl JSBundleCompletionTask {
                 !matches!(paths::extension(path), b".js" | b".mjs" | b".cjs" | b".jsx")
             });
             let typed_files = if !has_typescript_entry_point {
-                TypedFiles::None
+                TypedFiles::NoTypeScriptEntryPoint
             } else if let Some(&(_, option)) = unsupported.iter().find(|it| it.0) {
                 TypedFiles::SkippedFor(option)
             } else {
@@ -1004,6 +1028,7 @@ impl JSBundleCompletionTask {
         // Owned so the static bound holds without tying `&mut self` to `'a`.
         transpiler.options.banner = std::borrow::Cow::Owned(config.banner.list.clone());
         transpiler.options.footer = std::borrow::Cow::Owned(config.footer.list.clone());
+        transpiler.options.output = config.output;
         transpiler.options.react_fast_refresh = config.react_fast_refresh;
         transpiler.options.react_compiler = if config.react_compiler.is_enabled() {
             config.react_compiler_output_mode.unwrap_or_else(|| {
@@ -1142,6 +1167,7 @@ impl JSBundleCompletionTask {
             drop: config.drop.keys().to_vec(),
             bunfig_path: Box::default(),
             jsx: Some(config.jsx.clone()),
+            tsconfig_raw: config.tsconfig_raw.clone(),
             // Relative to where the entry points are relative to, as for `--tsconfig-override`.
             tsconfig_override: (!config.tsconfig_override.list.is_empty()).then(|| {
                 let cwd = match config.dir.list.is_empty() {
@@ -1155,6 +1181,7 @@ impl JSBundleCompletionTask {
         }
     }
 
+    #[optimize(size)]
     fn build<'a>(
         &'a mut self,
         transpiler: &'a mut Option<Transpiler<'a>>,
@@ -1165,6 +1192,9 @@ impl JSBundleCompletionTask {
         generation: bun_core::Generation,
     ) -> bun_bundler::Result<BuildResult> {
         let log = &self.log;
+        if log.has_errors() {
+            return Err(bun_bundler::Error::BuildFailed);
+        }
         let opts = Self::transform_options(&self.config);
         let env = Some(&raw mut self.env);
         let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);

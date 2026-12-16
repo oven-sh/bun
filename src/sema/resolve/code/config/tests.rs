@@ -243,23 +243,23 @@ fn extends_merges_settings_by_option() {
     let host = MemoryHost::new(&[("/lib/tsconfig.json", child), ("/lib/base.json", base)]);
     let merged = settings(&host, "/lib/a.tsx");
     assert!(merged.emits_decorator_metadata);
-    assert!(!merged.experimental_decorators);
+    assert!(merged.experimental_decorators);
     assert_eq!(merged.use_define_for_class_fields, Some(false));
     assert_eq!(render_jsx(&merged.jsx), "Classic dev h Fragment preact");
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn last_extended_file_decides_experimental_decorators() {
+fn nearest_file_decides_experimental_decorators() {
     let cases: [(&[Option<bool>], bool); 9] = [
         (&[Some(true)], true),
         (&[None], false),
-        (&[Some(true), None], false),
-        (&[Some(true), Some(false)], false),
+        (&[Some(true), None], true),
+        (&[Some(true), Some(false)], true),
         (&[None, Some(true)], true),
-        (&[Some(false), Some(true)], true),
-        (&[Some(true), Some(true), None], false),
-        (&[None, Some(true), Some(false)], false),
+        (&[Some(false), Some(true)], false),
+        (&[Some(true), Some(true), None], true),
+        (&[None, Some(true), Some(false)], true),
         (&[None, None, Some(true)], true),
     ];
     for (written, expected) in cases {
@@ -271,13 +271,13 @@ fn last_extended_file_decides_experimental_decorators() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn any_extended_file_sets_decorator_metadata() {
+fn nearest_file_decides_decorator_metadata() {
     let cases: [(&[Option<bool>], bool); 8] = [
         (&[Some(true)], true),
         (&[None], false),
         (&[Some(true), None], true),
         (&[Some(true), Some(false)], true),
-        (&[Some(false), Some(true)], true),
+        (&[Some(false), Some(true)], false),
         (&[None, Some(true), None], true),
         (&[None, None, Some(true)], true),
         (&[Some(false), None, Some(false)], false),
@@ -800,6 +800,8 @@ fn bundler_transpiles_file_given_in_memory_under_no_config() {
         ("/app/sub/disk.tsx", "B"),
     ] {
         assert_eq!(configuration_of(&settings(&host, path)), expected, "{path}");
+        let overridden = settings_with(&host, &with_override("/app/sub"), path);
+        assert_eq!(configuration_of(&overridden), "B", "{path}");
     }
 }
 

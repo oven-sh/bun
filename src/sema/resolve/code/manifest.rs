@@ -1136,6 +1136,7 @@ mod tests {
                     directory: b"/p",
                     kind: CodeImportKind::Import,
                     form: CodeImportForm::Static,
+                    attributes: &[],
                 })
             };
             let noted = || {

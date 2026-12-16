@@ -625,22 +625,27 @@ describe("strict mode early errors", () => {
 
   // Node rejects each of these. Bun's parser does not report them yet: the printer writes the value of the
   // number or the escape, and the report is a change of its own.
-  describe("legacy octals in strict mode code are not reported yet", () => {
+  describe("legacy octal escapes", () => {
+    const message = "Legacy octal escape sequences cannot be used in";
+    test.each(["'use strict'; let x = '\\1'", "'use strict'; let x = '\\08'", "class A { m() { return '\\01' } }"])(
+      "%s",
+      code => expectParseError(code, `${message} strict mode`),
+    );
+    test("in a module", () => expectParseError("export let x = '\\12'", `${message} an ECMAScript module`));
+    test("in a template", () => expectParseError("x = `\\1`", `${message} template literals`));
+  });
+
+  describe("other legacy octals in strict mode code are not reported yet", () => {
     // These stay out of `verdicts`. The engine rejects them, and the parser does not.
     test.each([
       "'use strict'; 010",
       "'use strict'; 08",
       "'use strict'; ({ 010: 1 })",
-      "'use strict'; let x = '\\1'",
-      "'use strict'; let x = '\\12'",
       "'use strict'; let x = '\\012'",
-      "'use strict'; let x = '\\08'",
       "'use strict'; let x = '\\8'",
       "export let n = 010",
       "export let s = '\\033[1m'",
       "class A { m() { return 010 } }",
-      "class A { m() { return '\\01' } }",
-      "x = `\\1`",
       "export let t = `\\033[1m`",
     ])("%j", code => expect(parseErrors(code)).toEqual([]));
 
@@ -821,42 +826,34 @@ describe("strict mode early errors", () => {
       expect(quietTranspiler.transformSync("<!-- commented out\nx")).toBe("x;\n");
       expect(quietTranspiler.transformSync("x <!-- commented out\ny")).toBe("x;\ny;\n");
     });
-    test("are a warning in a script", () => {
-      const warnings = (code: string) => parseErrors(code).map(warning => warning.message);
-      expect(warnings("x <!-- commented out\ny")).toEqual([
-        'Treating "<!--" as the start of a legacy HTML single-line comment',
-      ]);
-      expect(warnings("x\n--> commented out\ny")).toEqual([
-        'Treating "-->" as the start of a legacy HTML single-line comment',
-      ]);
-    });
     test("--> without a newline before it is a decrement", () => {
       expect(transpiler.transformSync("x-->y")).toBe("x-- > y;\n");
     });
 
-    // A type-only import and `import.meta` prove no module. Such a file is a module for this
-    // error when it also runs as one.
+    // TypeScript has no legacy HTML comments: `a <!--b` is `a < !(--b)`.
     describe.each(["ts", "tsx"] as const)("in a %s file", loader => {
       const typescript = new Bun.Transpiler({ loader, logLevel: "error" });
       const notes = (code: string) =>
         parseErrors(code, typescript).map(error => [error.message, ...error.notes.map(note => note.message)]);
-      const because = "This file is considered to be an ECMAScript module because";
-      test("are an error beside a type-only import or import.meta", () => {
-        expect(notes("import type { T } from 'x';\nvar r = a <!--b\n;")).toEqual([
+      test("<!-- is an error", () => {
+        const inTypeScript = "Legacy HTML single-line comments are not allowed in TypeScript";
+        expect(notes("var r: number = a <!--b\n;")).toEqual([[inTypeScript]]);
+        expect(notes("import type { T } from 'x';\nmodule.exports = a <!--b\n;")).toEqual([[inTypeScript]]);
+      });
+      test("--> is a comment in a file with no module syntax", () => {
+        expect(notes("var r: number = a\n--> b\n;")).toEqual([]);
+      });
+      // A type-only import and `import.meta` prove no module. Such a file is a module for this
+      // error when it also runs as one.
+      test("--> is an error beside a type-only import or import.meta", () => {
+        const because = "This file is considered to be an ECMAScript module because";
+        expect(notes("import type { T } from 'x';\nvar r = a\n--> b\n;")).toEqual([
           [message, `${because} it has a type-only import.`],
         ]);
-        expect(notes("var dir = import.meta.dir;\nvar r = a <!--b\n;")).toEqual([
+        expect(notes("var dir = import.meta.dir;\nvar r = a\n--> b\n;")).toEqual([
           [message, `${because} it uses "import.meta".`],
         ]);
-      });
-      test("are comments beside CommonJS syntax", () => {
-        expect(notes("import type { T } from 'x';\nmodule.exports = a <!--b\n;")).toEqual([]);
-        expect(notes("var dir = import.meta.dir;\nexports.r = a <!--b\n;")).toEqual([]);
-      });
-      // Node runs a TypeScript file with no module syntax as CommonJS.
-      test("are comments in a file with no module syntax", () => {
-        expect(notes("var r: number = a <!--b\n;")).toEqual([]);
-        expect(notes("var r: number = a\n--> b\n;")).toEqual([]);
+        expect(notes("import type { T } from 'x';\nmodule.exports = a\n--> b\n;")).toEqual([]);
       });
     });
   });
@@ -968,6 +965,8 @@ describe("sloppy CommonJS runs as written", () => {
   const htmlCommentError = "Legacy HTML single-line comments are not allowed in ECMAScript modules";
   const because = "This file is considered to be an ECMAScript module because";
   const withHtmlComment = `var a = 1, b = 0;\nglobalThis.value = a <!--b\n;\n`;
+  // In TypeScript, `<!--` is never a comment.
+  const withClosingHtmlComment = `var a = 1, b = 0;\nglobalThis.value = a\n--> b\n;\n`;
   // Each of these has no `import` and no `export` in it. Node decides by the extension and by the package.
   const filesWithHtmlComments = {
     "by-extension.mjs": withHtmlComment,
@@ -978,9 +977,9 @@ describe("sloppy CommonJS runs as written", () => {
     // `module` makes a file CommonJS in Bun, whatever its extension is.
     "commonjs-by-syntax.mjs": `module.exports = 1;\n--> a comment\nglobalThis.value = typeof module;\n`,
     "types.ts": `export type T = number;\n`,
-    "type-only-import.ts": `import type { T } from "./types";\n${withHtmlComment}`,
-    "import-meta.ts": `var dir = import.meta.dir;\n${withHtmlComment}`,
-    "no-module-syntax.ts": withHtmlComment,
+    "type-only-import.ts": `import type { T } from "./types";\n${withClosingHtmlComment}`,
+    "import-meta.ts": `var dir = import.meta.dir;\n${withClosingHtmlComment}`,
+    "no-module-syntax.ts": withClosingHtmlComment,
     "no-module-syntax.js": withHtmlComment,
   };
   const answersForHtmlComments = {

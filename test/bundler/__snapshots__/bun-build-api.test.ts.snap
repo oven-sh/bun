@@ -56,11 +56,11 @@ NS.then(({ fn }) => {
 "
 `;
 
-exports[`Bun.build BuildArtifact properties: hash 1`] = `"wazenkh2"`;
+exports[`Bun.build BuildArtifact properties: hash 1`] = `"0ps8gpfc"`;
 
-exports[`Bun.build BuildArtifact properties + entry.naming: hash 1`] = `"q74mg4x6"`;
+exports[`Bun.build BuildArtifact properties + entry.naming: hash 1`] = `"jns67tz2"`;
 
-exports[`Bun.build BuildArtifact properties sourcemap: hash index.js 1`] = `"wazenkh2"`;
+exports[`Bun.build BuildArtifact properties sourcemap: hash index.js 1`] = `"0ps8gpfc"`;
 
 exports[`Bun.build BuildArtifact properties sourcemap: hash index.js.map 1`] = `"00000000"`;
 

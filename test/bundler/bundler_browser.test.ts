@@ -271,13 +271,12 @@ describe("bundler", () => {
     },
   });
   itBundled("browser/NodePolyfillExternal", {
-    todo: true,
     skipOnEsbuild: true,
     files: {
       "/entry.js": NodePolyfills.options.files["/entry.js"],
     },
     target: "browser",
-    external: Object.keys(nodePolyfillList),
+    external: Object.keys(nodePolyfillList).map(x => "node:" + x),
     onAfterBundle(api) {
       const file = api.readFile("/out.js");
       const imports = new Bun.Transpiler().scanImports(file);
@@ -851,7 +850,7 @@ describe("bundler", () => {
   ] as const) {
     itBundled("browser/ModuleFieldDisabledByBrowserFieldHasRelativePathComment" + name, {
       files: {
-        "/entry.js": `import { value } from "./pkg"; console.log(value);`,
+        "/entry.js": `import * as pkg from "./pkg"; console.log(pkg);`,
         "/pkg/package.json": JSON.stringify({
           main: "./main.js",
           module: "./module.js",
@@ -864,7 +863,9 @@ describe("bundler", () => {
       plugins,
       target: "browser",
       onAfterBundle(api) {
-        expect(api.readFile("out.js")).toMatch(/^\/\/ pkg\/\w+\.js$/m);
+        expect(api.readFile("out.js")).toContain(
+          name === "EntryPoint" ? "// pkg/main.js\n" : "// (disabled):pkg/module.js\n",
+        );
       },
     });
   }

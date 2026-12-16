@@ -8,7 +8,7 @@ use crate::p::P;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
-use js_ast::{E, Expr, G, LocRef, S, Stmt};
+use js_ast::{Expr, G, LocRef, S, Stmt};
 use js_lexer::T;
 
 use crate::parser::fs;
@@ -17,7 +17,7 @@ use crate::parser::{
     Ref, StatementScope, StmtList,
 };
 use crate::typescript;
-use bun_ast::{ImportKind, ImportPhase, ImportRecordFlags, ImportRecordTag};
+use bun_ast::{ImportPhase, ImportRecordFlags, ImportRecordTag};
 use js_ast::expr::EFlags;
 
 type Result<T> = crate::CrateResult<T>;
@@ -388,7 +388,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 lexical_decl: LexicalDecl::AllowAll,
                                 ..Default::default()
                             };
-                            body.push(p.parse_stmt(&mut stmt_opts)?);
+                            let stmt = p.parse_stmt(&mut stmt_opts)?;
+                            // The proposal used to allow this, and it still works where it is lowered
+                            if let js_ast::StmtData::SLocal(local) = stmt.data
+                                && local.kind.is_using()
+                                && !p.options.features.lower_using
+                            {
+                                p.log().add_error(Some(p.source), stmt.loc, b"Cannot use a \"using\" declaration directly inside a switch case");
+                            }
+                            body.push(stmt);
                         }
                     }
                 }
@@ -398,6 +406,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: clause_loc,
                 });
             }
+            p.save_close_brace_loc(body_loc);
             p.lexer.expect(T::TCloseBrace)?;
             Ok(p.s(
                 S::Switch {
@@ -420,6 +429,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         let mut stmt_opts = ParseStatementOptions::default();
         let body = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
+        p.save_close_brace_loc(body_loc);
         p.pop_scope();
         p.lexer.next()?;
 
@@ -459,6 +469,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, catch_body_loc);
             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
+            p.save_close_brace_loc(catch_body_loc);
             p.pop_scope();
             p.lexer.next()?;
             catch = Some(js_ast::Catch {
@@ -477,6 +488,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let finally_body_loc = p.lexer.loc();
             p.lexer.expect(T::TOpenBrace)?;
             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
+            p.save_close_brace_loc(finally_body_loc);
             p.lexer.next()?;
             finally = Some(js_ast::Finally {
                 loc: finally_loc,
@@ -509,6 +521,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut is_for_await = p.lexer.is_contextual_keyword(b"await");
             if is_for_await {
                 let await_range = p.lexer.range();
+                if p.fn_or_arrow_data_parse.await_is_undecided {
+                    p.decide_top_level_await();
+                }
                 if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowExpr {
                     p.log().add_range_error(
                         Some(p.source),
@@ -554,9 +569,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let init_loc = p.lexer.loc();
             let mut is_var = false;
-            let is_async_name = is_for_await
-                && p.lexer.is_contextual_keyword(b"async")
-                && p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"of"));
             match p.lexer.token {
                 // for (var )
                 T::TVar => {
@@ -591,24 +603,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 // for (;)
                 T::TSemicolon => {}
-                _ if is_async_name => {
-                    let async_ref = p.store_name_in_ref(b"async");
-                    p.lexer.next()?;
-                    let value = p.new_expr(
-                        E::Identifier {
-                            ref_: async_ref,
-                            ..Default::default()
-                        },
-                        init_loc,
-                    );
-                    init_ = Some(p.s(
-                        S::SExpr {
-                            value,
-                            ..Default::default()
-                        },
-                        init_loc,
-                    ));
-                }
                 _ => {
                     let mut stmt_opts = ParseStatementOptions {
                         lexical_decl: LexicalDecl::AllowAll,
@@ -626,6 +620,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if !matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
                                 bad_async_range = None;
                             }
+                            p.note_assignment_to(&expr);
                             init_ = Some(p.s(
                                 S::SExpr {
                                     value: expr,
@@ -699,6 +694,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Detect for-in loops
             if p.lexer.token == T::TIn {
                 p.forbid_initializers(decls, "in", is_var);
+                if let Some(js_ast::StmtData::SLocal(local)) = init_.map(|init| init.data)
+                    && local.kind.is_using()
+                {
+                    p.log().add_error(
+                        Some(p.source),
+                        init_loc,
+                        b"Cannot use a \"using\" declaration in a for-in loop",
+                    );
+                }
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Lowest)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -718,8 +722,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(init_stmt) = &init_ {
                 match &init_stmt.data {
                     js_ast::StmtData::SLocal(local) => {
-                        if local.kind == js_ast::s::Kind::KConst {
-                            p.require_initializers(js_ast::s::Kind::KConst, decls);
+                        if local.kind == js_ast::s::Kind::KConst || local.kind.is_using() {
+                            p.require_initializers(local.kind, decls);
                         }
                     }
                     _ => {}
@@ -1004,6 +1008,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let default_loc = p.lexer.loc();
                 p.lexer.next()?;
 
+                // "export default @decorator class Foo {}"
+                if p.lexer.token == T::TAt && opts.ts_decorators.is_none() {
+                    opts.ts_decorators = Some(DeferredTsDecorators {
+                        scope_index: p.current_scope.children.len(),
+                        values: p.parse_type_script_decorators()?,
+                    });
+                }
+
                 // TypeScript decorators only work on class declarations
                 // "@decorator export default class Foo {}"
                 // "@decorator export default abstract class Foo {}"
@@ -1016,6 +1028,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 if p.lexer.is_contextual_keyword(b"async") {
                     let async_range = p.lexer.range();
+                    let has_no_side_effects_comment = p.lexer.has_no_side_effects_comment_before;
                     p.lexer.next()?;
                     if p.lexer.token == T::TFunction && !p.lexer.has_newline_before {
                         p.lexer.next()?;
@@ -1026,6 +1039,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         };
                         let stmt =
                             p.parse_fn_stmt(async_range.loc, &mut stmt_opts, Some(async_range))?;
+                        if has_no_side_effects_comment {
+                            p.attach_no_side_effects_comment_to_stmt(stmt);
+                        }
                         if matches!(stmt.data, js_ast::StmtData::STypeScript(_)) {
                             // This was just a type annotation
                             return Ok(stmt);
@@ -1264,13 +1280,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     namespace_ref = p.store_name_in_ref(name);
                 }
 
-                let import_record_index = p.add_import_record(
-                    ImportKind::Stmt,
-                    path.loc,
-                    path.text,
-                    // TODO: import assertions
-                    // path.assertions
-                );
+                let import_record_index = p.add_re_export_import_record(&path);
 
                 if path.is_macro {
                     p.log().add_error(
@@ -1341,8 +1351,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         );
                     }
 
-                    let import_record_index =
-                        p.add_import_record(ImportKind::Stmt, parsed_path.loc, parsed_path.text);
+                    let import_record_index = p.add_re_export_import_record(&parsed_path);
                     let path_name = fs::PathName::init(parsed_path.text);
                     let namespace_ref = {
                         use std::io::Write as _;
@@ -1767,22 +1776,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         label_loc: bun_ast::Loc,
         label_ref: Ref,
     ) -> Result<Stmt> {
-        p.lexer.next()?;
-
-        if opts.lexical_decl == LexicalDecl::AllowAll
-            && p.lexer.token == T::TFunction
-            && !p.is_strict_mode()
-            && p.esm_import_keyword.len == 0
-            && p.esm_export_keyword.len == 0
-            && !p.next_token_matches(|p| p.lexer.token == T::TAsterisk)
-        {
-            p.unlabeled_functions.push(p.lexer.range());
-            return p.parse_stmt(opts);
-        }
-
         p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc);
         // Pop after parsing the labeled body; done explicitly so we can keep
         // `p` exclusively borrowed.
+
+        // Parse a labeled statement
+        p.lexer.next()?;
 
         let _name = LocRef {
             loc: label_loc,
@@ -1797,6 +1796,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => {}
         }
         let stmt_result = p.parse_stmt(&mut nested_opts);
+
+        // Sloppy mode declares a function in the scope around its label, which nothing can jump to
+        if let Ok(stmt) = stmt_result
+            && let js_ast::StmtData::SFunction(mut function) = stmt.data
+            && let Some(name) = &mut function.func.name
+            && !p.is_strict_mode()
+            && !p.has_es_module_syntax
+            && !p
+                .open_scopes()
+                .any(|it| it.kind == js_ast::scope::Kind::ClassName)
+        {
+            p.pop_and_flatten_scope();
+            p.unlabeled_functions
+                .push(js_lexer::range_of_identifier(p.source, stmt.loc));
+            let text = p.load_name_from_ref(name.ref_);
+            name.ref_ = p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name.loc, text);
+            return Ok(stmt);
+        }
+
         p.pop_scope();
         let stmt = stmt_result?;
         Ok(p.s(S::Label { name: _name, stmt }, loc))
@@ -2082,6 +2100,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Sentinel error; mapped to a "Maximum call stack size exceeded"
             // syntax error at the catch site in parse_entry.rs.
             return Err(crate::Error::StackOverflow);
+        }
+
+        if self.lexer.has_no_side_effects_comment_before {
+            return self.parse_stmt_after_no_side_effects_comment(opts);
         }
 
         let loc = self.lexer.loc();

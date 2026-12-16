@@ -144,6 +144,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         matches!(self.find_lexical_owner(), LexicalOwner::File(_))
     }
 
+    pub(in crate::lower) fn is_this_of_derived_constructor(&self) -> bool {
+        matches!(self.find_lexical_owner(), LexicalOwner::Function(_, function)
+            if self.file.is_derived_constructor(function))
+    }
+
     fn get_derived_constructor_this(&mut self, owner: ScopeId) -> ValueId {
         let value = self.get_slot(owner, ScopeSlot::This);
         if self.scopes.initialized_this.contains(&value) {

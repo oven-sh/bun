@@ -125,6 +125,33 @@ devTest("onResolve that declines an html page's script keeps the page loading", 
     await c.expectMessage("hello");
   },
 });
+devTest("onLoad errors without a line reach the overlay", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "errors",
+        setup(build) {
+          build.onLoad({ filter: /script\\.ts$/ }, async ({ path }) => {
+            if ((await Bun.file(path).text()).includes("bad")) return { errors: [{ text: "first" }, { text: "second" }] };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./script.ts"] }),
+    "script.ts": `console.log("one"); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one");
+    await dev.write("script.ts", "bad", { errors: ["script.ts: error: first", "script.ts: error: second"] });
+    await dev.write("script.ts", `console.log("two");`);
+    await c.expectMessage("two");
+  },
+});
 devTest("onResolve that declines the built-in react refresh runtime keeps the page building", {
   files: {
     "bunfig.toml": `

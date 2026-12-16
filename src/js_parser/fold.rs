@@ -328,14 +328,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // something else without paying the cost of a whole-tree traversal during
                     // module linking just to rewrite these EDot expressions.
                     if p.options.bundle {
-                        if p.import_items_for_namespace.contains_key(&id.ref_) {
+                        if let Some(items) = p.import_items_for_namespace.get(&id.ref_) {
                             // Note: split into lookup → (maybe new_symbol) → re-borrow for borrowck.
-                            let existing = p
-                                .import_items_for_namespace
-                                .get(&id.ref_)
-                                .unwrap()
-                                .get(name)
-                                .copied();
+                            let existing = items.get(name).copied();
                             let ref_ = match existing {
                                 Some(loc_ref) => loc_ref.ref_,
                                 None => {

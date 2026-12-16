@@ -10,7 +10,7 @@ use bun_alloc::Arena as Bump;
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
 use bun_ast::{Loc, Range, Source};
-use bun_collections::VecExt;
+use bun_collections::{MapEntry, VecExt};
 use bun_core::Output;
 use bun_core::{MutableString, strings};
 
@@ -535,21 +535,17 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
     // stub methods for ImportScanner duck typing
 
     pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) {
-        if self.named_exports.get(alias).is_some() {
+        let MapEntry::Vacant(entry) = self.named_exports.entry_ref(alias) else {
             // Duplicate exports are an error
             Output::panic(format_args!(
                 "In generated file, duplicate export \"{}\"",
                 bstr::BStr::new(alias),
             ));
-        } else {
-            self.named_exports.put(
-                alias,
-                NamedExport {
-                    alias_loc: Loc::EMPTY,
-                    ref_,
-                },
-            );
-        }
+        };
+        entry.insert(NamedExport {
+            alias_loc: Loc::EMPTY,
+            ref_,
+        });
     }
 
     pub(crate) fn record_exported_binding(&mut self, binding: Binding) {

@@ -1,5 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir, tls } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  libcPathForDlopen,
+  tempDir,
+  tls,
+  withoutAsanQuarantine,
+} from "harness";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
 import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
@@ -246,6 +256,18 @@ test.concurrent("threads have the whole environment after one of them has change
     stdout: "30000 first\n30000 second\n30000 second\n",
   });
 });
+
+// Each has a body of 1 MB. The second worker is past an `await`, which counts as a turn of its event loop.
+test.concurrent.each(["function", "async function"])(
+  "stopped servers are freed though a Thread that only blocks, in its %s, has collected them",
+  async kind => {
+    const onOneNativeThread = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = withoutAsanQuarantine({ ...bunEnv, ...onOneNativeThread });
+    const command = [bunExe(), "--useJSThreads", join(import.meta.dir, "footprint-servers-fixture.js"), kind];
+    // 80 of them stayed.
+    expect(await runWith(env, [...command, isASAN || isDebug ? "50" : "30"])).toEqual(ok);
+  },
+);
 
 describe.concurrent.each(["TCP", "TLS"])("spare event loops that have received by %s", protocol => {
   const onOneNativeThread = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };

@@ -56,6 +56,20 @@ impl Owner {
         })
     }
 
+    /// For a finalizer that leaves work on an object of the Thread `id` of its own VM. It runs on whichever Thread is the
+    /// current one, which may never tick, and the object's Thread can have suspended a callback that uses the object.
+    pub fn of_finalized(vm: &VirtualMachine, id: u64) -> Self {
+        Self {
+            vm: vm.handle_ref().clone(),
+            id,
+        }
+    }
+
+    /// The ID of the current Thread, which will have an event loop. 0 outside a Thread.
+    pub fn id_of_current_thread(vm: &VirtualMachine) -> u64 {
+        Self::of_current_thread(vm).map_or(0, |owner| owner.id)
+    }
+
     /// For the owner of something that takes tasks, which has an event loop.
     pub fn is_current_thread(&self, vm: &VirtualMachine) -> bool {
         self.vm == *vm.handle_ref() && (self.id == 0 || self.id == seats::owner())

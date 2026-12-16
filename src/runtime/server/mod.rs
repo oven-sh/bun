@@ -1198,7 +1198,16 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // The task frees the server, outside the finalizer that can drop the last ref.
         let vm = server.vm;
-        vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
+        match server.owner() {
+            None => vm.enqueue_task(bun_event_loop::Task::new::<Self>(server)),
+            Some(owner) => owner.post::<Self>(server),
+        }
+    }
+
+    /// Where a finalizer leaves what there is to do for the server. None outside a Thread.
+    pub(crate) fn owner(&self) -> Option<jsc::js_threads::Owner> {
+        let id = self.shared_location.get()?.id_of_thread;
+        (id != 0).then(|| jsc::js_threads::Owner::of_finalized(self.vm(), id))
     }
 
     fn on_listen(&self, listened: Result<uws_sys::OwnedListenSocket, uws_sys::app::ListenError>) {

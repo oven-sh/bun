@@ -1773,6 +1773,7 @@ impl<const SSL: bool> NewServer<SSL> {
             url: self.get_url_as_string().to_owned_slice(),
             hostname: self.hostname(),
             port: self.get_port(),
+            id_of_thread: bun_jsc::js_threads::Owner::id_of_current_thread(self.vm()),
         }));
     }
 
@@ -2395,4 +2396,6 @@ pub(super) struct Location {
     url: Vec<u8>,
     hostname: Option<Vec<u8>>,
     port: Option<u16>,
+    /// 0 outside a Thread.
+    pub(super) id_of_thread: u64,
 }

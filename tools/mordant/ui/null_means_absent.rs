@@ -288,3 +288,16 @@ impl Bytes {
 }
 
 fn main() {}
+
+// Fine: only debug code hands it to the test. Flagged: the other one.
+struct Handed {
+    in_debug: *const u8,
+    always: *const u8,
+}
+fn is_live(it: *const u8) -> bool {
+    !it.is_null()
+}
+fn handed(it: &Handed) -> Option<Handed> {
+    debug_assert!(is_live(it.in_debug));
+    is_live(it.always).then_some(Handed { in_debug: ptr::null(), always: ptr::null() })
+}

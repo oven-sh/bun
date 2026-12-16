@@ -630,6 +630,7 @@ A CommonJS file that calls `require()` on an ES module that imports it forms a c
 Under `bun test --aot`, threads share the loading of these cycles if any file of the run, including a dependency:
 
 - Can mock a module. Any `spyOn()` of an object can count, if the compiler can't rule out that the object is a module's exports.
+- Calls `resetModules()`.
 - Names a module that is missing at compile time, such as an optional dependency.
 - Registers a plugin with `onResolve()` or `module()`. Other uses of `Bun.plugin()` can count too.
 

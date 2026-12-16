@@ -622,24 +622,30 @@ impl Expr {
                     *rotations_left -= 1;
                     return before.join_with_comma(bump, join(bump, op, last, b, rotations_left));
                 }
-
-                // "a op (b op c)" => "(a op b) op c"
-                // "a op (b op (c op d))" => "((a op b) op c) op d"
-                if let Some((left, right)) = operands_of(b, op) {
-                    *rotations_left -= 1;
-                    return join(
-                        bump,
-                        op,
-                        join(bump, op, a, left, rotations_left),
-                        right,
-                        rotations_left,
-                    );
-                }
             }
-            binary(bump, op, a, b)
+
+            // "a op (b op c)" => "(a op b) op c"
+            // "a op (b op (c op d))" => "((a op b) op c) op d"
+            let mut chain = bun_collections::smallvec::SmallVec::<[Expr; 8]>::new();
+            let mut first = b;
+            while let Some((left, right)) = operands_of(first, op) {
+                // Rotating only a part of "b" would add parentheses for each operand that joins it
+                if chain.len() as u32 == *rotations_left {
+                    return binary(bump, op, a, b);
+                }
+                chain.push(right);
+                first = left;
+            }
+            *rotations_left -= chain.len() as u32;
+            let mut joined = binary(bump, op, a, first);
+            while let Some(right) = chain.pop() {
+                joined = join(bump, op, joined, right, rotations_left);
+            }
+            joined
         }
 
         // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
+        // With this limit it gets parentheses once for every 128 operands.
         join(bump, op, a, b, &mut 128)
     }
 

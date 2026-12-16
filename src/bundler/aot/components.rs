@@ -60,7 +60,7 @@ fn parse(
             set_main_inlining(worker, inlines_main);
         });
         // Load fails the build on a macro import, so nothing is lost by disabling macros here.
-        worker.transpiler_for_target(TARGET).options.no_macros = true;
+        worker.transpiler.options.no_macros = true;
         set_main_inlining(&mut worker, false);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;
@@ -79,8 +79,7 @@ fn parse(
 
 /// A worker may run an entry point too, so the load folds `import.meta.main` there, not the parser.
 fn set_main_inlining(worker: &mut Worker, inlines_main: bool) {
-    let options = &mut worker.transpiler_for_target(TARGET).options;
-    options.inline_entrypoint_import_meta_main = inlines_main;
+    worker.transpiler.options.inline_entrypoint_import_meta_main = inlines_main;
 }
 
 fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'static> {

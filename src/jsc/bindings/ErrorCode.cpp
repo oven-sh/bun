@@ -2,7 +2,6 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
-#include "DOMException.h"
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -22,13 +21,11 @@
 #include "wtf/text/ASCIILiteral.h"
 #include "wtf/text/MakeString.h"
 #include "wtf/text/WTFString.h"
-#include "AbortSignal.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
 #if ENABLE(AOT)
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
 #include "JavaScriptCore/JSInternalFieldObjectImplInlines.h"
-#include "JSDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include <atomic>
 #include "ErrorCode.h"
@@ -1492,29 +1489,6 @@ JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobal
     return {};
 }
 
-JSC::EncodedJSValue INVALID_URL_SCHEME(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& expectedScheme)
-{
-    auto message = makeString("The URL must be of scheme "_s, expectedScheme);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_URL_SCHEME, message));
-    throwScope.release();
-    return {};
-}
-JSC::EncodedJSValue INVALID_FILE_URL_HOST(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& platform)
-{
-    auto message = makeString("File URL host must be \"localhost\" or empty on "_s, platform);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_HOST, message));
-    throwScope.release();
-    return {};
-}
-/// `File URL path {suffix}`
-JSC::EncodedJSValue INVALID_FILE_URL_PATH(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const ASCIILiteral suffix)
-{
-    auto message = makeString("File URL path "_s, suffix);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_PATH, message));
-    throwScope.release();
-    return {};
-}
-
 JSC::EncodedJSValue UNKNOWN_ENCODING(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::StringView encoding)
 {
     MessageBuilder message;
@@ -2050,31 +2024,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMakeAbortError, (JSC::JSGlobalObject * lexica
     return JSC::JSValue::encode(error);
 }
 
-JSC::JSValue WebCore::toJS(JSC::JSGlobalObject* globalObject, CommonAbortReason abortReason)
-{
-    switch (abortReason) {
-    case CommonAbortReason::Timeout: {
-        return createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation timed out."_s);
-    }
-    case CommonAbortReason::UserAbort: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The operation was aborted."_s);
-    }
-    case CommonAbortReason::ConnectionClosed: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The connection was closed."_s);
-    }
-    default: {
-        break;
-    }
-    }
-
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-extern "C" JSC::EncodedJSValue WebCore__CommonAbortReason__toJS(JSC::JSGlobalObject* globalObject, WebCore::CommonAbortReason abortReason)
-{
-    return JSC::JSValue::encode(WebCore::toJS(globalObject, abortReason));
-}
-
 JSC::JSObject* Bun::createInvalidThisError(JSC::JSGlobalObject* globalObject, const String& message)
 {
     return Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_THIS, message);
@@ -2086,6 +2035,12 @@ NEVER_INLINE JSC::EncodedJSValue Bun::throwInvalidThisCallError(JSC::JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     throwInvalidThisError(globalObject, scope, callFrame->thisValue(), typeName);
     return {};
+}
+
+NEVER_INLINE void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, const ASCIILiteral typeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    throwInvalidThisError(globalObject, scope, JSC::JSValue::decode(thisValue), typeName);
 }
 
 void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSValue thisValue, const ASCIILiteral typeName)
@@ -2158,6 +2113,7 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_HTTP2_TOO_MANY_ORIGINS, 1, { "The server sent more ORIGIN frames than the allowed number of "_s, ""_s, ""_s } },
     { ErrorCode::ERR_HTTP2_PAYLOAD_FORBIDDEN, 1, { "Responses with "_s, " status must not have a payload"_s, ""_s } },
     { ErrorCode::ERR_HTTP2_INVALID_INFO_STATUS, 1, { "Invalid informational status code: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_HTTP2_UNSUPPORTED_PROTOCOL, 1, { "protocol \""_s, "\" is unsupported."_s, ""_s } },
     { ErrorCode::ERR_HTTP_INVALID_HEADER_VALUE, 2, { "Invalid value \""_s, "\" for header \""_s, "\""_s } },
     { ErrorCode::ERR_HTTP_HEADERS_SENT, 1, { "Cannot "_s, " headers after they are sent to the client"_s, ""_s } },
     { ErrorCode::ERR_UNESCAPED_CHARACTERS, 1, { ""_s, " contains unescaped characters"_s, ""_s } },
@@ -2176,6 +2132,12 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_VM_MODULE_STATUS, 1, { "Module status "_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZSTD_INVALID_PARAM, 1, { ""_s, " is not a valid zstd parameter"_s, ""_s } },
     { ErrorCode::ERR_INSPECTOR_COMMAND, 1, { "Inspector error "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ARCHIVE_TOO_LARGE, 1, { "ZIP archive structure exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_NOT_FOUND, 1, { "no such entry "_s, " in the archive"_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_TOO_LARGE, 1, { "ZIP entry exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_INVALID_ARCHIVE, 1, { "invalid ZIP archive: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_NOT_WRITABLE, 0, { "this archive was not opened for writing"_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_UNSUPPORTED_FEATURE, 1, { "unsupported ZIP feature: "_s, ""_s, ""_s } },
 };
 
 static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::ThrowScope& scope, const SimpleErrorMessage& entry)
@@ -2622,6 +2584,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_SOCKET_CLOSED_BEFORE_CONNECTION, "Socket closed before the connection was established"_s));
     case ErrorCode::ERR_TLS_RENEGOTIATION_DISABLED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_RENEGOTIATION_DISABLED, "TLS session renegotiation disabled for this socket"_s));
+    case ErrorCode::ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED:
+        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED, "Failed to set PSK identity hint"_s));
     case ErrorCode::ERR_TLS_RENEGOTIATION_UNSUPPORTED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_RENEGOTIATION_UNSUPPORTED, "TLS session renegotiation is unsupported by this TLS implementation"_s));
     case ErrorCode::ERR_UNAVAILABLE_DURING_EXIT:
@@ -2684,6 +2648,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_TRAILER_INVALID, "Trailers are invalid with this transfer encoding"_s));
     case ErrorCode::ERR_HTTP_SOCKET_ASSIGNED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ASSIGNED, "ServerResponse has an already assigned socket"_s));
+    case ErrorCode::ERR_HTTP_SOCKET_ENCODING:
+        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ENCODING, "Changing the socket encoding is not allowed per RFC7230 Section 3."_s));
     case ErrorCode::ERR_STREAM_RELEASE_LOCK:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_RELEASE_LOCK, "Stream reader cancelled via releaseLock()"_s));
     case ErrorCode::ERR_SOCKET_CONNECTION_TIMEOUT:

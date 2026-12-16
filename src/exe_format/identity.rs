@@ -380,17 +380,12 @@ fn find_file_offset(sections: &[u8], rva: u32) -> Result<usize, IdentityError> {
 mod process {
     use core::slice;
 
-    use bun_sys::elf::find_loaded_module;
+    use bun_sys::elf::find_own_module;
 
     use super::{IdentityError, PT_NOTE, find_build_id, note_alignment};
 
     pub(super) fn find_identity() -> Result<[u8; 16], IdentityError> {
-        let address = super::find_process_identity as *const () as usize;
-        let module = find_loaded_module(address).ok_or(IdentityError::Malformed)?;
-        // SAFETY: this function's own object is never unloaded, so the loader keeps its
-        // `program_header_count` program headers mapped.
-        let headers =
-            unsafe { slice::from_raw_parts(module.program_headers, module.program_header_count) };
+        let (module, headers) = find_own_module().ok_or(IdentityError::Malformed)?;
         headers
             .iter()
             .filter(|segment| segment.p_type == PT_NOTE)
@@ -407,33 +402,17 @@ mod process {
 
 #[cfg(target_os = "macos")]
 mod process {
-    use core::slice;
+    use bun_sys::macho::{MAIN_EXECUTABLE_HEADER, main_executable_load_commands};
 
     use super::{IdentityError, find_uuid};
     use crate::macho_types::MH_MAGIC_64;
 
-    unsafe extern "C" {
-        /// The linker's name for the header of the executable it links. dyld's image 0 is not
-        /// always that one: it puts the libraries of `DYLD_INSERT_LIBRARIES` in front.
-        /// It is mapped read-only for the life of the process, so reading it is safe.
-        #[link_name = "_mh_execute_header"]
-        safe static MAIN_EXECUTABLE_HEADER: bun_sys::macho::mach_header_64;
-    }
-
     pub(super) fn find_identity() -> Result<[u8; 16], IdentityError> {
-        let header_address = &raw const MAIN_EXECUTABLE_HEADER;
         let header = MAIN_EXECUTABLE_HEADER;
         if header.magic != MH_MAGIC_64 {
             return Err(IdentityError::UnrecognizedExecutable);
         }
-        // SAFETY: `sizeofcmds` bytes of load commands follow the header in the same mapped segment.
-        let commands = unsafe {
-            slice::from_raw_parts(
-                header_address.add(1).cast::<u8>(),
-                header.sizeofcmds as usize,
-            )
-        };
-        find_uuid(header.ncmds, commands)
+        find_uuid(header.ncmds, main_executable_load_commands())
     }
 }
 

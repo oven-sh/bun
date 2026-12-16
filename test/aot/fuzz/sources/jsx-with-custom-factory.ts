@@ -5,5 +5,6 @@ import { Random } from "../random";
 
 export default endless("jsx with custom factory", index => ({
   name: `seed ${index + 1}, ${modes[index % modes.length]}.`,
+  flags: modes[index % modes.length] === "automatic for development" ? ["--development"] : undefined,
   make: () => ({ file: "main.tsx", ...generate(new Random(index + 1), modes[index % modes.length]) }),
 }));

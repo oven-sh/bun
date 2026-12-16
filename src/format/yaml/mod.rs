@@ -6,7 +6,7 @@ mod printer;
 mod scalar;
 
 use crate::css::doc::{self, Doc, Elements};
-use crate::options::{QuoteStyle, TrailingCommas};
+use crate::options::TrailingCommas;
 use crate::range::Offsets;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
@@ -110,14 +110,13 @@ fn write_document(
         tree: &tree,
         text,
         prose_wrap: options.prose_wrap,
-        single_quote: matches!(options.quote_style, QuoteStyle::Single),
+        quote_style: options.quote_style,
         bracket_spacing: options.bracket_spacing.value(),
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
         // Without indentation there's no structure, so oxfmt uses at least 1.
         tab_width: (options.indent_width.value()).max(u32::from(options.flavor.is_oxfmt())),
-        is_oxfmt: options.flavor.is_oxfmt(),
+        flavor: options.flavor,
         is_last_document: true,
-        is_first_item_ignored: false,
         comment_in_brackets: None,
         printed_empty_lines: vec![false; text.len() + 1],
         last_group_id: 0,

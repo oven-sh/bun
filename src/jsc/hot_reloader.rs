@@ -5,19 +5,14 @@ use bun_bundler::Transpiler;
 #[cfg(not(windows))]
 use bun_collections::StringHashMap;
 use bun_collections::StringSet;
-#[cfg(not(windows))]
-use bun_core::ZStr;
 use bun_core::{Output, ZBox};
-#[cfg(not(windows))]
-use bun_paths::SEP;
-#[cfg(not(windows))]
-use bun_paths::strings;
+use bun_paths::Path;
 #[cfg(not(windows))]
 use bun_ptr::BackRef;
 use bun_resolver::Resolver;
+use bun_resolver::fs::FileSystem;
 #[cfg(not(windows))]
-use bun_resolver::fs::PathName;
-use bun_resolver::fs::{self as Fs, FileSystem};
+use bun_resolver::fs::{self as Fs, PathName};
 use bun_sys::Fd;
 use bun_watcher::WatchItemColumns as _;
 use bun_watcher::{Op as WatchOp, OwnedWatcher, Watcher};
@@ -40,7 +35,7 @@ pub fn enable_hot_module_reloading(
     }
     let reloader = HotReloader {
         reload_immediately: vm.hot_reload.get() == HotReload::Watch,
-        verbose: (vm.log_ref()).is_some_and(|l| l.level.at_least(bun_ast::Level::Info)),
+        verbose: vm.log.level.get().at_least(bun_ast::Level::Info),
         main: MainFile::init(entry_path.unwrap_or(b"")),
         reload_handle: Some(vm.handle()),
         changed_paths: ChangedPaths {
@@ -73,7 +68,7 @@ struct ChangedPaths {
 impl ChangedPaths {
     fn record(&mut self, path: &[u8]) {
         if self.trigger_file.is_some() && !path.is_empty() {
-            bun_core::handle_oom(self.paths.insert(path));
+            self.paths.insert(path);
         }
     }
 
@@ -157,7 +152,7 @@ impl MainFile {
             ..Default::default()
         };
 
-        if let Some(dir) = bun_core::dirname(file) {
+        if let Some(dir) = bun_paths::dirname(file) {
             debug_assert!(bun_core::is_slice_in_buffer(dir, file));
             debug_assert!(file.len() > dir.len() + 1);
             main.dir_hash = Watcher::get_hash(&file[0..dir.len() + 1]);
@@ -212,7 +207,7 @@ impl HotReloader {
             Output::flush();
             self.changed_paths.write_trigger_file();
             bun_removable_features::removable_body!(HotReload, Abort, {
-                bun_core::reload_process(self.clear_screen, false);
+                bun_core::reload_process(self.clear_screen, bun_core::OnReloadFailure::Exit);
             });
             unreachable!();
         }
@@ -221,7 +216,7 @@ impl HotReloader {
         PENDING_RELOADS.fetch_add(1, Ordering::Relaxed);
 
         BunDebugger__willHotReload();
-        let _ = handle.post(crate::LoopKind::Regular, Box::new(HotReloadTask));
+        let _ = handle.post::<HotReloadTask>(Box::new(HotReloadTask));
 
         // The JS thread emits kill-signal listeners then execve; if it's stuck in sync code it
         // never drains the posted task. Arm a one-shot timer that forces the reload after a
@@ -248,7 +243,7 @@ fn arm_watch_reload_grace_timer(clear_screen: bool) {
         crate::node_compile_cache::persist_now();
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(clear_screen, false);
+            bun_core::reload_process(clear_screen, bun_core::OnReloadFailure::Exit);
         });
         unreachable!();
     };
@@ -306,7 +301,7 @@ impl HotReloader {
                 .env()
                 .has_set_no_clear_terminal_on_reload(!Output::enable_ansi_colors_stdout()),
             #[cfg(not(windows))]
-            loaders: bun_core::handle_oom(transpiler.options.loaders.clone()),
+            loaders: transpiler.options.loaders.clone(),
             verbose: false,
             main: MainFile::default(),
             #[cfg(not(windows))]
@@ -343,7 +338,7 @@ impl HotReloader {
 
     #[cfg(not(windows))]
     fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
-        self.tombstones.put(key, value).expect("unreachable");
+        self.tombstones.put(key, value);
     }
 
     #[cfg(not(windows))]
@@ -352,14 +347,13 @@ impl HotReloader {
     }
 
     /// Returns `key`'s cached listing, or `None` if it isn't cached or the cached result is a read error.
-    /// Resolver threads rewrite the cache under `entries_mutex`. The slot is never freed.
+    /// Resolver threads rewrite the cache under the `entries` lock. The slot is never freed.
     #[cfg(not(windows))]
     fn cached_dir_entry(
-        rfs: &mut Fs::file_system::RealFS,
+        rfs: &Fs::file_system::RealFS,
         key: &[u8],
     ) -> Option<BackRef<Fs::EntriesOption>> {
-        let _entries_lock = rfs.entries_mutex.lock_guard();
-        match rfs.entries.get(key) {
+        match rfs.entries.lock().get(key) {
             Some(existing @ Fs::EntriesOption::Entries(_)) => Some(BackRef::new(existing)),
             _ => None,
         }
@@ -388,12 +382,13 @@ impl bun_watcher::WatcherContext for HotReloader {
         let parents = watchlist.items_parent_hash();
         let files = watchlist.items_file();
         let mut changed = false;
-        let fs: &mut FileSystem = FileSystem::instance();
+        let fs = FileSystem::get();
         let top_level_dir = fs.top_level_dir();
-        let rfs: &mut Fs::file_system::RealFS = &mut fs.fs;
+        let rfs = &fs.fs;
         #[cfg(windows)]
         let _ = (changed_files, parents, files);
-        let mut _on_file_update_path_buf = bun_paths::path_buffer_pool::get();
+        #[cfg(not(windows))]
+        let mut changed_path = Path::new();
 
         for event in events.iter() {
             // Stale udata: kevent.udata can outlive a swapRemove in flushEvictions.
@@ -420,10 +415,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                     if self.verbose {
                         Self::debug(format_args!(
                             "File changed: {}",
-                            bstr::BStr::new(bun_paths::resolve_path::relative(
-                                top_level_dir,
-                                file_path
-                            ))
+                            bstr::BStr::new(Path::relative(top_level_dir, file_path).as_bytes())
                         ));
                     }
 
@@ -478,35 +470,14 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 }
 
                                 if event.op.contains(WatchOp::WRITE) {
-                                    // Check if the entrypoint now exists after an atomic save.
-                                    // If we previously got a NOTE_RENAME on the entrypoint (vim renamed
-                                    // the file), this directory write event signals that the new
-                                    // file has been re-created. Verify it exists and trigger reload.
+                                    // An atomic save (vim) renames the entrypoint away, then creates it again.
                                     if self.main.is_waiting_for_dir_change
                                         && self.main.dir_hash == current_hash
+                                        && files[event.index as usize].is_some()
                                     {
-                                        // `.is_ok()` only checks faccessat didn't
-                                        // error (it errs only on NAMETOOLONG), not
-                                        // that the file exists; harmless in
-                                        // practice (re-watching a missing
-                                        // entrypoint is a no-op downstream).
-                                        let mut name_buf = [0u8; 256];
-                                        let basename = bun_paths::basename(self.main.file);
-                                        let exists = if basename.len() < name_buf.len() {
-                                            name_buf[..basename.len()].copy_from_slice(basename);
-                                            let z =
-                                                ZStr::nul_terminate(&mut name_buf, basename.len());
-                                            files[event.index as usize].as_ref().is_some_and(
-                                                |dir| bun_sys::faccessat(dir.fd(), z).is_ok(),
-                                            )
-                                        } else {
-                                            false
-                                        };
-                                        if exists {
-                                            self.main.is_waiting_for_dir_change = false;
-                                            self.changed_paths.record(self.main.file);
-                                            changed = true;
-                                        }
+                                        self.main.is_waiting_for_dir_change = false;
+                                        self.changed_paths.record(self.main.file);
+                                        changed = true;
                                     }
                                 }
 
@@ -517,23 +488,8 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     for (entry_id, parent_hash) in parents.iter().enumerate() {
                                         if *parent_hash == current_hash {
                                             let affected_path: &[u8] = &file_paths[entry_id];
-                                            // bun_sys::access takes a &ZStr; build one on the
-                                            // stack from the &[u8] watch-list slice.
-                                            let was_deleted = {
-                                                let mut zbuf = bun_paths::path_buffer_pool::get();
-                                                if affected_path.len() >= zbuf.len() {
-                                                    false
-                                                } else {
-                                                    zbuf[..affected_path.len()]
-                                                        .copy_from_slice(affected_path);
-                                                    let z = ZStr::nul_terminate(
-                                                        &mut zbuf,
-                                                        affected_path.len(),
-                                                    );
-                                                    bun_sys::access(z, libc::F_OK).is_err()
-                                                }
-                                            };
-                                            if !was_deleted {
+                                            let path = Path::from(affected_path);
+                                            if bun_sys::access(&path, libc::F_OK).is_ok() {
                                                 continue;
                                             }
 
@@ -587,19 +543,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 if changed_name != main_basename {
                                     continue;
                                 }
-                                let main_exists = {
-                                    let mut zbuf = bun_paths::path_buffer_pool::get();
-                                    if self.main.file.len() >= zbuf.len() {
-                                        false
-                                    } else {
-                                        zbuf[..self.main.file.len()]
-                                            .copy_from_slice(self.main.file);
-                                        let z =
-                                            ZStr::nul_terminate(&mut zbuf, self.main.file.len());
-                                        bun_sys::access(z, libc::F_OK).is_ok()
-                                    }
-                                };
-                                if main_exists {
+                                if bun_sys::exists(self.main.file) {
                                     self.changed_paths.record(self.main.file);
                                     changed = true;
                                 }
@@ -611,11 +555,8 @@ impl bun_watcher::WatcherContext for HotReloader {
                             let mut last_file_hash: bun_watcher::HashType =
                                 bun_watcher::HashType::MAX;
 
-                            'names: for &changed_name in affected {
-                                if changed_name.is_empty()
-                                    || changed_name[0] == b'~'
-                                    || changed_name[0] == b'.'
-                                {
+                            for &changed_name in affected {
+                                if matches!(changed_name.first(), None | Some(b'~' | b'.')) {
                                     continue;
                                 }
 
@@ -633,13 +574,13 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     let path_string: bun_ptr::Interned;
                                     let file_hash: bun_watcher::HashType;
                                     let abs_path: &[u8] = 'brk: {
-                                        // Probe `.data` under `entries_mutex`; a
+                                        // Probe `.data` under the `entries` lock; a
                                         // resolver at a newer generation rewrites
                                         // the map in place under that lock. The
-                                        // entry pointer stays valid after unlock
+                                        // entry stays valid after unlock
                                         // (EntryStore-owned).
                                         let looked_up = {
-                                            let _entries_lock = rfs.entries_mutex.lock_guard();
+                                            let _entries_lock = rfs.entries.lock();
                                             (dir_ent.try_entries().ok())
                                                 .and_then(|it| it.get(changed_name))
                                         };
@@ -649,8 +590,8 @@ impl bun_watcher::WatcherContext for HotReloader {
                                             {
                                                 // Every cached-`Entry` rewrite takes
                                                 // the per-entry mutex.
-                                                let _entry_guard = ent.mutex.lock_guard();
-                                                ent.set_cache_fd(Fd::INVALID);
+                                                let _entry_guard = ent.lock();
+                                                ent.set_fd_locked(Fd::INVALID);
                                                 ent.need_stat.store(
                                                     true,
                                                     core::sync::atomic::Ordering::Release,
@@ -688,37 +629,10 @@ impl bun_watcher::WatcherContext for HotReloader {
 
                                             break 'brk path_string.as_bytes();
                                         } else {
-                                            let file_path_without_trailing_slash =
-                                                strings::trim_right(file_path, &[SEP]);
-                                            if file_path_without_trailing_slash.len()
-                                                + changed_name.len()
-                                                >= _on_file_update_path_buf.len()
-                                            {
-                                                continue 'names;
-                                            }
-                                            _on_file_update_path_buf
-                                                [0..file_path_without_trailing_slash.len()]
-                                                .copy_from_slice(file_path_without_trailing_slash);
-                                            _on_file_update_path_buf
-                                                [file_path_without_trailing_slash.len()] = SEP;
-
-                                            // The separator written at index `len` is
-                                            // immediately overwritten by the
-                                            // `changed_name` copy, and the slice takes
-                                            // one stale byte past the copy. Deliberate:
-                                            // changing it would change the resulting
-                                            // path hash.
-                                            _on_file_update_path_buf
-                                                [file_path_without_trailing_slash.len()
-                                                    ..file_path_without_trailing_slash.len()
-                                                        + changed_name.len()]
-                                                .copy_from_slice(changed_name);
-                                            let path_slice = &_on_file_update_path_buf[0
-                                                ..file_path_without_trailing_slash.len()
-                                                    + changed_name.len()
-                                                    + 1];
-                                            file_hash = Watcher::get_hash(path_slice);
-                                            break 'brk path_slice;
+                                            changed_path.set(file_path);
+                                            changed_path.push(changed_name);
+                                            file_hash = Watcher::get_hash(&changed_path);
+                                            break 'brk &changed_path;
                                         }
                                     };
 
@@ -731,10 +645,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     if self.verbose {
                                         Self::debug(format_args!(
                                             "File change: {}",
-                                            bstr::BStr::new(bun_paths::resolve_path::relative(
-                                                top_level_dir,
-                                                abs_path,
-                                            ))
+                                            bstr::BStr::new(
+                                                Path::relative(top_level_dir, abs_path).as_bytes()
+                                            )
                                         ));
                                     }
                                 }
@@ -744,10 +657,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                         if self.verbose {
                             Self::debug(format_args!(
                                 "Dir change: {} (affecting {})",
-                                bstr::BStr::new(bun_paths::resolve_path::relative(
-                                    top_level_dir,
-                                    file_path
-                                )),
+                                bstr::BStr::new(
+                                    Path::relative(top_level_dir, file_path).as_bytes()
+                                ),
                                 affected.len()
                             ));
                         }

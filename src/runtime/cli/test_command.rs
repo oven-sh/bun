@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -20,8 +21,7 @@ use bun_options_types::aot_options::ReplacedByTests;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals};
 use bun_paths as bun_path;
-use bun_paths::resolve_path;
-use bun_paths::string_paths::without_leading_path_separator;
+use bun_paths::{Path, dirname_or_root, without_trailing_sep};
 use bun_ptr::{CellExt as _, Interned};
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self, Fd, File};
@@ -34,15 +34,6 @@ mod coverage {
         ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
     };
 
-    /// Less-than predicate adapted to the `Ordering` shape `sort_by` wants.
-    #[inline]
-    pub(super) fn is_less_than_cmp(
-        a: &&mut ByteRangeMapping,
-        b: &&mut ByteRangeMapping,
-    ) -> core::cmp::Ordering {
-        bun_core::order(a.source_url.slice(), b.source_url.slice())
-    }
-
     pub(super) fn is_ignored(
         ignore_patterns: &[bun_glob::Prepared<&[u8]>],
         relative_dir: &[u8],
@@ -51,7 +42,7 @@ mod coverage {
         if ignore_patterns.is_empty() {
             return false;
         }
-        let relative_path = bun_paths::resolve_path::relative(relative_dir, source_url);
+        let relative_path: &[u8] = &bun_paths::Path::relative(relative_dir, source_url);
         ignore_patterns
             .iter()
             .any(|pattern| pattern.r#match(relative_path).matches())
@@ -278,27 +269,19 @@ fn for_each_pattern_that_loads(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
 
 // The folder of the package that `name` names for a file in `folder`.
 fn find_folder_of_package(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> {
-    let mut ancestor = folder;
-    loop {
-        let installed = bun_core::ZBox::from_bytes([ancestor, b"/node_modules/", name].concat());
-        if bun_sys::directory_exists_at(Fd::cwd(), &installed).unwrap_or(false) {
-            let mut real = bun_paths::path_buffer_pool::get();
-            return Some(match bun_sys::realpath(&installed, &mut real) {
-                Ok(real) => real.to_vec(),
-                Err(_) => installed.as_bytes().to_vec(),
-            });
-        }
-        let parent = resolve_path::dirname::<bun_path::platform::Auto>(ancestor);
-        if parent.len() >= ancestor.len() || parent.is_empty() {
-            return None;
-        }
-        ancestor = strings::without_trailing_slash(parent);
-    }
+    let installed = bun_path::ancestors(folder)
+        .map(|ancestor| Path::from_parts(&[ancestor, b"node_modules", name]))
+        .find(|it| bun_sys::directory_exists_at(Fd::cwd(), it).unwrap_or(false))?;
+    let mut real = bun_paths::path_buffer_pool::get();
+    Some(match bun_sys::realpath(&installed, &mut real) {
+        Ok(real) => real.to_vec(),
+        Err(_) => installed.to_vec(),
+    })
 }
 
 // Whether the folder is a package: it has a package.json with a name.
 fn holds_named_manifest(folder: &[u8]) -> bool {
-    let manifest = [folder, b"/package.json"].concat();
+    let manifest = bun_paths::Path::from_parts(&[folder, b"package.json"]);
     File::read_from(Fd::cwd(), &manifest).is_ok_and(|text| strings::contains(&text, b"\"name\""))
 }
 
@@ -320,7 +303,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -351,7 +334,7 @@ fn add_files_behind_pattern(
     suffix: &[u8],
     found: &mut Vec<Box<[u8]>>,
 ) {
-    let folder = strings::without_trailing_slash(folder);
+    let folder = without_trailing_sep(folder);
     let Some(slash) = strings::last_index_of_char(prefix, b'/') else {
         return;
     };
@@ -361,21 +344,16 @@ fn add_files_behind_pattern(
         [b'/', ..] => (!written_folder.is_empty()).then(|| written_folder.to_vec()),
         // As long as it stays in the package of the file.
         [b'.', ..] => {
-            let joined = resolve_path::join_abs_string::<bun_path::platform::Auto>(
-                folder,
-                &[written_folder],
-            )
-            .to_vec();
+            let joined = Path::resolve(&[folder, written_folder]).to_vec();
             let mut package = folder;
             while !holds_named_manifest(package) {
-                let parent = resolve_path::dirname::<bun_path::platform::Auto>(package);
-                let parent = strings::without_trailing_slash(parent);
+                let parent = without_trailing_sep(dirname_or_root(package));
                 if parent.len() >= package.len() || parent.is_empty() {
                     break;
                 }
                 package = parent;
             }
-            joined.starts_with(package).then_some(joined)
+            (bun_path::strip_prefix(&joined, package).is_some()).then_some(joined)
         }
         _ => {
             let parts_of_name = if prefix.starts_with(b"@") { 2 } else { 1 };
@@ -389,7 +367,7 @@ fn add_files_behind_pattern(
         }
     };
     if let Some(root) = root {
-        add_files_below(strings::without_trailing_slash(&root), start, suffix, found);
+        add_files_below(without_trailing_sep(&root), start, suffix, found);
     }
 }
 
@@ -401,18 +379,11 @@ fn find_all_that_is_reached_from(
     const EXTENSIONS: [&[u8]; 8] = [
         b".ts", b".tsx", b".js", b".jsx", b".mjs", b".cjs", b".mts", b".cts",
     ];
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let mut position_of = bun_collections::StringHashMap::<u32>::default();
     let mut paths = roots;
     for (position, path) in paths.iter().enumerate() {
-        let _ = position_of.put(path, position as u32);
+        position_of.put(path, position as u32);
     }
     let mut imports: Vec<Vec<u32>> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
@@ -430,12 +401,12 @@ fn find_all_that_is_reached_from(
         );
         sizes.append(&mut sizes_of_level);
         for (file, names) in (first..).zip(names_of_level) {
-            let folder = resolve_path::dirname::<bun_path::platform::Auto>(&paths[file]).to_vec();
+            let folder = dirname_or_root(&paths[file]).to_vec();
             let mut place = |path: Box<[u8]>| match position_of.get(&*path) {
                 Some(&position) => position,
                 None => {
                     let position = paths.len() as u32;
-                    let _ = position_of.put(&path, position);
+                    position_of.put(&path, position);
                     paths.push(path);
                     position
                 }
@@ -468,7 +439,7 @@ fn find_all_that_is_reached_from(
                         && EXTENSIONS.iter().any(|extension| path.ends_with(extension))
                 };
                 let position = path.filter(is_code).map(|path| place(Box::from(path)));
-                let _ = resolved.put(&asked, position);
+                resolved.put(&asked, position);
                 loaded.extend(position);
             }
             let mut imported: Vec<u32> = Vec::new();
@@ -592,14 +563,7 @@ fn select_shard_by_reach(
 
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
 fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let top = FileSystem::get().top_level_dir();
     let file_of = |name: &[u8]| -> Box<[u8]> {
         let kind = bun_ast::ImportKind::Stmt;
@@ -738,13 +702,10 @@ fn make_stand_in_for_window() -> Box<[u8]> {
 if (name === \"\\0never\") (globalThis as any)[name] = require(name);
 ";
     // The name of the module. No file is there.
-    let path = resolve_path::join_abs_string::<bun_path::platform::Auto>(
-        FileSystem::get().top_level_dir(),
-        &[b"node_modules/.cache/bun-test-window.ts"],
-    )
-    .to_vec();
+    let mut path = Path::from_top_level_dir();
+    path.push(b"node_modules/.cache/bun-test-window.ts");
     run_compiled::set_stand_in(&path, text);
-    path.into_boxed_slice()
+    path.as_bytes().into()
 }
 
 // ─── compat shim: map legacy paths onto the test_runner crate ────────────────
@@ -782,11 +743,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -824,27 +785,24 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     Ok(())
 }
 
-fn fmt_status_text_line(
-    status: bun_test::Execution::Result,
-    emoji_or_color: bool,
-) -> Output::PrettyBuf {
+fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: bool) -> &'static str {
     // emoji and color might be split into two different options in the future
     // some terminals support color, but not emoji.
     // For now, they are the same.
     match emoji_or_color {
         true => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<true>("<r><d>…<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<true>("<r><green>✓<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<true>("<r><red>✗<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<true>("<r><yellow>»<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<true>("<r><magenta>✎<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>…<r>", true),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>✓<r>", true),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>✗<r>", true),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>»<d>", true),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>✎<r>", true),
         },
         false => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<false>("<r><d>(pending)<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<false>("<r><green>(pass)<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<false>("<r><red>(fail)<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<false>("<r><yellow>(skip)<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<false>("<r><magenta>(todo)<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>(pending)<r>", false),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>(pass)<r>", false),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>(fail)<r>", false),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>(skip)<d>", false),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>(todo)<r>", false),
         },
     }
 }
@@ -864,12 +822,7 @@ pub(crate) struct TestFailure {
 /// How a test file is named in the JUnit document: relative to the project
 /// root when inside it, else as given.
 pub(crate) fn junit_file_name(path: &[u8]) -> &[u8] {
-    let top = FileSystem::get().top_level_dir();
-    if strings::has_prefix(path, top) {
-        without_leading_path_separator(&path[top.len()..])
-    } else {
-        path
-    }
+    bun_path::strip_prefix(path, FileSystem::get().top_level_dir()).unwrap_or(path)
 }
 
 /// One finished test as structured reporters see it.
@@ -960,16 +913,20 @@ pub(crate) struct JunitReporter {
     pub(crate) hostname_value: Option<Box<[u8]>>,
 }
 
-#[derive(Default)]
 pub(crate) struct SuiteInfo {
     pub name: Box<[u8]>,
     pub(crate) offset_of_attributes: usize,
     pub(crate) metrics: Metrics,
-    pub(crate) is_file_suite: bool,
-    pub(crate) started_ns: u64,
+    pub(crate) kind: SuiteKind,
 }
 
-// We dupe the name unconditionally in begin_test_suite_with_line, so the
+#[derive(Copy, Clone)]
+pub(crate) enum SuiteKind {
+    File { started_ns: u64 },
+    Describe { line: u32 },
+}
+
+// We dupe the name unconditionally in begin_test_suite_of_kind, so the
 // unconditional drop is correct.
 
 #[derive(Default, Clone, Copy)]
@@ -1113,7 +1070,7 @@ impl TestFailure {
         let dir = FileSystem::get().top_level_dir();
         for frame in exception.stack.frames() {
             let source_url = frame.source_url.to_utf8();
-            let file = jsc::ZigStackFrame::relative_source_url(dir, source_url.slice());
+            let file: &[u8] = &jsc::ZigStackFrame::relative_source_url(dir, source_url.slice());
             let func = frame.function_name.to_utf8();
             if file.is_empty() && func.slice().is_empty() {
                 continue;
@@ -1122,15 +1079,7 @@ impl TestFailure {
             if !func.slice().is_empty() {
                 let _ = write!(body, "{} (", frame.name_formatter(false));
             }
-            let file_start = body.len();
-            body.extend_from_slice(file);
-            if cfg!(windows) {
-                for b in &mut body[file_start..] {
-                    if *b == b'\\' {
-                        *b = b'/';
-                    }
-                }
-            }
+            body.extend_from_slice(&bun_paths::to_portable(file));
             let pos = frame.position;
             if pos.line.is_valid() && pos.column.is_valid() {
                 let _ = write!(body, ":{}:{}", pos.line.one_based(), pos.column.one_based());
@@ -1288,15 +1237,15 @@ impl JunitReporter {
     }
 
     pub(crate) fn begin_test_suite(&mut self, name: &[u8]) -> crate::Result<()> {
-        self.begin_test_suite_with_line(name, 0, true)
+        let started_ns = self.file_start_ns;
+        self.begin_test_suite_of_kind(name, SuiteKind::File { started_ns })
     }
 
     #[optimize(size)]
-    pub(crate) fn begin_test_suite_with_line(
+    pub(crate) fn begin_test_suite_of_kind(
         &mut self,
         name: &[u8],
-        line_number: u32,
-        is_file_suite: bool,
+        kind: SuiteKind,
     ) -> crate::Result<()> {
         self.start_document();
 
@@ -1306,7 +1255,7 @@ impl JunitReporter {
         escape_xml(name, &mut self.contents)?;
         self.contents.extend_from_slice(b"\"");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.contents.extend_from_slice(b" file=\"");
             escape_xml(name, &mut self.contents)?;
             self.contents.extend_from_slice(b"\"");
@@ -1318,16 +1267,18 @@ impl JunitReporter {
             self.contents.extend_from_slice(b"\"");
         }
 
-        if line_number > 0 {
+        if let SuiteKind::Describe { line } = kind
+            && line > 0
+        {
             // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
-            let _ = write!(&mut self.contents, " line=\"{}\"", line_number);
+            let _ = write!(&mut self.contents, " line=\"{}\"", line);
         }
 
         self.contents.extend_from_slice(b" ");
         let offset_of_attributes = self.contents.len();
         self.contents.extend_from_slice(b">\n");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             if self.properties_list_to_repeat_in_every_test_suite.is_none() {
                 self.generate_properties_list()?;
             }
@@ -1343,12 +1294,11 @@ impl JunitReporter {
             name: Box::<[u8]>::from(name),
             offset_of_attributes,
             metrics: Metrics::default(),
-            is_file_suite,
-            started_ns: if is_file_suite { self.file_start_ns } else { 0 },
+            kind,
         });
 
         self.current_depth += 1;
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.current_file = Box::<[u8]>::from(name);
         }
         Ok(())
@@ -1370,29 +1320,31 @@ impl JunitReporter {
             self.begin_test_suite(file)?;
         }
         while !self.suite_stack.is_empty() {
-            self.end_test_suite(elapsed_ns)?;
+            self.end_test_suite(elapsed_ns);
         }
         self.current_file = Box::default();
         Ok(())
     }
 
     #[optimize(size)]
-    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) -> crate::Result<()> {
+    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) {
         if self.suite_stack.is_empty() {
-            return Ok(());
+            return;
         }
 
         self.current_depth -= 1;
         let suite_info = self.suite_stack.swap_remove(self.suite_stack.len() - 1);
 
-        let elapsed_time_seconds = if suite_info.is_file_suite
+        let elapsed_time_seconds = if let SuiteKind::File { .. } = suite_info.kind
             && let Some(ns) = file_elapsed_ns
         {
             ns as f64 / bun::time::NS_PER_S as f64
-        } else if suite_info.is_file_suite && suite_info.started_ns > 0 {
+        } else if let SuiteKind::File { started_ns } = suite_info.kind
+            && started_ns > 0
+        {
             bun::Timespec::now(bun::TimespecMockMode::ForceRealTime)
                 .ns()
-                .saturating_sub(suite_info.started_ns) as f64
+                .saturating_sub(started_ns) as f64
                 / bun::time::NS_PER_S as f64
         } else {
             suite_info.metrics.elapsed_time as f64 / bun::time::MS_PER_S as f64
@@ -1434,7 +1386,6 @@ impl JunitReporter {
         } else {
             self.total_metrics.add(&suite_info.metrics);
         }
-        Ok(())
     }
 
     /// Open/close `<testsuite>` elements so the stack matches `t.file` and
@@ -1443,12 +1394,12 @@ impl JunitReporter {
     pub(crate) fn record_test_case(&mut self, t: &TestCaseReport<'_>) -> crate::Result<()> {
         if !strings::eql(&self.current_file, t.file) {
             while let Some(top) = self.suite_stack.last()
-                && !top.is_file_suite
+                && let SuiteKind::Describe { .. } = top.kind
             {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             if !self.current_file.is_empty() {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             self.begin_test_suite(t.file)?;
         }
@@ -1476,10 +1427,10 @@ impl JunitReporter {
             .take_while(|(suite, (name, _))| strings::eql(&suite.name, name))
             .count();
         for _ in keep..open.len() {
-            self.end_test_suite(None)?;
+            self.end_test_suite(None);
         }
         for &(name, line) in &scopes[keep..] {
-            self.begin_test_suite_with_line(name, line, false)?;
+            self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
         }
 
         // Innermost scope first, matching what the serial reporter always did.
@@ -1713,16 +1664,6 @@ struct ReactCompilerEntry {
     absolute: Box<[u8]>,
 }
 
-fn with_forward_slashes(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    use std::borrow::Cow;
-    if cfg!(windows) {
-        let replaced = path.iter().map(|&b| if b == b'\\' { b'/' } else { b });
-        Cow::Owned(replaced.collect())
-    } else {
-        Cow::Borrowed(path)
-    }
-}
-
 /// Leaked on purpose: every thread's transpiler calls it until the process exits.
 pub(crate) fn react_compiler_filter(
     scope: &ReactCompilerScope,
@@ -1734,8 +1675,7 @@ pub(crate) fn react_compiler_filter(
             .map(|written| {
                 let written: &[u8] = written;
                 let absolute =
-                    resolve_path::join_abs_string::<bun_path::platform::Auto>(root, &[written]);
-                let absolute = with_forward_slashes(absolute);
+                    Path::resolve(&[root, &bun_path::from_portable(written)]).into_portable();
                 let written = written.strip_prefix(b"./").unwrap_or(written);
                 ReactCompilerEntry {
                     written: Box::from(written),
@@ -1760,12 +1700,12 @@ pub(crate) fn react_compiler_filter(
         {
             return false;
         }
-        let relative = with_forward_slashes(resolve_path::relative(root, path));
-        let path = with_forward_slashes(path);
+        let relative = Path::relative(root, path).into_portable();
+        let path = bun_path::to_portable(path);
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
@@ -1861,7 +1801,10 @@ impl CommandLineReporter {
                     };
                     Output::err(
                         crate::Error::AssertionError,
-                        "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n"
+                        ),
                         (
                             expected_count,
                             if expected_count == 1 { "" } else { "s" },
@@ -1878,7 +1821,10 @@ impl CommandLineReporter {
                 bun_test::Execution::Result::FailBecauseExpectedHasAssertions => {
                     Output::err(
                         crate::Error::AssertionError,
-                        "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n"
+                        ),
                         (),
                     );
                     Output::flush();
@@ -1909,13 +1855,13 @@ impl CommandLineReporter {
                     let _ = writer.write_all(b" ");
 
                     let prefix = if DIM {
-                        Output::pretty_fmt::<true>("<r><d>")
+                        bun_core::pretty_fmt!("<r><d>", true)
                     } else {
-                        Output::pretty_fmt::<true>("<r>")
+                        bun_core::pretty_fmt!("<r>", true)
                     };
-                    let _ = writer.write_all(&prefix);
+                    let _ = writer.write_all(prefix.as_bytes());
                     let _ = writer.write_all(name);
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
+                    let _ = writer.write_all(bun_core::pretty_fmt!("<d>", true).as_bytes());
                     let _ = writer.write_all(b" >");
                 }
             } else {
@@ -1933,13 +1879,13 @@ impl CommandLineReporter {
 
             if Output::enable_ansi_colors_stderr() {
                 let label_prefix = if DIM {
-                    Output::pretty_fmt::<true>("<r><d> ")
+                    bun_core::pretty_fmt!("<r><d> ", true)
                 } else {
-                    Output::pretty_fmt::<true>("<r><b> ")
+                    bun_core::pretty_fmt!("<r><b> ", true)
                 };
-                let _ = writer.write_all(&label_prefix);
+                let _ = writer.write_all(label_prefix.as_bytes());
                 let _ = writer.write_all(display_label);
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+                let _ = writer.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             } else {
                 let _ = writer.write_all(b" ");
                 let _ = writer.write_all(display_label);
@@ -2170,9 +2116,9 @@ impl CommandLineReporter {
                 this.jest.bun_test_root.on_before_print();
 
                 if Output::enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&fmt_status_text_line(result, true));
+                    let _ = writer.write_all(fmt_status_text_line(result, true).as_bytes());
                 } else {
-                    let _ = writer.write_all(&fmt_status_text_line(result, false));
+                    let _ = writer.write_all(fmt_status_text_line(result, false).as_bytes());
                 }
                 let dim = match basic {
                     bun_test::BasicResult::Todo => !this.jest.run_todo,
@@ -2205,7 +2151,7 @@ impl CommandLineReporter {
         if let Some(worker) = this.worker.get() {
             ParallelRunner::worker_emit_test_done(worker, formatted_line, report.as_ref());
         } else {
-            let _ = Output::error_writer().write_all(formatted_line);
+            Output::error_writer().write_all(formatted_line);
             if let Some(report) = &report {
                 this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
             }
@@ -2360,33 +2306,34 @@ impl CommandLineReporter {
         opts: &CodeCoverageOptions,
         mut each: impl FnMut(CodeCoverageReport<'_>),
     ) {
-        let Some(map) = ByteRangeMapping::map() else {
-            return;
-        };
-        // SAFETY: thread-local Box pinned for the thread; sole `&mut` for the
-        // collection loop below (single-threaded CLI report path).
-        let map = unsafe { &mut *map.as_ptr() };
-        let relative_dir = FileSystem::get().top_level_dir();
-        let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
-            .ignore_patterns
-            .iter()
-            .map(|it| bun_glob::Prepared::new(&**it)))
-        .collect();
-        let mut byte_ranges: Vec<&mut ByteRangeMapping> = Vec::with_capacity(map.len());
-        for entry in map.values_mut() {
-            if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
-                byte_ranges.push(entry);
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
             }
-        }
-        index_sort::sort_slice_by(&mut byte_ranges, coverage::is_less_than_cmp);
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
 
-        for entry in byte_ranges {
-            if let Some(report) =
-                CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
-            {
-                each(report);
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
             }
-        }
+        });
     }
 
     /// Returns false if `lcov.info` could not be written.
@@ -2397,10 +2344,7 @@ impl CommandLineReporter {
     ) -> bool {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
-        if ByteRangeMapping::map().is_none_or(|m| {
-            // SAFETY: see `for_each_coverage_report`.
-            unsafe { m.as_ref() }.is_empty()
-        }) {
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
             return true;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
@@ -2460,7 +2404,7 @@ fn print_coverage_table<const COLORS: bool>(
     let thresholds = *thresholds;
     let max_filepath_length = reports
         .iter()
-        .map(|r| resolve_path::relative(relative_dir, &r.source_url).len())
+        .map(|r| Path::relative(relative_dir, &r.source_url).len())
         .fold(b"All files".len(), usize::max);
 
     let zero = Fraction {
@@ -2526,7 +2470,7 @@ fn print_coverage_table<const COLORS: bool>(
     separator(&mut out);
 
     // A closed stderr is not a reason to fail the run.
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
 }
 
@@ -2556,20 +2500,13 @@ fn write_lcov_report(
         bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open)
             .with_path(&opts.reports_directory)
     };
-    let mut tmp_buf = bun_paths::path_buffer_pool::get();
-    let tmp_path = resolve_path::join_abs_string_buf_z_checked::<bun_path::platform::Auto>(
-        relative_dir,
-        &mut tmp_buf,
-        &[&opts.reports_directory, &tmpname],
-    )
-    .ok_or_else(too_long)?;
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let path = resolve_path::join_abs_string_buf_z_checked::<bun_path::platform::Auto>(
-        relative_dir,
-        &mut buf,
-        &[&opts.reports_directory, b"lcov.info"],
-    )
-    .ok_or_else(too_long)?;
+    let in_reports = |name: &[u8]| {
+        Path::resolve(&[relative_dir, &opts.reports_directory, name])
+            .check_len()
+            .map_err(|_| too_long())
+    };
+    let tmp_path: &bun_core::ZStr = &in_reports(&tmpname)?;
+    let path: &bun_core::ZStr = &in_reports(b"lcov.info")?;
     if let Some(dir) = bun_path::dirname(path.as_bytes()) {
         let mut fs = crate::node::fs::NodeFS::default();
         let _ = fs.mkdir_recursive(&crate::node::fs::args::Mkdir {
@@ -2580,33 +2517,33 @@ fn write_lcov_report(
         });
     }
 
-    let file = File::openat(
+    let tmp = bun_sys::Tmpfile::open(
         Fd::cwd(),
         tmp_path,
-        bun_sys::O::CREAT | bun_sys::O::WRONLY | bun_sys::O::TRUNC | bun_sys::O::CLOEXEC,
+        bun_sys::O::CREAT | bun_sys::O::RDWR | bun_sys::O::TRUNC | bun_sys::O::CLOEXEC,
         0o644,
     )?;
-    let written = file.write_all(&contents);
-    drop(file);
-    let moved = match written {
-        Ok(()) => bun_sys::move_file_z(Fd::cwd(), tmp_path, Fd::cwd(), path),
-        err => err,
-    };
-    if moved.is_err() {
-        let _ = bun_sys::unlink(tmp_path);
-    }
-    moved
+    tmp.file.write_all(&contents)?;
+    tmp.finish(path).map_err(|(err, _)| err)
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__shouldGenerateCodeCoverage(test_name_str: &bun_core::String) -> bool {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    // `node:inspector` turns the profiler on too.
+    !is_removed(Feature::CodeCoverage)
+        && removable_body_behind_value!(CodeCoverage, { is_covered(test_name_str) })
+}
+
+fn is_covered(test_name_str: &bun_core::String) -> bool {
     let zig_slice = test_name_str.to_utf8();
     // In this particular case, we don't actually care about non-ascii latin1 characters.
     // so we skip the ascii check
     let slice: &[u8] = zig_slice.slice();
 
     // always ignore node_modules.
-    if strings::contains(slice, b"/node_modules/") || strings::contains(slice, b"\\node_modules\\")
+    if strings::contains(slice, b"/node_modules/")
+        || (cfg!(windows) && strings::contains(slice, bun_paths::NODE_MODULES_NEEDLE))
     {
         return false;
     }
@@ -2670,31 +2607,24 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = w.write_all(&if colors {
-                Output::pretty_fmt::<true>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            } else {
-                Output::pretty_fmt::<false>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            });
+            bun_core::write_pretty!(
+                w,
+                colors,
+                "<r><b>bun test <r><d>v{}<r>",
+                Global::package_json_version_with_sha
+            );
             if ctx.test_options.parallel > 0 {
                 if colors {
-                    let _ = write!(
+                    write!(
                         w,
                         " \x1b[1;2m{}\u{00d7} PARALLEL\x1b[0m",
                         ctx.test_options.parallel
                     );
                 } else {
-                    let _ = write!(w, " {}x PARALLEL", ctx.test_options.parallel);
+                    write!(w, " {}x PARALLEL", ctx.test_options.parallel);
                 }
             }
-            let _ = w.write_all(b"\n");
+            w.write_all(b"\n");
             Output::flush();
         }
 
@@ -2762,12 +2692,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // `test_filter_regex` is an erased `*mut RegularExpression` (see
-                // options_types::context).
-                filter_regex: ctx
-                    .test_options
-                    .test_filter_regex()
-                    .map(|p| jsc::RegularExpression::opaque_ref(p.as_ptr().cast())),
+                filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),
@@ -2826,7 +2751,7 @@ impl TestCommand {
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
             smol: ctx.runtime_options.smol,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             graph: run_compiled::graph(),
             ..Default::default()
         };
@@ -2836,6 +2761,7 @@ impl TestCommand {
             .set(Some(&reporter.jest));
         // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
         vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
         if reporter.jest.reports_to_junit {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
@@ -2847,7 +2773,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -2861,13 +2787,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        let node_env_entry = env_loader.map.get_or_put_without_value(b"NODE_ENV")?;
-        if !node_env_entry.found_existing {
-            *node_env_entry.key_ptr = Box::<[u8]>::from(&**node_env_entry.key_ptr);
-            *node_env_entry.value_ptr = DotEnv::HashTableValue {
-                value: Box::<[u8]>::from(b"test" as &[u8]),
-            };
-        }
+        env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {
@@ -2896,7 +2816,9 @@ impl TestCommand {
                 t.options.minify_whitespace = false;
                 t.options.dead_code_elimination = false;
             });
-            vm.global().vm().enable_control_flow_profiler();
+            bun_removable_features::removable_body!(CodeCoverage, Abort, {
+                vm.global().vm().enable_control_flow_profiler();
+            });
         }
 
         // For tests, we default to UTC time zone
@@ -2934,7 +2856,7 @@ impl TestCommand {
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.
-        vm.ensure_debugger(false)?;
+        vm.ensure_debugger(false);
 
         // `scanner` borrows these, so they are declared before it.
         let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
@@ -2946,23 +2868,15 @@ impl TestCommand {
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
 
-        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
+        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
-        let has_relative_path = 'hr: {
-            for arg in &ctx.positionals {
-                if bun_paths::is_absolute(arg)
-                    || strings::starts_with(arg, b"./")
-                    || strings::starts_with(arg, b"../")
-                    || (cfg!(windows)
-                        && (strings::starts_with(arg, b".\\")
-                            || strings::starts_with(arg, b"..\\")))
-                {
-                    break 'hr true;
-                }
-            }
-            false
-        };
-        if has_relative_path {
+        if let Some(found) = run_compiled::test_files_found_before_build() {
+            scanner.search_count = found.search_count;
+            scanner.test_files = (found.paths.iter())
+                .map(|path| Interned::from_static(path))
+                .collect();
+        } else if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg))
+        {
             // One of the files is a filepath. Instead of treating the
             // arguments as filters, treat them as filepaths
             let file_or_dirnames = &ctx.positionals[1..];
@@ -2987,7 +2901,7 @@ impl TestCommand {
                                 );
                             }
                             vm.exit_handler.exit_code.set(1);
-                            vm.is_shutting_down.set(true);
+                            vm.begin_shutdown();
                             vm.run_with_api_lock(|| vm.global_exit());
                         }
                     }
@@ -3002,7 +2916,7 @@ impl TestCommand {
                     .iter()
                     .map(|filter| {
                         let mut normalized = filter.clone();
-                        bun_path::resolve_path::posix_to_platform_in_place::<u8>(&mut normalized);
+                        bun_path::to_native_in_place::<u8>(&mut normalized);
                         normalized
                     })
                     .collect();
@@ -3010,57 +2924,41 @@ impl TestCommand {
             };
             scanner.filter_names = filters;
 
-            // Own the joined path in a hoisted buffer and borrow from it.
-            let dir_to_scan_owned: Vec<u8>;
-            let (dir_to_scan, fits): (&[u8], bool) = 'brk: {
-                if !ctx.debug.test_directory.is_empty() {
-                    let mut buf = bun_path::path_buffer_pool::get();
-                    let Some(joined) =
-                        resolve_path::join_abs_string_buf_z_checked::<bun_path::platform::Auto>(
-                            scanner.fs().top_level_dir(),
-                            &mut buf,
-                            &[&ctx.debug.test_directory],
-                        )
-                    else {
-                        break 'brk (&ctx.debug.test_directory[..], false);
-                    };
-                    dir_to_scan_owned = joined.as_bytes().into();
-                    break 'brk (&dir_to_scan_owned[..], true);
-                }
-
-                break 'brk (scanner.fs().top_level_dir(), true);
-            };
-
-            // A root that's too long for a path buffer can't be opened either.
-            let scanned = if fits {
-                scanner.scan(dir_to_scan)
+            let (top_level_dir, root) = (scanner.fs().top_level_dir(), &ctx.debug.test_directory);
+            let mut joined = Path::resolve(&[top_level_dir, root]);
+            joined.copy_trailing_sep_from(root);
+            let dir_to_scan: &[u8] = if root.is_empty() {
+                top_level_dir
+            } else if joined.len() < bun_path::MAX_PATH_BYTES {
+                &joined
             } else {
-                Err(scanner::ScanError::DoesNotExist)
+                root
             };
+            let scanned = scanner.scan(if root.is_empty() { top_level_dir } else { root });
             match scanned {
                 Ok(()) => {}
                 Err(scanner::ScanError::OutOfMemory) => bun::out_of_memory(),
                 Err(scanner::ScanError::DoesNotExist) => {
                     if Output::is_ai_agent() {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {} in --cwd={}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist in --cwd={}",
                             bun_fmt::quote(dir_to_scan),
                             bun_fmt::quote(FileSystem::get().top_level_dir())
                         );
                     } else {
                         pretty_errorln!(
-                            "<red>Failed to scan non-existent root directory for tests:<r> {}",
+                            "<red>error<r><d>:<r> the test root directory {} does not exist",
                             bun_fmt::quote(dir_to_scan)
                         );
                     }
                     vm.exit_handler.exit_code.set(1);
-                    vm.is_shutting_down.set(true);
+                    vm.begin_shutdown();
                     vm.run_with_api_lock(|| vm.global_exit());
                 }
             }
         }
 
-        let mut all_test_files = scanner.take_found_test_files().expect("oom");
+        let mut all_test_files = scanner.take_found_test_files();
         run_compiled::log_step_of_test_run(format_args!(
             "{} test files are found",
             all_test_files.len()
@@ -3070,6 +2968,13 @@ impl TestCommand {
         let all_test_files_count = all_test_files.len();
         let search_count = scanner.search_count;
         drop(scanner);
+        let found_test_files = run_compiled::is_requested(ctx).then(|| {
+            let paths = all_test_files.iter().map(|path| Box::from(&**path));
+            run_compiled::FoundTestFiles {
+                paths: paths.collect(),
+                search_count,
+            }
+        });
 
         // When --changed or --shard filters the discovered test files
         // down to zero, the "No tests found!" error path is suppressed
@@ -3087,18 +2992,8 @@ impl TestCommand {
                 if all_test_files.is_empty() {
                     break 'brk &mut all_test_files[..];
                 }
-                let result = match ChangedFilesFilter::filter(
-                    &ctx,
-                    vm,
-                    &mut all_test_files[..],
-                    changed_since,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        Output::err(err, "--changed: unable to determine affected tests", ());
-                        Global::exit(1);
-                    }
-                };
+                let result =
+                    ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
                 changed_module_graph_files = result.module_graph_files;
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
@@ -3208,7 +3103,9 @@ impl TestCommand {
             }
         }
 
-        if run_compiled::is_requested(ctx) && !test_files.is_empty() {
+        if let Some(found_test_files) = found_test_files
+            && !test_files.is_empty()
+        {
             let mut entry_points: Vec<Box<[u8]>> =
                 test_files.iter().map(|path| Box::from(&**path)).collect();
             let file_count = entry_points.len();
@@ -3226,14 +3123,14 @@ impl TestCommand {
                 aot.replaced_by_tests.preloads =
                     preloads.iter().map(|path| path.to_vec()).collect();
             }
-            run_compiled::start(ctx, entry_points, file_count);
+            run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
 
         // After the file watcher is enabled: see `watching`.
         let has_type_errors = ctx.runtime_options.check && {
             use crate::cli::check_command::{EntryPoint, check_before, watching};
             let paths = test_files.iter().map(|path| EntryPoint::file(path));
-            !check_before(&paths.collect::<Vec<_>>(), watching(vm))
+            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
         };
         if has_type_errors {
             // No test is run.
@@ -3320,7 +3217,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.skips_to_repeat_buf.take());
+                error_writer.write_all(&reporter.skips_to_repeat_buf.take());
             }
 
             if reporter.summary().todo > 0 {
@@ -3332,7 +3229,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.todos_to_repeat_buf.take());
+                error_writer.write_all(&reporter.todos_to_repeat_buf.take());
             }
 
             if reporter.summary().fail > 0 {
@@ -3344,7 +3241,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.failures_to_repeat_buf.take());
+                error_writer.write_all(&reporter.failures_to_repeat_buf.take());
             }
         }
 
@@ -3565,7 +3462,7 @@ impl TestCommand {
                 .partition(|refusal| refusal.starts_with(run_compiled::REFUSED_LOAD));
         if !refused_loads.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, caught or not. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, even where the error was caught. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 refused_loads.len(),
                 if refused_loads.len() == 1 { "" } else { "s" }
             );
@@ -3574,9 +3471,10 @@ impl TestCommand {
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
-                    "  <d>{} is part of your program: {} imports it, and that's no file of your tests.<r>\n",
+                    "  <d>{} is part of your program, not your tests: {} imports it. If your program doesn't need that import, remove it, and tests can load any file through {}.<r>\n",
                     bstr::BStr::new(&asker),
-                    bstr::BStr::new(&importer)
+                    bstr::BStr::new(&importer),
+                    bstr::BStr::new(&asker)
                 );
             }
         }
@@ -3584,7 +3482,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::UNREACHED_FILE));
         if !unreached.is_empty() {
             pretty_error!(
-                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, caught or not. The build saw no import() or require() of a computed path that can reach the file, and it can't see code from a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, even where the error was caught. The build found no import() or require() of a computed path that can reach the file, and it can't see code in a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
                 unreached.len(),
                 if unreached.len() == 1 { "" } else { "s" }
             );
@@ -3596,7 +3494,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
         if !from_source.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} ran from source<r> in the interpreter during this run. Tests that used them didn't test the code your executable runs:\n",
+                "<yellow>{} file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
                 from_source.len(),
                 if from_source.len() == 1 { "" } else { "s" }
             );
@@ -3611,7 +3509,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::KEPT_RUN));
         if !kept_runs.is_empty() {
             pretty_error!(
-                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` runs a file again: a module mock below it was laid or has ended. What its top-level code computed stays as it was:\n",
+                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` would run it again, because a module mock that it imports started or ended. The values its top-level code computed were kept:\n",
                 kept_runs.len(),
                 if kept_runs.len() == 1 { "" } else { "s" }
             );
@@ -3626,7 +3524,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_MORE_OFTEN));
         if !more_often.is_empty() {
             pretty_error!(
-                "<yellow>{} mocked file{} may have run more often, or shown other values,<r> during this run than under `bun test`:\n",
+                "<yellow>{} mocked file{} may have run more often, or had other values,<r> during this run than without --aot:\n",
                 more_often.len(),
                 if more_often.len() == 1 { "" } else { "s" }
             );
@@ -3641,7 +3539,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::LOADED_ADDON));
         if !addons.is_empty() {
             pretty_error!(
-                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable holds one only if it's given the file as an entry point:\n",
+                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable includes an addon only if the file is passed to the build as an entry point:\n",
                 addons.len(),
                 if addons.len() == 1 { "" } else { "s" }
             );
@@ -3653,7 +3551,7 @@ impl TestCommand {
             (refused.into_iter()).partition(|line| line.starts_with(run_compiled::MISSING_EXPORT));
         if !missing_exports.is_empty() {
             pretty_error!(
-                "<yellow>{} import{} of a name that the build left out<r> failed during this run, caught or not. Code that was loaded from disk asked a compiled module for it. Unless the name is misspelled, this is a bug in Bun:\n",
+                "<yellow>{} import{} of a name that the build left out<r> failed during this run, even where the error was caught. Code loaded from disk asked a compiled module for the name. Unless the name is misspelled, this is a bug in Bun:\n",
                 missing_exports.len(),
                 if missing_exports.len() == 1 { "" } else { "s" }
             );
@@ -3666,7 +3564,7 @@ impl TestCommand {
         }
         if !refused.is_empty() {
             pretty_error!(
-                "<yellow>{} write{} to read-only built-ins<r> failed during this run, caught or not. Code that continued after one may have left its work half done:\n",
+                "<yellow>{} write{} to read-only built-ins<r> failed during this run, even where the error was caught. Code that continued after one may have left its work half done:\n",
                 refused.len(),
                 if refused.len() == 1 { "" } else { "s" }
             );
@@ -3674,7 +3572,7 @@ impl TestCommand {
                 pretty_error!("  {}\n", bstr::BStr::new(refusal));
             }
             pretty_error!(
-                "<d>Only the files of your tests can replace a built-in: test files, preloads, and what nothing else imports. To make a helper that your program imports too one of them, import from \"bun:test\" in it or name it as a preload.<r>\n",
+                "<d>Only test code can replace a built-in: test files, preloads, and files that nothing else imports. To let a helper that your program also imports replace one, import from \"bun:test\" in it or load it as a preload.<r>\n",
             );
         }
         Output::flush();
@@ -3794,7 +3692,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -3817,14 +3714,14 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
-    fn never_settled(
-        global: &jsc::JSGlobalObject,
+    fn never_settled<'a>(
+        global: &'a jsc::JSGlobalObject,
         what: &str,
         file_path: &[u8],
-    ) -> *mut jsc::JSInternalPromise {
+    ) -> &'a jsc::JSInternalPromise {
         let rejected = jsc::JSPromise::rejected_promise(
             global,
             global.create_error_instance(format_args!(
@@ -3834,7 +3731,7 @@ impl TestCommand {
             )),
         );
         rejected.set_handled();
-        std::ptr::from_mut(rejected)
+        rejected
     }
 
     fn undo_module_mocks(
@@ -3904,16 +3801,14 @@ impl TestCommand {
         first_last: bun_test::FirstLast,
         isolation: FileIsolation,
     ) -> crate::Result<()> {
-        let _print_log = PrintLogAfterFile(vm.log.get());
+        let _print_log = PrintLogAfterFile(vm.log);
 
         let file_path = Self::resolve_test_file(vm, file_name)?;
         vm.clear_entry_point()?;
         vm.enter_module_graph_for_test_isolation()?;
 
-        run_compiled::will_run_test_file(resolve_path::relative(
-            FileSystem::get().top_level_dir(),
-            file_path,
-        ));
+        let file_title = Path::relative(FileSystem::get().top_level_dir(), file_path);
+        run_compiled::will_run_test_file(&file_title);
         let file = reporter.jest.get_or_put_file(file_path);
 
         // In Github Actions, append a special prefix that will group
@@ -3967,10 +3862,8 @@ impl TestCommand {
                 end_output_group: Output::is_github_action() && reporter.worker.get().is_none(),
             };
 
-            // Recompute on every repeat because the reporters overwrite `relative`'s buffer while the file runs.
-            let file_title = resolve_path::relative(FileSystem::get().top_level_dir(), file_path);
             reporter.jest.current_file.set(
-                file_title,
+                &file_title,
                 file_prefix,
                 repeat_count,
                 repeat_index,
@@ -3997,9 +3890,7 @@ impl TestCommand {
                 reporter.update_summary(|summary| summary.files += 1);
             }
 
-            if jsc::JSInternalPromise::opaque_mut(promise).status()
-                != jsc::js_promise::Status::Rejected
-            {
+            if promise.status() != jsc::js_promise::Status::Rejected {
                 vm.event_loop().tick();
 
                 // Tests start after top-level mock.module() calls with a pending factory have patched their module.
@@ -4015,16 +3906,10 @@ impl TestCommand {
                 }
             }
 
-            // S012: `JSInternalPromise` is an `opaque_ffi!` ZST — safe `*mut → &mut` deref.
-            let failed_to_load = jsc::JSInternalPromise::opaque_mut(promise).status()
-                == jsc::js_promise::Status::Rejected;
+            let failed_to_load = promise.status() == jsc::js_promise::Status::Rejected;
             if failed_to_load {
-                // `vm.global()` returns `&'static`, decoupled from `vm`'s borrow so
-                // `unhandled_rejection(&mut self, ...)` can reborrow.
                 let global = vm.global();
-                let p = jsc::JSInternalPromise::opaque_mut(promise);
-                let (result, promise_js) = (p.result(global.vm()), p.to_js());
-                vm.unhandled_rejection(global, result, promise_js);
+                vm.unhandled_rejection(global, promise.result(global.vm()), promise.to_js());
             }
 
             'blk: {
@@ -4050,7 +3935,7 @@ impl TestCommand {
 
                 let mut prev_unhandled_count = vm.unhandled_error_counter.get();
                 while buntest.phase.get() != bun_test::Phase::Done {
-                    // `RunTestsTask` leaves results queued when it fires in an event loop nested under JS.
+                    // A step that throws ends `BunTest::run` with the other results still queued.
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),
@@ -4065,9 +3950,7 @@ impl TestCommand {
                         && !vm.has_work_left()
                     {
                         let (what, waits_for) = Self::what_runner_waits_for(&buntest);
-                        let p = jsc::JSPromise::opaque_mut(Self::never_settled(
-                            global, what, file_path,
-                        ));
+                        let p = Self::never_settled(global, what, file_path);
                         vm.unhandled_rejection(global, p.result(global.vm()), p.to_js());
                         vm.event_loop().tick();
                         // The error ends a describe() or a test. Anything else stays stuck, so abandon the file.
@@ -4079,9 +3962,6 @@ impl TestCommand {
                         continue;
                     }
                     vm.event_loop().auto_tick_asleep();
-                    if buntest.phase.get() == bun_test::Phase::Done {
-                        break;
-                    }
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {
@@ -4120,13 +4000,16 @@ impl TestCommand {
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();
-                    failures.extend_from_slice(&fmt_status_text_line(
-                        bun_test::Execution::Result::Fail,
-                        Output::enable_ansi_colors_stderr(),
-                    ));
-                    let top_level_dir = FileSystem::instance().top_level_dir();
-                    let title = resolve_path::relative(top_level_dir, file_path);
-                    let _ = writeln!(failures, " {}", bstr::BStr::new(title));
+                    failures.extend_from_slice(
+                        fmt_status_text_line(
+                            bun_test::Execution::Result::Fail,
+                            Output::enable_ansi_colors_stderr(),
+                        )
+                        .as_bytes(),
+                    );
+                    let top_level_dir = FileSystem::get().top_level_dir();
+                    let title = Path::relative(top_level_dir, file_path);
+                    let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);
                 }
 
@@ -4176,21 +4059,18 @@ impl TestCommand {
     }
 }
 
-struct PrintLogAfterFile(Option<core::ptr::NonNull<bun_ast::Log>>);
+struct PrintLogAfterFile<'a>(&'a bun_ast::Log);
 
-impl Drop for PrintLogAfterFile {
+impl Drop for PrintLogAfterFile<'_> {
     fn drop(&mut self) {
         bun_ast::Expr::data_store_reset();
         bun_ast::Stmt::data_store_reset();
 
-        if let Some(log) = self.0 {
-            // SAFETY: the VM owns the Log and outlives `TestCommand::run`.
-            let log = unsafe { &mut *log.as_ptr() };
-            if log.errors > 0 {
-                let _ = log.print(Output::error_writer());
-                log.msgs.clear();
-                log.errors = 0;
-            }
+        let log = self.0;
+        if log.has_errors() {
+            let _ = log.print(Output::error_writer());
+            log.msgs.clear();
+            log.errors.set(0);
         }
 
         Output::flush();
@@ -4208,6 +4088,7 @@ struct EnteredFile<'a> {
 
 impl Drop for EnteredFile<'_> {
     fn drop(&mut self) {
+        let vm = self.global.bun_vm();
         let swap = self.finalize_file && self.isolation == FileIsolation::SwapGlobal;
         if swap {
             // Close callbacks must not resume an abandoned test or hook.
@@ -4219,7 +4100,6 @@ impl Drop for EnteredFile<'_> {
         bun_jsc::cpp::JSMock__forgetPendingModulePatches(self.global);
         bun_jsc::cpp::JSMock__undoModuleMocksOfTestFile(self.global, self.next_load_shares_global);
         if swap {
-            let vm = self.global.bun_vm();
             // Keep the active file and its reporter through close callbacks and the
             // final microtask drain so teardown errors retain their file attribution.
             crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
@@ -4229,7 +4109,8 @@ impl Drop for EnteredFile<'_> {
         if swap {
             // Release the old file before its preload scopes.
             self.bun_test_root.reset_preload_for_test_isolation();
-            crate::test_runner::Expect::reset_for_test_isolation(self.global.bun_vm().global());
+            crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
         }
         if self.end_output_group
             && jest::Jest::runner()

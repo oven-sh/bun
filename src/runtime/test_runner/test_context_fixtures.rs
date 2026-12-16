@@ -16,6 +16,21 @@ use super::test_context::TestContext;
 use super::test_context_parameter::{ContextParameter, TEXT_LEFT_OUT};
 use crate::generated_bindgen::test_context as generated;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FixtureMethod {
+    Extend,
+    Override,
+}
+
+impl FixtureMethod {
+    pub(crate) fn signature(self) -> &'static str {
+        match self {
+            FixtureMethod::Extend => "test.extend()",
+            FixtureMethod::Override => "test.override()",
+        }
+    }
+}
+
 /// Ordered by lifetime, so `>` catches a fixture that depends on a shorter-lived one.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
@@ -112,10 +127,9 @@ fn bound(global: &JSGlobalObject, this_value: JSValue, name: &'static str, funct
 }
 
 fn settle(global: &JSGlobalObject, promise: Option<JSValue>, value: Result<JSValue, JSValue>) -> JsResult<()> {
-    let Some(promise) = promise.and_then(JSValue::as_promise) else {
+    let Some(promise) = promise.as_ref().and_then(JSValue::as_promise) else {
         return Ok(());
     };
-    let promise = JSPromise::opaque_mut(promise);
     match value {
         Ok(value) => promise.resolve(global, value),
         Err(error) => promise.reject(global, Ok(error)),
@@ -174,11 +188,11 @@ impl TestFixtures {
     pub(crate) fn define(
         global: &JSGlobalObject,
         [first, second, third]: [JSValue; 3],
-        signature: &str,
+        method: FixtureMethod,
         parent: JSValue,
         collecting: Option<&BunTest>,
-        is_override: bool,
     ) -> JsResult<JSValue> {
+        let signature = method.signature();
         let active_scope = collecting.map(|buntest| buntest.collection.active_scope.get());
         let is_top_level = active_scope.is_none_or(|scope| scope == ScopeId::ROOT);
         let parent_fixtures = Self::from_js(&parent);
@@ -188,7 +202,9 @@ impl TestFixtures {
         }
         let mut definitions = parent_fixtures.map_or_else(Vec::new, |parent| parent.definitions.get().clone());
         let mut registrations = match (parent_fixtures, collecting) {
-            (Some(parent), Some(buntest)) if is_override => parent.registrations_in(buntest.scopes_from(active_scope)),
+            (Some(parent), Some(buntest)) if method == FixtureMethod::Override => {
+                parent.registrations_in(buntest.scopes_from(active_scope))
+            }
             (Some(parent), _) => parent.registrations.get().clone(),
             (None, _) => Vec::new(),
         };
@@ -291,7 +307,7 @@ impl TestFixtures {
             let entries = jsc::JSPropertyIterator::init(
                 global,
                 first.to_object(global)?,
-                jsc::JSPropertyIteratorOptions::new(false, true),
+                jsc::JSPropertyIteratorOptions::with_values(),
             )?;
             while let Some((name, value)) = entries.next()? {
                 let mut options = JSValue::UNDEFINED;
@@ -355,7 +371,7 @@ impl TestFixtures {
             }
         }
 
-        if let (true, Some(parent_fixtures)) = (is_override, parent_fixtures) {
+        if let (FixtureMethod::Override, Some(parent_fixtures)) = (method, parent_fixtures) {
             let defined = definitions.len();
             parent_fixtures.definitions.set(definitions);
             js::values_set_cached(parent, global, values);

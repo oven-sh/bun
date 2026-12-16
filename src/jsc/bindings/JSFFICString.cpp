@@ -2,6 +2,7 @@
 
 #include "JSFFICString.h"
 
+#include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -38,6 +39,7 @@ void JSFFICStringConstructor::finishCreation(VM& vm)
 
 JSC_DEFINE_HOST_FUNCTION(callFFICString, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, callFFICString);
     return constructFFICString(globalObject, callFrame);
 }
 
@@ -53,6 +55,7 @@ static inline bool isSafeIntegerValue(JSValue value)
 
 JSC_DEFINE_HOST_FUNCTION(constructFFICString, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, constructFFICString);
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

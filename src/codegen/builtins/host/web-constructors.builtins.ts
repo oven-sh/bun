@@ -46,7 +46,7 @@ const constructorsThatMakeNothing = [
   "TransformStreamDefaultController",
   "WritableStreamDefaultController",
 ];
-// JSPerformanceEntry.cpp, JSPerformanceResourceTiming.cpp, JSPerformanceServerTiming.cpp: each getter answers what native code keeps for the entry, and throws on any other receiver.
+// PerformanceEntry.rs: each getter answers what native code keeps for the entry, and throws on any other receiver.
 const partOfEntry = (getter: b.TableType, capability: b.Capability) =>
   ({
     getter,
@@ -73,7 +73,7 @@ const partsAsObject = (texts: readonly string[], numbers: readonly string[]) =>
     uses: { this: b.inspected },
     implementation: b.generic,
   }) satisfies b.FunctionField;
-// JSPerformanceObserverEntryList.cpp, JSPerformanceObserver.cpp: each call makes an array of entries that mark(), measure() or a fetch has made. An operand is made a string.
+// PerformanceObserver.rs: each call makes an array of entries that mark() or measure() has made. An operand is made a string.
 const listsEntries = (operands: readonly string[], writes: readonly string[] = []) =>
   ({
     args: Object.fromEntries(operands.map(operand => [operand, b.any.optional])),
@@ -87,12 +87,22 @@ const listsEntries = (operands: readonly string[], writes: readonly string[] = [
     implementation: b.generic,
   }) satisfies b.FunctionField;
 const membersOfPrototypes: Readonly<Record<string, Readonly<Record<string, b.Field>>>> = {
+  MessagePort: {
+    // node:worker_threads puts a function of its own in this place, which takes a listener.
+    close: {
+      args: { operands: b.any.rest },
+      capability: "js",
+      throws: true,
+      uses: { this: b.retainedByNativeCode, operands: b.retainedByNativeCode },
+      implementation: b.generic,
+    },
+  },
   PerformanceEntry: {
     ...partsOfEntry(["name", "entryType"], ["startTime", "duration"]),
     toJSON: partsAsObject(["name", "entryType"], ["startTime", "duration"]),
   },
   PerformanceObserver: {
-    // PerformanceObserver::Init: `entryTypes` is iterated over and each of its values made a string, `type` is made a string, `buffered` a boolean.
+    // PerformanceObserverInit: `entryTypes` is iterated over and each of its values made a string, `type` is made a string, `buffered` a boolean.
     observe: {
       args: { options: b.any.optional },
       capability: "js",
@@ -145,7 +155,7 @@ const membersOfPrototypes: Readonly<Record<string, Readonly<Record<string, b.Fie
     toJSON: partsAsObject(["name", "description"], ["duration"]),
   },
 };
-// JSPerformanceObserverCallback.cpp: while the observer is registered, native code calls the function on it with a new list of the entries and with the observer, and drops the answer.
+// PerformanceObserver.rs: while the observer is registered, native code calls the function on it with a new list of the entries and with the observer, and drops the answer.
 const constructionOfObserver = {
   call: refused,
   construct: [
@@ -318,7 +328,7 @@ const readsStream = (getter: b.TableType) =>
     reads: ["ExternalState"],
     implementation: b.generic,
   }) satisfies b.GetterField;
-// JSCloseEvent.cpp: as JSEvent.cpp: the type is required and made a string of; options that are no object, null or undefined are refused with a message that names no value; each member is read, through the
+// Event.bind.ts: the type is required and made a string of; options that are no object, null or undefined are refused with a message that names no value; each member is read, through the
 // prototype chain, and converted as its kind asks.
 const constructionOfEventBelowEvent = (name: string, options: readonly b.UseSpec[]): b.ClassOptions => ({
   types: [b.viewType(name)],
@@ -355,7 +365,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
     ...constructionOfEventBelowEvent("CloseEvent", membersOfOptionsOfEvent("code", "reason", "wasClean")),
     proto: { wasClean: readsStream(b.bool), code: readsStream(b.int(0, 65535)), reason: readsStream(b.string) },
   },
-  // JSCustomEvent.cpp, CustomEventCustom.cpp :37, CustomEvent.cpp :60: `detail` is read, kept as it is and answered as it is; an event that was handed none answers null. No native code makes a CustomEvent.
+  // CustomEvent.rs: `detail` is read, kept as it is and answered as it is; an event that was handed none answers null. No native code makes a CustomEvent.
   CustomEvent: {
     ...constructionOfEventBelowEvent("CustomEvent", [
       ...membersOfOptionsOfEvent("detail"),
@@ -381,7 +391,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
       },
     },
   },
-  // JSDOMException.cpp: the message and a name that is no object are made strings of; of options that are an object `name` is read and made a string of, and `cause` is laid on the new object as it is.
+  // DOMException.rs: the message and a name that is no object are made strings of; of options that are an object `name` is read and made a string of, and `cause` is laid on the new object as it is.
   DOMException: {
     call: refused,
     construct: [
@@ -411,8 +421,8 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
     ],
     proto: { code: readsStream(b.int(0, 65535)), name: readsStream(b.string), message: readsStream(b.string) },
   },
-  // JSErrorEvent.cpp, ErrorEvent.cpp :73: `colno` and `lineno` are made numbers of, `filename` and `message` strings; `error` is kept as it is. An event that has none answers null.
-  // WorkerMessagingProxy.cpp, Worker.cpp and WebSocket.cpp make ErrorEvents of their own, with an error of their own making: the getter answers more than the program handed in.
+  // ErrorEvent.rs: `colno` and `lineno` are made numbers of, `filename` and `message` strings; `error` is kept as it is. An event that has none answers null.
+  // Worker.rs, worker_mailbox.rs and websocket/events.rs make ErrorEvents of their own, with an error of their own making: the getter answers more than the program handed in.
   ErrorEvent: {
     ...constructionOfEventBelowEvent("ErrorEvent", [
       ...membersOfOptionsOfEvent("colno", "error", "filename", "lineno", "message"),
@@ -426,7 +436,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
       error: { ...readsStream(b.any), uses: { this: [b.returnedFrom(errorsOfEventsCell)] } },
     },
   },
-  // JSDOMFormData.cpp: it looks at none of its operands.
+  // FormData.bind.ts: it looks at none of its operands.
   FormData: {
     call: refused,
     construct: {
@@ -444,7 +454,7 @@ const targetOfEvent = {
   ...readsStream(b.null),
   uses: { this: [b.returnedFrom(targetsOfEventsCell)] },
 } satisfies b.GetterField;
-// JSEvent.cpp: the setter makes a boolean of what it is given.
+// Event.bind.ts: the setter makes a boolean of what it is given.
 const flagOfEvent = {
   ...readsStream(b.bool),
   setter: {
@@ -544,7 +554,7 @@ const describesMachine = (getter: b.TableType) =>
     uses: { this: b.inspected },
     implementation: b.generic,
   }) satisfies b.GetterField;
-const newAbortSignal = b.union(b.instance("AbortSignal"), b.undefined).fresh;
+const newAbortSignal = b.instance("AbortSignal").fresh;
 const listOfStrings = b.instance("Array").holding({ element: b.string });
 
 // src/jsc/bindings/JSStringDecoder.cpp. A decoder keeps the bytes of a character that is not complete yet.
@@ -585,14 +595,14 @@ export default b.declarations(
   b.class("File", { extends: "Blob", hasPrototype: false }),
   // A File is a Blob, and the constructor stands below Function.prototype all the same.
   b.inherits("File", "Function.prototype"),
-  // JSDOMException.cpp: the constructor stands below Function.prototype, the prototype object below that of Error.
+  // DOMException.bind.ts: the constructor stands below Function.prototype, the prototype object below that of Error.
   b.inherits("DOMException.prototype", "Error.prototype"),
   constantsOf("DOMException", codesOfDOMException),
   constantsOf("WebSocket", statesOfWebSocket),
-  // JSPerformanceObserver.cpp makes the list at each read and freezes it. A global object without a context answers undefined.
+  // PerformanceObserver.rs makes the list at each read and freezes it.
   b.static(
     "PerformanceObserver.supportedEntryTypes",
-    b.property(b.union(listOfStrings, b.undefined), { createdOnFirstRead: { capability: "heap" } }),
+    b.property(listOfStrings, { createdOnFirstRead: { capability: "heap" } }),
   ),
   // Called without `new` on another object, it puts a decoder on that object under a private name, where the methods find it, defines `encoding` and answers the object.
   b.class("node:string_decoder.StringDecoder", {
@@ -641,9 +651,9 @@ export default b.declarations(
       ),
     },
   }),
-  // JSEvent.cpp. The constructor makes a string of the type and reads three members of the options, each of which it takes for a boolean.
+  // Event.bind.ts. The constructor makes a string of the type and reads three members of the options, each of which it takes for a boolean.
   b.class("Event", {
-    instanceCppClass: b.cppClass("JSEvent"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSEvent", "GeneratedEvent.h"),
     types: [b.viewType("Event")],
     // `isTrusted` is an own property of every event, not a member of Event.prototype.
     namesDefinedOnNewInstances: ["isTrusted"],
@@ -683,8 +693,7 @@ export default b.declarations(
       cancelable: readsStream(b.bool),
       defaultPrevented: readsStream(b.bool),
       composed: readsStream(b.bool),
-      // jsEvent_timeStampGetter: a global object without a context answers undefined.
-      timeStamp: readsStream(b.union(b.f64, b.undefined)),
+      timeStamp: readsStream(b.f64),
       target: targetOfEvent,
       currentTarget: targetOfEvent,
       srcElement: targetOfEvent,
@@ -902,9 +911,9 @@ export default b.declarations(
     ...b.static(`AbortController.${name}`, b.property(b.union(b.builtin(held), b.undefined))),
     ...b.extend(`AbortController.${name}`, { mutability: "ChangesOnItsOwn" }),
   ]),
-  // JSAbortController.cpp. A controller has one signal, which native code makes with it.
+  // AbortController.rs. A controller has one signal, which native code makes with it.
   b.class("AbortController", {
-    instanceCppClass: b.cppClass("JSAbortController"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSAbortController", "GeneratedEventTarget.h"),
     construct: {
       returns: b.instance("AbortController").fresh,
       capability: "heap",
@@ -966,7 +975,7 @@ export default b.declarations(
     ...b.construction(name, constructing(b.instance(made), b.hostCall)),
     ...b.callOfConstructor(name, answering(b.never, b.hostCall)),
   ]),
-  // AbortSignal.cpp: what abort() of a controller or AbortSignal.abort() was handed, on this signal or on one that it follows, or the DOMException that toJS() makes of a CommonAbortReason.
+  // AbortSignal.rs: what abort() of a controller or AbortSignal.abort() was handed, on this signal or on one that it follows, or the DOMException that is made of a CommonAbortReason.
   // A signal that nobody has aborted answers undefined. What abort() was handed may be any value: the type is what native code makes, and no proof.
   b.method("AbortSignal.prototype.reason", {
     getter: b.union(b.undefined, b.instance("DOMException")),
@@ -1000,7 +1009,6 @@ export default b.declarations(
     reads: ["ExternalState"],
     implementation: b.generic,
   }),
-  // JSAbortSignal.cpp: without a script execution context they answer undefined.
   b.static("AbortSignal.abort", {
     args: { reason: b.any.optional },
     returns: newAbortSignal,

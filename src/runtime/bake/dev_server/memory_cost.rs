@@ -315,16 +315,11 @@ impl DevServer {
 
         let mut payload: Vec<u8> = Vec::with_capacity(65536);
         payload.push(MessageId::MemoryVisualizer.char());
-        if self.write_memory_visualizer_message(&mut payload).is_err() {
-            return; // drop packet
-        }
-        self.publish(HmrTopic::MemoryVisualizer, &payload, Opcode::BINARY);
+        self.write_memory_visualizer_message(&mut payload);
+        self.publish(HmrTopic::MemoryVisualizer, &payload, Opcode::Binary);
     }
 
-    pub(crate) fn write_memory_visualizer_message(
-        &self,
-        payload: &mut Vec<u8>,
-    ) -> crate::Result<()> {
+    pub(crate) fn write_memory_visualizer_message(&self, payload: &mut Vec<u8>) {
         let cost = self.memory_cost_detailed();
         let system_total = crate::node::os::totalmem();
         // Wire format: 10 contiguous native-endian u32s.
@@ -367,7 +362,6 @@ impl DevServer {
                 payload.extend_from_slice(&value.overlapping_memory_cost.to_le_bytes());
             }
         }
-        Ok(())
     }
 }
 

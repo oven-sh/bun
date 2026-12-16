@@ -1,6 +1,8 @@
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    self, ClassId, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId, PropKey, Span,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind,
+    ModifierId, PropKey, Span,
 };
 use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
@@ -9,7 +11,7 @@ use super::constructor::find_initial_fields;
 use super::{
     ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
     FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
-    PrintedForEachObject,
+    PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -70,15 +72,49 @@ pub(in crate::lower) fn has_private_static_storage(hir: &hir::File<'_>, member: 
             || matches!(hir.runtime_member_key(member), PropKey::Private(_)))
 }
 
+/// A layout has room for 4,095 fields. The members behind the first few thousand keep what is private in layouts of their own.
+const MEMBERS_PER_LAYOUT: u32 = 4000;
+
+pub(in crate::lower) fn find_first_of_more_private_names(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    member: MemberId,
+) -> Option<MemberId> {
+    let start = hir[class].members.start;
+    let place = member.0 - start;
+    (place >= MEMBERS_PER_LAYOUT).then(|| MemberId(start + place - place % MEMBERS_PER_LAYOUT))
+}
+
+pub(in crate::lower) fn list_more_private_names(
+    hir: &hir::File<'_>,
+    class: ClassId,
+) -> Vec<MemberId> {
+    let later = hir[class].members.iter().skip(MEMBERS_PER_LAYOUT as usize);
+    let stored = later.filter(|&member| {
+        let node = hir[member];
+        node.kind == MemberKind::Property
+            && !node.flags.contains(Flags::STATIC)
+            && hir::has_runtime_member(hir, member)
+            && !is_declaration_only(hir, member)
+            && (node.flags.contains(Flags::ACCESSOR)
+                || matches!(hir.runtime_member_key(member), PropKey::Private(_)))
+    });
+    let mut firsts: Vec<MemberId> = stored
+        .filter_map(|member| find_first_of_more_private_names(hir, class, member))
+        .collect();
+    firsts.dedup();
+    firsts
+}
+
 pub(in crate::lower) fn brand_is_of_methods(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     class: ClassId,
 ) -> bool {
     let has_private_method = bound.runtime.is_computed()
-        && bound
-            .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static && !matches!(name.members, PrivateMembers::Field(_)));
+        && bound.private_names_of_class(class).any(|(_, name)| {
+            name.side == ClassSide::Instance && !matches!(name.members, PrivateMembers::Field(_))
+        });
     has_private_method
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -96,7 +132,7 @@ pub(in crate::lower) fn has_instance_brand(
     let has_private_name = bound.runtime.is_computed()
         && bound
             .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static);
+            .any(|(_, name)| name.side == ClassSide::Instance);
     has_private_name
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -148,10 +184,8 @@ fn compute_class_transform(
             ClassOwner::Stmt(_) | ClassOwner::Expr(_) => ClassTransform::None,
         };
     }
-    let has_standard_syntax =
-        |node: Member| node.flags.contains(Flags::ACCESSOR) || has_decorators(hir, node.modifiers);
     let is_standard = has_decorators(hir, hir[class].modifiers)
-        || runtime_members(hir, class).any(|member| has_standard_syntax(hir[member]));
+        || runtime_members(hir, class).any(|member| has_decorators(hir, hir[member].modifiers));
     if is_standard {
         ClassTransform::Standard
     } else {
@@ -162,7 +196,6 @@ fn compute_class_transform(
 fn has_computed_field_key(hir: &hir::File<'_>, member: MemberId) -> bool {
     let node = hir[member];
     node.kind == MemberKind::Property
-        && !node.flags.contains(Flags::ACCESSOR)
         && !is_declaration_only(hir, member)
         && matches!(hir.runtime_member_key(member), PropKey::Computed(_))
 }
@@ -204,7 +237,28 @@ fn find_injection_point(hir: &hir::File<'_>, class: ClassId, constructor: FnId) 
     if !is_derived_class(hir, class) {
         return InjectionPoint::Start;
     }
-    match hir::find_super_call_statement(hir, constructor) {
+    let FnBody::Block(statements) = hir[constructor].body else {
+        return InjectionPoint::Start;
+    };
+    let top_level = hir::find_super_call_statement(hir, constructor);
+    let in_front = hir.ids(statements);
+    let in_front = in_front.take_while(|&it| top_level.is_none_or(|found| found.0 != it));
+    let mut stack: Vec<TreeNode> = in_front.map(TreeNode::Stmt).collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            TreeNode::Function(function) if hir[function].kind != FnKind::Arrow => continue,
+            TreeNode::Expr(expression) => {
+                if let ExprKind::Call(call) = hir[expression].kind
+                    && matches!(hir[hir[call].callee].kind, ExprKind::Super)
+                {
+                    return InjectionPoint::AfterEachSuperCall;
+                }
+            }
+            _ => {}
+        }
+        push_children(hir, node, &mut stack);
+    }
+    match top_level {
         Some((_, call)) => InjectionPoint::AfterSuperCall(call),
         None => InjectionPoint::Start,
     }
@@ -303,21 +357,28 @@ fn plan_elements(
     }
 }
 
-fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut ClassPlan) {
-    let transform = plan.transform;
-    let has_defined_field = plan.instance_elements.iter().any(|element| match *element {
-        ClassElement::ParameterPropertyField(_) | ClassElement::AccessorStorage { .. } => true,
-        ClassElement::Field { member, .. } => {
-            !has_decorated_private_name(hir, bound, transform, member)
-        }
-        _ => false,
+fn plan_initializer_call(plan: &mut ClassPlan) {
+    let has_defined_field = plan.instance_elements.iter().any(|element| {
+        matches!(
+            element,
+            ClassElement::ParameterPropertyField(_)
+                | ClassElement::AccessorStorage { .. }
+                | ClassElement::Field { .. }
+        )
     });
+    let is_assigned =
+        |element: &ClassElement| matches!(element, ClassElement::AssignedField { .. });
+    // An injected element is lowered once, into the constructor itself.
+    let can_inject = plan.injection_point != InjectionPoint::AfterEachSuperCall;
     let is_at_injection_point = plan.field_semantics == FieldSemantics::Assign
-        || (transform == ClassTransform::Standard && !has_defined_field);
+        || (plan.transform == ClassTransform::Standard && !has_defined_field);
     if !is_at_injection_point {
-        if let Some(&last @ ClassElement::RunInitializers { .. }) = plan.instance_elements.last() {
-            plan.instance_elements.pop();
-            plan.injected_elements.push(last);
+        if can_inject {
+            let last_defined = plan.instance_elements.iter().rposition(|element| {
+                !is_assigned(element) && !matches!(element, ClassElement::RunInitializers { .. })
+            });
+            let end = last_defined.map_or(0, |index| index + 1);
+            plan.injected_elements = plan.instance_elements.split_off(end);
         }
         return;
     }
@@ -326,9 +387,8 @@ fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut Clas
         plan.instance_elements.remove(0);
         plan.this_binding_elements.insert(0, ClassElement::Brand);
     }
-    let is_assigned =
-        |element: &ClassElement| matches!(element, ClassElement::AssignedField { .. });
     if plan.field_semantics == FieldSemantics::Assign
+        && can_inject
         && !plan.instance_elements.is_empty()
         && plan.instance_elements.iter().all(is_assigned)
     {
@@ -342,6 +402,7 @@ fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut Clas
     }
 }
 
+#[optimize(size)]
 pub(super) fn plan_class(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
@@ -352,9 +413,13 @@ pub(super) fn plan_class(
     let transform = compute_class_transform(hir, bound, class);
     let is_asked_to_assign = hir.has_typescript_semantics()
         && compiled.settings.use_define_for_class_fields == Some(false)
-        && transform != ClassTransform::Standard;
+        && transform != ClassTransform::Standard
+        && (hir.legacy_decorators
+            || !runtime_members(hir, class)
+                .any(|member| is_auto_accessor(hir, member) && !is_declaration_only(hir, member)));
     let keeps_fields = runtime_members(hir, class).any(|member| {
         has_computed_field_key(hir, member)
+            && !is_auto_accessor(hir, member)
             && !hir[member].flags.contains(Flags::STATIC)
             && !has_key_folded_by_bun_run(hir, compiled, member)
             && !fields_under_signed_members.contains(&member)
@@ -399,7 +464,7 @@ pub(super) fn plan_class(
             plan_elements(hir, bound, class, &lists, declares, &mut plan);
         }
     }
-    plan_initializer_call(hir, bound, &mut plan);
+    plan_initializer_call(&mut plan);
     plan
 }
 
@@ -468,60 +533,16 @@ pub(in crate::lower) fn is_printed_as_getter_and_setter(
     hir: &hir::File<'_>,
     member: MemberId,
 ) -> bool {
-    is_auto_accessor(hir, member) && !matches!(hir.runtime_member_key(member), PropKey::Private(_))
-}
-
-fn find_what_standard_decorators_print(
-    hir: &hir::File<'_>,
-    class: ClassId,
-) -> PrintedForEachObject {
-    let of_objects =
-        || runtime_members(hir, class).filter(|&member| !hir[member].flags.contains(Flags::STATIC));
-    let is_decorated = |member: MemberId| has_decorators(hir, hir[member].modifiers);
-    let is_kept_outside_the_object = |member: MemberId| {
-        let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
-        is_printed_as_getter_and_setter(hir, member) || (is_private && is_decorated(member))
-    };
-    let runs_before_first_field = of_objects().any(|member| {
-        let is_field = hir[member].kind == MemberKind::Property && !is_auto_accessor(hir, member);
-        is_decorated(member) && !is_field
-    });
-    let mut printed = PrintedForEachObject {
-        stands_at_statement: runs_before_first_field,
-        ..PrintedForEachObject::default()
-    };
-    let (mut waits_for_field, mut has_field) = (false, false);
-    for member in of_objects().filter(|&member| hir[member].kind == MemberKind::Property) {
-        if is_kept_outside_the_object(member) {
-            waits_for_field = true;
-            printed.stands_at_statement = true;
-            continue;
-        }
-        let takes_what_waits = waits_for_field || (runs_before_first_field && !has_field);
-        if takes_what_waits && !is_decorated(member) && hir[member].init.is_none() {
-            printed.fields_given_a_value.push(member);
-        }
-        has_field = true;
-        waits_for_field = is_decorated(member);
-        printed.stands_at_statement |= waits_for_field;
-    }
-    printed.makes_constructor = waits_for_field || (runs_before_first_field && !has_field);
-    printed
+    is_auto_accessor(hir, member)
+        && !is_declaration_only(hir, member)
+        && !matches!(hir.runtime_member_key(member), PropKey::Private(_))
 }
 
 pub(in crate::lower) fn find_keys_that_hold_decorators(
     hir: &hir::File<'_>,
     class: ClassId,
-    fields_given_a_value: &[MemberId],
+    printed: &PrintedForEachObject,
 ) -> SmallVec<[KeyThatHoldsDecorators; 2]> {
-    let is_decorated = |member: MemberId| has_decorators(hir, hir[member].modifiers);
-    let key_of = |member: MemberId| hir.runtime_member_key(member);
-    let is_private = |member: MemberId| matches!(key_of(member), PropKey::Private(_));
-    let is_kept_outside_the_class = |member: MemberId| {
-        let has_same_name = |&other: &MemberId| key_of(other) == key_of(member);
-        let mut of_same_name = runtime_members(hir, class).filter(has_same_name);
-        is_private(member) && of_same_name.any(is_decorated)
-    };
     let mut keys = SmallVec::<[KeyThatHoldsDecorators; 2]>::new();
     let mut waiting = SmallVec::<[MemberId; 2]>::new();
     let mut stands_behind_text_of_class = true;
@@ -529,45 +550,34 @@ pub(in crate::lower) fn find_keys_that_hold_decorators(
         let node = hir[member];
         let kind = hir.runtime_member_kind(member);
         let is_static = node.flags.contains(Flags::STATIC);
-        if is_private(member) && is_decorated(member) {
-            waiting.push(member);
-        }
-        if !is_private(member) && !matches!(kind, MemberKind::Constructor | MemberKind::StaticBlock)
-        {
+        let is_decorated = has_decorators(hir, node.modifiers);
+        let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
+        let is_accessor = is_auto_accessor(hir, member) && (is_decorated || !is_private);
+        if is_private {
+            waiting.extend(is_decorated.then_some(member));
+        } else if !matches!(kind, MemberKind::Constructor | MemberKind::StaticBlock) {
             keys.push(KeyThatHoldsDecorators {
-                member: Some(member),
-                lists: waiting.len() + usize::from(is_decorated(member)),
-                private_members: core::mem::take(&mut waiting),
+                member,
+                lists: waiting.len() + usize::from(is_decorated),
+                members_without_a_key: core::mem::take(&mut waiting),
                 stands_behind_text_of_class,
             });
         }
-        let is_storage =
-            is_kept_outside_the_class(member) || is_printed_as_getter_and_setter(hir, member);
         stands_behind_text_of_class = match kind {
-            MemberKind::Property if is_storage && is_static => {
-                is_decorated(member) || node.init.is_none()
+            MemberKind::Property if is_accessor && is_private && !is_static => {
+                stands_behind_text_of_class
             }
-            MemberKind::Property if is_storage => {
-                !is_private(member) || stands_behind_text_of_class
+            MemberKind::Property if is_accessor || (is_static && is_decorated) => true,
+            MemberKind::Property => {
+                node.init.is_none()
+                    && (is_decorated || printed.fields_given_a_value.contains(&member))
             }
-            MemberKind::Property if node.init.is_none() => {
-                is_decorated(member) || fields_given_a_value.contains(&member)
-            }
-            MemberKind::Property => is_static && is_decorated(member),
-            _ => is_kept_outside_the_class(member) && stands_behind_text_of_class,
+            _ => false,
         };
     }
-    match keys.last_mut() {
-        Some(last) => {
-            last.lists += waiting.len();
-            last.private_members.extend(waiting);
-        }
-        None => keys.push(KeyThatHoldsDecorators {
-            member: None,
-            lists: waiting.len(),
-            private_members: waiting,
-            stands_behind_text_of_class,
-        }),
+    if let Some(last) = keys.last_mut() {
+        last.lists += waiting.len();
+        last.members_without_a_key.extend(waiting);
     }
     keys.retain(|key| key.lists > 0);
     keys
@@ -581,30 +591,46 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     class: ClassId,
 ) -> PrintedForEachObject {
     let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
-    let is_assigned =
-        |element: &ClassElement| matches!(element, ClassElement::AssignedField { .. });
-    let moves_fields = plan.injected_elements.iter().any(is_assigned);
-    let is_instance_field = |member: MemberId| {
-        let node = hir[member];
-        node.kind == MemberKind::Property && !node.flags.intersects(Flags::STATIC | Flags::ACCESSOR)
+    let mut fields_given_a_value = SmallVec::new();
+    let mut waits_for_field = plan.decorations.iter().any(|decoration| {
+        decoration.side == ClassSide::Instance
+            && hir[decoration.member].kind != MemberKind::Property
+    });
+    for &element in plan.instance_elements.iter().chain(&plan.injected_elements) {
+        match element {
+            ClassElement::Brand | ClassElement::StaticBlock(_) => {}
+            ClassElement::RunInitializers { initializers } => {
+                waits_for_field |= plan.instance_method_initializers != Some(initializers);
+            }
+            ClassElement::AssignedField { .. } => waits_for_field = true,
+            _ if plan.field_semantics == FieldSemantics::Assign => {}
+            ClassElement::ParameterPropertyField(_) => waits_for_field = false,
+            ClassElement::Field { member, value }
+            | ClassElement::AccessorStorage { member, value } => {
+                if core::mem::take(&mut waits_for_field)
+                    && value == FieldValue::Undefined
+                    && !is_printed_as_getter_and_setter(hir, member)
+                {
+                    fields_given_a_value.push(member);
+                }
+            }
+        }
+    }
+    let constructor = match plan.constructor {
+        Some(written) => PrintedConstructor::Written(written),
+        None if waits_for_field => PrintedConstructor::Made,
+        None => PrintedConstructor::None,
     };
-    let printed = match plan.transform {
-        ClassTransform::Standard => find_what_standard_decorators_print(hir, class),
-        _ if plan.field_semantics == FieldSemantics::Assign => PrintedForEachObject {
-            makes_constructor: runtime_members(hir, class).any(is_instance_field),
-            ..PrintedForEachObject::default()
-        },
-        ClassTransform::Legacy => PrintedForEachObject {
-            makes_constructor: moves_fields,
-            stands_at_statement: moves_fields && plan.constructor.is_none(),
-            ..PrintedForEachObject::default()
-        },
-        ClassTransform::None => PrintedForEachObject::default(),
-    };
+    let stands_at_statement = constructor == PrintedConstructor::Made
+        || !fields_given_a_value.is_empty()
+        || plan
+            .decorations
+            .iter()
+            .any(|it| it.side == ClassSide::Instance);
     PrintedForEachObject {
-        written_constructor: plan.constructor,
-        makes_constructor: printed.makes_constructor && plan.constructor.is_none(),
-        ..printed
+        constructor,
+        stands_at_statement,
+        fields_given_a_value,
     }
 }
 
@@ -619,6 +645,8 @@ pub(in crate::lower) fn class_slots(
     let mut slots: SmallVec<[ClassSlot; 4]> = smallvec![ClassSlot::ClassObject];
     if has_instance_brand(hir, bound, class) {
         slots.push(ClassSlot::ClassToken);
+        let firsts = list_more_private_names(hir, class);
+        slots.extend(firsts.into_iter().map(ClassSlot::TokenOfMorePrivateNames));
     }
     for member in runtime_members(hir, class) {
         slots.extend(find_member_slot(hir, bound, plan.transform, member));

@@ -3,7 +3,7 @@
 // An addon on disk stays refused, and so does a script that lies in the executable as a file: that is text that nobody has compiled.
 // ./addons-named-by-the-platform/addon.c is built with the system's C compiler against the headers in src/runtime/napi, without node-gyp.
 import { expect } from "bun:test";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 import { cCompiler, without } from "./harness/capabilities";
@@ -53,7 +53,19 @@ say("a script on disk", () => require(process.argv[3]).add(40, 2));
 say("a script that lies in the executable as a file", () => require([text].join("")).add(40, 2));
 `;
 
-describe.skipIf(!!without("a C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
+// `node_modules` lies two folders above the one that the program is built in, as in a monorepo. `database` looks for its addon first.
+const aboveTheRoot = {
+  "repo/packages/app/main.cjs": `console.log(require("direct").add(40, 2), require("database").load());`,
+  "repo/node_modules/direct/package.json": `{ "name": "direct", "version": "1.0.0", "main": "index.js" }`,
+  "repo/node_modules/direct/index.js": `module.exports = require("./addon.node");`,
+  "repo/node_modules/database/package.json": `{ "name": "database", "version": "1.0.0", "main": "lib/index.js" }`,
+  "repo/node_modules/database/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+const prebuild = path.join(__dirname, "..", "prebuilds", \`\${process.platform}-\${process.arch}.node\`);
+exports.load = () => (fs.existsSync(prebuild) ? require(prebuild).add(40, 2) : "no prebuild");
+`,
+};
+
+describe.skipIf(!!without("C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
   const folder = String(tempDir("aot-addon-in-the-executable", {}));
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
   const sources = join(folder, "sources");
@@ -126,6 +138,32 @@ describe.skipIf(!!without("a C compiler") || isWindows)("compile/aot/an-addon-in
           exitCode: 0,
         });
         expect(said(await spawned([closed], elsewhere, bunEnv))).toEqual(reference);
+      }),
+    600_000,
+  );
+
+  test(
+    "it loads from a package two folders above the entry point",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-addon-above-the-root", aboveTheRoot);
+        const repo = join(String(dir), "repo");
+        const packages = join(repo, "node_modules");
+        copyFileSync(join(sources, "addon.node"), join(packages, "direct", "addon.node"));
+        mkdirSync(join(packages, "database", "prebuilds"));
+        const prebuild = `${process.platform}-${process.arch}.node`;
+        copyFileSync(join(sources, "addon.node"), join(packages, "database", "prebuilds", prebuild));
+        const app = join(repo, "packages", "app");
+        const executable = join(String(dir), "main");
+        built(
+          await spawned([bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable], app, bunEnv),
+        );
+        renameSync(repo, join(String(dir), "moved-away"));
+        expect(said(await spawned([executable], elsewhere, bunEnv))).toEqual({
+          lines: ["42 42"],
+          stderr: "",
+          exitCode: 0,
+        });
       }),
     600_000,
   );

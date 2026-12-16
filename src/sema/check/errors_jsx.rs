@@ -5,7 +5,7 @@
 //!
 //! Mirrors `checkJsxOpeningLikeElementOrOpeningFragment`, `checkJsxPreconditions`, `getIntrinsicTagSymbol`,
 //! `getJsxNamespace`, `getJsxFactoryEntity`, `getJSXFragmentType`, `resolveJsxOpeningLikeElement`,
-//! `elaborateJsxComponents` and `checkJsxReturnAssignableToAppropriateBound` in TypeScript 7.0.2's jsx.go, and
+//! `elaborateJsxComponents` and `checkJsxReturnAssignableToAppropriateBound` in TypeScript 7.1's jsx.go, and
 //! `markJsxAliasReferenced`, `checkSpreadPropOverrides`, `getTypeArgumentArityError` and
 //! `getCandidateForOverloadFailure` in its checker.go. `getJsxNamespaceContainerForImplicitImport` mirrors TypeScript
 //! 7.1.
@@ -18,6 +18,7 @@ use super::relate::Relation;
 use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Parent, ScopeId};
+use crate::check::services::SignatureKind;
 use crate::resolve::{JsxEmit, Options};
 use crate::util::SharedSort;
 
@@ -30,18 +31,17 @@ impl Checker<'_, '_> {
         let options = self.module_options(file);
         let (jsx, no_implicit_any) = (options.jsx, options.no_implicit_any);
         let atoms = &self.atoms();
-        // `resolveImportsAndModuleAugmentations`: only `ScriptKindTSX` and `ScriptKindJSX` import it.
-        let path = self.files().module(file).file_name();
+        let path = self.files().module(file).language_file_name();
         // The only atom it reads is one that the parser interned.
         let runtime = crate::program::jsx_runtime_of(options, hir, &self.p.files.atoms)
-            .filter(|_| crate::resolve::is_jsx_file_name(path))
+            .filter(|_| crate::resolve::imports_jsx_runtime(path))
             .map(|spec| atoms.intern(&spec));
         // `getJsxNamespaceContainerForImplicitImport`: the JSX runtime module is imported implicitly, and must exist.
         let runtime_is_missing =
             runtime.is_some_and(|spec| self.files().module_of_specifier(file, spec).is_none());
         let (factory, fragment_factory) = (
-            jsx_namespace(options, self.atoms(), hir, false),
-            jsx_namespace(options, self.atoms(), hir, true),
+            jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         let names_fragment_factory = atoms.bytes(fragment_factory) != b"null";
         // `markJsxAliasReferenced`: an unresolved module is treated as if none were requested.
@@ -210,12 +210,12 @@ impl Checker<'_, '_> {
             } else {
                 None
             };
-            for (name, start, is_closing) in [
-                (opening_name, start, false),
-                (closing_name, element.close_pos, true),
+            for (name, start, end) in [
+                (opening_name, start, end),
+                (closing_name, element.close_pos, element.end),
             ] {
                 let Some(name) = name else { continue };
-                let at = (file, start, if is_closing { element.end } else { end });
+                let at = (file, start, end);
                 match self.jsx_type(file, hir.node(e), known::IntrinsicElements) {
                     None if no_implicit_any => {
                         self.error_at(at, 7026, &[Arg::Bytes(b"IntrinsicElements")]);
@@ -252,12 +252,12 @@ impl Checker<'_, '_> {
         let Some(type_only) = type_only else {
             return;
         };
-        let (name, is_export) = (files.symbol(result).name, type_only.is_export());
+        let (name, kind) = (files.symbol(result).name, type_only.kind());
         self.aliases_error_about_type_only(
             (file, hir[tag].pos, hir[tag].end),
-            if is_export { 1362 } else { 1361 },
+            kind.code_of_use_as_value(),
             &[Arg::Atom(name)],
-            Some((type_only, is_export)),
+            Some((type_only, kind)),
             name,
         );
     }
@@ -437,7 +437,7 @@ impl Checker<'_, '_> {
                 ret: self.sig_return(fake_signature),
             };
             // As in `resolve_call`: expressions checked only to produce an error use the signature.
-            self.push_resolved_meanwhile(file, e, resolved);
+            self.push_resolved_meanwhile(file, e, resolved, true);
             let relation = Relation::Assignable;
             let at = Some(error_node);
             self.check_jsx_attributes_related_to(file, e, source, result, relation, at);
@@ -454,7 +454,9 @@ impl Checker<'_, '_> {
         // `resolveUntypedCall`, `resolveErrorCall`: the attributes are checked regardless of how the tag resolves.
         let unresolved = |c: &mut Self, ret: TypeId| {
             if !is_jsx_open_fragment {
+                let outer = c.enter_jsx_attributes(file, e);
                 c.jsx_attributes_type(file, e);
+                c.expression_without_query = outer;
             }
             ResolvedCall { sig: None, ret }
         };
@@ -487,7 +489,6 @@ impl Checker<'_, '_> {
             &args,
             None,
             ExpectsReturn::Yes,
-            None,
         )
     }
 
@@ -527,7 +528,7 @@ impl Checker<'_, '_> {
         let ty = self.jsx_effective_first_argument(file, e, signature);
         // Cacheable only if computed from the cached signature.
         if self.p.calls.get(&self.task, &(file, e)) == Some(resolved) {
-            (self.p.jsx_attributes_types).insert(&self.task, (file, j), ty);
+            (self.p.jsx_attributes_types).insert(&mut self.task, (file, j), ty);
         }
         Some(ty)
     }
@@ -587,6 +588,7 @@ impl Checker<'_, '_> {
         is_checked_once: bool,
     ) -> TypeId {
         self.push_contextual_type(file, e, Some(contextual_type), false);
+        let outer_expression = self.enter_jsx_attributes(file, e);
         let ty = if is_checked_once {
             self.inference_contexts.push(InferenceContextInfo {
                 file,
@@ -618,8 +620,18 @@ impl Checker<'_, '_> {
                 |c, _| c.jsx_attributes_type(file, e),
             )
         };
+        self.expression_without_query = outer_expression;
         self.pop_contextual_type();
         ty
+    }
+
+    /// The start of `checkExpressionEx(node.Attributes(), ..)` for the element `e`. Returns the value to restore
+    /// `expression_without_query` to.
+    fn enter_jsx_attributes(&mut self, file: FileId, e: ExprId) -> Option<(CurrentNode, usize)> {
+        self.reset_instantiation_count();
+        let attributes = self.hir(file).node(e).with(Part::Attributes);
+        self.expression_without_query
+            .replace((CurrentNode::Node(file, attributes), self.stack.len()))
     }
 
     /// `checkApplicableSignatureForJsxCallLikeElement`
@@ -631,7 +643,7 @@ impl Checker<'_, '_> {
         relation: Relation,
         check_mode: CheckMode,
         is_checked_once: bool,
-        report_errors: bool,
+        report: Option<&mut usize>,
     ) -> bool {
         let hir = self.hir(file);
         let ExprKind::Jsx(j) = hir[e].kind else {
@@ -656,6 +668,10 @@ impl Checker<'_, '_> {
         } else {
             attributes_type
         };
+        let reports_errors = report.is_some();
+        if let Some(from) = report {
+            *from = self.reported.len();
+        }
         let error_node = if tag.is_none() {
             (file, hir[e].pos, hir[j].opening_end)
         } else {
@@ -665,7 +681,7 @@ impl Checker<'_, '_> {
             && self.jsx_intrinsic_tag_name(file, tag).is_none()
             && let Some((least, factory, most)) = self.jsx_tag_expects_too_many_arguments(file, e)
         {
-            if !report_errors {
+            if !reports_errors {
                 return false;
             }
             // `entityNameToString`
@@ -694,7 +710,7 @@ impl Checker<'_, '_> {
             self.add_diagnostic(diagnostic);
             return false;
         }
-        let error_node = report_errors.then_some(error_node);
+        let error_node = reports_errors.then_some(error_node);
         let (source, target) = (check_attributes_type, param_type);
         self.check_jsx_attributes_related_to(file, e, source, target, relation, error_node)
     }
@@ -759,11 +775,16 @@ impl Checker<'_, '_> {
             return None;
         }
         let tag_type = self.type_of_expr(file, hir[j].tag);
-        let ways = self.signatures(tag_type, false);
+        let ways = self.signatures(tag_type, SignatureKind::Call);
         if ways.is_empty() {
             return None;
         }
-        let names = jsx_factory_entity(self.module_options(file), self.atoms(), hir, true);
+        let names = jsx_factory_entity(
+            self.module_options(file),
+            self.atoms(),
+            hir,
+            JsxFactory::Element,
+        );
         let scope = self
             .bound(file)
             .expr_scope
@@ -777,10 +798,10 @@ impl Checker<'_, '_> {
         // The largest argument count with which any function accepted as the first argument is called. `None` if no
         // function is accepted there.
         let mut most: Option<usize> = None;
-        for sig in self.signatures(factory_type, false) {
+        for sig in self.signatures(factory_type, SignatureKind::Call) {
             let params = self.sig_params(sig);
             let first = self.param_type_at(&params, 0).unwrap_or(TypeId::ANY);
-            for callback_sig in self.signatures(first, false) {
+            for callback_sig in self.signatures(first, SignatureKind::Call) {
                 let params = self.sig_params(callback_sig);
                 if self.has_effective_rest_parameter(&params) {
                     return None;
@@ -898,7 +919,7 @@ impl Checker<'_, '_> {
                 let children = self.generate_jsx_children(file, j);
                 let elaborated = self.elaborate_iterable_or_array_like_target_elementwise(
                     file,
-                    e,
+                    j,
                     &children,
                     real_source,
                     array_like_target_parts,
@@ -919,7 +940,7 @@ impl Checker<'_, '_> {
                 // `diagnosticFactory`: the diagnostic about text replaces the one about the two types.
                 for replaced in diags {
                     let mut diagnostic =
-                        self.invalid_textual_child_diagnostic(file, e, at, expected);
+                        self.invalid_textual_child_diagnostic(file, j, at, expected);
                     diagnostic.related_information = replaced.related_information;
                     self.add_diagnostic(diagnostic);
                 }
@@ -943,19 +964,16 @@ impl Checker<'_, '_> {
         true
     }
 
-    /// `getInvalidTextualChildDiagnostic` for the text from `start` to `end` in the element `e`. `expected` is the name
+    /// `getInvalidTextualChildDiagnostic` for the text from `start` to `end` in the element `j`. `expected` is the name
     /// of the children attribute and the type the tag accepts for it.
     fn invalid_textual_child_diagnostic(
         &mut self,
         file: FileId,
-        e: ExprId,
+        j: JsxId,
         (start, end): (u32, u32),
         expected: (Atom, TypeId),
     ) -> Reported {
         let hir = self.hir(file);
-        let ExprKind::Jsx(j) = hir[e].kind else {
-            unreachable!()
-        };
         let tag = text_of(hir, hir[hir[j].tag].pos, hir[hir[j].tag].end);
         let args = [
             Arg::Bytes(tag),
@@ -977,12 +995,12 @@ impl Checker<'_, '_> {
             .collect()
     }
 
-    /// `elaborateIterableOrArrayLikeTargetElementwise` for the children of `e`. `expected` is the name of the children
+    /// `elaborateIterableOrArrayLikeTargetElementwise` for the children of `j`. `expected` is the name of the children
     /// attribute and the whole type the tag accepts for it.
     fn elaborate_iterable_or_array_like_target_elementwise(
         &mut self,
         file: FileId,
-        e: ExprId,
+        j: JsxId,
         iterator: &[JsxElaborationElement],
         source: TypeId,
         target: TypeId,
@@ -1044,7 +1062,7 @@ impl Checker<'_, '_> {
             };
             if element.is_text {
                 let diagnostic =
-                    self.invalid_textual_child_diagnostic(file, e, element.error_node, expected);
+                    self.invalid_textual_child_diagnostic(file, j, element.error_node, expected);
                 self.add_diagnostic(diagnostic);
             } else if self.is_exact_optional_property_mismatch(specific_source, target_prop_type) {
                 let args = [Arg::Type(specific_source), Arg::Type(target_prop_type)];
@@ -1220,14 +1238,23 @@ impl Checker<'_, '_> {
     }
 }
 
+/// Which JSX factory a namespace is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JsxFactory {
+    /// `jsxFactory`, or the `@jsx` pragma.
+    Element,
+    /// `jsxFragmentFactory`, or the `@jsxFrag` pragma.
+    Fragment,
+}
+
 /// `getJsxNamespace`
 pub(super) fn jsx_namespace(
     options: &Options,
     atoms: Atoms<'_, '_>,
     hir: &hir::File,
-    is_opening_fragment: bool,
+    factory: JsxFactory,
 ) -> Atom {
-    if is_opening_fragment {
+    if factory == JsxFactory::Fragment {
         // `getJsxFragmentFactoryEntity`: a `@jsxFrag` pragma overrides `jsxFragmentFactory` even if the pragma doesn't
         // parse.
         let pragma = hir.jsx_pragmas.fragment_factory;
@@ -1240,19 +1267,19 @@ pub(super) fn jsx_namespace(
             return entity[0];
         }
     }
-    jsx_factory_entity(options, atoms, hir, !is_opening_fragment)[0]
+    jsx_factory_entity(options, atoms, hir, factory)[0]
 }
 
-/// `getJsxFactoryEntity`, returned as its identifiers from left to right. If `is_local`, `localJsxFactory` is
+/// `getJsxFactoryEntity`, returned as its identifiers from left to right. For an element, `localJsxFactory` is
 /// considered, which is the `@jsx` pragma if it parses.
 fn jsx_factory_entity(
     options: &Options,
     atoms: Atoms<'_, '_>,
     hir: &hir::File,
-    is_local: bool,
+    factory: JsxFactory,
 ) -> Vec<Atom> {
     let pragma = hir.jsx_pragmas.factory;
-    if is_local
+    if factory == JsxFactory::Element
         && pragma.is_some()
         && let Some(entity) = parse_isolated_entity_name(atoms, atoms.bytes(pragma))
     {

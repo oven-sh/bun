@@ -85,12 +85,22 @@ pub enum JsxCallee {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct KeyAttribute {
-    pub key: Option<PropId>,
-    pub is_after_spread: bool,
+pub enum KeyAttribute {
+    Absent,
+    BeforeAnySpread(PropId),
+    AfterSpread(PropId),
 }
 
-fn is_named_key(attribute: &Prop) -> bool {
+impl KeyAttribute {
+    pub fn key(self) -> Option<PropId> {
+        match self {
+            KeyAttribute::Absent => None,
+            KeyAttribute::BeforeAnySpread(key) | KeyAttribute::AfterSpread(key) => Some(key),
+        }
+    }
+}
+
+pub fn is_named_key(attribute: &Prop) -> bool {
     attribute.kind == PropKind::Init && attribute.key == PropKey::Name(known::key)
 }
 
@@ -99,7 +109,7 @@ pub fn jsx_callee(hir: &File<'_>, mode: JsxMode, jsx: JsxId) -> JsxCallee {
         JsxMode::Classic => return JsxCallee::Factory,
         JsxMode::Automatic(automatic) => automatic,
     };
-    let import = if find_key_attribute(hir, jsx).is_after_spread {
+    let import = if let KeyAttribute::AfterSpread(_) = find_key_attribute(hir, jsx) {
         JsxImport::CreateElement
     } else if automatic.is_development {
         JsxImport::JsxDev
@@ -140,19 +150,16 @@ pub(super) fn collect_jsx_imports(
 }
 
 pub fn find_key_attribute(hir: &File<'_>, jsx: JsxId) -> KeyAttribute {
-    let mut found = KeyAttribute {
-        key: None,
-        is_after_spread: false,
-    };
+    let mut found = KeyAttribute::Absent;
     let mut has_spread = false;
     for id in hir[jsx].attrs.iter() {
         let attribute = &hir[id];
         if attribute.kind == PropKind::Spread {
             has_spread = true;
         } else if is_named_key(attribute) && attribute.value.is_some() {
-            found = KeyAttribute {
-                key: Some(id),
-                is_after_spread: has_spread,
+            found = match has_spread {
+                true => KeyAttribute::AfterSpread(id),
+                false => KeyAttribute::BeforeAnySpread(id),
             };
         }
     }

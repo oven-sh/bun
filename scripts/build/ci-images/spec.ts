@@ -20,7 +20,7 @@
 
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { type Arch, agentUser, linuxAgentPaths, windowsAgentHome } from "../../agent.ts";
 import { BuildError } from "../error.ts";
 
@@ -52,9 +52,10 @@ export const imageRecordName = "bun-image.txt";
  * Where a bake puts what is not the operating system's to place (a binary in
  * /usr/local/bin is). Whatever looks for one of these imports it from here:
  * the build's sysroot lookups, the download cache, the step that runs Intel
- * SDE. Two readers cannot import it and say it again: scripts/agent.ts, which
- * runs on the machines by itself, and scripts/darwin-ci/guest/job.sh, which is
- * shell, both put the Linux and macOS `rust` directory's bin on PATH.
+ * SDE or qemu-user. Two readers cannot import it and say it again:
+ * scripts/agent.ts, which runs on the machines by itself, and
+ * scripts/darwin-ci/guest/job.sh, which is shell, both put the Linux and macOS
+ * `rust` directory's bin on PATH.
  *
  * The agent's user and its own directories (home, cache and logs) are not here
  * but in scripts/agent.ts, as `agentUser`, `linuxAgentPaths` and
@@ -75,6 +76,8 @@ export const locations = {
   bunNinja: { linux: "/opt/bun-ninja", darwin: "/opt/bun-ninja", windows: "C:\\Program Files\\bun-ninja" },
   /** Dependency sources for scripts/build/download.ts, fetched while the image is baked. */
   prefetch: { linux: "/opt/bun-prefetch", windows: "C:\\bun-prefetch" },
+  /** Linux: the emulator of the machine's own architecture. .buildkite/ci.ts names it in the verify-baseline steps. */
+  qemuUser: { x64: "/opt/qemu-user/qemu-x86_64", aarch64: "/opt/qemu-user/qemu-aarch64" },
   // What the build image cross-compiles with.
   androidNdk: "/opt/android-ndk",
   macosSdk: "/opt/macos-sdk",
@@ -346,14 +349,33 @@ export const pins = {
       aarch64: "57fd79a7ece5fe501f351b9dd51a82fbee1ea8db65a8839db17f5c080245e99f",
     },
   },
+  // https://github.com/ziglang/qemu-static/releases, which is archived: 9.1.0 is its only release with a build for
+  // aarch64. Pinned because a qemu that emulates wrongly fails the baseline check at random, as 4.2 did (#34164).
+  qemuUser: {
+    version: "9.1.0",
+    // Of the files as they were when the pin was written: the release is older than GitHub's sums.
+    sha256: {
+      x64: "1ac92f632417d981810fda891e4a1b20f2d71f50f9ec705532afa8162b449c70",
+      aarch64: "5a82a96ac74932a802fb5753673beff27359faea8736286477b0bf2c268fd06d",
+    },
+  },
   // Windows only.
   // Packer runs the Windows bakes from a Linux machine of the hosted queue.
   packer: {
     version: "1.15.0",
-    azurePlugin: "2.5.0",
+    // The release's SHA256SUMS on releases.hashicorp.com.
     sha256: {
       x64: "2fd1149c5c6c7604ced64d7b56638af05f6b7ed3f6835182bc913ddaba1f16b8",
       aarch64: "1687f43bd120601f62e54b970b1cc06f83e95897357dc5c679b57ec9d2fb40a7",
+    },
+  },
+  packerAzurePlugin: {
+    source: "github.com/hashicorp/azure",
+    version: "2.5.0",
+    // The release's SHA256SUMS on releases.hashicorp.com.
+    sha256: {
+      x64: "0817b59e20eab4acac1a18b4d1186923abfd6f927ce842b0b754145a8a5dcc42",
+      aarch64: "326637b4472e35f1d34110da17402daeff83dbcac7f3ce4adb13a1595cf0e0d3",
     },
   },
   /**
@@ -1535,6 +1557,34 @@ function age(image: LinuxImage): Tool {
   };
 }
 
+/**
+ * QEMU's user-mode emulator for the machine's own architecture: a verify-baseline step runs a build under it as
+ * the oldest CPU the build supports, to prove the build uses no newer instruction. It is in a directory of its
+ * own that is not on PATH, and the step names the file. The binary is static, so every distro gets the same one.
+ */
+function qemuUser(image: LinuxImage): Tool {
+  const { version, sha256 } = pins.qemuUser;
+  const cpu = cpuName[image.arch];
+  const root = `qemu-linux-${cpu}-${version}`;
+  const emulator = `${root}/bin/qemu-${cpu}`;
+  const to = locations.qemuUser[image.arch];
+  return {
+    name: "qemu-user",
+    identity: pinned(version),
+    steps: [
+      directory(dirname(to)),
+      ...executableFromArchive({
+        url: `https://github.com/ziglang/qemu-static/releases/download/${version}/${root}.tar.xz`,
+        sha256: sha256[image.arch],
+        kind: "tar.xz",
+        member: emulator,
+        extractOnly: emulator,
+        to,
+      }),
+    ],
+  };
+}
+
 /** Core files go to one directory the test runner collects from, and gdb reads them. */
 function coreDumps(image: LinuxImage): Tool {
   const cores = `/var/bun-cores-${image.distro}-${image.release}-${image.arch}`;
@@ -2100,6 +2150,7 @@ export function tools(image: Image): readonly Tool[] {
     ...(apt && image.arch === "x64" ? [chrome()] : []),
     ...(apt ? [] : [pythonFuse()]),
     age(image),
+    qemuUser(image),
     coreDumps(image),
     ...(apt ? [noTmpfs()] : []),
     sshClient(image),
@@ -3148,15 +3199,14 @@ function heredoc(text: string): string {
 }
 
 function renderPackerTemplate(image: WindowsImage): string {
-  const pin = pins.packer;
   return `# Generated from scripts/build/ci-images/spec.ts. Do not edit.
 
 packer {
-  required_version = "= ${pin.version}"
+  required_version = "= ${pins.packer.version}"
   required_plugins {
     azure = {
-      source  = "github.com/hashicorp/azure"
-      version = "= ${pin.azurePlugin}"
+      source  = "${pins.packerAzurePlugin.source}"
+      version = "= ${pins.packerAzurePlugin.version}"
     }
   }
 }

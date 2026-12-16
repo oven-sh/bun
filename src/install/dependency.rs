@@ -1,19 +1,14 @@
 use core::cmp::Ordering;
 
-use bun_paths::strings;
+use bun_core::bytes_at;
+use bun_core::strings;
 use bun_semver as Semver;
 use bun_semver::{SlicedString, String};
 
+use crate::PackageNameHash;
 use crate::hosted_git_info;
+use crate::package_manager_real::NpmAliasMap;
 use crate::repository::Repository;
-use crate::{PackageManager, PackageNameHash};
-
-// ──────────────────────────────────────────────────────────────────────────
-// NpmAliasRegistry — exposes only the one `PackageManager` method `parse`
-// actually touches (`known_npm_aliases.put`) so `parse_with_tag` can take an
-// `Option<&mut dyn NpmAliasRegistry>` and stay decoupled from the full
-// `PackageManager` surface.
-// ──────────────────────────────────────────────────────────────────────────
 
 pub trait NpmAliasRegistry {
     /// Takes the alias's text, because a parsed `Version` is only valid together with the buffer it
@@ -21,19 +16,7 @@ pub trait NpmAliasRegistry {
     fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]);
 }
 
-impl NpmAliasRegistry for PackageManager {
-    #[inline]
-    fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]) {
-        self.known_npm_aliases.record_npm_alias(hash, specifier);
-    }
-}
-
-/// Field-level impl so callers that have already split-borrowed
-/// `PackageManager` (e.g. they hold `&mut manager.lockfile` for a
-/// `StringBuilder`) can pass `&mut manager.known_npm_aliases` directly to
-/// `Dependency::clone_in` / `OverrideMap::clone` instead of a full
-/// `&mut PackageManager`.
-impl NpmAliasRegistry for crate::package_manager_real::NpmAliasMap {
+impl NpmAliasRegistry for NpmAliasMap {
     #[inline]
     fn record_npm_alias(&mut self, hash: PackageNameHash, specifier: &[u8]) {
         // An install parses the same alias several times. Skip the allocation if it is unchanged.
@@ -74,25 +57,18 @@ pub trait DependencyExt {
         dependency: &[u8],
         tag: Option<version::Tag>,
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
-        package_manager: impl Into<Option<&'b mut PackageManager>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version>;
-    fn count_with_different_buffers<SB: StringBuilderLike>(
+    fn clone_in<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        name_buf: &[u8],
-        version_buf: &[u8],
-        builder: &mut SB,
-    );
-    fn count<SB: StringBuilderLike>(&self, buf: &[u8], builder: &mut SB);
-    fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
-        &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         buf: &[u8],
         builder: &mut SB,
     ) -> Result<Dependency, crate::Error>;
-    fn clone_with_different_buffers<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_with_different_buffers<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         name_buf: &[u8],
         version_buf: &[u8],
         builder: &mut SB,
@@ -105,8 +81,8 @@ pub trait DependencyExt {
         alias_hash: impl Into<Option<PackageNameHash>>,
         dependency: &[u8],
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
-        manager: impl Into<Option<&'b mut PackageManager>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version>;
 }
 
@@ -137,9 +113,7 @@ impl DependencyExt for Dependency {
 
     /// Forwards to the module-level `parse_with_optional_tag`.
     ///
-    /// `alias_hash`, `log`, and `package_manager` accept either the bare value
-    /// (`u64` / `&mut Log` / `&mut PackageManager`) or `Option<_>` via
-    /// `impl Into<Option<_>>`.
+    /// `alias_hash`, `log`, and `aliases` accept either the bare value or `Option<_>`.
     #[inline]
     fn parse_with_optional_tag<'a, 'b>(
         alias: String,
@@ -147,52 +121,27 @@ impl DependencyExt for Dependency {
         dependency: &[u8],
         tag: Option<version::Tag>,
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
-        package_manager: impl Into<Option<&'b mut PackageManager>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version> {
-        parse_with_optional_tag(
-            alias,
-            alias_hash,
-            dependency,
-            tag,
-            sliced,
-            log,
-            package_manager,
-        )
-    }
-
-    fn count_with_different_buffers<SB: StringBuilderLike>(
-        &self,
-        name_buf: &[u8],
-        version_buf: &[u8],
-        builder: &mut SB,
-    ) {
-        builder.count(self.name.slice(name_buf));
-        builder.count(self.version.literal.slice(version_buf));
-        if let Value::Workspace(workspace) = &self.version.value {
-            builder.count(workspace.slice(version_buf));
-        }
-    }
-
-    fn count<SB: StringBuilderLike>(&self, buf: &[u8], builder: &mut SB) {
-        self.count_with_different_buffers(buf, buf, builder);
+        parse_with_optional_tag(alias, alias_hash, dependency, tag, sliced, log, aliases)
     }
 
     /// Named `clone_in` so it doesn't shadow
     /// `std::clone::Clone::clone` (callers in `migration.rs` / `PackageManager.rs`
     /// rely on the trait method for shallow copy).
-    fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_in<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         buf: &[u8],
         builder: &mut SB,
     ) -> Result<Dependency, crate::Error> {
-        self.clone_with_different_buffers(package_manager, buf, buf, builder)
+        self.clone_with_different_buffers(aliases, buf, buf, builder)
     }
 
-    fn clone_with_different_buffers<SB: StringBuilderLike, PM: NpmAliasRegistry>(
+    fn clone_with_different_buffers<SB: StringBuilderLike, A: NpmAliasRegistry>(
         &self,
-        package_manager: &mut PM,
+        aliases: &mut A,
         name_buf: &[u8],
         version_buf: &[u8],
         builder: &mut SB,
@@ -202,12 +151,10 @@ impl DependencyExt for Dependency {
         let new_literal = builder.append_string(self.version.literal.slice(version_buf));
         let new_name = builder.append_string(self.name.slice(name_buf));
 
-        // A workspace edge's path is not always its literal: `Package::parse` links an npm range
-        // (`^1`, `*`, `npm:pkg@1`) to a workspace and keeps the range as the literal.
-        let version = if let Value::Workspace(workspace) = &self.version.value {
+        let version = if let Some((path, value)) = path_unlike_literal(&self.version, version_buf) {
             Version {
                 literal: new_literal,
-                value: Value::Workspace(builder.append_string(workspace.slice(version_buf))),
+                value: value(builder.append_string(path.slice(version_buf))),
             }
         } else {
             let out_slice = builder.string_bytes();
@@ -221,7 +168,7 @@ impl DependencyExt for Dependency {
                 self.version.tag(),
                 &sliced,
                 None,
-                Some(package_manager as &mut dyn NpmAliasRegistry),
+                Some(aliases as &mut dyn NpmAliasRegistry),
             )
             .unwrap_or_default()
         };
@@ -260,7 +207,7 @@ impl DependencyExt for Dependency {
     /// the actual implementation is a free fn. Delegate so downstream callers
     /// (`bun_install_jsc`) keep type-checking.
     ///
-    /// `alias_hash`, `log`, and `manager` accept either bare values or
+    /// `alias_hash`, `log`, and `aliases` accept either bare values or
     /// `Option<_>`.
     #[inline]
     fn parse<'a, 'b>(
@@ -268,15 +215,15 @@ impl DependencyExt for Dependency {
         alias_hash: impl Into<Option<PackageNameHash>>,
         dependency: &[u8],
         sliced: &SlicedString,
-        log: impl Into<Option<&'a mut bun_ast::Log>>,
-        manager: impl Into<Option<&'b mut PackageManager>>,
+        log: impl Into<Option<&'a bun_ast::Log>>,
+        aliases: impl Into<Option<&'b mut NpmAliasMap>>,
     ) -> Option<Version> {
-        parse(alias, alias_hash, dependency, sliced, log, manager)
+        parse(alias, alias_hash, dependency, sliced, log, aliases)
     }
 }
 
 // Uses the `bun_semver::StringBuilder` trait
-// (count / append<T> / append_string). The only extra method needed here is
+// (append<T> / append_string). The only extra method needed here is
 // access to the FULL backing buffer, which is intentionally NOT on the base trait since
 // `semver_string::Builder`'s isolated Box<[u8]> would be wrong for callers
 // that need the lockfile's full string_bytes.
@@ -308,27 +255,21 @@ const SIZE: usize = core::mem::size_of::<VersionExternal>()
 
 pub struct Context<'a> {
     // allocator dropped (global mimalloc)
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
     pub(crate) buffer: &'a [u8],
 }
 
 pub(crate) fn to_dependency(this: External, ctx: &mut Context<'_>) -> Dependency {
     let name = String {
-        bytes: this[0..8].try_into().expect("infallible: size matches"),
+        bytes: bytes_at(&this, 0),
     };
     // SAFETY: same-size POD bitcast
-    let name_hash: u64 =
-        u64::from_ne_bytes(this[8..16].try_into().expect("infallible: size matches"));
+    let name_hash: u64 = u64::from_ne_bytes(bytes_at(&this, 8));
     Dependency {
         name,
         name_hash,
         behavior: Behavior::from_bits_retain(this[16]),
-        version: Version::to_version(
-            name,
-            name_hash,
-            this[17..SIZE].try_into().expect("infallible: size matches"),
-            ctx,
-        ),
+        version: Version::to_version(name, name_hash, bytes_at(&this, 17), ctx),
     }
 }
 
@@ -460,7 +401,7 @@ fn is_dist_tag_with_leading_digit(dependency: &[u8]) -> bool {
         return false;
     }
     let parsed = Semver::Version::parse_utf8(dependency);
-    !parsed.valid && parsed.wildcard != Semver::query::Wildcard::None
+    !parsed.is_valid() && parsed.wildcard != Semver::query::Wildcard::None
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -544,11 +485,11 @@ pub enum PackageNameError {
 }
 
 pub fn is_scoped_package_name(name: &[u8]) -> Result<bool, PackageNameError> {
-    if name.is_empty() {
+    let Some(&first) = name.first() else {
         return Err(PackageNameError::InvalidPackageName);
-    }
+    };
 
-    if name[0] != b'@' {
+    if first != b'@' {
         return Ok(false);
     }
 
@@ -626,6 +567,25 @@ pub(crate) fn fallback_package_name(location: &[u8]) -> &[u8] {
     }
 }
 
+/// `Package::parse` links a range to a workspace and reads `\` as `/`, and keeps the literal.
+fn path_unlike_literal<'a>(
+    version: &'a Version,
+    buf: &[u8],
+) -> Option<(&'a String, fn(String) -> Value)> {
+    let was_converted = |path: &String| {
+        let (literal, path) = (version.literal.slice(buf), path.slice(buf));
+        !cfg!(windows)
+            && strings::contains_char(literal, b'\\')
+            && !(strings::contains_char(path, b'\\') && strings::contains(literal, path))
+    };
+    match &version.value {
+        Value::Workspace(path) => Some((path, Value::Workspace)),
+        Value::Folder(path) if was_converted(path) => Some((path, Value::Folder)),
+        Value::Symlink(path) if was_converted(path) => Some((path, Value::Symlink)),
+        _ => None,
+    }
+}
+
 /// A `link:` target names a directory unless it is a package name (a `bun link` registration).
 pub(crate) fn is_link_path(target: &[u8]) -> bool {
     !target.is_empty() && !strings::is_npm_package_name(target)
@@ -683,19 +643,18 @@ impl VersionExt for Version {
         bytes: VersionExternal,
         ctx: &mut Context<'_>,
     ) -> Version {
-        let slice = String {
-            bytes: bytes[1..9].try_into().expect("infallible: size matches"),
-        };
+        let [tag, literal @ ..] = bytes;
+        let slice = String { bytes: literal };
         if !slice.is_inline() {
             let ptr = slice.ptr();
             if (ptr.off as usize).saturating_add(ptr.len as usize) > ctx.buffer.len() {
                 return Version::default();
             }
         }
-        // bytes[0] was written by `to_external` from a valid `Tag`; decode by
+        // `tag` was written by `to_external` from a valid `Tag`; decode by
         // exhaustive match so a corrupt lockfile byte degrades to an
         // uninitialized version (and a logged error) instead of aborting.
-        let tag: Tag = match bytes[0] {
+        let tag: Tag = match tag {
             0 => Tag::Uninitialized,
             1 => Tag::Npm,
             2 => Tag::DistTag,
@@ -790,16 +749,7 @@ impl TagExt for Tag {
             return Tag::DistTag;
         }
 
-        if strings::starts_with_windows_drive_letter_t(dependency)
-            // Platform-native separator only
-            // (`/` on POSIX, `/` or `\` on Windows).
-            && {
-                #[cfg(windows)]
-                { matches!(dependency[2], b'/' | b'\\') }
-                #[cfg(not(windows))]
-                { dependency[2] == b'/' }
-            }
-        {
+        if starts_with_drive_letter(dependency) && bun_paths::is_sep(dependency[2]) {
             if is_tarball(dependency) {
                 return Tag::Tarball;
             }
@@ -830,7 +780,7 @@ impl TagExt for Tag {
             // ~/path/to/foo
             b'~' => {
                 // https://docs.npmjs.com/cli/v8/configuring-npm/package-json#local-paths
-                if dependency.len() > 1 && dependency[1] == b'/' {
+                if dependency.get(1) == Some(&b'/') {
                     if is_tarball(dependency) {
                         return Tag::Tarball;
                     }
@@ -881,8 +831,7 @@ impl TagExt for Tag {
             // git@example.com/repo.git
             // git://user@example.com/repo.git
             b'g' => {
-                if dependency.starts_with(b"git") {
-                    let mut url = &dependency[b"git".len()..];
+                if let Some(mut url) = dependency.strip_prefix(b"git") {
                     if url.len() > 2 {
                         match url[0] {
                             b':' => {
@@ -891,10 +840,8 @@ impl TagExt for Tag {
                                 // is implemented.
                                 if url.starts_with(b"://") {
                                     url = &url[b"://".len()..];
-                                    if url.starts_with(b"github.com/") {
-                                        if hosted_git_info::is_github_shorthand(
-                                            &url[b"github.com/".len()..],
-                                        ) {
+                                    if let Some(rest) = url.strip_prefix(b"github.com/") {
+                                        if hosted_git_info::is_github_shorthand(rest) {
                                             return Tag::Github;
                                         }
                                     }
@@ -928,8 +875,8 @@ impl TagExt for Tag {
                                                 false
                                             }
                                             b's' => 'brk: {
-                                                if url.starts_with(b"s://") {
-                                                    url = &url[b"s://".len()..];
+                                                if let Some(rest) = url.strip_prefix(b"s://") {
+                                                    url = rest;
                                                     break 'brk true;
                                                 }
                                                 false
@@ -937,10 +884,8 @@ impl TagExt for Tag {
                                             _ => false,
                                         };
                                     if advanced {
-                                        if url.starts_with(b"github.com/") {
-                                            if hosted_git_info::is_github_shorthand(
-                                                &url[b"github.com/".len()..],
-                                            ) {
+                                        if let Some(rest) = url.strip_prefix(b"github.com/") {
+                                            if hosted_git_info::is_github_shorthand(rest) {
                                                 return Tag::Github;
                                             }
                                         }
@@ -956,8 +901,8 @@ impl TagExt for Tag {
                                 }
                             }
                             b'h' => {
-                                if url.starts_with(b"hub:") {
-                                    if hosted_git_info::is_github_shorthand(&url[b"hub:".len()..]) {
+                                if let Some(rest) = url.strip_prefix(b"hub:") {
+                                    if hosted_git_info::is_github_shorthand(rest) {
                                         return Tag::Github;
                                     }
                                 }
@@ -974,14 +919,13 @@ impl TagExt for Tag {
             b'h' => {
                 if dependency.starts_with(b"http:") || dependency.starts_with(b"https:") {
                     let mut url = &dependency[b"http".len()..];
-                    if url.starts_with(b"://") {
-                        url = &url[b"://".len()..];
-                    } else if url.starts_with(b"s://") {
-                        url = &url[b"s://".len()..];
+                    if let Some(rest) = url.strip_prefix(b"://") {
+                        url = rest;
+                    } else if let Some(rest) = url.strip_prefix(b"s://") {
+                        url = rest;
                     }
 
-                    if url.starts_with(b"github.com/") {
-                        let path = &url[b"github.com/".len()..];
+                    if let Some(path) = url.strip_prefix(b"github.com/") {
                         if is_github_tarball_path(path) {
                             return Tag::Tarball;
                         }
@@ -1122,7 +1066,7 @@ pub(crate) fn is_windows_abs_path_with_leading_slashes(dep: &[u8]) -> Option<&[u
                 return None;
             }
         }
-        if strings::starts_with_windows_drive_letter_t(&dep[i..]) {
+        if starts_with_drive_letter(&dep[i..]) {
             return Some(&dep[i..]);
         }
     }
@@ -1143,8 +1087,8 @@ pub fn parse<'a, 'b>(
     alias_hash: impl Into<Option<PackageNameHash>>,
     dependency: &[u8],
     sliced: &SlicedString,
-    log: impl Into<Option<&'a mut bun_ast::Log>>,
-    manager: impl Into<Option<&'b mut PackageManager>>,
+    log: impl Into<Option<&'a bun_ast::Log>>,
+    aliases: impl Into<Option<&'b mut NpmAliasMap>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
     parse_with_tag(
@@ -1154,7 +1098,7 @@ pub fn parse<'a, 'b>(
         Tag::infer(dep),
         sliced,
         log.into(),
-        manager.into().map(|m| m as &mut dyn NpmAliasRegistry),
+        aliases.into().map(|m| m as &mut dyn NpmAliasRegistry),
     )
 }
 
@@ -1164,8 +1108,8 @@ pub(crate) fn parse_with_optional_tag<'a, 'b>(
     dependency: &[u8],
     tag: Option<Tag>,
     sliced: &SlicedString,
-    log: impl Into<Option<&'a mut bun_ast::Log>>,
-    package_manager: impl Into<Option<&'b mut PackageManager>>,
+    log: impl Into<Option<&'a bun_ast::Log>>,
+    aliases: impl Into<Option<&'b mut NpmAliasMap>>,
 ) -> Option<Version> {
     let dep = trim_literal(dependency);
     parse_with_tag(
@@ -1175,9 +1119,7 @@ pub(crate) fn parse_with_optional_tag<'a, 'b>(
         tag.unwrap_or_else(|| Tag::infer(dep)),
         sliced,
         log.into(),
-        package_manager
-            .into()
-            .map(|m| m as &mut dyn NpmAliasRegistry),
+        aliases.into().map(|m| m as &mut dyn NpmAliasRegistry),
     )
 }
 
@@ -1225,8 +1167,8 @@ pub(crate) fn parse_with_tag(
     dependency: &[u8],
     tag: Tag,
     sliced: &SlicedString,
-    log_: Option<&mut bun_ast::Log>,
-    package_manager: Option<&mut dyn NpmAliasRegistry>,
+    log_: Option<&bun_ast::Log>,
+    aliases: Option<&mut dyn NpmAliasRegistry>,
 ) -> Option<Version> {
     // `to_version` (bun.lockb) and `clone_with_different_buffers` pass the literal untrimmed.
     let dependency = trim_literal(dependency);
@@ -1249,7 +1191,7 @@ pub(crate) fn parse_with_tag(
                 alias
             };
 
-            is_alias = is_alias && alias_hash.is_some();
+            let alias_hash = alias_hash.filter(|_| is_alias);
 
             // Strip single leading v
             // v1.0.0 -> 1.0.0
@@ -1258,27 +1200,22 @@ pub(crate) fn parse_with_tag(
                 input = &input[1..];
             }
 
-            let version = match Semver::query::parse(input, sliced.sub(input)) {
-                Ok(v) => v,
-                Err(_e) => {
-                    // error.OutOfMemory => bun.outOfMemory()
-                    bun_core::out_of_memory();
-                }
-            };
+            let version = Semver::query::parse(input, sliced.sub(input));
 
             let result = Version {
                 literal: sliced.value(),
                 value: Value::Npm(NpmInfo {
-                    is_alias,
+                    is_alias: alias_hash.is_some(),
                     name,
                     version,
                 }),
             };
 
-            if is_alias && nameless_npm_alias(dependency).is_none() {
-                if let Some(pm) = package_manager {
-                    pm.record_npm_alias(alias_hash.unwrap(), dependency);
-                }
+            if let Some(alias_hash) = alias_hash
+                && nameless_npm_alias(dependency).is_none()
+                && let Some(aliases) = aliases
+            {
+                aliases.record_npm_alias(alias_hash, dependency);
             }
 
             Some(result)
@@ -1311,8 +1248,8 @@ pub(crate) fn parse_with_tag(
         }
         Tag::Git => {
             let mut input = dependency;
-            if input.starts_with(b"git+") {
-                input = &input[b"git+".len()..];
+            if let Some(rest) = input.strip_prefix(b"git+") {
+                input = rest;
             }
             let hash_index = strings::last_index_of_char(input, b'#');
 
@@ -1381,19 +1318,19 @@ pub(crate) fn parse_with_tag(
                         package_name: String::default(),
                     }),
                 });
-            } else if dependency.starts_with(b"file://") {
+            } else if let Some(rest) = dependency.strip_prefix(b"file://") {
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {
-                        uri: URI::Local(sliced.sub(&dependency[7..]).value()),
+                        uri: URI::Local(sliced.sub(rest).value()),
                         package_name: String::default(),
                     }),
                 });
-            } else if dependency.starts_with(b"file:") {
+            } else if let Some(rest) = dependency.strip_prefix(b"file:") {
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {
-                        uri: URI::Local(sliced.sub(&dependency[5..]).value()),
+                        uri: URI::Local(sliced.sub(rest).value()),
                         package_name: String::default(),
                     }),
                 });
@@ -1448,10 +1385,7 @@ pub(crate) fn parse_with_tag(
                             break 'folder &dependency[protocol + 1..];
                         };
 
-                        if maybe_dot_dot.len() > 1
-                            && maybe_dot_dot[0] == b'.'
-                            && maybe_dot_dot[1] == b'.'
-                        {
+                        if matches!(maybe_dot_dot, [b'.', b'.', ..]) {
                             return Some(Version {
                                 literal: sliced.value(),
                                 value: Value::Folder(sliced.sub(maybe_dot_dot).value()),
@@ -1484,7 +1418,7 @@ pub(crate) fn parse_with_tag(
                 // check for absolute windows paths
                 #[cfg(windows)]
                 {
-                    if protocol == 1 && strings::starts_with_windows_drive_letter_t(dependency) {
+                    if protocol == 1 && starts_with_drive_letter(dependency) {
                         return Some(Version {
                             literal: sliced.value(),
                             value: Value::Folder(sliced.sub(dependency).value()),
@@ -1540,8 +1474,8 @@ pub(crate) fn parse_with_tag(
         }
         Tag::Workspace => {
             let mut input = dependency;
-            if input.starts_with(b"workspace:") {
-                input = &input[b"workspace:".len()..];
+            if let Some(rest) = input.strip_prefix(b"workspace:") {
+                input = rest;
             }
             Some(Version {
                 value: Value::Workspace(sliced.sub(input).value()),
@@ -1584,4 +1518,9 @@ fn hgi_to_tag(info: &hosted_git_info::HostedGitInfo) -> Tag {
         | hosted_git_info::HostProvider::Gist
         | hosted_git_info::HostProvider::Sourcehut => Tag::Git,
     }
+}
+
+/// `C:` and at least one more byte.
+fn starts_with_drive_letter(text: &[u8]) -> bool {
+    matches!(text, [letter, b':', _, ..] if letter.is_ascii_alphabetic())
 }

@@ -10,7 +10,7 @@ use bun_lint::utils::text::natural_compare;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys::{self};
 
-use super::bun_test::{BunTest, EntryId, ScopeId, TestScheduleEntry};
+use super::bun_test::{BunTest, EntryId, Flavor, ScopeId, TestScheduleEntry};
 use super::diff_format::DiffFormatter;
 use super::execution::Result as TestResult;
 use super::expect::Expect;
@@ -18,6 +18,7 @@ use super::expect::get_state::full_test_name;
 use super::jest::{File as TestFile, FileId};
 use bun_collections::index_sort;
 use bun_ptr::CellExt as _;
+use bun_paths::Path;
 
 bun_core::declare_scope!(inline_snapshot, visible);
 
@@ -115,11 +116,6 @@ pub(crate) struct Snapshots {
 pub(crate) use bun_collections::ArrayHashMap as IndexMap;
 
 impl Snapshots {
-    #[cfg(windows)]
-    const SNAPSHOTS_DIR_NAME: &'static [u8] = b"__snapshots__\\";
-    #[cfg(not(windows))]
-    const SNAPSHOTS_DIR_NAME: &'static [u8] = b"__snapshots__/";
-
     pub(crate) fn init(update_snapshots: bool) -> Snapshots {
         Snapshots {
             update_snapshots,
@@ -154,11 +150,15 @@ pub(crate) struct InlineSnapshotToWrite {
     pub(crate) is_added: bool,
     /// static lifetime
     pub(crate) kind: &'static [u8],
-    /// owned (was: owned by Snapshots.allocator)
-    pub(crate) start_indent: Option<Box<[u8]>>,
-    /// owned (was: owned by Snapshots.allocator)
-    pub(crate) end_indent: Option<Box<[u8]>>,
-    pub(crate) is_in_vitest_test: bool,
+    pub(crate) indent: Option<InlineIndent<Box<[u8]>>>,
+    pub(crate) flavor: Flavor,
+}
+
+/// How an inline snapshot is indented in the test file.
+pub(crate) struct InlineIndent<Bytes> {
+    pub(crate) start: Bytes,
+    /// In front of the closing backtick.
+    pub(crate) end: Bytes,
 }
 
 impl InlineSnapshotToWrite {
@@ -188,16 +188,10 @@ impl core::ops::Deref for ReportedLog<'_> {
     }
 }
 
-impl core::ops::DerefMut for ReportedLog<'_> {
-    fn deref_mut(&mut self) -> &mut bun_ast::Log {
-        &mut self.log
-    }
-}
-
 impl Drop for ReportedLog<'_> {
     #[optimize(size)]
     fn drop(&mut self) {
-        if self.log.errors > 0 {
+        if self.log.has_errors() {
             let _ = self.log.print(bun_output::error_writer());
             self.success.set(false);
         }
@@ -214,22 +208,13 @@ pub(crate) struct File {
     may_hold_entries_of_bun: bool,
 }
 
-/// Fills `buf` with the `.snap` path. Returns (test file's directory, length through `__snapshots__/`, full length), or `None` if it doesn't fit.
 #[optimize(size)]
-fn snapshot_file_path(test_file: TestFile, buf: &mut [u8]) -> Option<(&'static [u8], usize, usize)> {
-    let name = bun_paths::fs::PathName::init(test_file.path);
-    let dir_path = name.dir_with_trailing_slash();
-    let mut pos = 0usize;
-    for part in [dir_path, Snapshots::SNAPSHOTS_DIR_NAME] {
-        buf.get_mut(pos..pos + part.len())?.copy_from_slice(part);
-        pos += part.len();
-    }
-    let dir_len = pos;
-    for part in [name.filename, b".snap", b"\0"] {
-        buf.get_mut(pos..pos + part.len())?.copy_from_slice(part);
-        pos += part.len();
-    }
-    Some((dir_path, dir_len, pos - 1))
+fn snapshot_file_path(test_file: TestFile) -> Path {
+    let mut path = Path::from(test_file.path);
+    path.set_basename(b"__snapshots__");
+    path.push(bun_paths::basename(test_file.path));
+    path.extend_from_slice(b".snap");
+    path
 }
 
 /// jest-snapshot's `printBacktickString`.
@@ -270,18 +255,9 @@ impl Snapshots {
     pub(crate) fn add_count(&mut self, expect: &Expect, format: Format, hint: &[u8]) -> Result<(Vec<u8>, usize), Error> {
         self.total += 1;
         let snapshot_name = Self::name_of(expect, format, hint)?;
-        // bun_collections::StringHashMap::get_or_put can't hand out `key_ptr`, so return the
-        // owned `snapshot_name` (same bytes as the interned key) instead.
-        let gop = self
-            .counts
-            .get_or_put(&snapshot_name)
-            .map_err(Error::from)?;
-        if gop.found_existing {
-            *gop.value_ptr += 1;
-        } else {
-            *gop.value_ptr = 1;
-        }
-        let count = *gop.value_ptr;
+        let count = self.counts.entry_ref(&snapshot_name).or_default();
+        *count += 1;
+        let count = *count;
         if let Some(parent) = expect.parent.as_ref()
             && let Some(buntest) = parent.bun_test()
             && let Some(sequence) = parent.phase.sequence(&buntest)
@@ -333,10 +309,7 @@ impl Snapshots {
         }
         self.write_snapshot_file()?;
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let (_, _, len) =
-            snapshot_file_path(test_file, path_buf.0.as_mut_slice()).ok_or(Error::FailedToOpenSnapshotFile)?;
-        let path = &path_buf.0[..len];
+        let path: &[u8] = &snapshot_file_path(test_file);
         let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
             Ok(contents) => contents,
             Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => Vec::new(),
@@ -459,13 +432,13 @@ impl Snapshots {
         opts.features.no_macros = true;
         // Thread a per-call arena — js_parser is bump-allocated.
         let arena = bun_alloc::Arena::new();
-        let mut temp_log = bun_ast::Log::init();
+        let temp_log = bun_ast::Log::init();
 
         let source = bun_ast::Source::init_path_string(snapshot_file_path, self.file_buf.as_slice());
 
         let parser = js_parser::Parser::init(
             opts,
-            &mut temp_log,
+            &temp_log,
             &source,
             &vm.transpiler.get().options.define,
             &arena,
@@ -615,17 +588,16 @@ impl Snapshots {
             return FileOutcome::NoTest(Error::NoTest);
         };
 
-        let mut snapshot_path_buf = bun_paths::path_buffer_pool::get();
-        let Some((test_dir, _, len)) = snapshot_file_path(test_file, snapshot_path_buf.0.as_mut_slice()) else {
-            return FileOutcome::NoTest(Error::FailedToOpenSnapshotFile);
+        // A test is shared with other machines, and so is what it appends to `__dirname` or to a directory above.
+        let test_dir = bun_paths::dirname_or_root(test_file.path);
+        let converted = match bun_paths::ancestors(test_dir).find(|dir| path.starts_with(dir)) {
+            Some(dir) => [dir, &strings::replace_char(&path[dir.len()..], b'\\', bun_paths::SEP)].concat().into(),
+            None => bun_paths::from_portable(path),
         };
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let Some(path) =
-            bun_paths::resolve_path::join_abs_string_buf_checked::<bun_paths::platform::Auto>(test_dir, &mut path_buf.0, &[path])
-        else {
-            return FileOutcome::Failed(bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open));
-        };
-        if path == &snapshot_path_buf.0[..len] {
+        let mut resolved = Path::resolve(&[test_dir, &converted]);
+        resolved.copy_trailing_sep_from(path);
+        let path: &[u8] = &resolved;
+        if path == snapshot_file_path(test_file).as_bytes() {
             return FileOutcome::IsSnapshotFile;
         }
 
@@ -690,10 +662,7 @@ impl Snapshots {
     #[cold]
     #[optimize(size)]
     fn write_sorted(&self, file: &File) -> Result<(), Error> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let (_, _, len) =
-            snapshot_file_path(file.test_file, path_buf.0.as_mut_slice()).ok_or(Error::FailedToWriteSnapshotFile)?;
-        let path = ZStr::from_buf(&path_buf.0[..], len);
+        let path: &ZStr = &snapshot_file_path(file.test_file);
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
                 Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
@@ -728,13 +697,12 @@ impl Snapshots {
         &mut self,
         test_file: TestFile,
         value: InlineSnapshotToWrite,
-    ) -> Result<(), Error> {
+    ) {
         self.inline_snapshots_to_write
             .entry(test_file.id)
             .or_insert_with(|| InlineSnapshotsOfFile { path: test_file.path, snapshots: Vec::new() })
             .snapshots
             .push(value);
-        Ok(())
     }
 
     #[optimize(size)]
@@ -748,7 +716,7 @@ impl Snapshots {
         for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
             arena.reset();
 
-            let mut log = ReportedLog { log: bun_ast::Log::init(), success: &success };
+            let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
 
             // 1. sort ils_info by row, col
             index_sort::sort_slice_by(ils_info, |a, b| {
@@ -804,9 +772,7 @@ impl Snapshots {
                     if !strings::eql(&ils.value, last_value) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(uncommitted_segment_end).unwrap(),
-                            },
+                            bun_ast::usize2loc(uncommitted_segment_end),
                             format_args!(
                                 "Failed to update inline snapshot: Multiple inline snapshots on the same line must all have the same value:\n{}",
                                 DiffFormatter::from_strings(&ils.value, last_value, false),
@@ -829,9 +795,7 @@ impl Snapshots {
                     bun_core::scoped_log!(inline_snapshot, "-> Could not find byte");
                     log.add_error_fmt(
                         &source,
-                        bun_ast::Loc {
-                            start: i32::try_from(uncommitted_segment_end).unwrap(),
-                        },
+                        bun_ast::usize2loc(uncommitted_segment_end),
                         format_args!(
                             "Failed to update inline snapshot: Ln {}, Col {} not found",
                             ils.line, ils.col
@@ -854,9 +818,7 @@ impl Snapshots {
                     if !strings::starts_with(&file_text[next_start..], fn_name) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(next_start).unwrap(),
-                            },
+                            bun_ast::usize2loc(next_start),
                             format_args!(
                                 "Failed to update inline snapshot: Could not find '{}' here",
                                 bstr::BStr::new(fn_name)
@@ -866,24 +828,7 @@ impl Snapshots {
                     }
                     next_start += fn_name.len();
 
-                    // `Lexer.initWithoutReading` and `TSXParser.init` both need the same
-                    // `Log`, but Rust forbids two live `&'a mut Log`;
-                    // derive a raw pointer so borrowck doesn't track the lexer/parser borrow,
-                    // matching the pattern in `js_parser::Parser::init`. The unique `&mut`
-                    // logically lives inside `parser.lexer`; `log.add_error_fmt` calls below
-                    // reborrow between parser uses.
-                    // SAFETY: `log` outlives the `'blk` block; lexer/parser are dropped at
-                    // block exit (or `continue 'ils`). See Parser.rs:214 for the provenance
-                    // discussion.
-                    let log_ptr: *mut bun_ast::Log = &raw mut *log;
-                    let mut lexer = js_lexer::Lexer::init_without_reading(
-                        // SAFETY: `log_ptr` derived from `&raw mut *log` just above; `log`
-                        // outlives `'blk` and no other `&mut Log` is live until `lexer` is
-                        // moved into `parser` below.
-                        unsafe { &mut *log_ptr },
-                        &source,
-                        &arena,
-                    );
+                    let mut lexer = js_lexer::Lexer::init_without_reading(&log, &source, &arena);
                     if next_start > 0 {
                         // equivalent to lexer.consumeRemainderBytes(next_start)
                         lexer.current += next_start - (lexer.current - lexer.end);
@@ -897,7 +842,6 @@ impl Snapshots {
                     );
                     let mut parser = js_parser::TSXParser::init(
                         &arena,
-                        core::ptr::NonNull::new(log_ptr).expect("log_ptr derived from &mut *log"),
                         &source,
                         &vm.transpiler.get().options.define,
                         lexer,
@@ -1032,9 +976,9 @@ impl Snapshots {
 
                 // preserve existing indentation level, otherwise indent the same as the start position plus two spaces
                 let mut needs_more_spaces = false;
-                let start_indent: &[u8] = match &ils.start_indent {
-                    Some(s) => s,
-                    None => 'd: {
+                let (start_indent, end_indent): (&[u8], &[u8]) = match &ils.indent {
+                    Some(indent) => (&indent.start, &indent.end),
+                    None => {
                         let source_until_final_start = &source.contents[..final_start_usize];
                         let line_start =
                             match strings::last_index_of_char(source_until_final_start, b'\n') {
@@ -1047,32 +991,27 @@ impl Snapshots {
                             .position(|&c| c != b' ' && c != b'\t')
                             .unwrap_or(tail.len());
                         needs_more_spaces = true;
-                        break 'd &tail[..indent_count];
+                        (&tail[..indent_count], &tail[..indent_count])
                     }
                 };
 
                 let mut re_indented_string: Vec<u8> = Vec::new();
-                let re_indented: &[u8] = if !ils.value.is_empty() && ils.value[0] == b'\n' {
+                let re_indented: &[u8] = if let Some(mut re_indented_source) = ils.value.strip_prefix(b"\n") {
                     // append starting newline
                     re_indented_string.extend_from_slice(b"\n");
-                    let mut re_indented_source = &ils.value[1..];
-                    while !re_indented_source.is_empty() {
+                    while let Some(&first) = re_indented_source.first() {
                         let next_newline =
                             match strings::index_of_char_usize(re_indented_source, b'\n') {
                                 Some(a) => a + 1,
                                 None => re_indented_source.len(),
                             };
                         let segment = &re_indented_source[..next_newline];
-                        if segment.is_empty() {
-                            // last line; loop already exited
-                            unreachable!();
-                        } else if segment == b"\n" {
-                            // zero length line. no indent.
-                        } else {
-                            // regular line. indent.
+                        // A zero length line has no indent.
+                        if first != b'\n' {
                             re_indented_string.extend_from_slice(start_indent);
                             if needs_more_spaces {
-                                let by_tab = ils.is_in_vitest_test && strings::contains_char(start_indent, b'\t');
+                                let by_tab =
+                                    ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
                                 re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
                             }
                         }
@@ -1080,8 +1019,7 @@ impl Snapshots {
                         re_indented_source = &re_indented_source[next_newline..];
                     }
                     // indent before backtick
-                    re_indented_string
-                        .extend_from_slice(ils.end_indent.as_deref().unwrap_or(start_indent));
+                    re_indented_string.extend_from_slice(end_indent);
                     &re_indented_string
                 } else {
                     &ils.value
@@ -1094,8 +1032,7 @@ impl Snapshots {
                 js_printer::write_pre_quoted_string(
                     re_indented,
                     &mut result_text,
-                    b'`',
-                    false,
+                    js_printer::StringSyntax::Js { quote_char: b'`' },
                     false,
                     strings::Encoding::Utf8,
                 )?;
@@ -1109,7 +1046,7 @@ impl Snapshots {
             // commit the last segment
             result_text.extend_from_slice(&file_text[uncommitted_segment_end..]);
 
-            if log.errors > 0 {
+            if log.has_errors() {
                 // skip writing the file if there were errors — `log` guard prints on drop.
                 continue;
             }
@@ -1165,24 +1102,19 @@ impl Snapshots {
         let Some(current) = self._current_file.as_mut().filter(|file| file.file.is_none()) else {
             return Ok(());
         };
-        let mut snapshot_file_path_buf = bun_paths::path_buffer_pool::get();
-        let buf = snapshot_file_path_buf.0.as_mut_slice();
-        let Some((dir_path, dir_len, len)) = snapshot_file_path(current.test_file, buf) else {
-            return Err(bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open));
-        };
+        let path = snapshot_file_path(current.test_file);
+        let dir_path = bun_paths::dirname_or_root(current.test_file.path);
 
         if !self.snapshot_dir_path.is_some_and(|cached| strings::eql_long(dir_path, cached)) {
-            let after_dir = core::mem::replace(&mut buf[dir_len], 0);
-            match bun_sys::mkdir(ZStr::from_buf(&buf[..], dir_len), 0o777) {
+            match bun_sys::mkdir(&Path::from(bun_paths::dirname_or_root(&path)), 0o777) {
                 Err(err) if err.get_errno() != bun_sys::Errno::EEXIST => return Err(err),
                 _ => self.snapshot_dir_path = Some(dir_path),
             }
-            buf[dir_len] = after_dir;
         }
 
         // Not O_TRUNC: a run that exits before `write_snapshot_file` must leave the old contents.
         let flags: i32 = bun_sys::O::CREAT | bun_sys::O::RDWR;
-        let fd = bun_sys::open(ZStr::from_buf(&buf[..], len), flags, 0o644)?;
+        let fd = bun_sys::open(&path, flags, 0o644)?;
         current.file = Some(bun_sys::File::from_fd(fd));
         Ok(())
     }

@@ -79,12 +79,7 @@ impl PostgresSQLConnection {
     }
 
     fn call_copy(&self, request: &PostgresSQLQuery, chunk: JSValue) -> JSValue {
-        let Some(callback) = request
-            .this_value
-            .get()
-            .try_get()
-            .and_then(js::copy_get_cached)
-        else {
+        let Some(callback) = request.this_value.try_get().and_then(js::copy_get_cached) else {
             return JSValue::ZERO;
         };
         self.event_loop().run_callback_with_result(
@@ -186,7 +181,7 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let _ = match *self.socket.get() {
+        let _ = match self.socket.get() {
             Socket::SocketTcp(socket) if reading => socket.resume_stream(),
             Socket::SocketTcp(socket) => socket.pause_stream(),
             Socket::SocketTls(socket) if reading => socket.resume_stream(),

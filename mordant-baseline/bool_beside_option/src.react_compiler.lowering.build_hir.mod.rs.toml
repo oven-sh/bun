@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1

@@ -298,7 +298,7 @@ impl PreferIncludes {
         let ExprKind::Call(call) = call_node.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // tsgolint requires the call on the left to be unparenthesized.
         if is_oxlint && call_node.is_parenthesized() {
             return;
@@ -365,7 +365,7 @@ impl PreferIncludes {
         if !name.name().is_any(&["test", "#test"]) || callee.is_chain_root() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // tsgolint requires an unparenthesized property access whose name isn't the private `#test`.
         if is_oxlint && (callee.is_parenthesized() || !name.name().is("test")) {
             return;

@@ -1,8 +1,7 @@
 type DomainConversion = (domain: string) => string;
-const [domainToASCII, domainToUnicode, idnaToASCII]: [DomainConversion, DomainConversion, DomainConversion] = $cpp(
-  "NodeURL.cpp",
-  "Bun::createNodeURLBinding",
-);
+const domainToASCII: DomainConversion = $bindgen("node_url_binding.bind.ts", "domainToASCII");
+const domainToUnicode: DomainConversion = $bindgen("node_url_binding.bind.ts", "domainToUnicode");
+const idnaToASCII: DomainConversion = $bindgen("node_url_binding.bind.ts", "idnaToASCII");
 
 interface HttpOptions {
   __proto__: null;

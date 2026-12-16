@@ -1,18 +1,16 @@
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::borrow::Cow;
-use std::io::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use bun_alloc::{AllocError, allocators};
-use bun_core::Generation;
-use bun_core::MutableString;
+use bun_core::strings;
 use bun_core::vec::{BorrowedBuf, append_with};
+use bun_core::{AtomicFd, Generation};
 use bun_paths::MAX_PATH_BYTES;
-use bun_paths::strings;
 use bun_ptr::Interned;
 use bun_sys::{self, Fd};
-use bun_threading::Mutex;
+use bun_threading::guarded::GuardedLock;
+use bun_threading::{Guarded, Mutex};
 
 // scope tag renamed `fs` → `Fs` so it doesn't collide with `fs:` fn
 // params (the `declare_scope!` macro emits a `static` with the tag name, and
@@ -24,6 +22,14 @@ bun_core::define_scoped_log!(debug, Fs, hidden);
 // `bun_core::strings`; `bun_resolver::fs_full::BOM` re-exports it.
 pub use bun_core::strings::BOM;
 
+/// The absolute path of the entry `name` of `dir`. `None` if it is longer than `MAX_PATH_BYTES`.
+pub fn join_dir_entry(dir: &[u8], name: &[u8]) -> Option<bun_paths::Path> {
+    let mut path = bun_paths::Path::resolve(&[bun_core::top_level_dir(), dir]);
+    path.push(name);
+    // `<=`: the resolver's buffers need no NUL.
+    (path.len() <= MAX_PATH_BYTES).then_some(path)
+}
+
 mod preallocate {
     pub(crate) mod counts {
         pub(crate) const FILES: usize = 4096;
@@ -31,11 +37,11 @@ mod preallocate {
 }
 
 pub(crate) type FilenameStoreBacking =
-    allocators::BSSStringList<{ preallocate::counts::FILES * 2 }, { 64 + 1 }>;
+    &'static allocators::BSSStringList<{ preallocate::counts::FILES * 2 }, { 64 + 1 }>;
 pub(crate) type EntryStoreBacking = allocators::BSSList<Entry, { preallocate::counts::FILES * 2 }>;
 
 // Per-monomorphization singleton storage, emitted at the declare site via
-// `bss_*!` macros (returns `*mut`). Each declare site owns its own storage:
+// `bss_*!` macros. Each declare site owns its own storage:
 // `crate::fs::FilenameStore` re-exports `filename_store_backing` from here so
 // it and `FilenameStoreAppender` share one store.
 bun_alloc::bss_string_list! { pub filename_store_backing : preallocate::counts::FILES * 2, 64 + 1 }
@@ -48,9 +54,9 @@ bun_alloc::bss_list! { pub entry_store_backing : Entry, preallocate::counts::FIL
 /// call. `add_entry` runs once per directory entry, so for the
 /// @material-ui/icons-style 11,000-entry directories that's 11,000+ redundant
 /// `Once` atomic checks per directory. Resolving once up front and carrying the
-/// raw pointer across the loop drops that to a single check per `readdir`.
+/// handle across the loop drops that to a single check per `readdir`.
 pub struct FilenameStoreAppender {
-    backing: *mut FilenameStoreBacking,
+    backing: FilenameStoreBacking,
 }
 impl FilenameStoreAppender {
     #[inline]
@@ -64,11 +70,7 @@ impl FilenameStoreAppender {
 impl strings::Appender for FilenameStoreAppender {
     #[inline]
     fn append(&mut self, s: &[u8]) -> core::result::Result<&'static [u8], AllocError> {
-        // SAFETY: `backing` is the live process-lifetime `bss_string_list!`
-        // singleton; `BSSStringList::append` takes `*mut Self` and serializes on
-        // its inner mutex (no aliased `&mut` is ever formed). Returned slice
-        // borrows the singleton's never-freed storage.
-        unsafe { FilenameStoreBacking::append(self.backing, &s) }
+        self.backing.append(&s)
     }
 }
 
@@ -90,14 +92,14 @@ impl strings::Appender for FilenameStoreAppender {
 /// `RealFS` type; the inline-`fs::RealFS` in `lib.rs` impls this by forwarding
 /// to `RealFS::kind`.
 pub trait EntryKindResolver {
-    /// Runs with the entry's `mutex` held, so it must not ask for that entry's kind or symlink.
+    /// Runs with the entry locked, so it must not ask for that entry's kind or symlink.
     fn resolve_kind(
         &self,
         dir: &[u8],
         base: &[u8],
         existing_fd: Fd,
         store_fd: bool,
-    ) -> crate::CrateResult<EntryCache>;
+    ) -> crate::CrateResult<EntryStat>;
 }
 
 #[repr(u8)]
@@ -110,26 +112,13 @@ pub enum EntryKind {
     Dangling,
 }
 
-#[derive(Clone, Copy)]
-pub struct EntryCache {
+pub struct EntryStat {
     pub(crate) symlink: Interned,
-    /// Too much code expects this to be 0
-    /// don't make it bun.invalid_fd
-    pub fd: Fd,
+    pub(crate) fd: Fd,
     pub(crate) kind: EntryKind,
 }
 
-// `cache` / `need_stat` are lazily populated by `Entry::kind` /
-// `Entry::symlink` while callers hold a shared
-// `&Entry`. `EntryCache` is `Copy`, so `Cell` gives us safe
-// `.get()/.set()` through `&self` — the per-entry `mutex` serializes every
-// rewrite of these fields across threads (the `unsafe impl Sync for Entry`
-// below opts back in under that external-locking discipline). `need_stat`
-// is atomic because the `kind()`/`symlink()` fast path reads it without the
-// mutex: the Release store after the `cache` write paired with the Acquire
-// load is what publishes `cache` to those lock-free readers.
 pub struct Entry {
-    pub(crate) cache: core::cell::Cell<EntryCache>,
     pub dir: &'static [u8],
 
     pub base_: strings::StringOrTinyString,
@@ -137,35 +126,46 @@ pub struct Entry {
     // Necessary because the hash table uses it as a key
     pub(crate) base_lowercase_: strings::StringOrTinyString,
 
-    pub mutex: Mutex,
+    /// The real path. Its mutex also serializes the writes to the fields below.
+    symlink: Guarded<Interned>,
+    kind: AtomicU8,
+    fd: AtomicFd,
     pub need_stat: AtomicBool,
 
     abs_path: OnceLock<Interned>,
 }
 
 impl Entry {
-    /// Snapshot of the lazily-populated stat cache. `EntryCache` is `Copy`
-    /// (3 word-sized fields), so by-value return is free and avoids the
-    /// `&self → &interior` aliasing hazard the old `UnsafeCell` accessor had.
-    #[inline(always)]
-    pub fn cache(&self) -> EntryCache {
-        self.cache.get()
-    }
-
-    /// Update a single cache field. Read-modify-write is fine: callers hold
-    /// the per-entry `mutex` so no torn writes; `EntryCache` is `Copy`.
-    #[inline(always)]
-    pub fn set_cache_fd(&self, fd: Fd) {
-        let mut c = self.cache.get();
-        c.fd = fd;
-        self.cache.set(c);
+    #[inline]
+    pub fn lock(&self) -> GuardedLock<'_, Interned, Mutex> {
+        self.symlink.lock()
     }
 
     #[inline(always)]
-    pub(crate) fn set_cache_symlink(&self, symlink: Interned) {
-        let mut c = self.cache.get();
-        c.symlink = symlink;
-        self.cache.set(c);
+    pub fn fd(&self) -> Fd {
+        Fd::from_native(self.fd.load(Ordering::SeqCst))
+    }
+
+    #[inline(always)]
+    pub fn set_fd_locked(&self, fd: Fd) {
+        debug_assert!(self.symlink.is_held_by_current_thread());
+        self.fd.store(fd.0, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(crate) fn set_symlink(&self, symlink: Interned) {
+        *self.lock() = symlink;
+    }
+
+    #[inline(always)]
+    fn cached_kind(&self) -> EntryKind {
+        const DIR: u8 = EntryKind::Dir as u8;
+        const FILE: u8 = EntryKind::File as u8;
+        match self.kind.load(Ordering::SeqCst) {
+            DIR => EntryKind::Dir,
+            FILE => EntryKind::File,
+            _ => EntryKind::Dangling,
+        }
     }
 
     #[inline]
@@ -184,13 +184,19 @@ impl Entry {
         self.dir
     }
 
+    /// `None` if it is too long.
+    #[inline]
+    pub fn build_abs_path(&self) -> Option<bun_paths::Path> {
+        join_dir_entry(self.dir, self.base())
+    }
+
     /// Returns `Interned::EMPTY` until a fill has been published. Lock-free.
     #[inline]
     pub fn abs_path(&self) -> Interned {
         self.abs_path.get().copied().unwrap_or(Interned::EMPTY)
     }
 
-    /// Returns `abs_path`, calling `fill` under `mutex` to compute it the first time.
+    /// Returns `abs_path`, calling `fill` under the lock to compute it the first time.
     /// Nothing else writes `abs_path`, and a failed `fill` doesn't publish anything.
     pub fn abs_path_or_try_fill<E>(
         &self,
@@ -199,7 +205,7 @@ impl Entry {
         if let Some(p) = self.abs_path.get() {
             return Ok(*p);
         }
-        let _guard = self.mutex.lock_guard();
+        let _guard = self.lock();
         if let Some(p) = self.abs_path.get() {
             return Ok(*p);
         }
@@ -213,75 +219,58 @@ impl Entry {
     }
 
     /// Stat-on-first-use.
-    // `Entry` lives in the EntryStore BSSMap singleton. The lazy-stat rewrite
-    // of `need_stat` / `cache` is serialized on the per-entry `mutex` here
-    // (double-checked: the cached fast path stays lock-free).
     // Generic over `R: EntryKindResolver` so this block is independent of
     // which `RealFS` copy `fs` points at (see file-top comment).
     pub fn kind<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> EntryKind {
         if self.need_stat.load(Ordering::Acquire) {
-            let _guard = self.mutex.lock_guard();
-            // Relaxed: every write happens under `mutex`, which we hold.
-            if self.need_stat.load(Ordering::Relaxed) {
-                // This is technically incorrect, but we are choosing not to handle errors here
-                match fs.resolve_kind(self.dir, self.base(), self.cache().fd, store_fd) {
-                    Ok(c) => self.cache.set(c),
-                    Err(_) => {
-                        self.need_stat.store(false, Ordering::Release);
-                        return self.cache().kind;
-                    }
-                }
-                // Clear the flag only after the `cache` write: lock-free readers
-                // that observe `false` skip the mutex, so this Release store is
-                // what publishes `cache` to them.
-                self.need_stat.store(false, Ordering::Release);
-            }
+            // This is technically incorrect, but we are choosing not to handle errors here
+            let _ = self.stat_if_needed(&mut self.lock(), fs, store_fd);
         }
-        self.cache().kind
+        self.cached_kind()
     }
 
     /// See [`Entry::kind`].
-    pub(crate) fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
-        if self.need_stat.load(Ordering::Acquire) {
-            let _guard = self.mutex.lock_guard();
-            // Relaxed: every write happens under `mutex`, which we hold.
-            if self.need_stat.load(Ordering::Relaxed) {
-                // This error can happen if the file was deleted between the time the directory
-                // was scanned and the time it was read
-                match fs.resolve_kind(self.dir, self.base(), self.cache().fd, store_fd) {
-                    Ok(c) => self.cache.set(c),
-                    Err(_) => {
-                        self.need_stat.store(false, Ordering::Release);
-                        return b"";
-                    }
-                }
-                // See `Entry::kind`: Release-publish `cache` before the flag clear.
-                self.need_stat.store(false, Ordering::Release);
-            }
+    pub fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
+        let mut symlink = self.lock();
+        match self.stat_if_needed(&mut symlink, fs, store_fd) {
+            Ok(()) => symlink.as_bytes(),
+            // This error can happen if the file was deleted between the time the directory
+            // was scanned and the time it was read
+            Err(_) => b"",
         }
-        self.cache().symlink.as_bytes()
+    }
+
+    fn stat_if_needed<R: EntryKindResolver>(
+        &self,
+        symlink: &mut GuardedLock<'_, Interned, Mutex>,
+        fs: &R,
+        store_fd: bool,
+    ) -> crate::CrateResult<()> {
+        // Relaxed: every write happens under the lock, which we hold.
+        if !self.need_stat.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let result = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd);
+        if let Ok(stat) = &result {
+            **symlink = stat.symlink;
+            self.set_fd_locked(stat.fd);
+            self.kind.store(stat.kind as u8, Ordering::SeqCst);
+        }
+        // Release: a reader that sees `false` reads `kind` without the lock.
+        self.need_stat.store(false, Ordering::Release);
+        result.map(drop)
     }
 }
 
-// `entry` is a RAW `*mut Entry`. A safe
-// `&self → &mut Entry` accessor would let two `get()` calls produce coexisting
-// aliased `&mut Entry` (PORTING.md §Forbidden).
 pub struct EntryLookup {
-    pub(crate) entry: *mut Entry,
+    entry: &'static Entry,
 }
 
 impl EntryLookup {
     /// Shared borrow of the looked-up `Entry`.
-    ///
-    /// # Safety (encapsulated)
-    /// `self.entry` is a slot in the process-lifetime `EntryStore` BSSList
-    /// singleton (see `dir_entry::EntryStore`); never freed. `cache` is
-    /// behind `Cell` and `abs_path` behind `OnceLock`, so the interior writes through
-    /// `set_cache*()` / `abs_path_or_fill()` do not alias this `&Entry`.
     #[inline(always)]
     pub fn entry(&self) -> &'static Entry {
-        // SAFETY: ARENA — EntryStore-owned slot; see fn doc.
-        unsafe { &*self.entry }
+        self.entry
     }
 }
 
@@ -290,8 +279,8 @@ impl EntryLookup {
 pub mod dir_entry {
     use super::{Entry, EntryStoreBacking};
 
-    /// Lowercased-basename → entry-pointer map backing `DirEntry::data`.
-    pub(crate) type EntryMap = bun_collections::StringHashMap<*mut Entry>;
+    /// Lowercased-basename → entry map backing `DirEntry::data`.
+    pub(crate) type EntryMap = bun_collections::StringHashMap<&'static Entry>;
 
     /// Process-wide append-only store that owns all `Entry` allocations.
     /// ZST handle resolving to the `entry_store_backing()` singleton.
@@ -299,28 +288,8 @@ pub mod dir_entry {
 
     impl EntryStore {
         #[inline]
-        pub(crate) fn instance() -> *mut EntryStoreBacking {
-            // returns the raw `*mut` singleton. Do NOT
-            // materialize a `&'static mut` here — concurrent callers would alias.
+        pub(crate) fn instance() -> &'static EntryStoreBacking {
             super::entry_store_backing()
-        }
-        /// Reserve an `Entry` slot in the store and return its uninitialized
-        /// storage. The caller MUST fully initialize every field before any
-        /// other code observes the slot (the index is already accounted in
-        /// `used` so a later read past the watermark would see uninit bytes).
-        ///
-        /// This is the in-place-construction primitive for the `readdir` hot
-        /// loop: `Entry` is ~168 bytes and the by-value `append` above forces a
-        /// stack temporary + memcpy that Rust does not reliably NRVO across
-        /// the call boundary. Reserving the slot first lets the per-field
-        /// writes lower straight into the destination.
-        #[inline(always)]
-        pub(crate) fn append_uninit()
-        -> core::result::Result<*mut core::mem::MaybeUninit<Entry>, bun_alloc::AllocError> {
-            // SAFETY: `instance()` is the live `'static` `bss_list!` singleton;
-            // `BSSList::append_uninit` takes `*mut Self` and serializes on its
-            // own inner mutex.
-            unsafe { EntryStoreBacking::append_uninit(Self::instance()) }
         }
     }
 
@@ -333,13 +302,13 @@ pub mod dir_entry {
     }
 }
 
-/// Per-entry hook invoked by `readdir`, which lends it the filesystem it is running on.
+/// Per-entry hook invoked by `readdir`.
 pub trait DirEntryIterator {
-    fn next<R: EntryKindResolver>(&mut self, fs: &R, entry: &Entry);
+    fn next(&mut self, entry: &Entry);
 }
 
 impl DirEntryIterator for () {
-    fn next<R: EntryKindResolver>(&mut self, _fs: &R, _entry: &Entry) {}
+    fn next(&mut self, _entry: &Entry) {}
 }
 
 pub struct DirEntry {
@@ -352,6 +321,12 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    /// A build takes no listing but its own: another one can have run while its plugins wrote files.
+    #[inline]
+    pub(crate) fn is_stale_for(&self, generation: Generation) -> bool {
+        generation != 0 && self.generation != generation
+    }
+
     pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
         DirEntry {
             dir,
@@ -375,7 +350,7 @@ impl DirEntry {
     ) -> crate::CrateResult<Option<&Entry>> {
         use bun_sys::FileKind as DK;
         let name_slice = entry.name.slice_u8();
-        let found_kind: Option<EntryKind> = match entry.kind {
+        let found_kind: Option<EntryKind> = match entry.kind() {
             DK::Directory => Some(EntryKind::Dir),
             DK::File => Some(EntryKind::File),
 
@@ -420,84 +395,51 @@ impl DirEntry {
         };
         let name_hash = self.data.hash_key(name_lc);
 
-        let stored: *mut Entry = 'brk: {
+        let stored: &'static Entry = 'brk: {
             if let Some(map) = prev_map {
                 // `data` keys are the lowercased basenames, so an exact match on
                 // `name_lc` is the case-insensitive match — and reuses
                 // `name_hash` instead of re-hashing.
-                if let Some(&existing_ptr) = map.get_hashed(name_hash, name_lc) {
-                    // SAFETY: EntryStore-owned pointer, valid for lifetime of store
-                    let existing = unsafe { &*existing_ptr };
-                    let _guard = existing.mutex.lock_guard();
+                if let Some(&existing) = map.get_hashed(name_hash, name_lc) {
+                    let _guard = existing.lock();
                     // `dir` stays: `self` has the `dir` of the `DirEntry` that owns `map`.
 
-                    // No cache rewrite here, even when the kind changed: a
-                    // lock-free `kind()`/`symlink()` reader that already
-                    // observed `need_stat == false` reads `cache` without the
-                    // per-entry mutex, so overwriting it would race that read
-                    // (a torn 16-byte `Interned` faults in `as_bytes`).
-                    // Publishing `need_stat = true` instead routes every later
-                    // reader through the mutex, where the lazy stat writes the
-                    // fresh cache; a reader that raced the flag sees the old
-                    // cache, stale but untorn.
-                    // Relaxed load: writes are serialized on the per-entry
-                    // mutex held above.
+                    // Relaxed load: every write happens under the lock, which we hold.
                     existing.need_stat.store(
                         existing.need_stat.load(Ordering::Relaxed)
                             || found_kind.is_none()
-                            || Some(existing.cache().kind) != found_kind,
+                            || Some(existing.cached_kind()) != found_kind,
                         Ordering::Release,
                     );
-                    break 'brk existing_ptr;
+                    break 'brk existing;
                 }
             }
 
-            // Reserve the destination slot first so each field write below
-            // lowers straight into the store —
-            // avoids a ~168-byte `Entry` stack temporary + memcpy per entry.
-            let slot = dir_entry::EntryStore::append_uninit()?;
-            // SAFETY: `slot` is a freshly-reserved uninit cell exclusively
-            // owned by this thread (`append_uninit` bumped the index under the
-            // store's inner mutex). Every field is written exactly once below
-            // before the cell is observed via `*mut Entry`.
-            unsafe {
-                use core::ptr::addr_of_mut;
-                let p = (*slot).as_mut_ptr();
-                // name_slice only lives for the duration of the iteration.
-                addr_of_mut!((*p).base_).write(strings::StringOrTinyString::init_append_if_needed(
-                    name_slice,
-                    filename_store,
-                )?);
-                // `name_lc` is already lowercase. When the basename has no uppercase bytes (the
-                // common case on Linux), `copy_lowercase_if_needed` returns the
-                // *input slice unchanged* — so `name_lc` points at the same bytes
-                // `base_` just interned. Detect that and copy `base_` instead of
-                // a second `init_append_if_needed`: `StringOrTinyString` is `Copy`
-                // (a 32-byte memcpy for inline ≤31B names), and for longer names
-                // this reuses the single `FilenameStore` slot rather than
-                // appending the same bytes twice.
-                let base_lowercase = if core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr()) {
-                    (*p).base_
-                } else {
-                    strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
-                };
-                addr_of_mut!((*p).base_lowercase_).write(base_lowercase);
-                addr_of_mut!((*p).dir).write(self.dir);
-                addr_of_mut!((*p).mutex).write(Mutex::new());
+            let slot = dir_entry::EntryStore::instance().append_uninit()?;
+            // name_slice only lives for the duration of the iteration.
+            let base_ =
+                strings::StringOrTinyString::init_append_if_needed(name_slice, filename_store)?;
+            // `name_lc` aliases `name_slice` if the name has no uppercase bytes: reuse `base_`.
+            let base_lowercase_ = if core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr()) {
+                base_
+            } else {
+                strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
+            };
+            slot.write(Entry {
+                base_,
+                base_lowercase_,
+                dir: self.dir,
                 // Call "stat" lazily for performance. The "@material-ui/icons" package
                 // contains a directory with over 11,000 entries in it and running "stat"
                 // for each entry was a big performance issue for that package.
-                addr_of_mut!((*p).need_stat).write(AtomicBool::new(found_kind.is_none()));
-                addr_of_mut!((*p).cache).write(core::cell::Cell::new(EntryCache {
-                    symlink: Interned::EMPTY,
-                    // if found_kind is null, we have set need_stat above, so we
-                    // store an arbitrary kind
-                    kind: found_kind.unwrap_or(EntryKind::File),
-                    fd: Fd::INVALID,
-                }));
-                addr_of_mut!((*p).abs_path).write(OnceLock::new());
-                p
-            }
+                need_stat: AtomicBool::new(found_kind.is_none()),
+                symlink: Guarded::new(Interned::EMPTY),
+                // if found_kind is null, we have set need_stat above, so we
+                // store an arbitrary kind
+                kind: AtomicU8::new(found_kind.unwrap_or(EntryKind::File) as u8),
+                fd: AtomicFd::new(Fd::INVALID.0),
+                abs_path: OnceLock::new(),
+            })
         };
 
         // PERF: the
@@ -506,34 +448,28 @@ impl DirEntry {
         // (≤31B names) or into the process-static `FilenameStore`; the `Entry`
         // itself lives in the process-lifetime `EntryStore` BSSList, so in
         // both cases the bytes are address-stable for the life of the process.
-        // Widen to `'static` and store the slice directly.
-        // SAFETY: `stored` is an `EntryStore` slot (never freed, never moved);
-        // `base_lowercase_` is never mutated after construction. Shared, because
-        // `key` can point into the entry.
-        let stored_ref: &'static Entry = unsafe { &*stored };
-        let key = stored_ref.base_lowercase();
-        // `(*stored).base_lowercase()` equals `name_lc` byte-for-byte (a fresh
+        let key = stored.base_lowercase();
+        // `stored.base_lowercase()` equals `name_lc` byte-for-byte (a fresh
         // entry interned `name_lc`; a recycled one matched it exactly above), so
         // `name_hash` is its hash too — insert without re-hashing.
-        self.data.put_static_key_hashed(name_hash, key, stored)?;
+        self.data.put_static_key_hashed(name_hash, key, stored);
 
-        Ok(Some(stored_ref))
+        Ok(Some(stored))
     }
 
     /// Debug-only contract check: every `.data` probe must run under
-    /// `entries_mutex`, because a stale-generation re-read
-    /// (`RealFS::entries_at_locked`) rewrites the `DirEntry` in place under
+    /// the `entries` lock, because `entries_at` rewrites the `DirEntry` in place under
     /// that lock and frees the old map's buckets. This assert turns the next
     /// unlocked probe into a deterministic debug-build failure instead of a
     /// rare segfault.
     #[inline]
-    fn debug_assert_entries_mutex_held() {
+    fn debug_assert_entries_locked() {
         debug_assert!(
             crate::fs::FileSystem::get()
                 .fs
-                .entries_mutex
+                .entries
                 .is_held_by_current_thread(),
-            "DirEntry.data probed without entries_mutex; a concurrent \
+            "DirEntry.data probed without the entries lock; a concurrent \
              stale-generation re-read frees the map's buckets in place"
         );
     }
@@ -543,28 +479,28 @@ impl DirEntry {
     // lookup key is the lowercased basename; a case-mismatched query still
     // returns the stored entry.
     pub fn get(&self, query_: &[u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_mutex_held();
+        Self::debug_assert_entries_locked();
         if query_.is_empty() || query_.len() > MAX_PATH_BYTES {
             return None;
         }
         let mut scratch_lookup_buffer = bun_paths::path_buffer_pool::get();
 
         let query = strings::copy_lowercase_if_needed(query_, &mut scratch_lookup_buffer[..]);
-        let &result_ptr = self.data.get(query)?;
-        Some(EntryLookup { entry: result_ptr })
+        let &entry = self.data.get(query)?;
+        Some(EntryLookup { entry })
     }
 
     /// Looks up a cached entry by name. Takes a `&'static [u8]` that is
     /// already lowercase, so no per-call lowercasing buffer is needed.
     pub(crate) fn get_comptime_query(&self, query_lower: &'static [u8]) -> Option<EntryLookup> {
-        Self::debug_assert_entries_mutex_held();
-        let &result_ptr = self.data.get(query_lower)?;
-        Some(EntryLookup { entry: result_ptr })
+        Self::debug_assert_entries_locked();
+        let &entry = self.data.get(query_lower)?;
+        Some(EntryLookup { entry })
     }
 
     /// True if a cached entry exists for the given already-lowercase name.
     pub fn has_comptime_query(&self, query_lower: &'static [u8]) -> bool {
-        Self::debug_assert_entries_mutex_held();
+        Self::debug_assert_entries_locked();
         self.data.contains_key(query_lower)
     }
 }
@@ -572,91 +508,11 @@ impl DirEntry {
 // `data` drops itself and `dir` is interned in DirnameStore (see the comment
 // on `DirEntry::dir`). Body would be empty, so no `impl Drop`.
 
-#[derive(Default, Clone, Copy)]
-pub struct ModKey {
-    pub(crate) size: u64,
-    pub(crate) mtime: i128,
-}
-
-impl ModKey {
-    /// Writes `basename` + `-` + the hex hash into `out` and returns the
-    /// written prefix.
-    pub fn hash_name<'out>(
-        &self,
-        basename: &[u8],
-        out: &'out mut [u8],
-    ) -> crate::CrateResult<&'out [u8]> {
-        let hex_int = self.hash();
-
-        let len = out.len();
-        let mut cursor = &mut out[..];
-        // `BStr`'s `Display` would
-        // lossily emit U+FFFD for non-UTF-8 bytes (and 1→3 expand), so write
-        // the basename verbatim via raw `io::Write`.
-        cursor
-            .write_all(basename)
-            .map_err(|_| crate::Error::Sys(bun_errno::SystemErrno::ENOSPC))?;
-        cursor
-            .write_all(b"-")
-            .map_err(|_| crate::Error::Sys(bun_errno::SystemErrno::ENOSPC))?;
-        write!(&mut cursor, "{:x}", hex_int)
-            .map_err(|_| crate::Error::Sys(bun_errno::SystemErrno::ENOSPC))?;
-        let written = len - cursor.len();
-        Ok(&out[..written])
-    }
-
-    pub(crate) fn hash(&self) -> u64 {
-        let mut hash_bytes = [0u8; 32];
-        // We shouldn't just read the contents of the ModKey into memory
-        // The hash should be deterministic across computers and operating systems.
-        // inode is non-deterministic across volumes within the same compuiter
-        // so if we're not going to do a full content hash, we should use mtime and size.
-        // even mtime is debatable.
-        hash_bytes[0..8].copy_from_slice(&self.size.to_le_bytes());
-        hash_bytes[8..24].copy_from_slice(&self.mtime.to_le_bytes());
-        debug_assert!(hash_bytes[24..].len() == 8);
-        hash_bytes[24..32].copy_from_slice(&0u64.to_ne_bytes());
-        bun_wyhash::hash(&hash_bytes)
-    }
-}
-
-// SAFETY: `cache` is the only `!Sync` field. It is shared under the per-entry
-// `mutex` discipline described on `Entry`.
-unsafe impl Sync for Entry {}
-
 // ══════════════════════════════════════════════════════════════════════════
-// CANONICAL: read-file-with-handle (stat → grow → read loop → BOM-strip)
-//
-// One body, two entry points:
-//   • `read_file_with_handle_impl`  — free fn, const-generic, returns
-//     `PathContentsPair`. No `&mut RealFS` needed: the only
-//     `self` uses are `setMaxFd` (a static) and
-//     `readFileError` (a no-op in release).
-//   • `read_file_contents` — runtime-bool → const-generic dispatcher for the
-//     two `cache::Fs` callers (resolver/lib.rs + bundler/cache.rs), which take
-//     `use_shared_buffer`/`stream` at runtime and want only the bytes.
+// CANONICAL: read-file-with-handle (read → stat → read → BOM-strip)
 // ══════════════════════════════════════════════════════════════════════════
 
-/// Runtime-bool → const-generic dispatcher for `cache::Fs::read_file{,_shared}`.
-/// Returns just the contents (`Cow::Borrowed` ⇢ shared-buffer arm,
-/// `Cow::Owned` ⇢ heap arm); callers `.map(Contents::from)` to tag provenance.
-pub fn read_file_contents<'buf>(
-    file: &bun_sys::File,
-    use_shared_buffer: bool,
-    shared: &'buf mut MutableString,
-    stream: bool,
-) -> crate::CrateResult<Cow<'buf, [u8]>> {
-    match (use_shared_buffer, stream) {
-        (true, true) => read_file_with_handle_impl::<true, true>(None, file, shared),
-        (true, false) => read_file_with_handle_impl::<true, false>(None, file, shared),
-        (false, true) => read_file_with_handle_impl::<false, true>(None, file, shared),
-        (false, false) => read_file_with_handle_impl::<false, false>(None, file, shared),
-    }
-    .map(|p| p.contents)
-}
-
-/// Arena-backed twin of the `USE_SHARED_BUFFER = false` arm of
-/// [`read_file_with_handle_impl`]: the returned bytes live
+/// Arena-backed twin of [`read_file_contents`]: the returned bytes live
 /// in `arena` so they are bulk-freed when the per-call `MimallocArena` is
 /// `mi_heap_destroy`'d (`TranspilerJob::run` / `ParseTask`), instead of
 /// round-tripping through the worker thread's *default* mimalloc heap (which
@@ -734,161 +590,52 @@ pub enum ByteOrderMark {
     Converted,
 }
 
-pub fn read_file_with_handle_impl<'buf, const USE_SHARED_BUFFER: bool, const STREAM: bool>(
-    size_hint: Option<usize>,
-    file: &bun_sys::File,
-    shared_buffer: &'buf mut MutableString,
-) -> crate::CrateResult<PathContentsPair<'buf>> {
-    // allocator param dropped (global mimalloc)
+pub fn read_file_contents(file: &bun_sys::File) -> crate::CrateResult<Vec<u8>> {
     crate::fs::FileSystem::set_max_fd(file.handle().native());
 
-    // When we're serving a JavaScript-like file over HTTP, we do not want to cache the contents in memory
-    // This imposes a performance hit because not reading from disk is faster than reading from disk
-    // Part of that hit is allocating a temporary buffer to store the file contents in
-    // As a mitigation, we can just keep one buffer forever and re-use it for the parsed files
-    if USE_SHARED_BUFFER {
-        shared_buffer.reset();
+    let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
+    let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
 
-        // Skip the extra file.stat() call when possible
-        let mut size = match size_hint {
-            Some(s) => s,
-            None => file.get_end_pos()?,
-        };
-        debug!("stat({}) = {}", file.handle(), size);
+    // Don't call stat() unless the file is too big for `initial_buf`.
+    let read_count = file.read_all_buf(initial_buf.unfilled())?;
+    if read_count + 1 < initial_buf.capacity() {
+        // The NUL sentinel stays in the spare capacity.
+        let mut allocation: Vec<u8> = Vec::with_capacity(read_count + 1);
+        allocation.extend_from_slice(initial_buf.filled());
+        allocation.push(0);
+        allocation.truncate(read_count);
 
-        // Skip the read call for empty files
-        // Otherwise will get out of bounds errors
-        // plus it's an unnecessary syscall
-        if size == 0 {
-            if USE_SHARED_BUFFER {
-                shared_buffer.reset();
-                return Ok(PathContentsPair {
-                    contents: Cow::Borrowed(b""),
-                });
-            } else {
-                return Ok(PathContentsPair {
-                    contents: Cow::Borrowed(b""),
-                });
-            }
-        }
-
-        shared_buffer.grow_by(size + 1)?;
-
-        // if you press save on a large file we might not read all the
-        // bytes in the first few read() calls. we only handle this on
-        // stream because we assume that this only realistically happens
-        // during HMR
-        loop {
-            let read_count = append_with(&mut shared_buffer.list, usize::MAX, |spare| {
-                file.read_all_buf(spare)
-            })?;
-            debug!("read({}, {}) = {}", file.handle(), size, read_count);
-
-            if STREAM {
-                // check again that stat() didn't change the file size
-                // another reason to only do this when stream
-                let new_size = file.get_end_pos()?;
-
-                // don't infinite loop is we're still not reading more
-                if read_count == 0 {
-                    break;
-                }
-
-                if shared_buffer.list.len() < new_size {
-                    shared_buffer.grow_by(new_size.saturating_sub(size))?;
-                    size = new_size;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        if let Some(slot) = shared_buffer.list.spare_capacity_mut().first_mut() {
-            slot.write(0);
-        }
-
-        let contents = match BOM::detect(&shared_buffer.list) {
-            Some(bom) => {
-                debug!("Convert {} BOM", bom.tag_name());
-                bom.remove_and_convert_to_utf8_without_dealloc(&mut shared_buffer.list)
-            }
-            None => &shared_buffer.list,
-        };
-        Ok(PathContentsPair {
-            contents: Cow::Borrowed(contents),
-        })
-    } else {
-        let mut initial_buf = [const { MaybeUninit::uninit() }; 16384];
-        let mut initial_buf = BorrowedBuf::from(&mut initial_buf[..]);
-
-        // Optimization: don't call stat() unless the file is big enough
-        // that we need to dynamically allocate memory to read it.
-        if size_hint.is_none() {
-            let read_count = file.read_all_buf(initial_buf.unfilled())?;
-            if read_count + 1 < initial_buf.capacity() {
-                // Own the buffer; the returned `Cow::Owned` frees it on the
-                // caller's drop. The trailing
-                // NUL sentinel is not part of `contents`.
-                // Allocate exact (no zero-fill): `extend_from_slice` + `push`
-                // initialize all `read_count + 1` bytes, then `truncate` drops
-                // the sentinel from the logical length.
-                let mut allocation: Vec<u8> = Vec::with_capacity(read_count + 1);
-                allocation.extend_from_slice(initial_buf.filled());
-                allocation.push(0);
-                allocation.truncate(read_count);
-
-                if let Some(bom) = BOM::detect(&allocation) {
-                    debug!("Convert {} BOM", bom.tag_name());
-                    allocation = bom.remove_and_convert_to_utf8_and_free(allocation);
-                }
-
-                return Ok(PathContentsPair {
-                    contents: Cow::Owned(allocation),
-                });
-            }
-        }
-        let initial_read = initial_buf.filled();
-
-        // Skip the extra file.stat() call when possible
-        let size = match size_hint {
-            Some(s) => s,
-            None => file.get_end_pos()?,
-        };
-        debug!("stat({}) = {}", file.handle(), size);
-
-        let cap = size.max(initial_read.len());
-        let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
-        buf.extend_from_slice(initial_read);
-
-        if size == 0 {
-            return Ok(PathContentsPair {
-                contents: Cow::Borrowed(b""),
-            });
-        }
-
-        let tail_len = cap + 1 - initial_read.len();
-        // stick a zero at the end
-        buf.spare_capacity_mut()[tail_len - 1].write(0);
-        let read_count = append_with(&mut buf, tail_len, |tail| file.read_all_buf(tail))?;
-        debug!("read({}, {}) = {}", file.handle(), size, read_count);
-
-        if let Some(bom) = BOM::detect(&buf) {
+        if let Some(bom) = BOM::detect(&allocation) {
             debug!("Convert {} BOM", bom.tag_name());
-            buf = bom.remove_and_convert_to_utf8_and_free(buf);
+            allocation = bom.remove_and_convert_to_utf8_and_free(allocation);
         }
 
-        Ok(PathContentsPair {
-            contents: Cow::Owned(buf),
-        })
+        return Ok(allocation);
     }
-}
-// ──────────────────────────────────────────────────────────────────────────
+    let initial_read = initial_buf.filled();
 
-pub struct PathContentsPair<'buf> {
-    /// `Owned` for the heap-allocated branch (caller frees on drop); `Borrowed`
-    /// for the shared-buffer branch (points into the caller's `MutableString`,
-    /// tied to `'buf`).
-    pub(crate) contents: Cow<'buf, [u8]>,
+    let size = file.get_end_pos()?;
+    debug!("stat({}) = {}", file.handle(), size);
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let cap = size.max(initial_read.len());
+    let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
+    buf.extend_from_slice(initial_read);
+
+    let tail_len = cap + 1 - initial_read.len();
+    // stick a zero at the end
+    buf.spare_capacity_mut()[tail_len - 1].write(0);
+    let read_count = append_with(&mut buf, tail_len, |tail| file.read_all_buf(tail))?;
+    debug!("read({}, {}) = {}", file.handle(), size, read_count);
+
+    if let Some(bom) = BOM::detect(&buf) {
+        debug!("Convert {} BOM", bom.tag_name());
+        buf = bom.remove_and_convert_to_utf8_and_free(buf);
+    }
+
+    Ok(buf)
 }
 
 // `Path` / `PathName` — re-exported from the canonical `bun_paths::fs` via

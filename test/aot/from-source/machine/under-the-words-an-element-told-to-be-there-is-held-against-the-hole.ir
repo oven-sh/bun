@@ -4,7 +4,7 @@
 # So the raw read finds the word that marks a hole and takes it for a number.
 # The array with the hole has a `constructor` property of its own, so it is not a pristine array and it takes the loop as written.
 # A pristine array goes through a version of the loop whose reads check for the hole themselves.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the read checks what it finds against the hole marker. If it is a hole, the process crashes with a named error.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the read checks what it finds against the hole marker. If it is a hole, the process crashes with a named error.
 # RUN(TAKEN): walk f2 mechanisms=all
 # TAKEN-LABEL: code f2:Body
 # TAKEN: = IsElementPresent {{*}}arrayStorage=Int32

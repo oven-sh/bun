@@ -88,7 +88,7 @@ describe.concurrent("the classes of a library", () => {
       }),
     });
     const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
-    expect(await spawned(library, bunExe(), "compile", "--library", "src/index.ts")).toMatchObject({
+    expect(await spawned(library, bunExe(), "build", "--library", "src/index.ts")).toMatchObject({
       stderr: "",
       exitCode: 0,
     });

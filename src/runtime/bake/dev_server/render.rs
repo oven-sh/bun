@@ -1,6 +1,7 @@
 //! Rendering responses: framework pages, HTML pages, and their client scripts and CSS.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 struct FrameworkRequestArgs {
     router_type_main: JSValue,
@@ -41,10 +42,10 @@ impl DevServer {
                     )
                     .get()
                         as usize];
-                    let mut buf = paths::path_buffer_pool::get();
+                    let mut buf = paths::Path::new();
                     let s = bun_string_jsc::create_utf8_for_js(
                         global,
-                        relative_path(&self.graphs.root, &mut *buf, name),
+                        relative_path(&self.graphs.root, &mut buf, name),
                     )?;
                     router_type.server_file_string = jsc::StrongOptional::create(s, global);
                     break 'str s;
@@ -67,10 +68,10 @@ impl DevServer {
                     let arr = JSValue::create_empty_array(global, n)?;
                     route = self.router.route_ptr(route_index);
                     {
-                        let mut buf = paths::path_buffer_pool::get();
+                        let mut buf = paths::Path::new();
                         let route_name = relative_path(
                             &self.graphs.root,
-                            &mut *buf,
+                            &mut buf,
                             &keys[from_opaque_file_id::<{ bake::Side::Server }>(
                                 route.file_page.unwrap(),
                             )
@@ -85,10 +86,10 @@ impl DevServer {
                     n = 1;
                     loop {
                         if let Some(layout) = route.file_layout {
-                            let mut buf = paths::path_buffer_pool::get();
+                            let mut buf = paths::Path::new();
                             let layout_name = relative_path(
                                 &self.graphs.root,
-                                &mut *buf,
+                                &mut buf,
                                 &keys[from_opaque_file_id::<{ bake::Side::Server }>(layout).get()
                                     as usize],
                             );
@@ -156,15 +157,14 @@ impl DevServer {
         // TODO: lazy structure caching since we are making these objects a lot
         let global = self.vm().global();
         let params_js_value = {
-            let mut params: router::MatchedParams = Default::default();
             let url_bunstr = match &req {
-                // SAFETY: r is a uws Request ptr valid for the duration of the handler callback
                 SavedRequestUnion::Stack(r) => bun_core::StringView::borrow_utf8((**r).url()),
                 SavedRequestUnion::Saved(data) => bun_core::StringView::new(data.request.url.get()),
             };
             let url = url_bunstr.to_utf8();
             // Extract pathname from URL (remove protocol, host, query, hash)
             let pathname = extract_pathname_from_url(url.slice());
+            let mut params: router::MatchedParams = Default::default();
             if self.router.match_slow(pathname, &mut params).is_some() {
                 params.to_js(global)?
             } else {
@@ -210,8 +210,8 @@ impl DevServer {
         let route_bundle = &mut self.route_bundles[route_bundle_index.get() as usize];
         debug_assert!(matches!(route_bundle.data, route_bundle::Data::Html(_)));
 
-        let blob: bun_ptr::ThisPtr<StaticRoute> = match &route_bundle.data.html().cached_response {
-            Some(blob) => blob.this_ptr(),
+        let blob = match &route_bundle.data.html().cached_response {
+            Some(blob) => blob.clone(),
             None => {
                 let payload = Self::generate_html_payload(
                     &self.graph_safety_lock,
@@ -219,7 +219,7 @@ impl DevServer {
                     route_bundle_index,
                     route_bundle,
                 )
-                .expect("oom");
+                .unwrap_or_oom();
 
                 let response = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
@@ -229,12 +229,11 @@ impl DevServer {
                         ..Default::default()
                     },
                 );
-                let blob = response.this_ptr();
-                route_bundle.data.html_mut().cached_response = Some(response);
-                blob
+                route_bundle.data.html_mut().cached_response = Some(response.clone());
+                response
             }
         };
-        StaticRoute::on_with_method(blob, method, resp);
+        blob.on_with_method(method, resp);
     }
 }
 
@@ -265,21 +264,14 @@ impl DevServer {
         debug_assert!(route_bundle.server_state == route_bundle::State::Loaded);
         debug_assert!(html.html_bundle.dev_server_id.get() == Some(route_bundle_index));
         debug_assert!(html.cached_response.is_none());
-        // `report_html_routes_without_html` keeps a route without these out of the loaded state.
-        let script_injection_offset = html
-            .script_injection_offset
-            .expect("loaded html route has no script injection offset")
-            .get_usize();
-        let bundled_html = html
-            .bundled_html_text
-            .as_ref()
-            .expect("loaded html route has no bundled html");
+        // `report_html_routes_without_html` keeps a route without this out of the loaded state.
+        let bundled = (html.bundled_html.as_ref()).expect("loaded html route has no bundled html");
 
         // The bundler records an offsets in development mode, splitting the HTML
         // file into two chunks. DevServer is able to insert style/script tags
         // using the information available in IncrementalGraph.
-        let before_head_end = &bundled_html[..script_injection_offset];
-        let after_head_end = &bundled_html[script_injection_offset..];
+        let (before_head_end, after_head_end) =
+            (bundled.text).split_at(bundled.script_injection_offset.get_usize());
 
         let mut display_name = strings::without_suffix_comptime(
             paths::basename(&html.html_bundle.bundle.path),
@@ -296,11 +288,11 @@ impl DevServer {
         let mut gts = graphs.init_graph_trace_state(0)?;
         // Run tracing
         graphs.client.reset();
-        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss)?;
+        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss);
 
         let css_ids: &[u64] = &graphs.client.current_css_files;
 
-        let payload_size = bundled_html.len()
+        let payload_size = bundled.text.len()
             + ("<link rel=\"stylesheet\" href=\"".len()
                 + ASSET_PREFIX.len()
                 + "/0000000000000000.css\">".len())
@@ -429,17 +421,20 @@ impl DevServer {
                 route_bundle_index: bundle_index,
                 generation,
                 response: ::core::cell::Cell::new(Some(ResponseAndMethod {
-                    response: resp,
+                    // SAFETY: `resp` is open, as no script has run since the caller received it. The abort handler
+                    // clears `response`, and its only reader, `finalize_bundle_cleanup`, responds immediately.
+                    response: unsafe { uws::StoredResponse::new(resp) },
                     method,
                 })),
             });
-            // `script_requests` keeps `deferred` alive until the response removes this handler.
-            resp.on_aborted_this(
-                |deferred: bun_ptr::ThisPtr<DeferredScriptRequest>, _: AnyResponse| {
-                    deferred.response.set(None)
+            resp.on_aborted(
+                |deferred: *mut DeferredScriptRequest, _| {
+                    // SAFETY: `script_requests` keeps `deferred` alive until the response removes this handler.
+                    unsafe { (*deferred).response.set(None) }
                 },
-                deferred.this_ptr(),
+                deferred.as_ptr(),
             );
+            resp.suspend_timeout();
             current_bundle.script_requests.push(deferred);
             return;
         }
@@ -457,8 +452,8 @@ impl DevServer {
             return;
         }
         let source_map_id = route_bundle.source_map_id();
-        let client_bundle: bun_ptr::ThisPtr<StaticRoute> = match &route_bundle.client_bundle {
-            Some(client_bundle) => client_bundle.this_ptr(),
+        let client_bundle = match &route_bundle.client_bundle {
+            Some(client_bundle) => client_bundle.clone(),
             None => {
                 let root = match &route_bundle.data {
                     route_bundle::Data::Framework(fw) => {
@@ -470,7 +465,7 @@ impl DevServer {
                 };
                 let payload = self
                     .generate_client_bundle(root, source_map_id)
-                    .expect("oom");
+                    .unwrap_or_oom();
                 let bundle = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
                     crate::server::static_route::InitFromBytesOptions {
@@ -479,13 +474,13 @@ impl DevServer {
                         ..Default::default()
                     },
                 );
-                let client_bundle = bundle.this_ptr();
-                self.route_bundles[bundle_index.get() as usize].client_bundle = Some(bundle);
-                client_bundle
+                self.route_bundles[bundle_index.get() as usize].client_bundle =
+                    Some(bundle.clone());
+                bundle
             }
         };
         self.source_maps.add_weak_ref(source_map_id);
-        StaticRoute::on_with_method(client_bundle, method, resp);
+        client_bundle.on_with_method(method, resp);
     }
 }
 
@@ -513,12 +508,12 @@ impl DevServer {
                 route_index,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
             route_bundle::TraceRoot::Html(bundled_file) => this.graphs.trace_imports(
                 bundled_file,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
         }
 
         let mut react_fast_refresh_id: &[u8] = b"";
@@ -537,7 +532,7 @@ impl DevServer {
                         rfr_index,
                         &mut gts,
                         TraceImportGoal::FindClientModules,
-                    )?;
+                    );
                     react_fast_refresh_id = &rfr.import_source;
                 }
             }
@@ -564,14 +559,11 @@ impl DevServer {
 
         // Insert the source map
         map_log!("inc {:x}, 1 for generateClientBundle", script_id.get());
-        match this.source_maps.put_or_increment_ref_count(script_id, 1)? {
+        match this.source_maps.put_or_increment_ref_count(script_id, 1) {
             source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => {
                 gts.clear_and_free();
                 // allocates internally with the global allocator in the port.
-                if let Err(err) = this.graphs.client.take_source_map(entry) {
-                    this.source_maps.unref(script_id);
-                    return Err(err);
-                }
+                this.graphs.client.take_source_map(entry);
             }
             source_map_store::PutOrIncrementRefCount::Shared(_) => {}
         }
@@ -585,14 +577,17 @@ impl DevServer {
             this.graphs
                 .client
                 .take_js_bundle(&incremental_graph::TakeJSBundleOptionsClient {
-                    kind: crate::bake::dev_server::ChunkKind::InitialResponse,
-                    root: &this.graphs.root,
-                    configuration_hash_key: &this.configuration_hash_key,
-                    initial_response_entry_point: initial_entry,
-                    react_refresh_entry_point: react_fast_refresh_id,
+                    chunk: incremental_graph::ClientChunk::InitialResponse(
+                        incremental_graph::InitialResponse {
+                            root: &this.graphs.root,
+                            configuration_hash_key: &this.configuration_hash_key,
+                            entry_point: initial_entry,
+                            react_refresh_entry_point: react_fast_refresh_id,
+                            console_log: this.should_receive_console_log_from_browser(),
+                            route_page_files: route_page_files.as_ref(),
+                        },
+                    ),
                     script_id,
-                    console_log: this.should_receive_console_log_from_browser(),
-                    route_page_files: route_page_files.as_ref(),
                 })?;
         Ok(client_bundle)
     }
@@ -605,7 +600,7 @@ impl DevServer {
 
         // Run tracing
         self.graphs.client.reset();
-        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss)?;
+        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss);
 
         let names: &[u64] = &self.graphs.client.current_css_files;
         let global = self.vm().global();

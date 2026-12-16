@@ -1,7 +1,7 @@
 //! Per-graph bundler settings (client, server, SSR) and the shared plugin.
 
 use crate::api::js_bundler::OwnedPlugin;
-use crate::api::js_bundler::js_bundler::PluginJscExt as _;
+use crate::api::js_bundler::js_bundler::{PluginHost, PluginJscExt as _};
 use bun_bundler_jsc::source_map_mode_jsc::source_map_mode_from_js;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
@@ -9,6 +9,8 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 #[derive(Default)]
 pub(crate) struct SplitBundlerOptions {
     pub(crate) plugin: Option<OwnedPlugin>,
+    /// The promise of the `setup()` calls that have not finished. Nothing is bundled until it settles.
+    pub(crate) plugin_setup: bun_jsc::StrongOptional,
     pub(crate) client: BuildConfigSubset,
     pub(crate) server: BuildConfigSubset,
     pub(crate) ssr: BuildConfigSubset,
@@ -83,24 +85,10 @@ impl SplitBundlerOptions {
                 }
             };
 
-            let plugin_result =
-                plugin.add_plugin(function, empty_object, JSValue::NULL, false, true)?;
-
-            if let Some(promise) = plugin_result.as_any_promise() {
-                promise.set_handled(global.vm());
-                // TODO: remove this call, replace with a promise list that must
-                // be resolved before the first bundle task can begin.
-                global
-                    .bun_vm()
-                    .wait_for_promise(promise)
-                    .map_err(|stopped| stopped.throw(global))?;
-                match promise.unwrap(global.vm(), bun_jsc::PromiseUnwrapMode::MarkHandled) {
-                    bun_jsc::PromiseResult::Pending => unreachable!("wait_for_promise returned Ok"),
-                    bun_jsc::PromiseResult::Fulfilled(_val) => {}
-                    bun_jsc::PromiseResult::Rejected(err) => {
-                        return Err(global.throw_value(err));
-                    }
-                }
+            let previous = self.plugin_setup.get().unwrap_or(JSValue::NULL);
+            let setup = plugin.add_plugin(function, empty_object, previous, PluginHost::Bake)?;
+            if setup.as_promise().is_some() {
+                self.plugin_setup.set(global, setup);
             }
         }
         Ok(())
@@ -135,10 +123,10 @@ impl BuildConfigSubset {
             let Some(minify_options) = js_options.get_optional::<JSValue>(global, "minify")? else {
                 break 'brk;
             };
-            if minify_options.is_boolean() && minify_options.as_boolean() {
-                options.minify_syntax = Some(minify_options.as_boolean());
-                options.minify_identifiers = Some(minify_options.as_boolean());
-                options.minify_whitespace = Some(minify_options.as_boolean());
+            if minify_options.get_boolean() == Some(true) {
+                options.minify_syntax = Some(true);
+                options.minify_identifiers = Some(true);
+                options.minify_whitespace = Some(true);
                 break 'brk;
             }
 

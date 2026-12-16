@@ -1,26 +1,40 @@
 #pragma once
 
 #include "root.h"
+#include "StructureProperties.h"
 
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
 #include <optional>
+#include <wtf/HashMap.h>
 #include <wtf/Vector.h>
 
 namespace Bun {
 
 struct OwnEnumerableProperties {
-    WTF::Vector<WTF::UniquedStringImpl*, 16> names;
+    static constexpr size_t numberOfNamesSearched = 16;
+    WTF::Vector<WTF::UniquedStringImpl*, numberOfNamesSearched> names;
     JSC::MarkedArgumentBuffer values;
 
-    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected) const
+    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected)
     {
         if (expected < names.size() && names[expected] == name)
             return expected;
-        return names.find(name);
+        if (names.size() <= numberOfNamesSearched)
+            return names.find(name);
+        if (m_indices.isEmpty()) {
+            m_indices.reserveInitialCapacity(static_cast<unsigned>(names.size()));
+            for (size_t i = 0; i < names.size(); i++)
+                m_indices.add(names[i], i);
+        }
+        auto found = m_indices.find(name);
+        return found == m_indices.end() ? notFound : found->value;
     }
+
+private:
+    WTF::HashMap<WTF::UniquedStringImpl*, size_t> m_indices;
 };
 
 inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, OwnEnumerableProperties& properties)
@@ -28,6 +42,9 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
     namespace PropertyWalk = JSC::AOT::PropertyWalk;
     if (PropertyWalk::isCompiledObject(object)) {
         auto visit = [&](const PropertyWalk::OwnProperty& property) {
+            // Structure::canPerformFastPropertyEnumeration() refuses it too, enumerable or not.
+            if (property.name == vm.propertyNames->underscoreProto.impl())
+                return IterationStatus::Done;
             if (property.attributes & JSC::PropertyAttribute::DontEnum)
                 return IterationStatus::Continue;
             properties.names.append(property.name);
@@ -37,7 +54,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
     JSC::Structure* structure = object->structure();
-    if (structure->hasNonReifiedStaticProperties() || !structure->canPerformFastPropertyEnumeration())
+    if (!listsOwnProperties(structure))
         return false;
     structure->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) -> bool {
         if (entry.attributes() & JSC::PropertyAttribute::DontEnum || JSC::PropertyName(entry.key()).isPrivateName())
@@ -120,32 +137,30 @@ std::optional<bool> compareCompiledObjectProperties(JSC::JSGlobalObject* globalO
         return true;
     }
 
+    // How many of the properties that the second loop counts are in `pairs`.
+    size_t remain = 0;
     for (size_t i = 0; i < properties1.names.size(); i++) {
-        WTF::UniquedStringImpl* name = properties1.names[i];
         JSC::JSValue left = properties1.values.at(i);
         JSC::JSValue right;
-        if (size_t found = properties2.indexOf(name, i); found != notFound)
+        if (size_t found = properties2.indexOf(properties1.names[i], i); found != notFound)
             right = properties2.values.at(found);
-        else if constexpr (!isStrict)
-            right = o2->getDirect(vm, JSC::PropertyName(name));
         if constexpr (!isStrict) {
             if (left.isUndefined() && right.isEmpty())
                 continue;
         }
         if (!right)
             return false;
+        if (isStrict || !right.isUndefined())
+            remain++;
         pairs.appendWithCrashOnOverflow(left);
         pairs.appendWithCrashOnOverflow(right);
     }
-    size_t remain = properties1.names.size();
     for (size_t i = 0; i < properties2.names.size(); i++) {
         if constexpr (!isStrict) {
             if (properties2.values.at(i).isUndefined())
                 continue;
         }
-        WTF::UniquedStringImpl* name = properties2.names[i];
-        bool isInFirst = properties1.indexOf(name, i) != notFound || o1->getDirect(vm, JSC::PropertyName(name));
-        if (!isInFirst || !remain)
+        if (!remain)
             return false;
         remain--;
     }

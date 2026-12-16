@@ -10,7 +10,8 @@ mod _impl {
     use bun_zstd::{Decoder, Encoder, EndDirective, Output, Status};
 
     use crate::node::node_zlib_binding::{
-        CompressionContext, CompressionStreamImpl as _, Error, Stream, Z_BUF_ERROR,
+        CompressionContext, CompressionStreamImpl as _, Error, SpareCodecMemory, Stream, Unseen,
+        Z_BUF_ERROR,
     };
     use crate::node::util::validators;
     // #[repr(u8)] enum shared by all native-zlib stream types.
@@ -129,7 +130,7 @@ mod _impl {
 
             let result = self
                 .borrow_idle_stream(global)?
-                .context
+                .context_to_init()
                 .init(pledged_src_size, dictionary);
             result.map_err(|message| self.fail_init(global, message))?;
 
@@ -188,10 +189,9 @@ mod _impl {
             let message = format_args!("pledgedSrcSize must be {must_be}");
             Err(global.err(code, message).throw())
         };
-        if !value.is_number() {
+        let Some(size) = value.get_number() else {
             return throw(jsc::ErrorCode::INVALID_ARG_TYPE, "a number");
-        }
-        let size = value.as_number();
+        };
         if !value.is_integer() || size.abs() > jsc::MAX_SAFE_INTEGER as f64 {
             return throw(jsc::ErrorCode::OUT_OF_RANGE, "a safe integer");
         }
@@ -205,6 +205,13 @@ mod _impl {
         Error::init(error.message(), error as c_int, error.name())
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        NothingEmitted,
+        PartlyEmitted,
+        Ended,
+    }
+
     /// https://github.com/nodejs/node/blob/1d3835e7dd524f2813e5b761be6cd2f20597f8c9/src/node_zlib.cc#L1833-L1909
     struct Compressor {
         encoder: Encoder,
@@ -212,8 +219,9 @@ mod _impl {
         /// The encoder goes by the length of the input instead if its first step ends the frame.
         pledged_left: Option<u64>,
         has_broken_pledge: bool,
-        has_ended_frame: bool,
-        has_emitted_part_of_frame: bool,
+        frame: Frame,
+        /// Even with little input.
+        may_be_slow: bool,
     }
 
     impl Compressor {
@@ -222,8 +230,8 @@ mod _impl {
             self.encoder.set_pledged_len(self.pledged_src_size)
         }
 
-        fn reset(&mut self) -> Result<(), Error> {
-            if self.has_emitted_part_of_frame {
+        fn reset(&mut self, drops_output: bool) -> Result<(), Error> {
+            if self.frame == Frame::PartlyEmitted || drops_output {
                 return Err(Error::init(
                     c"Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far",
                     bun_zstd::Error::StageWrong as c_int,
@@ -231,7 +239,7 @@ mod _impl {
                 ));
             }
             self.encoder.reset_session();
-            (self.has_broken_pledge, self.has_ended_frame) = (false, false);
+            (self.has_broken_pledge, self.frame) = (false, Frame::NothingEmitted);
             self.pledge().map_err(codec_error)
         }
 
@@ -242,18 +250,19 @@ mod _impl {
             flush: EndDirective,
         ) -> Result<(), Error> {
             // Ending it again would append an empty frame.
-            if !(self.has_ended_frame && input.is_empty()) {
+            if !(self.frame == Frame::Ended && input.is_empty()) {
                 let (consumed, result) = self.encoder.step(input, out, flush);
                 *input = &input[consumed..];
                 if let Some(left) = &mut self.pledged_left {
                     *left = left.wrapping_sub(consumed as u64);
                 }
-                self.has_ended_frame = result == Ok(Status::Complete) && flush == EndDirective::End;
-                if self.has_ended_frame {
-                    self.has_emitted_part_of_frame = false;
+                if result == Ok(Status::Complete) && flush == EndDirective::End {
+                    self.frame = Frame::Ended;
                     self.has_broken_pledge |= self.pledged_left.take().is_some_and(|it| it != 0);
+                } else if self.frame == Frame::PartlyEmitted || out.written() != 0 {
+                    self.frame = Frame::PartlyEmitted;
                 } else {
-                    self.has_emitted_part_of_frame |= out.written() != 0;
+                    self.frame = Frame::NothingEmitted;
                 }
                 result.map_err(codec_error)?;
             }
@@ -330,7 +339,7 @@ mod _impl {
         state: Option<State>,
         flush: EndDirective,
         /// Of the last write.
-        result: Result<[u32; 2], Error>,
+        result: Result<[usize; 2], Error>,
     }
 
     impl Context {
@@ -360,8 +369,8 @@ mod _impl {
                         pledged_src_size,
                         pledged_left: None,
                         has_broken_pledge: false,
-                        has_ended_frame: false,
-                        has_emitted_part_of_frame: false,
+                        frame: Frame::NothingEmitted,
+                        may_be_slow: !dictionary.is_empty(),
                     });
                     // Node loads the dictionary before setting the pledged size.
                     if !dictionary.is_empty() && state.encoder.load_dictionary(dictionary).is_err()
@@ -391,7 +400,15 @@ mod _impl {
 
         fn set_params(&mut self, key: c_uint, value: u32) -> bool {
             match &mut self.state {
-                Some(State::Compress(state)) => state.encoder.set_parameter(key, value as c_int),
+                Some(State::Compress(state)) => {
+                    const ZSTD_C_COMPRESSION_LEVEL: c_uint = 100;
+                    const FRAME_PARAMETERS: core::ops::RangeInclusive<c_uint> = 200..=202;
+                    state.may_be_slow |= match key {
+                        ZSTD_C_COMPRESSION_LEVEL => value as c_int > 4,
+                        _ => !FRAME_PARAMETERS.contains(&key),
+                    };
+                    state.encoder.set_parameter(key, value as c_int)
+                }
                 Some(State::Decompress(state)) => state.decoder.set_parameter(key, value as c_int),
                 None => unreachable!(),
             }
@@ -400,10 +417,79 @@ mod _impl {
     }
 
     impl CompressionContext for Context {
-        fn reset(&mut self) -> Result<(), Error> {
+        const FIRST_BLOCK_LEN: usize = 128 * 1024 - 1;
+
+        fn can_do_all_work(&self, in_len: usize) -> bool {
+            match &self.state {
+                Some(State::Compress(it)) => {
+                    // `zstdCompressSync()` gives the bytes of `zstdCompress()`.
+                    in_len <= self.long_input_len()
+                        && it.pledged_src_size.is_none_or(|it| it == in_len as u64)
+                }
+                _ => true,
+            }
+        }
+
+        fn announced_len(&self, input: &[u8]) -> usize {
+            bun_zstd::declared_len(input).unwrap_or(0) as usize
+        }
+
+        fn do_all_work(
+            &mut self,
+            input: &[u8],
+            out: &mut Vec<u8>,
+            max: usize,
+        ) -> Option<Result<usize, Error>> {
+            match self.state.as_mut()? {
+                State::Compress(state) => {
+                    let result = state.encoder.compress_whole(input, out);
+                    Some(result.map(|()| 0).map_err(codec_error))
+                }
+                State::Decompress(state) => {
+                    let result = state.decoder.decompress_whole(input, out, max);
+                    state.reset();
+                    result.map(|()| Ok(0))
+                }
+            }
+        }
+
+        fn quick_input_len(&self) -> Option<usize> {
+            match &self.state {
+                Some(State::Compress(state)) => (!state.may_be_slow).then_some(4096),
+                _ => Some(6144),
+            }
+        }
+
+        fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool {
+            match &self.state {
+                None => false,
+                Some(State::Compress(it)) => {
+                    self.flush == EndDirective::Continue && in_len < it.encoder.room_in_block()
+                }
+                Some(State::Decompress(it)) => it.decoder.only_copies(in_len, out_len),
+            }
+        }
+
+        fn is_encoder(&self) -> bool {
+            self.mode == NodeMode::ZSTD_COMPRESS
+        }
+
+        fn swap_memory(&mut self, spare: &mut SpareCodecMemory) {
             match &mut self.state {
                 None => {}
-                Some(State::Compress(state)) => state.reset()?,
+                Some(State::Compress(it)) => it.encoder.swap_memory(&mut spare.zstd_encoder),
+                Some(State::Decompress(it)) => it.decoder.swap_tables(&mut spare.zstd_decoder),
+            }
+        }
+
+        fn free_state(&mut self) {
+            self.state = None;
+        }
+
+        fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
+            match &mut self.state {
+                None => {}
+                Some(State::Compress(state)) => state.reset(dropped.output)?,
                 Some(State::Decompress(state)) => state.reset(),
             }
             Ok(())
@@ -422,7 +508,6 @@ mod _impl {
         }
 
         fn do_work(&mut self, mut input: &[u8], mut cursor: BorrowedCursor<'_, u8>) {
-            // An `ArrayBuffer`, so there is nothing to initialize.
             let mut out = Output::slice(cursor.ensure_init());
             let result = match &mut self.state {
                 // Driven before `init()`.
@@ -430,11 +515,13 @@ mod _impl {
                 Some(State::Compress(state)) => state.step(&mut input, &mut out, self.flush),
                 Some(State::Decompress(state)) => state.step(&mut input, &mut out, self.flush),
             };
-            self.result = result
-                .map(|()| [out.room(), input.len()].map(|n| u32::try_from(n).expect("int cast")));
+            self.result = result.map(|()| [out.room(), input.len()]);
+            let written = out.written();
+            drop(out);
+            cursor.advance_checked(written);
         }
 
-        fn write_result(&self) -> Result<[u32; 2], Error> {
+        fn write_result(&self) -> Result<[usize; 2], Error> {
             self.result
         }
     }

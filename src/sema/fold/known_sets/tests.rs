@@ -5,8 +5,8 @@ use crate::file_analysis::FileInputs;
 use crate::fold::{Constant, FoldInputs, FoldOptions, KnownSets, fold_file};
 use crate::hir::{
     BinOp, Branches, Call, Chain, ExprId, ExprKind, FileBuilder, Flags, FnBody, FnKind, Func,
-    ListAt, ParamId, PatKind, Span, StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl,
-    VarKind,
+    ListAt, ParamId, PatKind, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp,
+    VarDecl, VarKind,
 };
 use crate::import_sites::JsxMode;
 use crate::module_format::DeclaredModuleType;
@@ -150,8 +150,7 @@ impl Tree<'_> {
             anchor: 0,
             start: 0,
             text_start: 0,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         };
         let function = file.add_fn(function);
         file.stmt(StmtKind::Fn(function), 0)

@@ -75,7 +75,7 @@ pub enum Progress {
     Done,
 }
 
-/// Decompresses a sequence of gzip members, checking the CRC-32 and the size of each.
+/// Decompresses a sequence of gzip members, checking the CRCs and the size of each.
 pub struct Decoder {
     state: State,
     inflater: Inflater,
@@ -84,9 +84,11 @@ pub struct Decoder {
     small_len: usize,
     /// How much of the current header is behind us.
     header_len: usize,
+    /// Of the current header, up to its CRC-16.
+    header_crc: u32,
     /// The current header started in an earlier piece of input.
     header_spilled: bool,
-    npm: bool,
+    dialect: Dialect,
     /// Something other than zeros was found behind the last member.
     left_data: bool,
     crc: u32,
@@ -103,8 +105,9 @@ impl Decoder {
             small: [0; HEADER_LEN],
             small_len: 0,
             header_len: 0,
+            header_crc: 0,
             header_spilled: false,
-            npm: dialect == Dialect::Npm,
+            dialect,
             left_data: false,
             crc: 0,
             size: 0,
@@ -113,7 +116,7 @@ impl Decoder {
 
     /// After [`Progress::Done`]: npm may find more to decompress. Always `false` in the other dialect.
     pub(crate) fn left_data_for_npm(&self) -> bool {
-        self.npm && self.left_data
+        self.dialect == Dialect::Npm && self.left_data
     }
 
     /// Gathers `want` bytes in `small`. `false` when `input` ran out first.
@@ -168,8 +171,16 @@ impl Decoder {
             let rest = input.get(pos..).unwrap_or_default();
             let mut used = 0usize;
             let in_header = !matches!(self.state, State::Body | State::Trailer);
+            let before_header_crc = matches!(
+                self.state,
+                State::Fixed | State::ExtraLength | State::Extra(_) | State::Name | State::Comment
+            );
             let step = self.step(rest, eof, out, limit, &mut used);
             pos = pos.saturating_add(used);
+            if before_header_crc {
+                let header = rest.get(..used).unwrap_or_default();
+                self.header_crc = crc32(self.header_crc, header);
+            }
             if in_header {
                 self.header_len = self.header_len.saturating_add(used);
                 if matches!(step, Ok(Some(Progress::NeedInput))) {
@@ -216,10 +227,9 @@ impl Decoder {
                     return Ok(starved(self));
                 }
                 let Some(flags) = fixed_header_flags(&self.small) else {
-                    self.state = if self.npm {
-                        State::Padding
-                    } else {
-                        State::Done
+                    self.state = match self.dialect {
+                        Dialect::Npm => State::Padding,
+                        Dialect::General => State::Done,
                     };
                     return Ok(None);
                 };
@@ -253,10 +263,9 @@ impl Decoder {
                     this.state = State::Done;
                     Ok(Some(Progress::Done))
                 };
-                let header_limit = if self.npm {
-                    usize::MAX
-                } else {
-                    SPILLED_HEADER_LIMIT
+                let header_limit = match self.dialect {
+                    Dialect::Npm => usize::MAX,
+                    Dialect::General => SPILLED_HEADER_LIMIT,
                 };
                 let looked_at = if self.header_spilled {
                     let room = header_limit
@@ -286,6 +295,9 @@ impl Decoder {
             State::HeaderCrc => {
                 if !self.gather(SHORT_SIZE, input, used) {
                     return Ok(starved(self));
+                }
+                if self.small[..SHORT_SIZE] != self.header_crc.to_le_bytes()[..SHORT_SIZE] {
+                    return Err(Error::GzipHeaderMismatch);
                 }
                 self.next_header_field(Field::Body);
                 Ok(None)
@@ -332,6 +344,7 @@ impl Decoder {
                 }
                 self.state = State::Fixed;
                 self.header_len = 0;
+                self.header_crc = 0;
                 self.header_spilled = false;
                 // What follows a member is not looked at for a block that is already full.
                 Ok((out.len() >= limit).then_some(Progress::OutputFull))

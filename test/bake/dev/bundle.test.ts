@@ -80,6 +80,48 @@ devTest('uses "development" condition', {
     await dev.fetch("/").equals("Environment: development");
   },
 });
+devTest('a module that "browser" disables is empty, and a query is ignored', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "./node.ts": false, "ws": false } }`,
+    "node.ts": `invalid syntax`,
+    "a.ts": `export default 1;`,
+    "index.ts": `
+      import node, { name } from "./node";
+      import a from "./a.ts?v=1";
+      console.log(JSON.stringify([node, name, require("ws")(), a]));
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("[{},null,{},1]");
+    await dev.write("a.ts", `export default 2;`);
+    await c.expectMessage("[{},null,{},2]");
+    await dev.patch("index.ts", { find: ", a]", replace: ", -a]" });
+    await c.expectMessage("[{},null,{},-2]");
+  },
+});
+devTest("a suffix that would make a second module of a file is an error", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "a.svg": `<svg />`,
+    "index.ts": `
+      import url from "./a.svg?v=1";
+      import raw from "./a.svg?raw";
+      import icon from "./a.svg#icon";
+      console.log(url, raw, icon);
+    `,
+  },
+  async test(dev) {
+    await using _ = await dev.client("/", {
+      errors: [
+        `index.ts:2:17: error: Could not resolve: "./a.svg?raw"`,
+        `index.ts:3:18: error: Could not resolve: "./a.svg#icon"`,
+      ],
+    });
+  },
+});
 devTest("importing a file before it is created", {
   files: {
     "index.html": emptyHtmlFile({
@@ -366,6 +408,30 @@ devTest("deleting imported file shows error then recovers", {
     });
   },
 });
+devTest('a "use client" module exports a decorated class as its default', {
+  framework: minimalFramework,
+  files: {
+    "replace.js": `export const replace = Class => class extends Class { static replaced = true; };`,
+    "named.js": `
+      "use client";
+      import { replace } from "./replace";
+      @replace export default class Named {}
+    `,
+    "anonymous.js": `
+      "use client";
+      import { replace } from "./replace";
+      export default @replace class {}
+    `,
+    "routes/index.ts": `
+      import named from "../named";
+      import anonymous from "../anonymous";
+      export default () => new Response([named.value.replaced, anonymous.value.replaced].join());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("true,true");
+  },
+});
 // Without a separate SSR graph, the server bundle keeps a "use client" module
 // and the parser wraps its exported values in `registerClientReference(value,
 // file, name)`. The parser chose `file` by the JSX development flag. A
@@ -452,16 +518,11 @@ devTest("repairing a missing import in a framework without server components", {
     await dev.fetch("/").equals("index");
   },
 });
-// Regression test: DirectoryWatchStore.Dep.source_file_path borrows the key
-// string from IncrementalGraph.bundled_files. When a client-component boundary
-// is demoted (its "use client" directive is removed) the server graph calls
-// disconnect_and_delete_client_file which frees that key. Previously the
-// Dep was left pointing at freed memory, and the next directory-watch event
-// that re-resolved that Dep read it (use-after-free, caught by ASAN).
+// Demoting a client component boundary deletes the file from the client graph, along with its directory watches.
 devTest("removing 'use client' from a component with a pending resolution failure", {
   // separateSSRGraph is required so the "use client" file is parsed with the
   // browser target; otherwise the resolution failure is attributed to the
-  // server graph and the client-graph key is never borrowed.
+  // server graph.
   framework: {
     ...minimalFramework,
     serverComponents: {
@@ -501,7 +562,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Re-bundle Comp.ts with a failing import while it is still a CCB.
     // With separateSSRGraph the re-parse runs under the browser target,
     // so trackResolutionFailure inserts a second Dep whose
-    // source_file_path is the client graph's key for Comp.ts.
+    // source_file is Comp.ts in the client graph.
     await dev.write(
       "components/Comp.ts",
       `
@@ -515,7 +576,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Drop the directive and the failing import so the server parse
     // succeeds. The server graph now sees scb=false with
     // was_ccb=true and calls disconnect_and_delete_client_file, which
-    // frees the key string that the Comp.ts Dep still references.
+    // removes the Comp.ts Dep.
     await dev.write(
       "components/Comp.ts",
       `
@@ -526,9 +587,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
 
     // Create the previously-missing file. The components/ directory watch
     // is still alive (Sibling's Dep), so HotReloadEvent.processFileList
-    // walks every Dep for components/ and dereferences each
-    // source_file_path. Under ASAN the stale Comp.ts client-graph Dep is
-    // a heap-use-after-free here and the dev server aborts.
+    // walks every Dep for components/.
     await dev.write("components/missing.ts", `export const value = "ok";`, { errors: null });
 
     // The server must still be alive and responding.
@@ -1131,6 +1190,54 @@ devTest("importing bun on the client", {
     });
   },
 });
+// The dev server loads a module at the evaluation phase only. A call without an import record would be printed as written, which a browser may not parse.
+for (const [name, code, errors] of [
+  [
+    "import source is a build error",
+    `
+      import source mod from "./add.wasm";
+      console.log(mod);
+    `,
+    ["index.ts:1:24: error: Bundling source phase imports is not supported in the development server"],
+  ],
+  [
+    "import.source() and import.defer() of a string are build errors",
+    `
+      import.source("./add.wasm").then(console.log);
+      import.defer("./dep.ts").then(console.log);
+    `,
+    [
+      "index.ts:1:15: error: Bundling source phase imports is not supported in the development server",
+      "index.ts:2:14: error: Bundling deferred imports is not supported in the development server",
+    ],
+  ],
+  [
+    "import.source() and import.defer() of a specifier that is not a string are build errors",
+    `
+      const specifier = (name: string) => "./" + name;
+      import.source(specifier("add.wasm")).then(console.log);
+      import.defer(specifier("dep.ts")).then(console.log);
+    `,
+    [
+      "index.ts:2:1: error: Bundling source phase imports is not supported in the development server",
+      "index.ts:3:1: error: Bundling deferred imports is not supported in the development server",
+    ],
+  ],
+] as const) {
+  devTest(name, {
+    files: {
+      "index.html": emptyHtmlFile({
+        styles: [],
+        scripts: ["index.ts"],
+      }),
+      "index.ts": code,
+      "dep.ts": `export const value = 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: [...errors] });
+    },
+  });
+}
 devTest("import.meta.main", {
   files: {
     "index.html": emptyHtmlFile({
@@ -2142,6 +2249,21 @@ devTest("dev server survives a css resolution error with an edge adjustment", {
   },
 });
 
+devTest("a CommonJS module can use the automatic JSX runtime", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import element from "./commonjs.jsx";
+      console.log(element);
+    `,
+    "commonjs.jsx": `module.exports = <commonjs />;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = tag => tag;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("commonjs");
+  },
+});
 // The dev server builds its define table from the env map once. Assigning to a proxy variable frees the map's value.
 const startupProxy = "http://proxy-at-startup.example:8080/" + Buffer.alloc(120, "a").toString();
 async function clientBundle(dev: Dev) {

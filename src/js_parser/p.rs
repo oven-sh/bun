@@ -3056,8 +3056,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Is this unbound (i.e. a global access) or also hoisted?
                             if existing_kind == js_ast::symbol::Kind::Unbound
                                 || existing_kind == js_ast::symbol::Kind::Hoisted
-                                || (existing_kind == js_ast::symbol::Kind::Arguments
-                                    && is_sloppy_mode_block_level_fn_stmt)
+                                || existing_kind == js_ast::symbol::Kind::Arguments
                                 || (Symbol::is_kind_function(existing_kind)
                                     && (scope_kind == js_ast::scope::Kind::Entry
                                         || scope_kind == js_ast::scope::Kind::FunctionBody))
@@ -3082,9 +3081,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             // Otherwise if this isn't a catch identifier, it's a collision
-                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier
-                                && existing_kind != js_ast::symbol::Kind::Arguments
-                            {
+                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier {
                                 let r = js_lexer::range_of_identifier(self.source, value.loc);
                                 let mut msg = Vec::<u8>::new();
                                 let _ = write!(

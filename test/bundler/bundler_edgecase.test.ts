@@ -11,6 +11,20 @@ const CDN_PUBLIC_PATH = "https://cdn.example/app/";
 const cdnUrls = (source: string) => [...source.matchAll(/"(https:\/\/cdn\.example\/[^"]+)"/g)].map(match => match[1]);
 
 describe("bundler", () => {
+  itBundled("edgecase/VarNamedArgumentsInBlock", {
+    files: {
+      "/entry.js": /* js */ `
+        function block() { if (0) { var arguments; } return typeof arguments; }
+        function loop() { for (var arguments in {}); return typeof arguments; }
+        function parameter(a = () => arguments) { { var arguments = 1; } return typeof arguments + " " + typeof a(); }
+        function catches() { try { throw 1; } catch (arguments) { var arguments = 2; } return typeof arguments; }
+        console.log(block(), loop(), parameter(), catches());
+      `,
+    },
+    format: "cjs",
+    minifyIdentifiers: true,
+    run: { stdout: "object object number object object", runtime: "node" },
+  });
   itBundled("edgecase/FunctionInBlockNamedAsCatchParameter", {
     files: {
       "/entry.js": /* js */ `

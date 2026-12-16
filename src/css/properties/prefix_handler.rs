@@ -134,6 +134,12 @@ impl FallbackHandler {
                                     None
                                 }
                             }
+                            // A `var()` value can't be compared with a typed one.
+                            Property::Unparsed(old)
+                                if !prefix.contains(old.property_id.prefix()) =>
+                            {
+                                None
+                            }
                             _ => Some(prefix),
                         };
                         match kept {

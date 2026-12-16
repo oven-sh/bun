@@ -2126,6 +2126,27 @@ describe("css tests", () => {
       { chrome: Some(90 << 16) },
     );
 
+    // Nor may a later prefixed value erase an unprefixed var() one.
+    prefix_test(
+      ".foo { backdrop-filter: var(--x); -webkit-backdrop-filter: blur(1px) }",
+      `.foo {
+          backdrop-filter: var(--x);
+          -webkit-backdrop-filter: blur(1px);
+        }
+      `,
+      { chrome: Some(90 << 16) },
+    );
+
+    // Under the same prefix, the later value still replaces the var() one.
+    prefix_test(
+      ".foo { backdrop-filter: var(--x); backdrop-filter: blur(1px) }",
+      `.foo {
+          backdrop-filter: blur(1px);
+        }
+      `,
+      { chrome: Some(90 << 16) },
+    );
+
     // The `@supports` copy of a replaced value would print after the rule and win.
     prefix_test(
       ".foo { filter: var(--x) drop-shadow(0 0 2px lab(40% 56.6 39)); filter: blur(1px) }",

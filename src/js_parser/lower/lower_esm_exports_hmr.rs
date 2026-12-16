@@ -364,6 +364,15 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // named/default imports here as we always rewrite them as
             // full qualified property accesses (needed for live-bindings)
             js_ast::StmtData::SImport(st) => {
+                // The lowered form reads exports of an evaluated module, which `import source` does not have.
+                let record = &p.import_records.items()[st.import_record_index as usize];
+                if record.phase == bun_ast::ImportPhase::Source {
+                    p.log().add_range_error(
+                        Some(p.source),
+                        record.range,
+                        b"Bundling source phase imports is not supported in the development server",
+                    );
+                }
                 let _ = self.deduplicated_import(
                     p,
                     st.import_record_index,
@@ -477,7 +486,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 items,
                 namespace_ref,
                 star_name_loc,
-                phase_defer: false,
             },
             loc,
         ));
@@ -611,6 +619,23 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
+    fn take_exports_object(&mut self) -> Expr {
+        let star_props = core::mem::take(&mut self.export_star_props);
+        let mut props = core::mem::take(&mut self.export_props);
+        for prop in &mut props {
+            if let Some(key) = &prop.key {
+                prop.flags |= E::own_key_property_flags(key);
+            }
+        }
+        Expr::init(
+            E::Object {
+                properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
+                ..Default::default()
+            },
+            bun_ast::Loc::EMPTY,
+        )
+    }
+
     pub(crate) fn finalize<'p, const TS: bool>(
         &mut self,
         p: &mut P<'p, '_, TS>,
@@ -621,15 +646,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         head_parts: &mut [js_ast::Part],
     ) -> Result<(), AllocError> {
         if !self.export_star_props.is_empty() || !self.export_props.is_empty() {
-            let star_props = core::mem::take(&mut self.export_star_props);
-            let props = core::mem::take(&mut self.export_props);
-            let obj = Expr::init(
-                E::Object {
-                    properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
-                    ..Default::default()
-                },
-                bun_ast::Loc::EMPTY,
-            );
+            let obj = self.take_exports_object();
 
             // `hmr.exports = ...`
             self.stmts.push(Stmt::alloc(

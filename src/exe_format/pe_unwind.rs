@@ -15,7 +15,7 @@ use crate::pe_ranges::{
 use crate::write_struct;
 
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
-pub(crate) const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
+pub const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
 
 /// The file gets room for a row that has room in memory. Without a row, a table in front of a hole gives that room up.
 pub(crate) fn fit_section_of_rows(
@@ -185,15 +185,6 @@ impl PayloadRow {
     }
 }
 
-/// Before a template is cut: the row can be taken out only of a table that is as `NewRow::write` has left it.
-pub fn remove_row_of_payload(image: &mut [u8]) -> Result<(), Error> {
-    let headers = read_headers(image).ok();
-    match headers.as_ref().and_then(find_payload_address) {
-        Some(address) => remove_row(image, address),
-        None => Ok(()),
-    }
-}
-
 /// Takes out the row of a `.bun` section at `bun_address`.
 pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error> {
     let mut headers = read_headers(image)?;
@@ -214,9 +205,6 @@ pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error
     let Some(row) = table.end.checked_sub(AMD64_FUNCTION_ENTRY_SIZE) else {
         return Ok(());
     };
-    if table.end > image.len() {
-        return Err(Error::InvalidPEFile);
-    }
     if u32_at(&image[row..], 0) < bun_address {
         return Ok(());
     }

@@ -221,6 +221,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_SOCKET_DGRAM_IS_CONNECTED", Error],
   ["ERR_SOCKET_DGRAM_NOT_CONNECTED", Error],
   ["ERR_SOCKET_DGRAM_NOT_RUNNING", Error],
+  ["ERR_SOURCE_PHASE_NOT_DEFINED", SyntaxError],
   ["ERR_STREAM_ALREADY_FINISHED", Error],
   ["ERR_STREAM_CANNOT_PIPE", Error],
   ["ERR_STREAM_DESTROYED", Error],
@@ -374,5 +375,6 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
   ["ERR_ZIP_INVALID_PASSWORD", Error],
   ["ERR_ZIP_MISSING_PASSWORD", Error],
+  ["ERR_REQUIRE_ASYNC_MODULE", TypeError],
 ];
 export default errors;

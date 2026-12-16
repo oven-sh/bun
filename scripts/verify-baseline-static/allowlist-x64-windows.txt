@@ -1452,6 +1452,14 @@ JSC::AOT::findStringWithAVX2  [AVX, AVX2]
 
 
 # ----------------------------------------------------------------------------
+# The ahead-of-time compiler's search of a UTF-16 string for another. Gate:
+# findInWideString() asks CPUFeatureSet::host() for AVX2 (CPUID and XGETBV).
+# (2 instances)
+# ----------------------------------------------------------------------------
+JSC::AOT::findInWideStringWithAVX2<generic-args>  [AVX, AVX2]
+
+
+# ----------------------------------------------------------------------------
 # Bun's Highway kernels for the scanner of `bun check`, `bun lint` and `bun fmt`. Gate: hwy::SupportedTargets via CPUID.
 # (24 symbols)
 # ----------------------------------------------------------------------------

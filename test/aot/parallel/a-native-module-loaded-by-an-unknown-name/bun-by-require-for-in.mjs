@@ -1,0 +1,10 @@
+const name = globalThis.otherName ?? "bu" + "n".slice(0);
+const module = require(name);
+let read = 0;
+for (const key in module) {
+  try {
+    void module[key];
+  } catch {}
+  read++;
+}
+console.log(read > 0);

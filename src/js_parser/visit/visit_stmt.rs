@@ -1,4 +1,5 @@
 #![warn(unused_must_use)]
+use super::mangle_stmts::CaseLiveness;
 use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
@@ -60,6 +61,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let data_copy = stmt.data;
         match data_copy {
             StmtData::SDirective(_) | StmtData::SComment(_) | StmtData::SEmpty(_) => {
+                if matches!(stmt.data, StmtData::SDirective(_)) {
+                    p.check_for_legacy_octal_escape(stmt.loc);
+                }
                 p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 stmts.push(*stmt);
             }
@@ -436,20 +440,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match &mut data.value {
             js_ast::StmtOrExpr::Expr(expr) => {
-                let was_anonymous_named_expr = expr.is_anonymous_named();
-                // Propagate `"default"` as the class name for anonymous decorated
-                // class expressions so standard-decorator lowering sees it.
-                let prev_decorator_class_name = p.decorator_class_name;
-                if was_anonymous_named_expr
-                    && matches!(expr.data, js_ast::ExprData::EClass(_))
-                    && expr
-                        .data
-                        .e_class()
-                        .expect("infallible: variant checked")
-                        .should_lower_standard_decorators
-                {
-                    p.decorator_class_name = Some(js_ast::ClauseItem::DEFAULT_ALIAS);
-                }
+                p.propagate_name(expr, |_| Some(js_ast::ClauseItem::DEFAULT_ALIAS));
                 // `--minify-syntax` drops an unused name. The value would then be named after the generated binding.
                 let expr_name = match expr.data {
                     js_ast::ExprData::EFunction(func) => func.func.name,
@@ -457,7 +448,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => None,
                 }
                 .filter(|_| !p.options.features.minify_identifiers);
+                let written = *expr;
                 p.visit_expr(expr);
+                p.keep_unnamed(written, expr);
                 match expr.data {
                     js_ast::ExprData::EFunction(mut func) if func.func.name.is_none() => {
                         func.func.name = expr_name;
@@ -467,7 +460,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     _ => {}
                 }
-                p.decorator_class_name = prev_decorator_class_name;
 
                 if p.is_control_flow_dead {
                     restore_dead!();
@@ -475,13 +467,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     record_on_exit!();
                     return;
                 }
-
-                // Optionally preserve the name
-                *expr = p.maybe_keep_expr_symbol_name(
-                    *expr,
-                    js_ast::ClauseItem::DEFAULT_ALIAS,
-                    was_anonymous_named_expr,
-                );
 
                 // Discard type-only export default statements
                 if TYPESCRIPT {
@@ -512,6 +497,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && match expr.data {
                         js_ast::ExprData::EArrow(_) => true,
                         js_ast::ExprData::ECall(_) => p.makes_react_component(*expr),
+                        js_ast::ExprData::EBinary(binary) => {
+                            binary.op == js_ast::op::Code::BinComma
+                                && matches!(binary.right.data, js_ast::ExprData::EArrow(_))
+                        }
                         _ => false,
                     };
                 if should_emit_temp_var {
@@ -550,45 +539,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     *expr = p.wrap_value_for_server_component_reference(*expr, b"default");
                 }
 
-                // If there are lowered "using" declarations, change this into a "var"
-                if p.is_in_module_scope() && p.will_wrap_module_in_try_catch_for_using {
-                    stmts.reserve(2);
-
-                    let mut decls = G::DeclList::init_capacity(1);
-                    VecExt::append(
-                        &mut decls,
-                        G::Decl {
-                            binding: p.b(
-                                B::Identifier {
-                                    r#ref: data.default_name.ref_,
-                                },
-                                data.default_name.loc,
-                            ),
-                            value: Some(*expr),
-                        },
-                    );
-                    stmts.push(p.s(
-                        S::Local {
-                            decls,
-                            ..Default::default()
-                        },
-                        stmt.loc,
-                    ));
-                    let items = core::slice::from_mut(p.arena.alloc(js_ast::ClauseItem {
-                        alias: js_ast::StoreStr::new(b"default"),
-                        alias_loc: data.default_name.loc,
-                        name: data.default_name,
-                        ..Default::default()
-                    }));
-                    stmts.push(p.s(
-                        S::ExportClause {
-                            items: bun_ast::StoreSlice::new_mut(items),
-                            is_single_line: false,
-                        },
-                        stmt.loc,
-                    ));
-                }
-
                 if let Some(entry) = replacement {
                     if let ReplaceableExport::Replace(replace_expr) = *entry {
                         *expr = replace_expr;
@@ -618,7 +568,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let name: &'a [u8] = if let Some(func_loc) = func.func.name {
                             p.load_name_from_ref(func_loc.ref_)
                         } else {
-                            func.func.name = Some(data.default_name);
+                            if p.will_use_renamer()
+                                || p.options.repl_mode
+                                || p.options.features.hot_module_reloading
+                                || p.options.features.react_fast_refresh
+                                || p.options.features.server_components.wraps_exports()
+                                || p.react_compiler.is_some()
+                                || p.will_wrap_module_in_try_catch_for_using
+                            {
+                                func.func.name = Some(data.default_name);
+                            }
                             js_ast::ClauseItem::DEFAULT_ALIAS
                         };
 
@@ -796,11 +755,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     StmtData::SClass(mut class_ref) => {
                         let class: &mut S::Class = &mut *class_ref;
-                        let _ = p.visit_class(
+                        let default_name = data.default_name.ref_;
+                        let mut lowering = p.visit_class(
                             s2_loc,
                             &mut class.class,
-                            data.default_name.ref_,
+                            default_name,
                             Form::Declaration,
+                            None,
                         );
 
                         if p.is_control_flow_dead {
@@ -826,58 +787,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
 
-                        if !data.default_name.ref_.is_symbol() {
-                            data.default_name = p.create_default_name(stmt.loc);
-                        }
-
-                        // We only inject a name into classes when decorator lowering
-                        // needs one: legacy TS decorators (`has_decorators`) or
-                        // standard decorator lowering, which also covers classes with
-                        // only auto-accessor fields and no decorators.
-                        if class.class.has_decorators
-                            || class.class.should_lower_standard_decorators
-                        {
-                            if class.class.class_name.is_none()
-                                || class.class.class_name.unwrap().ref_.is_empty()
-                            {
-                                class.class.class_name = Some(data.default_name);
-                            }
-                        }
-
-                        // Lower the class (handles both TS legacy and standard decorators).
-                        // Standard decorator lowering may produce prefix statements
-                        // (variable declarations) before the class statement.
-                        let class_stmts = p.lower_class(js_ast::StmtOrExpr::Stmt(s2_copy));
-
-                        // Find the s_class statement in the returned list
-                        let mut class_stmt_idx: usize = 0;
-                        for (idx, cs) in class_stmts.iter().enumerate() {
-                            if matches!(cs.data, StmtData::SClass(_)) {
-                                class_stmt_idx = idx;
-                                break;
-                            }
-                        }
-
-                        // Emit any prefix statements before the export default
-                        stmts.extend_from_slice(&class_stmts[0..class_stmt_idx]);
-
-                        data.value = js_ast::StmtOrExpr::Stmt(class_stmts[class_stmt_idx]);
-                        stmts.push(*stmt);
-
-                        // Emit any suffix statements after the export default
-                        if class_stmt_idx + 1 < class_stmts.len() {
-                            stmts.extend_from_slice(&class_stmts[class_stmt_idx + 1..]);
-                        }
-
+                        data.value = js_ast::StmtOrExpr::Stmt(s2_copy);
                         if p.options.features.server_components.wraps_exports() {
-                            // `data.value` is mutated *after* pushing `stmt`; the pushed
-                            // stmt still observes the write because `data` is an arena
-                            // backref shared with the pushed copy.
-                            let class_expr =
-                                p.new_expr(core::mem::take(&mut class.class), stmt.loc);
+                            let value = match class.class.class_name {
+                                // The code after the class refers to it by name.
+                                Some(name) => {
+                                    match lowering.take() {
+                                        Some(lowering) => lowering.finish_stmt(p, s2_copy, stmts),
+                                        None => stmts.push(s2_copy),
+                                    }
+                                    p.record_declared_symbol(name.ref_);
+                                    p.record_usage(name.ref_);
+                                    data.default_name = p.create_default_name(stmt.loc);
+                                    Expr::init_identifier(name.ref_, name.loc)
+                                }
+                                None => p.new_expr(core::mem::take(&mut class.class), stmt.loc),
+                            };
                             data.value = js_ast::StmtOrExpr::Expr(
-                                p.wrap_value_for_server_component_reference(class_expr, b"default"),
+                                p.wrap_value_for_server_component_reference(value, b"default"),
                             );
+                        }
+                        match lowering {
+                            Some(lowering) => lowering.finish_stmt(p, *stmt, stmts),
+                            None => stmts.push(*stmt),
                         }
 
                         restore_dead!();
@@ -989,6 +921,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     stmt.loc,
                 ));
             } else {
+                if p.inlines_after_linking() {
+                    p.mark_empty_or_identity_function(&data.func);
+                }
                 stmts.push(*stmt);
             }
         } else if mark_as_dead {
@@ -1053,7 +988,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.in_deleted_export = true;
         }
 
-        let _ = p.visit_class(stmt.loc, &mut data.class, Ref::NONE, Form::Declaration);
+        let lowering = p.visit_class(
+            stmt.loc,
+            &mut data.class,
+            Ref::NONE,
+            Form::Declaration,
+            None,
+        );
         p.in_deleted_export = original_in_deleted;
 
         // Remove the export flag inside a namespace
@@ -1062,12 +1003,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             data.is_export = false;
         }
 
-        // Lower class field syntax for browsers that don't support it
-        let lowered = p.lower_class(js_ast::StmtOrExpr::Stmt(*stmt));
-
         if !mark_as_dead || was_export_inside_namespace {
-            // Lower class field syntax for browsers that don't support it
-            stmts.extend_from_slice(lowered);
+            match lowering {
+                Some(lowering) => lowering.finish_stmt(p, *stmt, stmts),
+                None => stmts.push(*stmt),
+            }
         } else {
             let ref_ = data
                 .class
@@ -1115,6 +1055,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    #[inline]
+    pub(crate) fn visit_await_of_using(&mut self, local: &mut S::Local, loc: bun_ast::Loc) {
+        if local.kind == S::Kind::KAwaitUsing
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && !self.keep_top_level_await(loc)
+        {
+            local.kind = S::Kind::KUsing;
+        }
+    }
+
     fn s_local(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -1122,8 +1072,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         data: &mut S::Local,
         was_after_after_const_local_prefix: bool,
     ) {
-        // TODO: Silently remove unsupported top-level "await" in dead code branches
-        // (this was from 'await using' syntax)
+        p.visit_await_of_using(data, stmt.loc);
 
         // Local statements do not end the const local prefix
         p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
@@ -1173,6 +1122,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             return;
+        }
+
+        // "let a = undefined;" => "let a;"
+        if p.should_mangle() && data.kind == S::Kind::KLet {
+            for decl in data.decls.slice_mut() {
+                if matches!(decl.binding.data, js_ast::binding::Data::BIdentifier(_)) {
+                    decl.value
+                        .take_if(|value| matches!(value.data, js_ast::ExprData::EUndefined(_)));
+                }
+            }
         }
 
         // Optimization: Avoid unnecessary "using" machinery by changing ones
@@ -1300,10 +1259,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Label, stmt.loc);
         let name = p.load_name_from_ref(data.name.ref_);
         if js_lexer::is_strict_mode_reserved_word(name) {
-            p.mark_feature_under_kept_directive(
+            p.mark_feature_if_still_strict(
                 StrictModeFeature::ReservedWord,
                 js_lexer::range_of_identifier(p.source, data.name.loc),
                 name,
+            );
+        }
+        if p.open_scopes()
+            .take_while(|scope| !scope.kind_stops_hoisting())
+            .any(|scope| {
+                scope.label_ref.is_valid() && p.load_name_from_ref(scope.label_ref) == name
+            })
+        {
+            p.log().add_range_error_fmt(
+                Some(p.source),
+                js_lexer::range_of_identifier(p.source, data.name.loc),
+                format_args!("Duplicate label \"{}\"", bstr::BStr::new(name)),
             );
         }
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Label, name);
@@ -1325,8 +1296,45 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => {}
         }
 
+        // If we're dropping this statement, consider control flow to be dead
+        let should_drop_label = p.define.drop_labels.iter().any(|label| **label == *name);
+        let old_is_control_flow_dead = p.is_control_flow_dead;
+        p.is_control_flow_dead |= should_drop_label;
+
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
         p.pop_scope();
+
+        if should_drop_label {
+            p.is_control_flow_dead = old_is_control_flow_dead;
+            // Unlike in esbuild, a "var" inside stays declared
+            if SideEffects::should_keep_stmt_in_dead_control_flow(data.stmt, p.arena) {
+                let test = p.new_expr(E::Boolean { value: false }, stmt.loc);
+                stmts.push(p.s(
+                    S::If {
+                        test,
+                        yes: *stmt,
+                        no: None,
+                        else_loc: bun_ast::Loc::EMPTY,
+                    },
+                    stmt.loc,
+                ));
+            }
+            return;
+        }
+
+        if p.should_mangle() {
+            // "x: break x" => ""
+            if let StmtData::SBreak(child) = data.stmt.data
+                && child.label.is_some_and(|label| label.ref_ == ref_)
+            {
+                return;
+            }
+
+            if p.symbols[ref_.inner_index() as usize].use_count_estimate == 0 {
+                p.append_if_or_label_body_preserving_scope(stmts, data.stmt);
+                return;
+            }
+        }
 
         stmts.push(*stmt);
     }
@@ -1346,7 +1354,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let this_expr_count_before = p.this_expr_count;
+        let is_super_call = (data.value.data.e_call())
+            .is_some_and(|call| matches!(call.target.data, js_ast::ExprData::ESuper(_)));
         p.visit_expr(&mut data.value);
+        if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
+            p.fn_only_data_visit.is_this_possibly_uninitialized = false;
+        }
 
         // `import(x);` / `await import(x);` / `[await] import(x).catch(..);` /
         // `require(x);` / `await require(x);` as a statement: the namespace is
@@ -1452,8 +1465,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         is_top_level: true,
                                     })
                                     .expect("oom");
-                                p.esm_export_keyword.loc = stmt.loc;
-                                p.esm_export_keyword.len = 5;
                                 p.had_commonjs_named_exports_this_visit = true;
                                 let clause_items =
                                     core::slice::from_mut(p.arena.alloc(js_ast::ClauseItem {
@@ -1532,10 +1543,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     where_,
                     b"Top-level return cannot be used inside an ECMAScript module",
                 );
+            } else if !p.is_control_flow_dead {
+                p.has_top_level_return = true;
             }
         }
 
         if let Some(val) = data.value.as_mut() {
+            p.fn_or_arrow_data_visit.has_return = true;
             val.any_in_tail_position(&mut |last| {
                 if let js_ast::ExprData::ENew(mut new) = last.data {
                     new.is_in_tail_position = true;
@@ -1544,12 +1558,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             });
             p.visit_expr(val);
 
-            // "return undefined;" can safely just always be "return;"
-            if let Some(v) = data.value {
-                if matches!(v.data, js_ast::ExprData::EUndefined(_)) {
-                    // Returning undefined is implicit
-                    data.value = None;
-                }
+            // Returning undefined is implicit, except that an async generator awaits it
+            if matches!(val.data, js_ast::ExprData::EUndefined(_))
+                && !p.fn_or_arrow_data_visit.is_async_generator
+            {
+                data.value = None;
             }
         }
 
@@ -1607,7 +1620,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_with(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::With) {
-        p.mark_feature_under_kept_directive(
+        p.mark_feature_if_still_strict(
             StrictModeFeature::WithStatement,
             bun_ast::Range {
                 loc: stmt.loc,
@@ -1634,31 +1647,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_while(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::While) {
-        p.visit_expr(&mut data.test);
+        p.visit_loop_head(|p| p.visit_expr(&mut data.test));
         data.body = p.visit_loop_body(data.body);
 
         data.test = SideEffects::simplify_boolean(p, data.test);
-        if let Some(result) = SideEffects::to_boolean(p, &data.test.data) {
-            if result.side_effects == SideEffects::NoSideEffects {
-                data.test = p.new_expr(
-                    E::Boolean {
-                        value: result.value,
-                    },
-                    data.test.loc,
-                );
-                // TypeScript does not treat `while (!0)` as an infinite loop.
-                let features = &p.options.features;
-                if result.value && features.minify_syntax && features.is_library {
-                    let infinite_loop = S::For {
-                        init: None,
-                        test: None,
-                        update: None,
-                        body: data.body,
-                    };
-                    stmts.push(p.s(infinite_loop, stmt.loc));
-                    return;
-                }
+        let constant = SideEffects::to_boolean(p, &data.test.data)
+            .and_then(|known| known.without_side_effects());
+        if let Some(value) = constant {
+            data.test = p.new_expr(E::Boolean { value }, data.test.loc);
+        }
+
+        // "while (a) {}" => "for (;a;) {}"
+        // TypeScript does not treat `while (!0)` as an infinite loop.
+        let features = &p.options.features;
+        if p.should_mangle()
+            || (constant == Some(true) && features.minify_syntax && features.is_library)
+        {
+            let mut for_loop = S::For {
+                init: None,
+                test: (constant != Some(true)).then_some(data.test),
+                update: None,
+                body: data.body,
+            };
+            if p.should_mangle() {
+                p.mangle_for(&mut for_loop);
             }
+            stmts.push(p.s(for_loop, stmt.loc));
+            return;
         }
 
         stmts.push(*stmt);
@@ -1666,13 +1681,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     fn s_do_while(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::DoWhile) {
         data.body = p.visit_loop_body(data.body);
-        p.visit_expr(&mut data.test);
+        p.visit_loop_head(|p| p.visit_expr(&mut data.test));
 
         data.test = SideEffects::simplify_boolean(p, data.test);
         stmts.push(*stmt);
     }
 
     fn s_if(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::If) {
+        let negated = |expr| js_ast::simplify::operand_of(expr, js_ast::OpCode::UnNot);
+        let written = negated(data.test).and_then(negated).unwrap_or(data.test);
+
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut data.test);
@@ -1681,6 +1699,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.minify_syntax {
             data.test = SideEffects::simplify_boolean(p, data.test);
+        }
+        if p.should_mangle() {
+            p.save_original_branch(stmt.loc, written, data.test, data.yes.loc);
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
@@ -1725,86 +1746,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        if p.should_mangle() {
+            p.mangle_if(stmts, stmt.loc, data.test, data.yes, data.no);
+            return;
+        }
+
         if p.should_remove_dead_statements() {
-            if let Some(effects) = effects {
-                if effects.value {
-                    if data.no.is_none()
-                        || !SideEffects::should_keep_stmt_in_dead_control_flow(
-                            data.no.unwrap(),
-                            p.arena,
-                        )
-                    {
-                        if effects.side_effects == SideEffects::CouldHaveSideEffects {
-                            // Keep the condition if it could have side effects (but is still known to be truthy)
-                            if let Some(test) = SideEffects::simplify_unused_expr(p, data.test) {
-                                stmts.push(p.s(
-                                    S::SExpr {
-                                        value: test,
-                                        ..Default::default()
-                                    },
-                                    test.loc,
-                                ));
-                            }
-                        }
-
-                        return p.append_if_body_preserving_scope(stmts, data.yes);
-                    } else {
-                        // We have to keep the "no" branch
-                    }
-                } else {
-                    // The test is falsy
-                    if !SideEffects::should_keep_stmt_in_dead_control_flow(data.yes, p.arena) {
-                        if effects.side_effects == SideEffects::CouldHaveSideEffects {
-                            // Keep the condition if it could have side effects (but is still known to be truthy)
-                            if let Some(test) = SideEffects::simplify_unused_expr(p, data.test) {
-                                stmts.push(p.s(
-                                    S::SExpr {
-                                        value: test,
-                                        ..Default::default()
-                                    },
-                                    test.loc,
-                                ));
-                            }
-                        }
-
-                        if data.no.is_none() {
-                            return;
-                        }
-
-                        return p.append_if_body_preserving_scope(stmts, data.no.unwrap());
-                    }
-                }
+            if effects.is_some() && p.append_taken_branch(stmts, data.test, data.yes, data.no) {
+                return;
             }
 
-            // TODO: more if statement syntax minification
-            let can_remove_test = p.expr_can_be_removed_if_unused(&data.test);
-            match data.yes.data {
-                StmtData::SExpr(yes_expr) => {
-                    if yes_expr.value.is_missing() {
-                        if let Some(no) = data.no {
-                            if no.is_missing_expr() && can_remove_test {
-                                return;
-                            }
-                        } else if can_remove_test {
-                            return;
-                        }
-                    }
-                }
-                StmtData::SEmpty(_) => {
-                    if let Some(no) = data.no {
-                        if no.is_missing_expr() && can_remove_test {
-                            return;
-                        }
-                    } else if can_remove_test {
-                        return;
-                    }
-                }
-                StmtData::SBlock(yes) if yes.stmts.is_empty() => {
-                    if data.no.is_none() && can_remove_test {
-                        return;
-                    }
-                }
-                _ => {}
+            let is_empty = match data.yes.data {
+                StmtData::SEmpty(_) => true,
+                StmtData::SBlock(yes) => yes.stmts.is_empty(),
+                _ => false,
+            };
+            if is_empty && data.no.is_none() && p.expr_can_be_removed_if_unused(&data.test) {
+                return;
             }
         }
 
@@ -1820,22 +1778,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
 
         if let Some(initst) = data.init {
-            data.init = Some(p.visit_for_loop_init(initst, false));
+            p.visit_loop_head(|p| data.init = Some(p.visit_for_loop_init(initst, false)));
         }
 
         if let Some(mut test) = data.test {
-            p.visit_expr(&mut test);
+            p.visit_loop_head(|p| p.visit_expr(&mut test));
             data.test = Some(SideEffects::simplify_boolean(p, test));
 
             if let Some(result) = SideEffects::to_boolean(p, &data.test.unwrap().data) {
-                if result.value && result.side_effects == SideEffects::NoSideEffects {
+                if result.value && !result.could_have_side_effects {
                     data.test = None;
                 }
             }
         }
 
         if let Some(update) = data.update.as_mut() {
-            p.visit_expr(update);
+            p.visit_loop_head(|p| p.visit_expr(update));
         }
 
         data.body = p.visit_loop_body(data.body);
@@ -1849,8 +1807,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local.decls.slice(),
                         RelocateVarsMode::Normal,
                     );
-                    if let Some(relocated) = relocate.stmt {
-                        data.init = Some(relocated);
+                    if relocate.ok && (p.options.bundle || relocate.stmt.is_some()) {
+                        data.init = relocate.stmt;
                     }
                 }
             }
@@ -1858,14 +1816,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         p.pop_scope();
 
+        if p.should_mangle() {
+            p.mangle_for(data);
+        }
+
         stmts.push(*stmt);
     }
 
     fn s_for_in(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::ForIn) {
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
-            let _ = p.visit_for_loop_init(data.init, true);
-            p.visit_expr(&mut data.value);
+            p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
+            p.visit_loop_head(|p| p.visit_expr(&mut data.value));
             data.body = p.visit_loop_body(data.body);
 
             // Check for a variable initializer
@@ -1903,9 +1865,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_for_of(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::ForOf) {
+        if data.is_await && p.fn_or_arrow_data_visit.is_outside_fn_or_arrow {
+            data.is_await = p.keep_top_level_await(stmt.loc);
+        }
+
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
-        let _ = p.visit_for_loop_init(data.init, true);
-        p.visit_expr(&mut data.value);
+        p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
+        p.visit_loop_head(|p| p.visit_expr(&mut data.value));
         data.body = p.visit_loop_body(data.body);
 
         if let StmtData::SLocal(_) = data.init.data {
@@ -1972,11 +1938,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let mut ctx = crate::p::LowerUsingDeclarationsContext::init(p);
                     let stmts_slice = statements.into_bump_slice_mut();
                     ctx.scan_stmts(p, stmts_slice);
-                    let visited_stmts = ctx.finalize(
-                        p,
-                        stmts_slice,
-                        p.will_wrap_module_in_try_catch_for_using && p.is_in_module_scope(),
-                    );
+                    let visited_stmts = ctx.finalize(p, stmts_slice, false);
                     if let StmtData::SBlock(mut b) = data.body.data {
                         b.stmts = list_to_stmts(visited_stmts);
                     } else {
@@ -1998,7 +1960,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.push(*stmt);
     }
 
+    fn enter_dead_clause(&mut self) {
+        self.is_in_dead_clause |= !self.is_control_flow_dead;
+        self.is_control_flow_dead = true;
+    }
+
     fn s_try(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Try) {
+        let old_has_return = core::mem::take(&mut p.fn_or_arrow_data_visit.has_return);
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
         {
             let mut _stmts = stmts_to_list(p.arena, data.body);
@@ -2010,6 +1978,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.pop_scope();
 
         if let Some(catch) = &mut data.catch {
+            let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
+            if data.body.is_empty() && p.should_find_dead_clauses() {
+                p.enter_dead_clause();
+            }
+
             p.push_scope_for_visit_pass(js_ast::scope::Kind::CatchBinding, catch.loc);
             {
                 if let Some(catch_binding) = catch.binding {
@@ -2023,7 +1996,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.pop_scope();
                 catch.body = list_to_stmts(_stmts);
             }
+
+            // "try { x() } catch (y) {}" => "try { x() } catch {}"
+            if p.should_mangle()
+                && !p.current_scope.contains_direct_eval
+                && let Some(js_ast::binding::Data::BIdentifier(id)) =
+                    catch.binding.map(|binding| binding.data)
+            {
+                // In "catch (y) { var y = 1 }" the two are linked, and the binding takes the assignment
+                let symbol = &p.symbols[id.r#ref.inner_index() as usize];
+                if symbol.use_count_estimate == 0 && !symbol.has_link() {
+                    catch.binding = None;
+                }
+            }
+
             p.pop_scope();
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         }
 
         if let Some(finally) = &mut data.finally {
@@ -2036,29 +2024,101 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_scope();
         }
 
-        stmts.push(*stmt);
+        let has_return = p.fn_or_arrow_data_visit.has_return;
+        p.fn_or_arrow_data_visit.has_return |= old_has_return;
+        if !(p.should_mangle()
+            && p.should_find_dead_clauses()
+            && p.mangle_try(stmts, data, has_return))
+        {
+            stmts.push(*stmt);
+        }
+    }
+
+    #[inline(never)]
+    fn take_const_values(&mut self, stmts: &[Stmt], taken: &mut Vec<(Ref, Expr)>) {
+        for stmt in stmts {
+            if let StmtData::SLocal(local) = stmt.data {
+                for decl in local.decls.iter() {
+                    if let B::B::BIdentifier(id) = decl.binding.data
+                        && self.symbols[id.r#ref.inner_index() as usize].kind
+                            == js_ast::symbol::Kind::Constant
+                    {
+                        taken.extend(self.const_values.fetch_swap_remove(&id.r#ref));
+                    }
+                }
+            }
+        }
     }
 
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
+        let written = data.test;
         p.visit_expr(&mut data.test);
+        if p.should_mangle() {
+            p.save_original_branch(stmt.loc, written, data.test, data.body_loc);
+        }
+        let first_stmt = stmts.len();
+        let functions_around = core::mem::take(&mut p.functions_kept_in_switch);
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
             let old_is_inside_switch = p.fn_or_arrow_data_visit.is_inside_switch;
             p.fn_or_arrow_data_visit.is_inside_switch = true;
+
+            // Which cases are dead depends on all of the values, so those come first
+            let mut liveness = Vec::new();
+            if data.test.unwrap_inlined().is_primitive_literal() && p.should_find_dead_clauses() {
+                for value in data
+                    .cases
+                    .slice_mut()
+                    .iter_mut()
+                    .filter_map(|case| case.value.as_mut())
+                {
+                    p.visit_expr(value);
+                }
+                p.current_scope.next_child = 0;
+                liveness = p.analyze_switch_cases_for_liveness(data);
+            }
+
+            let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
+            let mut constants = Vec::new();
             let cases = data.cases.slice_mut();
             for i in 0..cases.len() {
-                if let Some(val) = cases[i].value.as_mut() {
+                if let Some(&liveness) = liveness.get(i) {
+                    if liveness == CaseLiveness::Dead {
+                        p.enter_dead_clause();
+                    }
+                } else if let Some(val) = cases[i].value.as_mut() {
                     p.visit_expr(val);
                     // TODO: error messages
                     // Check("case", *c.Value, c.Value.Loc)
                     //                 p.warnAboutTypeofAndString(s.Test, *c.Value)
                 }
+                let is_in_prefix = !p.current_scope.is_after_const_local_prefix;
                 let mut _stmts = stmts_to_list(p.arena, cases[i].body);
                 p.visit_stmts(&mut _stmts, StmtsKind::SwitchStmt);
                 cases[i].body = list_to_stmts(_stmts);
+                (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
+
+                // A later case can run without the declarations of this one.
+                if is_in_prefix && p.const_values.count() > 0 {
+                    p.take_const_values(&cases[i].body, &mut constants);
+                }
+            }
+            // For `remove_inlined_constants`
+            for (ref_, value) in constants {
+                p.const_values.put(ref_, value);
             }
             p.fn_or_arrow_data_visit.is_inside_switch = old_is_inside_switch;
+            p.hoist_functions_in_cases(cases);
+
+            if p.options.features.minify_syntax && p.options.features.dead_code_elimination {
+                for case in cases.iter_mut() {
+                    if p.may_mangle_stmts(&case.body) {
+                        let body = p.mangle_stmts(case.body.slice_mut(), StmtsKind::SwitchStmt);
+                        case.body = list_to_stmts(body);
+                    }
+                }
+            }
 
             for i in 0..cases.len() {
                 if p.should_lower_using_declarations(cases[i].body.slice()) {
@@ -2079,8 +2139,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         // TODO: duplicate case checker
 
-        if !lowered_using {
+        let functions = core::mem::replace(&mut p.functions_kept_in_switch, functions_around);
+        let may_replace = p.should_mangle() && functions.is_empty();
+        if !lowered_using && !(may_replace && p.minify_switch_stmt(stmts, stmt.loc, data)) {
             stmts.push(*stmt);
+        }
+        if !functions.is_empty() {
+            let inner = p.arena.alloc_slice_copy(&stmts[first_stmt..]);
+            stmts.truncate(first_stmt);
+            stmts.push(p.keep_functions_in_switch(data, inner, &functions, stmt.loc));
         }
     }
 

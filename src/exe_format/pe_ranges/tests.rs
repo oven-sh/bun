@@ -2,7 +2,6 @@ use super::*;
 use crate::cut_model::{Contents, RemovableBytes};
 use crate::elf_program_headers::tests::toy_byte;
 use crate::image::ImageEditor;
-use crate::pe_unwind::remove_row_of_payload;
 
 const PE_HEADER_OFFSET: usize = size_of::<pe::DOSHeader>();
 const OPTIONAL_HEADER_OFFSET: usize = PE_HEADER_OFFSET + size_of::<PEHeader>();
@@ -1760,7 +1759,7 @@ fn template_is_cut_without_its_row() {
     let payload = [7u8; 4001];
     let as_template = |bytes: &[u8]| {
         let mut template = with_code(bytes, &[1; 100], Some(16..64));
-        remove_row_of_payload(&mut template).unwrap();
+        pe::remove_payload(&mut template).unwrap();
         assert!(exception_directory(&template) == exception_directory(bytes));
         assert_eq!(hole_addresses(&template), hole_addresses(bytes));
         template
@@ -1787,16 +1786,14 @@ fn template_is_cut_without_its_row() {
     as_template(&next_is_cut);
 
     let mut without_payload = toy_with_rows(3);
-    remove_row_of_payload(&mut without_payload).unwrap();
+    pe::remove_payload(&mut without_payload).unwrap();
     assert!(without_payload == toy_with_rows(3));
-
-    assert_eq!(remove_row_of_payload(&mut [0; 64]), Ok(()));
 
     let mut truncated = with_code(&toy_with_rows(3), &[1; 100], Some(16..64));
     let rows = mapped_file_range(&truncated, exception_directory(&truncated)).unwrap();
     truncated.truncate(rows.end - 1);
-    let result = remove_row_of_payload(&mut truncated);
-    assert_eq!(result, Err(pe::Error::InvalidPEFile));
+    let result = pe::remove_payload(&mut truncated);
+    assert_eq!(result, Err(pe::Error::SectionExists));
 }
 
 #[test]
@@ -1931,4 +1928,29 @@ fn code_in_a_section_of_its_own_has_a_row() {
     );
     let record = read_addresses(&written, widen_address_range(record_address, 8)).unwrap();
     assert_eq!(record, crate::pe_unwind::RECORD);
+}
+
+#[test]
+fn template_with_a_row_is_cut_again_as_the_whole_file_is_cut() {
+    let functions = toy_functions();
+    let whole = toy_with_functions(Architecture::X86_64, &functions);
+    let payload = create_program(3);
+    let cut_to = |bytes: &[u8], count: usize| {
+        let mut bytes = bytes.to_vec();
+        pe::remove_payload(&mut bytes).unwrap();
+        fill_holes(&mut bytes, &[]).unwrap();
+        let fills = [fill(cut(functions[count].start, RDATA_ADDRESS))];
+        remove_ranges(&mut bytes, &[], &fills).unwrap();
+        with_code(&bytes, &payload, Some(pages_of_payload(1, 2)))
+    };
+    // With 1365 rows the row has a page of the hole. With 1706 the hole has none to give, and the table is copied.
+    for of_template in [1500, 1365, 1706] {
+        let template = cut_to(&whole, of_template);
+        let is_copied = exception_directory(&template).start != exception_directory(&whole).start;
+        assert_eq!(is_copied, of_template == 1706);
+        // A row begins a page behind 341, 682 and 1024 others.
+        for count in [340, 341, 342, 682, 700, 1023, 1024, 1025] {
+            assert!(cut_to(&template, count) == cut_to(&whole, count), "{count}");
+        }
+    }
 }

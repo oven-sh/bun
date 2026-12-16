@@ -212,6 +212,7 @@ impl Build<'_> {
                         let start = StartOfRun {
                             keeps_code_without_names: loaded.keeps_library_code_without_names,
                             stays_in_compiled_files: self.stays_in_compiled_files,
+                            may_ask_module_loader: loaded.may_ask_module_loader,
                         };
                         let used_at_start =
                             builtins_used_at_start(self.options.aot, start).into_iter();
@@ -295,7 +296,7 @@ impl Build<'_> {
                                 &loaded, &bound, &program, &modules, runs_tests,
                             );
                             let embedded = self.provider.list_files_embedded_implicitly();
-                            listed.add_embedded_files(&embedded, &self.options.load.project_root);
+                            listed.add_embedded_files(embedded, &self.options.load.project_root);
                             listed
                         });
                         steps.end("link stage: list of modules");

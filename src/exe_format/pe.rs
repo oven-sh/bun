@@ -735,6 +735,15 @@ impl PEFile {
     }
 }
 
+/// For a template that is cut before it gets another payload: the cut has to see the table of functions as it is without one.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
+}
+
 // External C interface declarations - these are implemented in C++ bindings
 // (src/jsc/bindings/c-bindings.cpp). The C++ code uses Windows PE APIs to
 // directly access the .bun section from the current process memory without

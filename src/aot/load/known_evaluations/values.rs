@@ -83,6 +83,7 @@ impl Global {
             (Global::Date, b"prototype") => Some(Global::DatePrototype),
             (Global::Number, b"prototype") => Some(Global::NumberPrototype),
             (Global::String, b"prototype") => Some(Global::StringPrototype),
+            (Global::ImportMeta, b"require") => Some(Global::Require),
             (Global::Require, b"resolve") => Some(Global::RequireResolve),
             (Global::FileSystem, b"default") => Some(Global::FileSystem),
             (Global::FileSystem, b"readFileSync") => Some(Global::ReadFileSync),

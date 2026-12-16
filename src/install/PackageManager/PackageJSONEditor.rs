@@ -9,7 +9,7 @@ use bun_semver as semver;
 use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
-use bun_install::{Dependency, INVALID_PACKAGE_ID, Lockfile, resolution};
+use bun_install::{Dependency, Lockfile, resolution};
 use bun_install_types::{DependencyGroup, PackageNameHash};
 
 use super::add_remove_with_filter::workspace_package_json_path;
@@ -312,7 +312,7 @@ pub(crate) fn edit_update_no_args(
 
 /// `bun update <name>`: entries declared as `<key>: npm:<name>@…` move like every entry of a bare update does.
 #[must_use]
-fn edit_update_aliases_of_requests(
+pub(super) fn edit_update_aliases_of_requests(
     manager: &mut PackageManager,
     updates: &[UpdateRequest],
     current_package_json: &mut Expr,
@@ -404,7 +404,7 @@ pub(crate) fn edit_update_entries(
         }
 
         let string_buf = lockfile.buffers.string_bytes.as_slice();
-        let workspace = lockfile.get_workspace_package_id(workspace_name_hash) as usize;
+        let workspace = lockfile.get_workspace_package_id(workspace_name_hash);
         let packages = &lockfile.packages;
         let resolutions = packages.items_resolution();
         let workspace_deps: &[Dependency] =
@@ -435,8 +435,7 @@ pub(crate) fn edit_update_entries(
             entry.written_back = true;
             let Some((workspace_dep, resolution)) = (workspace_deps.iter())
                 .zip(workspace_resolution_ids)
-                .filter(|&(_, &package_id)| package_id != INVALID_PACKAGE_ID)
-                .map(|(row, &package_id)| (row, &resolutions[package_id as usize]))
+                .filter_map(|(row, package_id)| Some((row, &resolutions[package_id.get()?])))
                 .find(|(workspace_dep, resolution)| {
                     resolution.tag == resolution::Tag::Npm
                         && strings::eql_long(workspace_dep.name.slice(string_buf), key_str)
@@ -673,7 +672,7 @@ pub(crate) fn record_catalog_originals(manager: &mut PackageManager) {
         let dependency::Value::Catalog(catalog) = &dep.version.value else {
             continue;
         };
-        let resolution = package_resolutions.get(package_id as usize);
+        let resolution = package_resolutions.get(package_id);
         let Some(resolution) = resolution.filter(|r| r.tag == resolution::Tag::Npm) else {
             continue;
         };
@@ -809,9 +808,9 @@ fn resolve_catalog_literals(
         let dependency::Value::Catalog(catalog) = &dep.version.value else {
             continue;
         };
-        if package_id == INVALID_PACKAGE_ID {
+        let Some(package_id) = package_id.get() else {
             continue;
-        }
+        };
 
         let catalog_name = catalog.slice(string_buf);
         let Some(index) = by_name
@@ -821,7 +820,7 @@ fn resolve_catalog_literals(
             continue;
         };
 
-        let resolution = &package_resolutions[package_id as usize];
+        let resolution = &package_resolutions[package_id];
         if resolution.tag != resolution::Tag::Npm {
             continue;
         }
@@ -1089,7 +1088,7 @@ pub(crate) fn edit(
                                     let in_target_list = list == dependency_list;
 
                                     // `bun update <name>` edits the slot in place; the rebuild below re-sorts the keys.
-                                    if request.package_id != INVALID_PACKAGE_ID
+                                    if request.package_id().is_some()
                                         && manager.subcommand != Subcommand::Update
                                         && in_target_list
                                         && !keep_catalog_reference
@@ -1210,9 +1209,7 @@ pub(crate) fn edit(
     if update_in_place {
         remaining -= updates
             .iter()
-            .filter(|request| {
-                request.e_string.is_none() && request.package_id == INVALID_PACKAGE_ID
-            })
+            .filter(|request| request.e_string.is_none() && request.package_id().is_none())
             .count();
     }
 
@@ -1235,9 +1232,7 @@ pub(crate) fn edit(
         };
 
         for request in updates.iter_mut() {
-            if request.e_string.is_some()
-                || (update_in_place && request.package_id == INVALID_PACKAGE_ID)
-            {
+            if request.e_string.is_some() || (update_in_place && request.package_id().is_none()) {
                 continue;
             }
 
@@ -1254,7 +1249,7 @@ pub(crate) fn edit(
                         k += 1;
                         continue;
                     }
-                    if request.package_id == INVALID_PACKAGE_ID {
+                    if request.package_id().is_none() {
                         // Duplicate dependency (e.g., "react" in both "dependencies" and
                         // "optionalDependencies"). Remove the old dependency.
                         new_dependencies[k] = G::Property::default();
@@ -1369,7 +1364,7 @@ pub(crate) fn edit(
     let resolutions = if !options.before_install {
         manager.lockfile.packages.items_resolution()
     } else {
-        &[]
+        Default::default()
     };
     for request in updates.iter_mut() {
         if let Some(mut e_string) = request.e_string {
@@ -1379,9 +1374,10 @@ pub(crate) fn edit(
             {
                 continue;
             }
-            if request.package_id as usize >= resolutions.len()
-                || resolutions[request.package_id as usize].tag == resolution::Tag::Uninitialized
-            {
+            let Some(resolution) = (request.package_id())
+                .and_then(|package_id| resolutions.get(package_id))
+                .filter(|resolution| resolution.tag != resolution::Tag::Uninitialized)
+            else {
                 // Either nothing satisfies it, or `picks_latest_tag` handles it later, so it stays
                 // as declared.
                 if update_to_latest
@@ -1417,11 +1413,11 @@ pub(crate) fn edit(
                 }
 
                 continue;
-            }
-            let new_literal: &[u8] = match resolutions[request.package_id as usize].tag {
+            };
+            let new_literal: &[u8] = match resolution.tag {
                 resolution::Tag::Npm => 'npm: {
                     let installed = request.literal(lockfile);
-                    let resolved = resolutions[request.package_id as usize].npm().version;
+                    let resolved = resolution.npm().version;
                     let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
                     // `bun update <name>` keeps a dist-tag literal as written unless --latest, like the bare path.
                     if manager.subcommand == Subcommand::Update

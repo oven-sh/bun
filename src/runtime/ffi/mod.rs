@@ -1,7 +1,7 @@
 //! `Bun.FFI` / `bun:ffi`.
 //!
 //! `ABIType` (CType) enum and formatters live in `abi_type`; the `FFI`/
-//! `Function`/`Step`/`Compiled` structs, dlopen data path, JSC host-fn entry
+//! `Function` structs, dlopen data path, JSC host-fn entry
 //! points, and the full TinyCC compile bodies (`CompileC`,
 //! `Function::compile`, `cc`/`linkSymbols`/`callback`) live in `ffi_body`
 //! on top of `bun_tcc_sys::State`.

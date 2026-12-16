@@ -4598,7 +4598,7 @@ class QuicEndpoint {
     this.#handle = new Endpoint_(options);
     this.#handle![kOwner] = this;
     const inner = this.#inner;
-    inner.stats = new QuicEndpointStats(kPrivateConstructor, this.#handle!.stats);
+    inner.stats = new QuicEndpointStats(kPrivateConstructor, this.#handle!.stats, this.#handle!.statsByteOffset);
     inner.state = new QuicEndpointState(kPrivateConstructor, this.#handle!.state);
 
     const { maxConnectionsPerHost, maxConnectionsTotal } = options;

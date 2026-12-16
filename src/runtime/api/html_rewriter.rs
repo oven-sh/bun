@@ -1,7 +1,6 @@
 //! HTMLRewriter API — wraps lol-html for JS.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::borrow::Cow;
 
@@ -582,11 +581,7 @@ impl RewriterPipe {
 
         // The output stream is created when something reads `.body`.
         let mut pv = webcore::body::PendingValue::new(cx.global());
-        pv.task = Some(pipe.as_non_null().cast::<c_void>());
-        pv.on_start_buffering = Some(RewriterPipe::on_start_buffering);
-        pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
-        pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
-        pv.producer = SourceHandle::HTMLRewriter(this);
+        pv.body_source = Some(webcore::body::BodySourceHandle::HTMLRewriter(this));
         // The output is as decoded as the input. It isn't the string the input may have been.
         pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
         // An input without a header list still has its type with its body.
@@ -733,10 +728,9 @@ impl RewriterPipe {
         );
     }
 
-    fn on_start_buffering(ctx: NonNull<c_void>) {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        this.output.set(Output::Buffering);
-        this.resume();
+    pub(crate) fn on_start_buffering(&self) {
+        self.output.set(Output::Buffering);
+        self.resume();
     }
 
     /// For an entry point that runs JS, which can get the cell swept mid-call.
@@ -782,9 +776,8 @@ impl RewriterPipe {
         }
     }
 
-    fn on_start_streaming(ctx: NonNull<c_void>) -> DrainResult {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        let list = this.output_buffer.bytes.replace(Vec::new());
+    pub(crate) fn on_start_streaming(&self) -> DrainResult {
+        let list = self.output_buffer.bytes.replace(Vec::new());
         if list.is_empty() {
             return DrainResult::EstimatedSize(0);
         }
@@ -795,19 +788,18 @@ impl RewriterPipe {
         }
     }
 
-    fn on_readable_stream_available(
-        ctx: NonNull<c_void>,
+    pub(crate) fn on_readable_stream_available(
+        &self,
         global_this: &JSGlobalObject,
         readable: ReadableStream,
         source: &jsc::WrapperGuard<'_, webcore::byte_stream::Source>,
     ) {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        let Some(cell) = this.cell.try_get() else {
+        let Some(cell) = self.cell.try_get() else {
             return;
         };
         // The stream roots the cell, so its `producer` cannot outlive the pipe.
         source.set_owner(cell);
-        this.output.set(Output::Stream(BackRef::new(source)));
+        self.output.set(Output::Stream(BackRef::new(source)));
         js_HTMLRewriterTransform::output_stream_set_cached(cell, global_this, readable.value());
     }
 

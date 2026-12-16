@@ -1195,7 +1195,8 @@ impl Default for FnOrArrowDataParse {
 /// arrow expressions.
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
-    pub(crate) is_generator_or_async_fn: bool,
+    /// A generator or an async function without a parameter named `arguments`.
+    pub(crate) is_generator_or_async_fn_with_arguments: bool,
     pub(crate) is_inside_loop: bool,
     pub(crate) is_inside_switch: bool,
     pub(crate) is_outside_fn_or_arrow: bool,

@@ -78,6 +78,28 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(g());`,
     output: "1",
   },
+  "a switch on a variable named like the one that holds its value": {
+    file: "entry.cts",
+    code: `
+      let __switchValue = 1, switchValue = 2;
+      switch (__switchValue) { case 1: function f() { return __switchValue + switchValue; } console.log(f()); }
+      switch (switchValue) { case 2: function g() { return switchValue; } switch (g()) { case 2: function h() { return 4; } console.log(h()); } }
+      export = 1;`,
+    output: "3\n4",
+  },
+  "a function named arguments in a block below another arguments": {
+    file: "entry.cjs",
+    code: `
+      function* a(arguments) { { function arguments() {} } yield arguments; }
+      function* b() { let arguments = 1; { function arguments() {} } yield arguments; }
+      async function c() { const arguments = 2; { function arguments() {} } return arguments; }
+      function* d() { { let arguments = 3; { function arguments() {} } yield arguments; } yield arguments.length; }
+      function* e({ arguments }) { { function arguments() {} } yield arguments; }
+      function* f() { for (const arguments of [4]) { { function arguments() {} } yield arguments; } yield arguments.length; }
+      c().then(c => console.log(a(0).next().value, b().next().value, c, ...d(1, 2), e({ arguments: 5 }).next().value, ...f(1)));`,
+    output: "0 1 2 3 2 5 4 1",
+    runs: ["run"],
+  },
   "a function named arguments in a block": {
     file: "entry.cjs",
     code: `

@@ -109,11 +109,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     ) -> Stmt {
         let arena = self.arena;
         let test_loc = switch.test.loc;
-        let value = if self.will_use_renamer() {
-            self.generate_temp_ref(Some(b"switchValue"))
-        } else {
-            self.new_symbol(js_ast::symbol::Kind::Other, b"__switchValue")
-        };
+        let value_name = self.temp_var_name(b"switchValue");
+        let value = self.new_symbol(js_ast::symbol::Kind::Other, value_name);
+        VecExt::append(&mut self.current_scope.generated, value);
         self.record_usage(value);
         let read = self.new_expr(
             E::Identifier {

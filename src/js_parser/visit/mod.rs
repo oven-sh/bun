@@ -37,6 +37,32 @@ use bun_collections::HashMap;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Outside of the current block, `arguments` is not a `let`, for example.
+    fn is_arguments_variable_of_function(&self) -> bool {
+        let hash = js_ast::Scope::get_member_hash(b"arguments");
+        for scope in self.outer_scopes.iter().rev() {
+            let member = scope.get_member_with_hash(b"arguments", hash);
+            let kind = member.map(|it| self.symbols[it.ref_.inner_index() as usize].kind);
+            if scope.kind_stops_hoisting() {
+                return matches!(
+                    kind,
+                    Some(
+                        SymbolKind::Arguments
+                            | SymbolKind::Hoisted
+                            | SymbolKind::HoistedFunction
+                            | SymbolKind::GeneratorOrAsyncFunction
+                    )
+                );
+            }
+            // A `var` in a block is a variable of the function.
+            let is_of_block = kind.is_some_and(|kind| kind != SymbolKind::Hoisted);
+            if is_of_block || scope.kind == ScopeKind::With {
+                return false;
+            }
+        }
+        false
+    }
+
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
     /// in the block of a generator or an async function would replace the arguments object before
     /// the block runs.
@@ -103,8 +129,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
         let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
         self.fn_or_arrow_data_visit = FnOrArrowDataVisit {
-            is_generator_or_async_fn: func.flags.contains(flags::Function::IsAsync)
-                || func.flags.contains(flags::Function::IsGenerator),
+            is_generator_or_async_fn_with_arguments: func.arguments_ref.is_valid()
+                && (func.flags.contains(flags::Function::IsAsync)
+                    || func.flags.contains(flags::Function::IsGenerator)),
             ..Default::default()
         };
         self.fn_only_data_visit = FnOnlyDataVisit {
@@ -1562,9 +1589,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         break 'list_getter &mut visited;
                                     }
                                     hoisted_start = Some(visited.len());
-                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                } else if p
+                                    .fn_or_arrow_data_visit
+                                    .is_generator_or_async_fn_with_arguments
                                     && !p.current_scope.contains_direct_eval
                                     && symbol.original_name == b"arguments"
+                                    && p.is_arguments_variable_of_function()
                                 {
                                     function_named_arguments = data.func.name;
                                 }

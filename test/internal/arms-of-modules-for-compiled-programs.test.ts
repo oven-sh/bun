@@ -21,6 +21,7 @@ const constants = [
 const namesConstant = new RegExp("\\b(?:" + constants.join("|") + ")\\b");
 const arm = (program: string) => "parallel/arms-of-the-library/" + program;
 const callsOfLibrary = "the-library-calls-the-same-built-ins-compiled-as-plain.test.ts";
+const unpublishedChannels = "the-console-and-the-loader-of-an-executable-publish-to-no-diagnostics-channel.test.ts";
 
 // The line of the arm as it is written, without the blanks around it, and what reaches it. A line that stands twice in a file is listed twice.
 const witnessed: Record<string, [line: string, witness: string][]> = {
@@ -67,6 +68,8 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "ahead-of-time/internal/streams/end-of-stream.ts": [
+    ["IS_COMPILED_AHEAD_OF_TIME &&", arm("plain-streams-and-their-sides.cjs")],
+    ["IS_COMPILED_AHEAD_OF_TIME && sides !== Sides.Unknown", arm("plain-streams-and-their-sides.cjs")],
     [
       '!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream as unknown as $Node.Stream, "on")) &&',
       arm("finished-is-asked-of-streams-of-node-and-of-the-web.cjs"),
@@ -126,6 +129,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "ahead-of-time/internal/streams/readable.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME) {", arm("several-chunks-flow-at-once.cjs")],
     [
       "if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable)) && !(this instanceof Readable)) {",
       "parallel/streams-ask-what-plain-bun-asks/what-a-readable-asks-of-its-state-its-chunks-and-itself.mjs",
@@ -172,6 +176,19 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     [
       "if (IS_COMPILED_AHEAD_OF_TIME) internals.isPlainReadableAlone = isPlainReadableAlone;",
       "parallel/the-end-of-a-stream-is-awaited-while-the-stream-is-changed/a-readable-whose-pipe-is-taken-away.mjs",
+    ],
+  ],
+  "ahead-of-time/internal/streams/utils.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME && !strict) {", arm("plain-streams-and-their-sides.cjs")],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) {", arm("plain-streams-and-their-sides.cjs")],
+    ["if (IS_COMPILED_AHEAD_OF_TIME) {", arm("plain-streams-and-their-sides.cjs")],
+    [
+      "const sides: number = IS_COMPILED_AHEAD_OF_TIME ? plainStreamSides(stream) : Sides.Unknown;",
+      arm("plain-streams-and-their-sides.cjs"),
+    ],
+    [
+      "const sides: number = IS_COMPILED_AHEAD_OF_TIME ? plainStreamSides(stream) : Sides.Unknown;",
+      arm("plain-streams-and-their-sides.cjs"),
     ],
   ],
   "ahead-of-time/internal/streams/state.ts": [
@@ -244,14 +261,34 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ["? IS_COMPILED_AHEAD_OF_TIME", arm("what-stands-below-the-prototype-of-functions-is-printed.cjs")],
   ],
   "ahead-of-time/node/fs.ts": [
-    ["appendFileSync = IS_COMPILED_AHEAD_OF_TIME", arm("the-functions-of-node-fs-that-node-net-calls.mjs")],
-    ["closeSync = IS_COMPILED_AHEAD_OF_TIME", arm("the-functions-of-node-fs-that-node-net-calls.mjs")],
-    ["chmodSync = IS_COMPILED_AHEAD_OF_TIME", arm("the-functions-of-node-fs-that-node-net-calls.mjs")],
-    ["fstatSync = IS_COMPILED_AHEAD_OF_TIME", arm("the-functions-of-node-fs-that-node-net-calls.mjs")],
-    ["statSync = IS_COMPILED_AHEAD_OF_TIME", arm("the-functions-of-node-fs-that-node-net-calls.mjs")],
     [
-      "return IS_COMPILED_AHEAD_OF_TIME ? fs.existsSync(_path) : fs.existsSync.$apply(fs, arguments);",
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
+    ],
+    ["IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME", "parallel/node-module-results/every-import-form.ts"],
+    ["IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME", "parallel/node-module-results/every-import-form.ts"],
+    ["IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME", "parallel/node-module-results/every-import-form.ts"],
+    ["IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME", "parallel/node-module-results/every-import-form.ts"],
+    ["IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME", "parallel/node-module-results/every-import-form.ts"],
+    [
+      "return IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME",
       arm("exists-sync-with-no-operand-and-with-two.mjs"),
+    ],
+    [
+      "if (!(IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME)) {",
+      arm("the-functions-of-node-fs-that-node-net-calls.mjs"),
     ],
   ],
   "ahead-of-time/node/path.ts": [
@@ -294,10 +331,13 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       "a-test-that-replaced-built-in-functions-sees-the-same-calls-while-a-module-loads.test.ts",
     ],
   ],
-  "ahead-of-time/node/events.ts": [
+  "node/diagnostics_channel.ts": [
+    ["if (!IS_COMPILED_AHEAD_OF_TIME) linkHook(name, createConsoleHook);", unpublishedChannels],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleRequire();", unpublishedChannels],
+    ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleImport();", unpublishedChannels],
     [
-      "let holder: object | null = CAN_REPLACE_BUILT_INS ? null : this;",
-      arm("an-emitter-is-born-below-what-lies-under-the-name-of-the-prototype.cjs"),
+      "if (IS_COMPILED_AHEAD_OF_TIME) {",
+      "parallel/diagnostics-channels/what-a-tracing-channel-says-of-its-subscribers.mjs",
     ],
   ],
 };
@@ -318,7 +358,6 @@ const owed: Record<string, number> = {
   "ahead-of-time/internal/streams/utils.ts": 1,
   "node/async_hooks.ts": 6,
   "ahead-of-time/node/events.ts": 9,
-  "ahead-of-time/node/http2.ts": 2,
 };
 
 test("every arm for compiled programs names a program that reaches it", () => {

@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -12,12 +12,11 @@ import {
 } from "../../../scripts/build/trim/coff-graph.ts";
 import { readEntryPoints } from "../../../scripts/build/trim/entry-points.ts";
 import { nodeAt } from "../../../scripts/build/trim/graph.ts";
-import { itemsOf } from "../../../scripts/build/trim/icu-data.ts";
 import { builtinModulesHeaderBytes, createLinker, parseArguments } from "../../../scripts/build/trim/link.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import { coff } from "../../../scripts/build/trim/linker-coff.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
-import { packageOf } from "../icu-data-package.ts";
+import { packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
   baseRelocationDirectory,
   bigObjectMagic,
@@ -35,7 +34,6 @@ import {
   output,
   plainLink,
   pointerRelocationType,
-  readPe,
   recordRelocationTypes,
   rustc,
   stateBytes,
@@ -47,6 +45,7 @@ import {
   type LinkOptions,
   type Machine,
 } from "./link-coff-support.ts";
+import { readPe } from "./pe-file.ts";
 import {
   buildGuardCrate,
   builtinUsing,
@@ -79,7 +78,8 @@ import {
   writeLinkInputs,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-coff-freestanding.test.ts";
 const machines: Machine[] = ["x64", "arm64"];
@@ -90,8 +90,6 @@ for (const machine of machines) {
 
 describe.concurrent.each(machines)("a trimmable link with lld-link and no library, for %s", machine => {
   const testLink = test.skipIf(freestandingSkipReasons[machine] !== undefined);
-  // A link of thousands of functions. Beside twenty others on a machine with few processors it gets a twentieth of them, and a minute is not enough.
-  const testLargeLink = test.serial.skipIf(freestandingSkipReasons[machine] !== undefined);
   const optionsWith = (more: LinkOptions = {}): LinkOptions => ({ machine, isFreestanding: true, ...more });
   const sources = freestandingSources();
   // Where the size of the feature's code decides nothing.
@@ -105,15 +103,21 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     int main(int argc, char **argv) { return argc > 5 ? GUARDED(Extra, entered, argc) & 63 : ${result}; }
   `;
 
-  testLargeLink("removes a feature and cuts its pages out of the PE file", async () => {
-    using dir = tempDir("trim-coff-freestanding", freestandingSources(4000));
+  testLink("removes a feature and cuts its pages out of the PE file", async () => {
+    // 256 bytes in each function make the feature large without the compiler taking seconds over thousands of functions.
+    const files = freestandingSources(600);
+    const withLargerFunctions = files["feature_code.c"]!.replaceAll(
+      "return x ^",
+      `__asm__ volatile(".space 256, 0"); return x ^`,
+    );
+    using dir = tempDir("trim-coff-freestanding", { ...files, "feature_code.c": withLargerFunctions });
     const folder = String(dir);
     const { executable, trimmedExecutable, addressOf, featuresOf, summary, soundness } = await linked(
       folder,
       optionsWith(),
     );
     expect(peImage(executable).isArm64).toBe(machine === "arm64");
-    const removable = ["feature_code", "feature_code_0", "feature_code_3999", "entered", "feature_numbers"];
+    const removable = ["feature_code", "feature_code_0", "feature_code_599", "entered", "feature_numbers"];
     expect(removable.map(featuresOf)).toEqual(removable.map(() => [Extra]));
     expect(["retained", "main", "retained_table"].map(featuresOf)).toEqual([undefined, undefined, undefined]);
     expect(addressOf("feature_table")).toBe(addressOf("retained_table"));
@@ -385,8 +389,8 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     },
   );
 
-  testLargeLink("repoints the debug directory of a file whose sections were split", async () => {
-    using dir = tempDir("trim-coff-freestanding", freestandingSources(4000));
+  testLink("repoints the debug directory of a file whose sections were split", async () => {
+    using dir = tempDir("trim-coff-freestanding", freestandingSources(600));
     const folder = String(dir);
     const { soundness } = await linked(folder, optionsWith({ linkFlags: ["/debug", "/pdb:program.pdb"] }));
     expect(existsSync(join(folder, "program.pdb"))).toBe(true);
@@ -499,13 +503,13 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
       __attribute__((noinline)) int retained(int x) { return ${name}(x); }
       int main(int argc, char **argv) { return argc > 5 ? GUARDED(Extra, entered, argc) & 63 : retained(argc); }`;
     const objects = ["feature_code", "entry", "removable_shapes", "kept_shapes", "embedder", "main"];
-    const shapeSources = {
-      ...smallSources,
+    const shapesAndMain = {
       "entry.c": entryCalling("removable"),
       "removable_shapes.c": switching("removable", 700, "sink_of_removable = 21;"),
       "kept_shapes.c": switching("kept", 900),
       "main.c": mainCalling("kept"),
     };
+    const shapeSources = { ...smallSources, ...shapesAndMain };
     const compiledWith = (flags: string[]) =>
       Object.fromEntries(objects.map(name => [name, [...flags, ...framesInLeaves]]));
     const inputKinds: [string, LinkOptions][] = [
@@ -536,6 +540,21 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
           expect(Math.max(...removable)).toBeLessThan(Math.min(...kept));
         }
       });
+    });
+
+    testLink("leave no entry behind in the table of functions, which gives up its pages", async () => {
+      using dir = tempDir("trim-coff-freestanding", { ...freestandingSources(1200), ...shapesAndMain });
+      const { executable, trimmedExecutable, summary, soundness } = await linked(
+        String(dir),
+        optionsWith({ objects, compileFlags: compiledWith(["-O1"]) }),
+      );
+      const { before, after } = soundness.functionEntries;
+      expect(before).toBeGreaterThan(1200);
+      expect(after).toBeGreaterThan(0);
+      expect(after).toBeLessThan(10);
+      const { sections } = readPe(trimmedExecutable);
+      expect(sections[sections.findIndex(({ name }) => name === ".pdata") + 1]!.name).toBe(".trimmed");
+      expect(statSync(executable).size - statSync(trimmedExecutable).size).toBe(summary.fileBytesSaved);
     });
 
     testLink("keep a record that a function of the feature shares with a function that stays", async () => {
@@ -1364,10 +1383,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
         { firstItem: 2, itemCount: 1, features: featuresOfClass("collation-root") },
         { firstItem: 3, itemCount: 1, features: featuresOfClass("converter") },
       ]);
-      const left = itemsOf(peImage(trimmedExecutable).bytes(packageStart, end - packageStart)!);
-      const names = left.map(({ name }) => name);
-      expect(names).not.toContain("coll/de.res");
-      expect(names).toContain("coll/root.res");
+      const removed = removedItemsOf(peImage(trimmedExecutable).bytes(packageStart, end - packageStart)!);
+      expect(removed).toContain("coll/de.res");
+      expect(removed).not.toContain("coll/root.res");
     },
   );
 

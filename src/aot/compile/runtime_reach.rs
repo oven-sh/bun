@@ -19,23 +19,25 @@ use bun_sema::util::SharedSort;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
+use self::module_reads::{ModuleRead, find_module_reads};
 use super::program_reach::{TOP_LEVEL, find_parent_past_casts, is_only_read};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self};
 use crate::builtins::{
-    BuiltinNames, FileFacts, ImportTargets, Intrinsic, Platforms, ResolveInput, Resolved,
-    RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_within,
+    BuiltinNames, FileFacts, ImportTargets, Intrinsic, LanguageMembers, Platforms, ResolveInput,
+    Resolved, RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_within,
 };
-use crate::ir::{InParallel, for_each_mut};
+use crate::ir::{InParallel, filter_each, for_each_mut};
 use crate::load::Sources;
 use crate::load::contents::load_names::find_library_modules_that_unknown_names_may_stand_for;
-use crate::load::runtime_roots::uses_of_what_start_reads;
+use crate::load::runtime_roots::{find_roads_by_module_objects, uses_of_what_start_reads};
 use crate::load::sources::{ParsedSource, SourceKind, parsed_source};
 use crate::lower::{LeftOutDeclarations, collect_library_functions};
 use crate::modules::{Candidates, ModuleGraph, ModuleRef, SiteAnswer};
 
 #[cfg(test)]
 mod known_regions_tests;
+mod module_reads;
 mod while_loading;
 pub(crate) use while_loading::{LoadInput, ReachWhileLoading};
 
@@ -141,15 +143,27 @@ pub(crate) enum Application<'a, 's> {
     Asks(&'a RuntimeUses),
 }
 
+#[derive(Copy, Clone)]
+pub(crate) enum UsesReached<'a> {
+    OfFiles,
+    OfFilesAndUnseenCode,
+    OfKeptCode(&'a UsesOfKeptCode),
+}
+
 pub(crate) struct ReachInput<'a, 's> {
     pub application: Application<'a, 's>,
     pub library: &'a dyn Library<'s>,
     pub names: &'a BuiltinNames,
     pub platform: Platforms,
     pub used_at_start: &'a [BuiltinId],
-    pub holds_what_unseen_code_finds: bool,
+    pub uses: UsesReached<'a>,
     pub can_load_code_at_run_time: bool,
-    pub uses_of_kept_code: Option<&'a UsesOfKeptCode>,
+}
+
+impl ReachInput<'_, '_> {
+    fn serves_unseen_code(&self) -> bool {
+        matches!(self.uses, UsesReached::OfFilesAndUnseenCode) || self.can_load_code_at_run_time
+    }
 }
 
 pub(crate) type UsesOfKeptCode = FxHashMap<FileId, RuntimeUses>;
@@ -163,29 +177,48 @@ pub(crate) struct KeptCodeInput<'a, 's> {
     pub platform: Platforms,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
+    pub may_let_in_nothing: bool,
+}
+
+fn text_of_function(application: &Files<'_>, file: FileId, function: FnId) -> Option<Range<u32>> {
+    let hir = application.hir(file);
+    let end = match application.bound(file).fns[function.idx()].owner {
+        FnOwner::Expr(expression) => hir[expression].end,
+        FnOwner::Stmt(statement) => hir[statement].loc.end,
+        FnOwner::Member(member) => hir[member].loc.end,
+        FnOwner::Type(_) | FnOwner::None => return None,
+    };
+    let start = match hir[function].kind {
+        FnKind::Arrow => hir[function].text_start,
+        _ => hir[function].anchor,
+    };
+    Some(start..end)
+}
+
+fn find_texts_of_inner_modules(input: &KeptCodeInput<'_, '_>, file: FileId) -> Vec<Range<u32>> {
+    let callbacks = input.graph.inner_modules(file).iter();
+    let mut texts: Vec<Range<u32>> = callbacks
+        .filter_map(|&callback| text_of_function(input.application, file, callback))
+        .collect();
+    texts.shared_sort_unstable_by_key(|text| text.start);
+    texts
 }
 
 fn find_texts_left_out(input: &KeptCodeInput<'_, '_>) -> FxHashMap<FileId, Vec<Range<u32>>> {
     let mut texts: FxHashMap<FileId, Vec<Range<u32>>> = FxHashMap::default();
     for &FunctionRef { file, function } in input.left_out_functions {
         let hir = input.application.hir(file);
-        let end = match input.application.bound(file).fns[function.idx()].owner {
-            FnOwner::Expr(expression) => hir[expression].end,
-            FnOwner::Stmt(statement) => hir[statement].loc.end,
-            FnOwner::Member(member) => hir[member].loc.end,
-            FnOwner::Type(_) | FnOwner::None => continue,
-        };
+        let text = text_of_function(input.application, file, function);
         let mut modifiers =
             (hir[function].params.iter()).flat_map(|it| hir.param_modifiers(it).iter());
         if modifiers.any(|it| matches!(hir[it].kind, ModifierKind::Decorator(_))) {
             continue;
         }
-        let start = match hir[function].kind {
-            FnKind::Arrow => hir[function].text_start,
-            _ => hir[function].anchor,
-        };
-        texts.entry(file).or_default().push(start..end);
+        if let Some(text) = text {
+            texts.entry(file).or_default().push(text);
+        }
     }
+    let mut inner_modules: FxHashMap<FileId, Vec<Range<u32>>> = FxHashMap::default();
     for (file, declarator) in input.left_out_declarations.declarators_left_out() {
         let hir = input.application.hir(file);
         let kind = hir[declarator].kind;
@@ -197,7 +230,22 @@ fn find_texts_left_out(input: &KeptCodeInput<'_, '_>) -> FxHashMap<FileId, Vec<R
         };
         if !matches!(hir[initializer].kind, ExprKind::Class(_)) {
             let text = hir[initializer].pos..hir[initializer].end;
-            texts.entry(file).or_default().push(text);
+            let inner_modules = inner_modules
+                .entry(file)
+                .or_insert_with(|| find_texts_of_inner_modules(input, file));
+            let first = inner_modules.partition_point(|inner| inner.start < text.start);
+            let left_out = texts.entry(file).or_default();
+            let mut start = text.start;
+            for inner in &inner_modules[first..] {
+                if inner.end > text.end {
+                    break;
+                }
+                if start <= inner.start {
+                    left_out.push(start..inner.start);
+                    start = inner.end;
+                }
+            }
+            left_out.push(start..text.end);
         }
     }
     texts
@@ -253,8 +301,7 @@ fn resolve_kept_code(
         dialect: SourceDialect::Program,
         replaced: input.replaced,
         runs_tests: input.runs_tests,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     };
     let resolved = resolve_within(&resolve_input, kept, &FileFacts::new(&resolve_input));
     if source.builtins.is_told_that_hooks_of_instanceof_may_exist() {
@@ -262,6 +309,9 @@ fn resolve_kept_code(
     }
     if source.builtins.is_told_that_tests_lay_names_above() {
         resolved.note_that_tests_lay_names_above();
+    }
+    if source.builtins.are_receivers_exposed() {
+        resolved.expose_receivers();
     }
     resolved.uses().clone()
 }
@@ -274,7 +324,10 @@ pub(crate) fn find_uses_of_kept_code(input: &KeptCodeInput<'_, '_>) -> Option<Us
     let (letting_in, others): (Vec<_>, Vec<_>) =
         asking.partition(|(_, source)| source.builtins.uses().lets_in_what_nobody_names);
     let mut left_out = find_texts_left_out(input);
-    if letting_in.is_empty() || !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
+    if letting_in.is_empty() && !input.may_let_in_nothing {
+        return None;
+    }
+    if !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
         return None;
     }
     let mut found = UsesOfKeptCode::default();
@@ -1254,7 +1307,7 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn run(&mut self, in_parallel: InParallel<'_>) {
-        self.reach_roots();
+        self.reach_roots(in_parallel);
         while !self.pending.is_empty() {
             self.visit_pending_regions(in_parallel);
         }
@@ -1290,13 +1343,11 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn units_of(&mut self, file: FileId) -> &mut FileUnits {
-        if self.files[file.idx()].is_none() {
-            let units = self.scan(file);
-            self.files[file.idx()] = Some(Box::new(units));
+        if let Some(units) = &mut self.files[file.idx()] {
+            return units;
         }
-        self.files[file.idx()]
-            .as_mut()
-            .expect("the file was scanned")
+        let units = self.scan(file);
+        self.files[file.idx()].insert(Box::new(units))
     }
 
     fn note_import(&mut self, imported: Option<FileId>) {
@@ -1326,6 +1377,10 @@ impl<'a, 's> Walk<'a, 's> {
         for &function in &uses.functions {
             self.reach_function(function);
         }
+        if !uses.receivers.is_empty() && !self.reads_imports_by_name {
+            let exposed = RuntimeUses::of_exposed(&uses.receivers, self.input.platform);
+            self.reach_uses(&exposed);
+        }
     }
 
     fn reach_named_imports(
@@ -1339,38 +1394,14 @@ impl<'a, 's> Walk<'a, 's> {
         if !self.reads_imports_by_name {
             return read_by_name;
         }
-        let hir = application.hir(file);
-        for site in application.analysis(file).import_sites {
-            let Some(SiteAnswer::Module(ModuleRef::Runtime(module))) =
-                graph.find_site_answer(file, site.kind)
-            else {
-                continue;
-            };
-            let names: Option<SmallVec<[&str; 8]>> = match site.kind {
-                ImportSiteKind::Import(import)
-                    if hir[import].default.is_none()
-                        && hir[import].namespace.is_none()
-                        && hir[import].named.iter().any(|it| !hir[it].type_only) =>
-                {
-                    let read = hir[import].named.iter().filter(|&it| !hir[it].type_only);
-                    read.map(|it| {
-                        core::str::from_utf8(application.atoms.bytes(hir[it].imported)).ok()
-                    })
-                    .collect()
-                }
-                ImportSiteKind::ExportFrom(export)
-                    if !hir[export].type_only
-                        && hir[export].items.iter().any(|it| !hir[it].type_only) =>
-                {
-                    let read = hir[export].items.iter().filter(|&it| !hir[it].type_only);
-                    read.map(|it| core::str::from_utf8(application.atoms.bytes(hir[it].local)).ok())
-                        .collect()
-                }
-                _ => None,
-            };
+        for ModuleRead { module, names } in find_module_reads(application, graph, file) {
+            let names: Option<SmallVec<[&str; 8]>> = names.and_then(|names| {
+                let text_of = |name: Atom| core::str::from_utf8(application.atoms.bytes(name)).ok();
+                names.into_iter().map(text_of).collect()
+            });
             match names {
                 Some(mut names) => {
-                    names.sort_unstable();
+                    names.shared_sort();
                     names.dedup();
                     self.reach_exports_named(ModuleRef::Runtime(module), &names);
                     read_by_name.push(module);
@@ -1382,16 +1413,18 @@ impl<'a, 's> Walk<'a, 's> {
         read_by_name
     }
 
-    fn reach_roots(&mut self) {
+    fn reach_roots(&mut self, in_parallel: InParallel<'_>) {
         self.reads_imports_by_name = match self.input.application {
             Application::Bound { files, graph } => !loads_modules_by_computed_names(files, graph),
             Application::Asks(_) => false,
         };
-        if self.input.holds_what_unseen_code_finds || self.input.can_load_code_at_run_time {
+        if self.input.serves_unseen_code() {
             self.reach_uses(&RuntimeUses::of_unseen_code(self.input.platform));
         }
         match self.input.application {
-            Application::Bound { files, graph } => self.reach_what_application_asks(files, graph),
+            Application::Bound { files, graph } => {
+                self.reach_what_application_asks(files, graph, in_parallel);
+            }
             Application::Asks(uses) => self.reach_uses(uses),
         }
         if self.input.can_load_code_at_run_time
@@ -1410,14 +1443,19 @@ impl<'a, 's> Walk<'a, 's> {
         }
     }
 
-    fn reach_what_application_asks(&mut self, application: &Files<'_>, graph: &ModuleGraph) {
+    fn reach_what_application_asks(
+        &mut self,
+        application: &Files<'_>,
+        graph: &ModuleGraph,
+        in_parallel: InParallel<'_>,
+    ) {
         let input = self.input;
         let used_at_start = uses_of_what_start_reads(input.used_at_start, input.platform);
         self.reach_uses(&used_at_start);
-        let files = application.compiled_files().iter();
         let mut asks = used_at_start.asks;
         let mut bound_by_no_site: Vec<RuntimeModule> = Vec::new();
-        for &file in files.filter(|&&file| !asks_nothing_of_library(application, graph, file)) {
+        let asks_library = |file: FileId| !asks_nothing_of_library(application, graph, file);
+        for file in filter_each(application.compiled_files(), in_parallel, &asks_library) {
             let read_by_name = self.reach_named_imports(application, graph, file);
             let compiled = application.compiled(file);
             let answers = compiled.map_or(&[][..], |it| it.code_answers);
@@ -1430,7 +1468,10 @@ impl<'a, 's> Walk<'a, 's> {
                 }
             }
             if let Some(source) = parsed_source(application, file) {
-                let of_kept_code = input.uses_of_kept_code.and_then(|it| it.get(&file));
+                let of_kept_code = match input.uses {
+                    UsesReached::OfKeptCode(uses) => uses.get(&file),
+                    UsesReached::OfFiles | UsesReached::OfFilesAndUnseenCode => None,
+                };
                 let uses = of_kept_code.unwrap_or_else(|| source.builtins.uses());
                 self.reach_uses(uses);
                 asks.add(&uses.asks);
@@ -1440,10 +1481,13 @@ impl<'a, 's> Walk<'a, 's> {
                 }
             }
         }
-        if !(self.input.holds_what_unseen_code_finds || self.input.can_load_code_at_run_time) {
+        if !self.input.serves_unseen_code() {
+            asks.roads_to_namespaces |= find_roads_by_module_objects(application);
             self.reach_uses(&RuntimeUses::of_asks(&asks, self.input.platform));
         }
-        for module in find_library_modules_that_unknown_names_may_stand_for(application) {
+        let modules =
+            find_library_modules_that_unknown_names_may_stand_for(application, in_parallel);
+        for module in modules {
             self.reach_every_export(ModuleRef::Runtime(module));
             bound_by_no_site.push(module);
         }
@@ -1619,7 +1663,10 @@ impl<'a, 's> Walk<'a, 's> {
             .collect();
         let input = self.input;
         let (library, names, platform) = (input.library, input.names, input.platform);
-        let holds_language = input.holds_what_unseen_code_finds || input.can_load_code_at_run_time;
+        let language_members = match input.serves_unseen_code() {
+            true => LanguageMembers::Held,
+            false => LanguageMembers::AskedOfText,
+        };
         let facts = &self.facts;
         for_each_mut(&mut regions, in_parallel, &|(text, uses)| {
             let Some(LibraryTree {
@@ -1643,8 +1690,7 @@ impl<'a, 's> Walk<'a, 's> {
                 dialect: SourceDialect::Runtime,
                 replaced: &[],
                 runs_tests: false,
-                holds_language,
-                is_text_asked: !holds_language,
+                language_members,
             };
             let facts = facts[text.file.idx()]
                 .as_ref()

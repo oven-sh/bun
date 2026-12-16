@@ -4,9 +4,9 @@ use bun_sema::hir::{ClassId, Flags, MemberId, MemberKind, PropKey};
 use bun_sema::util::SharedSort;
 
 use super::walker::{bindings_of, entries_of};
-use super::{Context, Task, WalkedFunctionId, Walker};
+use super::{Access, Context, Task, WalkedFunctionId, Walker};
 use crate::ir::{ClassSlot, FunctionKey};
-use crate::lower::class;
+use crate::lower::class::{self, ClassText};
 use crate::lower::scope::ScopeSlot;
 
 fn has_slot(sorted_slots: &[ClassSlot], slot: ClassSlot) -> bool {
@@ -17,7 +17,7 @@ fn slot_initialization(scope: ScopeId, slot: ClassSlot) -> Task {
     Task::InitializeSlot(scope, ScopeSlot::Class(slot))
 }
 
-impl Walker<'_, '_> {
+impl<'s> Walker<'_, 's> {
     pub(super) fn visit_class(&mut self, class: ClassId, context: Context) {
         let (hir, bound) = (self.hir, self.bound);
         if hir[class].flags.contains(Flags::AMBIENT) {
@@ -43,6 +43,7 @@ impl Walker<'_, '_> {
             }
             None => self.add_function(FunctionKey::ImplicitConstructor(reference), Some(creator)),
         };
+        self.hold_run_of_test_file(constructor);
         let instance_key = FunctionKey::InstanceInitializer(reference);
         let instance_initializer = self.add_function(instance_key, Some(constructor));
         let static_key = FunctionKey::StaticInitializer(reference);
@@ -51,20 +52,27 @@ impl Walker<'_, '_> {
         self.enter_scope(scope, context);
         for binding in bindings_of(&self.metadata_uses, class) {
             self.note_binding_is_looked_at(binding);
-            self.record_binding_use(context, binding, false);
+            self.record_binding_use(context, binding, Access::Read);
         }
-        let in_constructor =
-            class::fields_evaluated_in_constructor(hir, bound, compiled, signed, class);
+        let get_text = || self.class_text();
+        let in_constructor = class::find_fields_evaluated_in_constructor(
+            hir, bound, compiled, signed, class, &get_text,
+        );
         self.fields_evaluated_in_constructors
-            .extend(in_constructor.iter().copied());
-        let function_of_field = |member: MemberId| match in_constructor.binary_search(&member) {
-            Ok(_) => constructor,
-            Err(_) => instance_initializer,
+            .extend(in_constructor.assigned.iter().copied());
+        let function_of_field = |member: MemberId| {
+            let is_assigned = in_constructor.assigned.binary_search(&member).is_ok();
+            match is_assigned || in_constructor.defined.binary_search(&member).is_ok() {
+                true => constructor,
+                false => instance_initializer,
+            }
         };
         let (of_instances, of_class) = (Some(instance_initializer), Some(static_initializer));
         for &slot in &slots {
             let users = match slot {
-                ClassSlot::ClassToken => [of_instances, None],
+                ClassSlot::ClassToken | ClassSlot::TokenOfMorePrivateNames(_) => {
+                    [of_instances, None]
+                }
                 ClassSlot::ComputedKey(member) if bound.is_field_assigned_behind_class(member) => {
                     [Some(creator), None]
                 }
@@ -86,6 +94,11 @@ impl Walker<'_, '_> {
         self.push_expressions([hir[class].extends], context);
         if has_slot(&slots, ClassSlot::ClassToken) {
             self.push_task(slot_initialization(scope, ClassSlot::ClassToken), context);
+        }
+        for &slot in &slots {
+            if let ClassSlot::TokenOfMorePrivateNames(_) = slot {
+                self.push_task(slot_initialization(scope, slot), context);
+            }
         }
         self.push_task(Task::MarkCreated(constructor), context);
         self.push_task(Task::MarkCreated(instance_initializer), context);
@@ -112,7 +125,8 @@ impl Walker<'_, '_> {
                 | ClassSlot::ClassToken
                 | ClassSlot::ComputedKey(_)
                 | ClassSlot::StaticField(_)
-                | ClassSlot::DecoratorState => {}
+                | ClassSlot::DecoratorState
+                | ClassSlot::TokenOfMorePrivateNames(_) => {}
             }
         }
         self.push_task(Task::MarkCreated(static_initializer), context);
@@ -139,6 +153,18 @@ impl Walker<'_, '_> {
         }
         if is_decorated {
             self.push_task(Task::EndDecoratedClass { first_store }, context);
+        }
+    }
+
+    fn class_text(&self) -> ClassText<'_, 's> {
+        let (hir, bound) = (self.hir, self.bound);
+        let places = &self.places_of_this_super_and_return;
+        ClassText {
+            hir,
+            bound,
+            decisions: self.decisions,
+            places_of_this_super_and_return: places
+                .get_or_init(|| class::find_this_super_returns(hir, bound)),
         }
     }
 
@@ -238,7 +264,13 @@ impl Walker<'_, '_> {
         let brand = if is_static {
             Some(ClassSlot::ClassObject)
         } else {
-            has_token.then_some(ClassSlot::ClassToken)
+            let class = self.bound.member_class(member);
+            let first = class
+                .and_then(|class| class::find_first_of_more_private_names(self.hir, class, member));
+            has_token.then_some(match first {
+                Some(first) => ClassSlot::TokenOfMorePrivateNames(first),
+                None => ClassSlot::ClassToken,
+            })
         };
         let has_static_storage = class::has_private_static_storage(self.hir, member);
         let storage = has_static_storage.then_some(ClassSlot::StaticField(member));

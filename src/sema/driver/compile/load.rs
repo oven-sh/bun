@@ -7,7 +7,7 @@ use crate::{
     Libs, default_compiler_options, diagnostic_from_config_error, host, use_pool_for_lowering,
 };
 use bun_sema::check::aot::{FileOrigin, containers_completed_by_bun_types};
-use bun_sema::check::{NodeCounts, Program};
+use bun_sema::check::{Program, ProgramInputs};
 use bun_sema::config::{self, ConfigError};
 use bun_sema::hir::FileKind;
 use bun_sema::json::Json;
@@ -17,7 +17,8 @@ use bun_sema::program::{
 use bun_sema::resolve::{
     CodeFailure, CodeHost, CodeImportForm, CodeImportKind, CodeOptions, CodeRequest,
     CodeResolution, ComputedCandidate, ComputedCodeRequest, ComputedResolution, ExternalKind, Host,
-    HostResolution, Options, Resolver, is_javascript, is_same_path, is_typescript_file_name, join,
+    HostResolution, JsxRuntime, JsxSettings, Options, Resolver, is_javascript, is_same_path,
+    is_typescript_file_name, join,
 };
 use bun_sema::session::{Session, SessionSlot};
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -84,6 +85,8 @@ pub fn load_program<'s>(
     let brings_bun_types =
         is_application && !has_bun_types_installed && take_bun_types_of_host(host, options);
     let has_bun_types = has_bun_types_installed || brings_bun_types;
+    // A folder without a tsconfig.json is read as under the one that `bun init` writes. With the library of the DOM in sight
+    // Bun's declarations leave to it what they declare themselves otherwise, the `text()` of a stream among it.
     let is_read_as_after_bun_init =
         is_application && has_bun_types && project.config_path.is_empty();
     if is_read_as_after_bun_init && !options.specifies_lib {
@@ -143,7 +146,7 @@ pub fn load_program<'s>(
         EntryPoints::WrittenAndFound(_, find) => {
             let found = find(code);
             let sure = found.named_by.iter();
-            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
             let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
             let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
             let mut paths = found_entry_paths.lock();
@@ -178,6 +181,7 @@ pub fn load_program<'s>(
             code: request.code,
             fold: request.fold,
             atoms: request.atoms,
+            run: request.run,
         },
     );
     files.note_types_that_program_leads_to(
@@ -192,8 +196,8 @@ pub fn load_program<'s>(
     free_unread_leaves(files, host);
     steps.end("free the leaves that nothing reads, settle the texts");
     let checker_session = session.keep(SessionSlot::new());
-    let node_counts = Program::count_nodes(files);
-    let program = make_checker(session, checker_session, files, &node_counts);
+    let program_inputs = ProgramInputs::read(files);
+    let program = make_checker(session, checker_session, files, &program_inputs);
     steps.end("count nodes, make the checker");
     let config_path = &project.config_path;
     let problems = ConfigError::from_problems(host, session, config_path, files.program_problems());
@@ -238,7 +242,7 @@ pub fn load_program<'s>(
         program,
         files,
         checker_session,
-        node_counts,
+        program_inputs,
         is_checker_freed: AtomicBool::new(false),
         cycles_entered: Default::default(),
         origins,
@@ -248,21 +252,32 @@ pub fn load_program<'s>(
         bun_types,
         has_configuration_file,
         files_that_project_excludes,
+        roots_of_project: roots_with_and_without_what_is_excluded.map(|(_, kept)| kept),
         files_left_to_loader: Default::default(),
     })
 }
 
+/// Makes the checker's program in a frame of its own. The program is large and is moved into the
+/// arena once, so nothing of it lies on the stack under the rest of `load_program`.
 #[inline(never)]
 fn make_checker<'s>(
     session: &'s Session,
     checker_session: &'s SessionSlot,
     files: &'s Files<'s>,
-    node_counts: &NodeCounts,
-) -> &'s UnsafeCell<Program<'s>> {
-    let program = Program::with_node_counts(checker_session.session(), files, node_counts);
-    let program = session.arena().alloc(program);
-    program.find_symbols_of_compiler();
-    UnsafeCell::from_mut(program)
+    inputs: &ProgramInputs,
+) -> &'s mut UnsafeCell<Program<'s>> {
+    let program = Program::with_inputs(checker_session.session(), files, inputs);
+    UnsafeCell::from_mut(session.arena().alloc(program))
+}
+
+pub(super) fn reach_by_imports(files: &Files<'_>, mut pending: Vec<FileId>) -> Vec<bool> {
+    let mut is_reached = vec![false; files.modules.len()];
+    while let Some(file) = pending.pop() {
+        if !std::mem::replace(&mut is_reached[file.idx()], true) {
+            pending.extend(files.module(file).imports.values().copied());
+        }
+    }
+    is_reached
 }
 
 fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Vec<FileId> {
@@ -270,15 +285,7 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
         return Vec::new();
     }
     let file_ids = || (0..files.modules.len()).map(|index| FileId(index as u32));
-    let reach = |mut pending: Vec<FileId>| {
-        let mut is_reached = vec![false; files.modules.len()];
-        while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_reached[file.idx()], true) {
-                pending.extend(files.module(file).imports.values().copied());
-            }
-        }
-        is_reached
-    };
+    let reach = |roots: Vec<FileId>| reach_by_imports(files, roots);
     let is_excluded = |file: &FileId| {
         let name = files.module(*file).file_name();
         excluded.iter().any(|path| path == name)
@@ -293,8 +300,8 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
 fn free_unread_leaves(files: &Files<'_>, host: &dyn CodeHost) {
     let is_unread = |&file: &FileId| {
         let module = files.module(file);
-        let is_source = matches!(module.hir.kind, FileKind::Ts | FileKind::Tsx);
-        module.is_leaf && is_source && !files.is_compiled(file)
+        let is_source = matches!(module.facts.kind, FileKind::Code(_));
+        module.is_leaf() && is_source && !files.is_compiled(file)
     };
     let file_ids: Vec<FileId> = (0..files.modules.len())
         .map(|index| FileId(index as u32))
@@ -359,12 +366,27 @@ impl<'a> FileFinder<'a> {
     }
 
     pub fn find_entry_point(&self, specifier: &[u8]) -> Option<Vec<u8>> {
+        self.find_entry_point_as(specifier, CodeImportForm::Static)
+    }
+
+    /// No plugin is asked.
+    pub fn find_entry_point_on_disk(&self, specifier: &[u8]) -> Option<Vec<u8>> {
+        self.find_entry_point_as(specifier, CodeImportForm::Macro)
+    }
+
+    /// A plugin that fails stops no build: the file is left out.
+    pub fn find_guessed_entry_point(&self, specifier: &[u8]) -> Option<Vec<u8>> {
+        self.find_entry_point_as(specifier, CodeImportForm::Guess)
+    }
+
+    fn find_entry_point_as(&self, specifier: &[u8], form: CodeImportForm) -> Option<Vec<u8>> {
         let resolution = self.resolver.resolve_code(&CodeRequest {
             specifier,
             importer: b"",
             directory: &self.code.working_directory,
             kind: CodeImportKind::EntryPoint,
-            form: CodeImportForm::Static,
+            form,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -392,6 +414,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.host.directory_of(importer),
             kind,
             form: CodeImportForm::Macro,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -451,6 +474,7 @@ fn resolve_entry_points(
             directory: &code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form: CodeImportForm::Static,
+            attributes: &[],
         });
         let failure = match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => {
@@ -489,7 +513,7 @@ fn find_config_of_program(
     let below = code
         .working_directory
         .strip_prefix(&host.directory_of(&found)[..]);
-    let is_of_project = below.is_some_and(|below| below.is_empty() || below[0] == b'/');
+    let is_of_project = below.is_some_and(|below| matches!(below.first(), None | Some(b'/')));
     let is_of_dependency = !is_of_project && bun_core::strings::contains(&found, b"/node_modules/");
     (!is_of_dependency).then_some(found)
 }
@@ -587,7 +611,7 @@ fn find_project_of_first_entry_point(
     else {
         return nearest;
     };
-    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.is_case_sensitive());
+    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.case_sensitivity());
     let referenced = config::load_referenced_projects_for_build(host, &nearest);
     let mut referenced = referenced.into_iter();
     referenced
@@ -697,11 +721,35 @@ pub(super) fn default_project(
     if let Json::Object(options) = &mut options {
         config::merge_compiler_options(options, config::compile_build_overrides(), &[]);
         options.retain(|option| option.0 != b"verbatimModuleSyntax" && option.0 != b"lib");
+        let settings = options_of_jsx(&code.jsx);
+        options.retain(|option| settings.iter().all(|setting| option.0 != setting.0));
+        options.extend(settings);
     }
     let directory = &code.working_directory;
     let mut project = config::without_config(host, directory, options, entry_paths.to_vec());
     project.files.retain(|path| is_typescript_file_name(path));
     project
+}
+
+fn options_of_jsx(settings: &JsxSettings) -> Vec<(Vec<u8>, Json)> {
+    let default = JsxSettings::default();
+    let text = |name: &[u8], value: Vec<u8>| (name.to_vec(), Json::String(value));
+    let mut options = Vec::new();
+    match settings.runtime {
+        JsxRuntime::Automatic => {
+            if settings.import_source != default.import_source {
+                options.push(text(b"jsxImportSource", settings.import_source.clone()));
+            }
+        }
+        JsxRuntime::Classic => {
+            options.push(text(b"jsx", b"react".to_vec()));
+            if settings.factory != default.factory || settings.fragment != default.fragment {
+                options.push(text(b"jsxFactory", settings.factory.join(&b'.')));
+                options.push(text(b"jsxFragmentFactory", settings.fragment.join(&b'.')));
+            }
+        }
+    }
+    options
 }
 
 fn choose_libraries(host: &dyn Host, options: &mut Options, libs: Libs<'_>) -> bool {

@@ -2,8 +2,10 @@ use super::computed::{is_inside, split_after_last_slash};
 use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::atom::{Atom, Interner};
-use crate::hir::JsxPragmas;
+use crate::hir::{JsxPragmas, JsxRuntimePragma};
+use crate::resolve::{MemoKind, basename, parent_directory};
 use bun_core::identifier::is_identifier;
+use bun_paths::portable::from_portable_specifier;
 use std::sync::OnceLock;
 
 const MAX_EXTENDED_CONFIGS: usize = 64;
@@ -50,13 +52,16 @@ impl JsxSettings {
             return None;
         }
         let text = |atom: Atom| atom.is_some().then(|| atoms.bytes(atom));
-        let runtime = pragmas.classic.map(|is_classic| match is_classic {
-            true => JsxRuntime::Classic,
-            false => JsxRuntime::Automatic,
-        });
+        let (runtime, is_development) = match pragmas.runtime {
+            None => (None, None),
+            Some(JsxRuntimePragma::Classic) => (Some(JsxRuntime::Classic), None),
+            Some(JsxRuntimePragma::Automatic { is_development }) => {
+                (Some(JsxRuntime::Automatic), is_development)
+            }
+        };
         let fields = JsxFields {
             runtime,
-            is_development: pragmas.is_development,
+            is_development,
             factory: text(pragmas.factory).and_then(split_members),
             fragment: text(pragmas.fragment_factory).and_then(split_members),
             import_source: text(pragmas.import_source).map(<[u8]>::to_vec),
@@ -145,13 +150,13 @@ pub(in crate::resolve) struct ConfigCaches<'h> {
 }
 
 impl<'h> ConfigCaches<'h> {
-    pub(in crate::resolve) fn new(are_small: bool) -> ConfigCaches<'h> {
+    pub(in crate::resolve) fn new(memo_kind: MemoKind) -> ConfigCaches<'h> {
         ConfigCaches {
-            by_directory: Memo::new(are_small),
+            by_directory: Memo::new(memo_kind),
             override_config: OnceLock::new(),
             in_working_directory: OnceLock::new(),
             default_settings: OnceLock::new(),
-            aot_package_settings: Memo::new(are_small),
+            aot_package_settings: Memo::new(memo_kind),
             is_development: OnceLock::new(),
             bun_run_assigns_class_fields: OnceLock::new(),
         }
@@ -180,7 +185,8 @@ impl JsxFields {
             is_development: emit.and_then(|emit| emit.1),
             factory: identifiers(b"jsxFactory"),
             fragment: identifiers(b"jsxFragmentFactory"),
-            import_source: string_entry(options, b"jsxImportSource").map(<[u8]>::to_vec),
+            import_source: string_entry(options, b"jsxImportSource")
+                .map(|text| from_portable_specifier(text).into_owned()),
         }
     }
 
@@ -213,15 +219,15 @@ struct ParsedConfig {
     paths: Option<Paths>,
     paths_directory: Vec<u8>,
     jsx: JsxFields,
-    emits_decorator_metadata: bool,
-    experimental_decorators: bool,
+    emits_decorator_metadata: Option<bool>,
+    experimental_decorators: Option<bool>,
     use_define_for_class_fields: Option<bool>,
     has_compiler_options: bool,
 }
 
 impl ParsedConfig {
     fn parse(path: &[u8], json: &Json) -> ParsedConfig {
-        let config_dir = dirname::<Posix>(path);
+        let config_dir = parent_directory(path);
         let extends = string_entry(json, b"extends")
             .filter(|text| !text.is_empty() && !is_in_node_modules(config_dir))
             .map(|text| join(config_dir, text));
@@ -244,8 +250,8 @@ impl ParsedConfig {
             paths_directory: base_url.clone().unwrap_or_else(|| config_dir.to_vec()),
             base_url,
             jsx: JsxFields::parse(options),
-            emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata") == Some(true),
-            experimental_decorators: bool_entry(options, b"experimentalDecorators") == Some(true),
+            emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata"),
+            experimental_decorators: bool_entry(options, b"experimentalDecorators"),
             use_define_for_class_fields: bool_entry(options, b"useDefineForClassFields"),
             has_compiler_options: true,
         }
@@ -259,8 +265,12 @@ impl ParsedConfig {
             self.paths_directory = parent.paths_directory;
         }
         self.jsx.inherit(parent.jsx);
-        self.emits_decorator_metadata |= parent.emits_decorator_metadata;
-        self.experimental_decorators = parent.experimental_decorators;
+        self.emits_decorator_metadata = self
+            .emits_decorator_metadata
+            .or(parent.emits_decorator_metadata);
+        self.experimental_decorators = self
+            .experimental_decorators
+            .or(parent.experimental_decorators);
         let use_define = parent.use_define_for_class_fields;
         self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
     }
@@ -287,12 +297,29 @@ impl<'h> Resolver<'h> {
     }
 
     pub fn transpile_settings(&self, path: &[u8]) -> &'h TranspileSettings {
-        if self.is_aot_source_of_dependency(path) {
-            return self.aot_package_settings(dirname::<Posix>(path));
+        self.transpile_settings_as(path, || is_javascript_file(self.host, path))
+    }
+
+    pub fn transpile_settings_as(
+        &self,
+        path: &[u8],
+        is_javascript: impl FnOnce() -> bool,
+    ) -> &'h TranspileSettings {
+        match self.is_aot_source_of_dependency(path, is_javascript) {
+            true => self.aot_package_settings(parent_directory(path)),
+            false => self.configured_transpile_settings(path),
         }
+    }
+
+    fn configured_transpile_settings(&self, path: &[u8]) -> &'h TranspileSettings {
         let config = match self.transpiles_by_working_directory() {
             true => self.code_config_in_working_directory(),
-            false if self.code_host().is_given_in_memory(path) => None,
+            false
+                if self.code_host().is_given_in_memory(path)
+                    && !self.is_under_tsconfig_override(path) =>
+            {
+                None
+            }
             false => self.enclosing_code_config(&self.code_host().directory_of(path)),
         };
         let create_default = || self.create_settings(&ParsedConfig::default());
@@ -313,11 +340,15 @@ impl<'h> Resolver<'h> {
         *self.config_caches().in_working_directory.get_or_init(find)
     }
 
-    fn is_aot_source_of_dependency(&self, path: &[u8]) -> bool {
+    fn is_aot_source_of_dependency(
+        &self,
+        path: &[u8],
+        is_javascript: impl FnOnce() -> bool,
+    ) -> bool {
         let working_directory = &self.code_options().working_directory;
-        !is_javascript_file(self.host, path)
+        !is_javascript()
             && (self.aot_package_directory(path)).is_some_and(|package| {
-                !contains_path(package, working_directory, self.host.is_case_sensitive())
+                !contains_path(package, working_directory, self.host.case_sensitivity())
             })
     }
 
@@ -327,7 +358,7 @@ impl<'h> Resolver<'h> {
             return known;
         }
         let stated = ancestors(directory)
-            .take_while(|&ancestor| strings::basename_posix(ancestor) != b"node_modules")
+            .take_while(|&ancestor| basename(ancestor) != b"node_modules")
             .map(|ancestor| inside(ancestor, b"package.json"))
             .filter(|path| self.is_file(path))
             .find_map(|path| self.read_config(&path).filter(|it| it.has_compiler_options));
@@ -341,8 +372,8 @@ impl<'h> Resolver<'h> {
                 is_development,
                 ..stated.jsx.apply_to(&JsxSettings::default())
             },
-            experimental_decorators: stated.experimental_decorators,
-            emits_decorator_metadata: stated.emits_decorator_metadata,
+            experimental_decorators: stated.experimental_decorators == Some(true),
+            emits_decorator_metadata: stated.emits_decorator_metadata == Some(true),
             use_define_for_class_fields: stated.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         });
@@ -434,8 +465,8 @@ impl<'h> Resolver<'h> {
                 is_development: self.is_jsx_development(),
                 ..config.jsx.apply_to(&self.code_options().jsx)
             },
-            experimental_decorators: config.experimental_decorators,
-            emits_decorator_metadata: config.emits_decorator_metadata,
+            experimental_decorators: config.experimental_decorators == Some(true),
+            emits_decorator_metadata: config.emits_decorator_metadata == Some(true),
             use_define_for_class_fields: config.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         })

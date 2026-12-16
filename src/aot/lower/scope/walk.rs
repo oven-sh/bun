@@ -7,6 +7,8 @@ mod statements;
 mod tests;
 mod walker;
 
+use std::cell::OnceCell;
+
 use bun_sema::bind::{Binding, Bound, ScopeId, SymbolId};
 use bun_sema::fold::{Decisions, TreeNode};
 use bun_sema::hir::{self, ClassId, ExprId, FnId, MemberId, StmtId};
@@ -17,8 +19,17 @@ use super::{BindingRef, ScopeInput, ScopeSlot};
 use crate::ir::FunctionKey;
 use crate::lower::commonjs::WrapperSlots;
 
+/// What a mention does to its binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    /// Also `a += 1`.
+    Store,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub(in crate::lower) struct WalkedFunctionId(pub(in crate::lower) u32);
+bun_sort::id_key! { WalkedFunctionId, |it| it.0, |number| WalkedFunctionId(number); }
 
 impl WalkedFunctionId {
     pub(in crate::lower) const MODULE_BODY: WalkedFunctionId = WalkedFunctionId(0);
@@ -28,14 +39,28 @@ impl WalkedFunctionId {
     }
 }
 
+/// When the closure of a function is made.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(in crate::lower) enum Made {
+    WhereDeclared,
+    AtFirstRead,
+    /// It is only called directly.
+    Never,
+}
+
+impl Made {
+    pub(in crate::lower) fn is_late(self) -> bool {
+        self != Made::WhereDeclared
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(in crate::lower) struct WalkedFunction {
     pub(in crate::lower) key: FunctionKey,
     pub(in crate::lower) creator: Option<WalkedFunctionId>,
     pub(in crate::lower) created_at: u32,
     pub(in crate::lower) hoisted_to: Option<ScopeId>,
-    pub(in crate::lower) is_made_late: bool,
-    pub(in crate::lower) is_only_called_directly: bool,
+    pub(in crate::lower) made: Made,
     pub(in crate::lower) is_laid_in_literal: bool,
 }
 
@@ -63,13 +88,30 @@ pub(super) struct EvalUse {
     pub(super) time: u32,
 }
 
+/// How often a place runs for one run of its function.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Runs {
+    Always,
+    Conditionally,
+    InLoop(u32),
+}
+
+impl Runs {
+    fn enclosing_loop(self) -> Option<u32> {
+        match self {
+            Runs::Always | Runs::Conditionally => None,
+            Runs::InLoop(index) => Some(index),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) struct DeclarationRead {
     pub(super) symbol: SymbolId,
     pub(super) function: FnId,
     pub(super) owner: WalkedFunctionId,
     pub(super) reader: WalkedFunctionId,
-    pub(super) enclosing_loop: Option<u32>,
+    pub(super) runs: Runs,
     pub(super) time: u32,
 }
 
@@ -110,12 +152,14 @@ pub(super) struct ScopeWalk {
     pub(super) use_counts: Vec<u8>,
     pub(super) function_references: Vec<(WalkedFunctionId, FnId)>,
     pub(super) calls_by_name: Vec<(ExprId, FnId)>,
+    pub(super) functions_calling_themselves: Vec<FnId>,
     pub(super) made_at_first_read: Vec<(SymbolId, FnId)>,
     pub(super) functions_laid_in_literals: Vec<FnId>,
     pub(super) created_at_each_read: Vec<SymbolId>,
     pub(super) is_looked_at: Vec<bool>,
     pub(super) names_handed_to_declarations: Vec<(SymbolId, FnId, u32)>,
     pub(super) functions_that_name_arguments: Vec<FnId>,
+    pub(super) functions_that_name_arguments_once: Vec<FnId>,
     pub(super) functions_created_before_loops: Vec<(StmtId, SymbolId)>,
     pub(super) declaration_reads: Vec<DeclarationRead>,
     pub(super) declarations_read_by_every_run: Vec<SymbolId>,
@@ -139,10 +183,36 @@ pub(super) struct ScopeWalk {
     pub(super) is_repeated_scope: Vec<bool>,
     pub(super) eval_variable_scopes: Vec<ScopeId>,
     pub(super) parameter_eval_variable_scopes: Vec<ScopeId>,
-    pub(super) has_wrapper_parameters: bool,
-    pub(super) wrapper_slots: WrapperSlots,
+    pub(super) wrapper: Wrapper,
     pub(super) has_values_of_each_run: bool,
-    pub(super) keeps_first_exports: bool,
+}
+
+/// What is left of the function that CommonJS wraps a file in.
+#[derive(Copy, Clone, Default, Debug)]
+pub(super) enum Wrapper {
+    #[default]
+    Gone,
+    GoneButForFirstExports,
+    Kept(WrapperSlots),
+}
+
+impl Wrapper {
+    #[inline]
+    pub(super) fn has_parameters(self) -> bool {
+        matches!(self, Wrapper::Kept(_))
+    }
+
+    #[inline]
+    pub(super) fn slots(self) -> WrapperSlots {
+        match self {
+            Wrapper::Gone | Wrapper::GoneButForFirstExports => WrapperSlots::default(),
+            Wrapper::Kept(slots) => slots,
+        }
+    }
+
+    fn keeps_first_exports(self) -> bool {
+        matches!(self, Wrapper::GoneButForFirstExports)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -163,16 +233,18 @@ enum Task {
 struct Context {
     function: WalkedFunctionId,
     lexical_scope: ScopeId,
-    enclosing_loop: Option<u32>,
+    runs: Runs,
     enclosing_try: Option<u32>,
-    is_repeated: bool,
-    is_conditional: bool,
+    is_in_closure: bool,
 }
 
 impl Context {
     fn conditional(self) -> Context {
         Context {
-            is_conditional: true,
+            runs: match self.runs {
+                Runs::Always | Runs::Conditionally => Runs::Conditionally,
+                Runs::InLoop(index) => Runs::InLoop(index),
+            },
             ..self
         }
     }
@@ -195,6 +267,8 @@ struct Walker<'x, 's> {
     is_commonjs: bool,
     file_scope: ScopeId,
     inner_module_parameters: Vec<SymbolId>,
+    /// The table of bodies of a bundle, which are walked as modules. `NONE` in other files.
+    literal_of_bodies: ExprId,
     jsx_uses: Vec<(ExprId, Binding)>,
     metadata_uses: Vec<(ClassId, Binding)>,
     class_decorators: Vec<(ClassId, ExprId)>,
@@ -202,6 +276,7 @@ struct Walker<'x, 's> {
     pending_stores: Vec<SymbolId>,
     unconditional_calls_of_super: FxHashSet<ExprId>,
     fields_evaluated_in_constructors: FxHashSet<MemberId>,
+    places_of_this_super_and_return: OnceCell<Vec<u32>>,
     clock: u32,
     number_walked: u32,
     is_only_called_or_tested: Vec<bool>,

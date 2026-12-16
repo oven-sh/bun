@@ -9,6 +9,7 @@ use super::{
     feature_of,
 };
 use crate::builtins::id::{BuiltinId, Feature};
+use crate::builtins::table;
 use crate::ir::generated::{FeatureUseKind, LocaleUseKind, UnseenCodeCause as EngineCause};
 
 pub fn used_features(result: &EngineResult) -> UsedFeatures {
@@ -33,11 +34,17 @@ fn from_records(
     let mut seen = FeatureSet::EMPTY;
     let mut named = FeatureSet::EMPTY;
     let mut used = Vec::new();
+    let mut builtin_functions = Vec::new();
     for (index, record) in features.iter().enumerate() {
         let Some(feature) = feature_of(record.feature) else {
             return UsedFeatures::default();
         };
-        if record.kind == FeatureUseKind::NamedAtRunTime || is_entered_by_bun_build(record) {
+        if feature == Feature::BuiltinFunctions && builtin_of(record.builtin).is_some() {
+            builtin_functions.push(record.builtin);
+            continue;
+        }
+        let may_enter_by_bun_build = is_entered_by_bun_build(record) && !names_bun_build(record);
+        if record.kind == FeatureUseKind::NamedAtRunTime || may_enter_by_bun_build {
             continue;
         }
         let is_named = matches!(
@@ -57,6 +64,7 @@ fn from_records(
             is_named,
         });
     }
+    builtin_functions.shared_sort_unstable();
     for used in &mut used {
         used.is_named = named.contains(used.feature);
     }
@@ -70,6 +78,8 @@ fn from_records(
         locales: used_locales(locales, text_of),
         starts_workers_from_unseen_code: true,
         names_bun_build: features.iter().any(names_bun_build),
+        can_reach_test_runner: !unseen.is_empty() || features.iter().any(leads_to_test_runner),
+        builtin_functions,
     }
 }
 
@@ -84,6 +94,18 @@ fn names_bun_build(record: &FeatureUseRecord) -> bool {
     record.kind == FeatureUseKind::Named
         && builtin_of(record.builtin).is_some()
         && is_entered_by_bun_build(record)
+}
+
+fn leads_to_test_runner(record: &FeatureUseRecord) -> bool {
+    if feature_of(record.feature) != Some(Feature::Test) {
+        return false;
+    }
+    let is_named = matches!(
+        record.kind,
+        FeatureUseKind::Named | FeatureUseKind::FoundByName
+    );
+    let hangs_under_no_name = |builtin| table::text_of(builtin).starts_with('%');
+    is_named || !builtin_of(record.builtin).is_some_and(hangs_under_no_name)
 }
 
 fn cause_of(cause: EngineCause) -> UnseenCodeCause {

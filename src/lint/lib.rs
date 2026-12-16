@@ -15,10 +15,7 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::iter_over_hash_type)]
-// For code that only builds error text, like the message for a file that doesn't parse or for a rejected option.
-// `#[optimize(size)]` roughly halves that code, and its speed doesn't matter. Nothing that runs for a file without
-// errors uses it.
-#![feature(optimize_attribute)]
+// `#[optimize(size)]` is for code that only builds error text. Nothing that runs for a file without errors has it.
 
 pub mod ast;
 pub mod code_path;
@@ -59,12 +56,12 @@ pub mod prelude {
     pub use crate::code_path::{CodePath, CurrentSegments, Segment, Traversal};
     pub use crate::context::{Cx, Details, IntoText, Report};
     pub use crate::fix::{Fix, Fixer};
-    pub use crate::language::{Global, LanguageOptions, SourceType};
+    pub use crate::language::{Global, LanguageOptions, SourceType, Tool};
     pub use crate::literal::Literal;
     pub use crate::no_state;
     pub use crate::options::{Json, Object, Options};
     pub use crate::regex::Regex;
-    pub use crate::rule::{Fixable, Kind, Message, Meta, NodeTags, On, Presets, Rule};
+    pub use crate::rule::{Fixable, Kind, Message, Meta, NodeTags, On, Presets, Rule, When};
     pub use crate::semantic::{
         Declaration, DeclarationKind, Reference, ReferenceFlags, Scope, ScopeKind, Symbol,
         Variable, VariableKind,

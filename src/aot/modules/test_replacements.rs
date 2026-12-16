@@ -39,7 +39,7 @@ enum LoadedObjectUse {
 
 impl FileBinder<'_, '_> {
     pub(super) fn note_what_a_spy_may_reach(&mut self) {
-        if !self.context.runs_tests {
+        if !self.context.runs_tests() {
             return;
         }
         let Some(source) = parsed_source(self.context.files, self.file) else {
@@ -142,6 +142,21 @@ impl FileBinder<'_, '_> {
     }
 
     fn replace_export(&mut self, spied_on: StandsFor, name: Atom) {
+        if let StandsFor::ImportedNamespace(module) | StandsFor::RequiredNamespace(module) =
+            spied_on
+            && let ModuleRef::Runtime(library) = self.context.modules.module_behind(module)
+            && !(table::module_data(library).flags).contains(table::ModuleFlags::HAS_SOURCE)
+        {
+            let module = ModuleRef::Runtime(library);
+            self.imports.namespaces_spied_on_whole.push(module);
+            return;
+        }
+        if let StandsFor::ImportedNamespace(module) = spied_on {
+            let found = self.context.modules.module_behind(module);
+            if found != module && self.context.modules.find_commonjs_file(found).is_some() {
+                self.imports.namespaces_spied_on_whole.push(found);
+            }
+        }
         let resolved = match spied_on {
             StandsFor::ImportedNamespace(module) => {
                 self.resolve_name(self.context.modules.module_behind(module), name)
@@ -179,7 +194,7 @@ impl FileBinder<'_, '_> {
     }
 
     pub(super) fn note_loads_handed_out(&mut self) {
-        if !self.context.runs_tests {
+        if !self.context.runs_tests() {
             return;
         }
         let (hir, bound, analysis, scan) = (self.hir, self.bound, self.analysis, self.scan);
@@ -529,6 +544,13 @@ fn allows_member(holder: BuiltinId, member: BuiltinId) -> bool {
     holder == test_runner_object() || leads_to_mocks(member) || leaves_modules_alone(member)
 }
 
+enum Loads {
+    Never,
+    /// With the names of the namespace imports.
+    InSight(Vec<SymbolId>),
+    HandedOn,
+}
+
 struct TestRunnerUses<'a, 's> {
     hir: &'a File<'s>,
     bound: &'a Bound<'s>,
@@ -539,13 +561,13 @@ struct TestRunnerUses<'a, 's> {
 }
 
 impl TestRunnerUses<'_, '_> {
-    fn find_loads(&self) -> Option<(bool, Vec<SymbolId>)> {
-        let (mut is_loaded, mut namespace_names) = (false, Vec::new());
+    fn find_loads(&self) -> Loads {
+        let mut loaded: Option<Vec<SymbolId>> = None;
         for (index, site) in self.analysis.import_sites.iter().enumerate() {
             if !(self.is_test_runner)(index) {
                 continue;
             }
-            is_loaded = true;
+            let namespace_names = loaded.get_or_insert_default();
             match site.kind {
                 ImportSiteKind::Import(import) => {
                     let name = self.bound.declared_symbol(Decl::ImportNamespace(import));
@@ -556,7 +578,7 @@ impl TestRunnerUses<'_, '_> {
                 ImportSiteKind::ImportEquals(import)
                     if self.hir[import].flags.contains(Flags::EXPORT) =>
                 {
-                    return None;
+                    return Loads::HandedOn;
                 }
                 ImportSiteKind::JsxRuntime
                 | ImportSiteKind::JsxPackage
@@ -571,22 +593,22 @@ impl TestRunnerUses<'_, '_> {
                 | ImportSiteKind::ExportStar(_)
                 | ImportSiteKind::ImportCall(_)
                 | ImportSiteKind::ImportByTestRunner(_)
-                | ImportSiteKind::RequireByTestRunner(_) => return None,
+                | ImportSiteKind::RequireByTestRunner(_) => return Loads::HandedOn,
             }
         }
-        Some((is_loaded, namespace_names))
+        loaded.map_or(Loads::Never, Loads::InSight)
     }
 
     fn shows_every_use(&self) -> bool {
         let (hir, bound, analysis, builtins) = (self.hir, self.bound, self.analysis, self.builtins);
-        let Some((is_loaded, namespace_names)) = self.find_loads() else {
-            return false;
-        };
         let mentioned = builtins.mentioned().iter();
         let mut mentioned = mentioned.map(|&builtin| table::canonical_id(builtin));
-        if !is_loaded && !mentioned.any(returns_test_runner_object) {
-            return true;
-        }
+        let namespace_names = match self.find_loads() {
+            Loads::HandedOn => return false,
+            Loads::InSight(namespace_names) => namespace_names,
+            Loads::Never if !mentioned.any(returns_test_runner_object) => return true,
+            Loads::Never => Vec::new(),
+        };
         let mut evals = bound.runtime.eval_scopes().iter();
         if evals.any(|&(call, _)| !analysis.decisions.is_dead_expr(call)) {
             return false;

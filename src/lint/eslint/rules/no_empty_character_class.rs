@@ -34,9 +34,9 @@ impl Rule for NoEmptyCharacterClass {
             {
                 // oxlint reports at the class.
                 let pattern_start = e.span().start + 1;
-                let report_span = match cx.language().is_oxlint {
-                    true => Span::new(pattern_start + node.start(), pattern_start + node.end()),
-                    false => e.span(),
+                let report_span = match cx.language().tool() {
+                    Tool::Oxlint => Span::new(pattern_start + node.start(), pattern_start + node.end()),
+                    Tool::Eslint => e.span(),
                 };
                 cx.report(report_span, UNEXPECTED).hint("[] matches nothing.");
             }

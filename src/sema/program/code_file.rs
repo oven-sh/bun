@@ -4,16 +4,17 @@ use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode, ParsedCodeFile
 use super::*;
 use crate::bind::{BindOptions, RuntimeBindOptions};
 use crate::file_analysis::{
-    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, analyze_file, analyze_file_again,
+    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, TreeChanges, analyze_file,
+    analyze_file_again, analyze_file_with_changes,
 };
-use crate::fold::{FoldInputs, StoredByMocks};
+use crate::fold::{Constant, Decisions, FoldInputs, StoredByMocks};
 use crate::hir_from_data::HostValue;
 use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
 use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
 use crate::resolve::{
     CodeImportForm, CodeImportKind, CodeParseRequest, CodeRequest, CodeResolution,
-    EarlyTransformRequest, HostPayload, HostResolution, JsxRuntime, JsxSettings, MacroRequest,
-    ParsedCode, TransformRequest, TranspileSettings, TreeChange,
+    EarlyTransformRequest, HostPayload, HostResolution, JsDocComments, JsxRuntime, JsxSettings,
+    MacroRequest, ParsedCode, TransformRequest, TranspileSettings, TreeChange, basename,
 };
 use std::cmp::Ordering;
 
@@ -78,9 +79,19 @@ pub(super) fn load_code_file<'s, 'r>(
     } = inputs;
     let key = target.key;
     let path = key.path;
+    let _step = file_steps::count(FileStep::LoadCode);
     let specifies_esm = Files::specifies_esm(resolver, options, path, false);
-    let settings = resolver.transpile_settings(path);
-    let mut tree = accept_tree(context, arena, key, settings, is_only_imported, text);
+    let is_javascript = is_javascript_file(context.host, path);
+    let settings = resolver.transpile_settings_as(path, || is_javascript);
+    let mut tree = accept_tree(
+        context,
+        arena,
+        key,
+        settings,
+        is_javascript,
+        is_only_imported,
+        text,
+    );
     debug_assert!(tree.hir.kind != FileKind::Declaration);
     write_what_other_files_say(&mut tree.hir, inputs, arena);
     tree.hir.runs_beside_loader = context.host.has_loader_at_run_time();
@@ -99,16 +110,16 @@ pub(super) fn load_code_file<'s, 'r>(
         let was_script =
             is_script_for_project && !tree.hir.has_module_syntax && !imports_jsx_factory;
         mark_as_module(&mut tree.hir);
-        tree.hir.is_script_for_project = was_script && tree.hir.is_forced_module;
-        tree.hir.is_script_with_code =
-            tree.hir.is_script_for_project && tree.hir.declares_beside_code();
+        tree.hir.script_for_project =
+            (was_script && tree.hir.is_forced_module).then(|| tree.hir.script_content());
     }
     if tree.hir.text.is_empty() && tree.hir.source_len as usize == tree.text.len() {
         tree.hir.text = std::mem::take(&mut tree.text);
     }
     let (bound, analyzed) = analyze(context, arena, key, settings, stored_by_mocks, &mut tree);
     if !tree.request.options.keeps_comments {
-        let is_read_later = crate::import_sites::may_spell_word_that_mock_looks_for;
+        let words = crate::import_sites::MockWordsInText::of(&tree.hir.text);
+        let is_read_later = |comment: &[u8]| words.may_be_spelled_in(comment);
         crate::erasure::keep_only_comments_beside_types_and(&mut tree.hir, arena, is_read_later);
     }
     rename_private_names_with(&mut tree.hir, &bound, atoms, path, |reference, _| {
@@ -145,6 +156,12 @@ fn write_what_other_files_say<'s>(
         ArenaFew::from_iter_in(inputs.exports_that_others_touch.iter().copied(), arena);
 }
 
+fn learns_unknown_import_of_texts(hir: &hir::File<'_>, constants: &[ImportedConstant]) -> bool {
+    let lacking = &hir.unknown_imports_of_texts;
+    let mut known = (constants.iter()).filter(|it| !matches!(it.value, Constant::BigInt(_)));
+    known.any(|it| lacking.contains(&it.name))
+}
+
 fn fold_inputs_of<'c, 's: 'c>(
     context: &'c CodeLoadContext<'_, 's, '_>,
     arena: &'s Arena,
@@ -169,8 +186,10 @@ fn resolve_analyzed_file<'s, 'r>(
     specifies_esm: bool,
     payload: Option<HostPayload>,
 ) -> ParsedCodeFile<'s, 'r> {
+    let step = file_steps::count(FileStep::ResolveImports);
     let code = resolve_code_imports(context, key, &parse.hir, &parse.bound, analyzed);
     let code = Box::new(code);
+    drop(step);
     summarize_resolved_file(context, key, parse, code, specifies_esm, payload)
 }
 
@@ -185,6 +204,7 @@ fn summarize_resolved_file<'s, 'r>(
 ) -> ParsedCodeFile<'s, 'r> {
     let (hir, bound) = (&parse.hir, &parse.bound);
     if !is_finished_later(&code.analyzed.analysis) {
+        let _step = file_steps::count(FileStep::FindBuiltins);
         code.add_implied(context, key, hir, bound, &mut payload);
     }
     code.requests = summarize_requests(context, key, hir, bound, &code);
@@ -211,7 +231,9 @@ pub(super) fn finish_code_file<'s, 'r>(
     let (hir, bound) = (&loaded.parse.hir, &loaded.parse.bound);
     let code = &mut loaded.code;
     let target_count = code.targets.len();
+    let step = file_steps::count(FileStep::FindBuiltins);
     code.add_implied(context, key, hir, bound, &mut loaded.payload);
+    drop(step);
     if code.targets.len() == target_count {
         return false;
     }
@@ -227,6 +249,7 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
     inputs: &LoadInputs<'_, 's>,
     from: AnalyzedAgainFrom,
 ) -> Option<ParsedCodeFile<'s, 'r>> {
+    let _step = file_steps::count(FileStep::LoadCode);
     let key = target.key;
     let ParsedCodeFile {
         mut parse,
@@ -234,6 +257,9 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
         mut code,
         payload,
     } = loaded;
+    if learns_unknown_import_of_texts(&parse.hir, inputs.imported_constants) {
+        return None;
+    }
     write_what_other_files_say(&mut parse.hir, inputs, arena);
     parse.hir.runs_beside_loader = context.host.has_loader_at_run_time();
     let previous = &code.analyzed;
@@ -243,7 +269,7 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
         is_library: context.host.is_library_file(key.path),
         host_values: previous.host_values,
         jsx: previous.jsx_mode,
-        own_name: arena.alloc_slice_copy(bun_paths::basename_posix(key.path)),
+        own_name: arena.alloc_slice_copy(basename(key.path)),
     };
     let AnalyzedAgain {
         analysis,
@@ -262,6 +288,7 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
     match has_same_import_sites {
         true => code.forget_implied(),
         false => {
+            let _step = file_steps::count(FileStep::ResolveImports);
             *code = resolve_code_imports(context, key, &parse.hir, &parse.bound, code.analyzed)
         }
     }
@@ -279,9 +306,9 @@ fn parse_options_of(
     context: &CodeLoadContext<'_, '_, '_>,
     path: &[u8],
     settings: &TranspileSettings,
+    is_javascript: bool,
 ) -> ParseOptions {
     let project = context.projects.governing_code(context, path);
-    let is_javascript = is_javascript_file(context.host, path);
     let options = project.unwrap_or(context.options).for_parsing();
     ParseOptions {
         experimental_decorators: !is_javascript
@@ -301,6 +328,7 @@ fn accept_tree<'s, 'r>(
     arena: &'s Arena,
     key: LoadKey<'r>,
     settings: &'r TranspileSettings,
+    is_javascript: bool,
     is_only_imported: bool,
     text: Cow<'static, [u8]>,
 ) -> AcceptedTree<'s, 'r> {
@@ -311,8 +339,11 @@ fn accept_tree<'s, 'r>(
     let request = CodeParseRequest {
         path,
         loader: key.loader,
-        options: parse_options_of(context, path, settings),
-        reads_jsdoc: is_javascript_file(host, path),
+        options: parse_options_of(context, path, settings, is_javascript),
+        jsdoc: match is_javascript {
+            true => JsDocComments::Read,
+            false => JsDocComments::Ignored,
+        },
         settings,
         declared_module_type: declared_module_type_of(context, path, is_only_imported),
     };
@@ -320,7 +351,10 @@ fn accept_tree<'s, 'r>(
         hir,
         host_values,
         payload,
-    } = host.parse_code(arena, &request, &text, atoms);
+    } = {
+        let _step = file_steps::count(FileStep::ParseCode);
+        host.parse_code(arena, &request, &text, atoms)
+    };
     AcceptedTree {
         hir,
         text,
@@ -430,7 +464,7 @@ fn analyze<'s, 'r>(
         is_library: host.is_library_file(path),
         host_values: tree.host_values,
         jsx: jsx_mode,
-        own_name: arena.alloc_slice_copy(bun_paths::basename_posix(path)),
+        own_name: arena.alloc_slice_copy(basename(path)),
     };
     let fold = fold_inputs_of(context, arena, stored_by_mocks);
     let (bound, analysis, host_values) =
@@ -447,10 +481,95 @@ fn analyze<'s, 'r>(
         is_package_type_module: resolver.is_package_type_module(path),
         package: resolver.enclosing_package(path),
         side_effects: resolver.declared_side_effects(path),
-        is_aot_source: !is_javascript_file(host, path) && resolver.is_in_aot_package(path),
+        is_aot_source: tree.request.jsdoc == JsDocComments::Ignored
+            && resolver.is_in_aot_package(path),
         import_meta_main,
     };
     (bound, analyzed)
+}
+
+#[derive(Default)]
+struct ChangesMade {
+    has_settled_evals: bool,
+    copies: CopiesMade,
+}
+
+/// The constants are declared before the factories are copied.
+#[derive(Default, PartialEq, Eq)]
+enum CopiesMade {
+    #[default]
+    None,
+    Constants,
+    ConstantsAndFactories,
+}
+
+/// The changes of a tree for which the host asks nothing of the imports.
+struct ChangesOfHost<'c, 'a, 's, 'r> {
+    made: &'c mut ChangesMade,
+    context: &'c CodeLoadContext<'a, 's, 'r>,
+    arena: &'s Arena,
+    payload: &'c mut Option<HostPayload>,
+}
+
+impl<'s> ChangesOfHost<'_, '_, 's, '_> {
+    fn settle_evals(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if hir.known_evaluations.is_empty()
+            || std::mem::replace(&mut self.made.has_settled_evals, true)
+        {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let settled = host.find_settled_evals(hir, bound, atoms);
+        if settled.is_empty() {
+            return false;
+        }
+        hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
+        true
+    }
+
+    fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        if self.made.copies != CopiesMade::None {
+            return false;
+        }
+        self.made.copies = CopiesMade::Constants;
+        let host = self.context.host;
+        host.declare_constants(hir, bound, self.payload) == TreeChange::Changed
+    }
+
+    fn copy_factories(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if std::mem::replace(&mut self.made.copies, CopiesMade::ConstantsAndFactories)
+            == CopiesMade::ConstantsAndFactories
+        {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        host.copy_factories(self.arena, atoms, hir, bound, decisions, self.payload)
+            == TreeChange::Changed
+    }
+}
+
+impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
+    fn change_bound_tree(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
+        self.settle_evals(hir, bound) || self.declare_constants(hir, bound)
+    }
+
+    fn change_folded_tree(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if self.settle_evals(hir, bound) {
+            return true;
+        }
+        let has_declared = self.declare_constants(hir, bound);
+        self.copy_factories(hir, bound, decisions) || has_declared
+    }
 }
 
 fn analyze_with_host<'s>(
@@ -468,6 +587,7 @@ fn analyze_with_host<'s>(
     let settings = tree.request.settings;
     let resolve = |specifier: &[u8]| resolve_macro_import(context, path, specifier);
     let mut is_transformed = false;
+    let mut changes_made = ChangesMade::default();
     if let Some(module_format) = find_format_by_syntax(&tree.hir) {
         let mut request = EarlyTransformRequest {
             path,
@@ -477,11 +597,25 @@ fn analyze_with_host<'s>(
             settings,
             import_meta_main: file.import_meta_main,
         };
+        let _step = file_steps::count(FileStep::TransformTree);
         is_transformed =
             host.transform_tree_before_binding(arena, atoms, &mut request, &mut tree.payload);
     }
     loop {
-        let (bound, analysis) = analyze_file(&mut tree.hir, bind, fold, file, atoms, arena);
+        // The host's changes have to see the uses that `write_defined_paths` adds.
+        let (bound, analysis) = match is_transformed && !fold.may_write_defined_paths() {
+            false => analyze_file(&mut tree.hir, bind, fold, file, atoms, arena),
+            true => {
+                let mut changes = ChangesOfHost {
+                    made: &mut changes_made,
+                    context,
+                    arena,
+                    payload: &mut tree.payload,
+                };
+                let hir = &mut tree.hir;
+                analyze_file_with_changes(hir, bind, fold, file, atoms, arena, &mut changes)
+            }
+        };
         if bound.ran_out_of_stack {
             drop(bound);
             tree.replace_after_stack_overflow(context, arena);
@@ -513,7 +647,10 @@ fn analyze_with_host<'s>(
                 settings,
                 import_meta_main: file.import_meta_main,
             };
-            match host.transform_tree(arena, atoms, &mut request, &mut tree.payload) {
+            let step = file_steps::count(FileStep::TransformTree);
+            let change = host.transform_tree(arena, atoms, &mut request, &mut tree.payload);
+            drop(step);
+            match change {
                 TreeChange::Changed => continue,
                 TreeChange::ChangedAndUnfinished => {
                     is_transformed = false;
@@ -521,6 +658,30 @@ fn analyze_with_host<'s>(
                 }
                 TreeChange::Unchanged => {}
             }
+        }
+        let defined_this = fold.list_defined_this(&tree.hir, &bound);
+        if !fold.names_in_place().is_empty() || !defined_this.is_empty() {
+            let mut request = TransformRequest {
+                path,
+                hir: &mut tree.hir,
+                bound: &bound,
+                analysis: &analysis,
+                settings,
+                import_meta_main: file.import_meta_main,
+            };
+            let change = host.write_defined_paths(arena, atoms, &mut request, &defined_this);
+            if change != TreeChange::Unchanged {
+                continue;
+            }
+        }
+        let mut changes = ChangesOfHost {
+            made: &mut changes_made,
+            context,
+            arena,
+            payload: &mut tree.payload,
+        };
+        if changes.change_folded_tree(&mut tree.hir, &bound, &analysis.decisions) {
+            continue;
         }
         return (bound, analysis, file.host_values);
     }
@@ -548,8 +709,11 @@ pub(super) fn import_meta_main(
     let (is_entry_point, count) = (context.is_entry_point(file), context.entry_point_count());
     match (is_entry_point, count) {
         _ if context.host.may_any_file_become_main_module() => None,
+        (false, _) if context.is_entry_point_by_another_loader(file) => None,
         (false, _) => Some(false),
         (true, 1) if file.path.len() != key.path.len() => None,
+        // A worker that runs the entry point is not the main module.
+        (true, 1) if context.host.may_start_workers() => None,
         (true, 1) => Some(true),
         (true, _) => None,
     }
@@ -566,6 +730,7 @@ fn resolve_macro_import(
         directory: &context.host.directory_of(importer),
         kind: CodeImportKind::Import,
         form: CodeImportForm::Macro,
+        attributes: &[],
     };
     match context.host.resolve_code(&request) {
         HostResolution::Unclaimed => {}

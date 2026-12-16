@@ -2,6 +2,11 @@ use crate::cli::script_or_command::{
     LAUNCHER_SUFFIXES, RUNNABLE_EXTENSIONS, is_runnable_file, nearest_package_json,
     read_package_json,
 };
+use bun_core::ZBox;
+use bun_paths::{Path, from_portable};
+use bun_sort::SharedSort;
+use bun_standalone_graph::program_file::is_program_file;
+use bun_sys::converted_spelling;
 
 const INDEX_FILES: [&[u8]; 4] = [b"index.ts", b"index.tsx", b"index.mts", b"index.js"];
 
@@ -120,7 +125,8 @@ impl EntryPointError {
                     b"\". Choose one:",
                 ]);
                 for (name, written) in entries {
-                    write(&[b"\n  bun compile ", written, b" --outfile ", name]);
+                    let path = from_portable(written);
+                    write(&[b"\n  bun compile ", &path, b" --outfile ", name]);
                 }
             }
         }
@@ -135,9 +141,7 @@ fn index_file_list() -> Vec<u8> {
 pub(super) fn find_default_entry_point(
     working_directory: &[u8],
 ) -> Result<DefaultEntryPoint, EntryPointError> {
-    use bun_paths::platform::Auto;
-    use bun_paths::resolve_path::join_abs_string;
-    let package_json = join_abs_string::<Auto>(working_directory, &[b"package.json"]).to_vec();
+    let package_json = join(working_directory, b"package.json");
     if let Some(contents) = read_package_json(&package_json) {
         return find_package_entry_point(working_directory, package_json, &contents);
     }
@@ -167,14 +171,15 @@ pub(super) fn find_named_entry_point(
         return Ok(NamedEntryPoint::AsWritten);
     }
     // An earlier `bun compile serve` wrote `./serve`. It is not source, and hides no other file.
-    let is_executable = is_native_executable(&join(working_directory, written));
-    if !is_executable && find_file(working_directory, written).is_some() {
+    let path = join(working_directory, written);
+    let is_output = is_native_executable(&path) || is_program_file(&ZBox::from_bytes(&path));
+    if !is_output && find_file(working_directory, written).is_some() {
         return Ok(NamedEntryPoint::AsWritten);
     }
     if let Some(path) = find_source_file(working_directory, written) {
         return Ok(NamedEntryPoint::SourceFile(path));
     }
-    if !is_executable && is_runnable_file(written, working_directory) {
+    if !is_output && is_runnable_file(written, working_directory) {
         return Ok(NamedEntryPoint::AsWritten);
     }
     let executable_name = strip_scope(written);
@@ -243,9 +248,8 @@ fn is_native_executable(path: &[u8]) -> bool {
 
 /// The first bytes of the file, at most as many as `buffer` holds. Nothing if it can't be read.
 fn read_start<'a>(path: &[u8], buffer: &'a mut [u8]) -> &'a [u8] {
-    // Otherwise opening a named pipe waits for a writer.
-    let without_waiting = if cfg!(unix) { bun_sys::O::NONBLOCK } else { 0 };
-    let flags = bun_sys::O::RDONLY | without_waiting;
+    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+    let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
     let length = bun_sys::File::openat(bun_core::Fd::cwd(), path, flags, 0)
         .and_then(|file| file.read_all(buffer))
         .unwrap_or(0);
@@ -261,7 +265,8 @@ pub(super) fn is_script_without_extension(working_directory: &[u8], written: &[u
 /// `#!/usr/bin/env node`, `#!/usr/local/bin/bun run`
 fn has_script_shebang(path: &[u8]) -> bool {
     let mut buffer = [0u8; 256];
-    let Some(start) = read_start(path, &mut buffer).strip_prefix(b"#!") else {
+    let start = bun_core::strings::without_utf8_bom(read_start(path, &mut buffer));
+    let Some(start) = start.strip_prefix(b"#!") else {
         return false;
     };
     let line_length = bun_core::strings::index_of_char_usize(start, b'\n').unwrap_or(start.len());
@@ -277,7 +282,8 @@ fn is_named_by_bin(path: &[u8]) -> bool {
         return false;
     };
     let executables = parse_manifest(directory, &package_json, &contents).executables;
-    executables.iter().any(|it| join(directory, &it.1) == path)
+    (executables.iter())
+        .any(|it| join(directory, &converted_spelling(&it.1, from_portable)) == path)
 }
 
 fn find_package_executable(
@@ -294,13 +300,17 @@ fn find_package_executable(
         return Ok(PackageExecutable::NotProvided { executable_names });
     };
     let (_, written) = executables.swap_remove(index);
-    if is_outside(package_directory, &join(package_directory, &written)) {
+    let path = join(
+        package_directory,
+        &converted_spelling(&written, from_portable),
+    );
+    if is_outside(package_directory, &path) {
         return Err(EntryPointError::ExecutableOutsidePackage {
             package_json,
             written,
         });
     }
-    match find_file(package_directory, &written) {
+    match find_file(package_directory, &path) {
         Some(path) => Ok(PackageExecutable::Found(path)),
         None => Err(EntryPointError::NamedFileMissing {
             field: PackageField::Bin,
@@ -355,7 +365,7 @@ fn installed_packages(node_modules: &[u8]) -> Vec<Vec<u8>> {
             Some(_) => packages.push(name),
         }
     }
-    packages.sort_unstable();
+    packages.shared_sort();
     packages
 }
 
@@ -372,13 +382,14 @@ fn directory_entries(path: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn is_outside(directory: &[u8], path: &[u8]) -> bool {
-    use bun_paths::resolve_path::{ParentEqual, is_parent_or_equal};
+    use bun_paths::{ParentEqual, is_parent_or_equal};
     is_parent_or_equal(directory, path) == ParentEqual::Unrelated
 }
 
 fn join(directory: &[u8], path: &[u8]) -> Vec<u8> {
-    use bun_paths::platform::Auto;
-    bun_paths::resolve_path::join_abs_string::<Auto>(directory, &[path]).to_vec()
+    let mut joined = Path::resolve(&[directory, path]);
+    joined.copy_trailing_sep_from(path);
+    joined.to_vec()
 }
 
 fn find_package_entry_point(
@@ -416,7 +427,7 @@ fn find_package_entry_point(
             };
         }
     };
-    match find_file(directory, &written) {
+    match find_file(directory, &converted_spelling(&written, from_portable)) {
         Some(path) => Ok(DefaultEntryPoint {
             path,
             executable_name: executable_name.into(),
@@ -442,9 +453,9 @@ struct PackageManifest {
 fn parse_manifest(directory: &[u8], package_json: &[u8], contents: &[u8]) -> PackageManifest {
     bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(package_json, contents);
-    let (mut log, arena) = (bun_ast::Log::init(), bun_alloc::Arena::new());
+    let (log, arena) = (bun_ast::Log::init(), bun_alloc::Arena::new());
     let root =
-        bun_parsers::json::parse_package_json_utf8(&source, &mut log, &arena).unwrap_or_default();
+        bun_parsers::json::parse_package_json_utf8(&source, &log, &arena).unwrap_or_default();
     let string_member = |name: &[u8]| -> Option<Vec<u8>> {
         Some(root.get(name)?.as_utf8_string_literal()?.to_vec())
     };
@@ -475,8 +486,7 @@ fn parse_manifest(directory: &[u8], package_json: &[u8], contents: &[u8]) -> Pac
 }
 
 fn strip_scope(package_name: &[u8]) -> &[u8] {
-    let after_last_slash = package_name.rsplit(|&byte| byte == b'/').next();
-    after_last_slash.unwrap_or(package_name)
+    bun_core::strings::after_last_char(package_name, b'/')
 }
 
 fn find_index_file(directory: &[u8]) -> Option<Box<[u8]>> {
@@ -486,13 +496,11 @@ fn find_index_file(directory: &[u8]) -> Option<Box<[u8]>> {
 }
 
 fn find_file(directory: &[u8], path: &[u8]) -> Option<Box<[u8]>> {
-    use bun_paths::platform::Auto;
-    use bun_paths::resolve_path::join_abs_string_checked;
-    let absolute_path = join_abs_string_checked::<Auto>(directory, &[path])?;
-    if bun_core::strings::contains_char(absolute_path, 0) {
+    let absolute_path = join(directory, path);
+    if bun_core::strings::contains_char(&absolute_path, 0) {
         return None;
     }
-    let absolute_path = bun_core::ZBox::from_bytes(absolute_path);
+    let absolute_path = bun_core::ZBox::from_vec(absolute_path);
     match bun_sys::exists_at_type(bun_core::Fd::cwd(), &absolute_path) {
         Ok(bun_sys::ExistsAtType::File) => Some(absolute_path.as_bytes().into()),
         Ok(bun_sys::ExistsAtType::Directory) | Err(_) => None,

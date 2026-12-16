@@ -1,0 +1,1 @@
+globalThis.requireone = () => require("./one");

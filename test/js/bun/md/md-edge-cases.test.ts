@@ -1741,12 +1741,42 @@ describe("inputs the parser cannot address", () => {
     ]).toContainEqual(JSON.parse(stdout.trim() || '"NO_OUTPUT"'));
     expect(exitCode).toBe(0);
   }, 30_000);
+
+  test.each([
+    ["a WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536 }).buffer`],
+    ["a shared WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536, maximum: 65536, shared: true }).buffer`],
+    ["a resizable ArrayBuffer", `new ArrayBuffer(2 ** 32, { maxByteLength: 2 ** 32 })`],
+  ])("render and react reject %s past the limit without copying it", async (_, create) => {
+    const script = `
+      let buffer;
+      try {
+        buffer = ${create};
+      } catch {
+        console.log(JSON.stringify("SKIP"));
+        process.exit(0);
+      }
+      const before = process.resourceUsage().maxRSS;
+      const codes = [Bun.markdown.render, Bun.markdown.react].map(run => {
+        try {
+          run(buffer);
+        } catch (e) {
+          return e.code;
+        }
+      });
+      console.log(JSON.stringify({ codes, grewByGiB: (process.resourceUsage().maxRSS - before) >> 20 }));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(["SKIP", { codes: ["ERR_OUT_OF_RANGE", "ERR_OUT_OF_RANGE"], grewByGiB: 0 }]).toContainEqual(
+      JSON.parse(stdout.trim() || '"NO_OUTPUT"'),
+    );
+    expect(exitCode).toBe(0);
+  });
 });
 
 describe("documents whose block metadata the parser cannot address", () => {
-  // Block offsets are u32s too, so `block_bytes` (the flat buffer of block
-  // headers and verbatim-line records) is capped independently of the input
-  // length. Filling the real ~4 GiB cap needs ~256M blocks, so the child
+  // Block headers and verbatim-line records are capped independently of the
+  // input length. Filling the real ~4 GiB cap needs ~256M blocks, so the child
   // shrinks it through `setMaxMarkdownBlockBytesForTesting`
   // (bun:internal-for-testing) and proves the exact boundary: a document
   // whose metadata lands exactly on the cap renders, and one more block (or
@@ -1756,7 +1786,7 @@ describe("documents whose block metadata the parser cannot address", () => {
     const script = `
       import { setMaxMarkdownBlockBytesForTesting } from "bun:internal-for-testing";
       // One single-line paragraph costs exactly one 16-byte BlockHeader plus
-      // one 12-byte VerbatimLine in block_bytes, with no alignment padding.
+      // one 12-byte VerbatimLine.
       const PARAGRAPH_BYTES = 16 + 12;
       const AT_LIMIT = 40;
       const paragraphs = n => Array.from({ length: n }, (_, i) => "p" + i).join("\\n\\n");

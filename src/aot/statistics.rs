@@ -7,6 +7,7 @@ use std::time::Instant;
 #[cfg(not(test))]
 use bun_aot_interface::statistics::limit_values;
 use bun_core::current_work::{self, set_step_of_build};
+use bun_core::file_steps;
 use bun_threading::Guarded;
 
 pub use self::limit_values::{HOST_ARCHITECTURE, LimitValues, limit_of_queries};
@@ -117,62 +118,27 @@ struct Instructions {
 
 #[cfg(target_os = "linux")]
 mod instructions {
-    use core::ffi::{c_int, c_long, c_void};
+    use core::ffi::c_int;
     use std::sync::OnceLock;
 
-    use bun_sys::Fd;
+    use bun_core::file_steps::InstructionCounter;
 
     use super::Instructions;
 
-    unsafe extern "C" {
-        fn syscall(number: c_long, ...) -> c_long;
-        fn read(file: c_int, buffer: *mut c_void, count: usize) -> isize;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    const PERF_EVENT_OPEN: c_long = 298;
-    #[cfg(target_arch = "aarch64")]
-    const PERF_EVENT_OPEN: c_long = 241;
-    const CLOSE_ON_EXEC: c_long = 8;
     const INHERIT: u64 = 1 << 1;
     const INHERIT_IN_THREADS_ALONE: u64 = 1 << 35;
 
-    fn open_counter(thread: c_int, inherit: u64) -> Option<c_int> {
-        const HARDWARE: u64 = 0;
-        const SIZE: u64 = 64;
-        const INSTRUCTIONS: u64 = 1;
-        const EXCLUDE_KERNEL: u64 = 1 << 5;
-        const EXCLUDE_HYPERVISOR: u64 = 1 << 6;
-        let flags = inherit | EXCLUDE_KERNEL | EXCLUDE_HYPERVISOR;
-        let attributes: [u64; 8] = [HARDWARE | SIZE << 32, INSTRUCTIONS, 0, 0, 0, flags, 0, 0];
-        // SAFETY: the kernel reads the 64 bytes that the size names and keeps no pointer.
-        let file = unsafe {
-            syscall(
-                PERF_EVENT_OPEN,
-                attributes.as_ptr(),
-                thread as c_long,
-                -1 as c_long,
-                -1 as c_long,
-                CLOSE_ON_EXEC,
-            )
-        };
-        (file >= 0).then_some(file as c_int)
-    }
-
-    fn open_counters(inherit: u64) -> Vec<c_int> {
-        let flags = bun_sys::O::RDONLY | bun_sys::O::DIRECTORY;
-        let name = bun_core::ZBox::from_bytes(b"/proc/self/task");
-        let Ok(folder) = bun_sys::openat(Fd::cwd(), &name, flags, 0) else {
+    fn open_counters(inherit: u64) -> Vec<InstructionCounter> {
+        let Ok(folder) = bun_sys::Dir::open(b"/proc/self/task") else {
             return Vec::new();
         };
-        let _close = bun_sys::CloseOnDrop::new(folder);
-        let mut entries = bun_sys::dir_iterator::iterate(folder);
+        let mut entries = bun_sys::dir_iterator::iterate(folder.fd());
         let mut counters = Vec::new();
         while let Ok(Some(entry)) = entries.next() {
             let thread = bun_core::fmt::parse_int::<c_int>(entry.name.slice_u8(), 10).ok();
-            match thread.map(|thread| open_counter(thread, inherit)) {
+            match thread.map(|thread| InstructionCounter::open(thread, inherit)) {
                 Some(Some(counter)) => counters.push(counter),
-                Some(None) if counters.is_empty() => return Vec::new(),
+                Some(None) if counters.is_empty() => break,
                 _ => {}
             }
         }
@@ -180,7 +146,7 @@ mod instructions {
     }
 
     pub(super) fn so_far() -> Option<Instructions> {
-        static COUNTERS: OnceLock<[Vec<c_int>; 2]> = OnceLock::new();
+        static COUNTERS: OnceLock<[Vec<InstructionCounter>; 2]> = OnceLock::new();
         let [with_child_processes, of_this_process] = COUNTERS.get_or_init(|| {
             [
                 open_counters(INHERIT),
@@ -193,16 +159,13 @@ mod instructions {
         })
     }
 
-    fn sum_of(counters: &[c_int]) -> Option<u64> {
+    fn sum_of(counters: &[InstructionCounter]) -> Option<u64> {
         if counters.is_empty() {
             return None;
         }
         let mut sum = 0u64;
-        for &counter in counters {
-            let mut count = 0u64;
-            // SAFETY: it writes at most the eight bytes of `count`.
-            let size = unsafe { read(counter, (&raw mut count).cast(), size_of::<u64>()) };
-            if size == size_of::<u64>() as isize {
+        for counter in counters {
+            if let Some(count) = counter.read() {
                 sum += count;
             }
         }
@@ -258,6 +221,7 @@ impl StageClock {
         }
         self.running = Some((stage, Instant::now()));
         if logs_stages() {
+            file_steps::begin_counting();
             let info = process_info();
             self.cpu_at_start = info.cpu;
             self.kernel_time_at_start = info.in_kernel;
@@ -279,6 +243,7 @@ impl StageClock {
             self.times[stage as usize] += wall;
             set_step_of_build(None);
             if logs_stages() {
+                log_file_steps(stage);
                 let info = process_info();
                 let cpu = info.cpu.saturating_sub(self.cpu_at_start);
                 let in_kernel = info.in_kernel.saturating_sub(self.kernel_time_at_start);
@@ -307,6 +272,18 @@ impl StageClock {
         for stage in Stage::ALL {
             statistics.add_time(stage, self.time_of(stage));
         }
+    }
+}
+
+fn log_file_steps(stage: Stage) {
+    for (step, instructions, times) in file_steps::take_counts() {
+        bun_core::print_errorln!(
+            "AOT steps of files: {} | {} | {} times | instructions {:.6} M",
+            stage.name(),
+            step,
+            times,
+            instructions as f64 / 1e6,
+        );
     }
 }
 

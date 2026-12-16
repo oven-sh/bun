@@ -17,10 +17,9 @@ mod written_members;
 
 pub use self::imports::find_module_export;
 pub use self::module_cache::{KeyOfModuleCache, is_module_cache, is_table_of_loaders};
-pub use self::module_values::{
-    commonjs_variable_builtin, reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in,
-};
+pub use self::module_values::commonjs_variable_builtin;
 pub use self::resolver::FileFacts;
+use self::resolver::PartOfFile;
 pub use self::runtime_dialect::set_natives;
 pub use self::unnamed_uses::can_lay_key_that_native_code_asks_of_process;
 use super::names::BuiltinNames;
@@ -28,19 +27,21 @@ use super::runtime_uses::RuntimeUses;
 use super::table::{
     self, BuiltinId, Intrinsic, Mutability, Platforms, RuntimeFunction, RuntimeModule,
 };
-use bun_sema::atom::{Atom, Interner};
+use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Bound, CommonJsVariable, SymbolId};
 use bun_sema::fold::{Constant, Decisions};
 use bun_sema::hir::{self, Chain, ExprId, ExprKind, Keyword, MemberKey, NodeData, TypeNodeKind};
 use bun_sema::import_sites::ImportSiteKind;
+pub use bun_sema::import_sites::{reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in};
 use bun_sema::module_format::ModuleFormat;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum SourceDialect {
     Program,
+    #[default]
     Runtime,
 }
 
@@ -54,6 +55,11 @@ impl BuiltinPath {
     pub fn locked_builtin(self) -> Option<BuiltinId> {
         let is_locked = self.mutability == Mutability::AlwaysLocked;
         (is_locked && table::is_legal_builtin_constant(self.id)).then_some(self.id)
+    }
+
+    pub fn locked_number(self) -> Option<f64> {
+        let is_locked = self.mutability == Mutability::AlwaysLocked;
+        is_locked.then(|| table::number_constant(self.id)).flatten()
     }
 }
 
@@ -211,6 +217,15 @@ pub fn passes_every_assertion(
     true
 }
 
+/// How the members of the language that no name reaches are kept.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum LanguageMembers {
+    Held,
+    #[default]
+    AskedOfText,
+    LeftToUnseenCode,
+}
+
 pub struct ResolveInput<'a, 's> {
     pub hir: &'a hir::File<'s>,
     pub bound: &'a Bound<'s>,
@@ -223,8 +238,7 @@ pub struct ResolveInput<'a, 's> {
     pub dialect: SourceDialect,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
-    pub holds_language: bool,
-    pub is_text_asked: bool,
+    pub language_members: LanguageMembers,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -258,10 +272,24 @@ impl CommonJsBuiltins {
     }
 }
 
+#[derive(Copy, Clone, Default, Debug)]
+enum UnknownLoads {
+    #[default]
+    None,
+    OfBuiltinModules,
+    OfPaths,
+}
+
 struct WhereMoreIsHandedOn {
     uses: RuntimeUses,
-    loads_unknown_modules: bool,
-    hands_on_loader_of_paths: bool,
+    unknown_loads: UnknownLoads,
+}
+
+struct ExposedReceivers {
+    held: WhereMoreIsHandedOn,
+    replaced_members: Box<[BuiltinId]>,
+    opened_holders: Box<[BuiltinId]>,
+    stores_loader_functions: bool,
 }
 
 struct WhereTestsLayNamesAbove {
@@ -283,9 +311,11 @@ pub struct ResolvedBuiltins {
     evaluated_texts: Box<[EvaluatedText]>,
     module_object_mentions: Box<[ModuleObjectMention]>,
     may_store_path_of_main_module: bool,
+    exposes_global_object: bool,
     stores_with_module_exports: Box<[ExprId]>,
     replaced_members: Box<[BuiltinId]>,
     opened_holders: Box<[BuiltinId]>,
+    replaces_promise: bool,
     names_added: Box<[(BuiltinId, Atom)]>,
     spy_calls: Box<[SpyCall]>,
     hands_spy_on: bool,
@@ -298,20 +328,24 @@ pub struct ResolvedBuiltins {
     tables_of_loaders_written: Box<[ExprId]>,
     unlocked: OnceLock<Arc<[u32]>>,
     mentioned: Box<[BuiltinId]>,
-    #[cfg(test)]
+    source_evaluator_escapes: bool,
+    may_call_unnamed_evaluator: bool,
     exposed: Box<[BuiltinId]>,
     uses: RuntimeUses,
-    loads_unknown_modules: bool,
-    hands_on_loader_of_paths: bool,
+    unknown_loads: UnknownLoads,
     where_hooks_of_instanceof_exist: Option<Box<WhereMoreIsHandedOn>>,
     hooks_of_instanceof_may_exist: OnceLock<()>,
     where_tests_lay_names_above: Option<Box<WhereTestsLayNamesAbove>>,
     tests_lay_names_above: OnceLock<()>,
+    imported_replacements: Box<[(BuiltinId, ExprId)]>,
+    exposed_receivers: Option<Box<ExposedReceivers>>,
+    are_receivers_exposed: OnceLock<()>,
     can_come_by_hook_of_instanceof: bool,
     keys_taken_out_of_module_cache: Box<[KeyOfModuleCache]>,
     entries_deleted_from_module_cache: Box<[ExprId]>,
     entries_stored_in_module_cache: Box<[ExprId]>,
     places_that_hand_module_cache_on: Box<[ExprId]>,
+    passed_module_caches: Box<[ExprId]>,
     keys_of_entries_handed_on: Box<[KeyOfModuleCache]>,
     loses_sight_of_module_cache: bool,
     hands_module_cache_on: bool,
@@ -485,6 +519,11 @@ impl ResolvedBuiltins {
         &self.opened_holders
     }
 
+    /// Not found in a test run.
+    pub fn replaces_promise(&self) -> bool {
+        self.replaces_promise
+    }
+
     pub fn names_added(&self) -> &[(BuiltinId, Atom)] {
         &self.names_added
     }
@@ -529,9 +568,28 @@ impl ResolvedBuiltins {
         &self.mentioned
     }
 
+    pub fn exposes_global_object(&self) -> bool {
+        self.exposes_global_object
+    }
+
     pub fn mentions_evaluator(&self) -> bool {
-        let evaluators =
-            table::BuiltinFlags::EVALUATES_TEXT | table::BuiltinFlags::RUNS_UNSEEN_CODE;
+        self.mentions_any_of(
+            table::BuiltinFlags::EVALUATES_TEXT | table::BuiltinFlags::RUNS_UNSEEN_CODE,
+        )
+    }
+
+    /// `f instanceof Function`, `Function.prototype.call` and `typeof eval` evaluate nothing.
+    pub fn evaluator_comes_out(&self) -> bool {
+        self.source_evaluator_escapes || self.mentions_any_of(table::BuiltinFlags::RUNS_UNSEEN_CODE)
+    }
+
+    pub fn may_call_unnamed_evaluator(&self, hir: &hir::File<'_>) -> bool {
+        self.may_call_unnamed_evaluator
+            || (hir.exprs.iter())
+                .any(|expr| matches!(expr.kind, ExprKind::String(known::constructor)))
+    }
+
+    fn mentions_any_of(&self, evaluators: table::BuiltinFlags) -> bool {
         let loads_by_name = [
             BuiltinId::ModuleRequire,
             BuiltinId::ImportMetaRequire,
@@ -545,12 +603,14 @@ impl ResolvedBuiltins {
         })
     }
 
-    #[cfg(test)]
     pub fn exposed(&self) -> &[BuiltinId] {
         &self.exposed
     }
 
     fn find_what_holds_where_more_is_handed_on(&self) -> Option<&WhereMoreIsHandedOn> {
+        if self.are_receivers_exposed.get().is_some() {
+            return self.exposed_receivers.as_deref().map(|it| &it.held);
+        }
         if self.tests_lay_names_above.get().is_some() {
             return self
                 .where_tests_lay_names_above
@@ -578,6 +638,28 @@ impl ResolvedBuiltins {
             Some(found) => &found.names_asked_for,
             None => &[],
         }
+    }
+
+    /// Values of other files that replace members of built-in objects, each with the object.
+    pub fn imported_replacements(&self) -> &[(BuiltinId, ExprId)] {
+        &self.imported_replacements
+    }
+
+    /// Called where one of `imported_replacements` reads `this`. Returns what is replaced, opened and stored then.
+    pub fn expose_receivers(&self) -> (&[BuiltinId], &[BuiltinId], bool) {
+        self.are_receivers_exposed.get_or_init(|| ());
+        match &self.exposed_receivers {
+            Some(exposed) => (
+                &exposed.replaced_members,
+                &exposed.opened_holders,
+                exposed.stores_loader_functions,
+            ),
+            None => (&[], &[], false),
+        }
+    }
+
+    pub fn are_receivers_exposed(&self) -> bool {
+        self.are_receivers_exposed.get().is_some()
     }
 
     pub fn note_that_tests_lay_names_above(&self) -> (&[BuiltinId], &[BuiltinId], bool) {
@@ -611,18 +693,19 @@ impl ResolvedBuiltins {
         self.uses
     }
 
-    pub fn loads_unknown_modules(&self) -> bool {
+    fn unknown_loads(&self) -> UnknownLoads {
         match self.find_what_holds_where_more_is_handed_on() {
-            Some(held) => held.loads_unknown_modules,
-            None => self.loads_unknown_modules,
+            Some(held) => held.unknown_loads,
+            None => self.unknown_loads,
         }
     }
 
+    pub fn loads_unknown_modules(&self) -> bool {
+        !matches!(self.unknown_loads(), UnknownLoads::None)
+    }
+
     pub fn hands_on_loader_of_paths(&self) -> bool {
-        match self.find_what_holds_where_more_is_handed_on() {
-            Some(held) => held.hands_on_loader_of_paths,
-            None => self.hands_on_loader_of_paths,
-        }
+        matches!(self.unknown_loads(), UnknownLoads::OfPaths)
     }
 
     pub fn keys_of_entries_handed_on(&self) -> &[KeyOfModuleCache] {
@@ -643,6 +726,10 @@ impl ResolvedBuiltins {
 
     pub fn places_that_hand_module_cache_on(&self) -> &[ExprId] {
         &self.places_that_hand_module_cache_on
+    }
+
+    pub fn passes_module_cache(&self, place: ExprId) -> bool {
+        self.passed_module_caches.contains(&place)
     }
 
     pub fn reaches_module_cache(&self) -> bool {
@@ -671,7 +758,7 @@ impl ResolvedBuiltins {
 }
 
 pub fn resolve_file(input: &ResolveInput<'_, '_>) -> ResolvedBuiltins {
-    resolver::run(input, None, None)
+    resolver::run(input, None)
 }
 
 pub fn resolve_within(
@@ -679,5 +766,5 @@ pub fn resolve_within(
     ranges: &[Range<u32>],
     facts: &FileFacts,
 ) -> ResolvedBuiltins {
-    resolver::run(input, Some(ranges), Some(facts))
+    resolver::run(input, Some(PartOfFile::new(ranges, Some(facts))))
 }

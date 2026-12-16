@@ -2,6 +2,7 @@ import { S3Client } from "bun";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterAll, describe, expect, test } from "bun:test";
 import { isMacOS, isWindows, tempDir } from "harness";
+import { closeSync, openSync, truncateSync } from "node:fs";
 import zlib from "node:zlib";
 import { join } from "path";
 
@@ -194,15 +195,47 @@ describe("Bun.Image", () => {
     expect((await res.bytes()).subarray(8, 12)).toEqual(Buffer.from("WEBP"));
   });
 
+  test("Bun.file() input can have up to 256 MiB, like a path", async () => {
+    using dir = tempDir("image-file-size", { "src.png": cornersPng });
+    const path = join(String(dir), "src.png");
+    const outcome = (image: Bun.Image) =>
+      image.metadata().then(
+        ({ format }) => format,
+        error => error.code,
+      );
+    const limit = 256 * 1024 * 1024;
+
+    truncateSync(path, limit);
+    const file = Bun.file(path);
+    expect(await outcome(file.image())).toBe("png");
+
+    truncateSync(path, limit + 1);
+    expect(await outcome(new Bun.Image(path))).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
+    expect(await outcome(file.image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
+    expect(await outcome(file.slice(0, cornersPng.length).image())).toBe("png");
+    const fd = openSync(path, "r");
+    try {
+      expect(await outcome(Bun.file(fd).image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
+    } finally {
+      closeSync(fd);
+    }
+
+    truncateSync(path, cornersPng.length);
+    expect(await outcome(file.image())).toBe("png");
+    expect(file.size).toBe(cornersPng.length);
+  });
+
   // Store-backed Blob sources are read at terminal time through the Blob's
   // own store dispatch. The Bun.file() test above covers the file store; this
   // covers the S3 download callback (bytes and error arm) and the synchronous
   // in-memory delivery.
   test("S3 and zero-length in-memory Blob sources are read through the same chain", async () => {
+    const ranges: (string | null)[] = [];
     using server = Bun.serve({
       port: 0,
       fetch(req) {
         const { pathname } = new URL(req.url);
+        ranges.push(req.headers.get("range"));
         if (req.method === "GET" && pathname.endsWith("/src.png")) {
           return new Response(cornersPng, { headers: { "Content-Type": "image/png" } });
         }
@@ -230,6 +263,7 @@ describe("Bun.Image", () => {
       // Second terminal reuses the downloaded bytes.
       expect((await fromS3.png().bytes())[0]).toBe(0x89);
       expect(await client.file("src.png").image().metadata()).toEqual({ width: 4, height: 3, format: "png" });
+      expect(ranges).toEqual([null, null]);
 
       // Download failure rejects the terminal with the S3 error.
       expect(
@@ -535,7 +569,7 @@ describe("Bun.Image", () => {
     }
 
     // Walk a JPEG byte-stream and concatenate every APP2 `ICC_PROFILE\0`
-    // segment's payload. libjpeg-turbo splits profiles above 65 519 bytes
+    // segment's payload. The encoder splits profiles above 65 519 bytes
     // into multiple APP2 markers with sequence + total-count header; this
     // helper reassembles them regardless of whether the source needed
     // splitting. Returns null when no ICC_PROFILE APP2 is found.
@@ -562,9 +596,8 @@ describe("Bun.Image", () => {
     // Walk a WebP RIFF container and return the ICCP chunk payload.
     // Layout: "RIFF" · u32le(riff_size) · "WEBP" · { fourcc(4) ·
     // u32le(chunk_size) · payload · pad-to-even }…  A non-VP8X WebP
-    // (plain `WebPEncodeRGBA` output) only has a single VP8/VP8L chunk
-    // and returns null here. libwebpmux wraps the bitstream in VP8X +
-    // ICCP when a profile is attached.
+    // only has a single VP8/VP8L chunk and returns null here. The encoder
+    // wraps the bitstream in VP8X + ICCP when a profile is attached.
     function extractWebpIccp(webp: Uint8Array): Uint8Array | null {
       if (webp.length < 12) return null;
       const dv = new DataView(webp.buffer, webp.byteOffset, webp.byteLength);
@@ -579,8 +612,8 @@ describe("Bun.Image", () => {
     }
 
     // Distinctive binary payload that round-trips through the PNG codec's
-    // deflate/inflate and libjpeg-turbo's APP2 chunking without
-    // modification. Neither library validates ICC internals. The wide byte
+    // deflate/inflate and the JPEG codec's APP2 chunking without
+    // modification. Neither codec validates ICC internals. The wide byte
     // range (0-255, prime-step LCG) exercises binary-safe transport so a
     // stray text-mode decode would corrupt and fail the round-trip. 384
     // bytes fits comfortably in a single APP2 segment; the multi-segment
@@ -588,7 +621,7 @@ describe("Bun.Image", () => {
     const fakeProfile = new Uint8Array(384);
     for (let i = 0; i < fakeProfile.length; i++) fakeProfile[i] = (i * 37 + 11) & 0xff;
 
-    // Above libjpeg-turbo's 65 519-byte per-APP2 split threshold so the
+    // Above the 65 519 bytes that fit in an APP2 segment, so the
     // PNG → JPEG path emits two APP2 segments and exercises the
     // reassembly loop in `extractJpegIcc`. Built once for the multi-
     // segment test only — most tests use the small profile to keep the
@@ -666,11 +699,8 @@ describe("Bun.Image", () => {
     });
 
     test("> 64 KiB profile splits across multiple APP2 segments and reassembles", async () => {
-      // libjpeg-turbo splits at 65 519 bytes per APP2; 70 000 forces two
-      // segments and exercises the seq/total header ordering the extractor
-      // loop walks across. If this breaks because libjpeg-turbo's cap
-      // changes, shift the threshold — the goal is "> one segment", not
-      // the exact number.
+      // An APP2 segment has room for 65 519 bytes; 70 000 forces two and
+      // exercises the seq/total header ordering the extractor loop walks across.
       const src = pngWithIccp(cornersPng, bigProfile);
       const jpg = await new Bun.Image(src).jpeg({ quality: 90 }).bytes();
       // Count the APP2 ICC_PROFILE segments to confirm the split happened
@@ -719,8 +749,8 @@ describe("Bun.Image", () => {
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
     });
 
-    // ── WebP ICCP carry-through — libwebpmux/libwebpdemux wrap the raw
-    // VP8/VP8L bitstream in a VP8X container so the ICCP chunk can travel
+    // ── WebP ICCP carry-through — the raw VP8/VP8L bitstream is
+    // wrapped in a VP8X container so the ICCP chunk can travel
     // alongside. Covers decode-side (WebP→PNG), encode-side (PNG→WebP,
     // both lossy and lossless), WebP→WebP round-trip, geometry ops
     // preserving the profile through a WebP encode, and the no-profile
@@ -729,7 +759,7 @@ describe("Bun.Image", () => {
     test("PNG iCCP transfers to WebP encode — ICCP chunk in output", async () => {
       const src = pngWithIccp(cornersPng, fakeProfile);
       const webp = await new Bun.Image(src).webp({ quality: 90 }).bytes();
-      // libwebpmux wraps the bitstream in VP8X when any extended chunk is
+      // The bitstream is wrapped in VP8X when any extended chunk is
       // attached. First chunk after the RIFF header must be VP8X with the
       // ICCP flag (bit 5 of byte 0 of the VP8X body) set.
       expect(String.fromCharCode(...webp.subarray(12, 16))).toBe("VP8X");
@@ -741,9 +771,8 @@ describe("Bun.Image", () => {
 
     test("PNG iCCP transfers to lossless WebP encode", async () => {
       // VP8L has a different bitstream chunk from VP8; the VP8X + ICCP
-      // wrapping must still work. Lossless path is separate from lossy
-      // (`WebPEncodeLosslessRGBA` vs `WebPEncodeRGBA`), so both need
-      // coverage.
+      // wrapping must still work. Lossless path is separate from lossy,
+      // so both need coverage.
       const src = pngWithIccp(cornersPng, fakeProfile);
       const webp = await new Bun.Image(src).webp({ lossless: true }).bytes();
       const got = extractWebpIccp(webp);
@@ -754,8 +783,8 @@ describe("Bun.Image", () => {
     test("WebP ICCP transfers to PNG encode — demux extracts the profile", async () => {
       // Build the WebP via Bun.Image (PNG-with-iCCP → WebP) so the test
       // doesn't hand-assemble a VP8X container, then decode THAT WebP
-      // and re-encode to PNG. This exercises `WebPDemuxGetChunk` on the
-      // decode side.
+      // and re-encode to PNG. This exercises the search for the
+      // chunk on the decode side.
       const srcPng = pngWithIccp(cornersPng, fakeProfile);
       const webp = await new Bun.Image(srcPng).webp({ lossless: true }).bytes();
       const outPng = await new Bun.Image(webp).png().bytes();
@@ -779,6 +808,37 @@ describe("Bun.Image", () => {
       const got = extractWebpIccp(webp);
       expect(got).not.toBeNull();
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
+    });
+
+    // All that Bun.Image encodes is RGB, whatever the source was.
+    describe("a profile that is not for RGB", () => {
+      function profileFor(colorSpace: string): Uint8Array {
+        const profile = Buffer.alloc(200, 1);
+        profile.write(colorSpace, 16, "latin1");
+        profile.write("acsp", 36, "latin1");
+        return profile;
+      }
+      async function profilesOf(src: Uint8Array) {
+        const img = () => new Bun.Image(src);
+        return [
+          extractPngIccp(await img().png().bytes()),
+          extractPngIccp(await img().png({ palette: true }).bytes()),
+          extractJpegIcc(await img().jpeg().bytes()),
+          extractWebpIccp(await img().webp().bytes()),
+          extractWebpIccp(await img().webp({ lossless: true }).bytes()),
+        ].map(it => it && Buffer.from(it));
+      }
+
+      test.each(["GRAY", "CMYK", "Lab "])("%s does not get into the output", async colorSpace => {
+        const src = pngWithIccp(cornersPng, profileFor(colorSpace));
+        expect(await profilesOf(src)).toEqual([null, null, null, null, null]);
+      });
+
+      test("is told from one that is", async () => {
+        const profile = profileFor("RGB ");
+        const src = pngWithIccp(cornersPng, profile);
+        expect(await profilesOf(src)).toEqual(Array(5).fill(profile));
+      });
     });
 
     test("WebP without ICCP stays a bare VP8/VP8L — no VP8X wrapper added", async () => {
@@ -847,7 +907,7 @@ describe("Bun.Image", () => {
       expectQuadrants(data, w, 0.5);
     });
 
-    // libjpeg warns "extraneous bytes before marker 0xd9" and finishes the decode.
+    // djpeg warns "extraneous bytes before marker 0xd9" and finishes the decode.
     test.each([
       ["CMYK", cmykJpeg],
       ["YCCK", ycckJpeg],
@@ -888,7 +948,7 @@ describe("Bun.Image", () => {
     expect(raw).toEqual({ width: 4, height: 2, format: "jpeg" });
   });
 
-  // libjpeg skips stray bytes before a marker with a warning, so the decode accepts this file.
+  // The decoder skips stray bytes before a marker, so it accepts this file.
   // The orientation reader has to skip them too, or the picture comes out sideways with no error.
   test("EXIF Orientation=6 survives junk bytes before the APP1 segment", async () => {
     const jpg = await new Bun.Image(makePng(4, 2, (x, y) => [x * 60, y * 200, 128, 255])).jpeg({ quality: 90 }).bytes();
@@ -905,7 +965,7 @@ describe("Bun.Image", () => {
     expect([jpg[2], jpg[3]]).toEqual([0xff, 0xe0]);
     const app0End = 4 + ((jpg[4] << 8) | jpg[5]);
     const withExif = Buffer.concat([jpg.subarray(0, app0End), app1, jpg.subarray(app0End)]);
-    // Zero bytes, then 0xFF00: libjpeg's next_marker() discards both kinds.
+    // Zero bytes, then 0xFF00: the decoder discards both kinds.
     const junk = Buffer.from([...new Array<number>(14).fill(0), 0xff, 0x00]);
     const withJunk = Buffer.concat([jpg.subarray(0, app0End), junk, app1, jpg.subarray(app0End)]);
 
@@ -1168,6 +1228,99 @@ describe("Bun.Image", () => {
       // Explicit "dataurl" arg accepted, anything else throws.
       expect(await new Bun.Image(src).placeholder("dataurl")).toBe(url);
       expect(() => new Bun.Image(src).placeholder("hash" as any)).toThrow(/dataurl/);
+    });
+
+    // 640x8 is scaled down to 100x1.
+    const placeholderSizes = ["1x1", "2x1", "1x2", "2x2", "3x3", "8x1", "100x1", "1x100", "100x2", "640x8", "64x64"];
+    // As close as the few bits of a ThumbHash get.
+    const placeholderColors = [
+      [255, "6f7b81ff"],
+      [128, "6f7b8188"],
+    ] as const;
+    test.each(placeholderSizes.flatMap(size => placeholderColors.map(it => [size, ...it] as const)))(
+      ".placeholder() of %s pixels of one color, with an alpha of %d, is of one color",
+      async (size, alpha, color) => {
+        const [w, h] = size.split("x").map(Number);
+        const url = await new Bun.Image(makePng(w, h, () => [110, 120, 130, alpha])).placeholder();
+        const { data } = decodePngRaw(await new Bun.Image(url).png().bytes());
+        expect([...new Set(data.toHex().match(/.{8}/g))]).toEqual([color]);
+      },
+    );
+
+    test(".placeholder() does not depend on resize()", async () => {
+      const noise = (x: number, y: number, seed: number) => (x * 73 + y * 151 + ((x * y * seed) % 83) * 3) & 255;
+      const src = makePng(240, 240, (x, y) => [noise(x, y, 5), noise(x, y, 11), noise(x, y, 17), 255]);
+      const jpeg = await new Bun.Image(src).jpeg({ quality: 95 }).bytes();
+      const placeholder = await new Bun.Image(jpeg).placeholder();
+      expect(await new Bun.Image(jpeg).resize(8, 8).placeholder()).toBe(placeholder);
+    });
+
+    describe(".jpeg({ maxBytes })", () => {
+      const noisy = makePng(96, 64, (x, y) => [
+        (x * x * 7 + y * 13) & 255,
+        (x * y * 5) & 255,
+        (y * y * 3 + x) & 255,
+        255,
+      ]);
+      const at = (quality: number) => new Bun.Image(noisy).jpeg({ quality }).bytes();
+
+      async function searchByHand(maxBytes: number, quality: number) {
+        let [low, high] = [1, quality - 1];
+        let smallest = await at(quality);
+        let fitting: Uint8Array | undefined;
+        if (smallest.length <= maxBytes) return smallest;
+        for (let i = 0; i < 5 && low <= high; i++) {
+          const middle = (low + high) >> 1;
+          const out = await at(middle);
+          if (out.length < smallest.length) smallest = out;
+          if (out.length <= maxBytes) [fitting, low] = [out, middle + 1];
+          else high = middle - 1;
+        }
+        return fitting ?? smallest;
+      }
+
+      test.each([90, 100, 2, 1])("at quality %p gives what separate encodes give", async quality => {
+        const sizes = await Promise.all([1, 30, 44, 45, 70, 89, 90, 100].map(async q => (await at(q)).length));
+        for (const maxBytes of [0, ...sizes, ...sizes.map(size => size - 1)]) {
+          const got = await new Bun.Image(noisy).jpeg({ quality, maxBytes }).bytes();
+          expect(got).toEqual(await searchByHand(maxBytes, quality));
+        }
+      });
+
+      test("gives what .jpeg() gives when that fits", async () => {
+        for (const progressive of [false, true]) {
+          expect(await new Bun.Image(noisy).resize(40).jpeg({ maxBytes: Infinity, progressive }).bytes()).toEqual(
+            await new Bun.Image(noisy).resize(40).jpeg({ progressive }).bytes(),
+          );
+        }
+      });
+
+      test("fits a limit between two qualities", async () => {
+        const [low, high] = [(await at(20)).length, (await at(80)).length];
+        const got = await new Bun.Image(noisy).jpeg({ maxBytes: high - 1 }).bytes();
+        expect(got.length).toBeWithin(low, high);
+      });
+
+      test("a later .jpeg() drops the limit", async () => {
+        const image = new Bun.Image(noisy).jpeg({ quality: 90, maxBytes: 0 });
+        expect((await image.bytes()).length).toBeLessThan((await at(90)).length);
+        for (const options of [{ quality: 90 }, { quality: 90, maxBytes: undefined }]) {
+          expect(await image.jpeg({ maxBytes: 0 }).jpeg(options).bytes()).toEqual(await at(90));
+        }
+      });
+
+      test("other formats do not read it", async () => {
+        expect(await new Bun.Image(noisy).png({ maxBytes: -1 } as any).bytes()).toEqual(
+          await new Bun.Image(noisy).png().bytes(),
+        );
+        expect(await new Bun.Image(noisy).jpeg({ maxBytes: 0 }).png().bytes()).toEqual(
+          await new Bun.Image(noisy).png().bytes(),
+        );
+      });
+
+      test.each([["1"], [null], [NaN], [-1]])("throws on %p", maxBytes => {
+        expect(() => new Bun.Image(noisy).jpeg({ maxBytes: maxBytes as any })).toThrow("maxBytes");
+      });
     });
 
     test(".jpeg({progressive: true}) emits SOF2 (multi-scan)", async () => {
@@ -1739,7 +1892,7 @@ describe("Bun.Image.backend", () => {
 
   // Same input → both backends → both must round-trip pixels exactly. The
   // system path goes through ImageIO/WIC + vImage; the bun path is
-  // bun_png/libwebp + Highway. Reflect/rotate are pure permutations so byte
+  // bun_png/bun_webp + Highway. Reflect/rotate are pure permutations so byte
   // equality holds; resize uses lanczos3 (the only filter the system path
   // accepts) so we just check dimensions and that it's not all-black.
   test.each(["bun", "system"] as const)("backend=%s pipeline parity", async backend => {

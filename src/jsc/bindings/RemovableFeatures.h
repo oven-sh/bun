@@ -8,13 +8,8 @@ extern "C" JSC::EncodedJSValue Bun__createStandInForRemovedBinding(JSC::JSGlobal
 
 namespace Bun {
 
-struct RemovedFunction {
-    ASCIILiteral name;
-    ASCIILiteral api;
-    unsigned length { 0 };
-    bool hasPrototype { true };
-};
-JSC::JSValue createRemovedFunction(JSC::JSGlobalObject*, JSC::RemovableFeature, const RemovedFunction&);
+JSC::JSValue createRemovedSQLFunction(JSC::JSGlobalObject*, ASCIILiteral name, unsigned length, bool hasPrototype);
+bool isRemovedSQLFunction(JSC::JSValue);
 template<JSC::RemovableFeature feature, auto function, uint32_t builtin, typename Realm>
 ALWAYS_INLINE std::invoke_result_t<decltype(function), Realm> createRemovableBinding(Realm realm)
 {
@@ -41,3 +36,4 @@ ALWAYS_INLINE std::invoke_result_t<decltype(function), Realm> createRemovableBin
 extern "C" bool Bun__throwIfModuleIsRemoved(JSC::JSGlobalObject*, uint16_t feature, const char* specifier, size_t length, Bun::ErrorCode = Bun::ErrorCode::ERR_MODULE_NOT_FOUND);
 extern "C" void Bun__prepareTrimmedExecutable();
 extern "C" [[noreturn]] void Bun__abortForRemovedLocaleData();
+extern "C" [[noreturn]] void Bun__abortForRemovedICUData(uint16_t feature, const char* item, size_t itemLength);

@@ -3,9 +3,15 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Enforce consistent relative URL style.
 pub struct RelativeUrlStyle {
-    always: bool,
+    mode: Mode,
 }
 
 const NEVER: &Message = &Message::new("", "Remove the `./` prefix from the relative URL.");
@@ -19,7 +25,7 @@ impl Rule for RelativeUrlStyle {
     type State<'a> = ();
 
     fn new(options: &Options) -> Self {
-        RelativeUrlStyle { always: options.str(0) == Some("always") }
+        RelativeUrlStyle { mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never } }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
@@ -43,7 +49,7 @@ impl Rule for RelativeUrlStyle {
         let after_quote = first_arg.span().start + 1;
         let dot_slash_span = Span::new(after_quote, after_quote + 2);
         match first_arg.kind() {
-            ExprKind::String(url) if self.always => {
+            ExprKind::String(url) if self.mode == Mode::Always => {
                 if !matches!(url.bytes().first(), Some(b'.' | b'/')) && is_safe_to_add_dot_slash(url.bytes(), base) {
                     cx.report(first_arg, ALWAYS).fix(|fixer| fixer.insert_before(Span::empty(after_quote), "./"));
                 }
@@ -54,7 +60,7 @@ impl Rule for RelativeUrlStyle {
                     cx.report(first_arg, NEVER).fix(|fixer| fixer.remove(dot_slash_span));
                 }
             }
-            ExprKind::Template(template) if !self.always && template.raw(0).starts_with(b"./") => {
+            ExprKind::Template(template) if self.mode == Mode::Never && template.raw(0).starts_with(b"./") => {
                 cx.report(first_arg, NEVER).suggest(REMOVE, |fixer| fixer.remove(dot_slash_span));
             }
             _ => {}
@@ -91,8 +97,8 @@ fn is_safe_to_add_dot_slash(url: &[u8], base: Option<&[u8]>) -> bool {
     let mut rest = url.iter().copied().filter(|it| !is_tab_or_newline(*it));
     match rest.next() {
         // The URL keeps the last segment of the base's path, and before `#` also its query.
-        None | Some(b'#') => base.and_then(parse_base).is_some_and(|it| it.is_directory && !it.has_query),
-        Some(b'?') => base.and_then(parse_base).is_some_and(|it| it.is_directory),
+        None | Some(b'#') => base.and_then(parse_base).is_some_and(|it| it.path_ends_with_slash && !it.has_query),
+        Some(b'?') => base.and_then(parse_base).is_some_and(|it| it.path_ends_with_slash),
         Some(b'/' | b'\\') => false,
         // `a:b` has a scheme.
         Some(first) if first.is_ascii_alphabetic() => rest.find(|it| !is_scheme_byte(*it)) != Some(b':'),
@@ -101,9 +107,21 @@ fn is_safe_to_add_dot_slash(url: &[u8], base: Option<&[u8]>) -> bool {
 }
 
 struct Base {
-    /// The path ends with a `/`.
-    is_directory: bool,
+    path_ends_with_slash: bool,
     has_query: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SchemeType {
+    File,
+    SpecialNotFile,
+    NotSpecial,
+}
+
+impl SchemeType {
+    fn is_special(self) -> bool {
+        self != SchemeType::NotSpecial
+    }
 }
 
 /// `None` if it isn't a URL, or if it's one that a relative URL can't be resolved against. Non-ASCII host names aren't
@@ -116,35 +134,41 @@ fn parse_base(base: &[u8]) -> Option<Base> {
         return None;
     }
     let scheme = scheme.to_ascii_lowercase();
-    let is_file = scheme == b"file";
-    let is_special = is_file || matches!(&scheme[..], b"http" | b"https" | b"ws" | b"wss" | b"ftp");
-    let is_slash = |it: u8| it == b'/' || is_special && it == b'\\';
+    let scheme_type = match &scheme[..] {
+        b"file" => SchemeType::File,
+        b"http" | b"https" | b"ws" | b"wss" | b"ftp" => SchemeType::SpecialNotFile,
+        _ => SchemeType::NotSpecial,
+    };
+    let is_slash = |it: u8| it == b'/' || scheme_type.is_special() && it == b'\\';
     let slashes = rest.iter().take_while(|it| is_slash(**it)).count();
     // After `https:` any number of slashes, even none, comes before the host.
-    let before_authority = if is_special && !is_file { Some(slashes) } else { (slashes >= 2).then_some(2) };
+    let before_authority = match scheme_type {
+        SchemeType::SpecialNotFile => Some(slashes),
+        SchemeType::File | SchemeType::NotSpecial => (slashes >= 2).then_some(2),
+    };
     let path_and_more = match before_authority {
         Some(before_authority) => {
             let after = rest.get(before_authority..)?;
             let end = after.iter().take_while(|it| !is_slash(**it) && !matches!(it, b'?' | b'#')).count();
             let (authority, after) = after.split_at_checked(end)?;
-            validate_authority(authority, is_special, is_file)?;
+            validate_authority(authority, scheme_type)?;
             after
         }
-        None if slashes == 0 && !is_file => return None,
+        None if slashes == 0 && scheme_type != SchemeType::File => return None,
         None => rest,
     };
     let path = path_and_more.get(..strings::index_of_any(path_and_more, b"?#").unwrap_or(path_and_more.len()))?;
     let last_segment = path.get(path.len() - path.iter().rev().take_while(|it| !is_slash(**it)).count()..)?;
     let is_dots = matches!(&last_segment.to_ascii_lowercase()[..], b"." | b".." | b"%2e" | b".%2e" | b"%2e." | b"%2e%2e");
     Some(Base {
-        is_directory: if path.is_empty() { is_special } else { last_segment.is_empty() || is_dots },
+        path_ends_with_slash: if path.is_empty() { scheme_type.is_special() } else { last_segment.is_empty() || is_dots },
         has_query: path_and_more.get(path.len()) == Some(&b'?'),
     })
 }
 
 /// `user:password@host:port`
-fn validate_authority(authority: &[u8], is_special: bool, is_file: bool) -> Option<()> {
-    if is_file {
+fn validate_authority(authority: &[u8], scheme_type: SchemeType) -> Option<()> {
+    if scheme_type == SchemeType::File {
         // `file://C:/` has no host.
         let is_drive_letter = matches!(authority, [letter, b':' | b'|'] if letter.is_ascii_alphabetic());
         return (authority.is_empty() || is_drive_letter || is_valid_domain(authority)).then_some(());
@@ -167,8 +191,8 @@ fn validate_authority(authority: &[u8], is_special: bool, is_file: bool) -> Opti
     })?;
     let is_valid_host = match host {
         None => true,
-        Some(b"") => !is_special && credentials_end.is_none() && port.is_none(),
-        Some(host) if is_special => is_valid_domain(host),
+        Some(b"") => !scheme_type.is_special() && credentials_end.is_none() && port.is_none(),
+        Some(host) if scheme_type.is_special() => is_valid_domain(host),
         Some(host) => !host.iter().any(|it| is_forbidden_host_code_point(*it)),
     };
     (port_number < 1 << 16 && is_valid_host).then_some(())

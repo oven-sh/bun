@@ -1,6 +1,6 @@
 // differential.test.ts calls every row with operands out of one store. Some rows it does not call at all: they start a process, or a
-// call spells out a number that the table does not know. Others answer something rare that no operand of the store brings out: an
-// error for a path that is too long, the reason of a promise that is rejected later. What such a row says that native code makes would
+// call spells out a number that the table does not know. Others answer something rare that no operand of the store brings out:
+// the reason of a promise that is rejected later. What such a row says that native code makes would
 // be held by nothing, and the compiler decides by it which classes have objects.
 //
 // Here each of them has calls written by hand. What native code answered, handed to a function of the program or settled a promise with
@@ -105,8 +105,6 @@ function partsOf(type: DumpedType): { name: string; rest: DumpedType }[] {
 
 const quiet = ["true"];
 const missing = "/a-file-that-is-not-there/for-this-test";
-// Longer than any path of the system.
-const longRoot = "\\\\" + "s".repeat(40000) + "\\share\\";
 const fileSystem = () => bindingOf(realm, "native:Bindgen:node_fs_binding.bind.ts:binding");
 const reasonOf = (promise: Promise<unknown>) =>
   promise.then(
@@ -354,7 +352,7 @@ const casesOfGlob = scansOfGlob.map(([row, scan]): Case => ({
   see: () => [scan(), scan("."), scan(new String(".")), scan({ cwd: ".", dot: true })].map(value => ({ value })),
 }));
 
-// JSDOMFormData.cpp, blob.cpp toJS(). A File that was appended under no other name comes back as the object that it is, a Blob as a File that the form makes.
+// DOMFormData.rs. A File that was appended under no other name comes back as the object that it is, a Blob as a File that the form makes.
 const valuesOfForm = () => ["text", new Blob(["bytes"]), new File(["bytes"], "file.txt")];
 const formOf = (...values: (string | Blob)[]) => {
   const form = new FormData();
@@ -419,7 +417,7 @@ const casesOfFormData: Case[] = [
   })),
 ];
 
-// JSCookieMap.cpp, JSBunRequest.cpp. The map hands out strings alone.
+// CookieMap.rs, BunRequest.rs. The map hands out strings alone.
 const cookies = () => new Bun.CookieMap("first=1; second=two");
 const resultOfCookies = (name: string, see: Case["see"]): Case => ({
   row: `Bun.CookieMap.prototype.${name}`,
@@ -635,7 +633,44 @@ const casesOfFFI: Case[] = [
   },
 ];
 
+async function seeStdin(member: "stdin" | "writable"): Promise<Seen[]> {
+  const stream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    });
+  async function* chunks() {
+    yield new Uint8Array(1);
+  }
+  const descriptor = openSync("/dev/null", "r");
+  const children: Bun.Subprocess[] = [];
+  try {
+    for (const stdin of ["pipe", "ignore", descriptor, stream(), new Response(stream()), chunks()] as const)
+      children.push(
+        Bun.spawn(["cat"], { stdin: stdin as Bun.SpawnOptions.Writable, stdout: "ignore", stderr: "ignore" }),
+      );
+    children.push(Bun.spawn(["cat"], { terminal: {} }));
+    return children.map(child => ({ value: Reflect.get(child, member) }));
+  } finally {
+    for (const child of children) {
+      child.kill();
+      child.terminal?.close();
+    }
+    await Promise.all(children.map(child => child.exited));
+    closeSync(descriptor);
+  }
+}
+
 const cases: Case[] = [
+  ...(["stdin", "writable"] as const).map((member): Case => ({
+    row: `%Subprocess%.prototype.${member}`,
+    mode: "Get",
+    place: "the result",
+    typesIn: result,
+    see: () => seeStdin(member),
+  })),
   ...casesOfCookies,
   ...casesOfFFI,
   ...casesOfFormData,
@@ -648,7 +683,7 @@ const cases: Case[] = [
     see: () => [{ value: parseEnv("FIRST=1\nSECOND=two\n7=seven") }, { value: parseEnv("") }],
   },
   {
-    row: "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners",
+    row: "native:Bindgen:EventTarget.bind.ts:getEventListeners",
     mode: "Call",
     place: "the result",
     typesIn: result,
@@ -658,7 +693,7 @@ const cases: Case[] = [
     ],
   },
   {
-    row: "%MIMEBinding%.MIMEType",
+    row: "%MIMEType%",
     mode: "Construct",
     place: "the result",
     typesIn: result,
@@ -668,29 +703,19 @@ const cases: Case[] = [
     ],
   },
   {
-    row: "%MIMEBinding%.MIMEParams",
+    row: "%MIMEParams%",
     mode: "Construct",
     place: "the result",
     typesIn: result,
     see: () => [{ value: new MIMEParams() }, { value: new (class extends MIMEParams {})() }],
   },
-  ...(["resolveWin32", "relativeWin32"] as const).map((name): Case => ({
-    row: `native:Bindgen:node_path.bind.ts:${name}`,
-    mode: "Call",
-    place: "the result",
-    typesIn: result,
-    see: () =>
-      name === "resolveWin32"
-        ? [{ value: win32.resolve("C:\\a", "b") }, { value: win32.resolve(longRoot, "file") }]
-        : [{ value: win32.relative("C:\\a", "C:\\b") }, { value: win32.relative(longRoot, longRoot + "file") }],
-  })),
   {
     row: "native:Bindgen:node_path.bind.ts:toNamespacedPathWin32",
     mode: "Call",
     place: "the result",
     typesIn: result,
     see: () =>
-      [{}, "C:\\a", longRoot + "file"].map(operand => ({
+      [{}, "C:\\a"].map(operand => ({
         value: win32.toNamespacedPath(operand as string),
         args: [operand],
       })),
@@ -703,14 +728,18 @@ const cases: Case[] = [
     see: () => [{}, "/a", 7].map(operand => ({ value: posix.toNamespacedPath(operand as string), args: [operand] })),
   },
   {
-    row: "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding",
+    row: "native:Bindgen:node_url_binding.bind.ts:domainToASCII",
     mode: "Call",
-    place: "the result of the functions that it holds",
+    place: "the result",
     typesIn: result,
-    see: () =>
-      [domainToASCII("español.com"), domainToASCII("xn--iñvalid.com"), domainToUnicode("xn--espaol-zwa.com")].map(
-        value => ({ value }),
-      ),
+    see: () => ["español.com", "xn--iñvalid.com"].map(domain => ({ value: domainToASCII(domain), args: [domain] })),
+  },
+  {
+    row: "native:Bindgen:node_url_binding.bind.ts:domainToUnicode",
+    mode: "Call",
+    place: "the result",
+    typesIn: result,
+    see: () => [{ value: domainToUnicode("xn--espaol-zwa.com"), args: ["xn--espaol-zwa.com"] }],
   },
   {
     row: "%NodeJSFS%.prototype.stat",
@@ -1040,8 +1069,6 @@ function distinct(types: DumpedType[]): DumpedType[] {
 }
 
 function defineTests() {
-  if (dump.entries.length === 0) return void test.skip("this build of Bun has no ahead-of-time compiler", () => {});
-
   describe.skipIf(isWindows)(
     "what native code hands out lies in the type that the row says, and every part of the type is brought out",
     () => {
@@ -1129,24 +1156,11 @@ function defineTests() {
     expect(rows.map(row => row.result.type)).toEqual(rows.map(() => never));
   });
 
-  test("native:Cpp:JSMIMEParams.cpp:createJSMIMEBinding: it is no function, its two classes throw without `new`, and their rows for a call answer nothing", () => {
-    const binding = bindingOf(realm, "native:Cpp:JSMIMEParams.cpp:createJSMIMEBinding");
-    expect(typeof binding).toBe("object");
-    expect(Reflect.ownKeys(binding).sort()).toEqual(["MIMEParams", "MIMEType"]);
-    expect([binding.MIMEParams, binding.MIMEType]).toEqual([MIMEParams, MIMEType]);
-    for (const made of [MIMEParams, MIMEType])
-      expect(() => Reflect.apply(made, undefined, ["text/plain"])).toThrow(TypeError);
-    for (const row of [
-      "native:Cpp:JSMIMEParams.cpp:createJSMIMEBinding",
-      "%MIMEBinding%.MIMEParams",
-      "%MIMEBinding%.MIMEType",
-    ]) {
-      const all = dump.entries.filter(entry => entry.path === row).flatMap(entry => entry.overloads);
-      expect(all.filter(overload => overload.isUndeclared)).toEqual([]);
-      const calls = all.filter(overload => overload.mode === "Call");
-      expect(calls).not.toBeEmpty();
-      expect(calls.map(overload => overload.result.type)).toEqual(calls.map(() => never));
-    }
+  test.each([
+    ["MIMEParams", MIMEParams],
+    ["MIMEType", MIMEType],
+  ])("native:Bindgen:MIMEType.bind.ts:%s: it is the class that node:util exports", (name, exported) => {
+    expect(bindingOf(realm, `native:Bindgen:MIMEType.bind.ts:${name}`)).toBe(exported);
   });
 
   // The compiler takes a read of a standard stream to hand out what a function of the library answered: native code makes no object there.

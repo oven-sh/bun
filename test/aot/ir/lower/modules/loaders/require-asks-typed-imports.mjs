@@ -4,12 +4,12 @@
 
 // RUN(SHAPE): lower
 // SHAPE: [[first]] = RequireModule module=[[m1]] referrer=[[main]] specifier="./data.json" [onlyIfImported]
-// SHAPE-NEXT: [[isFirst]] = TypeTest [[first]] testedType=object
-// SHAPE-NEXT: Branch [[isFirst]] -> taken [[done]]([[first]]), notTaken [[next]]()
+// SHAPE-NEXT: [[isFirstAbsent]] = TypeTest [[first]] testedType=undefined
+// SHAPE-NEXT: Branch [[isFirstAbsent]] -> taken [[next]](), notTaken [[done]]([[first]])
 // SHAPE-NEXT: [[next]]():
 // SHAPE-NEXT: [[second]] = RequireModule module=[[m2]] referrer=[[main]] specifier="./data.json" [onlyIfImported]
-// SHAPE-NEXT: [[isSecond]] = TypeTest [[second]] testedType=object
-// SHAPE-NEXT: Branch [[isSecond]] -> taken [[done]]([[second]]), notTaken [[last]]()
+// SHAPE-NEXT: [[isSecondAbsent]] = TypeTest [[second]] testedType=undefined
+// SHAPE-NEXT: Branch [[isSecondAbsent]] -> taken [[last]](), notTaken [[done]]([[second]])
 // SHAPE-NEXT: [[last]]():
 // SHAPE-NEXT: [[read]] = RequireModule module=[[m3]] referrer=[[main]] specifier="./data.json"
 // SHAPE-NOT: onlyIfImported
@@ -27,7 +27,7 @@
 // JSON: = RequireModule module=[[json]] {{*}}specifier="./data.json" [onlyIfImported]
 
 // RUN(ITSELF): link
-// ITSELF: module [[file]] path="{{*}}data.json" displayPath={{*}}requireResult=DefaultExport {{*}}exports=[{name="a" variable=[[whole]] isOmitted=true}, {name="default"
+// ITSELF: module [[file]] path="{{*}}data.json" displayPath={{*}}requireResult=NamespaceIfImported {{*}}exports=[{name="a" variable=[[a]]}, {name="default" variable=[[whole]]}, {name="list" variable=[[list]]}]
 // ITSELF-COUNT-2: specifier="./data.json" [onlyIfImported]
 // ITSELF: = RequireModule module=[[file]] {{*}}specifier="./data.json"
 
@@ -40,7 +40,8 @@
 // UNTYPED-NOT: onlyIfImported
 
 // RUN(ALONE): link
-// ALONE: module {{*}}path="{{*}}alone.json" displayPath={{*}}requireResult=DefaultExport {{*}}exports=[{name="default"
+// ALONE: module {{*}}path="{{*}}alone.json" displayPath={{*}}requireResult=DefaultExport
+// ALONE-NOT: name="sign"
 
 // RUN(MEMBERS): lower
 // MEMBERS-NOT: string="of the held file"

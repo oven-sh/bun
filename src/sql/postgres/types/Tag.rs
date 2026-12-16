@@ -7,7 +7,7 @@ use super::int_types::{Int4, short as Short};
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Tag(pub Short);
 
-/// Emits the `Tag::name` associated consts, `tag_name()` and `array_element()`
+/// Emits the `Tag::name` associated consts and `array_element()`
 /// from a single `name = oid [array_name = array_oid]` list, so they cannot drift apart.
 macro_rules! pg_tags {
     ( $( $name:ident = $oid:literal $( [ $array:ident = $array_oid:literal ] )* ),* $(,)? ) => {
@@ -17,16 +17,6 @@ macro_rules! pg_tags {
                 pub const $name: Tag = Tag($oid);
                 $( pub const $array: Tag = Tag($array_oid); )*
             )*
-
-            pub fn tag_name(self) -> Option<&'static str> {
-                Some(match self {
-                    $(
-                        Tag::$name => stringify!($name).trim_start_matches("r#"),
-                        $( Tag::$array => stringify!($array), )*
-                    )*
-                    _ => return None,
-                })
-            }
 
             pub fn array_element(self) -> Option<Tag> {
                 Some(match self {

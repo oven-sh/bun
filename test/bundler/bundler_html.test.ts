@@ -1,7 +1,25 @@
 import { describe, expect } from "bun:test";
-import { itBundled } from "./expectBundled";
+import { bunEnv, bunExe, isWindows } from "harness";
+import path from "node:path";
+import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
 describe("bundler", () => {
+  itBundled("html/empty-and-copy-loaders", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<link rel="stylesheet" href="./a.css"><script src="./b.cjs"></script>`,
+      "/a.css": `a { color: red }`,
+      "/b.cjs": `var   copied`,
+    },
+    loader: { ".css": "empty", ".cjs": "copy" },
+    assetNaming: "assets/[name].[ext]",
+    onAfterBundle(api) {
+      api.expectFile("out/index.html").not.toContain("<link");
+      api.expectFile("out/index.html").toContain(`<script src="./assets/b.cjs"></script>`);
+      api.expectFile("out/assets/b.cjs").toBe("var   copied");
+    },
+  });
+
   // Basic test for bundling HTML with JS and CSS
   itBundled("html/basic", {
     outdir: "out/",
@@ -800,6 +818,67 @@ body {
     },
   });
 
+  // A browser reads `\\app.js` as `/app.js`.
+  itBundled("html/absolute-path-written-with-a-backslash", {
+    outdir: "out/",
+    files: {
+      "/pages/index.html": `<script src="\\app.js"></script>`,
+      "/app.js": "console.log('at the root')",
+      "/pages/app.js": "console.log('beside the page')",
+    },
+    entryPoints: ["/pages/index.html"],
+    onAfterBundle(api) {
+      const src = api.readFile("out/index.html").match(/src="(.*\.js)"/);
+      expect(api.readFile("out/" + src![1])).toContain("at the root");
+    },
+  });
+
+  // `\\?\` starts a path only on Windows.
+  (isWindows ? itBundled : itBundled.skip)("html/path-that-starts-with-two-backslashes", {
+    outdir: "out/",
+    files: {
+      "/pages/index.html": `<script src="\\\\?\\{{root}}\\app.js"></script>`,
+      "/app.js": "console.log('found')",
+    },
+    entryPoints: ["/pages/index.html"],
+    onAfterBundle(api) {
+      const src = api.readFile("out/index.html").match(/src="(.*\.js)"/);
+      expect(api.readFile("out/" + src![1])).toContain("found");
+    },
+  });
+
+  for (const [name, src] of Object.entries({
+    "one-letter-directory": "d\\app.js",
+    "trailing-slash": "lib.d/",
+  })) {
+    itBundled(`html/script-src-${name}`, {
+      outdir: "out/",
+      files: {
+        "/pages/index.html": `<script src="${src}"></script>`,
+        "/pages/d/app.js": "console.log('found')",
+        "/pages/lib.d/index.js": "console.log('found')",
+        "/pages/lib.d.js": "console.log('sibling')",
+      },
+      entryPoints: ["/pages/index.html"],
+      onAfterBundle(api) {
+        const src = api.readFile("out/index.html").match(/src="(.*\.js)"/);
+        expect(api.readFile("out/" + src![1])).toContain("found");
+      },
+    });
+  }
+
+  itBundled("html/backslash-before-a-query-with-a-colon", {
+    outdir: "out/",
+    files: {
+      "/pages/index.html": `<img src="/pages\\pic.png?t=1:2">`,
+      "/pages/pic.png": "png",
+    },
+    entryPoints: ["/pages/index.html"],
+    onAfterBundle(api) {
+      expect(api.readFile("out/index.html")).toMatch(/src="\.\/pic-\w+\.png/);
+    },
+  });
+
   // Test absolute paths in HTML
   itBundled("html/absolute-paths", {
     outdir: "out/",
@@ -869,7 +948,7 @@ body {
     },
   });
 
-  // Test that sourcemap comments are not included in HTML and CSS files
+  // Test that sourcemap comments are not included in HTML files
   itBundled("html/no-sourcemap-comments", {
     outdir: "out/",
     files: {
@@ -904,8 +983,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -953,8 +1033,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1173,6 +1254,99 @@ body {
     },
   });
 
+  // The same rule applies when the reference is resolved through an onResolve
+  // plugin instead of by the bulk resolution pass: the resolver runs after the
+  // callback declines, or the callback returns the path itself.
+  const manifestViaPluginFiles = {
+    "/index.html": `<!DOCTYPE html><link rel="manifest" href="./manifest.json" /><script src="./app.js"></script>`,
+    "/app.js": "console.log('hello')",
+  };
+  function expectManifestCopied(api: BundlerTestBundleAPI) {
+    const htmlContent = api.readFile("out/index.html");
+    expect(htmlContent).not.toContain('manifest.json"');
+    const manifestMatch = htmlContent.match(/href="(?:\.\/|\/)?(manifest-[a-zA-Z0-9]+\.json)"/);
+    expect(manifestMatch).not.toBeNull();
+    expect(api.readFile("out/" + manifestMatch![1])).toBe('{"name":"My App"}');
+    // The page's script is still bundled, not copied.
+    expect(htmlContent).toMatch(/src="(?:\.\/|\/)?[^"]+\.js"/);
+  }
+
+  itBundled("html/manifest-json-onresolve-declines", () => {
+    const declined: string[] = [];
+    return {
+      outdir: "out/",
+      files: {
+        ...manifestViaPluginFiles,
+        "/manifest.json": '{"name":"My App"}',
+      },
+      entryPoints: ["/index.html"],
+      plugins(builder) {
+        builder.onResolve({ filter: /manifest\.json$/ }, args => {
+          declined.push(args.path);
+          return undefined;
+        });
+      },
+      onAfterBundle(api) {
+        expect(declined).toEqual(["./manifest.json"]);
+        expectManifestCopied(api);
+      },
+    };
+  });
+
+  itBundled("html/manifest-json-onresolve-path", ({ root }) => ({
+    outdir: "out/",
+    files: {
+      ...manifestViaPluginFiles,
+      // Only reachable through the plugin: index.html references ./manifest.json.
+      "/generated/manifest.json": '{"name":"My App"}',
+    },
+    entryPoints: ["/index.html"],
+    plugins(builder) {
+      builder.onResolve({ filter: /manifest\.json$/ }, () => ({
+        path: path.join(root, "generated", "manifest.json"),
+      }));
+    },
+    onAfterBundle: expectManifestCopied,
+  }));
+
+  // The HTML references manifest.json as an asset (file loader) while the script
+  // imports it as JSON. These are two modules; the script must not end up with
+  // the asset's output path in place of the parsed object.
+  itBundled("html/manifest-json-also-imported-as-json", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<html>
+  <head>
+    <link rel="manifest" href="./manifest.json" />
+  </head>
+  <body>
+    <script src="./app.js"></script>
+  </body>
+</html>`,
+      "/manifest.json": JSON.stringify({ name: "My App" }),
+      "/app.js": /* js */ `
+        import manifest from "./manifest.json";
+        console.log(manifest.name);
+      `,
+    },
+    entryPoints: ["/index.html"],
+    onAfterBundle(api) {
+      const htmlContent = api.readFile("out/index.html");
+
+      const manifestMatch = htmlContent.match(/href="(?:\.\/|\/)?(manifest-[a-zA-Z0-9]+\.json)"/);
+      expect(manifestMatch).not.toBeNull();
+      expect(api.readFile("out/" + manifestMatch![1])).toBe(JSON.stringify({ name: "My App" }));
+
+      const scriptMatch = htmlContent.match(/src="(?:\.\/|\/)?([^"]+\.js)"/);
+      expect(scriptMatch).not.toBeNull();
+      const js = api.readFile("out/" + scriptMatch![1]);
+      expect(js).toContain('"My App"');
+      expect(js).not.toContain(manifestMatch![1]);
+    },
+  });
+
   // Test that other non-JS/CSS file types referenced via URL imports are copied as assets
   itBundled("html/xml-asset", {
     outdir: "out/",
@@ -1224,6 +1398,125 @@ body {
         between: "",
         tail: "</body></html>",
       });
+    },
+  });
+
+  // A script that is CommonJS, or that another script calls `require()` on, is bundled in a function. Nothing on the
+  // page imports it, so the page's chunk has to call that function, ahead of the scripts that follow.
+  const wrappedScripts = {
+    "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<script type="module" src="./plain.js"></script>
+<script type="module" src="./esm.js"></script>
+<script type="module" src="./requires.js"></script>
+<script type="module" src="./last.js"></script>`,
+    "/common.js": `module.exports = 1; globalThis.order = ["common"];`,
+    "/plain.js": `import "./dependency.js"; order.push("plain"); export {};`,
+    "/dependency.js": `order.push("dependency"); export {};`,
+    "/last.js": `console.log(order.join()); export {};`,
+    "/esm.js": `export const x = 2; order.push("esm");`,
+    "/requires.js": `const { x } = require("./esm.js"); order.push("requires " + x);`,
+  };
+  for (const format of ["esm", "iife"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`html/wrapped-scripts-run-${format}${minify ? "-minified" : ""}`, {
+        outdir: "out/",
+        files: wrappedScripts,
+        entryPoints: ["/index.html"],
+        format,
+        chunkNaming: "[name].[ext]",
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        minifySyntax: minify,
+        run: { file: "out/index.js", stdout: "common,dependency,plain,esm,requires 2" },
+      });
+    }
+  }
+  itBundled("html/wrapped-scripts-run-between-stylesheets", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<link rel="stylesheet" href="./linked.css">
+<script type="module" src="./entry.css"></script>
+<script type="module" src="./last.js"></script>`,
+      "/common.js": `module.exports = require("./names.module.css"); console.log("common");`,
+      "/names.module.css": `.name { top: 0 }`,
+      "/linked.css": `a { left: 0 }`,
+      "/entry.css": `b { right: 0 }`,
+      "/last.js": `import "./entry.css"; console.log("last");`,
+    },
+    entryPoints: ["/index.html", "/entry.css"],
+    outputPaths: ["/out/index.html", "/out/entry.css"],
+    format: "iife",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
+  itBundled("html/wrapped-script-with-top-level-await-runs", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./first.js"></script>
+<script type="module" src="./second.js"></script>
+<script type="module" src="./imports.js"></script>`,
+      "/first.js": `export const x = await Promise.resolve(1); console.log("first");`,
+      "/second.js": `console.log("second"); export {};`,
+      "/imports.js": `console.log("imports", (await import("./first.js")).x);`,
+    },
+    entryPoints: ["/index.html"],
+    format: "esm",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "first\nsecond\nimports 1" },
+  });
+  itBundled("html/wrapped-worker-runs-only-if-it-is-a-script-too", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<link rel="preload" as="worker" href="./worker.js">
+<link rel="preload" as="worker" href="./common.js">
+<script type="module" src="./common.js"></script>
+<script type="module" src="./last.js"></script>`,
+      "/worker.js": `console.log("worker"); module.exports = 1;`,
+      "/common.js": `console.log("common"); module.exports = 1;`,
+      "/last.js": `console.log("last"); export {};`,
+    },
+    entryPoints: ["/index.html"],
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
+  itBundled("html/wrapped-scripts-run-from-a-shared-chunk", {
+    outdir: "out/",
+    files: {
+      ...wrappedScripts,
+      "/other.html": `<script type="module" src="./common.js"></script>
+<script type="module" src="./end.js"></script>`,
+      "/end.js": `console.log("other", order.join()); export {};`,
+    },
+    entryPoints: ["/index.html", "/other.html"],
+    format: "esm",
+    splitting: true,
+    async onAfterBundle(api) {
+      const run = async (page: string) => {
+        const script = api.readFile(`out/${page}`).match(/src="([^"]+)"/)![1];
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), api.join(`out/${script}`)],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      expect(await run("index.html")).toEqual({
+        stdout: "common,dependency,plain,esm,requires 2\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await run("other.html")).toEqual({ stdout: "other common\n", stderr: "", exitCode: 0 });
     },
   });
 });

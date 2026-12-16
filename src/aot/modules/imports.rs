@@ -2,17 +2,19 @@
 mod tests;
 
 use super::bindings::{
-    AccessedModule, AnswerMember, ExportStatement, Holder, ImportBinding, RequiredName,
+    AccessedModule, AnswerMember, AskingExport, ExportStatement, Holder, ImportBinding,
+    RequiredName,
 };
 use super::deferred_exports::mirrors_an_object;
 use super::evicted::EvictedModules;
-use super::exports::{ExportTables, Resolution, ResolvedName};
+use super::exports::{ExportTables, Requirement, Resolution, ResolvedName};
 use super::failures::{ModuleFailureKind, PendingFailure, SitePart, WrittenPart};
 use super::interop::{ImportPhase, ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
+use super::names_of_mocks::{MockReader, NamesOfMocks};
 use super::namespace_members::StandsFor;
 use super::order::{EvaluationOrder, PlannedSites};
-use super::plan::Member;
+use super::plan::{KnownMarker, Member};
 use super::requests::{FileScan, ScannedSite, Scans, import_call_type_kind, import_phase};
 use super::synthetic_exports::{KnownMembers, SyntheticExports};
 use super::test_replacements::SpiesOnUnknownObjects;
@@ -29,10 +31,10 @@ use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{BindingKind, Bound, Decl, SymFlags, SymbolId};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::hir::{self, ExprId, ImportId};
+use bun_sema::hir::{self, ExprId, ImportId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxImport};
 use bun_sema::program::{FileId, FileRole, Files, Sym};
-use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use core::ops::Range;
 use std::sync::OnceLock;
 
@@ -68,6 +70,7 @@ pub(super) struct FileImports {
     pub members: Vec<(ExprId, PendingBinding)>,
     pub accessed: Vec<(ExprId, AccessedModule)>,
     pub fixed_members: Vec<(ExprId, (ModuleRef, Member))>,
+    pub namespaces_spread: Vec<(ExprId, Vec<(Atom, SymbolId)>)>,
     pub named_members: Vec<((ModuleRef, Atom), NamedMember)>,
     pub called_members: Vec<(ModuleRef, ModuleRef, Atom)>,
     pub called_namespace_members: Vec<(ModuleRef, Atom)>,
@@ -78,8 +81,12 @@ pub(super) struct FileImports {
     pub holders: Vec<Holder>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
     pub names_read_on_answers: Vec<(SymbolId, Atom)>,
-    pub copies_called_through: Vec<SymbolId>,
+    pub copies_called_through: Vec<(SymbolId, ModuleRef, Atom)>,
     pub unread_sites: Vec<(ExprId, bool)>,
+    pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
+    pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub required_names: Vec<RequiredName>,
     pub names_searched_behind_stars: Vec<(FileId, Atom)>,
     pub replaced_variables: Vec<Sym>,
@@ -94,7 +101,7 @@ pub(super) struct FileImports {
     pub fails_where_it_is_linked: bool,
 }
 
-pub(super) type FindMarker<'a> = &'a (dyn Fn(ModuleRef) -> Option<bool> + Sync);
+pub(super) type FindMarker<'a> = &'a (dyn Fn(ModuleRef) -> Option<KnownMarker> + Sync);
 pub(super) type IsRequiredByStar<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
 pub(super) type IsHolderInErasedGetter<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
 
@@ -126,13 +133,18 @@ pub(super) fn bind_imports(
         marker,
         is_required_by_star,
         is_holder_in_erased_getter,
-        runs_tests: input.runs_tests,
+        purpose: match input.runs_tests {
+            true => Purpose::TestRun,
+            false => Purpose::Program {
+                files_that_sites_name: OnceLock::new(),
+            },
+        },
         typescript_drops_absent_exports: input.typescript_drops_absent_exports,
         evicted,
         mocked: find_mocked_modules(input, scans, modules),
         input,
-        files_that_sites_name: OnceLock::new(),
         exported_by_mocked_modules: OnceLock::new(),
+        mocked_file_names: OnceLock::new(),
         defaults_spied_on: OnceLock::new(),
         names_spied_on: OnceLock::new(),
     };
@@ -229,29 +241,50 @@ pub(super) struct BindContext<'a, 's> {
     pub(super) marker: FindMarker<'a>,
     pub(super) is_required_by_star: IsRequiredByStar<'a>,
     pub(super) is_holder_in_erased_getter: IsHolderInErasedGetter<'a>,
-    pub(super) runs_tests: bool,
+    purpose: Purpose,
     typescript_drops_absent_exports: bool,
     pub(super) evicted: &'a EvictedModules,
     pub(super) mocked: MockedModules,
     pub(super) input: &'a BindInput<'a, 's>,
-    files_that_sites_name: OnceLock<Vec<bool>>,
     exported_by_mocked_modules: OnceLock<ExportedByMockedModules>,
+    mocked_file_names: OnceLock<FxHashSet<Atom>>,
     defaults_spied_on: OnceLock<FxHashSet<ModuleRef>>,
-    pub(super) names_spied_on: OnceLock<(bool, FxHashSet<Atom>)>,
+    pub(super) names_spied_on: OnceLock<SpiedNames>,
 }
 
-#[derive(Default)]
-struct NamespacesInSight {
-    modules: FxHashSet<ModuleRef>,
-    is_every_module: bool,
+enum Purpose {
+    TestRun,
+    Program {
+        files_that_sites_name: OnceLock<Vec<bool>>,
+    },
+}
+
+impl BindContext<'_, '_> {
+    pub(super) fn runs_tests(&self) -> bool {
+        matches!(self.purpose, Purpose::TestRun)
+    }
+}
+
+enum NamespacesInSight {
+    Every,
+    Of(FxHashSet<ModuleRef>),
+}
+
+impl NamespacesInSight {
+    fn contains(&self, module: ModuleRef) -> bool {
+        match self {
+            NamespacesInSight::Every => true,
+            NamespacesInSight::Of(modules) => modules.contains(&module),
+        }
+    }
 }
 
 fn find_namespaces_in_sight(context: &BindContext<'_, '_>) -> NamespacesInSight {
     let (files, modules) = (context.files, context.modules);
-    let mut found = NamespacesInSight {
-        modules: FxHashSet::default(),
-        is_every_module: context.input.hands_on_any_module,
-    };
+    if context.input.hands_on_any_module {
+        return NamespacesInSight::Every;
+    }
+    let mut found = FxHashSet::default();
     for &file in &modules.compiled_files {
         let (hir, analysis, scan) = (
             files.hir(file),
@@ -279,7 +312,7 @@ fn find_namespaces_in_sight(context: &BindContext<'_, '_>) -> NamespacesInSight 
             let mut add = |module: ModuleRef| {
                 let module = modules.module_behind(module);
                 if !answers_with_exports || modules.interop(module).kind != ModuleKind::CommonJs {
-                    found.modules.insert(module);
+                    found.insert(module);
                 }
             };
             match answer {
@@ -287,23 +320,37 @@ fn find_namespaces_in_sight(context: &BindContext<'_, '_>) -> NamespacesInSight 
                 ScannedSite::Candidates(spelled) => {
                     match find_modules_of_alternatives(analysis, scan, &site.specifier, spelled) {
                         Some(named) => named.into_iter().for_each(add),
-                        None => found.is_every_module = true,
+                        None => return NamespacesInSight::Every,
                     }
                 }
-                ScannedSite::AllModules => found.is_every_module = true,
+                ScannedSite::AllModules => return NamespacesInSight::Every,
                 ScannedSite::Unresolved | ScannedSite::Erased => {}
             }
         }
         for &(_, resolved) in context.tables.names(file) {
             if let Resolution::Namespace { module, .. } = resolved.resolution {
-                found.modules.insert(modules.module_behind(module));
+                found.insert(modules.module_behind(module));
             }
         }
     }
-    found
+    NamespacesInSight::Of(found)
 }
 
-fn find_names_of_spies(context: &BindContext<'_, '_>) -> (bool, FxHashSet<Atom>) {
+pub(super) enum SpiedNames {
+    Any,
+    Listed(FxHashSet<Atom>),
+}
+
+impl SpiedNames {
+    fn contains(&self, name: Atom) -> bool {
+        match self {
+            SpiedNames::Any => true,
+            SpiedNames::Listed(names) => names.contains(&name),
+        }
+    }
+}
+
+fn find_names_of_spies(context: &BindContext<'_, '_>) -> SpiedNames {
     let run = &context.input.run;
     let mut names: FxHashSet<Atom> = run.names_spied.iter().copied().collect();
     let mut is_any_name = run.spies_under_any_name;
@@ -318,27 +365,32 @@ fn find_names_of_spies(context: &BindContext<'_, '_>) -> (bool, FxHashSet<Atom>)
             names.extend(spy.name);
         }
     }
-    (is_any_name, names)
+    match is_any_name {
+        true => SpiedNames::Any,
+        false => SpiedNames::Listed(names),
+    }
 }
 
-pub(super) fn find_names_spied_on(context: &BindContext<'_, '_>) -> (bool, FxHashSet<Atom>) {
-    if !context.runs_tests {
-        return (false, FxHashSet::default());
+pub(super) fn find_names_spied_on(context: &BindContext<'_, '_>) -> SpiedNames {
+    if !context.runs_tests() {
+        return SpiedNames::Listed(FxHashSet::default());
     }
-    let (is_any_name, mut names) = find_names_of_spies(context);
-    let in_texts = context.input.run.exports_spied_in_text.iter();
-    names.extend(in_texts.map(|it| it.1));
-    (is_any_name, names)
+    let mut spied = find_names_of_spies(context);
+    if let SpiedNames::Listed(names) = &mut spied {
+        let in_texts = context.input.run.exports_spied_in_text.iter();
+        names.extend(in_texts.map(|it| it.1));
+    }
+    spied
 }
 
 fn find_defaults_spied_on(context: &BindContext<'_, '_>) -> FxHashSet<ModuleRef> {
     let mut found = FxHashSet::default();
-    if !context.runs_tests {
+    if !context.runs_tests() {
         return found;
     }
     let (files, modules, tables) = (context.files, context.modules, context.tables);
     let run = &context.input.run;
-    let (is_any_name, names) = find_names_of_spies(context);
+    let spied = find_names_of_spies(context);
     let mut add = |resolution: Resolution| {
         if let Resolution::Synthetic { module, name } = resolution
             && name == known::default
@@ -356,22 +408,22 @@ fn find_defaults_spied_on(context: &BindContext<'_, '_>) -> FxHashSet<ModuleRef>
             }
         }
     }
-    if !is_any_name && names.is_empty() {
+    if matches!(&spied, SpiedNames::Listed(names) if names.is_empty()) {
         return found;
     }
     let in_sight = find_namespaces_in_sight(context);
     for &file in &modules.compiled_files {
         let module = ModuleRef::File(file);
-        if !in_sight.is_every_module && !in_sight.modules.contains(&module) {
+        if !in_sight.contains(module) {
             continue;
         }
-        if is_any_name || names.contains(&known::default) {
+        if spied.contains(known::default) {
             add(tables
                 .resolve_in(modules, module, known::default)
                 .resolution);
         }
         for &(name, resolved) in tables.names(file) {
-            if is_any_name || names.contains(&name) {
+            if spied.contains(name) {
                 add(resolved.resolution);
             }
         }
@@ -384,20 +436,37 @@ pub(super) struct MockedModules {
     modules: FxHashSet<ModuleRef>,
     pub(super) names_without_code: Vec<Atom>,
     pub(super) out_of_sight: Vec<ModuleRef>,
-    is_every_module: bool,
+    /// If any module may be mocked, the files that have no code.
+    every_module_except: Option<FxHashSet<FileId>>,
+    names: FxHashMap<FileId, Vec<Atom>>,
+    spied_names: FxHashSet<Atom>,
 }
 
 impl MockedModules {
     pub(super) fn contains(&self, module: ModuleRef) -> bool {
-        self.is_every_module || self.modules.contains(&module)
+        let has_code = |without_code: &FxHashSet<FileId>| match module {
+            ModuleRef::File(file) => !without_code.contains(&file),
+            _ => true,
+        };
+        self.every_module_except.as_ref().is_some_and(has_code) || self.modules.contains(&module)
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.is_every_module && self.modules.is_empty()
+        !self.is_every_module() && self.modules.is_empty()
     }
 
     pub(super) fn is_every_module(&self) -> bool {
-        self.is_every_module
+        self.every_module_except.is_some()
+    }
+
+    /// The files whose mocks all have known names, with the names.
+    pub(super) fn names(&self) -> &FxHashMap<FileId, Vec<Atom>> {
+        &self.names
+    }
+
+    /// The names that a spy may add to any mock.
+    pub(super) fn spied_names(&self) -> &FxHashSet<Atom> {
+        &self.spied_names
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &ModuleRef> + '_ {
@@ -458,10 +527,24 @@ pub(super) fn find_mocked_modules(
         modules: out_of_sight.iter().copied().collect(),
         out_of_sight,
         names_without_code: Vec::new(),
-        is_every_module: input.mocks_any_module,
+        every_module_except: None,
+        names: FxHashMap::default(),
+        spied_names: FxHashSet::default(),
     };
+    let mut is_every_module = input.mocks_any_module;
+    let mut names = NamesOfMocks::default();
+    for &file in &modules.reloadable_commonjs_files {
+        mocked.insert_with_forms(modules, ModuleRef::File(file));
+        names.add(input.files, modules, ModuleRef::File(file), None);
+    }
     for &file in &modules.compiled_files {
         let (analysis, scan) = (input.files.analysis(file), scans.of(file));
+        let reader = MockReader {
+            hir: input.files.hir(file),
+            bound: input.files.bound(file),
+            analysis,
+            scan,
+        };
         let sites = analysis.import_sites.iter();
         for (site, answer) in sites.zip(&scan.sites) {
             let ImportSiteKind::MockModule(call) = site.kind else {
@@ -482,18 +565,24 @@ pub(super) fn find_mocked_modules(
                 mocked.names_without_code.push(name);
             }
             match answer {
-                &ScannedSite::Module(module) => mocked.insert_with_forms(modules, module),
+                &ScannedSite::Module(module) => {
+                    mocked.insert_with_forms(modules, module);
+                    let in_mock = reader.find_names(call, Some(module));
+                    names.add(input.files, modules, module, in_mock.as_ref());
+                }
                 ScannedSite::Candidates(spelled) => {
                     match find_modules_of_alternatives(analysis, scan, &site.specifier, spelled) {
                         Some(named) => {
+                            let in_mock = reader.find_names(call, None);
                             for module in named {
                                 mocked.insert_with_forms(modules, module);
+                                names.add(input.files, modules, module, in_mock.as_ref());
                             }
                         }
-                        None => mocked.is_every_module = true,
+                        None => is_every_module = true,
                     }
                 }
-                ScannedSite::AllModules => mocked.is_every_module = true,
+                ScannedSite::AllModules => is_every_module = true,
                 ScannedSite::Unresolved | ScannedSite::Erased => {}
             }
         }
@@ -503,6 +592,7 @@ pub(super) fn find_mocked_modules(
             let named = find_modules_that_program_may_answer_for(input.files, scans, modules, file);
             for module in named {
                 mocked.insert_with_forms(modules, module);
+                names.add(input.files, modules, module, None);
             }
         }
     }
@@ -511,10 +601,45 @@ pub(super) fn find_mocked_modules(
             let path = input.files.module(file).file_name();
             if input.run.is_replaced_in_text(&input.files.atoms, path) {
                 mocked.insert_with_forms(modules, ModuleRef::File(file));
+                names.add(input.files, modules, ModuleRef::File(file), None);
             }
         }
     }
+    if is_every_module {
+        let files = modules.record_files.iter().copied();
+        let without_code = files.filter(|&file| input.files.role(file) == FileRole::TypesOnly);
+        mocked.every_module_except = Some(without_code.collect());
+    } else if let Some(of_spies) = find_spied_names(input, modules) {
+        mocked.names = names.finish();
+        mocked.spied_names = of_spies;
+    }
     mocked
+}
+
+/// `None` if a spy may have any name.
+fn find_spied_names(input: &BindInput<'_, '_>, modules: &ModuleSet) -> Option<FxHashSet<Atom>> {
+    let run = &input.run;
+    if run.spies_under_any_name {
+        return None;
+    }
+    let mut names: FxHashSet<Atom> = run.names_spied.iter().copied().collect();
+    names.extend(run.exports_spied_in_text.iter().map(|it| it.1));
+    for &file in &modules.compiled_files {
+        let Some(source) = parsed_source(input.files, file) else {
+            continue;
+        };
+        if source.builtins.hands_spy_on() {
+            return None;
+        }
+        for spy in source.builtins.spy_calls() {
+            match spy.name {
+                Some(name) => _ = names.insert(name),
+                None if source.of_run.spies_read.contains(&spy.call) => {}
+                None => return None,
+            }
+        }
+    }
+    Some(names)
 }
 
 pub(super) fn find_modules_of_alternatives(
@@ -541,7 +666,7 @@ pub(super) fn find_modules_of_alternatives(
 }
 
 pub(super) enum ImportedItem {
-    Namespace(ImportPhase),
+    Namespace,
     Name {
         name: Atom,
         part: SitePart,
@@ -564,10 +689,8 @@ pub(super) fn imported_items(
         };
         (Decl::ImportDefault(id), item)
     });
-    let namespace = import.namespace.is_some().then(|| {
-        let item = ImportedItem::Namespace(import_phase(hir, id));
-        (Decl::ImportNamespace(id), item)
-    });
+    let namespace = (Decl::ImportNamespace(id), ImportedItem::Namespace);
+    let namespace = import.namespace.is_some().then_some(namespace);
     let named = (1..).zip(import.named.iter());
     let named = named.map(move |(position, specifier_id)| {
         let specifier = hir[specifier_id];
@@ -627,7 +750,7 @@ impl<'a, 's> FileBinder<'a, 's> {
         self.bind_namespace_members();
         self.look_at_sibling_forms_of_import_calls();
         self.note_what_a_spy_may_reach();
-        if self.context.runs_tests {
+        if self.context.runs_tests() {
             self.note_loads_handed_out();
         }
         self.collect_mocked_modules();
@@ -677,13 +800,19 @@ impl<'a, 's> FileBinder<'a, 's> {
         }
         let (files, file, scan) = (self.context.files, self.file, self.scan);
         let binding = match find_imported_value_site(files, file, scan, import, symbol) {
-            Some(site) => self.bind_item(site, item, symbol),
+            Some(site) => self.bind_item(site, import, item, symbol),
             None => UNUSED,
         };
         self.imports.bindings.push((symbol, binding));
     }
 
-    fn bind_item(&mut self, site: usize, item: ImportedItem, symbol: SymbolId) -> PendingBinding {
+    fn bind_item(
+        &mut self,
+        site: usize,
+        import: ImportId,
+        item: ImportedItem,
+        symbol: SymbolId,
+    ) -> PendingBinding {
         let scan = self.scan;
         if let (&ScannedSite::Module(exporter), &ImportedItem::Name { name, .. }) =
             (&scan.sites[site], &item)
@@ -692,7 +821,8 @@ impl<'a, 's> FileBinder<'a, 's> {
             return PendingBinding::Bound(binding);
         }
         match (&scan.sites[site], item) {
-            (&ScannedSite::Module(module), ImportedItem::Namespace(phase)) => {
+            (&ScannedSite::Module(module), ImportedItem::Namespace) => {
+                let phase = import_phase(self.hir, import);
                 match phase {
                     ImportPhase::Evaluation => self.imports.imported_namespaces.push(module),
                     ImportPhase::Defer => {
@@ -761,8 +891,8 @@ impl<'a, 's> FileBinder<'a, 's> {
             && !spied_on.contains(&exporter)
             && context.order.is_code_of_program(exporter)
             && match (context.marker)(exporter) {
-                Some(false) => true,
-                Some(true) | None => {
+                Some(KnownMarker::Absent) => true,
+                Some(KnownMarker::Present) | None => {
                     interop.export_rule == SyntheticExportRule::CommonJsIgnoringAnnotation
                         && !is_half_at_link
                         && !names.is_replaced_late(exporter)
@@ -785,6 +915,16 @@ impl<'a, 's> FileBinder<'a, 's> {
         let context = self.context;
         let resolved = context.tables.resolve_in(context.modules, exporter, name);
         self.bind_resolved_name(exporter, name, resolved)
+    }
+
+    /// Whether the name is required only because mocks may bring it, and none of them has it.
+    pub(super) fn is_absent_from_mocks(&self, module: ModuleRef, name: Atom) -> bool {
+        let context = self.context;
+        let find = || find_mocked_file_names(context);
+        let resolved = context.tables.resolve_in(context.modules, module, name);
+        matches!(resolved.requirement, Requirement::NameOfMocks(_))
+            && !context.mocked.spied_names().contains(&name)
+            && !(context.mocked_file_names.get_or_init(find)).contains(&name)
     }
 
     pub(super) fn is_hidden_from_namespace(&self, module: ModuleRef, name: Atom) -> bool {
@@ -893,10 +1033,16 @@ impl<'a, 's> FileBinder<'a, 's> {
         };
         let required_name = match self.find_deferred_export(resolved.resolution) {
             Some(deferred) if is_filled_by_loader(binding) => Some(deferred),
-            Some(_) | None => resolved.required_name.map(|resolved_name| match exporter {
-                ModuleRef::File(file) if !is_own_name(file) => RequiredName::new(exporter, name),
-                _ => resolved_name,
-            }),
+            Some(_) | None => resolved
+                .required_name()
+                .map(|resolved_name| match exporter {
+                    ModuleRef::File(file)
+                        if !is_own_name(file) || context.mocked.contains(exporter) =>
+                    {
+                        RequiredName::new(exporter, name)
+                    }
+                    _ => resolved_name,
+                }),
         };
         Ok((binding, required_name))
     }
@@ -986,16 +1132,22 @@ impl<'a, 's> FileBinder<'a, 's> {
         let file = context.modules.table_file(exporter)?;
         let searched = context.tables.files_searched_for(file, name);
         let mut files = searched.iter();
-        if !files.any(|&file| context.mocked.contains(ModuleRef::File(file))) {
-            return None;
+        let is_searched_in_mock = files.any(|&file| context.mocked.contains(ModuleRef::File(file)));
+        let resolved = context.tables.resolve_in(context.modules, exporter, name);
+        let is_compared = resolved.can_be_ambiguous();
+        if (is_compared || is_searched_in_mock)
+            && !self.required_name_set.contains(&(exporter, name))
+        {
+            let names = &mut self.imports.names_searched_behind_stars;
+            match is_compared {
+                true => {
+                    let behind = context.tables.names_behind(context.scans, file, name);
+                    names.extend_from_slice(&behind[1..]);
+                }
+                false => names.extend(searched[1..].iter().map(|&file| (file, name))),
+            }
         }
-        if !self.required_name_set.contains(&(exporter, name)) {
-            let behind_stars = searched[1..].iter().map(|&file| (file, name));
-            self.imports
-                .names_searched_behind_stars
-                .extend(behind_stars);
-        }
-        Some(RequiredName {
+        is_searched_in_mock.then(|| RequiredName {
             is_found_unless_mocked: true,
             ..RequiredName::new(exporter, name)
         })
@@ -1101,7 +1253,10 @@ impl<'a, 's> FileBinder<'a, 's> {
                 self.add_required_name(RequiredName::new(exporter, name));
                 UNBOUND
             }
-            Err(kind @ ModuleFailureKind::ExportAmbiguous { exporter, name }) => {
+            Err(
+                kind @ (ModuleFailureKind::ExportAmbiguous { exporter, name }
+                | ModuleFailureKind::ExportNotFound { exporter, name }),
+            ) => {
                 let (barrel, listed) = (self.context.tables).find_where_names_lead(exporter, name);
                 match self.find_name_that_a_mock_of_an_es_module_may_leave_out(barrel, listed) {
                     Some(_) => {
@@ -1126,10 +1281,16 @@ impl<'a, 's> FileBinder<'a, 's> {
 
     fn is_found_by_computed_names_alone(&self) -> bool {
         let context = self.context;
+        let Purpose::Program {
+            files_that_sites_name,
+            ..
+        } = &context.purpose
+        else {
+            return false;
+        };
         let find = || find_files_that_sites_name(context.input, context.scans);
-        !context.runs_tests
-            && context.files.role(self.file) != FileRole::Checked
-            && !context.files_that_sites_name.get_or_init(find)[self.file.idx()]
+        context.files.role(self.file) != FileRole::Checked
+            && !files_that_sites_name.get_or_init(find)[self.file.idx()]
     }
 
     fn is_listed_by_exporter(&self, exporter: ModuleRef, name: Atom) -> bool {
@@ -1142,7 +1303,7 @@ impl<'a, 's> FileBinder<'a, 's> {
     }
 
     fn drops_absent_exports(&self) -> bool {
-        self.context.typescript_drops_absent_exports && !self.hir.is_js
+        self.context.typescript_drops_absent_exports && !self.hir.is_js()
     }
 
     pub(super) fn add_required_name(&mut self, required_name: RequiredName) {
@@ -1150,7 +1311,7 @@ impl<'a, 's> FileBinder<'a, 's> {
         let (module, name) = (required_name.module, required_name.name);
         let is_new_statement = (required_name.asked_by).is_some_and(|it| {
             self.statements_listed
-                .insert((module, name, it.export_name))
+                .insert((module, name, it.statement().export_name))
         });
         if is_first || is_new_statement {
             self.imports.required_names.push(required_name);
@@ -1191,19 +1352,7 @@ impl<'a, 's> FileBinder<'a, 's> {
             .context
             .tables
             .find_indirect_site(self.file, position)? as usize;
-        let atoms = &self.context.files.atoms;
-        let module_of_bun = match self.scan.sites[site] {
-            ScannedSite::Module(ModuleRef::Runtime(module)) => Some(module),
-            ScannedSite::Module(ModuleRef::External { specifier, .. }) => {
-                find_module_named(atoms.bytes(specifier))
-            }
-            _ => None,
-        };
-        let specifier = match (module_of_bun, self.analysis.import_sites[site].specifier) {
-            (Some(module), _) => atoms.intern(table::specifier_of(module)),
-            (None, ImportSpecifier::Constant(specifier)) => specifier,
-            _ => return None,
-        };
+        let specifier = find_specifier_of_site(self.context.files, self.file, self.scan, site)?;
         Some(ExportStatement {
             export_name,
             specifier,
@@ -1268,7 +1417,7 @@ impl<'a, 's> FileBinder<'a, 's> {
                     .filter(|&(exporter, _)| tables.is_barrel_where_nothing_is_mocked(exporter)),
                 _ => None,
             };
-            let required_name = match (resolved.required_name, asked_for) {
+            let required_name = match (resolved.required_name(), asked_for) {
                 (Some(required), Some((module, name))) => Some(RequiredName {
                     module,
                     name,
@@ -1313,9 +1462,8 @@ impl<'a, 's> FileBinder<'a, 's> {
                     continue;
                 };
                 self.add_required_name(RequiredName {
-                    asked_by: Some(asked_by),
+                    asked_by: Some(AskingExport::Star(asked_by)),
                     is_found_unless_mocked: true,
-                    is_requested_by_star_export: true,
                     ..RequiredName::new(ModuleRef::File(named), export_name)
                 });
             }
@@ -1345,12 +1493,13 @@ impl<'a, 's> FileBinder<'a, 's> {
         export_name: Atom,
         required_name: RequiredName,
     ) {
-        let asked_by = self.find_export_statement(position, export_name);
+        let statement = self.find_export_statement(position, export_name);
         self.add_required_name(RequiredName {
-            asked_by,
-            drops_export_if_absent: asked_by.is_some()
-                && required_name.name != known::default
-                && self.drops_absent_exports(),
+            asked_by: statement.map(|statement| AskingExport::Named {
+                statement,
+                drops_if_absent: required_name.name != known::default
+                    && self.drops_absent_exports(),
+            }),
             ..required_name
         });
     }
@@ -1385,6 +1534,43 @@ fn find_what_mocked_modules_export(context: &BindContext<'_, '_>) -> ExportedByM
         }
     }
     exported
+}
+
+/// The names that the files with known mocks have, and those that their mocks have.
+fn find_mocked_file_names(context: &BindContext<'_, '_>) -> FxHashSet<Atom> {
+    let mut found = FxHashSet::default();
+    for (&file, names) in context.mocked.names() {
+        let symbol = context.files.file_symbol(file);
+        let exports = context.files.exports_of_module(symbol).iter();
+        found.extend(exports.map(|export| export.0));
+        found.extend(names.iter().copied());
+    }
+    found
+}
+
+/// The specifier by which messages name the module of a statement.
+pub(super) fn find_specifier_of_site(
+    files: &Files<'_>,
+    file: FileId,
+    scan: &FileScan,
+    site: usize,
+) -> Option<Atom> {
+    let atoms = &files.atoms;
+    let module_of_bun = match scan.sites[site] {
+        ScannedSite::Module(ModuleRef::Runtime(module)) => Some(module),
+        ScannedSite::Module(ModuleRef::External { specifier, .. }) => {
+            find_module_named(atoms.bytes(specifier))
+        }
+        _ => None,
+    };
+    match (
+        module_of_bun,
+        files.analysis(file).import_sites[site].specifier,
+    ) {
+        (Some(module), _) => Some(atoms.intern(table::specifier_of(module))),
+        (None, ImportSpecifier::Constant(specifier)) => Some(specifier),
+        _ => None,
+    }
 }
 
 fn is_filled_by_loader(binding: PendingBinding) -> bool {

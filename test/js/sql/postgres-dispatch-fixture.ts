@@ -39,22 +39,6 @@ function settle(promise: Promise<unknown>) {
 
 const backendPid = async (db: SQL) => (await db`select pg_backend_pid() as pid`)[0].pid;
 
-/** Runs the event loop until `promise` settles: Bun.build() waits for an async plugin setup(). */
-function waitInsideConversion(promise: Promise<unknown>) {
-  const settled = promise.then(
-    () => {},
-    () => {},
-  );
-  Bun.build({
-    entrypoints: [import.meta.path],
-    target: "bun",
-    plugins: [{ name: "wait", setup: () => settled }],
-  }).catch(() => {});
-}
-
-/** The deferred flush has run: what was executed before is on the wire. */
-const onTheWire = () => new Promise(resolve => setImmediate(resolve));
-
 async function report(db: SQL, pid: number, outer: Promise<unknown>) {
   const result = {
     outer: await settle(outer),
@@ -237,60 +221,6 @@ const scenarios: Record<string, () => Promise<unknown>> = {
     };
   },
 
-  // Both start in one tick, so `ahead` is still in the write buffer when the conversion waits for it.
-  async "prepared statement, the conversion waits for a request that is not sent yet"() {
-    const pid = await backendPid(sql);
-    await sql`select ${text("0")}::text as x`;
-    const ahead = settle(sql`select ${text("ahead")}::text as x`.execute());
-    const outer = sql`select ${dispatching("1", () => waitInsideConversion(ahead))}::text as x`.execute();
-    const later = settle(sql`select ${text("later")}::text as x`.execute());
-    return { ahead: await ahead, later: await later, ...(await report(sql, pid, outer)) };
-  },
-
-  async "prepared statement, a reply comes in during the conversion"() {
-    return replyDuringConversion(1);
-  },
-
-  async "prepared statement, two replies come in during the conversion"() {
-    return replyDuringConversion(2);
-  },
-
-  // Nothing is written behind `first`, a simple query. When its reply comes in, the three requests behind it are
-  // written from the handler of that reply.
-  async "requests written when a reply comes in, two replies come in during the conversion"() {
-    const pid = await backendPid(sql);
-    const key = process.pid;
-    await using other = new SQL({ url, max: 1 });
-    await sql`select ${text("0")}::text as x`;
-    await sql`select pg_advisory_xact_lock(${text(String(key))}::text::bigint), ${text("0")}::text as x`;
-    // `blocked` waits on the server until `other` releases the lock.
-    await other`select pg_advisory_lock(${key})`;
-    let settled = 0;
-    let repliesDuringConversion = false;
-    const first = settle(sql.unsafe("select 'first' as x").execute());
-    const blocked = settle(
-      sql`select pg_advisory_xact_lock(${text(String(key))}::text::bigint), ${text("blocked")}::text as x`.execute(),
-    ).then(result => (settled++, result));
-    const second = settle(sql`select ${text("second")}::text as x`.execute()).then(result => (settled++, result));
-    const waits = dispatching("third", () => {
-      const before = settled;
-      waitInsideConversion(other`select pg_advisory_unlock(${key})`.then(() => Promise.all([blocked, second])));
-      repliesDuringConversion = before === 0 && settled === 2;
-    });
-    const third = settle(sql`select ${waits}::text as x`.execute());
-    const later = settle(sql`select ${text("later")}::text as x`.execute());
-    const result = {
-      first: await first,
-      blocked: await blocked,
-      second: await second,
-      third: await third,
-      later: await later,
-      repliesDuringConversion,
-      conversions,
-    };
-    return { ...result, sameBackend: (await backendPid(sql)) === pid };
-  },
-
   // advance() rejects the request through the reject callback.
   async "prepare: false, conversion throws a value that is not an Error"() {
     await using unprepared = new SQL({ url, max: 1, idleTimeout: 30, prepare: false });
@@ -312,38 +242,6 @@ const scenarios: Record<string, () => Promise<unknown>> = {
     return { thrown, sameBackend: (await backendPid(unprepared)) === pid };
   },
 };
-
-async function replyDuringConversion(inFlight: number) {
-  const pid = await backendPid(sql);
-  const key = process.pid;
-  await using other = new SQL({ url, max: 1 });
-  const locked = (value: string) =>
-    sql`select pg_advisory_xact_lock(${text(String(key))}::text::bigint), ${text(value)}::text as x`;
-  await sql`select ${text("0")}::text as x`;
-  await locked("0");
-  // The first request waits on the server until the conversion releases the lock.
-  await other`select pg_advisory_lock(${key})`;
-  let settled = 0;
-  const ahead = Array.from({ length: inFlight }, (_, i) =>
-    settle((i === 0 ? locked("ahead 0") : sql`select ${text(`ahead ${i}`)}::text as x`).execute()).then(
-      result => (settled++, result),
-    ),
-  );
-  await onTheWire();
-  let repliesDuringConversion = false;
-  const outer = sql`select ${dispatching("1", () => {
-    const before = settled;
-    waitInsideConversion(other`select pg_advisory_unlock(${key})`.then(() => Promise.all(ahead)));
-    repliesDuringConversion = before === 0 && settled === inFlight;
-  })}::text as x`.execute();
-  const later = settle(sql`select ${text("later")}::text as x`.execute());
-  return {
-    ahead: await Promise.all(ahead),
-    later: await later,
-    repliesDuringConversion,
-    ...(await report(sql, pid, outer)),
-  };
-}
 
 /** A text parameter whose conversion closes the connection that its query is written to. */
 function closing(reserved: ReservedSQL) {

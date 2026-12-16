@@ -7,10 +7,10 @@ use crate::ir::{LayoutId, PropertyKeyId, ValueId};
 use crate::lower::member::PropertyName;
 use crate::lower::{FunctionLowering, convert};
 
-const MOST_VALUES_THAT_WAIT_IN_REGISTERS: usize = 8;
+pub(in crate::lower) const MOST_VALUES_THAT_WAIT_IN_REGISTERS: usize = 8;
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
-    fn costs_no_word_while_it_waits(&self, value: ValueId) -> bool {
+    pub(in crate::lower) fn costs_no_word_while_it_waits(&self, value: ValueId) -> bool {
         self.builder.is_constant(value)
             || matches!(
                 self.builder.function().kind,
@@ -21,7 +21,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn open_head(&mut self, object: &mut ObjectBuilder) -> ValueId {
         let initial = match &object.state {
             ObjectState::Pending(initial) => initial,
-            ObjectState::Open { head } => return *head,
+            ObjectState::Open { head } | ObjectState::Finished { head } => return *head,
         };
         self.file.fragment.note_allocation(object.layout);
         let head = self
@@ -64,12 +64,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn finish_head(&mut self, object: &mut ObjectBuilder) {
         self.define_waiting_elements(object);
         let head = self.open_head(object);
-        if object.is_finished {
+        if let ObjectState::Finished { .. } = object.state {
             return;
         }
         let head = self.builder.finish_object(head);
-        object.state = ObjectState::Open { head };
-        object.is_finished = true;
+        object.state = ObjectState::Finished { head };
     }
 
     pub(crate) fn emit_object_rest(

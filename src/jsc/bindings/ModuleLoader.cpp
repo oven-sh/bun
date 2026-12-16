@@ -1,4 +1,5 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "headers-handwritten.h"
 #include "CodeGenerationFromStrings.h"
@@ -41,6 +42,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "ErrorCode.h"
 #include "../modules/_NativeModule.h"
 
 #include "JSCommonJSExtensions.h"
@@ -56,7 +58,11 @@ extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunSt
 
 JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject* globalObject, const WTF::String& specifier)
 {
-    return JSC::createTypeError(globalObject, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
+#if ENABLE(AOT)
+    if (globalObject->vm().hasCompiledCode()) [[unlikely]]
+        JSC::AOT::didRejectRequire(globalObject, specifier);
+#endif
+    return Bun::createError(globalObject, ErrorCode::ERR_REQUIRE_ASYNC_MODULE, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
@@ -74,6 +80,15 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     JSPromise* promise = JSPromise::create(vm, globalObject->promiseStructure());
     promise->fulfill(vm, value);
     return promise;
+}
+
+// The source of a module whose default export is `value`. For the module of a `.wasm` file it also says that Bun::moduleLoaderModuleSource can make its module source object.
+static JSC::JSSourceCode* exportDefaultObjectSourceCode(JSC::VM& vm, const ResolvedSource& source, JSC::JSValue value, const WTF::String& moduleKey)
+{
+    auto* sourceCode = createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey);
+    if (source.has_module_source)
+        sourceCode->sourceCode().provider()->setModuleHasHostSource();
+    return sourceCode;
 }
 
 JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
@@ -137,7 +152,12 @@ static JSC::SyntheticSourceProvider::LazySyntheticSourceGenerator generateIntern
         JSValue requireResult = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, moduleId, ErrorCode::ERR_MODULE_NOT_FOUND);
         RETURN_IF_EXCEPTION(throwScope, nullptr);
         auto* object = requireResult.getObject();
-        ASSERT_WITH_MESSAGE(object, "Expected object from requireId %s", moduleKey.string().string().utf8().legacyCStringPointer());
+        if (!object) [[unlikely]] {
+            // The program can replace what some of these modules export.
+            exportNames.append(vm.propertyNames->defaultKeyword);
+            exportValues.append(requireResult);
+            return nullptr;
+        }
 
         RELEASE_AND_RETURN(throwScope, appendInternalModuleExports(globalObject, object, exportNames, exportValues));
     };
@@ -363,7 +383,7 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
         (void)scope.tryClearException();
         return result;
     }
-    // While the transpiler reads the bytes, another thread can write to a SharedArrayBuffer and a macro can overwrite or detach any buffer.
+    // While the transpiler reads the bytes, another thread can write to a SharedArrayBuffer.
     auto copyContents = [&](std::span<const uint8_t> bytes) -> bool {
         if (!result.sourceTextCopy.tryAppend(bytes)) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
@@ -1026,7 +1046,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     // parser instead to support comments and trailing commas.
     if (res->result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         WTF::String jsonSource = res->result.value.source_code.toWTFString(BunString::NonNull);
-        JSC::JSValue value = JSC::JSONParseWithException(globalObject, jsonSource);
+        JSC::JSValue value = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonSource);
         RETURN_IF_EXCEPTION(scope, {});
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
@@ -1334,7 +1354,7 @@ static JSValue fetchESMSourceCode(
             if (!value) {
                 RELEASE_AND_RETURN(scope, reject(JSC::createSyntaxError(globalObject, "Failed to parse Object"_s)));
             }
-            RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey)));
+            RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, res->result.value, value, moduleKey)));
         }
 
         // CommonJS modules from src/js/*
@@ -1446,7 +1466,7 @@ static JSValue fetchESMSourceCode(
     // parser instead to support comments and trailing commas.
     if (res->result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         WTF::String jsonSource = res->result.value.source_code.toWTFString(BunString::NonNull);
-        JSC::JSValue value = JSC::JSONParseWithException(globalObject, jsonSource);
+        JSC::JSValue value = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonSource);
         if (scope.exception()) [[unlikely]] {
             auto* exception = scope.exception();
             (void)scope.tryClearException();
@@ -1472,7 +1492,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, res->result.value, value, specifier->toWTFString(BunString::ZeroCopy))));
     }
 
     if (res->result.value.tag == SyntheticModuleType::ExportDefaultOnly) {

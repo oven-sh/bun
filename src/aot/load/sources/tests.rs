@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
+use bstr::BString;
 use bun_ast::Log;
 use bun_builtin_sources::Archive;
 use bun_options_types::aot_options::AotOptions;
@@ -31,7 +32,7 @@ use crate::load::project::PerProject;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
-    SourceProvider, WithoutServices,
+    SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::options::{LoadOptions, Options, PathOptions};
 use crate::statistics::Stage;
@@ -67,7 +68,7 @@ impl SourceProvider for TestPlugins {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 
@@ -151,6 +152,7 @@ fn create_options<'a>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     }
 }
 
@@ -193,11 +195,13 @@ fn with_freeze_input<R>(
         fold: &fold,
         atoms,
         libs: options.typescript_libs,
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::MIN,
         progress: None,
         left_out_bodies: None,
         discards_first_visits: false,
+        order: 1,
     };
     let loaded = load_program(&session, host, &request).expect("every entry point is found");
     then(&FreezeInput {
@@ -386,10 +390,45 @@ fn entry_point_uses_configured_name() {
         let paths = sources.module_paths(main);
         assert_eq!(paths.public_path, b"/$bunfs/root/app.js");
         assert_eq!(paths.display_path, b"main.ts");
+        assert_eq!(&*sources.path_in_stack_traces(main), b"main.ts");
         assert_eq!(sources.diagnostic_path(main), b"/project/main.ts");
         assert_eq!(sources.kind(main), SourceKind::Program);
         let expected = vec![(Loader::Jsx, b"/$bunfs/root/app.js?jsx".to_vec())];
         assert_eq!(public_paths_at(input.files, &sources, "app.js"), expected);
+        assert!(!sources.is_second_form(file_at(input.files, "app.js")));
+    });
+}
+
+#[test]
+fn in_place_stack_traces_have_disk_paths() {
+    let files = [
+        ("main.ts", "import './src/deep.ts';"),
+        ("src/deep.ts", "export {};"),
+    ];
+    with_freeze_input(&files, &LoadSetup::default(), |input| {
+        let paths_with = |runs_in_place| {
+            let aot = AotOptions {
+                runs_in_place,
+                ..AotOptions::default()
+            };
+            let options = create_options(&aot, &[], &["main.ts"]);
+            let input = FreezeInput {
+                options: &options,
+                ..*input
+            };
+            let sources = freeze_sources(&input, &run_serially).unwrap().sources;
+            ["main.ts", "src/deep.ts"].map(|name| {
+                let file = file_at(input.files, name);
+                BString::from(&*sources.path_in_stack_traces(file))
+            })
+        };
+        assert_eq!(paths_with(false), ["main.ts", "src/deep.ts"]);
+        if !cfg!(windows) {
+            assert_eq!(
+                paths_with(true),
+                ["/project/main.ts", "/project/src/deep.ts"]
+            );
+        }
     });
 }
 
@@ -452,6 +491,8 @@ fn found_entry_point_follows_the_written_ones_under_its_own_name() {
             because: FoundBecause::NamedByData,
             started_at: None,
             starts: Vec::new(),
+            is_guess: false,
+            only_matches_pattern: false,
         }];
         let input = FreezeInput {
             options: &options,
@@ -584,6 +625,13 @@ fn second_loader_of_path_has_suffix() {
             public_paths_at(input.files, input.sources, "dep.ts"),
             expected
         );
+        let linkable_files = files_at(input.files, "dep.ts")
+            .into_iter()
+            .filter(|&file| is_linkable(input.files, file));
+        for file in linkable_files {
+            let is_text = input.sources.loader(file) == Loader::Text;
+            assert_eq!(input.sources.is_second_form(file), is_text);
+        }
     });
 }
 
@@ -849,6 +897,64 @@ fn diagnostics_of_a_payload_land_on_its_file_in_order() {
         let expected = [
             (Code::MacrosDisabled, Some(first_call)),
             (Code::MacrosDisabled, Some(second_call)),
+        ];
+        assert_eq!(reported, expected);
+    });
+}
+
+#[test]
+fn import_phases_without_a_form_are_refused_where_they_are_written() {
+    let main = "import source binary from './dep.ts';\n\
+                import defer * as later from './dep.ts';\n\
+                import { load } from 'pkg';\n\
+                export default [binary, later, load, import('./dep.ts')];";
+    let dependency = "export const first = await import.source('./leaf.ts');\n\
+                      export function never() { return import.defer('./leaf.ts', {}); }";
+    let files = [
+        ("main.ts", main),
+        ("dep.ts", dependency),
+        ("leaf.ts", "export {};"),
+        ("node_modules/pkg/package.json", r#"{ "name": "pkg" }"#),
+        (
+            "node_modules/pkg/index.js",
+            "export const load = () => import . defer('./leaf.js');",
+        ),
+        ("node_modules/pkg/leaf.js", "export {};"),
+    ];
+    with_freeze_input(&files, &LoadSetup::default(), |input| {
+        let diagnostics = freeze_sources(input, &run_serially).unwrap().diagnostics;
+        let mut reported: Vec<(Code, BString, BString, BString)> = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let span = diagnostic.span.expect("a refusal points at the import");
+                let text = &input.files.hir(span.file).text;
+                (
+                    diagnostic.code,
+                    BString::from(input.files.module(span.file).file_name()),
+                    BString::from(&text[span.start as usize..span.end as usize]),
+                    BString::from(&diagnostic.arguments[0][..]),
+                )
+            })
+            .collect();
+        reported.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
+        let refused = |file: &str, written: &str, form: &str| {
+            let file = BString::from(project_path(file));
+            let code = Code::ImportPhaseNotSupported;
+            (code, file, BString::from(written), BString::from(form))
+        };
+        let expected = [
+            refused("dep.ts", "import.defer('./leaf.ts', {})", "import.defer()"),
+            refused("dep.ts", "import.source('./leaf.ts')", "import.source()"),
+            refused(
+                "main.ts",
+                "import source binary from './dep.ts';",
+                "an \"import source\" statement",
+            ),
+            refused(
+                "node_modules/pkg/index.js",
+                "import . defer('./leaf.js')",
+                "import.defer()",
+            ),
         ];
         assert_eq!(reported, expected);
     });

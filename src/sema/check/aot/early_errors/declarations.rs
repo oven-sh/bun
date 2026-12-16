@@ -29,7 +29,7 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn check_import_redeclaration_early_errors(&mut self, file: FileId) {
-        if self.hir(file).is_js {
+        if self.hir(file).is_js() {
             return;
         }
         let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
@@ -68,11 +68,11 @@ impl Checker<'_, '_> {
             if !is_kept_import(&decl) {
                 continue;
             }
+            let Some(&first) = first_of_the_file.get(&sym) else {
+                continue;
+            };
             let (start, end) = self.get_error_range_for_node(file, hir.node(decl));
-            if first_of_the_file
-                .get(&sym)
-                .is_some_and(|&first| first < start)
-            {
+            if first < start {
                 self.early_error_at((file, start, end), 2440, &[Arg::Sym(sym)]);
             }
         }
@@ -85,14 +85,22 @@ impl Checker<'_, '_> {
             Decl::Var(pat) | Decl::Require(pat) => hir[pat].pos != hir[pat].end,
             _ => true,
         };
+        let is_property = |symbol| {
+            let container = bound.symbol(symbol).parent;
+            container.is_some() && container != bound.file_symbol
+        };
         for store in bound.runtime.stores() {
             let ExprKind::Ident(name) = hir[store.target].kind else {
                 continue;
             };
+            if hir.is_in_known_evaluation(hir[store.target].pos) {
+                continue;
+            }
             let code = match bound.binding_kind(store.symbol) {
                 BindingKind::Const if !bound.symbol(store.symbol).decls.iter().any(is_in_text) => {
                     continue;
                 }
+                BindingKind::Const if !is_bundled && !is_property(store.symbol) => continue,
                 BindingKind::Const => 2588,
                 BindingKind::Import if !is_bundled => continue,
                 BindingKind::Import => 2632,
@@ -151,6 +159,9 @@ impl Checker<'_, '_> {
             let Some((star, star_name)) = star_of(e) else {
                 continue;
             };
+            if hir.is_in_known_evaluation(hir[e].pos) {
+                continue;
+            }
             let (at, name) = match hir[e].kind {
                 ExprKind::Dot { name, .. } => (hir.name_pos(e), Some(name)),
                 ExprKind::Index { index, .. } => match hir[index].kind {
@@ -171,7 +182,7 @@ impl Checker<'_, '_> {
     pub(super) fn check_export_early_errors(&mut self, file: FileId) {
         self.check_local_export_names(file);
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js {
+        if !hir.is_js() {
             return;
         }
         for export in hir.exports.iter() {

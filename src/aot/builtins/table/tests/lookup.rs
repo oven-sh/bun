@@ -21,6 +21,8 @@ fn name_run(name: BuiltinName) -> NameRun {
     }
 }
 
+/// A key that is no text, no symbol and no object spells a number, undefined, null, true or false. The engine takes such a key for one that finds no member with code
+/// (AccessInLinkAccesses::readKey()), and the load takes a number by its syntax for no name (is_number_by_syntax()): both lean on this.
 #[test]
 fn no_member_with_code_has_a_name_that_a_key_without_a_text_spells() {
     for id in all_ids() {
@@ -376,7 +378,7 @@ fn members_of_locked_object_are_locked() {
     assert_mutability(&[BuiltinId::ErrorCaptureStackTrace], ConstantUnlessWritten);
 }
 
-const MEMBERS_LEFT_WRITABLE: [BuiltinId; 65] = [
+const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
     BuiltinId::BufferPoolSize,
     BuiltinId::DateNow,
     BuiltinId::DateParse,
@@ -397,6 +399,8 @@ const MEMBERS_LEFT_WRITABLE: [BuiltinId; 65] = [
     BuiltinId::MathSumPrecise,
     BuiltinId::NumberParseFloat,
     BuiltinId::NumberParseInt,
+    BuiltinId::PromiseAllKeyed,
+    BuiltinId::PromiseAllSettledKeyed,
     BuiltinId::PromiseTry,
     BuiltinId::RegExpEscape,
     BuiltinId::Uint8ArrayFromBase64,

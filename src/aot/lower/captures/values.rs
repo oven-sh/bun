@@ -1,4 +1,5 @@
 use bun_sema::bind::Binding;
+use bun_sema::program::Sym;
 use smallvec::SmallVec;
 
 use super::{Capture, CaptureList};
@@ -144,7 +145,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let name = self.file.bound.symbol(symbol).name;
                 self.get_binding(Binding::Symbol(symbol), name)
             }
-            BindingRef::Slot(_, ScopeSlot::This) if reads_location => self.get_this(),
+            BindingRef::Slot(owner, ScopeSlot::This) if reads_location => {
+                self.get_captured_this(owner)
+            }
             BindingRef::Symbol(_) | BindingRef::Slot(..) => self.get_stored(binding),
         }
     }
@@ -173,7 +176,13 @@ impl FileLowering<'_, '_, '_, '_> {
             Capture::Value(BindingRef::Symbol(_)) if is_left_out => DeclaredType::untyped().into(),
             Capture::Value(binding) => {
                 let name = self.written_name(binding);
-                let declared = self.stored_position(binding);
+                let mut declared = self.stored_position(binding);
+                if let BindingRef::Symbol(id) = binding
+                    && declared.ty == TypeTable::ANYTHING
+                {
+                    let file = self.file;
+                    declared = self.compute_literal_position(Sym { file, id });
+                }
                 DeclaredCapture::new(self.mark_variable_of_module(binding, declared), name)
             }
         });

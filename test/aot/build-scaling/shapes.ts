@@ -82,6 +82,17 @@ function modulesInARow(size: number, first: string, next: (index: number) => str
   return files;
 }
 
+/** `levels` modules, each of which imports a CommonJS file that requires the next module. The last CommonJS file is `lowest`, and the last module reads `read` from it. */
+const levelsAbove = (levels: number, lowest: string, read: string) => ({
+  "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+  ...Object.fromEntries(
+    upTo(levels, index => [`e${index}.mjs`, `import below from "./r${index}.cjs";\nexport const level = ${index + 1 < levels ? "below.level" : read};\n`]),
+  ),
+  ...Object.fromEntries(
+    upTo(levels, index => [`r${index}.cjs`, index + 1 < levels ? `module.exports = { level: require("./e${index + 1}.mjs").level + 1 };\n` : lowest]),
+  ),
+});
+
 const aFloat64Array = (size: number) =>
   `const list = new Float64Array(${size + 1});\nfor (let i = 0; i < list.length; i++) list[i] = i % 3 ? i % 5 : i % 5 + 0.5;\n`;
 
@@ -766,6 +777,32 @@ export const shapes: Shape[] = [
         `  let said;\n  try { said = (await import("./user.mjs")).look(); } catch (error) { said = error.name; }\n  expect(said).toBe("Error");\n});\n`,
     }),
   },
+  // Diamonds: a barrel stars two files, and each of them exports one name from the next barrel. Nobody declares the name, so each file was followed once per path: 16 diamonds took 14 G instructions,
+  // and 20 took 206 G and 17 GB. The first shape mocks the barrels, the second the files between them.
+  ...[true, false].map(
+    (mocksBarrels): Shape => ({
+      name: `diamonds of barrels whose two files export one name of the next barrel, ${mocksBarrels ? "the barrels" : "the files between"} mocked, in a test run`,
+      counted: "diamonds",
+      size: 10,
+      entry: "a.test.js",
+      isTestRun: true,
+      write: size => ({
+        "package.json": `{ "name": "p", "type": "module" }\n`,
+        "leaf.cjs": `exports[["fou", "nd"].join("")] = 1;\n`,
+        ...Object.fromEntries(
+          upTo(size, level => [
+            [`barrel${level}.mjs`, level + 1 < size ? `export * from "./left${level}.mjs";\nexport * from "./right${level}.mjs";\n` : `export * from "./leaf.cjs";\n`],
+            ...["left", "right"].map(side => [`${side}${level}.mjs`, level + 1 < size ? `export { found } from "./barrel${level + 1}.mjs";\n` : ""]),
+          ]).flat(),
+        ),
+        "user.mjs": size ? `import { found } from "./barrel0.mjs";\nexport const look = () => found;\n` : `export const look = () => 1;\n`,
+        "a.test.js":
+          `import { expect, test, vi } from "bun:test";\ntest("it loads", async () => {\n  if (process.argv.length > 99) {\n` +
+          lines(size, level => (mocksBarrels ? ["barrel"] : ["left", "right"]).map(name => `    vi.doMock("./${name}${level}.mjs", () => ({}));`).join("\n")) +
+          `  }\n  expect((await import("./user.mjs")).look()).toBe(1);\n});\n`,
+      }),
+    }),
+  ),
   // One name that only the run can find, read as many times as the barrel that it is read off has stars, and one file behind the stars mocked. Each read asked every star for the name: reads x stars:
   // 4,000 took 43 G instructions, and take 7. The places of the stars by name were kept where the program is linked, and were not handed to the lowering of a read.
   // At these sizes the build holds too little for its memory to be judged: at 1,000 and 2,000 that read 2.00 to 2.06 times, with and without the mend.
@@ -875,6 +912,38 @@ export const shapes: Shape[] = [
         `  const all = await import("./ring0.js");\n  expect([all.shared, all.leaf]).toEqual([1, -2]);\n});\n`,
     }),
   },
+  // The barrels stay linked to the file that was loaded before the mock. A namespace object listed the names of its stars by reading each value, each read asked of all barrels whether a star leads
+  // to a mock, and then went down barrel by barrel; a ring of 80 took 335 G instructions. The build searched the way of each name from each barrel anew.
+  ...["cjs", "mjs"].flatMap((kind): Shape[] =>
+    ["line", "ring"].map((form): Shape => ({
+      name: `barrels in a ${form} that each export everything of three others and of a file (${kind}) that is mocked once they are loaded, in a test run`,
+      counted: "barrels",
+      // A ring of 200 costs the checker of types more than twice one of 100.
+      size: form === "ring" ? 20 : 200,
+      entry: "a.test.js",
+      isTestRun: true,
+      write: size => ({
+        "package.json": `{ "name": "p", "type": "module" }\n`,
+        [`store.${kind}`]: kind === "cjs" ? `exports.count = 1;\n` : `export const count = 1;\n`,
+        "leaf.js": `export const last = 7;\n`,
+        ...Object.fromEntries(
+          upTo(size, index => [
+            `b${index}.js`,
+            [1, 2, 3]
+              .filter(step => form === "ring" || index + step < size)
+              .map(step => `export * from "./b${(index + step) % size}.js";\n`)
+              .join("") +
+              (form === "ring" ? `export const own${index} = ${index};\n` : "") +
+              `export * from "./${index + 1 < size ? "store." + kind : "leaf.js"}";\n`,
+          ]),
+        ),
+        "a.test.js":
+          `import { expect, test, vi } from "bun:test";\ntest("it loads", async () => {\n  await import("./${size ? "b0" : "leaf"}.js");\n` +
+          `  vi.doMock("./store.${kind}", () => ({ count: 10, more: 5 }));\n  const all = await import("./${size ? "b0" : "leaf"}.js");\n` +
+          `  expect([Object.keys(all).length, all.last, all.count]).toEqual(${size ? `[${form === "ring" ? size + 2 : 2}, 7, 1]` : `[1, 7, undefined]`});\n});\n`,
+      }),
+    })),
+  ),
   // Where files lead back to each other by three ways a level, a walk that keeps no answer goes all the ways: three to the power of the files. Who wrote an entry was sought
   // by such a walk for each entry that is left to the run, and the answer thrown away: 20 files took 164,000 M instructions for 2,000 M.
   {
@@ -969,6 +1038,22 @@ export const shapes: Shape[] = [
         `  let sum = 0; for (let i = 0; i < ${size * 5}; i++) sum += require("./top.mjs").ok; expect(sum).toBe(${size * 5}); });\n`,
     }),
   },
+  // A package without side effects whose files each export everything of the next. All but the last are left out, and each of them walked the rest of the chain for the requests that it passes on.
+  // What is left of the square is the checker's: each file keeps the files that its stars lead to.
+  {
+    name: "files of a package without side effects that each export everything of the next, of which one name of the last is read",
+    counted: "files",
+    size: 1500,
+    entry: "main.mjs",
+    mostGrowthInInstructions: 2.4,
+    write: size => ({
+      "package.json": `{ "name": "p", "type": "module" }\n`,
+      "node_modules/chain/package.json": `{ "name": "chain", "main": "f0.mjs", "sideEffects": false }\n`,
+      ...Object.fromEntries(upTo(size, index => [`node_modules/chain/f${index}.mjs`, `export * from "./f${index + 1}.mjs";\n`])),
+      [`node_modules/chain/f${size}.mjs`]: `export const last = 7;\n`,
+      "main.mjs": `import { last } from "chain";\nconsole.log(last);\n`,
+    }),
+  },
   // A barrel, which is what real suites have. For each name that it has from a star the build walked, and entered, every star in front of the file that declares the name: names x stars.
   {
     name: "a file that exports everything of many files, loaded behind a mock of the last, in a test run",
@@ -976,8 +1061,7 @@ export const shapes: Shape[] = [
     size: 500,
     entry: "a.test.js",
     isTestRun: true,
-    // What is left is the run: the namespace of the barrel resolves each of its names through all of its stars.
-    growsSoFarInInstructions: "3.07 times in instructions",
+    // The run resolved each name of the namespace through all the stars: 2,000 files took 8.7 G instructions, and take 3.3.
     write: size => ({
       "package.json": `{ "name": "p", "type": "module" }\n`,
       ...Object.fromEntries(upTo(size + 1, index => [`m${index}.js`, `export const x${index} = ${index};\n`])),
@@ -1138,6 +1222,19 @@ export const shapes: Shape[] = [
         `console.log(count);\n`,
     }),
   },
+  // The new target of a constructor that met other functions was any of them, so each class stored its names on every class below its base: classes x names. 1,450 classes of a bundle of 10 MB took 49 of 89 G instructions and 2.4 GB.
+  {
+    name: "classes that initializers assign, shown beside a function by getters",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `class Base { constructor(id) { this.id = id; } }\nfunction show(target, all) { for (const name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true }); }\nconst once = (make, made) => function init() { return make && (made = make(make = 0)), made; };\nlet sum = 0;\n` +
+        lines(size, index => `const m${index} = {};\nshow(m${index}, { C${index}: () => C${index}, f${index}: () => f${index} });\nfunction f${index}(x) { return x; }\nvar C${index};\nconst init${index} = once(() => {\n  C${index} = class C${index} extends Base {\n    constructor(id, props) { super(id); this.a${index} = props.a; this.b${index} = props.b; }\n    static create(props) { return new C${index}(${index}, props); }\n  };\n});\ninit${index}();\nsum += m${index}.f${index}(${index});`) +
+        `console.log(sum);\n`,
+    }),
+  },
   // A call by name through a family is tied for every member: a field beside the fields of each is made and watched, and what is found beside each is watched: classes x names in nodes and observers. 4,000 of each: 82 G instructions, 6,454 MB.
   {
     name: "classes below one base, a method of each called on a value of the family where it is there",
@@ -1158,11 +1255,11 @@ export const shapes: Shape[] = [
     }),
   },
   // Each read asks a guard of every class of the family, and the list of what is asked was searched from its head for each class: classes x classes for each name. 4,000 classes and 64 names: 15.6 G instructions over 5.9.
-  // With as many names as classes the guards themselves are left, one a class and a name, in the walk and in the image.
+  // With as many names as classes the guards were one a class and a name, in the walk and in the image.
   ...(
     [
       ["sixty-four names", "classes", 2000, {}],
-      ["as many names", "classes, and names", 500, { growsSoFar: "3.99 times in GuardsOfClassGuardCounts" }],
+      ["as many names", "classes, and names", 500, { growsSoFarInInstructions: "2.19 times in instructions" }],
     ] as const
   ).map(
     ([names, counted, size, mark]): Shape => ({
@@ -2639,6 +2736,8 @@ export const shapes: Shape[] = [
     counted: "sums",
     size: 1000,
     entry: "main.ts",
+    // Under musl this reads 1.94 to 2.12. The memory is a straight line: 2,000 sums more add 129 MB, 4,000 more 246, 8,000 more 482.
+    mostGrowthInMemory: 2.2,
     write: size => ({
       "main.ts": `function total(held: Uint8Array): number {\n  let sum = 0;\n  for (let i = 0; i < held.length; i++)\n    for (let j = 0; j < 2; j++) {\n${lines(size, () => `      sum += held.length;`)}    }\n  return sum;\n}\nconsole.log(total(new Uint8Array(3)), total(Buffer.from([1, 2, 3])));\n`,
     }),
@@ -3440,6 +3539,19 @@ export const shapes: Shape[] = [
       }),
     }),
   ),
+  // The same patterns, many levels deep. The emitter looked through the blocks of the function for the users of each iterator, and each pattern was printed anew for the message of its failure:
+  // 4,000 levels took 69 G instructions, and take 6.
+  ...["const ", ""].map(
+    (declares): Shape => ({
+      name: `list patterns nested in one another, many levels deep, ${declares ? "that declare" : "that assign"}`,
+      counted: "levels",
+      size: 1000,
+      entry: "main.js",
+      write: size => ({
+        "main.js": `let value = Number("7");\nfor (let i = 0; i < ${size}; i++) value = [value];\n${declares ? "" : "let inmost;\n"}${declares}${"[".repeat(size)}inmost${"]".repeat(size)} = value;\nconsole.log(inmost);\n`,
+      }),
+    }),
+  ),
   // Each pattern takes one element of what the pattern around it has taken, and the iterator of the outer one is open for as long as the inner ones run.
   {
     name: "list patterns nested in one another",
@@ -3649,6 +3761,52 @@ export const shapes: Shape[] = [
       "main.ts":
         `${declaredConsole}type Kind = ${upTo(Math.max(size, 1), index => `"text${index}"`).join(" | ")};\nconst all: Kind[] = [${upTo(size, index => `"text${index}"`).join(", ")}];\n` +
         `function weigh(kind: Kind): number {\n  switch (kind) {\n${lines(size, index => `    case "text${index}":\n      return ${index};`)}  }\n  return -1;\n}\nlet sum = 0;\nfor (const kind of all) sum += weigh(kind);\nconsole.log(sum);\n`,
+    }),
+  },
+  {
+    // For each enum, every block of the namespace was searched for every other: 1,000 took 6 G, and 2,000 took 42 G.
+    name: "blocks of one namespace, each with an enum that is read",
+    counted: "blocks",
+    size: 1000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}namespace Space { export enum First { One } }\n${lines(size, index => `namespace Space { export enum Kind${index} { One = ${index} } }`)}` +
+        `function isOver(value: number): boolean { return value > 0; }\nlet found = 0;\n${lines(size, index => `if (isOver(Space.Kind${index}.One)) found++;`)}console.log(found, Space.First.One);\n`,
+    }),
+  },
+  {
+    // Whether the member is declared in front of the read, and its enum around it, was asked by a walk up every operator above the read: 10,000 reads took 13 G.
+    name: "reads of a member of an enum, operands of one expression",
+    counted: "reads",
+    size: 10000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts": `${declaredConsole}enum Kind { One = 1 }\nconst sum = ${upTo(size + 1, () => "Kind.One").join(" + ")};\nconsole.log(sum);\n`,
+    }),
+  },
+  {
+    name: "names of a member of an enum, operands of the initializer of the next member",
+    counted: "names",
+    size: 20000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts": `${declaredConsole}enum Kind { One = 1, Sum = ${upTo(size + 1, () => "One").join(" + ")} }\nconsole.log(Kind.Sum);\n`,
+    }),
+  },
+  {
+    name: "reads of a member of an enum, tests of one if with many else ifs",
+    counted: "reads",
+    size: 4000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}enum Kind { None, One }\nfunction isOver(value: number): boolean { return value > 0; }\nlet found = 0;\n` +
+        `if (isOver(Kind.None)) found = 1;\n${lines(size, index => `else if (isOver(Kind.None)) found = ${index};`)}console.log(found);\n`,
     }),
   },
   {
@@ -3972,6 +4130,56 @@ export const shapes: Shape[] = [
             lines(size, index => `} while (++i${size - 1 - index} < 1);`) +
             `  return sum;\n}`,
         ) + `console.log(run0() + run1() + run2() + run3());\n`,
+    }),
+  },
+  // The four forms are bounded and unrolled as loops with a relation are. Whoever asks all loops of the function for each of them, or goes into each inner loop anew from every level, works by the
+  // loop times the function: 200 loops nested in one another added 8,700 M instructions and 400 of them 69,700 M.
+  {
+    name: "loops in a row that each end where their counter equals its bound, upward and downward",
+    counted: "loops",
+    size: 200,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function large(a, n) {\n  let s = 0;\n" +
+        lines(size, index => (index % 2 ? `  for (let k = n; k !== 0; k--) s += a[k] + ${index};` : `  for (let k = 0; k !== n; k++) s += a[k] + ${index};`)) +
+        "  return s;\n}\nconsole.log(large([1, 2, 3, 4], 3));\n",
+    }),
+  },
+  {
+    name: "loops in a row that each test at their end, upward and downward",
+    counted: "loops",
+    size: 200,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function large(a, n) {\n  let s = 0;\n" +
+        lines(size, index => `  { let k = ${index % 2 ? "n" : "0"}; do { s += a[k] + ${index}; } while (${index % 2 ? "--k > 0" : "++k < n"}); }`) +
+        "  return s;\n}\nconsole.log(large([1, 2, 3, 4], 3));\n",
+    }),
+  },
+  {
+    name: "loops that end where their counter equals its bound, nested in one another",
+    counted: "loops",
+    size: 100,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function deep(n) {\n  let sum = 0;\n" +
+        lines(size, index => `for (let i${index} = 0; i${index} !== n; i${index}++) {`) +
+        `sum++;\n${"}\n".repeat(size)}  return sum;\n}\nconsole.log(deep(1));\n`,
+    }),
+  },
+  {
+    name: "nests of two loops in a row whose inner loops step one count",
+    counted: "nests",
+    size: 400,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function large(a, n) {\n  let c = 0, d = 0;\n" +
+        lines(size, index => `  for (let i = 0; i < n; i++) { for (let j = a[i]; j; j &= j - 1) c++; d += c + ${index}; }`) +
+        "  return c + d;\n}\nconsole.log(large([3, 1, 4, 1], 4));\n",
     }),
   },
   // A loop is walked under what is assumed of it, held against that at its back edge, and undone and walked again where it does not fit. A nest climbs together: three walks a loop at any
@@ -4378,6 +4586,15 @@ console.log(typeof outmost.inner);
     }),
   },
   {
+    name: "returns of one generator that each hand back a value from in front",
+    counted: "returns",
+    size: 4000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `function* run(a, v) {\n  const x = a.b;\n${lines(size, index => `  if (v === ${index}) return x;`)}  yield 1;\n}\nlet sum = 0;\nfor (const value of run({ b: 1 }, process.argv.length + 5)) sum += value;\nconsole.log(sum);\n`,
+    }),
+  },
+  {
     name: "lists that each spread one written list and are read at the end",
     counted: "lists",
     size: 4000,
@@ -4733,6 +4950,19 @@ console.log(typeof outmost.inner);
     },
   },
   {
+    // Each read of the list searched the block to its end for what rests on the element.
+    name: "elements of one list that are kept in a field, in a loop",
+    counted: "lines",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `const numbers = JSON.parse("[" + Array.from({ length: 64 }, (_, k) => (k * 37) % 101).join() + "]");\nconst o: any = { k: 0 };\nfunction run(list: number[], turns: number) {\n  for (let turn = 0; turn < turns; turn++) {\n` +
+        lines(size, index => `    o.k = list[${index % 64}]!;`) +
+        `  }\n  return 1;\n}\nconsole.log(run(numbers, 3), o.k);\n`,
+    }),
+  },
+  {
     name: "lines that each add an element to one sum and truncate it, in a loop that carries the sum as an integer",
     counted: "lines",
     size: 1000,
@@ -4742,6 +4972,19 @@ console.log(typeof outmost.inner);
         `function run(list, turns) {\n  let bits = 0, sum = 0;\n  for (let turn = 0; turn < turns; turn++) {\n` +
         lines(size, index => `    sum += list[${index}]; bits ^= sum & 7;`) +
         `    sum = sum | 0;\n  }\n  return bits + sum;\n}\n${aFloat64Array(size)}console.log(run(list, 3));\n`,
+    }),
+  },
+  {
+    // The allocator searched the uses of a value that rare regions read for each edge into a loop.
+    name: "stores into a field of an object of one class or none",
+    counted: "stores",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `const hard = JSON.parse('{"n":3}');\nclass P {\n  x = 1;\n}\nconst p: any = hard.n === 4 ? hard : new P();\nfunction run(turn: number) {\n` +
+        lines(size, index => `  p.x = turn;`) +
+        `  return p.x;\n}\nconsole.log(run(3));\n`,
     }),
   },
   {
@@ -4873,6 +5116,79 @@ console.log(typeof outmost.inner);
       "main.js":
         "function copy(target, source) { for (const k in source) target[k] = source[k]; return target; }\nlet sum = 0;\n" +
         lines(10, table => `sum += Object.keys(copy({}, { ${upTo(size / 10, index => `t${table}_${index}: ${index}`).join(", ")} })).length;`) +
+        "console.log(sum);\n",
+    }),
+  },
+  {
+    // A loop listed all names that were looked up in records of the shape, so each copy read and stored the names of all other copies.
+    name: "copies by for-in, each of a record of one shape or of an instance of a class of its own",
+    counted: "copies",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "let sum = 0;\n" +
+        lines(
+          size,
+          index =>
+            `class C${index} { constructor(o) { Object.assign(this, o); } step() { return this.a + this.d${index}; } }\n` +
+            `function copy${index}(o) { const r = {}; for (const k in o) r[k] = o[k]; return r; }\n` +
+            `function use${index}() { const o = new C${index}({ a: 1, b: 2, d${index}: 4 }); sum += copy${index}(sum < 9 ? { a: 3, b: ${index} } : o).a + o.step(); }`,
+        ) +
+        lines(size, index => `use${index}();`) +
+        "console.log(sum);\n",
+    }),
+  },
+  {
+    // The access under each name had the copy told once more of all names.
+    name: "names of two records that one for-in copies",
+    counted: "names",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function copy(o) { const r = {}; for (const k in o) r[k] = o[k]; return r; }\nconst first = process.argv.length > 1;\n" +
+        `console.log(copy(first ? { a: 1, ${upTo(size, index => `k${index}: ${index}`).join(", ")} } : { a: 2, ${upTo(size, index => `q${index}: ${index}`).join(", ")} }).a);\n`,
+    }),
+  },
+  {
+    name: "names of a record that a for-in copies to an object of the same prototype",
+    counted: "names",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function copy(o) { const r = Object.create(Object.getPrototypeOf(o)); for (const k in o) r[k] = o[k]; return r; }\nconst first = process.argv.length > 1;\n" +
+        `console.log(copy(first ? { a: 1, ${upTo(size, index => `k${index}: ${index}`).join(", ")} } : { a: 2, b: 3 }).a);\n`,
+    }),
+  },
+  {
+    // Each name that came to the instances told the loop of all names.
+    name: "names of instances that Object.assign fills and a loop goes over",
+    counted: "names",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "class Options { constructor(o) { Object.assign(this, o); } }\nfunction copy(o) { const r = {}; for (const k in o) if (Object.hasOwn(o, k)) r[k] = o[k]; return r; }\n" +
+        `console.log(copy(new Options({ a: 1, ${upTo(size, index => `k${index}: ${index}`).join(", ")} })).a);\n`,
+    }),
+  },
+  {
+    name: "copies by for-in, each of a record of one shape or of one with a name of its own",
+    counted: "copies",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "let sum = 0;\n" +
+        lines(
+          size,
+          index =>
+            `function copy${index}(o) { const r = {}; for (const k in o) r[k] = o[k]; return r; }\n` +
+            `function use${index}() { sum += copy${index}(sum & 1 ? { a: 3, b: ${index} } : { a: 2, d${index}: 4 }).a; }`,
+        ) +
+        lines(size, index => `use${index}();`) +
         "console.log(sum);\n",
     }),
   },
@@ -5597,7 +5913,8 @@ console.log(typeof outmost.inner);
   {
     name: "keys of one literal that are each stored and read again by name",
     counted: "keys",
-    size: 5000,
+    // An object lists 4,095 names. Past them each name adds 19 to 22 bytes to the code that functions share: a straight line with a bend, which half of this size stands behind.
+    size: 10000,
     entry: "main.ts",
     write: size => ({
       "tsconfig.json": withoutLibraryTypes,
@@ -5698,6 +6015,26 @@ console.log(typeof outmost.inner);
     entry: "main.js",
     write: size => ({
       "main.js": `class Wide {\n  constructor(v) {\n${lines(size, index => `    this.f${index} += v;`)}  }\n}\nconsole.log(String(new Wide(1).f0));\n`,
+    }),
+  },
+  // What is filled is not sorted again at each call.
+  {
+    name: "methods that a constructor calls, each storing a field of its own",
+    counted: "methods",
+    size: 2000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `class Wide {\n  constructor(v) {\n${lines(size, index => `    this.m${index}(v);`)}  }\n${lines(size, index => `  m${index}(v) { this.f${index} = v; }`)}}\nconsole.log(String(new Wide(1).f0));\n`,
+    }),
+  },
+  // The keys of the methods below are not listed again for each method.
+  {
+    name: "methods that a constructor calls, each storing a field and calling the next",
+    counted: "methods",
+    size: 3000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `class Wide {\n  constructor(v) {\n    this.m0(v);\n  }\n${lines(size, index => `  m${index}(v) {\n    this.f${index} = v;\n${index + 1 < size ? `    this.m${index + 1}(v);\n` : ""}  }`)}}\nconsole.log(String(new Wide(1).f0));\n`,
     }),
   },
   // The same of static fields: the static blocks were sought among all members anew for each. 32,000 took 29 G instructions, and take 5.8.
@@ -5815,6 +6152,22 @@ console.log(typeof outmost.inner);
         `console.log(sum);\n`,
     }),
   },
+  // Whoever imports the entry may reach every object below what it exports. Each of these objects may point at any other one, and the walk went through the fields
+  // of all objects for each field of one.
+  ...["", " beside a file that the build leaves out"].map(beside => ({
+    name: `objects that point at one another through an array that the entry exports${beside}`,
+    counted: "objects",
+    size: 500,
+    entry: "main.mjs",
+    flags: beside ? ["--external", "./outside.node"] : [],
+    write: (size: number) => ({
+      "main.mjs":
+        `export const nodes = [];\nexport const nodeAt = position => nodes[position];\n` +
+        lines(size, index => `nodes.push({ id: ${index}, field${index}: ${index}, parent: nodeAt(${index >> 1}), add(value) { return value + this.field${index}; } });`) +
+        `let sum = 0;\nfor (const node of nodes) sum += node.id;\nconsole.log(sum);\n` +
+        (beside ? `export default globalThis.addon ? require("./outside.node") : nodes;\n` : ""),
+    }),
+  })),
   {
     name: "closures that are set in one Map under texts of their own",
     counted: "closures",
@@ -5891,8 +6244,8 @@ console.log(typeof outmost.inner);
   {
     name: "closures that are each handed to a function with a loop, with a store into what they capture behind each",
     counted: "closures",
-    // At a quarter of this size what the shape adds is so little that a million instructions more or less moved its growth across the bound.
-    size: 8000,
+    // Size 0 holds its most memory in another stage, 9 MB above where the straight line of the larger sizes starts: 8,000 and 16,000 read 2.10 to 2.19 times, 32,000 and 64,000 2.01 to 2.03.
+    size: 32000,
     entry: "main.js",
     write: size => ({
       "main.js": rowBehindAFunctionWithALoop(size, index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`),
@@ -7424,19 +7777,46 @@ export {};
         `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` + lines(size, index => `  all.f${index} = () => "an${index}";`) + `  return all;\n})();\n`,
     }),
   },
-  // What still grows: each store goes through the held slots that share its bit among sixty-four, and each look goes through the blocks that are awaited to find the one where the guess fails.
   {
     name: "twice as many functions stored by name on an object behind one delete, in a file that a test requires",
     counted: "stores",
     size: 2000,
     entry: "a.test.js",
     isTestRun: true,
-    growsSoFarInInstructions: "2.18 times in instructions",
     write: size => ({
       "package.json": `{}\n`,
       "a.test.js": `import { expect, test } from "bun:test";\nimport { createRequire } from "node:module";\nconst ask = createRequire(import.meta.url);\ntest("it counts", () => {\n  expect(Object.keys(ask("./lib.cjs")).length).toBe(${size});\n});\n`,
       "lib.cjs":
         `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` + lines(size, index => `  all.f${index} = () => "an${index}";`) + `  return all;\n})();\n`,
+    }),
+  },
+  // Each sum that a loop carries went through all blocks of the loop for a call: 1,600 statements took 1.3 G instructions.
+  {
+    name: "try statements in one loop that each step a variable of their own",
+    counted: "statements",
+    size: 800,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `function step(i) { if (i > 5) throw i; return i; }\nfunction run(n) {\n` +
+        lines(size, index => `  let a${index} = 0;`) +
+        `  for (let i = 0; i < n; i++) {\n` +
+        lines(size, index => `    try { a${index} += step(i); } catch { a${index} -= 1; }`) +
+        `  }\n  return ${size ? `a0 + a${size - 1}` : "0"};\n}\nconsole.log(run(9));\n`,
+    }),
+  },
+  // Each store at a constant position was paired with each read of that position in the whole body: 4,000 statements took 3.3 G instructions.
+  {
+    name: "elements at a few constant positions that are read and stored in turn, before a loop that carries one",
+    counted: "statements",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}export {};\nfunction run(list: number[], other: number[], n: number): number {\n` +
+        lines(size, index => `  list[${index % 7}] = list[${index % 7}]! + other[${index % 5}]!;`) +
+        `  for (let turn = 0; turn < n; turn++) list[0] = list[0]! + turn;\n  return list[0]!;\n}\nconsole.log(run([1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5], 3));\n`,
     }),
   },
   // A parameter `options = {}` of a file without types is asked for its use, as one without a default is.
@@ -7476,6 +7856,19 @@ export {};
         `const table = { ${upTo(size, index => `take${index}`).join(", ")} }; const keys = JSON.parse(JSON.stringify(Object.keys(table))); let sum = 0;\n` +
         lines(size, index => `sum += table[keys[${index}]](${index}, { first${index}: 1, shared: 2 }) + table[keys[${index}]](${index});`) +
         `console.log(sum);\n`,
+    }),
+  },
+  // Each comparison climbed all names that the tests before it had narrowed, when it was folded and when its code was emitted: 5,600 took 2.49 G instructions, 1.65 now.
+  {
+    name: "tests of one number against written integers in a row, each of which returns a literal",
+    counted: "tests",
+    size: 2800,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function find(at: number): { ok: boolean, value: number } | null {\n` +
+        lines(size, index => `  if (at === ${index}) return { ok: true, value: at + ${index} };`) +
+        `  return null;\n}\nlet sum = 0;\nfor (let i = 0; i < 9; i++) { const found = find(i); if (found) sum += found.value; }\nconsole.log(sum);\n`,
     }),
   },
   {
@@ -7752,15 +8145,15 @@ export {};
   // A helper lays getters off a table, as bundlers write it. What is expected at the reads is found from each target's own readers: once a target, however often it is filled.
   ...(
     [
-      ["calls of the helper on one target, a name each", (size: number) => `const ns = {};\n` + lines(size, index => `lay(ns, { a${index}: () => f${index} });`), (index: number) => `ns.a${index}()`],
-      ["targets that the helper fills with a name each", (size: number) => lines(size, index => `const ns${index} = {}; lay(ns${index}, { a${index}: () => f${index} });`), (index: number) => `ns${index}.a${index}()`],
-      ["names of one table that the helper lays on one target", (size: number) => `const ns = {};\nlay(ns, { ${upTo(size, index => `a${index}: () => f${index}`).join(", ")} });\n`, (index: number) => `ns.a${index}()`],
+      ["calls of the helper on one target, a name each", 1000, (size: number) => `const ns = {};\n` + lines(size, index => `lay(ns, { a${index}: () => f${index} });`), (index: number) => `ns.a${index}()`],
+      ["targets that the helper fills with a name each", 4000, (size: number) => lines(size, index => `const ns${index} = {}; lay(ns${index}, { a${index}: () => f${index} });`), (index: number) => `ns${index}.a${index}()`],
+      ["names of one table that the helper lays on one target", 1000, (size: number) => `const ns = {};\nlay(ns, { ${upTo(size, index => `a${index}: () => f${index}`).join(", ")} });\n`, (index: number) => `ns.a${index}()`],
     ] as const
   ).map(
-    ([counted, fill, call]): Shape => ({
+    ([counted, size, fill, call]): Shape => ({
       name: `getters that a helper lays off a table, each called in one loop: ${counted}`,
       counted,
-      size: 1000,
+      size,
       entry: "main.js",
       write: size => ({
         "main.js":
@@ -7874,6 +8267,491 @@ export {};
         `function step(x: number): number { return x + 1; }\nfunction run(x: number): number {\n` +
         lines(size, () => `  x = step(x);`) +
         `  return x;\n}\nconsole.log(run(JSON.parse("7")));\n`,
+    }),
+  },
+  {
+    // The constant of each member used as a key was computed from the first member of the file on: 12,800 members took 14.6 G instructions.
+    name: "enums with tables of labels",
+    counted: "enums",
+    size: 1600,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        lines(size, index => `enum E${index} { A = "a${index}", B = "b${index}", C = "c${index}", D = "d${index}" }\nconst label${index}: Record<E${index}, string> = { [E${index}.A]: "first", [E${index}.B]: "second", [E${index}.C]: "third", [E${index}.D]: "fourth" };`) +
+        `let sum = 0;\n` +
+        lines(size, index => `sum += label${index}[E${index}.D].length;`) +
+        `console.log(sum);\n`,
+    }),
+  },
+  {
+    // Each `import * as` had its own table of the exports of the barrel: 1,600 files took 10.8 G instructions and 339 MB.
+    name: "namespace imports of one barrel",
+    counted: "files",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      ...Object.fromEntries(upTo(size, index => [`m${index}.ts`, `import * as all from "./index.ts";\nexport const a${index} = ${index};\nexport function g${index}(x: number): number { return x < 0 ? all.a${(index + 1) % size} : x + a${index}; }\n`])),
+      "index.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
+      "main.ts": `import * as all from "./index.ts";\nlet sum = 0;\n` + lines(size, index => `sum += all.g${index}(1);`) + `console.log(sum);\n`,
+    }),
+  },
+  {
+    // Each round of folding resolved every imported name of every reader again, through all stars of the barrel. 1,600 files took 11.5 G instructions.
+    name: "constants chained through a barrel",
+    counted: "files",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      ...Object.fromEntries(
+        upTo(size, index => [
+          `m${index}.ts`,
+          index < 10
+            ? `export const v${index} = ${index};\nexport function f${index}(x: number): number { return x + v${index}; }\n`
+            : `import { v${index - 10} } from "./m${index - 10}.ts";\nexport const v${index} = ${index} + v${index - 10} % 2;\nexport function f${index}(x: number): number { return x + v${index}; }\n`,
+        ]),
+      ),
+      "index.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
+      "main.ts": `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./index.ts";\nlet sum = 0;\n` + lines(size, index => `sum += f${index}(1);`) + `console.log(sum);\n`,
+    }),
+  },
+  {
+    // Unseen code may construct such a class. The result of super() was then every object below the base, so each class defined its fields on the objects of all classes. 2,400 classes took 57 G instructions and 2.5 GB.
+    name: "classes iterated from a map",
+    counted: "classes",
+    size: 400,
+    entry: "main.ts",
+    counts: ["FactNodes", "FactEdges", "FlowAppendedFields"],
+    write: size => ({
+      "main.ts":
+        `abstract class Base { abstract name: string; protected log: string[] = []; abstract run(args: string[]): string; protected say(text: string) { this.log.push(text); return text; } }\n` +
+        lines(size, index => `class Command${index} extends Base { name = "c${index}"; private option${index} = ${index}; run(args: string[]) { return this.say(this.name + args.length + this.option${index}); } }`) +
+        `const registry = new Map<string, Base>();\n` +
+        lines(size, index => `registry.set("c${index}", new Command${index}());`) +
+        `let length = 0;\nfor (const [name, command] of registry) length += command.run([name]).length;\nconsole.log(length);\n`,
+    }),
+  },
+  {
+    // Each reference passes every earlier test, and each test asked every remaining member: 600 tests took 17.2 G instructions. References x tests are left.
+    name: "union checked by consecutive ifs",
+    counted: "members",
+    size: 150,
+    entry: "main.ts",
+    isCheckedAlone: true,
+    growsSoFarInInstructions: "3.82 times in instructions",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `type Any = ${upTo(Math.max(size, 1), index => `{ tag: ${index}; v${index}: number }`).join(" | ")};\nexport function read(value: Any): number {\n  let sum = 0;\n` +
+        lines(size, index => `  if (value.tag === ${index}) sum += value.v${index};`) +
+        `  return sum;\n}\n`,
+    }),
+  },
+  {
+    // Each reference of the number walked back through all earlier assignments, and a walk of more than 2,000 steps was made again: 800 of these took 14.6 G instructions.
+    name: "compound assignments after consecutive branches",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): number {\n  let found = 0;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each member of the variable's union was compared with the members of the assigned union from the first one on: 1,600 took 4.1 G instructions.
+    name: "a union assigned to its nullable variable",
+    counted: "members",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        declaredConsole +
+        lines(Math.max(size, 1), index => `interface N${index} { kind: "n${index}"; v${index}: number }`) +
+        `type Token = ${upTo(Math.max(size, 1), index => `N${index}`).join(" | ")};\n` +
+        `function next(at: number): Token { return { kind: "n0", v0: at }; }\n` +
+        `function parse(count: number): number {\n  let current: Token | null = null;\n  let found = 0;\n  for (let at = 0; at < count; at++) {\n    current = next(at);\n    if (current.kind === "n0") found += current.v0;\n  }\n  return found;\n}\n` +
+        `console.log(parse(10));\n`,
+    }),
+  },
+  {
+    // The assigned object was compared with every member of the union, and every member was asked whether it accepts any object: 2,000 took 9.4 G instructions.
+    name: "assignments to a tagged union",
+    counted: "members, and assignments",
+    size: 1000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        declaredConsole +
+        lines(Math.max(size, 1), index => `interface N${index} { kind: "n${index}"; next: Any; v${index}: number }`) +
+        `type Any = ${upTo(Math.max(size, 1), index => `N${index}`).join(" | ")} | null;\nlet list: Any = null;\n` +
+        lines(size, index => `list = { kind: "n${index}", next: list, v${index}: ${index} };`) +
+        `console.log(list === null);\n`,
+    }),
+  },
+  {
+    // Each operation searched the list of rows that the preheader had read.
+    name: "stores into rows of a list, in a loop",
+    counted: "stores",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `const rows = [[1, 2], [3, 4]];\nfunction run(turns: number) {\n  for (let turn = 0; turn < turns; turn++) {\n` +
+        lines(size, index => `    rows[${index & 1}]![0] = turn;`) +
+        `  }\n  return rows[0]![0];\n}\nconsole.log(run(3));\n`,
+    }),
+  },
+  {
+    // A read through the barrel asked each mocked file for the name: reads x mocks in code. 160 files took 12.8 G instructions.
+    name: "mocked files behind one barrel",
+    counted: "files",
+    size: 40,
+    entry: "a.test.ts",
+    isTestRun: true,
+    write: size => ({
+      ...Object.fromEntries(upTo(size, index => [`m${index}.ts`, `export function f${index}() { return ${index}; }\n`])),
+      "barrel.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
+      "use.ts": size ? `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./barrel.ts";\nexport function sum() { return ${upTo(size, index => `f${index}()`).join(" + ")}; }\n` : `export function sum() { return 0; }\n`,
+      "a.test.ts":
+        `import { expect, mock, test } from "bun:test";\n` +
+        lines(size, index => `mock.module("./m${index}.ts", () => ({ f${index}: () => 1 }));`) +
+        `const { sum } = await import("./use.ts");\ntest("it sums", () => { expect(sum()).toBe(${size}); });\n`,
+    }),
+  },
+  {
+    // Each access searched the block for later accesses under its key.
+    name: "reads under a key that a variable holds, in a loop",
+    counted: "reads",
+    size: 4000,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `// @ts-nocheck\nconst hard = JSON.parse('{"k":"k","t":"text"}');\nconst key: string = hard.k;\nconst o: any = { k: 0, a: 1, t: "t", u: hard.t };\nlet kept: any = 0;\nfunction run(turns: number) {\n  for (let turn = 0; turn < turns; turn++) {\n` +
+        lines(size, index => `    kept = o[key];`) +
+        `  }\n  return kept;\n}\nconsole.log(run(3));\n`,
+    }),
+  },
+  {
+    // A remainder that looked at every division of its dividend went n x n steps: 2,000 of each took twice the work.
+    name: "remainders and quotients of one integer by many divisors",
+    counted: "pairs",
+    size: 2000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        "function large(x) {\n  x |= 0;\n  let s = 0;\n" +
+        lines(size, index => `  s = (s + (x % ${index + 3}) + ((x / ${index + 3}) | 0)) | 0;`) +
+        "  return s;\n}\nconsole.log(large(process.argv.length * 1000003));\n",
+    }),
+  },
+  {
+    // Each condition computed the low word of the whole sum anew, so the code of the function grew with the square.
+    name: "conditions that each test bits of another sum of one chain",
+    counted: "conditions",
+    size: 800,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `class Point { constructor(x) { this.x = x; } }\nfunction run(list) {\n  let sum = 0;\n  const point = list[0];\n` +
+        lines(size, index => `  point.${"abcdefgh"[index % 8]} = sum & ${index + 1} ? ${index} : "t"; sum += point.x;`) +
+        `  return sum;\n}\nconst list = [];\nfor (let k = 0; k < 64; ++k) list.push(new Point(k));\nfor (const p of list) { p.a = 1; p.b = 2; p.c = 3; p.d = 4; p.e = 5; p.f = 6; p.g = 7; p.h = 8; }\nconsole.log(run(list), run(list));\n`,
+    }),
+  },
+  {
+    // The checks of a hardened build climbed the dominators one by one where the code as written meets what each call may leave to it.
+    name: "statements of one function that a loop calls, each of which multiplies by what a call gives, in a hardened build",
+    counted: "statements",
+    size: 800,
+    entry: "main.js",
+    flags: ["--aot-harden=proof-checks"],
+    write: size => ({
+      "main.js":
+        `function f(o) {\n  let s = 0;\n${lines(size, () => `  s = (s * JSON.parse("3") + o.a) | 0;`)}  return s;\n}\n` +
+        `for (let t = 0; t < 3; t++) console.log(f({ a: t }));\n`,
+    }),
+  },
+  {
+    // Each block that is yet to be walked was searched for among all of them. Each access to an array asked all operations behind it whether they access the same array.
+    name: "statements of ten functions that a loop calls, each of which reckons with what a call gives",
+    counted: "statements of each function",
+    size: 150,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `let m = 0;\n` +
+        `function f0(o) {\n  let s = 0;\n${lines(size, () => `  s = (s * JSON.parse("3") + o.a) | 0;`)}  return s;\n}\n` +
+        `function f1(o) {\n  let s = 0;\n${lines(size, () => `  s += JSON.parse('{"w":3}').w * o.a + JSON.parse('{"x":2}').x * o.b;`)}  return s;\n}\n` +
+        `function f2(o, p) {\n  let s = 0;\n${lines(size, index => `  s = s * p[${index % 8}] + JSON.parse("3") * p[${(index + 3) % 8}];`)}  return s;\n}\n` +
+        `function f3(o) {\n  let s = 0, x = "";\n${lines(size, () => `  s = (s * JSON.parse("3") + o.a) | 0; x += s;`)}  return x.length;\n}\n` +
+        `function f4(o) {\n  let s = 0;\n  const list = [];\n${lines(size, index => `  const r${index} = { x: s * JSON.parse("${index}"), y: o.a }; list.push(r${index}); s = (s + r${index}.x * r${index}.y) | 0;`)}  return s + list.length;\n}\n` +
+        `function f5(o) {\n${lines(size, () => `  m = (m * JSON.parse("3") + o.a) | 0;`)}  return m;\n}\n` +
+        `function f6(o) {\n  let s = 0;\n${lines(size, () => `  s = (s * o.parse(s) + o.a) | 0;`)}  return s;\n}\n` +
+        `function f7(o) {\n  let s = 0;\n${lines(size, index => `  const l${index} = JSON.parse("[1, 2.5, ${index}]");`)}${lines(size, index => `  s = s * l${index}[0] + l${index}[1] * l${index}[2] + o.a;`)}  return s;\n}\n` +
+        `function f8(o) {\n  let s = 0;\n${lines(size, index => `  if (o.a === ${index % 5}) s = (s * JSON.parse("3") + o.b * o.a) | 0;`)}  return s;\n}\n` +
+        `function f9(o) {\n  let s = 0;\n${lines(size, () => `  try { s = (s * JSON.parse("3") + o.a * o.b) | 0; } catch (error) { s = 1; }`)}  return s;\n}\n` +
+        `for (let t = 0; t < 3; t++) {\n  const o = { a: t, b: 2, parse: JSON.parse };\n` +
+        `  console.log(f0(o), f1(o), f2(o, [t, 1, 2, 3, 4, 5, 6, 7.5]), f3(o), f4(o), f5(o), f6(o), f7(o), f8(o), f9(o));\n}\n`,
+    }),
+  },
+  {
+    // Behind each call the rest of the function may go on as written. For each value before it all operations behind it were asked whether they read the value.
+    name: "statements of one function that a loop calls, each of which multiplies by what a call gives",
+    counted: "statements",
+    size: 400,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `function f(o) {\n  let s = 0;\n${lines(size, () => `  s = (s * JSON.parse("3") + o.a) | 0;`)}  return s;\n}\n` +
+        `for (let t = 0; t < 3; t++) console.log(f({ a: t }));\n`,
+    }),
+  },
+  {
+    // Each read of the list searched the loop for another read of the element.
+    name: "branches on elements of one list, in a loop",
+    counted: "branches",
+    size: 2000,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `const numbers = JSON.parse("[" + Array.from({ length: 64 }, (_, k) => (k * 37) % 101).join() + "]");\nfunction run(list: number[], turns: number) {\n  let sum = 0;\n  for (let turn = 0; turn < turns; turn++) {\n` +
+        lines(size, index => `    if (list[${index % 64}]! > 3) sum++;`) +
+        `  }\n  return sum;\n}\nconsole.log(run(numbers, 3));\n`,
+    }),
+  },
+  // Each empty literal asked for the type that the pattern implies, which has the shapes of all the defaults.
+  ...([true, undefined] as const).map((isCheckedAlone): Shape => ({
+    name: `parts of one parameter that are patterns, each with an empty literal as its default${isCheckedAlone ? ", in a check" : ""}`,
+    counted: "parts",
+    size: 12,
+    entry: "main.js",
+    isCheckedAlone,
+    write: size => ({
+      "main.js": `export const f = ({ a0 = 1${upTo(size, index => `, p${index}: { a${index + 1} = ${index}, inner: { c${index} = ${index} } = {} } = {}`).join("")} } = {}) => [a0, a1];\nconsole.log(f({}).length);\n`,
+    }),
+  })),
+  // The lowest module reads what its file does not have, or spreads what is no list. A type error for that is made at the end of a file's check, and no check reports one for these
+  // files. A question of the compiler that found it stored nothing that was in progress, so each level evaluated the levels below it again: 200 levels took 155 G instructions, and
+  // 0.4 G without the error. One level is there at size 0, so the error is in every size.
+  ...(
+    [
+      ["a require() that throws", `throw new Error("nothing here");\n`, "below.level"],
+      ["a spread of a number", `module.exports = 1;\n`, "[...below].length"],
+    ] as const
+  ).map(
+    ([lowest, text, read]): Shape => ({
+      name: `modules that each import a CommonJS file which requires the next module, above ${lowest}`,
+      counted: "levels",
+      size: 25,
+      entry: "main.cjs",
+      write: size => levelsAbove(size + 1, text, read),
+    }),
+  ),
+  {
+    // The same, and the module that reads from the file that throws is the last file of the program: each module imports the next one first.
+    name: "modules that each import the next module and a CommonJS file which requires the module before, the first above a require() that throws",
+    counted: "levels",
+    size: 25,
+    entry: "main.cjs",
+    write: size => ({
+      "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`]),
+      ),
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`r${index}.cjs`, index > 0 ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : `throw new Error("nothing here");\n`]),
+      ),
+    }),
+  },
+  {
+    // The number is declared in the body of a loop and tested behind its assignments. Each reference of it walked back through all earlier assignments, as in "compound assignments after consecutive branches".
+    name: "compound assignments after consecutive branches, to a number that the body of a loop declares and tests behind them",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): number {\n  let all = 0;\n  for (let round = 0; round < 2; round++) {\n    let found = 0;\n` +
+        lines(size, index => `    const v${index} = from.k${index};\n    if (typeof v${index} === "string") found += 1;\n    else if (typeof v${index} === "number") found += 1;`) +
+        `    if (found > 1) all += found;\n  }\n  return all;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each read of the parameter walked back through all earlier assertions, none of which is about it: 800 of these took 1.1 G instructions.
+    name: "reads of a parameter behind assertions about other names",
+    counted: "assertions",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function must(value: unknown): asserts value {\n  if (value === null) throw new Error("none");\n}\nfunction count(from: { [name: string]: string | number | undefined }, base: number): number {\n  let seen = 0;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  must(v${index});\n  seen = base;`) +
+        `  return seen;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 1));\n`,
+    }),
+  },
+  // "compound assignments after consecutive branches" behind one statement that is about seven names. What a flow node is about was kept for six names, and behind a node with more
+  // each reference of the number walked back again.
+  {
+    name: "compound assignments after consecutive branches, behind a switch over six members of an enum",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `enum Kind { A, B, C, D, E, F, G }\nfunction count(from: { [name: string]: string | number | undefined }, kind: Kind): number {\n  let found = 0;\n` +
+        `  switch (kind) {\n    case Kind.A:\n    case Kind.B:\n    case Kind.C:\n    case Kind.D:\n    case Kind.E:\n    case Kind.F:\n      found = 1;\n      break;\n  }\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, Kind.G));\n`,
+    }),
+  },
+  {
+    name: "compound assignments after consecutive branches, behind a condition that calls with seven names",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function any(...values: number[]): boolean {\n  return values.length > 7;\n}\n` +
+        `function count(from: { [name: string]: string | number | undefined }, a: number, b: number, c: number, d: number, e: number, f: number, g: number): number {\n  let found = 0;\n` +
+        `  if (any(a, b, c, d, e, f, g)) found = 1;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 0, 1, 2, 3, 4, 5, 6));\n`,
+    }),
+  },
+  {
+    // The test of the number is in another function than the assignments, so none of their references has it on its way back.
+    name: "compound assignments after consecutive branches, to a number that a function in front of them tests",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): string {\n  let found = 0;\n  const early = () => (found ? "some" : "none");\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        `  return early() + found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each argument is a name that the condition may narrow, so its one flow node is about all of them.
+    name: "arguments of one call that a condition asks",
+    counted: "arguments",
+    size: 4000,
+    entry: "main.ts",
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}interface Part {\n${lines(size, index => `  k${index}?: number;`)}  last?: number;\n}\n` +
+        `function isOk(...values: (number | undefined)[]): boolean {\n  return values.length > 0;\n}\n` +
+        `function whole(part: Part): number {\n  if (isOk(${upTo(size, index => `part.k${index}`).join(",\n    ") || "part.last"})) return 1;\n  return 0;\n}\nconsole.log(whole({ last: 1 }));\n`,
+    }),
+  },
+  // The question of what is called on the way back from a read calls itself at every join. One that gave up a thousand joins deep did so for every read behind the arm, and each was
+  // walked: 4,000 reads behind 1,100 conditions took 3.9 G instructions, and 1.0 G without the arm.
+  ...([undefined, true] as const).map((isCheckedAlone): Shape => ({
+    name: `conditions in one arm of a branch, and eight reads of a constant behind it for each${isCheckedAlone ? ", in a check" : ""}`,
+    counted: "conditions",
+    size: 700,
+    entry: "main.ts",
+    isCheckedAlone,
+    write: size => ({
+      ...(isCheckedAlone && { "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n` }),
+      "main.ts":
+        (isCheckedAlone ? `declare function ready(): boolean;\nexport ` : `function ready(): boolean {\n  return Date.now() > 0;\n}\n`) +
+        `function last(flag: boolean, text: string): number {\n  const length = text.length;\n  let seen = 0;\n  if (flag) {\n    seen = -1;\n  } else {\n` +
+        lines(size, index => `    if (ready()) seen = ${index};`) +
+        `  }\n` +
+        lines(size * 8, () => `  seen = length;`) +
+        `  return seen;\n}\n` +
+        (isCheckedAlone ? "" : `console.log(last(Date.now() > 0, "ab"));\n`),
+    }),
+  })),
+  // Nothing in the function names the parameter or the property. Each read of it walked back through every switch in front of it: 800 of these took 3.9 times as long as 400.
+  ...(
+    [
+      ["a parameter", "base: number", "base"],
+      ["a property", "holder: { base: number }", "holder.base"],
+    ] as const
+  ).map(
+    ([what, parameter, read]): Shape => ({
+      name: `reads of ${what} behind switches on the types of other names, in a check`,
+      counted: "switches",
+      size: 400,
+      entry: "main.ts",
+      isCheckedAlone: true,
+      write: size => ({
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
+        "main.ts":
+          `declare function pick(index: number): string | number | undefined;\nexport function count(${parameter}): number {\n` +
+          lines(size, index => `  const v${index} = pick(${index});\n  switch (typeof v${index}) {\n    case "string":\n      void ${read};\n      break;\n    case "number":\n      void ${read};\n      break;\n  }`) +
+          `  return ${read};\n}\n`,
+      }),
+    }),
+  ),
+  {
+    // Each assignment under a symbol asked for the symbols of all the assignments in front of it.
+    name: "constructor functions with a field under a symbol on their prototypes",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype[k${index}] = undefined;\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\nC${index}.prototype.get = function () { return this[k${index}]; };\nnew C${index}().set(${index});`) +
+        `console.log(${size});\n`,
+    }),
+  },
+  {
+    // Each such function looked for what is on its prototype among all the assignments of the file.
+    name: "constructor functions whose methods store under a symbol, among many assignments",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const o = { x: 0 };\n` +
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`) +
+        `console.log(o.x);\n`,
+    }),
+  },
+  {
+    // Each such store compared the beginning of its name with every name of the program.
+    name: "classes that get a method under a name of which the beginning is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["A", "B"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    name: "classes that get a method under a name of which the end is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    // Each call beside a class that extends a parameter was looked up by walking all the calls in front of it in its chain: 8,000 calls in chains of 1,000 took 16.4 G instructions, and those of 5 took 0.9.
+    name: "chains of calls, beside a class that extends a parameter",
+    counted: "calls in each of 60 chains",
+    size: 100,
+    entry: "main.js",
+    write: size => ({
+      "mixin.js": `export const mixin = Base => class extends Base { own() { return 1; } };\n`,
+      "main.js":
+        `import { mixin } from "./mixin.js";\nclass Base { add(value) { this.sum = (this.sum | 0) + (value === Base ? 1 : 0); return this; } }\nconst made = new (mixin(Base))();\n` +
+        lines(60, () => `made${".add(Base)".repeat(size)};`) +
+        `console.log(made.sum, made.own());\n`,
     }),
   },
 ];

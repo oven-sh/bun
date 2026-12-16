@@ -1,29 +1,89 @@
+mod functions;
+mod jsx;
+
 use bun_core::fmt::pow10_exp_1e4_to_1e9;
 use bun_core::identifier::is_identifier;
-use bun_core::printer::write_pre_quoted_string;
-use bun_core::strings::{CodepointIterator, Cursor, Encoding, contains_char, index_of};
-use bun_sema::atom::{Atom, known, written_name};
-use bun_sema::bind::{FnOwner, Parent};
+use bun_core::printer::{StringSyntax, write_pre_quoted_string};
+use bun_core::strings::{CodepointIterator, Cursor, Encoding, index_of, index_of_char_usize};
+use bun_sema::atom::{Atom, known};
+use bun_sema::bind::{Binding, FnOwner, InitialState, Parent, PatParent};
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, NameKind, PatId,
-    PatKind, PropId, PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind, end_of_expr, start_of,
+    BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, NameKind,
+    NodeData, PatId, PatKind, PropId, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId,
+    VarKind, end_of_expr, start_of,
 };
-use bun_sort_by_number::SortByNumber;
+use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
+use std::cell::Cell;
 
+pub(in crate::lower) use self::functions::PrintedFunctions;
+use self::functions::WholeFunctions;
 use super::expression::is_link_in_brackets;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::generated::QuotedSource;
+use crate::load::SourceKind;
+use crate::load::hoisted_mocks::is_namespace_of_hoisted_import;
+use crate::load::objects_created_below::{is_created_below, written_name_of_prototype};
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
+use crate::modules::ImportBinding;
 
 #[derive(Default)]
 pub(in crate::lower) struct QuotedSources {
     text: Vec<u8>,
     places: FxHashMap<ExprId, (u32, u32)>,
+    places_of_patterns: PlacesOfPatterns,
     is_printed: Vec<u64>,
     quoted: Vec<QuotedSource>,
+    quoted_in_parts: Vec<QuotedSource>,
+    line: Cell<Option<(usize, usize)>>,
+    fails_after_tail_call: FxHashMap<(FileId, FnId), bool>,
+}
+
+pub(in crate::lower) struct QuotedInPart {
+    text: Vec<u8>,
+    quoted: Vec<QuotedSource>,
+}
+
+impl QuotedSources {
+    fn keep(&mut self, printed: PrintedSource) -> Option<(u32, u32)> {
+        let PrintedSource {
+            text,
+            places,
+            places_of_patterns,
+            start,
+            gaps,
+        } = printed;
+        let end = text.len();
+        self.text = text;
+        self.places = places;
+        self.places_of_patterns = places_of_patterns;
+        (gaps == 0).then_some((start as u32, end as u32))
+    }
+}
+
+fn merge_by_position(own: Vec<QuotedSource>, mut of_parts: Vec<QuotedSource>) -> Vec<QuotedSource> {
+    if !of_parts.is_sorted_by_key(|quoted| quoted.position) {
+        of_parts.sort_by_u32(|quoted| quoted.position);
+    }
+    let mut merged = Vec::with_capacity(own.len() + of_parts.len());
+    let mut own = own.into_iter().peekable();
+    for quoted in of_parts {
+        while let Some(before) = own.next_if(|it| it.position <= quoted.position) {
+            merged.push(before);
+        }
+        merged.push(quoted);
+    }
+    merged.extend(own);
+    merged
+}
+
+#[derive(Default)]
+struct PlacesOfPatterns {
+    bound: FxHashMap<PatId, (u32, u32)>,
+    assigned: FxHashMap<ExprId, (u32, u32)>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,11 +144,47 @@ impl Level {
 }
 
 #[derive(Copy, Clone, Default)]
+enum Within {
+    #[default]
+    Other,
+    ExpressionWithoutIn,
+    /// With where the `new` starts.
+    CalleeOfNew(usize),
+    /// The tag of a template in such a callee.
+    TagInNew(usize),
+}
+
+#[derive(Copy, Clone, Default)]
 struct Around {
-    forbids_call: bool,
-    start_of_new: Option<usize>,
-    forbids_in: bool,
+    within: Within,
     has_parent_outside_chain: bool,
+}
+
+impl Around {
+    fn forbidding_in(forbids_in: bool) -> Around {
+        Around {
+            within: match forbids_in {
+                true => Within::ExpressionWithoutIn,
+                false => Within::Other,
+            },
+            has_parent_outside_chain: false,
+        }
+    }
+
+    fn forbids_in(self) -> bool {
+        matches!(self.within, Within::ExpressionWithoutIn)
+    }
+
+    fn forbids_call(self) -> bool {
+        matches!(self.within, Within::CalleeOfNew(_))
+    }
+
+    fn start_of_new(self) -> Option<usize> {
+        match self.within {
+            Within::CalleeOfNew(start) | Within::TagInNew(start) => Some(start),
+            Within::Other | Within::ExpressionWithoutIn => None,
+        }
+    }
 }
 
 fn level_and_text_of(op: BinOp) -> (Level, &'static [u8]) {
@@ -122,16 +218,39 @@ fn level_and_text_of(op: BinOp) -> (Level, &'static [u8]) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Purpose {
+    Quote,
+    QuoteOfAssignedPattern,
+    Functions,
+}
+
 struct Printer<'f, 'a, 'c, 'p, 's> {
     file: &'f FileLowering<'a, 'c, 'p, 's>,
     text: Vec<u8>,
     places: FxHashMap<ExprId, (u32, u32)>,
+    places_of_patterns: PlacesOfPatterns,
+    purpose: Purpose,
     minifies_syntax: bool,
     gaps: u32,
     end_of_number: usize,
     start: usize,
     start_of_statement: usize,
     start_of_arrow_body: usize,
+    whole: WholeFunctions<'f>,
+}
+
+struct PrintedSource {
+    text: Vec<u8>,
+    places: FxHashMap<ExprId, (u32, u32)>,
+    places_of_patterns: PlacesOfPatterns,
+    start: usize,
+    gaps: u32,
+}
+
+enum PrintedOperand {
+    Left(Constant),
+    Right,
 }
 
 struct OpenOperator {
@@ -145,6 +264,22 @@ struct OpenOperator {
     gaps: u32,
 }
 
+fn is_part_of_name(byte: u8) -> bool {
+    byte == b'_' || byte == b'$' || byte >= 0x80 || byte.is_ascii_alphanumeric()
+}
+
+/// The name `café` is printed as `caf\u{e9}`.
+fn ends_in_name(text: &[u8]) -> bool {
+    match text {
+        [rest @ .., b'}'] => {
+            let digits = rest.iter().rev().take_while(|it| it.is_ascii_hexdigit());
+            rest[..rest.len() - digits.count()].ends_with(b"\\u{")
+        }
+        [.., last] => is_part_of_name(*last),
+        [] => false,
+    }
+}
+
 fn is_truthy(constant: Constant, is_empty: impl FnOnce(Atom) -> bool) -> Option<bool> {
     Some(match constant {
         Constant::Undefined | Constant::Null => false,
@@ -153,6 +288,58 @@ fn is_truthy(constant: Constant, is_empty: impl FnOnce(Atom) -> bool) -> Option<
         Constant::String(text) => !is_empty(text),
         Constant::BigInt(_) => return None,
     })
+}
+
+impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
+    fn new(file: &'f mut FileLowering<'a, 'c, 'p, 's>) -> Printer<'f, 'a, 'c, 'p, 's> {
+        let text = core::mem::take(&mut file.quoted_sources.text);
+        let start = text.len();
+        Printer {
+            text,
+            places: core::mem::take(&mut file.quoted_sources.places),
+            places_of_patterns: core::mem::take(&mut file.quoted_sources.places_of_patterns),
+            purpose: Purpose::Quote,
+            minifies_syntax: file.inputs.options.removable.minifies_syntax(),
+            file,
+            gaps: 0,
+            end_of_number: usize::MAX,
+            start,
+            start_of_statement: usize::MAX,
+            start_of_arrow_body: usize::MAX,
+            whole: WholeFunctions::default(),
+        }
+    }
+
+    fn of_functions(file: &'f FileLowering<'a, 'c, 'p, 's>) -> Printer<'f, 'a, 'c, 'p, 's> {
+        Printer {
+            file,
+            text: Vec::new(),
+            places: FxHashMap::default(),
+            places_of_patterns: PlacesOfPatterns::default(),
+            purpose: Purpose::Functions,
+            minifies_syntax: false,
+            gaps: 0,
+            end_of_number: usize::MAX,
+            start: 0,
+            start_of_statement: usize::MAX,
+            start_of_arrow_body: usize::MAX,
+            whole: WholeFunctions::default(),
+        }
+    }
+
+    fn prints_functions(&self) -> bool {
+        self.purpose == Purpose::Functions
+    }
+
+    fn finish(self) -> PrintedSource {
+        PrintedSource {
+            text: self.text,
+            places: self.places,
+            places_of_patterns: self.places_of_patterns,
+            start: self.start,
+            gaps: self.gaps,
+        }
+    }
 }
 
 impl Printer<'_, '_, '_, '_, '_> {
@@ -165,12 +352,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn space_before_name(&mut self) {
-        let is_part_of_name =
-            |last: u8| last == b'_' || last == b'$' || last >= 0x80 || last.is_ascii_alphanumeric();
-        if self.text[self.start..]
-            .last()
-            .is_some_and(|&last| is_part_of_name(last))
-        {
+        if ends_in_name(&self.text[self.start..]) {
             self.text.push(b' ');
         }
     }
@@ -187,10 +369,42 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
+    /// The text of a function is minified: a space stands only between two names.
+    fn print(&mut self, text: &[u8]) {
+        if !self.prints_functions() {
+            return self.text.extend_from_slice(text);
+        }
+        for word in text.split(u8::is_ascii_whitespace) {
+            if word.first().is_some_and(|&first| is_part_of_name(first)) {
+                self.space_before_name();
+            }
+            self.text.extend_from_slice(word);
+        }
+    }
+
+    fn space_before_operator(&mut self, op: BinOp) {
+        match op {
+            BinOp::In | BinOp::Instanceof if self.text.last() == Some(&b'/') => {
+                self.text.push(b' ');
+            }
+            BinOp::In | BinOp::Instanceof => self.space_before_name(),
+            // `-->` can end a comment.
+            BinOp::Gt if self.text.ends_with(b"--") => self.text.push(b' '),
+            _ => {}
+        }
+    }
+
+    fn word_before_operand(&mut self, word: &[u8]) {
+        self.word(word);
+        self.print(b" ");
+    }
+
     fn operator(&mut self, operator: &[u8]) {
-        if matches!(operator[0], b'+' | b'-')
-            && self.text[self.start..].last() == Some(&operator[0])
-        {
+        let is_joined = matches!(operator[0], b'+' | b'-')
+            && self.text[self.start..].last() == Some(&operator[0]);
+        // `<!--` starts a comment.
+        let starts_comment = operator == b"--" && self.text.ends_with(b"<!");
+        if is_joined || starts_comment {
             self.text.push(b' ');
         }
         self.few_characters(operator);
@@ -223,7 +437,39 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn is_hidden(&self, constant: Atom) -> bool {
+        self.prints_functions() && self.file.may_hide_constant(constant)
+    }
+
+    /// Prints an operation that gives a constant whose name a variable hides.
+    fn operation_of_constant(&mut self, operation: &[u8], own: Level, level: Level) {
+        let wraps = level >= own;
+        if wraps {
+            self.text.push(b'(');
+        }
+        match operation.strip_prefix(b"-") {
+            Some(operation) => {
+                self.operator(b"-");
+                self.text.extend_from_slice(operation);
+            }
+            None => self.word(operation),
+        }
+        if wraps {
+            self.text.push(b')');
+        }
+    }
+
     fn number(&mut self, number: f64, level: Level) {
+        if number.is_nan() && self.is_hidden(known::NaN) {
+            return self.operation_of_constant(b"0/0", Level::Multiply, level);
+        }
+        if number.is_infinite() && self.is_hidden(known::Infinity) {
+            let operation: &[u8] = match number.is_sign_negative() {
+                true => b"-1/0",
+                false => b"1/0",
+            };
+            return self.operation_of_constant(operation, Level::Multiply, level);
+        }
         if number.is_nan() {
             return self.word(b"NaN");
         }
@@ -243,21 +489,36 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
         if !number.is_sign_negative() {
             self.space_before_name();
-            append_printed_number(number, &mut self.text);
-            self.end_of_number = self.text.len();
+            self.non_negative_number(number);
         } else if level >= Level::Prefix {
             self.text.extend_from_slice(b"(-");
-            append_printed_number(number.abs(), &mut self.text);
+            self.non_negative_number(number.abs());
             self.text.push(b')');
         } else {
             self.operator(b"-");
-            append_printed_number(number.abs(), &mut self.text);
-            self.end_of_number = self.text.len();
+            self.non_negative_number(number.abs());
         }
+    }
+
+    fn non_negative_number(&mut self, number: f64) {
+        if self.prints_functions()
+            && let Some(text) = bun_ast::number_literal::shortest_literal(&mut [0; _], number)
+        {
+            self.text.extend_from_slice(text);
+            if !text.iter().all(u8::is_ascii_digit) {
+                return;
+            }
+        } else {
+            append_printed_number(number, &mut self.text);
+        }
+        self.end_of_number = self.text.len();
     }
 
     fn constant(&mut self, constant: Constant, level: Level) {
         match constant {
+            Constant::Undefined if self.is_hidden(known::undefined) => {
+                self.operation_of_constant(b"void 0", Level::Prefix, level);
+            }
             Constant::Undefined => self.word(b"undefined"),
             Constant::Null => self.word(b"null"),
             Constant::Boolean(value) => self.word(if value { b"true" } else { b"false" }),
@@ -277,7 +538,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn list(&mut self, list: impl Iterator<Item = ExprId>) {
         for (index, item) in list.enumerate() {
             if index > 0 {
-                self.few_characters(b", ");
+                self.print(b", ");
             }
             self.expression(item, Level::Comma, Around::default());
         }
@@ -287,17 +548,20 @@ impl Printer<'_, '_, '_, '_, '_> {
         write_pre_quoted_string(
             self.file.queries.atom_bytes(text),
             &mut self.text,
-            quote,
+            StringSyntax::Js { quote_char: quote },
             true,
-            false,
             Encoding::Utf8,
         )
         .expect("a list of bytes takes every byte");
     }
 
     fn pattern(&mut self, pattern: PatId) {
+        if self.prints_functions() {
+            return self.pattern_of_function(pattern);
+        }
         let hir = self.file.hir;
         let written = hir[pattern];
+        let (start, gaps) = (self.text.len(), self.gaps);
         match written.kind {
             PatKind::Missing => {}
             PatKind::Ident(name) => {
@@ -347,12 +611,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                         PropKey::Name(key) => {
                             let key = self.file.queries.atom_bytes(key);
                             let is_named_like_key = matches!(hir[property.value].kind, PatKind::Ident(name) if self.file.queries.atom_bytes(name) == key);
-                            let is_written_as_name = matches!(
-                                property.name_kind,
-                                NameKind::Identifier | NameKind::StringLiteral
-                            );
-                            if !(is_identifier(key) && is_named_like_key && is_written_as_name) {
-                                self.key(key, property.name_kind);
+                            let kind = self.name_kind_in_pattern(property.key, property.name_kind);
+                            if !(is_named_like_key && self.prints_key_as_name(key, kind)) {
+                                self.key(key, kind);
                                 self.text.extend_from_slice(b": ");
                             }
                         }
@@ -365,11 +626,16 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .extend_from_slice(if properties.is_empty() { b"}" } else { b" }" });
             }
         }
+        let is_nested = matches!(written.kind, PatKind::Array(_) | PatKind::Object(_));
+        if is_nested && self.gaps == gaps {
+            let place = (start as u32, self.text.len() as u32);
+            self.places_of_patterns.bound.insert(pattern, place);
+        }
     }
 
     fn default_of_pattern(&mut self, default: ExprId) {
         if default.is_some() {
-            self.text.extend_from_slice(b" = ");
+            self.print(b" = ");
             self.expression(default, Level::Comma, Around::default());
         }
     }
@@ -381,7 +647,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         for (index, parameter) in written.params.iter().enumerate() {
             let parameter = hir[parameter];
             if index > 0 {
-                self.text.extend_from_slice(b", ");
+                self.print(b", ");
             }
             if parameter.flags.contains(Flags::REST) {
                 self.text.extend_from_slice(b"...");
@@ -419,17 +685,14 @@ impl Printer<'_, '_, '_, '_, '_> {
             });
     }
 
-    fn arrow(&mut self, function: FnId, body: ExprId) {
+    fn arrow(&mut self, function: FnId, body: ExprId, forbids_in: bool) {
         if self.file.hir[function].flags.contains(Flags::ASYNC) {
             self.word(b"async ");
         }
         self.parameters(function);
         self.text.extend_from_slice(b" => ");
         self.start_of_arrow_body = self.text.len();
-        let around = Around {
-            forbids_in: true,
-            ..Around::default()
-        };
+        let around = Around::forbidding_in(forbids_in);
         self.expression(body, Level::Comma, around);
     }
 
@@ -451,7 +714,8 @@ impl Printer<'_, '_, '_, '_, '_> {
         match quote {
             b'`' => {
                 self.text.push(b'`');
-                write_pre_quoted_string(name, &mut self.text, b'`', true, false, Encoding::Utf8)
+                let syntax = StringSyntax::Js { quote_char: b'`' };
+                write_pre_quoted_string(name, &mut self.text, syntax, true, Encoding::Utf8)
                     .expect("a list of bytes takes every byte");
                 self.text.push(b'`');
             }
@@ -465,22 +729,44 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn begin_link(&mut self, chain: Chain, around: &mut Around) -> bool {
-        let wraps = is_link_in_brackets(chain, around.has_parent_outside_chain);
+        let wraps = is_link_in_brackets(
+            chain,
+            around.has_parent_outside_chain || around.forbids_call(),
+        );
         if wraps {
             self.text.push(b'(');
-            around.start_of_new = None;
+        }
+        if wraps || around.forbids_in() {
+            around.within = Within::Other;
         }
         around.has_parent_outside_chain = chain == Chain::No;
-        around.forbids_in = false;
         wraps
+    }
+
+    /// The key of a binding pattern never has `PreferQuotedKey`.
+    fn name_kind_in_pattern(&self, key: PropKey, written_as: NameKind) -> NameKind {
+        match (key, written_as) {
+            (PropKey::Name(key), NameKind::StringLiteral)
+                if self.file.queries.atom_bytes(key).is_ascii() =>
+            {
+                NameKind::Identifier
+            }
+            _ => written_as,
+        }
+    }
+
+    fn prints_key_as_name(&self, key: &[u8], written_as: NameKind) -> bool {
+        let minifies_syntax = self.file.inputs.options.removable.minifies_syntax();
+        match written_as {
+            NameKind::Identifier | NameKind::Jsx => is_identifier(key),
+            NameKind::StringLiteral => minifies_syntax && key.is_ascii() && is_identifier(key),
+            _ => false,
+        }
     }
 
     fn key(&mut self, key: &[u8], written_as: NameKind) -> bool {
         match written_as {
-            NameKind::Identifier | NameKind::StringLiteral | NameKind::Jsx
-                if is_identifier(key)
-                    && (key.is_ascii() || written_as != NameKind::StringLiteral) =>
-            {
+            _ if self.prints_key_as_name(key, written_as) => {
                 self.space_before_name();
                 append_printed_name(key, &mut self.text);
                 return true;
@@ -524,20 +810,31 @@ impl Printer<'_, '_, '_, '_, '_> {
             (PropKind::Init | PropKind::Shorthand, PropKey::Name(key)) => {
                 let value = self.file.skip_to_written_expression(property.value);
                 let text = self.file.queries.atom_bytes(key);
-                let is_named_like_key = matches!(hir[value].kind, ExprKind::Ident(name) if written_name_of_local(self.file.queries.atom_bytes(name)) == text)
-                    && self.constant_of(value).is_none();
+                let is_named_like_key = match self.file.written_name_of_hoisted_import(value) {
+                    Some(written) => written == text,
+                    None => {
+                        matches!(hir[value].kind, ExprKind::Ident(name) if written_name_of_local(self.file.queries.atom_bytes(name)) == text)
+                            && self.constant_of(value).is_none()
+                    }
+                };
+                if self.prints_functions()
+                    && property.kind == PropKind::Shorthand
+                    && matches!(hir[value].kind, ExprKind::Assign { .. })
+                {
+                    return self.expression(value, Level::Comma, Around::default());
+                }
                 let is_name = self.key(text, property.name_kind);
                 let sets_prototype = key == known::__proto__ && property.kind == PropKind::Init;
                 if is_name && is_named_like_key && !sets_prototype {
                     return;
                 }
-                self.text.extend_from_slice(b": ");
+                self.print(b": ");
                 self.expression(property.value, Level::Comma, Around::default());
             }
             (PropKind::Init, PropKey::Computed(key)) => {
                 self.text.push(b'[');
                 self.expression(key, Level::Comma, Around::default());
-                self.text.extend_from_slice(b"]: ");
+                self.print(b"]: ");
                 self.expression(property.value, Level::Comma, Around::default());
             }
             _ => self.gaps += 1,
@@ -545,7 +842,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn call(&mut self, site: Call, mut around: Around, level: Level) -> (usize, bool) {
-        let mut wraps = level >= Level::New || around.forbids_call;
+        let mut wraps = level >= Level::New || around.forbids_call();
         wraps |= is_link_in_brackets(site.chain, around.has_parent_outside_chain);
         if wraps {
             self.text.push(b'(');
@@ -565,41 +862,99 @@ impl Printer<'_, '_, '_, '_, '_> {
         (start, wraps)
     }
 
+    /// Finds the one operand that is printed where a constant stands on the left of `&&`, `||` or `??`.
+    fn find_printed_operand(&self, op: BinOp, left: ExprId) -> Option<PrintedOperand> {
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+            return None;
+        }
+        let constant = self.constant_of(self.file.skip_type_syntax(left))?;
+        let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
+        let prints_right = match op {
+            BinOp::And => is_truthy(constant, is_empty)?,
+            BinOp::Or => !is_truthy(constant, is_empty)?,
+            _ => matches!(constant, Constant::Undefined | Constant::Null),
+        };
+        Some(match prints_right {
+            true => PrintedOperand::Right,
+            false => PrintedOperand::Left(constant),
+        })
+    }
+
+    /// `true ? a : b` and `true && a` are printed as `a`.
+    fn skip_to_printed_operand(&self, mut expression: ExprId) -> ExprId {
+        let hir = self.file.hir;
+        let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
+        loop {
+            expression = self.file.skip_type_syntax(expression);
+            expression = match hir[expression].kind {
+                ExprKind::Cond { test, branches } => {
+                    let test = self.constant_of(self.file.skip_type_syntax(test));
+                    match test.and_then(|test| is_truthy(test, is_empty)) {
+                        Some(true) => hir.branches(branches).yes,
+                        Some(false) => hir.branches(branches).no,
+                        None => return expression,
+                    }
+                }
+                ExprKind::Binary { op, left, right } => match self.find_printed_operand(op, left) {
+                    Some(PrintedOperand::Right) => right,
+                    Some(PrintedOperand::Left(_)) => left,
+                    None => return expression,
+                },
+                _ => return expression,
+            };
+        }
+    }
+
     fn operators(&mut self, mut expression: ExprId, mut level: Level, mut around: Around) {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
         loop {
             expression = self.file.skip_type_syntax(expression);
-            let ExprKind::Binary { op, left, right } = hir[expression].kind else {
+            let ExprKind::Binary {
+                op,
+                mut left,
+                mut right,
+            } = hir[expression].kind
+            else {
                 self.expression(expression, level, around);
                 break;
             };
+            let is_constant =
+                |operand| (self.constant_of(self.file.skip_type_syntax(operand))).is_some();
+            if self.prints_functions()
+                && matches!(
+                    op,
+                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
+                )
+                && is_constant(left)
+                && !is_constant(right)
+            {
+                core::mem::swap(&mut left, &mut right);
+            }
+            if hir.copied_factory_of(expression).is_some() {
+                expression = right;
+                continue;
+            }
             if let Some(constant) = self.constant_of(expression) {
+                self.skip_replaced_texts_of(expression);
                 self.constant(constant, level);
                 break;
             }
-            let known = match op {
-                BinOp::And | BinOp::Or | BinOp::Nullish => {
-                    self.constant_of(self.file.skip_type_syntax(left))
-                }
-                _ => None,
-            };
-            let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
-            let keeps_right = known.and_then(|known| match op {
-                BinOp::And => is_truthy(known, is_empty),
-                BinOp::Or => is_truthy(known, is_empty).map(|is_truthy| !is_truthy),
-                _ => Some(matches!(known, Constant::Undefined | Constant::Null)),
-            });
-            match (known, keeps_right) {
-                (_, Some(true)) => {
+            match self.find_printed_operand(op, left) {
+                Some(PrintedOperand::Right) => {
+                    if self.skip_replaced_texts_beside(right, expression) {
+                        self.reference_as_value(right);
+                        break;
+                    }
                     expression = right;
                     continue;
                 }
-                (Some(known), Some(false)) => {
-                    self.constant(known, level);
+                Some(PrintedOperand::Left(constant)) => {
+                    self.skip_replaced_texts_of(expression);
+                    self.constant(constant, level);
                     break;
                 }
-                _ => {}
+                None => {}
             }
             let names_callee = || {
                 matches!(
@@ -622,7 +977,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ExprKind::Object(_)
                 );
             let wraps =
-                level >= own || (op == BinOp::In && around.forbids_in) || begins_with_literal;
+                level >= own || (op == BinOp::In && around.forbids_in()) || begins_with_literal;
             if wraps {
                 self.text.push(b'(');
             }
@@ -634,7 +989,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let is_and_or_or = |operand: ExprId| {
                 matches!(
-                    hir[self.file.skip_type_syntax(operand)].kind,
+                    hir[self.skip_to_printed_operand(operand)].kind,
                     ExprKind::Binary {
                         op: BinOp::And | BinOp::Or,
                         ..
@@ -650,7 +1005,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
             }
             if op == BinOp::Pow {
-                let base = self.file.skip_type_syntax(left);
+                let base = self.skip_to_printed_operand(left);
                 let is_prefixed = matches!(
                     hir[base].kind,
                     ExprKind::Await(_)
@@ -665,14 +1020,14 @@ impl Printer<'_, '_, '_, '_, '_> {
                             ..
                         }
                 );
-                if is_prefixed || self.constant_of(base).is_some() {
+                if is_prefixed
+                    || self.constant_of(base).is_some()
+                    || self.whole.enum_member_values.contains_key(&base)
+                {
                     left_level = Level::Call;
                 }
             }
-            let beside = Around {
-                forbids_in: around.forbids_in || wraps,
-                ..Around::default()
-            };
+            let beside = Around::forbidding_in(around.forbids_in() || wraps);
             open.push(OpenOperator {
                 expression,
                 op,
@@ -686,26 +1041,34 @@ impl Printer<'_, '_, '_, '_, '_> {
             if let ExprKind::PrivateIdentifier(name) = hir[left].kind
                 && op == BinOp::In
             {
-                append_printed_name(
-                    written_name(self.file.queries.atom_bytes(name)),
-                    &mut self.text,
-                );
+                let shown = self.file.name_shown_at(left, name);
+                append_printed_name(&shown, &mut self.text);
+                self.find_replaced_text(hir[left].pos, hir[left].end);
                 break;
             }
             (expression, level, around) = (left, left_level, beside);
         }
         while let Some(operator) = open.pop() {
             if operator.op != BinOp::Comma {
-                self.text.push(b' ');
+                self.print(b" ");
+            }
+            if self.prints_functions() {
+                self.space_before_operator(operator.op);
             }
             self.few_characters(level_and_text_of(operator.op).1);
-            self.text.push(b' ');
-            self.expression(operator.right, operator.right_level, operator.beside);
+            self.print(b" ");
+            match operator.op == BinOp::NotEq && self.is_undefined(operator.right) {
+                true if self.prints_functions() => self.word(b"null"),
+                _ => self.expression(operator.right, operator.right_level, operator.beside),
+            }
             let end = self.text.len();
             if operator.wraps {
                 self.text.push(b')');
             }
-            if matches!(operator.op, BinOp::In | BinOp::Instanceof) && self.gaps == operator.gaps {
+            if matches!(operator.op, BinOp::In | BinOp::Instanceof)
+                && self.gaps == operator.gaps
+                && !self.prints_functions()
+            {
                 self.places
                     .insert(operator.expression, (operator.start as u32, end as u32));
             }
@@ -731,9 +1094,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .extend_from_slice(if op == UnOp::PostInc { b"++" } else { b"--" });
                 return (start, wraps);
             }
-            UnOp::Typeof => self.word(b"typeof "),
-            UnOp::Void => self.word(b"void "),
-            UnOp::Delete => self.word(b"delete "),
+            UnOp::Typeof => self.word_before_operand(b"typeof"),
+            UnOp::Void => self.word_before_operand(b"void"),
+            UnOp::Delete => self.word_before_operand(b"delete"),
             UnOp::Plus => self.operator(b"+"),
             UnOp::Minus => self.operator(b"-"),
             UnOp::BitNot => self.operator(b"~"),
@@ -741,19 +1104,42 @@ impl Printer<'_, '_, '_, '_, '_> {
             UnOp::PreInc => self.operator(b"++"),
             UnOp::PreDec => self.operator(b"--"),
         }
-        self.expression(operand, Level::Prefix.below(), Around::default());
+        let constant = self.constant_of(self.file.skip_to_written_expression(operand));
+        let is_printed_as_name = match constant {
+            Some(Constant::Undefined) => true,
+            Some(Constant::Number(number)) => !number.is_finite(),
+            _ => false,
+        };
+        match op == UnOp::Delete && is_printed_as_name {
+            // Strict code may not delete a name.
+            true => self.operation_of_constant(b"void 0", Level::Prefix, Level::Prefix.below()),
+            false => self.expression(operand, Level::Prefix.below(), Around::default()),
+        }
         (start, wraps)
     }
 
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
         let hir = self.file.hir;
         let expression = self.file.skip_to_written_expression(expression);
-        if let Some(constant) = self.constant_of(expression) {
+        if self.prints_functions() && self.expression_of_function(expression, level, around) {
+            return;
+        }
+        let imported_name = self.file.written_name_of_hoisted_import(expression);
+        if imported_name.is_none()
+            && let Some(constant) = self.constant_of(expression)
+        {
+            self.skip_replaced_texts_of(expression);
             return self.constant(constant, level);
         }
         let gaps = self.gaps;
         let whole = |printer: &Printer<'_, '_, '_, '_, '_>| (printer.text.len(), false);
         let (start, wraps) = match hir[expression].kind {
+            ExprKind::Ident(_) | ExprKind::Dot { .. } if imported_name.is_some() => {
+                self.space_before_name();
+                let start = whole(self);
+                append_printed_name(imported_name.unwrap_or_default(), &mut self.text);
+                start
+            }
             ExprKind::Missing => whole(self),
             ExprKind::Ident(name) => {
                 let written = written_name_of_local(self.file.queries.atom_bytes(name));
@@ -763,8 +1149,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 } else {
                     self.space_before_name();
                     let start = whole(self);
-                    self.file
-                        .append_written_identifier(expression, written, &mut self.text);
+                    match self.prints_functions() {
+                        true => append_printed_name(written, &mut self.text),
+                        false => {
+                            let file = &self.file;
+                            file.append_written_identifier(expression, written, &mut self.text);
+                        }
+                    }
                     start
                 }
             }
@@ -785,7 +1176,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                 whole(self)
             }
             ExprKind::Regex { .. } => {
-                self.space_before_name();
+                if !self.prints_functions() {
+                    self.space_before_name();
+                }
+                if self.text.last() == Some(&b'/') {
+                    self.text.push(b' ');
+                }
                 let start = whole(self);
                 let characters = CodepointIterator::init(
                     &hir.text[hir[expression].pos as usize..hir[expression].end as usize],
@@ -795,6 +1191,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     match (u8::try_from(cursor.c), char::from_u32(cursor.c as u32)) {
                         (Ok(character), _) if character.is_ascii() => self.text.push(character),
                         (_, Some(character)) => {
+                            super::context::pop_unpaired_backslash(&mut self.text);
                             for unit in character.encode_utf16(&mut [0; 2]) {
                                 self.text
                                     .extend_from_slice(format!("\\u{unit:04X}").as_bytes());
@@ -814,9 +1211,10 @@ impl Printer<'_, '_, '_, '_, '_> {
                 obj, name, chain, ..
             } => {
                 let wraps = self.begin_link(chain, &mut around);
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
-                let name = written_name(self.file.queries.atom_bytes(name));
+                let shown = self.file.name_shown_at(expression, name);
+                let name = &*shown;
                 let is_of_import_meta = chain == Chain::No
                     && matches!(hir[obj].kind, ExprKind::ImportMeta)
                     && name.is_ascii()
@@ -832,11 +1230,15 @@ impl Printer<'_, '_, '_, '_, '_> {
                     }
                 });
                 self.member_name(name, chain == Chain::Start, quote);
+                if self.prints_functions() {
+                    let name = hir.name_pos(expression);
+                    self.find_replaced_text(name, hir[expression].end);
+                }
                 (start, wraps)
             }
             ExprKind::Index { obj, index, chain } => {
                 let wraps = self.begin_link(chain, &mut around);
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
                 let name = match self.constant_of(self.file.skip_type_syntax(index)) {
                     Some(Constant::String(text)) => Some(self.file.queries.atom_bytes(text)),
@@ -857,6 +1259,17 @@ impl Printer<'_, '_, '_, '_, '_> {
                 (start, wraps)
             }
             ExprKind::Call(site) => self.call(hir[site], around, level),
+            ExprKind::New(site) if is_created_below(hir, expression) => {
+                let wraps = level >= Level::New || around.forbids_call();
+                if wraps {
+                    self.text.push(b'(');
+                }
+                let start = self.text.len();
+                self.word(b"Object.create(");
+                self.expression(hir[site].callee, Level::Comma, Around::default());
+                self.text.push(b')');
+                (start, wraps)
+            }
             ExprKind::New(site) => {
                 let site = hir[site];
                 let wraps = level >= Level::Call;
@@ -865,14 +1278,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 self.space_before_name();
                 let start = around
-                    .start_of_new
+                    .start_of_new()
                     .filter(|_| !wraps)
                     .unwrap_or(self.text.len());
-                self.text.extend_from_slice(b"new ");
+                self.word_before_operand(b"new");
                 let callee = Around {
-                    forbids_call: true,
-                    start_of_new: Some(start),
-                    ..Around::default()
+                    within: Within::CalleeOfNew(start),
+                    has_parent_outside_chain: self.prints_functions(),
                 };
                 self.expression(site.callee, Level::New, callee);
                 if !site.args.is_empty() || level >= Level::Postfix {
@@ -885,21 +1297,21 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Unary { op, operand } => self.unary(op, operand, level),
             ExprKind::Binary { .. } => return self.operators(expression, level, around),
             ExprKind::Assign { op, target, value } => {
-                let wraps = level >= Level::Assign;
+                let target = self.file.skip_type_syntax(target);
+                let begins_with_brace = self.brace_would_open_block()
+                    && matches!(hir[target].kind, ExprKind::Object(_));
+                let wraps = level >= Level::Assign || begins_with_brace;
                 if wraps {
                     self.text.push(b'(');
                 }
                 let start = self.text.len();
-                let beside = Around {
-                    forbids_in: around.forbids_in || wraps,
-                    ..Around::default()
-                };
+                let beside = Around::forbidding_in(around.forbids_in() || wraps);
                 self.expression(target, Level::Assign, beside);
-                self.text.push(b' ');
+                self.print(b" ");
                 if let Some(op) = op {
                     self.text.extend_from_slice(level_and_text_of(op).1);
                 }
-                self.few_characters(b"= ");
+                self.print(b"= ");
                 self.expression(value, Level::Assign.below(), beside);
                 (start, wraps)
             }
@@ -911,11 +1323,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                     }) =>
             {
                 let branches = hir.branches(branches);
-                return self.expression(
-                    if is_truthy { branches.yes } else { branches.no },
-                    level,
-                    around,
-                );
+                let kept = if is_truthy { branches.yes } else { branches.no };
+                if self.skip_replaced_texts_beside(kept, expression) {
+                    return self.reference_as_value(kept);
+                }
+                return self.expression(kept, level, around);
             }
             ExprKind::Cond { test, branches } => {
                 let branches = hir.branches(branches);
@@ -924,20 +1336,20 @@ impl Printer<'_, '_, '_, '_, '_> {
                     self.text.push(b'(');
                 }
                 let start = self.text.len();
-                let beside = Around {
-                    start_of_new: None,
-                    forbids_in: around.forbids_in && !wraps,
-                    ..around
+                let beside = Around::forbidding_in(around.forbids_in() && !wraps);
+                let test = match self.prints_functions() {
+                    true => self.simplify_test(test),
+                    false => test,
                 };
-                self.expression(test, Level::Conditional, beside);
-                self.text.extend_from_slice(b" ? ");
-                self.expression(branches.yes, Level::Yield, Around::default());
-                self.text.extend_from_slice(b" : ");
-                let last = Around {
-                    forbids_in: true,
+                let around_test = Around {
+                    has_parent_outside_chain: around.has_parent_outside_chain,
                     ..beside
                 };
-                self.expression(branches.no, Level::Yield, last);
+                self.expression(test, Level::Conditional, around_test);
+                self.print(b" ? ");
+                self.expression(branches.yes, Level::Yield, Around::default());
+                self.print(b" : ");
+                self.expression(branches.no, Level::Yield, beside);
                 (start, wraps)
             }
             ExprKind::Await(operand) => {
@@ -947,7 +1359,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 self.space_before_name();
                 let start = self.text.len();
-                self.text.extend_from_slice(b"await ");
+                self.word_before_operand(b"await");
                 self.expression(operand, Level::Prefix.below(), Around::default());
                 (start, wraps)
             }
@@ -978,10 +1390,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .iter()
                     .all(|part| self.file.queries.atom_bytes(part.raw).is_ascii()) =>
             {
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 let tag = Around {
-                    start_of_new: around.start_of_new,
-                    ..Around::default()
+                    within: around
+                        .start_of_new()
+                        .map_or(Within::Other, Within::TagInNew),
+                    has_parent_outside_chain: self.prints_functions(),
                 };
                 self.expression(hir[site].callee, Level::Postfix, tag);
                 self.text.push(b'`');
@@ -1013,8 +1427,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.text
                     .extend_from_slice(if star { b"yield*" } else { b"yield" });
                 if let Some(value) = value.some() {
-                    self.text.push(b' ');
-                    self.expression(value, Level::Yield, Around::default());
+                    self.print(b" ");
+                    let beside = Around::forbidding_in(around.forbids_in() && !wraps);
+                    self.expression(value, Level::Yield, beside);
                 }
                 (start, wraps)
             }
@@ -1028,7 +1443,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 let start = self.text.len();
                 match hir[function].body {
-                    FnBody::Expr(body) => self.arrow(function, body),
+                    FnBody::Expr(body) => self.arrow(function, body, around.forbids_in() && !wraps),
                     FnBody::Block(statements) if statements.is_empty() => {
                         self.function_without_statements(function)
                     }
@@ -1099,16 +1514,42 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ..
                 }
         );
-        if is_quoted && self.gaps == gaps {
+        if is_quoted && self.gaps == gaps && !self.prints_functions() {
             self.places.insert(expression, (start as u32, end as u32));
+        }
+        let may_be_pattern = self.purpose == Purpose::QuoteOfAssignedPattern && !wraps;
+        if may_be_pattern
+            && self.gaps == gaps
+            && matches!(
+                hir[expression].kind,
+                ExprKind::Array(_) | ExprKind::Object(_)
+            )
+        {
+            let place = (start as u32, end as u32);
+            self.places_of_patterns.assigned.insert(expression, place);
         }
     }
 }
 
 impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
     fn is_on_one_line(&self, start: u32, end: u32) -> bool {
-        let text = self.hir.text.get(start as usize..end as usize);
-        text.is_some_and(|text| !contains_char(text, b'\n'))
+        let (text, start, end) = (&self.hir.text, start as usize, end as usize);
+        if start > end || end > text.len() {
+            return false;
+        }
+        let line = match self.quoted_sources.line.get() {
+            Some(line) if line.0 <= start && start <= line.1 => line,
+            Some((from, line_break)) if start < from => {
+                let offset = index_of_char_usize(&text[start..from], b'\n');
+                (start, offset.map_or(line_break, |offset| start + offset))
+            }
+            _ => {
+                let offset = index_of_char_usize(&text[start..], b'\n');
+                (start, offset.map_or(text.len(), |offset| start + offset))
+            }
+        };
+        self.quoted_sources.line.set(Some(line));
+        end <= line.1
     }
 
     #[inline]
@@ -1118,7 +1559,47 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             ExprKind::Cond { .. } => {
                 skip_to_written_use(self.hir, |name| self.queries.atom_bytes(name), written)
             }
+            ExprKind::Dot { .. } => written_name_of_prototype(self.hir, written).unwrap_or(written),
+            ExprKind::Binary { right, .. } if self.hir.copied_factory_of(written).is_some() => {
+                right
+            }
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                left,
+                right,
+            } if self.hir[left].pos == self.hir[left].end
+                && self.written_name_of_hoisted_import(right).is_some() =>
+            {
+                right
+            }
             _ => written,
+        }
+    }
+
+    pub(in crate::lower) fn written_name_of_hoisted_import(
+        &self,
+        expression: ExprId,
+    ) -> Option<&'a [u8]> {
+        if !self.inputs.options.runs_tests {
+            return None;
+        }
+        let hir = self.hir;
+        let written = hir[expression];
+        let namespace = match written.kind {
+            ExprKind::Dot { obj, .. }
+                if hir[obj].pos == written.pos && hir[obj].end == written.end =>
+            {
+                obj
+            }
+            _ => expression,
+        };
+        match hir[namespace].kind {
+            ExprKind::Ident(name)
+                if is_namespace_of_hoisted_import(self.queries.atom_bytes(name)) =>
+            {
+                hir.text.get(written.pos as usize..written.end as usize)
+            }
+            _ => None,
         }
     }
 
@@ -1171,27 +1652,10 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         &mut self,
         print: impl FnOnce(&mut Printer<'_, 'a, 'c, 'p, 's>),
     ) -> Option<(u32, u32)> {
-        let text = core::mem::take(&mut self.quoted_sources.text);
-        let start = text.len();
-        let mut printer = Printer {
-            text,
-            places: core::mem::take(&mut self.quoted_sources.places),
-            minifies_syntax: self.inputs.options.removable.minifies_syntax(),
-            file: self,
-            gaps: 0,
-            end_of_number: usize::MAX,
-            start,
-            start_of_statement: usize::MAX,
-            start_of_arrow_body: usize::MAX,
-        };
+        let mut printer = Printer::new(self);
         print(&mut printer);
-        let Printer {
-            text, places, gaps, ..
-        } = printer;
-        let end = text.len();
-        self.quoted_sources.text = text;
-        self.quoted_sources.places = places;
-        (gaps == 0).then_some((start as u32, end as u32))
+        let printed = printer.finish();
+        self.quoted_sources.keep(printed)
     }
 
     #[inline]
@@ -1199,7 +1663,123 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         !self.inputs.options.obfuscates && self.inputs.options.embeds_function_source
     }
 
+    /// Returns false if the callee is always a function that the program declares. Such a call fails only inside the function, so no error quotes the call.
+    fn may_callee_fail(&mut self, call: Call) -> bool {
+        let Some(function) = self.find_declared_callee(self.file, call) else {
+            return true;
+        };
+        if let Some(&fails) = self.quoted_sources.fails_after_tail_call.get(&function) {
+            return fails;
+        }
+        let fails = self.may_fail_after_tail_call(function);
+        let found = &mut self.quoted_sources.fails_after_tail_call;
+        found.insert(function, fails);
+        fails
+    }
+
+    /// A strict function that ends in a call leaves the stack before it. If what it calls fails, the message quotes the call of the
+    /// function itself.
+    fn may_fail_after_tail_call(&self, function: (FileId, FnId)) -> bool {
+        const MAX_FUNCTIONS: usize = 32;
+        let files = self.queries.files();
+        let mut functions: SmallVec<[(FileId, FnId); 8]> = smallvec![function];
+        let mut index = 0;
+        while let Some(&(file, function)) = functions.get(index) {
+            index += 1;
+            let (hir, bound) = (files.hir(file), files.bound(file));
+            let written = hir[function];
+            if !written.is_strict() || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
+                continue;
+            }
+            let mut ends: SmallVec<[ExprId; 8]> = match written.body {
+                FnBody::Expr(body) => smallvec![body],
+                FnBody::Block(_) => bound
+                    .ids(bound.fns[function.idx()].returns)
+                    .filter_map(|statement| match hir[statement].kind {
+                        StmtKind::Return(value) => value.some(),
+                        _ => None,
+                    })
+                    .collect(),
+                FnBody::None => return true,
+            };
+            while let Some(end) = ends.pop() {
+                let end = hir.skip_type_assertions(end);
+                let call = match hir[end].kind {
+                    ExprKind::Call(call) => hir[call],
+                    ExprKind::TaggedTemplate(_) => return true,
+                    ExprKind::Cond { branches, .. } => {
+                        let branches = hir.branches(branches);
+                        ends.extend([branches.yes, branches.no]);
+                        continue;
+                    }
+                    ExprKind::Binary {
+                        op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma,
+                        right,
+                        ..
+                    } => {
+                        ends.push(right);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                match self.find_declared_callee(file, call) {
+                    Some(callee) if functions.contains(&callee) => {}
+                    Some(callee) if functions.len() < MAX_FUNCTIONS => functions.push(callee),
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    fn find_declared_callee(&self, file: FileId, call: Call) -> Option<(FileId, FnId)> {
+        let files = self.queries.files();
+        let (hir, bound) = (files.hir(file), files.bound(file));
+        let callee = hir.skip_type_assertions(call.callee);
+        let (ExprKind::Ident(_), Binding::Symbol(named)) =
+            (hir[callee].kind, bound.binding(callee))
+        else {
+            return None;
+        };
+        let modules = self.inputs.modules;
+        let variable = match modules.import_binding(file, named) {
+            ImportBinding::Local => Sym { file, id: named },
+            ImportBinding::Variable(variable) => variable,
+            _ => return None,
+        };
+        let mut arguments = hir.ids(call.args);
+        let is_known = !arguments.any(|it| matches!(hir[it].kind, ExprKind::Spread(_)))
+            && bound.dynamic_lookup_scope(NodeData::Expr(callee)).is_none()
+            && self.inputs.sources.kind(variable.file) == SourceKind::Program
+            && !modules.is_replaceable(variable);
+        let (hir, bound) = (files.hir(variable.file), files.bound(variable.file));
+        if !is_known
+            || !bound.is_stable_binding(variable.id)
+            || bound.initial_state(variable.id) == InitialState::Undefined
+        {
+            return None;
+        }
+        let function = bound.binding_initializer(hir, variable.id).function(hir)?;
+        let has_body = !matches!(hir[function].body, FnBody::None);
+        has_body.then_some((variable.file, function))
+    }
+
+    fn quote_known_evaluation_at(&mut self, position: u32, expression: ExprId) {
+        let (written, own) = (self.hir[expression], &mut self.quoted_sources);
+        let text = &self.hir.text[written.pos as usize..written.end as usize];
+        let start = own.text.len() as u32;
+        own.text.extend_from_slice(text);
+        own.quoted.push(QuotedSource {
+            position,
+            start,
+            end: own.text.len() as u32,
+        });
+    }
+
     fn quote_at(&mut self, position: u32, expression: ExprId) {
+        if self.is_in_known_evaluation(expression) {
+            return self.quote_known_evaluation_at(position, expression);
+        }
         let expression = self.skip_to_written_expression(expression);
         let mut place = self.quoted_sources.places.get(&expression).copied();
         if place.is_none() {
@@ -1254,18 +1834,102 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         let ExprKind::Binary { op, left, right } = hir[binary].kind else {
             return hir[binary].pos;
         };
+        let is_simple = matches!(
+            hir[right].kind,
+            ExprKind::Ident(_) | ExprKind::This | ExprKind::String(_) | ExprKind::Number(_)
+        );
+        if is_simple && !self.shares_last_token(binary) {
+            return hir[right].pos;
+        }
         let from = end_of_expr(hir, left);
         let between = hir.text.get(from as usize..start_of(hir, right) as usize);
         let written = between.and_then(|between| index_of(between, level_and_text_of(op).1));
         written.map_or(hir[binary].pos, |written| from + written as u32)
     }
 
-    pub(in crate::lower) fn take_quoted_sources(&mut self) -> (Vec<QuotedSource>, Vec<u8>) {
+    fn array_pattern_position(&self, pattern: PatId) -> u32 {
+        let hir = self.hir;
+        let found = match self.bound.pat_parent[pattern.idx()] {
+            PatParent::Prop(_, property)
+                if matches!(hir.runtime_binding_key(property), PropKey::Name(_)) =>
+            {
+                Some(hir[property].pos)
+            }
+            PatParent::Var(declaration) => self.start_of_declarations(declaration),
+            _ => None,
+        };
+        found.unwrap_or(hir[pattern].pos)
+    }
+
+    fn start_of_declarations(&self, declaration: VarDeclId) -> Option<u32> {
+        let (hir, bound) = (self.hir, self.bound);
+        let statement = bound.var_stmt[declaration.idx()];
+        let StmtKind::Var(declarations) = hir[statement].kind else {
+            return None;
+        };
+        let is_list_element = match bound.parent_of_stmt(statement) {
+            Parent::Stmt(parent) => matches!(hir[parent].kind, StmtKind::Block(_)),
+            Parent::FnBody(_) | Parent::File => true,
+            _ => false,
+        };
+        let start = hir[statement].start;
+        let may_be_joined = declaration.0.checked_sub(1).is_some_and(|before| {
+            let before = hir[VarDeclId(before)];
+            let between = hir.text.get(before.loc.end as usize..start as usize);
+            before.kind == hir[declaration].kind
+                && between.is_some_and(|between| {
+                    let mut written = between
+                        .iter()
+                        .filter(|byte| !byte.is_ascii_whitespace() && **byte != b';');
+                    matches!(written.next(), None | Some(b'/'))
+                })
+        });
+        (is_list_element && !may_be_joined && declarations.iter().next() == Some(declaration))
+            .then_some(start)
+    }
+
+    fn move_out_of_copies(&self, quoted: &mut [QuotedSource]) {
+        if !self.hir.copied_factories.is_empty() {
+            for quoted in quoted {
+                quoted.position = self.hir.written_position(quoted.position);
+            }
+        }
+    }
+
+    pub(in crate::lower) fn take_quoted_in_part(&mut self) -> QuotedInPart {
         let QuotedSources {
             text, mut quoted, ..
         } = core::mem::take(&mut self.quoted_sources);
-        let text_of = |quoted: &QuotedSource| &text[quoted.start as usize..quoted.end as usize];
+        self.move_out_of_copies(&mut quoted);
         quoted.sort_by_u32(|quoted| quoted.position);
+        QuotedInPart { text, quoted }
+    }
+
+    pub(in crate::lower) fn add_quoted_in_part(&mut self, part: QuotedInPart) {
+        let own = &mut self.quoted_sources;
+        let start = own.text.len() as u32;
+        own.text.extend_from_slice(&part.text);
+        own.quoted_in_parts
+            .extend(part.quoted.into_iter().map(|quoted| QuotedSource {
+                start: quoted.start + start,
+                end: quoted.end + start,
+                ..quoted
+            }));
+    }
+
+    pub(in crate::lower) fn take_quoted_sources(&mut self) -> (Vec<QuotedSource>, Vec<u8>) {
+        let QuotedSources {
+            text,
+            mut quoted,
+            quoted_in_parts,
+            ..
+        } = core::mem::take(&mut self.quoted_sources);
+        let text_of = |quoted: &QuotedSource| &text[quoted.start as usize..quoted.end as usize];
+        self.move_out_of_copies(&mut quoted);
+        quoted.sort_by_u32(|quoted| quoted.position);
+        if !quoted_in_parts.is_empty() {
+            quoted = merge_by_position(quoted, quoted_in_parts);
+        }
         let mut kept: Vec<QuotedSource> = Vec::with_capacity(quoted.len());
         let mut index = 0;
         while let Some(first) = quoted.get(index) {
@@ -1314,11 +1978,33 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    pub(in crate::lower) fn quote_call_if_callee_fails(&mut self, call: ExprId, site: Call) {
+        if self.file.should_quote_source() && self.file.may_callee_fail(site) {
+            self.quote_if_next_fails(call);
+        }
+    }
+
     pub(in crate::lower) fn report_at_member(&mut self, access: ExprId) {
         let Some((object, _)) = self.file.hir.member_key(access) else {
             unreachable!("report_at_member takes a Dot or an Index expression");
         };
         self.set_position(self.file.last_token_position_of(object));
+        let reads_import = self.file.written_name_of_hoisted_import(access).is_some();
+        if self.file.should_quote_source() && !reads_import {
+            let quoted = self.file.find_expression_quoted_for_member(access);
+            self.quote_if_next_fails(quoted);
+        }
+    }
+
+    pub(in crate::lower) fn report_at_deletion(&mut self, access: ExprId) {
+        let Some((object, _)) = self.file.hir.member_key(access) else {
+            unreachable!("report_at_deletion takes a Dot or an Index expression");
+        };
+        let reported = match self.file.shares_last_token(access) {
+            true => object,
+            false => access,
+        };
+        self.set_position(self.file.last_token_position_of(reported));
         if self.file.should_quote_source() {
             let quoted = self.file.find_expression_quoted_for_member(access);
             self.quote_if_next_fails(quoted);
@@ -1365,14 +2051,32 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn quote_pattern_if_next_fails(&mut self, pattern: PatId) {
-        self.set_position(self.file.hir[pattern].pos);
-        self.quote_printed_if_next_fails(|printer| printer.pattern(pattern));
+        self.set_position(self.file.array_pattern_position(pattern));
+        let places = &self.file.quoted_sources.places_of_patterns.bound;
+        match places.get(&pattern).copied() {
+            Some(place) => self.quote_failing_place(place),
+            None => self.quote_printed_if_next_fails(|printer| printer.pattern(pattern)),
+        }
     }
 
     pub(in crate::lower) fn quote_assigned_pattern_if_next_fails(&mut self, pattern: ExprId) {
         self.set_position(self.file.hir[pattern].pos);
-        self.quote_printed_if_next_fails(|printer| {
-            printer.expression(pattern, Level::Assign, Around::default())
+        let places = &self.file.quoted_sources.places_of_patterns.assigned;
+        match places.get(&pattern).copied() {
+            Some(place) => self.quote_failing_place(place),
+            None => self.quote_printed_if_next_fails(|printer| {
+                printer.purpose = Purpose::QuoteOfAssignedPattern;
+                printer.expression(pattern, Level::Assign, Around::default())
+            }),
+        }
+    }
+
+    fn quote_failing_place(&mut self, (start, end): (u32, u32)) {
+        let position = self.position();
+        self.file.quoted_sources.quoted.push(QuotedSource {
+            position,
+            start,
+            end,
         });
     }
 
@@ -1425,7 +2129,8 @@ fn append_string_literal(text: &[u8], may_be_template: bool, printed: &mut Vec<u
         b'"'
     };
     printed.push(quote);
-    write_pre_quoted_string(text, printed, quote, true, false, Encoding::Utf8)
+    let syntax = StringSyntax::Js { quote_char: quote };
+    write_pre_quoted_string(text, printed, syntax, true, Encoding::Utf8)
         .expect("a list of bytes takes every byte");
     printed.push(quote);
 }
@@ -1453,6 +2158,9 @@ pub(in crate::lower) fn append_printed_number(number: f64, printed: &mut Vec<u8>
     {
         Some(exponent) => printed.extend_from_slice(&[b'1', b'e', b'0' + exponent]),
         None if is_integer && number.is_sign_positive() => append_digits(number as u64, printed),
+        None if number > 0.0 && !(1e-6..1e21).contains(&number) => {
+            printed.extend_from_slice(format!("{number:e}").as_bytes())
+        }
         None => printed.extend_from_slice(format!("{number}").as_bytes()),
     }
 }

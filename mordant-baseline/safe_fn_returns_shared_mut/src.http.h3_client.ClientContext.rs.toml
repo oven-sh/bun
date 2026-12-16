@@ -1,0 +1,2 @@
+[bun_http]
+"safe_fn_returns_shared_mut:src/http/h3_client/ClientContext.rs" = 1

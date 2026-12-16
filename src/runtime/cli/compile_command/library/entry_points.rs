@@ -1,8 +1,7 @@
 use bun_ast::Expr;
-use bun_paths::platform::Auto;
-use bun_paths::resolve_path::join_abs_string_checked;
+use bun_paths::{Path, from_portable};
 
-use super::is_inside;
+use super::Outdir;
 
 const TYPESCRIPT_EXTENSIONS: [&[u8]; 3] = [b".ts", b".tsx", b".mts"];
 const DECLARATION_EXTENSIONS: [&[u8]; 2] = [b".d.ts", b".d.mts"];
@@ -20,10 +19,11 @@ const JAVASCRIPT_INDEX_FILES: [&[u8]; 4] =
 pub(super) fn find_entry_points(
     directory: &[u8],
     package_json: Option<&Expr>,
-    outdir: &[u8],
+    outdir: &Outdir,
 ) -> Vec<Box<[u8]>> {
-    let find_source =
-        |written: &[u8]| find_file(directory, written).filter(|path| !is_inside(outdir, path));
+    let find_source = |written: &[u8]| {
+        find_file(directory, written).filter(|path| !outdir.is_on_the_way_to(path))
+    };
 
     let mut targets = Vec::new();
     if let Some(exports) = package_json.and_then(|root| root.get(b"exports")) {
@@ -75,11 +75,12 @@ fn is_typescript(path: &[u8]) -> bool {
 }
 
 fn find_file(directory: &[u8], written: &[u8]) -> Option<Box<[u8]>> {
-    let absolute_path = join_abs_string_checked::<Auto>(directory, &[written])?;
-    if bun_core::strings::contains_char(absolute_path, 0) {
+    let written = bun_sys::converted_spelling(written, from_portable);
+    let mut absolute_path = Path::resolve(&[directory, &written]);
+    absolute_path.copy_trailing_sep_from(&written);
+    if bun_core::strings::contains_char(&absolute_path, 0) {
         return None;
     }
-    let absolute_path = bun_core::ZBox::from_bytes(absolute_path);
     match bun_sys::exists_at_type(bun_core::Fd::cwd(), &absolute_path) {
         Ok(bun_sys::ExistsAtType::File) => Some(absolute_path.as_bytes().into()),
         Ok(bun_sys::ExistsAtType::Directory) | Err(_) => None,

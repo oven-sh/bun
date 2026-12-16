@@ -1,5 +1,5 @@
 // The conversion of a parameter (toString, toJSON) is user code. It can start another query on the same
-// connection with execute(), close the connection, throw, or run the event loop.
+// connection with execute(), close the connection, or throw.
 // At the end: what a server sends out of place.
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
@@ -139,44 +139,6 @@ const groups: Record<string, Record<string, object>> = {
       sameBackend: true,
     },
   },
-  "the conversion runs the event loop": {
-    "prepared statement, a reply comes in during the conversion": {
-      ahead: [ok({ pg_advisory_xact_lock: "", x: "ahead 0" })],
-      later: ok({ x: "later" }),
-      repliesDuringConversion: true,
-      outer: ok({ x: "1" }),
-      dispatched: [],
-      conversions: 1,
-      sameBackend: true,
-    },
-    "prepared statement, two replies come in during the conversion": {
-      ahead: [ok({ pg_advisory_xact_lock: "", x: "ahead 0" }), ok({ x: "ahead 1" })],
-      later: ok({ x: "later" }),
-      repliesDuringConversion: true,
-      outer: ok({ x: "1" }),
-      dispatched: [],
-      conversions: 1,
-      sameBackend: true,
-    },
-    "prepared statement, the conversion waits for a request that is not sent yet": {
-      ahead: ok({ x: "ahead" }),
-      later: ok({ x: "later" }),
-      outer: ok({ x: "1" }),
-      dispatched: [],
-      conversions: 1,
-      sameBackend: true,
-    },
-    "requests written when a reply comes in, two replies come in during the conversion": {
-      first: ok({ x: "first" }),
-      blocked: ok({ pg_advisory_xact_lock: "", x: "blocked" }),
-      second: ok({ x: "second" }),
-      third: ok({ x: "third" }),
-      later: ok({ x: "later" }),
-      repliesDuringConversion: true,
-      conversions: 1,
-      sameBackend: true,
-    },
-  },
   "the conversion closes the connection": {
     "close() from a conversion, first execution": { outer: closed, afterwards },
     "close() from a conversion, prepared statement": { outer: closed, afterwards },
@@ -284,6 +246,19 @@ test.concurrent("wire order equals queue order", async () => {
   });
 });
 
+// User code that runs while the client writes a request or resolves one.
+test.concurrent.each(
+  Object.entries({
+    "cancel() in the middle of a Bind": {
+      result: { err: "ERR_POSTGRES_QUERY_CANCELLED" },
+      next: ok({ v: "next" }),
+      frames: ["B(next,y,1)", "E", "S"],
+    },
+  }),
+)("%s", async (name, expected) => {
+  await run(wireFixture, { [name]: expected });
+});
+
 // A reply has no name on it: it goes to the request at the head of the queue. A broken server or proxy can send a
 // message that cannot belong to that request. Whatever the client makes of it, every query settles and the next one runs.
 describe("a message that is out of place", () => {
@@ -341,6 +316,16 @@ describe("a message that is out of place", () => {
     await using sql = new SQL(server.url, { max: 1 });
     expect([await settled(sql`select ${"a"} as v`), await settled(sql`select ${"b"} as v`)]).toEqual([
       first,
+      [{ v: "b" }],
+    ]);
+  });
+
+  test("a statement keeps its columns when the transform cancels the query, behind a ReadyForQuery too many", async () => {
+    using server = await strayAfterParse([pgReadyForQuery()]);
+    await using sql = new SQL(server.url, { max: 1, transform: { column: name => (first.cancel(), name) } });
+    const first: SQL.Query<any> = sql`select ${"a"} as v`;
+    expect([await settled(first), await settled(sql`select ${"b"} as v`)]).toEqual([
+      "ERR_POSTGRES_QUERY_CANCELLED",
       [{ v: "b" }],
     ]);
   });

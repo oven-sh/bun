@@ -2,20 +2,23 @@ use core::fmt;
 
 use bstr::BStr;
 use bun_collections::HashMap;
-use bun_core::{Global, Output, UnwrapOrOom as _};
+use bun_core::{Global, Output};
 use bun_semver as Semver;
 
-use crate::dependency::{Behavior, Tag as DependencyTag, Version as DependencyVersion};
-use crate::lockfile::package::{PackageColumns as _, folder_relative_to_top_level_dir};
+use crate::dependency::{
+    Behavior, Tag as DependencyTag, Value as DependencyValue, Version as DependencyVersion,
+};
+use crate::lockfile::package::{
+    PackageColumns as _, PackageKind, folder_relative_to_top_level_dir,
+};
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
-use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag,
-    invalid_package_id,
-};
+use crate::{Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag};
 
 use super::PackageManager;
-use super::add_remove_with_filter::{WorkspaceTarget, fetch_entry, root_package_json_path};
+use super::add_remove_with_filter::{
+    WorkspaceTarget, fetch_entry, fetch_entry_in, root_package_json_path,
+};
 use super::workspace_package_json_cache::GetJSONOptions;
 use super::workspace_selection::WorkspaceGraph;
 
@@ -37,7 +40,7 @@ impl ScratchManifests {
     }
 
     /// Must run first: it fills `lockfile.workspace_paths`, which `workspace:` rows in every file resolve through.
-    /// `features` must include `workspaces` for that, and `is_main` for the catalogs.
+    /// `features` must include `workspaces` for that.
     pub(crate) fn parse_root(
         &mut self,
         manager: &mut PackageManager,
@@ -49,13 +52,15 @@ impl ScratchManifests {
             (entry.source.clone(), entry.root)
         };
         let mut resolver: () = ();
+        let (root_ctx, ctx) = manager.root_parse_context();
         self.root.parse_with_json(
             &mut self.lockfile,
-            manager,
-            &mut self.log,
+            ctx,
+            &self.log,
             &root_source,
             root_json,
             &mut resolver,
+            PackageKind::Main(root_ctx),
             features,
         )?;
         self.fail_on_logged_errors()
@@ -67,10 +72,6 @@ impl ScratchManifests {
         let installed = &manager.lockfile;
         let buf = installed.buffers.string_bytes.as_slice();
         let (mut builder, scratch) = self.lockfile.string_builder_split();
-        for path in installed.workspace_paths.values() {
-            builder.count(path.slice(buf));
-        }
-        builder.allocate()?;
         for (name_hash, path) in installed
             .workspace_paths
             .keys()
@@ -78,9 +79,8 @@ impl ScratchManifests {
             .zip(installed.workspace_paths.values())
         {
             let path = builder.append::<Semver::String>(path.slice(buf));
-            scratch.workspace_paths.put(*name_hash, path)?;
+            scratch.workspace_paths.put(*name_hash, path);
         }
-        builder.clamp();
 
         self.parse_root(
             manager,
@@ -101,7 +101,7 @@ impl ScratchManifests {
         manager
             .workspace_package_json_cache
             .get_with_path(
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &target.package_json_path,
                 GetJSONOptions {
                     init_reset_store: false,
@@ -137,20 +137,19 @@ impl ScratchManifests {
         target: &WorkspaceTarget,
         features: Features,
     ) -> crate::Result<Package> {
-        let (source, json) = {
-            let entry = fetch_entry(manager, target);
-            (bun_ptr::ParentRef::new(&entry.source), entry.root)
-        };
+        let log = manager.log;
+        let (_, root_ctx, ctx) = manager.parse_context_split();
+        let entry = fetch_entry_in(root_ctx.json_cache, log, target);
         let mut resolver: () = ();
         let mut pkg = Package::default();
-        // Unlike the root's workspaces walk, a `Features::WORKSPACE` parse never grows the cache, so the entry stays put.
         pkg.parse_with_json(
             &mut self.lockfile,
-            manager,
-            &mut self.log,
-            source.get(),
-            json,
+            ctx,
+            &self.log,
+            &entry.source,
+            entry.root,
             &mut resolver,
+            PackageKind::Workspace,
             features,
         )?;
         self.fail_on_logged_errors()?;
@@ -214,7 +213,7 @@ impl DeclaredDependencies {
         };
         if let Err(err) = root {
             crash(
-                &mut scratch.log,
+                &scratch.log,
                 err,
                 format_args!("failed to read package.json"),
             );
@@ -233,7 +232,7 @@ impl DeclaredDependencies {
                     BrokenMember::Fatal => match scratch.parse_member(manager, &target) {
                         Ok(pkg) => pkg,
                         Err(err) => crash(
-                            &mut scratch.log,
+                            &scratch.log,
                             err,
                             format_args!(
                                 "failed to read package.json for workspace '{}'",
@@ -253,25 +252,26 @@ impl DeclaredDependencies {
                     },
                 }
             };
-            let installed =
-                manager.lockfile.packages.items_dependencies()[workspace_pkg_id as usize];
-            for dep_id in pkg.dependencies.begin()..pkg.dependencies.end() {
-                let dep = &scratch.lockfile.buffers.dependencies[dep_id as usize];
+            let installed = manager.lockfile.packages.items_dependencies()[workspace_pkg_id];
+            for dep_id in pkg.dependencies.ids() {
+                let dep = &scratch.lockfile.buffers.dependencies[dep_id];
                 let range = scratch
                     .lockfile
                     .catalogs
                     .resolve_range(scratch.lockfile.buffers.string_bytes.as_slice(), dep);
-                if !matches!(range.tag, DependencyTag::Npm | DependencyTag::DistTag) {
+                if !matches!(range.tag(), DependencyTag::Npm | DependencyTag::DistTag) {
                     continue;
                 }
                 let Some(installed_dep_id) = installed_row(&manager.lockfile, installed, dep)
                 else {
                     continue;
                 };
-                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id as usize];
-                if package_id == invalid_package_id
-                    || manager.lockfile.packages.items_resolution()[package_id as usize].tag
-                        != ResolutionTag::Npm
+                let Some(package_id) = manager.lockfile.buffers.resolutions[installed_dep_id].get()
+                else {
+                    continue;
+                };
+                if manager.lockfile.packages.items_resolution()[package_id].tag
+                    != ResolutionTag::Npm
                 {
                     continue;
                 }
@@ -298,7 +298,7 @@ impl DeclaredDependencies {
     }
 
     pub fn dependency(&self, row: &DeclaredDependency) -> &Dependency {
-        &self.lockfile.buffers.dependencies[row.dep_id as usize]
+        &self.lockfile.buffers.dependencies[row.dep_id]
     }
 
     /// An npm range or a dist tag, `catalog:` references resolved through the root package.json.
@@ -345,8 +345,8 @@ fn installed_row(
     dep: &Dependency,
 ) -> Option<DependencyID> {
     let mut same_name = None;
-    for id in rows.begin()..rows.end() {
-        let row = &lockfile.buffers.dependencies[id as usize];
+    for id in rows.ids() {
+        let row = &lockfile.buffers.dependencies[id];
         if same_row(dep, row) {
             return Some(id);
         }
@@ -370,9 +370,9 @@ pub struct WorkspaceManifests {
 impl WorkspaceManifests {
     /// Exits with `bun install`'s errors when the root package.json or a workspace does not parse.
     pub fn load(manager: &mut PackageManager) -> WorkspaceManifests {
-        Self::try_load(manager).unwrap_or_else(|(mut log, err)| {
+        Self::try_load(manager).unwrap_or_else(|(log, err)| {
             crash(
-                &mut log,
+                &log,
                 err,
                 format_args!("failed to read workspace package.json files"),
             )
@@ -386,7 +386,6 @@ impl WorkspaceManifests {
         // Only what pack reads. The checks that `bun install` runs on the root's lists don't fail a
         // pack.
         let features = Features {
-            is_main: true,
             workspaces: true,
             dependencies: false,
             peer_dependencies: false,
@@ -402,21 +401,19 @@ impl WorkspaceManifests {
         if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
             lockfile
                 .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."))
-                .unwrap_or_oom();
+                .put(root_name_hash, Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");
             if let Some(version) = version.as_ref().and_then(|v| v.as_utf8_string_literal()) {
-                let version = lockfile.string_buf().append(version).unwrap_or_oom();
+                let version = lockfile.string_buf().append(version);
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
-                if parsed.valid && parsed.wildcard == Semver::query::token::Wildcard::None {
+                if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
-                        .put(root_name_hash, parsed.version.min())
-                        .unwrap_or_oom();
+                        .put(root_name_hash, parsed.version.min());
                 }
             }
         }
@@ -440,23 +437,25 @@ impl WorkspaceManifests {
         if path.is_empty() {
             return None;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let relative_directory = folder_relative_to_top_level_dir(package_dir, path, &mut buf[..])?;
+        let relative_directory: &[u8] = &folder_relative_to_top_level_dir(package_dir, path)?;
         let string_buf = self.lockfile.buffers.string_bytes.as_slice();
         self.root_dependencies
             .get(self.lockfile.buffers.dependencies.as_slice())
             .iter()
             .find(|dependency| {
                 dependency.behavior.is_workspace()
-                    && dependency.version.workspace().slice(string_buf) == relative_directory
+                    && matches!(
+                        &dependency.version.value,
+                        DependencyValue::Workspace(path)
+                            if path.slice(string_buf) == relative_directory
+                    )
             })
             .map(|dependency| dependency.name.slice(string_buf))
     }
 
     pub fn contains_package_dir(&self, package_dir: &[u8]) -> bool {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        folder_relative_to_top_level_dir(package_dir, b".", &mut buf[..])
-            .is_some_and(|relative| relative == b".")
+        folder_relative_to_top_level_dir(package_dir, b".")
+            .is_some_and(|relative| relative.as_bytes() == b".")
             || self.workspace_name_at_path(package_dir, b".").is_some()
     }
 
@@ -490,7 +489,7 @@ pub(crate) fn relation_graph(
 ) -> WorkspaceGraph {
     let mut scratch = ScratchManifests::new();
     if let Err(err) = scratch.parse_root(manager, Features::main()) {
-        crash_for_filter(&mut scratch.log, pattern, err);
+        crash_for_filter(&scratch.log, pattern, err);
     }
 
     let mut parsed: Vec<(u32, Package)> = Vec::with_capacity(targets.len());
@@ -501,7 +500,7 @@ pub(crate) fn relation_graph(
         }
         match scratch.parse_member(manager, target) {
             Ok(pkg) => parsed.push((i as u32, pkg)),
-            Err(err) => crash_for_filter(&mut scratch.log, pattern, err),
+            Err(err) => crash_for_filter(&scratch.log, pattern, err),
         }
     }
 
@@ -526,23 +525,20 @@ pub(crate) fn relation_graph(
                 continue;
             }
             let version = scratch.lockfile.catalogs.resolve_range(sbuf, dep);
-            let to: Option<u32> = match version.tag {
-                DependencyTag::Workspace => index_by_path
-                    .get(version.workspace().slice(sbuf))
+            let to: Option<u32> = match &version.value {
+                DependencyValue::Workspace(workspace) => index_by_path
+                    .get(workspace.slice(sbuf))
                     .copied()
                     .or_else(|| index_by_hash.get(&dep.name_hash).copied()),
-                DependencyTag::Npm => {
-                    let npm = version.npm();
-                    lockfile::linked_workspace_path(
-                        manager.options.link_workspace_packages,
-                        &scratch.lockfile.workspace_paths,
-                        &scratch.lockfile.workspace_versions,
-                        Semver::string::Builder::string_hash(npm.name.slice(sbuf)),
-                        &npm.version,
-                        sbuf,
-                    )
-                    .and_then(|path| index_by_path.get(path.slice(sbuf)).copied())
-                }
+                DependencyValue::Npm(npm) => lockfile::linked_workspace_path(
+                    manager.options.link_workspace_packages,
+                    &scratch.lockfile.workspace_paths,
+                    &scratch.lockfile.workspace_versions,
+                    Semver::string::Builder::string_hash(npm.name.slice(sbuf)),
+                    &npm.version,
+                    sbuf,
+                )
+                .and_then(|path| index_by_path.get(path.slice(sbuf)).copied()),
                 _ => None,
             };
             let Some(to) = to else {
@@ -564,13 +560,7 @@ pub fn selected_in_dependency_order(
     manager: &mut PackageManager,
     original_cwd: &[u8],
 ) -> Vec<Box<[u8]>> {
-    let targets = match super::add_remove_with_filter::select_targets(manager, original_cwd) {
-        Ok(targets) => targets,
-        Err(err) => {
-            Output::err_generic("failed to select workspaces: {}", (err.name(),));
-            Global::crash();
-        }
-    };
+    let targets = super::add_remove_with_filter::select_targets(manager, original_cwd);
     let pattern = manager.options.filter_patterns.first().copied();
     let graph = relation_graph(
         manager,
@@ -584,7 +574,7 @@ pub fn selected_in_dependency_order(
         .collect()
 }
 
-fn crash_for_filter(log: &mut bun_ast::Log, pattern: &[u8], err: crate::Error) -> ! {
+fn crash_for_filter(log: &bun_ast::Log, pattern: &[u8], err: crate::Error) -> ! {
     crash(
         log,
         err,
@@ -596,9 +586,9 @@ fn crash_for_filter(log: &mut bun_ast::Log, pattern: &[u8], err: crate::Error) -
 }
 
 /// If there are parse errors, they explain the failure. `what` and `err` are the fallback.
-fn crash(log: &mut bun_ast::Log, err: crate::Error, what: fmt::Arguments<'_>) -> ! {
+fn crash(log: &bun_ast::Log, err: crate::Error, what: fmt::Arguments<'_>) -> ! {
     if log.has_errors() {
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
     } else {
         Output::err_generic("{}: {}", (what, err.name()));
     }

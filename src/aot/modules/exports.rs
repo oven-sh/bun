@@ -8,7 +8,7 @@ pub(super) use entries::collect_export_entries;
 
 use self::asked::{AskedNames, Stars};
 use self::commonjs::{CommonJsNames, resolve_commonjs_names};
-use super::bindings::{ExportBinding, ModuleExport, RequiredName};
+use super::bindings::{ExportBinding, ExportOrigin, ModuleExport, RequiredName};
 use super::commonjs_exports::{CommonJsImport, CommonJsTexts};
 use super::compare_code_units;
 use super::failures::{FailureOrder, ModuleFailureKind, PendingFailure};
@@ -24,6 +24,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use entries::{CollectedEntries, ExportEntries, ExportEntry, WrittenImport};
 use std::collections::hash_map::Entry;
@@ -72,29 +73,46 @@ impl Resolution {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum Requirement {
+    None,
+    Name(RequiredName),
+    /// The name is required only because a mock whose names are known may bring it.
+    NameOfMocks(RequiredName),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct ResolvedName {
     pub resolution: Resolution,
-    pub required_name: Option<RequiredName>,
+    pub requirement: Requirement,
 }
 
 impl ResolvedName {
     fn new(resolution: Resolution) -> ResolvedName {
-        let required_name = match resolution {
+        let requirement = match resolution {
             Resolution::DynamicStar { module, name } => {
-                Some(RequiredName::new(ModuleRef::File(module), name))
+                Requirement::Name(RequiredName::new(ModuleRef::File(module), name))
             }
-            Resolution::LiveName { module, name } => Some(RequiredName::new(module, name)),
-            _ => None,
+            Resolution::LiveName { module, name } => {
+                Requirement::Name(RequiredName::new(module, name))
+            }
+            _ => Requirement::None,
         };
         ResolvedName {
             resolution,
-            required_name,
+            requirement,
         }
     }
 
-    fn can_be_ambiguous(self) -> bool {
-        let existence_check = ResolvedName::new(self.resolution).required_name;
-        self.required_name != existence_check
+    pub(super) fn required_name(self) -> Option<RequiredName> {
+        match self.requirement {
+            Requirement::None => None,
+            Requirement::Name(name) | Requirement::NameOfMocks(name) => Some(name),
+        }
+    }
+
+    pub(super) fn can_be_ambiguous(self) -> bool {
+        let existence_check = ResolvedName::new(self.resolution).required_name();
+        self.required_name() != existence_check
     }
 }
 
@@ -202,6 +220,8 @@ struct Summary {
     provider: Resolution,
     has_unresolved_identity: bool,
     ends_in_file_that_may_be_mocked: bool,
+    may_be_settled_by_mock: bool,
+    has_unmocked_provider: bool,
 }
 
 impl Summary {
@@ -210,6 +230,8 @@ impl Summary {
         provider: Resolution::NotFound,
         has_unresolved_identity: false,
         ends_in_file_that_may_be_mocked: false,
+        may_be_settled_by_mock: false,
+        has_unmocked_provider: false,
     };
 
     fn join(self, other: Summary, (module, name): NodeKey) -> Summary {
@@ -220,9 +242,10 @@ impl Summary {
         };
         let ends_in_file_that_may_be_mocked =
             self.ends_in_file_that_may_be_mocked || other.ends_in_file_that_may_be_mocked;
+        let may_be_settled_by_mock = self.may_be_settled_by_mock || other.may_be_settled_by_mock;
         let identity = match identity {
             Identity::Different
-                if ends_in_file_that_may_be_mocked
+                if (ends_in_file_that_may_be_mocked || may_be_settled_by_mock)
                     && self.binding.is_binding()
                     && other.binding.is_binding() =>
             {
@@ -250,8 +273,18 @@ impl Summary {
                 || other.has_unresolved_identity
                 || identity == Identity::Unknown,
             ends_in_file_that_may_be_mocked,
+            may_be_settled_by_mock,
+            has_unmocked_provider: self.has_unmocked_provider || other.has_unmocked_provider,
         };
-        let adds_no_end = identity != Identity::Unknown && (joined == self || joined == other);
+        let has_same_ends = |part: Summary| {
+            joined
+                == Summary {
+                    may_be_settled_by_mock,
+                    ..part
+                }
+        };
+        let adds_no_end =
+            identity != Identity::Unknown && (has_same_ends(self) || has_same_ends(other));
         if adds_no_end || !joined.is_compared_at_run_time() {
             return joined;
         }
@@ -281,9 +314,17 @@ impl Summary {
         if !self.binding.is_binding() {
             return resolved;
         }
-        let compared_name = ResolvedName::new(self.provider).required_name;
+        let Some(compared_name) = ResolvedName::new(self.provider).required_name() else {
+            return resolved;
+        };
+        let is_compared_only_with_mocks = !self.has_unmocked_provider
+            && !self.has_unresolved_identity
+            && !self.ends_in_file_that_may_be_mocked;
         ResolvedName {
-            required_name: compared_name.or(resolved.required_name),
+            requirement: match is_compared_only_with_mocks {
+                true => Requirement::NameOfMocks(compared_name),
+                false => Requirement::Name(compared_name),
+            },
             ..resolved
         }
     }
@@ -359,6 +400,8 @@ fn star_targets(scans: &Scans, module: &ExportEntries) -> impl Iterator<Item = M
 struct StarExports {
     names: Vec<Atom>,
     dynamic_targets: DynamicStarTargets,
+    has_unmocked_dynamic_names: bool,
+    lead_to_mocked_file: bool,
 }
 
 fn compute_star_exports(
@@ -384,20 +427,35 @@ fn compute_star_exports(
     }
     let (component_of, components) = strongly_connected_components(&edges);
     let mut dynamic_targets: Vec<DynamicStarTargets> = Vec::with_capacity(components.len());
+    let mut dynamic_without_mocks: Vec<bool> = Vec::with_capacity(components.len());
+    let mut leads_to_mocked_file: Vec<bool> = Vec::with_capacity(components.len());
     for (component, members) in components.iter().enumerate() {
         let members = members.iter().map(|&member| &entries[member]);
         let mut targets = DynamicStarTargets::Empty;
+        let mut is_dynamic_without_mocks = false;
+        let mut leads_to_mock = false;
         for module in members.clone() {
             targets = targets.join(targets_of_mock(module));
+            leads_to_mock |= mocked.contains(ModuleRef::File(module.file));
+            is_dynamic_without_mocks |= mocked.contains(ModuleRef::File(module.file))
+                && !mocked.names().contains_key(&module.file);
         }
         for target in members.flat_map(|module| star_targets(scans, module)) {
-            targets = targets.join(match find_table(files, target) {
-                None => DynamicStarTargets::One(target),
+            let (targets_behind, is_dynamic_through) = match find_table(files, target) {
+                None => (DynamicStarTargets::One(target), true),
                 Some(table) if component_of[table] as usize == component => continue,
-                Some(table) => dynamic_targets[component_of[table] as usize],
-            });
+                Some(table) => {
+                    let component = component_of[table] as usize;
+                    leads_to_mock |= leads_to_mocked_file[component];
+                    (dynamic_targets[component], dynamic_without_mocks[component])
+                }
+            };
+            targets = targets.join(targets_behind);
+            is_dynamic_without_mocks |= is_dynamic_through;
         }
         dynamic_targets.push(targets);
+        dynamic_without_mocks.push(is_dynamic_without_mocks);
+        leads_to_mocked_file.push(leads_to_mock);
     }
     let asked = match askers {
         None => AskedNames::everything(components.len()),
@@ -421,6 +479,8 @@ fn compute_star_exports(
             star_exports.push(StarExports {
                 names: Vec::new(),
                 dynamic_targets: dynamic_targets[component],
+                has_unmocked_dynamic_names: dynamic_without_mocks[component],
+                lead_to_mocked_file: leads_to_mocked_file[component],
             });
             continue;
         }
@@ -443,6 +503,8 @@ fn compute_star_exports(
         star_exports.push(StarExports {
             names,
             dynamic_targets: dynamic_targets[component],
+            has_unmocked_dynamic_names: dynamic_without_mocks[component],
+            lead_to_mocked_file: leads_to_mocked_file[component],
         });
     }
     (component_of, star_exports, edges, asked)
@@ -452,14 +514,20 @@ struct FileTable {
     nodes: Range<u32>,
     own_count: u32,
     dynamic_targets: DynamicStarTargets,
+    has_unmocked_dynamic_names: bool,
     follows_every_star: bool,
     may_be_mocked: bool,
+    stars_lead_to_mocked_file: bool,
     leaves_out_names: bool,
 }
 
 impl FileTable {
     fn star_nodes(&self) -> Range<u32> {
         self.nodes.start + self.own_count..self.nodes.end
+    }
+
+    fn may_be_settled_by_mock(&self, node: u32) -> bool {
+        self.stars_lead_to_mocked_file && self.star_nodes().contains(&node)
     }
 }
 
@@ -494,8 +562,10 @@ impl NameNodes {
             nodes: start..self.keys.len() as u32,
             own_count: module.own.len() as u32,
             dynamic_targets: star_exports.dynamic_targets,
+            has_unmocked_dynamic_names: star_exports.has_unmocked_dynamic_names,
             follows_every_star: false,
             may_be_mocked,
+            stars_lead_to_mocked_file: star_exports.lead_to_mocked_file,
             leaves_out_names,
         });
     }
@@ -527,6 +597,9 @@ struct ResolutionGraph<'a> {
     commonjs: &'a CommonJsTexts,
     files: &'a [FileId],
     nodes: &'a NameNodes,
+    /// Names that fail in a file that may be mocked: only a mock has them.
+    resolved_by_mocks: &'a FxHashSet<u32>,
+    mocked: &'a MockedModules,
     starts: Vec<Summary>,
     edges: Vec<Vec<u32>>,
     statements_ahead_of_stars: Vec<(NodeKey, Resolution)>,
@@ -586,9 +659,9 @@ impl ResolutionGraph<'_> {
             ) if has_stars
                 && export_name != known::default
                 && name != known::default
-                && self.commonjs.may_end_without(target, name) =>
+                && self.may_end_without(target, name) =>
             {
-                let named = captured_resolution(self.modules, target, name);
+                let named = self.resolution_named_ahead_of_stars(target, name);
                 let key = (importer, export_name);
                 self.statements_ahead_of_stars.push((key, named));
                 Resolution::LiveName {
@@ -596,7 +669,11 @@ impl ResolutionGraph<'_> {
                     name: export_name,
                 }
             }
-            (&ScannedSite::Module(target), ExportEntry::Indirect { name, .. }) => {
+            (&ScannedSite::Module(target), ExportEntry::Indirect { name, written, .. }) => {
+                let is_explicit_among_stars = has_stars && written.is_some();
+                if is_explicit_among_stars && self.is_resolved_by_mocks(target, name) {
+                    return;
+                }
                 return self.follow(node, NodeKind::Indirect, target, name);
             }
             (&ScannedSite::Module(module), ExportEntry::Namespace { .. }) => {
@@ -620,25 +697,79 @@ impl ResolutionGraph<'_> {
         self.starts[node as usize].binding = binding;
     }
 
+    /// The stars that `name` of `target` comes by, where only stars may bring it and no mock does.
+    fn dynamic_targets_behind(&self, target: ModuleRef, name: Atom) -> Option<DynamicStarTargets> {
+        let table = &self.nodes.tables[find_table(self.files, target)?];
+        let ModuleRef::File(file) = target else {
+            return None;
+        };
+        let has_name = self.nodes.index.contains_key(&(file, name));
+        (!has_name && !table.may_be_mocked && !table.stars_lead_to_mocked_file)
+            .then_some(table.dynamic_targets)
+    }
+
+    fn may_end_without(&self, target: ModuleRef, name: Atom) -> bool {
+        self.commonjs.may_end_without(target, name)
+            || match self.dynamic_targets_behind(target, name) {
+                Some(DynamicStarTargets::One(module)) => {
+                    self.commonjs.may_end_without(module, name)
+                }
+                Some(DynamicStarTargets::Many) => true,
+                Some(DynamicStarTargets::Empty) | None => false,
+            }
+    }
+
+    fn resolution_named_ahead_of_stars(&self, target: ModuleRef, name: Atom) -> Resolution {
+        match (target, self.dynamic_targets_behind(target, name)) {
+            (ModuleRef::File(file), Some(targets)) => {
+                targets.for_name_exported_again(self.modules, file, name)
+            }
+            _ => captured_resolution(self.modules, target, name),
+        }
+    }
+
+    fn is_resolved_by_mocks(&self, target: ModuleRef, name: Atom) -> bool {
+        let ModuleRef::File(file) = target else {
+            return false;
+        };
+        let node = self.nodes.index.get(&(file, name));
+        node.is_some_and(|node| self.resolved_by_mocks.contains(node))
+    }
+
     fn follow(&mut self, node: u32, kind: NodeKind, target: ModuleRef, name: Atom) {
         let (nodes, modules) = (self.nodes, self.modules);
         let mut end = Summary::EMPTY;
         match (find_table(self.files, target), kind) {
-            (None, NodeKind::Indirect) => end.binding = captured_resolution(modules, target, name),
-            (None, NodeKind::Star) => end.provider = captured_resolution(modules, target, name),
+            (None, NodeKind::Indirect) => {
+                end.binding = captured_resolution(modules, target, name);
+                end.ends_in_file_that_may_be_mocked = self.mocked.contains(target);
+            }
+            (None, NodeKind::Star) => {
+                end.provider = captured_resolution(modules, target, name);
+                end.has_unmocked_provider = true;
+            }
             (Some(table), _) => {
                 let file = self.files[table];
-                if let Some(&target_node) = nodes.index.get(&(file, name)) {
+                let target_node = nodes.index.get(&(file, name));
+                if let Some(&target_node) = target_node
+                    && !self.resolved_by_mocks.contains(&target_node)
+                {
                     self.edges[node as usize].push(target_node);
                     end.ends_in_file_that_may_be_mocked =
                         matches!(kind, NodeKind::Indirect) && nodes.tables[table].may_be_mocked;
+                    end.may_be_settled_by_mock = matches!(kind, NodeKind::Indirect)
+                        && nodes.tables[table].may_be_settled_by_mock(target_node);
                 } else if name != known::default {
                     let targets = nodes.tables[table].dynamic_targets;
                     match kind {
                         NodeKind::Indirect => {
                             end.binding = targets.for_name_exported_again(modules, file, name);
                         }
-                        NodeKind::Star => end.provider = targets.for_name(modules, file, name),
+                        NodeKind::Star => {
+                            end.provider = targets.for_name(modules, file, name);
+                            end.has_unmocked_provider = target_node.is_some()
+                                || nodes.tables[table].has_unmocked_dynamic_names;
+                        }
                     }
                 }
             }
@@ -745,6 +876,68 @@ impl ResolutionGraph<'_> {
             }
         }
         tables
+    }
+}
+
+fn find_failing_mocked_names(
+    nodes: &NameNodes,
+    entries: &[ExportEntries],
+    results: &[(Atom, ResolvedName)],
+) -> Vec<u32> {
+    let tables = nodes.tables.iter().zip(entries);
+    let failing = tables
+        .filter(|(table, _)| table.may_be_mocked)
+        .flat_map(|(table, module)| {
+            let own = (table.nodes.start..).zip(&module.own);
+            own.filter(|&(node, &(name, entry))| {
+                let fails = match results[node as usize].1.resolution {
+                    Resolution::NotFound => !module.drops_absent_exports,
+                    Resolution::Ambiguous => true,
+                    _ => false,
+                };
+                fails && name != known::default && matches!(entry, ExportEntry::Indirect { .. })
+            })
+        });
+    failing.map(|(node, _)| node).collect()
+}
+
+/// Adds the names that a file has only by stars from files whose names are left to mocks.
+fn extend_to_stars_above(
+    scans: &Scans,
+    nodes: &NameNodes,
+    entries: &[ExportEntries],
+    resolved_by_mocks: &mut FxHashSet<u32>,
+) {
+    let names: FxHashSet<Atom> = (resolved_by_mocks.iter())
+        .map(|&node| nodes.keys[node as usize].1)
+        .collect();
+    let mut users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut waits: FxHashMap<u32, usize> = FxHashMap::default();
+    for (table, module) in nodes.tables.iter().zip(entries) {
+        for node in table.star_nodes() {
+            let (_, name) = nodes.keys[node as usize];
+            if !names.contains(&name) {
+                continue;
+            }
+            for target in star_targets(scans, module) {
+                if let ModuleRef::File(file) = target
+                    && let Some(&target_node) = nodes.index.get(&(file, name))
+                {
+                    users.entry(target_node).or_default().push(node);
+                    *waits.entry(node).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut pending: Vec<u32> = resolved_by_mocks.iter().copied().collect();
+    while let Some(target) = pending.pop() {
+        for user in users.remove(&target).unwrap_or_default() {
+            let waiting = waits.get_mut(&user).expect("a user waits for its targets");
+            *waiting -= 1;
+            if *waiting == 0 && resolved_by_mocks.insert(user) {
+                pending.push(user);
+            }
+        }
     }
 }
 
@@ -857,7 +1050,7 @@ pub(super) fn resolve_exports(
     mocked: &MockedModules,
 ) -> ExportTables {
     let begun = begin_exports(input, scans, modules, entries, mocked);
-    finish_begun_exports(input.files, scans, modules, begun, commonjs)
+    finish_begun_exports(input.files, scans, modules, begun, commonjs, mocked)
 }
 
 #[cfg(test)]
@@ -870,7 +1063,7 @@ pub(super) fn resolve_every_export(
     mocked: &MockedModules,
 ) -> ExportTables {
     let begun = begin_exports_for(scans, modules, entries, mocked, None);
-    finish_begun_exports(files, scans, modules, begun, commonjs)
+    finish_begun_exports(files, scans, modules, begun, commonjs, mocked)
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -880,8 +1073,10 @@ fn finish_begun_exports(
     modules: &ModuleSet,
     begun: BegunExports,
     commonjs: &CommonJsTexts,
+    mocked: &MockedModules,
 ) -> ExportTables {
-    let (mut tables, imports) = resolve_begun_exports(files, scans, modules, begun, commonjs);
+    let (mut tables, imports) =
+        resolve_begun_exports(files, scans, modules, begun, commonjs, mocked);
     let found = tables.find_imports_from_commonjs_modules(modules, imports);
     tables.keep_imports_from_commonjs_modules(found);
     tables
@@ -963,11 +1158,12 @@ pub(super) fn resolve_begun_exports(
     modules: &ModuleSet,
     begun: BegunExports,
     commonjs: &CommonJsTexts,
+    mocked: &MockedModules,
 ) -> (ExportTables, ImportsFromCommonJs) {
     #[cfg(debug_assertions)]
     let with_every_name = begun
         .with_every_name
-        .map(|begun| finish_begun_exports(files, scans, modules, *begun, commonjs));
+        .map(|begun| finish_begun_exports(files, scans, modules, *begun, commonjs, mocked));
     let BegunExports {
         entries,
         commonjs_imports,
@@ -979,24 +1175,40 @@ pub(super) fn resolve_begun_exports(
         ..
     } = begun;
     let mut steps = StepClock::new(Stage::BindModules);
-    let mut graph = ResolutionGraph {
-        scans,
-        modules,
-        commonjs,
-        files: &table_files,
-        nodes: &nodes,
-        starts: vec![Summary::EMPTY; nodes.keys.len()],
-        edges: vec![Vec::new(); nodes.keys.len()],
-        statements_ahead_of_stars: Vec::new(),
+    let mut solve = |resolved_by_mocks: &FxHashSet<u32>| {
+        let mut graph = ResolutionGraph {
+            scans,
+            modules,
+            commonjs,
+            files: &table_files,
+            nodes: &nodes,
+            resolved_by_mocks,
+            mocked,
+            starts: vec![Summary::EMPTY; nodes.keys.len()],
+            edges: vec![Vec::new(); nodes.keys.len()],
+            statements_ahead_of_stars: Vec::new(),
+        };
+        for (table, module) in nodes.tables.iter().zip(&entries) {
+            graph.add_file(table, module);
+        }
+        steps.end("exports: what each name leads to");
+        let statements_ahead_of_stars = core::mem::take(&mut graph.statements_ahead_of_stars);
+        let (results, followed_tables) = graph.solve();
+        steps.end("exports: solve");
+        (results, followed_tables, statements_ahead_of_stars)
     };
-    for (table, module) in nodes.tables.iter().zip(&entries) {
-        graph.add_file(table, module);
+    let mut solved = solve(&FxHashSet::default());
+    let failing = find_failing_mocked_names(&nodes, &entries, &solved.0);
+    if !failing.is_empty() {
+        let mut resolved_by_mocks: FxHashSet<u32> = failing.iter().copied().collect();
+        extend_to_stars_above(scans, &nodes, &entries, &mut resolved_by_mocks);
+        let failed = core::mem::replace(&mut solved, solve(&resolved_by_mocks)).0;
+        for node in failing {
+            solved.0[node as usize] = failed[node as usize];
+        }
     }
-    steps.end("exports: what each name leads to");
-    let mut statements_ahead_of_stars = core::mem::take(&mut graph.statements_ahead_of_stars);
+    let (results, followed_tables, mut statements_ahead_of_stars) = solved;
     statements_ahead_of_stars.shared_sort_by_key(|&((file, name), _)| (file, name.0));
-    let (results, followed_tables) = graph.solve();
-    steps.end("exports: solve");
     let with_statements = statements_ahead_of_stars.iter();
     let with_statements = with_statements
         .filter_map(|&((file, _), _)| find_table(&table_files, ModuleRef::File(file)));
@@ -1120,7 +1332,7 @@ impl ExportTables {
         });
         let imports = imported.collect();
         let mut namespace_loads = asked.namespace_loads;
-        namespace_loads.sort_unstable();
+        namespace_loads.sort_numbers();
         namespace_loads.dedup();
         steps.end("exports: imports from CommonJS modules");
         ImportsFoundInCommonJs {
@@ -1290,7 +1502,7 @@ impl ExportTables {
                     self.leaves_out_names(file)
                         && self.names_left_out.contains(&name)
                         && matches!(expected.resolution, Resolution::Variable(_))
-                        && expected.required_name.is_none(),
+                        && expected.requirement == Requirement::None,
                     "{file:?} has no place for {name:?}, which is {expected:?}"
                 ),
             }
@@ -1367,6 +1579,42 @@ impl ExportTables {
         searched.map(|table| self.files[table as usize]).collect()
     }
 
+    /// The names that stars and statements lead to, up to the declarations.
+    pub(super) fn names_behind(&self, scans: &Scans, file: FileId, name: Atom) -> Vec<NodeKey> {
+        let mut found: Vec<NodeKey> = vec![(file, name)];
+        let mut seen: FxHashSet<NodeKey> = found.iter().copied().collect();
+        let mut next = 0;
+        while let Some(&(file, name)) = found.get(next) {
+            next += 1;
+            let Some(table) = self.find_table(ModuleRef::File(file)) else {
+                continue;
+            };
+            let Some(&node) = self.index.get(&(file, name)) else {
+                continue;
+            };
+            let own_position = (!self.tables[table].star_nodes().contains(&node))
+                .then(|| (node - self.tables[table].nodes.start) as usize);
+            let named = own_position.and_then(|position| self.find_indirect_name(file, position));
+            if let Some((site, listed)) = named
+                && let ScannedSite::Module(ModuleRef::File(target)) =
+                    scans.of(file).sites[site as usize]
+                && seen.insert((target, listed))
+            {
+                found.push((target, listed));
+            }
+            if own_position.is_some() && self.find_statement_ahead_of_stars(file, name).is_none() {
+                continue;
+            }
+            for &target in &self.star_tables[table] {
+                let key = (self.files[target as usize], name);
+                if self.index.contains_key(&key) && seen.insert(key) {
+                    found.push(key);
+                }
+            }
+        }
+        found
+    }
+
     pub(super) fn has_dynamic_names(&self, module: ModuleRef) -> bool {
         let Some(table) = self.find_table(module) else {
             return true;
@@ -1390,6 +1638,18 @@ impl ExportTables {
         let key_of = |&((file, name), _): &(NodeKey, Resolution)| (file, name.0);
         let at = statements.binary_search_by_key(&(module, name.0), key_of);
         Some(statements[at.ok()?].1)
+    }
+
+    pub(super) fn find_statement_or_result(
+        &self,
+        module: FileId,
+        name: Atom,
+    ) -> Option<Resolution> {
+        let statement = self.find_statement_ahead_of_stars(module, name);
+        statement.or_else(|| {
+            let node = *self.index.get(&(module, name))?;
+            Some(self.results[node as usize].1.resolution)
+        })
     }
 
     fn keep_names_that_mocks_may_settle(&mut self, scans: &Scans) {
@@ -1575,6 +1835,17 @@ pub(super) fn finish_exports(
             _ => None,
         }
     };
+    let barrel_compared_at_run_time = |position: usize| {
+        let (site, name) = tables.find_indirect_name(file, position)?;
+        match scans.of(file).sites[site as usize] {
+            ScannedSite::Module(exporter @ ModuleRef::File(barrel))
+                if tables.follows_every_star(barrel) =>
+            {
+                Some((exporter, name))
+            }
+            _ => None,
+        }
+    };
     let barrel_that_is_searched_here = |position: usize| match barrel_under_mocks(position)? {
         (ModuleRef::File(barrel), name)
             if tables.files_searched_for(barrel, name).contains(&file) =>
@@ -1600,7 +1871,14 @@ pub(super) fn finish_exports(
             Resolution::RuntimeMember { module, name } => {
                 ExportBinding::Synthetic(synthetic.id_of(ModuleRef::Runtime(module), name))
             }
-            Resolution::LiveName { module, name } => ExportBinding::Indirect { module, name },
+            Resolution::LiveName { module, name } => {
+                let compared = match position < own_count && resolved.can_be_ambiguous() {
+                    true => barrel_compared_at_run_time(position),
+                    false => None,
+                };
+                let (module, name) = compared.unwrap_or((module, name));
+                ExportBinding::Indirect { module, name }
+            }
             Resolution::DynamicStar { module, name } if position < own_count => {
                 let representative = (ModuleRef::File(module), name);
                 let written = written_barrel(position).or_else(|| barrel_under_mocks(position));
@@ -1613,12 +1891,15 @@ pub(super) fn finish_exports(
             }
             _ => return None,
         };
-        let is_from_star_export = position >= own_count;
         Some(ModuleExport {
             name: exported_name,
             binding,
-            is_from_star_export,
-            can_be_ambiguous: is_from_star_export && resolved.can_be_ambiguous(),
+            origin: match position < own_count {
+                true => ExportOrigin::Own,
+                false => ExportOrigin::Star {
+                    can_be_ambiguous: resolved.can_be_ambiguous(),
+                },
+            },
             is_read_from_object: true,
         })
     };

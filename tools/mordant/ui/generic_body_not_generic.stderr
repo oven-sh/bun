@@ -1,0 +1,60 @@
+warning: `framed` is compiled 3 times, and that repeats 124 statements (as MIR) for `impl FnOnce(&mut Log)`, which it only calls or hands on
+  --> $DIR/generic_body_not_generic.rs:7:4
+   |
+LL | fn framed(log: &mut Log, id: u32, write: impl FnOnce(&mut Log)) {
+   |    ^^^^^^
+   |
+note: one of its callers
+  --> $DIR/generic_body_not_generic.rs:122:4
+   |
+LL | fn main() {
+   |    ^^^^
+   = help: take `&dyn` or `&mut dyn` in place of `impl FnOnce(&mut Log)`, or move the code around its calls to functions without it
+   = note: `#[warn(generic_body_not_generic)]` on by default
+
+warning: `header` is compiled 3 times, and that repeats 112 statements (as MIR) for `S`, which it only calls or hands on
+  --> $DIR/generic_body_not_generic.rs:80:4
+   |
+LL | fn header<S: Sink>(sink: &mut S, id: u32, len: u32) {
+   |    ^^^^^^
+   |
+note: one of its callers
+  --> $DIR/generic_body_not_generic.rs:122:4
+   |
+LL | fn main() {
+   |    ^^^^
+   = help: take `&dyn` or `&mut dyn` in place of `S`, or move the code around its calls to functions without it
+
+warning: `checksum` is compiled 4 times, and that repeats 135 statements (as MIR) for a part of 45 that names no parameter
+  --> $DIR/generic_body_not_generic.rs:91:4
+   |
+LL | fn checksum<B: AsRef<[u8]>>(bytes: B) -> u32 {
+   |    ^^^^^^^^
+   |
+note: the part starts here
+  --> $DIR/generic_body_not_generic.rs:92:35
+   |
+LL |     let (src, mut acc, mut run) = (bytes.as_ref(), 17u32, 0u32);
+   |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: one of its callers
+  --> $DIR/generic_body_not_generic.rs:122:4
+   |
+LL | fn main() {
+   |    ^^^^
+   = help: move the part to a function without parameters that is not inlined
+
+warning: `put_flush` is compiled 3 times, and that repeats 160 statements (as MIR) for `S`, which it only calls or hands on
+  --> $DIR/generic_body_not_generic.rs:286:4
+   |
+LL | fn put_flush<S: Put>(sink: &mut S, id: u32) { puts!(sink, id); flush(sink); }
+   |    ^^^^^^^^^
+   |
+note: one of its callers
+  --> $DIR/generic_body_not_generic.rs:314:4
+   |
+LL | fn puts() -> u32 {
+   |    ^^^^
+   = help: take `&dyn` or `&mut dyn` in place of `S`, or move the code around its calls to functions without it
+
+warning: 4 warnings emitted
+

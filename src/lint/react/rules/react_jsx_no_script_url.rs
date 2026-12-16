@@ -39,7 +39,7 @@ impl Rule for JsxNoScriptUrl {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        if file.language().is_oxlint && !is_jsx(file) {
+        if file.language().is_oxlint() && !is_jsx(file) {
             return None;
         }
         Some(link_components(file))
@@ -49,10 +49,10 @@ impl Rule for JsxNoScriptUrl {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let component_name = match jsx.tag().map(Expr::tag) {
             // oxlint has no name for `<this>`.
-            Some(ExprTag::This) if !is_oxlint => Some(b"this".as_slice()),
+            Some(ExprTag::This) if tool == Tool::Eslint => Some(b"this".as_slice()),
             _ => get_identifier_name(jsx).map(Name::bytes),
         };
         let Some(component_name) = component_name else {
@@ -61,21 +61,23 @@ impl Rule for JsxNoScriptUrl {
         let link_props = self.components.iter().rev().find(|it| *it.0 == *component_name).map(|it| &it.1);
         let include_from_settings = self.include_from_settings && link_props.is_none();
         // oxlint reads the components from `settings.react`, and always checks `<a>`.
-        let oxlint_settings_props =
-            || get_component_attrs_by_name(cx.state, component_name).filter(|_| include_from_settings && is_oxlint);
-        let settings_props = if include_from_settings && !is_oxlint {
+        let oxlint_settings_props = || {
+            get_component_attrs_by_name(cx.state, component_name)
+                .filter(|_| include_from_settings && tool == Tool::Oxlint)
+        };
+        let settings_props = if include_from_settings && tool == Tool::Eslint {
             get_link_component(cx.file(), component_name)
         } else {
             None
         };
-        let is_a = component_name == b"a" && (is_oxlint || !include_from_settings);
+        let is_a = component_name == b"a" && (tool == Tool::Oxlint || !include_from_settings);
         if link_props.is_none() && !is_a && settings_props.is_none() && oxlint_settings_props().is_none() {
             return;
         }
         for attribute in jsx.attrs().iter().filter(|it| it.kind() != PropKind::Spread) {
             let Some(prop_value) = get_prop_value(attribute) else {
                 // oxlint stops at the first attribute without a value.
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     return;
                 }
                 continue;
@@ -87,13 +89,13 @@ impl Rule for JsxNoScriptUrl {
                 continue;
             };
             // oxlint keeps `&#58;` as written.
-            let decoded = attribute.value().and_then(Expr::as_string).filter(|_| !is_oxlint);
-            if !is_script_url(decoded.map_or(literal.value, Name::bytes), is_oxlint) {
+            let decoded = attribute.value().and_then(Expr::as_string).filter(|_| tool == Tool::Eslint);
+            if !is_script_url(decoded.map_or(literal.value, Name::bytes), tool) {
                 continue;
             }
             let name = match strings::rsplit_once_char(name, b':') {
                 // For `a:b` oxlint uses `b`.
-                Some((_, local)) if is_oxlint => local,
+                Some((_, local)) if tool == Tool::Oxlint => local,
                 Some(_) => continue,
                 None => name,
             };
@@ -101,11 +103,11 @@ impl Rule for JsxNoScriptUrl {
                 (Some(link_props), _) => link_props.iter().any(|it| **it == *name),
                 (None, Some(settings_props)) => settings_props.contains(&name),
                 // oxlint checks every attribute of `<a>`.
-                (None, None) if is_a => is_oxlint || name == b"href",
+                (None, None) if is_a => tool == Tool::Oxlint || name == b"href",
                 (None, None) => oxlint_settings_props().is_some_and(|it| it.contains(name)),
             };
             if is_link_attribute {
-                cx.report(attribute, if is_oxlint { JSX_NO_SCRIPT_URL } else { NO_SCRIPT_URL });
+                cx.report(attribute, if tool == Tool::Oxlint { JSX_NO_SCRIPT_URL } else { NO_SCRIPT_URL });
             }
         }
     }
@@ -113,12 +115,12 @@ impl Rule for JsxNoScriptUrl {
 
 /// `/^[\u0000-\u001F ]*j[\r\n\t]*a[\r\n\t]*v[\r\n\t]*a[\r\n\t]*s[\r\n\t]*c[\r\n\t]*r[\r\n\t]*i[\r\n\t]*p[\r\n\t]*t[\r\n\t]*:/i`
 /// oxlint's regex starts at the `j`, which can be anywhere.
-fn is_script_url(value: &[u8], is_oxlint: bool) -> bool {
+fn is_script_url(value: &[u8], tool: Tool) -> bool {
     let is_after_j = |rest: &[u8]| {
         let mut letters = rest.iter().filter(|it| !matches!(it, b'\r' | b'\n' | b'\t'));
         b"avascript:".iter().all(|letter| letters.next().is_some_and(|it| it.eq_ignore_ascii_case(letter)))
     };
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         let blanks = value.iter().take_while(|it| **it <= b' ').count();
         return matches!(value.get(blanks..), Some([b'j' | b'J', rest @ ..]) if is_after_j(rest));
     }

@@ -3,8 +3,7 @@
 // REFACTOR_BUN_AST: this module holds only the data-shaped runtime pieces
 // that the AST crate (and `bun_js_printer::Options`) need:
 // `Runtime::source_code`, `Imports`, `ReplaceableExport*`, `ServerComponentsMode`.
-// The `Features` struct (carries `&mut RuntimeTranspilerCache`) and
-// `Fallback` HTML rendering (needs `bun_options_types::schema`, `bun_io`,
+// `Features` and `Fallback` HTML rendering (needs `bun_options_types::schema`, `bun_io`,
 // `bun_base64`) live in `bun_js_parser::parser::Runtime` to avoid the
 // `bun_options_types → bun_ast → bun_options_types` cycle.
 
@@ -46,47 +45,7 @@ impl ReplaceableExport {
     }
 }
 
-/// Newtype (not a bare alias) so we can hang `get_ptr` (which borrows
-/// immutably) and expose a `.entries` accessor that satisfies the
-/// `replace_exports.entries.len` shape used by `visitStmt`.
-#[derive(Default)]
-pub struct ReplaceableExportMap {
-    /// Backing map. Named `entries` so `replace_exports.entries.len()`
-    /// resolves (`StringArrayHashMap` derefs to `ArrayHashMap`, which has
-    /// `.len()`).
-    pub entries: StringArrayHashMap<ReplaceableExport>,
-}
-
-impl core::ops::Deref for ReplaceableExportMap {
-    type Target = StringArrayHashMap<ReplaceableExport>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-impl core::ops::DerefMut for ReplaceableExportMap {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.entries
-    }
-}
-
-impl ReplaceableExportMap {
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.entries.count()
-    }
-    /// Immutable lookup (`&V`); `get_ptr_mut` is the `&mut V` form. Call
-    /// sites in the visitor only read through it.
-    #[inline]
-    pub fn get_ptr(&self, key: &[u8]) -> Option<&ReplaceableExport> {
-        self.entries.get(key)
-    }
-    #[inline]
-    pub fn contains(&self, key: &[u8]) -> bool {
-        self.entries.contains(key)
-    }
-}
+pub type ReplaceableExportMap = StringArrayHashMap<ReplaceableExport>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReactCompilerMode {
@@ -104,6 +63,22 @@ impl ReactCompilerMode {
     #[inline]
     pub fn is_ssr(self) -> bool {
         matches!(self, Self::Ssr)
+    }
+}
+
+/// What a file is to `bun test`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestRunRole {
+    None,
+    Import,
+    /// A test file or a preload.
+    EntryPoint,
+}
+
+impl TestRunRole {
+    #[inline]
+    pub fn injects_globals(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 

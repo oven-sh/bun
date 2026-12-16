@@ -1,4 +1,5 @@
 mod bindings;
+mod classes_passed_to_mixins;
 mod commonjs_exports;
 mod deferred_exports;
 mod evicted;
@@ -6,15 +7,20 @@ mod exports;
 mod failures;
 mod graph;
 mod imports;
+mod instances;
 mod interop;
 #[cfg(test)]
 mod kept_frames_tests;
 mod known_members;
 mod link_lookups;
 mod module_set;
+mod names_of_import_calls;
+mod names_of_mocks;
 mod namespace_members;
 mod order;
 mod plan;
+mod quiet_files;
+mod reexport_paths;
 mod referents;
 mod requests;
 mod side_effects;
@@ -34,24 +40,33 @@ mod wrapped;
 mod written_descriptor;
 
 pub use bindings::{
-    AccessedModule, AnswerMember, Candidates, CopiedExports, ExportBinding, ExportLookup,
-    ExportStatement, ExportUse, Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE,
-    RequiredName, ShownNames, SiteAnswer, SpelledModule, SyntheticExport, SyntheticExportId,
+    AccessedModule, AnswerMember, AskingExport, Candidates, CopiedExports, ExportBinding,
+    ExportLookup, ExportOrigin, ExportStatement, ExportUse, Holder, ImportBinding, ModuleExport,
+    ModuleRequest, NO_STAR_PLACE, RequestForm, RequiredName, ShownNames, SiteAnswer, SpelledModule,
+    StarExport, SyntheticExport, SyntheticExportId,
 };
 pub use bun_core::strings::order_utf16 as compare_code_units;
+pub use classes_passed_to_mixins::ClassesPassedToMixins;
 pub use commonjs_exports::CommonJsExports;
-pub(crate) use commonjs_exports::find_literal_exported_under_name;
+pub(crate) use commonjs_exports::{
+    find_arguments_of_assign, find_literal_exported_under_name, find_parts_of_object,
+};
 pub use deferred_exports::DeferredExports;
 pub use failures::{FailureEffect, ModuleFailure, ModuleFailureId, ModuleFailureKind};
-pub use graph::ModuleGraph;
+pub use graph::{ModuleGraph, NamesByStar};
+pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
-pub use plan::{Member, ModuleRef, Shape, Site, View};
+pub(crate) use names_of_import_calls::{find_function_of_promise, find_method_of_promise};
+pub use plan::{KnownMarker, Member, ModuleRef, Shape, Site, View};
+pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
 pub use requests::Spelling;
-pub(crate) use spelled_files::directory_of;
+pub(crate) use requests::find_type_attribute;
+pub(crate) use spelled_files::{directory_of, find_files_that_unknown_names_may_require};
 pub(crate) use test_replacements::asks_for_original_beside_mock;
 pub use unlinked_files::UnlinkedFiles;
+pub(crate) use wrapped::parent_of_pattern;
 pub use wrapped::{InnerModule, InnerModuleKind, WrappedModules};
 pub(crate) use written_descriptor::{DescribedPart, WrittenDescriptor};
 
@@ -65,7 +80,7 @@ use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, SourceKind, Sources};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::hir::{ExprId, StmtId};
+use bun_sema::hir::{ExprId, RequireOrigin, StmtId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -86,8 +101,9 @@ use module_set::{ModuleSet, collect_modules};
 use order::{SiteKey, SitePosition, compute_order};
 use plan::{Plan, StoredSite};
 use requests::{
-    ScannedSite, Scans, find_spelling, finish_requests, finish_site_answers,
-    leave_imports_of_test_files_to_loader, request_folders_of_databases_first, scan_files,
+    ScannedSite, Scans, find_files_that_load_themselves, find_spelling, finish_requests,
+    finish_site_answers, leave_imports_of_test_files_to_loader, request_folders_of_databases_first,
+    scan_files,
 };
 use side_effects::is_declared_free_of_side_effects;
 pub(crate) use side_effects::names as names_file_with_side_effects;
@@ -95,7 +111,7 @@ use std::sync::OnceLock;
 use synthetic_exports::{ReplacedNames, number_synthetic_exports};
 use test_run_names_handed_on::NamesHandedOn;
 use unloadable::{
-    UnloadableModule, drop_errors_of_unloadable_modules, find_files_that_sites_name,
+    NamedByMocks, UnloadableModule, drop_errors_of_unloadable_modules, find_files_that_sites_name,
     find_unloadable_modules, let_late_commonjs_files_fail_at_load,
     let_unlinkable_modules_fail_at_load,
 };
@@ -133,6 +149,11 @@ impl BindInput<'_, '_> {
     pub(in crate::modules) fn is_plain_name(&self, name: Atom) -> bool {
         let atoms = &self.files.atoms;
         let is_index = atoms.bytes(name).first().is_some_and(u8::is_ascii_digit);
+        !is_index && !self.every_object_has(name)
+    }
+
+    pub(in crate::modules) fn every_object_has(&self, name: Atom) -> bool {
+        let atoms = &self.files.atoms;
         let listed = self.builtin_names.get(name);
         let is_member = listed
             .is_some_and(|name| table::own_member(BuiltinId::ObjectPrototype, name).is_some());
@@ -141,7 +162,7 @@ impl BindInput<'_, '_> {
         let is_added = added
             .binary_search_by(|&(holder, laid)| (holder, atoms.bytes(laid)).cmp(&sought))
             .is_ok();
-        !is_index && !is_member && !is_added && name != known::__proto__
+        is_member || is_added || name == known::__proto__
     }
 }
 
@@ -151,19 +172,34 @@ pub struct BoundModules {
 
 type Draft<'a> = (FileId, Vec<ModuleRequest>, Option<&'a mut FileImports>);
 
-pub struct ScannedModules {
+struct ScannedModules {
     scans: Scans,
     unloadable: Vec<UnloadableModule>,
     evicted: EvictedModules,
     modules: ModuleSet,
     run_again: Vec<ModuleRef>,
+    reloadable_es_modules: Vec<ModuleRef>,
+    is_reloadable: Vec<bool>,
+    absent_modules: Vec<ModuleRef>,
+    test_files_that_ask_loader: Vec<FileId>,
+    binds_skippable_statements: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StatementsLeft {
+    StatementCheckers,
+    All,
 }
 
 pub fn bind_modules(input: &BindInput<'_, '_>) -> BoundModules {
-    bind_scanned_modules(input, scan_modules(input))
+    let scanned = scan_modules(input, StatementsLeft::StatementCheckers);
+    bind_scanned_modules(input, scanned).unwrap_or_else(|| {
+        let scanned = scan_modules(input, StatementsLeft::All);
+        bind_scanned_modules(input, scanned).expect("no statement is bound that may be left")
+    })
 }
 
-pub fn scan_modules(input: &BindInput<'_, '_>) -> ScannedModules {
+fn scan_modules(input: &BindInput<'_, '_>, left: StatementsLeft) -> ScannedModules {
     let mut steps = StepClock::new(Stage::BindModules);
     let mut scans = scan_files(input);
     let folders_of_databases = request_folders_of_databases_first(input, &mut scans);
@@ -172,18 +208,27 @@ pub fn scan_modules(input: &BindInput<'_, '_>) -> ScannedModules {
     let unloadable = find_unloadable_modules(input, &mut scans);
     let evicted = find_evicted_modules(input, &scans);
     steps.end("bind: unloadable and evicted modules");
-    let may_load_again = |file: FileId| {
-        evicted.contains(ModuleRef::File(file))
-            && match input.sources.kind(file) {
+    let checks_statements = match left {
+        StatementsLeft::StatementCheckers if evicted.is_every_module() => {
+            test_run_evictions::find_statement_checking_files(input, &scans)
+        }
+        StatementsLeft::StatementCheckers | StatementsLeft::All => None,
+    };
+    let asks_loader = |importer: FileId, imported: FileId| {
+        let mut asks = checks_statements.iter();
+        let is_bound_at_run_time = evicted.leaves(ModuleRef::File(imported))
+            || (evicted.is_every_module() && asks.all(|asks| asks[importer.idx()]));
+        is_bound_at_run_time
+            && match input.sources.kind(imported) {
                 SourceKind::Program => {
-                    let kind = file_interop(input.files, input.sources, file).kind;
+                    let kind = file_interop(input.files, input.sources, imported).kind;
                     matches!(kind, ModuleKind::SourceText | ModuleKind::CommonJs)
                 }
                 SourceKind::Data => true,
                 _ => false,
             }
     };
-    leave_imports_of_test_files_to_loader(input, &mut scans, &may_load_again);
+    leave_imports_of_test_files_to_loader(input, &mut scans, &asks_loader);
     let ((mut run_again, texts_listed_ahead), mut modules) = run_steps_beside(
         input.beside,
         &mut steps,
@@ -203,26 +248,73 @@ pub fn scan_modules(input: &BindInput<'_, '_>) -> ScannedModules {
     run_again.extend(test_run_evictions::find_es_packages_that_mocks_name(
         input, &scans,
     ));
+    let absent_modules = test_run_evictions::find_absent_modules_named_by_mocks(input, &scans);
+    let mut test_files_that_ask_loader = Vec::new();
+    let takes_modules_out = evicted.is_any_module_taken_out()
+        || (!evicted.modules().is_empty() && !test_run_evictions::is_any_module_mocked(input));
+    if takes_modules_out {
+        test_files_that_ask_loader =
+            test_run_evictions::find_test_files_that_ask_loader(input, &scans, &mut run_again);
+    }
+    let mut is_reloadable = test_run_evictions::find_reloadable_files(
+        input,
+        &scans,
+        &absent_modules,
+        &test_files_that_ask_loader,
+    );
+    // What the loader finds by itself has the loader's module records.
+    for &(_, file) in &modules.left_to_loader {
+        is_reloadable[file.idx()] &= evicted.contains(ModuleRef::File(file));
+    }
+    modules.reloadable_commonjs_files = test_run_evictions::find_reloadable_commonjs_files(
+        input,
+        &scans,
+        &absent_modules,
+        &is_reloadable,
+    );
+    let commonjs_files = modules.reloadable_commonjs_files.iter();
+    run_again.extend(commonjs_files.map(|&file| ModuleRef::File(file)));
+    let compiled_files = input.files.compiled_files().iter();
+    let reloadable_es_modules = compiled_files.filter(|file| {
+        is_reloadable[file.idx()] && scans.of(**file).interop.kind == ModuleKind::SourceText
+    });
+    let reloadable_es_modules = reloadable_es_modules.map(|&file| ModuleRef::File(file));
+    let reloadable_es_modules = reloadable_es_modules.collect();
     ScannedModules {
         scans,
         unloadable,
         evicted,
         modules,
         run_again,
+        reloadable_es_modules,
+        is_reloadable,
+        absent_modules,
+        test_files_that_ask_loader,
+        binds_skippable_statements: checks_statements.is_some(),
     }
 }
 
-pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) -> BoundModules {
+/// `None` where statements that may be left to the loader close a cycle that the loader alone can load.
+fn bind_scanned_modules(
+    input: &BindInput<'_, '_>,
+    scanned: ScannedModules,
+) -> Option<BoundModules> {
     let ScannedModules {
         scans,
         mut unloadable,
         evicted,
         mut modules,
         run_again,
+        reloadable_es_modules,
+        is_reloadable,
+        absent_modules,
+        test_files_that_ask_loader,
+        binds_skippable_statements,
     } = scanned;
     let file_count = input.files.modules.len();
     let mut steps = StepClock::new(Stage::BindModules);
-    modules.find_inner_modules(input, &run_again);
+    let reevaluated_modules = [&run_again[..], &reloadable_es_modules[..]].concat();
+    modules.find_inner_modules(input, &reevaluated_modules);
     let modules = modules;
     steps.end("bind: collect modules: modules inside files");
     let ((order, mut sites, texts), (mocked, begun)) = run_steps_beside(
@@ -251,6 +343,9 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             (mocked, begun)
         },
     );
+    if binds_skippable_statements && order.defers_cycles_to_loader() {
+        return None;
+    }
     let commonjs_input = CommonJsInput {
         bind: input,
         scans: &scans,
@@ -263,17 +358,18 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         texts.markers_stored_from_outside().into_iter().collect();
     let names_without_code = mocked.names_without_code.clone();
     let (mut tables, imports_from_commonjs) =
-        resolve_begun_exports(input.files, &scans, &modules, begun, &texts);
+        resolve_begun_exports(input.files, &scans, &modules, begun, &texts, &mocked);
     sites.settle(input.files, &modules, &tables);
     steps.end("bind: resolve exports");
     let find_marker = |module: ModuleRef| match modules.interop(module).kind {
         _ if stored_markers.contains(&module) => None,
-        ModuleKind::SourceText => Some(true),
+        ModuleKind::SourceText => Some(KnownMarker::Present),
         ModuleKind::CommonJs => texts.marker(module),
         _ => None,
     };
+    let required_by_stars = texts.find_calls_required_by_stars();
     let is_required_by_star =
-        |file: FileId, required: ExprId| texts.is_required_by_star(file, required);
+        |file: FileId, required: ExprId| required_by_stars.binary_search(&(file, required)).is_ok();
     let is_holder_in_erased_getter =
         |file: FileId, holder: ExprId| texts.is_holder_in_erased_getter(file, holder);
     let (found_in_commonjs, mut imports) = run_steps_beside(
@@ -314,19 +410,8 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
     let mut replaced_variables: Vec<Sym> = replaced_variables.copied().collect();
     let replaced_names = imports.iter().flat_map(|file| &file.replaced_names);
     let mut replaced_names: Vec<(ModuleRef, Atom)> = replaced_names.copied().collect();
-    let mut replace = |resolution: Resolution| match resolution {
-        Resolution::Variable(variable) => replaced_variables.push(variable),
-        Resolution::Synthetic { module, name } => replaced_names.push((module, name)),
-        Resolution::RuntimeMember { module, name } => {
-            replaced_names.push((ModuleRef::Runtime(module), name));
-        }
-        Resolution::Namespace { .. }
-        | Resolution::LiveName { .. }
-        | Resolution::DynamicStar { .. }
-        | Resolution::Unloadable { .. }
-        | Resolution::NotFound
-        | Resolution::Ambiguous => {}
-    };
+    let mut replaced_resolutions: Vec<Resolution> = Vec::new();
+    let mut replace = |resolution: Resolution| replaced_resolutions.push(resolution);
     let mocked_modules = imports.iter().flat_map(|file| &file.mocked_modules);
     let mut mocked_modules: FxHashSet<ModuleRef> = mocked_modules.copied().collect();
     if !input.run.modules_replaced_in_text.is_empty() {
@@ -337,6 +422,9 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             }
         }
     }
+    // The importers of these files read them as they read a file that a mock names.
+    let commonjs_files = modules.reloadable_commonjs_files.iter();
+    mocked_modules.extend(commonjs_files.map(|&file| ModuleRef::File(file)));
     let named_by_mocks = mocked_modules.clone();
     let named_here = named_by_mocks.iter().filter_map(|&module| match module {
         ModuleRef::Runtime(module) => Some(module),
@@ -479,6 +567,46 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         let files = modules.compiled_files.iter();
         mocked_modules.extend(files.map(|&file| ModuleRef::File(file)));
     }
+    let mocked_files = mocked_modules.iter();
+    for file in mocked_files.filter_map(|&module| modules.table_file(module)) {
+        for &(_, resolved) in tables.names(file) {
+            replace(resolved.resolution);
+        }
+    }
+    let mut names_found_in_run: FxHashSet<(FileId, Atom)> = FxHashSet::default();
+    let mut searched_files: FxHashSet<FileId> = FxHashSet::default();
+    while let Some(resolution) = replaced_resolutions.pop() {
+        match resolution {
+            Resolution::Variable(variable) => replaced_variables.push(variable),
+            Resolution::Synthetic { module, name } => replaced_names.push((module, name)),
+            Resolution::RuntimeMember { module, name } => {
+                replaced_names.push((ModuleRef::Runtime(module), name));
+            }
+            Resolution::LiveName {
+                module: ModuleRef::File(file),
+                name,
+            }
+            | Resolution::DynamicStar { module: file, name } => {
+                if modules.table_file(ModuleRef::File(file)).is_none()
+                    || !names_found_in_run.insert((file, name))
+                {
+                    continue;
+                }
+                let behind = tables.names_behind(&scans, file, name).into_iter();
+                let found =
+                    behind.filter_map(|(file, name)| tables.find_statement_or_result(file, name));
+                replaced_resolutions.extend(found);
+                if tables.has_dynamic_names(ModuleRef::File(file)) && searched_files.insert(file) {
+                    mocked_modules.extend(find_modules_behind_stars(input, &scans, &modules, file));
+                }
+            }
+            Resolution::Namespace { .. }
+            | Resolution::LiveName { .. }
+            | Resolution::Unloadable { .. }
+            | Resolution::NotFound
+            | Resolution::Ambiguous => {}
+        }
+    }
     let of_library = |&module: &ModuleRef| match module {
         ModuleRef::Runtime(module) => Some(module),
         _ => None,
@@ -489,12 +617,6 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
     let answered_for = imports.iter();
     let answered_for = answered_for.flat_map(|file| &file.library_modules_answered_for);
     mocked_modules.extend(answered_for.map(|&module| ModuleRef::Runtime(module)));
-    let mocked_files = mocked_modules.iter();
-    for file in mocked_files.filter_map(|&module| modules.table_file(module)) {
-        for &(_, resolved) in tables.names(file) {
-            replace(resolved.resolution);
-        }
-    }
     let replaced = ReplacedNames {
         names: &replaced_names,
         modules: &mocked_modules,
@@ -538,6 +660,18 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             }
         }
     }
+    for file_imports in &mut imports {
+        let called = core::mem::take(&mut file_imports.copies_called_through);
+        for (holder, module, name) in called {
+            let holders = &mut file_imports.holders;
+            if !commonjs_exports.ignores_this(module, name)
+                && let Ok(at) = holders.binary_search_by_key(&holder, |it| it.symbol)
+                && let Some(copy) = &mut holders[at].copy
+            {
+                copy.is_called_through = true;
+            }
+        }
+    }
     for &(module, _) in &replaced_names {
         commonjs_exports.look_at(module);
     }
@@ -552,6 +686,10 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         &files_that_sites_name,
         &mut pending,
         &mut imports,
+        &match mocks_any_module {
+            true => NamedByMocks::AnyFile,
+            false => NamedByMocks::Files(&named_by_mocks),
+        },
         &mut unloadable,
     );
     drop_errors_of_unloadable_modules(&mut pending, &unloadable);
@@ -654,6 +792,7 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             members: finish_bindings(imports.members, &synthetic),
             accessed: imports.accessed,
             fixed_members: imports.fixed_members,
+            namespaces_spread: imports.namespaces_spread,
             named_members: finish_named_members(imports.named_members, &synthetic),
             jsx: finish_bindings(
                 (imports.jsx.into_iter())
@@ -664,8 +803,14 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             namespace_values: imports.namespace_values,
             evaluating_sites,
             unread_sites: imports.unread_sites,
+            destructured_holders: imports.destructured_holders,
+            patterns_of_import_calls: imports.patterns_of_import_calls,
+            members_of_import_calls: imports.members_of_import_calls,
+            owners_behind_import_calls: imports.owners_behind_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
+            names_of_dynamic_stars: OnceLock::new(),
+            requests_by_target: OnceLock::new(),
             answer_members: imports.answer_members,
             names_read_on_answers: imports.names_read_on_answers,
             exports,
@@ -682,6 +827,10 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
             named_by_stars: names_handed_on.files_named_by_stars(file, is_compiled),
             names_from_stars: names_handed_on.names_from_stars(file, is_compiled),
             names_of_unlisted_stars: names_handed_on.names_of_unlisted_stars(file, is_compiled),
+            name_stars: match is_reloadable[file.idx()] {
+                true => names_handed_on.name_stars(file),
+                false => Vec::new(),
+            },
             reaches_mock: reaches_mock.contains(&file),
         })
     };
@@ -698,7 +847,7 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         plan.set_replaced_variables(replaced_variables);
         let importers = modules.compiled_files.iter();
         let imported = importers.flat_map(|&file| input.files.hir(file).imported_requires.iter());
-        let made = imported.filter(|imported| imported.is_made);
+        let made = imported.filter(|imported| imported.origin == RequireOrigin::Made);
         let makers =
             made.filter_map(|it| input.files.by_path.get(input.files.atoms.bytes(it.path)));
         plan.set_makers_of_imported_requires(makers.collect());
@@ -706,7 +855,13 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         plan.set_files_with_late_stars(files_with_late_stars);
         plan.test_run = input.run.plan_of_files();
         test_run_evictions::fill_plan_of_loads(input, evicted.modules(), &mut plan);
-        test_run_evictions::fill_plan_of_reloads(input, &scans, &mut plan);
+        test_run_evictions::fill_plan_of_reloads(
+            input,
+            &scans,
+            is_reloadable.clone(),
+            &modules.reloadable_commonjs_files,
+            &mut plan,
+        );
         for &module in &mocked_modules {
             plan.set_may_be_mocked(module);
         }
@@ -715,6 +870,9 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         for module in named_in_order {
             plan.set_is_named_by_mock(module);
         }
+        plan.set_absent_modules(absent_modules);
+        plan.set_test_files_that_ask_loader(test_files_that_ask_loader);
+        plan.set_names_of_mocks(&mocked);
         if mocks_any_module {
             plan.set_every_module_may_be_mocked();
         }
@@ -742,7 +900,19 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
                 || input.files_are_named_out_of_sight
                 || modules.compiled_files.iter().any(asks_for_original))
         {
-            plan.set_originals_beside_mocks_may_run();
+            let named = match mocks_any_module {
+                true => None,
+                false => test_run_evictions::find_modules_named_by_mocks(input, &scans),
+            };
+            let is_named = |file: usize| {
+                let module = ModuleRef::File(FileId(file as u32));
+                named.as_ref().is_none_or(|it| it.contains(&module))
+            };
+            let loads_itself = find_files_that_load_themselves(input, &scans).into_iter();
+            let runs_as_original = loads_itself
+                .enumerate()
+                .map(|(file, it)| !it && is_named(file));
+            plan.set_originals_beside_mocks_may_run(runs_as_original.collect());
         }
         if input.runs_tests && (mocks_any_module || input.run.loader_functions_answer_requires) {
             plan.expose_all_runtime_modules();
@@ -791,6 +961,9 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         for module in run_again {
             let is_es_module = modules.interop(module).kind == ModuleKind::SourceText;
             plan.set_may_be_reevaluated(module, is_es_module);
+        }
+        for module in reloadable_es_modules {
+            plan.set_may_be_reevaluated(module, false);
         }
         test_run_evictions::fill_plan_of_copies(
             input, &scans, &modules, &evicted, &mocked, &mut plan,
@@ -860,11 +1033,15 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         commonjs_exports,
         plan,
         member_stores: (0..file_count).map(|_| OnceLock::new()).collect(),
+        instance_layouts: (0..file_count).map(|_| OnceLock::new()).collect(),
+        reexport_paths: Default::default(),
         data_linked_by_names_alone: Box::default(),
         forms_require_checks_first: modules.forms_require_checks_first,
+        module_forms: Box::default(),
         folders_of_databases: modules.folders_of_databases,
         star_names_left_out,
         names_laid_on_object_prototype,
+        enums_stored_into: OnceLock::new(),
     };
     let ((), graph) = run_steps_beside(
         input.beside,
@@ -873,7 +1050,7 @@ pub fn bind_scanned_modules(input: &BindInput<'_, '_>, scanned: ScannedModules) 
         move || drop((scans, tables, sites, imports)),
         || graph.finish(),
     );
-    BoundModules { graph }
+    Some(BoundModules { graph })
 }
 
 fn find_modules_behind_stars(
@@ -954,7 +1131,8 @@ fn find_statements_of_inner_modules(modules: &ModuleSet) -> Vec<(FileId, StmtId)
     let mut statements = Vec::new();
     for &file in &modules.compiled_files {
         let inner_modules = modules.wrapped.of_file(file).iter();
-        statements.extend(inner_modules.map(|inner| (file, inner.statement)));
+        let statements_of_file = inner_modules.filter_map(|inner| inner.statement.some());
+        statements.extend(statements_of_file.map(|statement| (file, statement)));
     }
     statements.shared_sort_unstable();
     statements.dedup();

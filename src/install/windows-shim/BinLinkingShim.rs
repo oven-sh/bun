@@ -10,15 +10,15 @@
 //! [WSTR:program][u16:0][WSTR:args][u32:bin_path_byte_len][u32:arg_byte_len]
 //! - args always ends with a trailing space
 //!
-//! See `bun_shim_impl.rs` for more details on how this file is consumed.
+//! See `command_line.rs` and `bun_shim_impl.rs` for more details on how this file is consumed.
 //!
 //! ## `shim_standalone` feature
 //!
 //! This file is compiled by *two* crates: `bun_install` (the encoder/host —
-//! feature unset) and `bun_shim_impl` (the standalone PE — feature set). The
+//! feature unset) and `bun_shim_impl` (feature set, but for `tests.rs`). The
 //! standalone bin only needs `Flags`/`VersionFlag` for decoding, and must NOT
 //! see `EMBEDDED_EXECUTABLE_DATA` (it would `include_bytes!` its own output).
-//! Everything host-side is gated `#[cfg(not(feature = "shim_standalone"))]`.
+//! Everything host-side is gated `#[cfg(all(windows, not(feature = "shim_standalone")))]`.
 
 /// Random numbers are chosen for validation purposes
 /// These arbitrary numbers will probably not show up in the other fields.
@@ -36,13 +36,17 @@ impl VersionFlag {
     /// `2739 << 4` == `5478 << 3`: see the assertions below `Flags`.
     const V5: VersionFlag = VersionFlag(2739);
 
-    /// Maximum 12-bit value.
-    const MAX: VersionFlag = VersionFlag((1u16 << 12) - 1);
-
     #[inline]
     pub(crate) const fn bits(self) -> u16 {
         self.0
     }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum BinPathKind {
+    /// To the parent of the shim's directory, with no leading slash.
+    Relative,
+    Absolute,
 }
 
 // Packed u16 bitfield (four bools + a 12-bit version tag): `#[repr(transparent)]`
@@ -52,21 +56,14 @@ impl VersionFlag {
 pub struct Flags(u16);
 
 impl Flags {
+    /// For a target without a shebang.
     #[inline]
-    pub(crate) const fn new(
-        is_node_or_bun: bool,
-        is_node: bool,
-        has_shebang: bool,
-        is_absolute_target: bool,
-        version_tag: VersionFlag,
-    ) -> Flags {
-        Flags(
-            (is_node_or_bun as u16)
-                | ((is_node as u16) << 1)
-                | ((has_shebang as u16) << 2)
-                | ((is_absolute_target as u16) << 3)
-                | (version_tag.0 << 4),
-        )
+    const fn new(bin_path: BinPathKind, version_tag: VersionFlag) -> Flags {
+        let bin_path = match bin_path {
+            BinPathKind::Relative => 0,
+            BinPathKind::Absolute => 0b1000,
+        };
+        Flags(bin_path | (version_tag.0 << 4))
     }
 
     #[inline]
@@ -109,16 +106,14 @@ impl Flags {
     }
 
     pub(crate) fn is_valid(self) -> bool {
-        let mask: u16 = Flags::new(false, false, false, false, VersionFlag::MAX).bits();
-        let compare_to: u16 = Flags::new(false, false, false, false, VersionFlag::CURRENT).bits();
-        (self.0 & mask) == compare_to
+        self.version_tag() == VersionFlag::CURRENT
     }
 }
 
 // Older launchers check `bits >> 3 == 5478`, so they accept a relative shim but not an absolute
 // one.
-const _: () = assert!(Flags::new(false, false, false, false, VersionFlag::V5).bits() == 5478 << 3);
-const _: () = assert!(Flags::new(false, false, false, true, VersionFlag::V5).bits() >> 3 != 5478);
+const _: () = assert!(Flags::new(BinPathKind::Relative, VersionFlag::V5).bits() == 5478 << 3);
+const _: () = assert!(Flags::new(BinPathKind::Absolute, VersionFlag::V5).bits() >> 3 != 5478);
 
 // ──────────────────────────────────────────────────────────────────────────
 // Host-side encoding / embedding. None of this is compiled into the
@@ -127,12 +122,12 @@ const _: () = assert!(Flags::new(false, false, false, true, VersionFlag::V5).bit
 // shim crate `include_bytes!` its own output. Gate via inner module +
 // `pub use` so one `#[cfg]` covers the lot and visibility is preserved.
 // ──────────────────────────────────────────────────────────────────────────
-#[cfg(not(feature = "shim_standalone"))]
+#[cfg(all(windows, not(feature = "shim_standalone")))]
 pub use host::*;
 
-#[cfg(not(feature = "shim_standalone"))]
+#[cfg(all(windows, not(feature = "shim_standalone")))]
 mod host {
-    use super::{Flags, VersionFlag};
+    use super::{BinPathKind, Flags, VersionFlag};
 
     use core::mem::size_of;
 
@@ -233,20 +228,8 @@ mod host {
             }
         }
 
-        /// Returns the file extension (including the dot) of a UTF-16 path.
-        pub(crate) fn extension_w(path: &[u16]) -> &[u16] {
-            let filename = strings::basename_windows(path);
-            let Some(index) = filename.iter().rposition(|&c| c == b'.' as u16) else {
-                return &path[path.len()..];
-            };
-            if index == 0 {
-                return &path[path.len()..];
-            }
-            &filename[index..]
-        }
-
         pub(crate) fn parse_from_bin_path(bin_path: &[u16]) -> Option<Shebang<'static>> {
-            if let Some(i) = bun_extensions_get(Self::extension_w(bin_path)) {
+            if let Some(i) = bun_extensions_get(bun_paths::extension(bin_path)) {
                 return Some(match i {
                     // Const-evaluated; the
                     // values below are the simdutf utf16 lengths of pure-ASCII literals
@@ -283,22 +266,22 @@ mod host {
         pub(crate) fn parse(
             contents_maybe_overflow: &'a [u8],
             bin_path: &[u16],
-        ) -> Result<Option<Shebang<'a>>, bun_core::Error> {
+        ) -> Option<Shebang<'a>> {
             let contents = &contents_maybe_overflow[0..contents_maybe_overflow
                 .len()
                 .min(Self::MAX_SHEBANG_INPUT_LENGTH)];
 
             if contents.len() < 3 {
-                return Ok(Self::parse_from_bin_path(bin_path));
+                return Self::parse_from_bin_path(bin_path);
             }
 
             if contents[0] != b'#' || contents[1] != b'!' {
-                return Ok(Self::parse_from_bin_path(bin_path));
+                return Self::parse_from_bin_path(bin_path);
             }
 
             let line: &[u8] = 'line: {
                 let Some(mut line_i) = strings::index_of_char_usize(contents, b'\n') else {
-                    return Ok(Self::parse_from_bin_path(bin_path));
+                    return Self::parse_from_bin_path(bin_path);
                 };
                 debug_assert!(line_i >= 1);
                 if contents[line_i - 1] == b'\r' {
@@ -320,7 +303,7 @@ mod host {
             }
             let first = &line[first_start..idx];
             if first.is_empty() {
-                return Ok(Self::parse_from_bin_path(bin_path));
+                return Self::parse_from_bin_path(bin_path);
             }
 
             if eql_comptime(first, b"/usr/bin/env") || eql_comptime(first, b"/bin/env") {
@@ -343,14 +326,14 @@ mod host {
                 }
                 let program = &line[prog_start..idx];
                 if program.is_empty() {
-                    return Ok(Self::parse_from_bin_path(bin_path));
+                    return Self::parse_from_bin_path(bin_path);
                 }
                 let is_node_or_bun =
                     eql_comptime(program, b"bun") || eql_comptime(program, b"node");
-                return Ok(Some(Shebang::init(rest, is_node_or_bun)));
+                return Some(Shebang::init(rest, is_node_or_bun));
             }
 
-            Ok(Some(Shebang::init(line, false)))
+            Some(Shebang::init(line, false))
         }
 
         pub(crate) fn encoded_length(&self) -> usize {
@@ -358,10 +341,15 @@ mod host {
         }
     }
 
+    impl Flags {
+        fn set_shebang(&mut self, shebang: &Shebang<'_>) {
+            self.0 |= 0b100 | u16::from(shebang.is_node_or_bun);
+        }
+    }
+
     pub(crate) struct BinLinkingShim<'a> {
-        /// Relative to the parent of the shim's directory (no leading slash), or absolute.
         pub(crate) bin_path: &'a [u16],
-        pub(crate) is_absolute_target: bool,
+        pub(crate) bin_path_kind: BinPathKind,
         /// Information found within the target file's shebang
         pub(crate) shebang: Option<Shebang<'a>>,
     }
@@ -395,20 +383,10 @@ mod host {
             wbuf[1] = 0;
             wbuf = &mut wbuf[2..];
 
-            let is_node_or_bun = if let Some(s) = &self.shebang {
-                s.is_node_or_bun
-            } else {
-                false
-            };
-            let mut flags = Flags::new(
-                is_node_or_bun,
-                /* is_node */ false,
-                /* has_shebang */ self.shebang.is_some(),
-                self.is_absolute_target,
-                VersionFlag::CURRENT,
-            );
+            let mut flags = Flags::new(self.bin_path_kind, VersionFlag::CURRENT);
 
             if let Some(s) = &self.shebang {
+                flags.set_shebang(s);
                 let is_node = strings::has_prefix(s.launcher, b"node")
                     && (s.launcher.len() == 4 || s.launcher[4] == b' ');
                 flags.set_is_node(is_node);

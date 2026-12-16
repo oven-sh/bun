@@ -10,18 +10,38 @@ use bun_js_printer::{self as js_printer, PrintResult, PrintResultSuccess};
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::generic_path_with_pretty_initialized;
 use crate::linker_context_mod::{StmtList, StmtListWhich};
-use crate::options::Format as OutputFormat;
+use crate::options::{Format as OutputFormat, Loader};
 use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
-use bun_ast::{B, Binding, E, Expr, G, Ref, S, Stmt};
-use bun_js_parser::lexer as js_lexer;
+use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
 
+/// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
+fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
+    let script = c.wrapped_script(script)? as usize;
+    let loc = Loc::EMPTY;
+    let call = E::Call {
+        target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[script], loc),
+        ..Default::default()
+    };
+    let mut value = Expr::init(call, loc);
+    if c.graph.meta.items_flags()[script].is_async_or_has_async_dependency {
+        value = Expr::init(E::Await { value }, loc);
+    }
+    Some(Stmt::alloc(
+        S::SExpr {
+            value,
+            ..Default::default()
+        },
+        loc,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn generate_code_for_file_in_chunk_js(
+pub(crate) fn generate_code_for_file_in_chunk_js(
     c: &LinkerContext,
     writer: &mut js_printer::BufferWriter,
     r: renamer::Renamer,
@@ -67,13 +87,14 @@ pub fn generate_code_for_file_in_chunk_js(
 
             let hmr_api_ref = ast.wrapper_ref;
 
+            // The prologue of the module is the prologue of its closure.
+            for directive in ast.directives.slice() {
+                stmts.inside_wrapper_prefix.append_directive(*directive);
+            }
+
             for part in parts {
                 let part_stmts: &[Stmt] = part.stmts.slice();
-                if let Err(err) =
-                    convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast)
-                {
-                    return PrintResult::Err(err.into());
-                }
+                convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast);
             }
 
             let main_stmts_len =
@@ -132,17 +153,7 @@ pub fn generate_code_for_file_in_chunk_js(
                 });
             }
 
-            // `G::Arg` is not `Copy`; duplicate the args element-wise.
-            let dup_args: &mut [G::Arg] = {
-                let mut v = bun_alloc::ArenaVec::with_capacity_in(
-                    clousure_args.const_slice().len(),
-                    temp_arena,
-                );
-                for a in clousure_args.slice().iter_mut() {
-                    v.push(core::mem::take(a));
-                }
-                v.into_bump_slice_mut()
-            };
+            let dup_args = temp_arena.alloc_slice_copy(clousure_args.const_slice());
 
             stmts.all_stmts.push(Stmt::allocate_expr(
                 temp_arena,
@@ -186,7 +197,6 @@ pub fn generate_code_for_file_in_chunk_js(
                 source_storage = bun_ast::Source {
                     path: new_path,
                     contents: std::borrow::Cow::Borrowed(&source_ref.contents),
-                    contents_is_recycled: source_ref.contents_is_recycled,
                     identifier_name: std::borrow::Cow::Borrowed(&source_ref.identifier_name),
                     index: source_ref.index,
                 };
@@ -233,29 +243,27 @@ pub fn generate_code_for_file_in_chunk_js(
 
     let output_format = c.options.output_format;
 
-    // The top-level directive must come first (the non-wrapped case is handled
-    // by the chunk generation code, although only for the entry point)
+    // The top-level directives must come first (the non-wrapped case is handled
+    // by the chunk generation code, although only for the entry point of this
+    // chunk). An ES module without a wrapper symbol prints no closure to hold them.
     if flags.wrap != WrapKind::None
-        && ast
-            .flags
-            .contains(AstFlags::HAS_EXPLICIT_USE_STRICT_DIRECTIVE)
-        && !chunk.is_entry_point()
-        && !output_format.is_always_strict_mode()
+        && !chunk.is_entry_point_file(source_index as u32)
+        && !ast.wrapper_ref.is_empty()
     {
-        stmts
-            .inside_wrapper_prefix
-            .append_non_dependency(Stmt::alloc(
-                S::Directive {
-                    value: bun_ast::StoreStr::new(b"use strict"),
-                },
-                bun_ast::Loc::EMPTY,
-            ))
-            .expect("unreachable");
+        for directive in ast.directives.slice() {
+            // Every ES module is already in strict mode
+            if output_format.is_always_strict_mode()
+                && matches!(directive.data, StmtData::SDirective(d) if d.value.slice() == b"use strict")
+            {
+                continue;
+            }
+            stmts.inside_wrapper_prefix.append_directive(*directive);
+        }
     }
 
     let parts_live = &c.graph.parts_live[source_index];
+    let is_page = c.parse_graph().input_files.items_loader()[source_index] == Loader::Html;
 
-    // TODO: handle directive
     if namespace_export_part_index >= part_range.part_index_begin
         && namespace_export_part_index < part_range.part_index_end
         && parts_live.is_set(namespace_export_part_index as usize)
@@ -270,7 +278,7 @@ pub fn generate_code_for_file_in_chunk_js(
         {
             ns_part_stmts = rest;
         }
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -279,9 +287,7 @@ pub fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
 
         match flags.wrap {
             WrapKind::Esm => {
@@ -295,8 +301,7 @@ pub fn generate_code_for_file_in_chunk_js(
                 let suffix = core::mem::take(&mut stmts.inside_wrapper_suffix);
                 stmts
                     .inside_wrapper_prefix
-                    .append_non_dependency_slice(suffix.as_slice())
-                    .expect("unreachable");
+                    .append_non_dependency_slice(suffix.as_slice());
                 stmts.inside_wrapper_suffix = suffix;
             }
         }
@@ -321,6 +326,16 @@ pub fn generate_code_for_file_in_chunk_js(
             // Skip the wrapper part because we already handled it above
             needs_wrapper = true;
             continue;
+        }
+
+        if is_page {
+            for &record_index in part.import_record_indices.slice() {
+                if let Some(call) =
+                    call_of_wrapped_script(c, &ast.import_records[record_index as usize])
+                {
+                    stmts.inside_wrapper_prefix.append_non_dependency(call);
+                }
+            }
         }
 
         let mut single_stmts_list: [Stmt; 1] = [Stmt::empty()];
@@ -371,45 +386,20 @@ pub fn generate_code_for_file_in_chunk_js(
 
             // Be careful: the top-level value in a JSON file is not necessarily an object
             if let ExprData::EObject(e_object) = default_expr.data {
-                // `G::Property` is not `Clone` (it embeds a `Vec`), so
-                // copy the properties bitwise. JSON object properties carry no
-                // owned heap data (`ts_decorators` is always empty, `class_static_block`
-                // is `None`), so the duplicated bits do not alias any allocation.
-                let src_len = e_object.properties.len();
-                let mut new_properties = Vec::<G::Property>::init_capacity(src_len);
-                // SAFETY: `new_properties` has capacity `src_len`; source slice is live
-                // arena memory of length `src_len`; see note above re: no owned heap data.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        e_object.properties.as_ptr(),
-                        new_properties.as_mut_ptr(),
-                        src_len,
-                    );
-                    new_properties.set_len((src_len as u32) as usize);
-                }
+                let mut new_properties = G::PropertyList::from_arena_slice(&e_object.properties);
 
                 let resolved_exports = &c.graph.meta.items_resolved_exports()[source_index];
 
                 // If any top-level properties ended up being imported directly, change
                 // the property to just reference the corresponding variable instead
                 for prop in new_properties.slice_mut() {
-                    if prop.key.is_none()
-                        || !matches!(
-                            prop.key.as_ref().expect("infallible: prop has key").data,
-                            ExprData::EString(_)
-                        )
-                        || prop.value.is_none()
-                    {
-                        continue;
-                    }
-                    let name: &[u8] = match &prop.key.as_ref().unwrap().data {
-                        ExprData::EString(s) => {
-                            bun_core::handle_oom(s.flattened(temp_arena).string(temp_arena))
+                    let name: &[u8] = match prop.key.as_ref().map(|key| &key.data) {
+                        Some(ExprData::EString(s)) if prop.value.is_some() => {
+                            s.flattened(temp_arena).string(temp_arena)
                         }
-                        _ => unreachable!(),
+                        _ => continue,
                     };
-                    if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
-                    {
+                    if name == b"default" || name == b"__esModule" {
                         continue;
                     }
 
@@ -420,30 +410,9 @@ pub fn generate_code_for_file_in_chunk_js(
                             .top_level_symbol_to_parts(source_index as u32, export_ref)[0]
                             as usize;
                         if parts_live.is_set(part_idx) {
-                            // PTR_AUDIT(#1): `*prop` is a bitwise copy of
-                            // `e_object.properties[i]` (see `copy_nonoverlapping`
-                            // above). A plain `*prop = …` would run `Drop` on the
-                            // aliased old value — specifically `prop.ts_decorators:
-                            // Vec<Expr>`, which (if non-empty) would free the
-                            // *original AST's* allocation. The "JSON ⇒ ts_decorators
-                            // empty" invariant makes that drop a no-op today, but
-                            // `ptr::write` enforces it structurally.
-                            let key = prop.key;
                             let value_loc =
                                 prop.value.as_ref().expect("infallible: prop has value").loc;
-                            // SAFETY: `prop` is a valid `&mut G::Property` slot;
-                            // the overwritten old value aliases AST-owned data and
-                            // MUST NOT be dropped (PTR_AUDIT.md class #1).
-                            unsafe {
-                                core::ptr::write(
-                                    prop,
-                                    G::Property {
-                                        key,
-                                        value: Some(Expr::init_identifier(export_ref, value_loc)),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
+                            prop.value = Some(Expr::init_identifier(export_ref, value_loc));
                         }
                     }
                 }
@@ -451,7 +420,7 @@ pub fn generate_code_for_file_in_chunk_js(
                 default_expr = Expr::allocate(
                     temp_arena,
                     E::Object {
-                        properties: Vec::move_from_list(new_properties),
+                        properties: new_properties,
                         ..Default::default()
                     },
                     default_expr.loc,
@@ -469,7 +438,7 @@ pub fn generate_code_for_file_in_chunk_js(
             part_stmts = &single_stmts_list[..];
         }
 
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -478,9 +447,7 @@ pub fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
     }
 
     // Hoist all import statements before any normal statements. ES6 imports
@@ -554,35 +521,35 @@ pub fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
-                // TODO: variants of the runtime functions
-                let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
                 // wrapper's own `arguments` object (Node and esbuild both allow it).
-                let cjs_args = Vec::<Expr>::from_slice(&[Expr::init(
-                    E::Function {
-                        func: G::Fn {
-                            args: bun_ast::StoreSlice::new(args.into_bump_slice()),
-                            body: G::FnBody {
-                                stmts: body_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
-                            ..Default::default()
-                        },
+                let func = G::Fn {
+                    args: bun_ast::StoreSlice::new(args.into_bump_slice()),
+                    body: G::FnBody {
+                        stmts: bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice()),
+                        loc: bun_ast::Loc::EMPTY,
                     },
-                    bun_ast::Loc::EMPTY,
-                )]);
+                    ..Default::default()
+                };
+                let cjs_args = bun_ast::ExprNodeList::from_slice(&[if c.options.profiler_names {
+                    // "__commonJS({ 'file.js'(exports, module) { ... } })"
+                    method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                } else {
+                    // "__commonJS(function (exports, module) { ... })"
+                    Expr::init(E::Function { func }, bun_ast::Loc::EMPTY)
+                }]);
 
                 let commonjs_wrapper_definition = Expr::init(
                     E::Call {
                         target: Expr::init(
                             E::Identifier {
-                                ref_: c.cjs_runtime_ref,
+                                ref_: c.cjs_runtime_ref_for(source_index),
                                 ..Default::default()
                             },
                             bun_ast::Loc::EMPTY,
                         ),
-                        args: Vec::move_from_list(cjs_args),
+                        args: cjs_args,
                         ..Default::default()
                     },
                     bun_ast::Loc::EMPTY,
@@ -623,7 +590,7 @@ pub fn generate_code_for_file_in_chunk_js(
                 struct ExportHoist<'a> {
                     decls: Vec<G::Decl>,
                     arena: &'a Bump,
-                    symbols: &'a bun_ast::symbol::Map,
+                    symbols: &'a bun_ast::symbol::Map<'a>,
                 }
 
                 impl ExportHoist<'_> {
@@ -707,8 +674,11 @@ pub fn generate_code_for_file_in_chunk_js(
                                 for decl in local.decls.slice() {
                                     if let Some(initializer) = decl.value {
                                         // Keep in sync with `needs_wrapper_ref` in the parser.
+                                        // Code in front of a "var" can read, assign or declare it.
                                         if initializer.can_be_moved()
-                                            && matches!(decl.binding.data, B::B::BIdentifier(_))
+                                            && let B::B::BIdentifier(id) = decl.binding.data
+                                            && ((end == 0 && value.is_empty())
+                                                || !c.graph.symbol(id.r#ref).is_hoisted())
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {
@@ -790,7 +760,7 @@ pub fn generate_code_for_file_in_chunk_js(
                         StmtListWhich::OutsideWrapperPrefix,
                         Stmt::alloc(
                             S::Local {
-                                decls: G::DeclList::move_from_list(core::mem::take(
+                                decls: bun_alloc::AstAlloc::vec_from_iter(core::mem::take(
                                     &mut hoist.decls,
                                 )),
                                 ..Default::default()
@@ -807,24 +777,38 @@ pub fn generate_code_for_file_in_chunk_js(
                     // is sometimes not generated.
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
-                    // "__esm(() => { ... })"
-                    let esm_args = Vec::<Expr>::from_slice(&[Expr::init(
-                        E::Arrow {
-                            is_async,
-                            body: G::FnBody {
-                                stmts: inner_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
+                    let body = G::FnBody {
+                        stmts: inner_stmts,
+                        loc: bun_ast::Loc::EMPTY,
+                    };
+                    let closure = if c.options.profiler_names {
+                        // "__esm({ 'file.js'() { ... } })"
+                        let mut func = G::Fn {
+                            body,
                             ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    )]);
+                        };
+                        if is_async {
+                            func.flags.insert(G::FnFlags::IsAsync);
+                        }
+                        method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                    } else {
+                        // "__esm(() => { ... })"
+                        Expr::init(
+                            E::Arrow {
+                                is_async,
+                                body,
+                                ..Default::default()
+                            },
+                            bun_ast::Loc::EMPTY,
+                        )
+                    };
+                    let esm_args = bun_ast::ExprNodeList::from_slice(&[closure]);
 
                     // "var init_foo = __esm(...);"
                     let value = Expr::init(
                         E::Call {
                             target: Expr::init_identifier(c.esm_runtime_ref, bun_ast::Loc::EMPTY),
-                            args: Vec::move_from_list(esm_args),
+                            args: esm_args,
                             ..Default::default()
                         },
                         bun_ast::Loc::EMPTY,
@@ -915,10 +899,7 @@ pub fn generate_code_for_file_in_chunk_js(
     let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
 
     if out_stmts.is_empty() {
-        return PrintResult::Result(PrintResultSuccess {
-            code: Box::new([]),
-            source_map: None,
-        });
+        return PrintResult::Result(PrintResultSuccess::default());
     }
 
     c.print_code_for_file_in_chunk_js(
@@ -934,6 +915,26 @@ pub fn generate_code_for_file_in_chunk_js(
         part_range.source_index,
         source_ref,
         module_info,
+    )
+}
+
+/// "{ 'file.js'() { ... } }"
+fn method_named_after_file(path: &[u8], func: &G::Fn) -> Expr {
+    let loc = bun_ast::Loc::EMPTY;
+    let method = G::Property {
+        key: Some(Expr::init(E::String::init(path), loc)),
+        value: Some(Expr::init(E::Function { func: *func }, loc)),
+        flags: bun_ast::Flags::Property::IsMethod.into(),
+        ..Default::default()
+    };
+    Expr::init(
+        E::Object {
+            properties: bun_alloc::AstAlloc::vec_from_iter([method]),
+            // Saves a level of indentation on each line of the file
+            is_single_line: true,
+            ..Default::default()
+        },
+        loc,
     )
 }
 
@@ -963,7 +964,7 @@ fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {
                         did_merge_with_previous_local = true;
 
                         let mut clone =
-                            Vec::<G::Decl>::init_capacity(before.decls.len() + after.decls.len());
+                            G::DeclList::init_capacity(before.decls.len() + after.decls.len());
                         clone.append_slice_assume_capacity(before.decls.slice());
                         clone.append_slice_assume_capacity(after.decls.slice());
                         // we must clone instead of overwrite in-place incase the same S.Local is used across threads
@@ -972,7 +973,7 @@ fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {
                         stmts[end - 1] = Stmt::allocate(
                             _arena,
                             S::Local {
-                                decls: Vec::move_from_list(clone),
+                                decls: clone,
                                 is_export: before.is_export,
                                 origin: before.origin,
                                 kind: before.kind,

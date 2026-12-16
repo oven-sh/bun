@@ -1,3 +1,4 @@
+use super::resolve::{LanguageMembers, SourceDialect};
 use super::table::{
     self, BuiltinFlags, BuiltinId, BuiltinKind, BuiltinName, Origin, Platforms, Prototype,
     RuntimeFunction, RuntimeFunctionRole, RuntimeModule,
@@ -6,6 +7,7 @@ use crate::ir::WellKnownSymbol;
 use bun_collections::DynamicBitSet;
 use bun_core::UnwrapOrOom as _;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -17,6 +19,7 @@ pub struct RuntimeUses {
     pub modules_read_whole: Box<[RuntimeModule]>,
     pub exports_read: Box<[(RuntimeModule, &'static str)]>,
     pub functions: Box<[RuntimeFunction]>,
+    pub receivers: Box<[BuiltinId]>,
     pub lets_in_what_nobody_names: bool,
     pub asks: AsksOfText,
 }
@@ -24,9 +27,13 @@ pub struct RuntimeUses {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct AsksOfText {
     pub members_read: Vec<BuiltinName>,
+    pub members_named: Vec<BuiltinId>,
+    pub escaped_objects: Vec<BuiltinId>,
     pub reads_by_unknown_key: bool,
     pub syntax: SyntaxWithHelpers,
     pub may_hand_values_to_natives: bool,
+    pub roads_to_namespaces: RoadsToNamespaces,
+    pub namespace_names_read: Vec<BuiltinName>,
 }
 
 impl AsksOfText {
@@ -39,10 +46,51 @@ impl AsksOfText {
 
     pub fn add(&mut self, other: &AsksOfText) {
         self.members_read.extend_from_slice(&other.members_read);
+        self.members_named.extend_from_slice(&other.members_named);
+        self.escaped_objects
+            .extend_from_slice(&other.escaped_objects);
         self.reads_by_unknown_key |= other.reads_by_unknown_key;
         self.syntax |= other.syntax;
         self.may_hand_values_to_natives |= other.may_hand_values_to_natives;
+        self.roads_to_namespaces |= other.roads_to_namespaces;
+        self.namespace_names_read
+            .extend_from_slice(&other.namespace_names_read);
     }
+
+    fn names_read_off_escaped_objects(&self) -> Vec<BuiltinName> {
+        let mut escaped = self.escaped_objects.clone();
+        escaped.sort_numbers();
+        escaped.dedup();
+        let is_escaped =
+            |object: BuiltinId| escaped.binary_search(&table::canonical_id(object)).is_ok();
+        let members = self.members_named.iter().copied();
+        members
+            .filter(|&member| holders_of(member).any(is_escaped))
+            .map(|member| table::entry(member).name)
+            .collect()
+    }
+}
+
+fn holders_of(member: BuiltinId) -> impl Iterator<Item = BuiltinId> {
+    std::iter::successors(table::entry(member).holder, |&object| {
+        table::entry(object).holder
+    })
+}
+
+pub(super) fn holds_name_of_member_with_code(object: BuiltinId) -> bool {
+    static HOLDERS: OnceLock<Box<[bool]>> = OnceLock::new();
+    let holders = HOLDERS.get_or_init(|| {
+        let mut holders = vec![false; BuiltinId::COUNT as usize];
+        for member in BuiltinId::ALL {
+            if is_name_of_language_member_with_code(table::entry(member).name) {
+                for object in holders_of(member) {
+                    holders[table::canonical_id(object).to_wire() as usize] = true;
+                }
+            }
+        }
+        holders.into_boxed_slice()
+    });
+    holders[table::canonical_id(object).to_wire() as usize]
 }
 
 struct Collected {
@@ -139,6 +187,13 @@ const WRITTEN_IN_PLACE_OF: &[(BuiltinId, &[BuiltinId])] = &[
         BuiltinId::NodeModuleCreateRequire,
         &[BuiltinId::PrivateGlobalsCreateCommonJSModule],
     ),
+    (
+        BuiltinId::StringPrototypeMatchAll,
+        &[
+            BuiltinId::CompilerHelpersWayToStepMatches,
+            BuiltinId::CompilerHelpersStepMatchesInWay,
+        ],
+    ),
 ];
 
 const DECORATOR_HELPERS: &[BuiltinId] = &[
@@ -157,6 +212,7 @@ const DECORATOR_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersDecorateParameter,
     BuiltinId::CompilerHelpersDecorateProperty,
     BuiltinId::CompilerHelpersDefineMetadata,
+    BuiltinId::CompilerHelpersKeepInitializerLists,
     BuiltinId::CompilerHelpersRunInitializers,
     BuiltinId::CompilerHelpersRunValueInitializers,
     BuiltinId::CompilerHelpersSetDecoratorMetadata,
@@ -166,12 +222,14 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersOpenIterator,
     BuiltinId::CompilerHelpersOpenWrappedIterator,
     BuiltinId::CompilerHelpersStepIterator,
+    BuiltinId::CompilerHelpersStepIteratorForPattern,
     BuiltinId::CompilerHelpersWayToStepIterator,
     BuiltinId::CompilerHelpersStepIteratorInWay,
     BuiltinId::CompilerHelpersCloseIterator,
     BuiltinId::CompilerHelpersCloseIteratorAfterThrow,
     BuiltinId::CompilerHelpersAppendGenerator,
     BuiltinId::CompilerHelpersAppendIterable,
+    BuiltinId::CompilerHelpersSplitIterable,
     BuiltinId::CompilerHelpersTakeFromIterable,
     BuiltinId::CompilerHelpersNextOfStepsOverText,
 ];
@@ -212,6 +270,21 @@ bitflags::bitflags! {
         const IMPORT_CALL = 1 << 5;
         const ASYNC_DISPOSAL = 1 << 6;
     }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+    pub struct RoadsToNamespaces: u8 {
+        const HANDS_ON_BUILTIN = 1 << 0;
+        const CLIMBS_PROTOTYPES = 1 << 1;
+    }
+}
+
+const HAND_OUT_PROTOTYPES: [BuiltinId; 2] = [
+    BuiltinId::ObjectGetPrototypeOf,
+    BuiltinId::ObjectPrototype__proto__,
+];
+
+pub fn is_name_of_prototype_property(name: BuiltinName) -> bool {
+    (HAND_OUT_PROTOTYPES.iter()).any(|&id| table::entry(id).name == name)
 }
 
 fn reads_member_under_key_it_is_handed(id: BuiltinId) -> bool {
@@ -326,7 +399,7 @@ fn holders_that_come_with_first_promise() -> &'static [BuiltinId] {
                     .copied(),
             )
             .collect();
-        holders.sort_unstable();
+        holders.sort_numbers();
         holders.dedup();
         holders.into_boxed_slice()
     })
@@ -356,7 +429,7 @@ fn language_members_with_code() -> &'static [(BuiltinName, BuiltinId)] {
         let members = entries.filter(|&&id| is_found_by_name_alone(id));
         let mut members: Vec<(BuiltinName, BuiltinId)> =
             members.map(|&id| (table::entry(id).name, id)).collect();
-        members.sort_unstable();
+        members.sort_numbers();
         members.into_boxed_slice()
     })
 }
@@ -405,6 +478,29 @@ pub fn is_name_under_which_evaluator_hangs(name: BuiltinName) -> bool {
     names[name.0 as usize]
 }
 
+fn namespace_members_with_code() -> impl Iterator<Item = BuiltinId> {
+    let is_member_of_namespace = |id: &BuiltinId| {
+        let holder = table::entry(*id).holder.map(table::canonical_id);
+        holder.is_some_and(|holder| {
+            is_of_language(holder) && table::entry(holder).kind == BuiltinKind::Namespace
+        })
+    };
+    let entries = language_entries_with_code().iter().copied();
+    entries.filter(is_member_of_namespace)
+}
+
+pub fn is_name_of_namespace_member_with_code(name: BuiltinName) -> bool {
+    static NAMES: OnceLock<Box<[bool]>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut names = vec![false; BuiltinName::COUNT as usize];
+        for id in namespace_members_with_code() {
+            names[table::entry(id).name.0 as usize] = true;
+        }
+        names.into_boxed_slice()
+    });
+    names[name.0 as usize]
+}
+
 pub fn is_name_of_language_member_with_code(name: BuiltinName) -> bool {
     static NAMES: OnceLock<Box<[bool]>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
@@ -412,6 +508,7 @@ pub fn is_name_of_language_member_with_code(name: BuiltinName) -> bool {
         for &(name, _) in language_members_with_code() {
             names[name.0 as usize] = true;
         }
+        names[table::entry(BuiltinId::StringPrototypeMatchAll).name.0 as usize] = true;
         names.into_boxed_slice()
     });
     names[name.0 as usize]
@@ -456,6 +553,7 @@ impl Collected {
             modules_read_whole: list_modules(&self.modules_read_whole),
             exports_read: self.exports_read.clone().into(),
             functions: functions.collect(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -512,6 +610,9 @@ impl Collector {
         if names_of_what_promises_can_do()[name.0 as usize] {
             (self.work_stack).extend_from_slice(holders_that_come_with_first_promise());
         }
+        if name == table::entry(BuiltinId::StringPrototypeMatchAll).name {
+            self.add_what_is_written_in_place_of(BuiltinId::StringPrototypeMatchAll);
+        }
         let members = language_members_with_code();
         let first = members.partition_point(|member| member.0 < name);
         let named = members[first..].iter();
@@ -519,6 +620,23 @@ impl Collector {
             self.add_entry(id);
             for object in objects_of_class_of(id) {
                 self.add_functions(table::entry(object).calls());
+            }
+        }
+    }
+
+    fn add_members_of_namespaces(&mut self) {
+        for id in namespace_members_with_code() {
+            self.add_entry_called_without_other_code(id);
+        }
+    }
+
+    fn add_members_of_named_namespaces(&mut self, names: &[BuiltinName]) {
+        for id in namespace_members_with_code() {
+            if names.contains(&table::entry(id).name) {
+                self.add_entry_called_without_other_code(id);
+                if reads_member_under_key_it_is_handed(id) {
+                    self.add_language();
+                }
             }
         }
     }
@@ -748,25 +866,45 @@ pub struct Mentions<'a> {
     pub exposed: &'a [BuiltinId],
     pub linked_functions: &'a [RuntimeFunction],
     pub members_read: &'a [BuiltinName],
+    pub escaped_objects: &'a [BuiltinId],
     pub reads_by_unknown_key: bool,
     pub may_call_evaluator: bool,
     pub global_object_may_be_looked_through: bool,
+    pub aliases_global_object: bool,
     pub syntax: SyntaxWithHelpers,
     pub may_hand_values_to_natives: bool,
+    pub roads_to_namespaces: RoadsToNamespaces,
+    pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
-    pub is_of_program: bool,
-    pub holds_language: bool,
+    pub receivers: &'a [BuiltinId],
+    pub dialect: SourceDialect,
+    pub language_members: LanguageMembers,
 }
 
 impl RuntimeUses {
     pub fn of_mentions(mentions: &Mentions<'_>, platform: Platforms) -> RuntimeUses {
-        Collector::of_mentions(mentions, platform)
-            .map_or_else(RuntimeUses::default, Collector::finish)
+        let uses = Collector::of_mentions(mentions, platform)
+            .map_or_else(RuntimeUses::default, Collector::finish);
+        RuntimeUses {
+            receivers: mentions.receivers.into(),
+            ..uses
+        }
+    }
+
+    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
+        let mentions = Mentions {
+            mentioned: exposed,
+            exposed,
+            ..Mentions::default()
+        };
+        RuntimeUses::of_mentions(&mentions, platform)
     }
 
     pub fn of_asks(asks: &AsksOfText, platform: Platforms) -> RuntimeUses {
-        let mut members_read = asks.members_read.clone();
-        members_read.sort_unstable();
+        let mut members_read = asks.names_read_off_escaped_objects();
+        let asks_operands = asks.asks_operands() || !members_read.is_empty();
+        members_read.extend_from_slice(&asks.members_read);
+        members_read.sort_numbers();
         members_read.dedup();
         let mentions = Mentions {
             members_read: &members_read,
@@ -776,8 +914,11 @@ impl RuntimeUses {
         };
         let mut collector =
             Collector::of_mentions(&mentions, platform).unwrap_or_else(|| Collector::new(platform));
-        if asks.asks_operands() {
+        if asks_operands {
             collector.add_functions(table::FUNCTIONS_FOUND_ON_ANY_OPERAND);
+        }
+        if asks.roads_to_namespaces.is_all() {
+            collector.add_members_of_named_namespaces(&asks.namespace_names_read);
         }
         collector.finish()
     }
@@ -794,14 +935,9 @@ impl RuntimeUses {
         if exposed.is_empty() {
             return RuntimeUses::default();
         }
-        exposed.sort_unstable();
+        exposed.sort_numbers();
         exposed.dedup();
-        let mentions = Mentions {
-            mentioned: &exposed,
-            exposed: &exposed,
-            ..Mentions::default()
-        };
-        RuntimeUses::of_mentions(&mentions, platform)
+        RuntimeUses::of_exposed(&exposed, platform)
     }
 }
 
@@ -814,15 +950,21 @@ impl Collector {
             exposed,
             linked_functions,
             members_read,
+            escaped_objects,
             reads_by_unknown_key,
             may_call_evaluator,
             global_object_may_be_looked_through,
+            aliases_global_object,
             syntax,
             may_hand_values_to_natives,
+            mut roads_to_namespaces,
+            namespace_names_read,
             called,
-            is_of_program,
-            holds_language,
+            receivers: _,
+            dialect,
+            language_members,
         } = *mentions;
+        let holds_language = language_members == LanguageMembers::Held;
         let is_held = |id: &BuiltinId| holds_language && is_of_language(table::canonical_id(*id));
         let names_nothing = mentioned.iter().all(is_held)
             && exposed.is_empty()
@@ -832,7 +974,10 @@ impl Collector {
             && !reads_by_unknown_key
             && !may_call_evaluator
             && !global_object_may_be_looked_through
-            && !may_hand_values_to_natives;
+            && !aliases_global_object
+            && !may_hand_values_to_natives
+            && roads_to_namespaces.is_empty()
+            && namespace_names_read.is_empty();
         if names_nothing {
             return None;
         }
@@ -851,7 +996,7 @@ impl Collector {
             }
             collector.add_what_is_written_in_place_of(id);
         }
-        if !is_of_program {
+        if dialect == SourceDialect::Runtime {
             for &name in members_read {
                 collector.add_language_members_named(name);
             }
@@ -883,28 +1028,42 @@ impl Collector {
             });
         let finds_code_without_names = (collector.marks_met)
             .intersects(Marks::LEADS_TO_PRINTER | Marks::HANDS_OUT_MEMBER_BY_KEY);
-        collector.lets_in_what_nobody_names =
-            is_of_program && (lets_in_what_nobody_names || finds_code_without_names);
+        collector.lets_in_what_nobody_names = dialect == SourceDialect::Program
+            && (lets_in_what_nobody_names || finds_code_without_names);
         let reads_by_unknown_key =
             reads_by_unknown_key || collector.marks_met.contains(Marks::READS_MEMBER_BY_KEY);
         if collector.lets_in_what_nobody_names {
             return Some(collector);
         }
-        if is_of_program {
+        if dialect == SourceDialect::Program {
+            let has_code =
+                |id: &BuiltinId| is_name_of_language_member_with_code(table::entry(*id).name);
+            let members = mentioned.iter().map(|&id| table::canonical_id(id));
+            if (mentioned.iter()).any(|&id| HAND_OUT_PROTOTYPES.contains(&table::canonical_id(id)))
+            {
+                roads_to_namespaces |= RoadsToNamespaces::CLIMBS_PROTOTYPES;
+            }
             collector.asks = AsksOfText {
                 members_read: match reads_by_unknown_key {
                     true => Vec::new(),
                     false => members_read.to_vec(),
                 },
+                members_named: members.filter(has_code).collect(),
+                escaped_objects: escaped_objects.to_vec(),
                 reads_by_unknown_key,
                 syntax,
                 may_hand_values_to_natives: may_hand_values_to_natives
                     || !exposed.is_empty()
                     || collector.collected.functions.count() > 0
                     || collector.collected.modules.count() > 0,
+                roads_to_namespaces,
+                namespace_names_read: namespace_names_read.to_vec(),
             };
         } else if reads_by_unknown_key {
             collector.add_language();
+        }
+        if aliases_global_object {
+            collector.add_members_of_namespaces();
         }
         Some(collector)
     }

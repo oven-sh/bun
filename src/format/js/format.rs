@@ -36,41 +36,46 @@ impl<'a> Formatter<'a> {
     }
 
     /// Calls `write`, with [`Formatter::is_quiet`] set if there's no comment in `span`.
+    ///
+    /// `write` is inlined, so this and the functions like it call it in one place only.
     #[inline]
     fn in_scope(&mut self, span: Span, write: impl FnOnce(&mut Formatter<'a>)) {
-        if self.context().cursor.is_active() {
-            return self.in_scope_with_cursor(span, write);
-        }
-        let outer = self.context().is_quiet;
-        self.context_mut().is_quiet = outer || self.has_no_comments_in(span);
+        let outer = self.enter_scope(span);
         write(self);
+        self.leave_scope(span, outer);
+    }
+
+    /// Returns what [`Formatter::is_quiet`] was, for [`Formatter::leave_scope`].
+    fn enter_scope(&mut self, span: Span) -> bool {
+        let outer = self.context().is_quiet;
+        match self.context().cursor.is_active() {
+            true => self.enter_scope_with_cursor(span),
+            false => self.context_mut().is_quiet = outer || self.has_no_comments_in(span),
+        }
+        outer
+    }
+
+    fn leave_scope(&mut self, span: Span, outer: bool) {
+        if self.context().cursor.is_active() {
+            crate::cursor::exit_node(span, self);
+        }
         self.context_mut().is_quiet = outer;
     }
 
     #[cold]
-    fn in_scope_with_cursor(&mut self, span: Span, write: impl FnOnce(&mut Formatter<'a>)) {
+    fn enter_scope_with_cursor(&mut self, span: Span) {
         let cursor = self.context().cursor;
-        let outer = self.context().is_quiet;
         // The nodes that contain the cursor region, and the nodes right before and after it, aren't quiet, so this
         // still gets called for them.
         self.context_mut().is_quiet =
-            outer || (!cursor.overlaps(span) && self.has_no_comments_in(span));
+            self.context().is_quiet || (!cursor.overlaps(span) && self.has_no_comments_in(span));
         cursor.enter(span, self);
-        write(self);
-        cursor.exit(span, self);
-        self.context_mut().is_quiet = outer;
     }
 
     /// Calls `write`, which writes the node at `span`, for callers that don't go through [`Formatter::in_scope`].
     #[inline]
     pub(crate) fn track_cursor(&mut self, span: Span, write: impl FnOnce(&mut Formatter<'a>)) {
-        let cursor = self.context().cursor;
-        if !cursor.is_active() {
-            return write(self);
-        }
-        cursor.enter(span, self);
-        write(self);
-        cursor.exit(span, self);
+        crate::cursor::with_node_marks(span, self, write);
     }
 }
 
@@ -1013,6 +1018,10 @@ pub(crate) fn write_declaration<'a>(statement: Stmt<'a>, f: &mut Formatter<'a>) 
     use print::{statements, ts_declarations};
     match statement.kind() {
         StmtKind::Empty => statements::write_empty_statement(statement, f),
+        StmtKind::Debugger if f.options().is_reduced => {
+            super::settled::write_placeholder(f);
+            write!(f, print::semicolon::OptionalSemicolon);
+        }
         StmtKind::Debugger => write!(f, ["debugger", print::semicolon::OptionalSemicolon]),
         StmtKind::Expr(expression)
             if expression.tag() == ExprTag::String && statement.directive().is_some() =>
@@ -1247,10 +1256,27 @@ pub(crate) fn write_type<'a>(ty: TypeNode<'a>, f: &mut Formatter<'a>) {
     }
 }
 
+/// The token that a type annotation starts with.
+#[derive(Copy, Clone)]
+enum Mark {
+    Colon,
+    Arrow,
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mark::Colon => ":",
+            Mark::Arrow => "=>",
+        }
+    }
+}
+
 /// ESTree's `TSTypeAnnotation` around `ty`, which is written after `mark` and a space.
 #[inline]
-fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
-    let write = |f: &mut Formatter<'a>| write!(f, [mark, mark.map(|_| space()), ty]);
+fn format_type_annotation<'a>(mark: Option<Mark>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
+    let write =
+        |f: &mut Formatter<'a>| write!(f, [mark.map(Mark::as_str), mark.map(|_| space()), ty]);
     if f.is_quiet() {
         // These start with text, so the space is always printed.
         let starts_with_text = matches!(
@@ -1264,8 +1290,8 @@ fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &
                 | TypeTag::Tuple
         );
         return match (mark, starts_with_text) {
-            (Some(":"), true) => write!(f, [": ", ty]),
-            _ => write(f),
+            (Some(Mark::Colon), true) => write!(f, [": ", ty]),
+            (Some(Mark::Colon), false) | (Some(Mark::Arrow) | None, _) => write(f),
         };
     }
     if f.file().is_flow() && print::flow::is_directly_in_function_type(ty) {
@@ -1321,9 +1347,9 @@ macro_rules! type_annotations {
 
 type_annotations! {
     /// `: T`
-    FormatTypeAnnotation => Some(":"),
+    FormatTypeAnnotation => Some(Mark::Colon),
     /// `=> T`: the return type of a function type or a constructor type.
-    FormatReturnTypeOfFunctionType => Some("=>"),
+    FormatReturnTypeOfFunctionType => Some(Mark::Arrow),
     /// The `T` of `a is T`.
     FormatTypeOfPredicate => None,
 }

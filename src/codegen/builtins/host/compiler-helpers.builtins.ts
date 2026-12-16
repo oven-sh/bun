@@ -15,6 +15,9 @@ const helpersIn = (file: string, usesByHelper: Readonly<Record<string, UsesByPar
         runsUnseenCode: false,
         uses,
         implementation: b.compiled(file, name),
+        ...(name === "applyMethodDecorators" || name === "applyAccessorDecorators"
+          ? { marks: ["AppliesMethodDecorators"] as const }
+          : {}),
       } satisfies b.FunctionField,
     ]),
   );
@@ -81,8 +84,64 @@ const sortInPlace = (name: string) =>
     implementation: b.compiled("prelude/array-sort", name),
   }) satisfies b.FunctionField;
 
+// Array.prototype.toSorted for an array and a comparator.
+const sortedCopy = (name: string) =>
+  ({
+    args: { array: b.instance("Array"), comparator: b.callable },
+    returns: b.instance("Array").fresh.dense,
+    capability: "js",
+    throws: true,
+    runsOnlyOperandCode: true,
+    runsUnseenCode: false,
+    uses: {
+      array: [b.contentsStoredIn(b.resultSlot("element"))],
+      comparator: [
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Repeatedly",
+          this: b.undefined,
+          args: [b.slot("array", "element"), b.slot("array", "element")],
+          result: "Escapes",
+        }),
+      ],
+    },
+    implementation: b.compiled("prelude/array-sort", name),
+  }) satisfies b.FunctionField;
+
+// The compiler inlines this if a comparator is the difference of the keys of its arguments. It is never called.
+const sortByKeysInPlace = {
+  args: { array: b.instance("Array"), comparator: b.callable, direction: b.any },
+  returns: b.operand("array"),
+  capability: "js",
+  throws: true,
+  runsOnlyOperandCode: true,
+  runsUnseenCode: false,
+  uses: {
+    array: [b.returned, b.readsContents(), b.movesElements],
+    comparator: [
+      b.called({
+        afterwards: "TouchesOnlyWhatRowNames",
+        times: "Repeatedly",
+        this: b.undefined,
+        args: [b.slot("array", "element")],
+        result: "Escapes",
+      }),
+    ],
+    direction: b.inspected,
+  },
+  implementation: b.compiled("prelude/array-sort", "sortByKeys"),
+} satisfies b.FunctionField;
+
+const copySortedByKeys = {
+  ...sortByKeysInPlace,
+  returns: b.instance("Array").fresh.dense,
+  uses: { ...sortByKeysInPlace.uses, array: [b.contentsStoredIn(b.resultSlot("element"))] },
+  implementation: b.compiled("prelude/array-sort", "toSortedByKeys"),
+} satisfies b.FunctionField;
+
 // A helper calls the functions that a list holds, and defines on a class what they return. No word says either.
 const calledOrChanged = [b.everything];
+const changedOrReturned = [b.everything, b.returned];
 const kept = [b.retained];
 const usedAsKey = [b.retained, b.runs("ToPrimitive")];
 
@@ -256,6 +315,25 @@ export default b.declarations(
       },
       implementation: b.compiled("prelude/iterator-consumers", "appendGenerator"),
     },
+    splitIterable: {
+      args: { taken: b.instance("Array"), rest: b.instance("Array"), items: b.any, count: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: true,
+      runsUnseenCode: false,
+      uses: {
+        taken: [b.readsContents(), b.writesContents()],
+        rest: [b.readsContents(), b.writesContents()],
+        items: [
+          b.runs("Iterate"),
+          b.iteratedValuesStoredIn(b.slot("taken", "element")),
+          b.iteratedValuesStoredIn(b.slot("rest", "element")),
+        ],
+        count: b.inspected,
+      },
+      implementation: b.compiled("prelude/iterator-consumers", "splitIterable"),
+    },
     takeFromIterable: {
       args: { items: b.any, count: b.any },
       returns: b.instance("Array").holding({ element: b.iterated("items") }).fresh,
@@ -295,7 +373,7 @@ export default b.declarations(
       implementation: b.compiled("prelude/test-files", "askRunOfTestFile"),
     },
     ...helpersIn("prelude/decorators", {
-      decorateClass: { decorators: calledOrChanged, target: calledOrChanged },
+      decorateClass: { decorators: calledOrChanged, target: changedOrReturned },
       decorateMethod: { decorators: calledOrChanged, target: calledOrChanged, key: usedAsKey },
       decorateProperty: { decorators: calledOrChanged, target: calledOrChanged, key: usedAsKey },
       decorateParameter: {
@@ -319,7 +397,7 @@ export default b.declarations(
       createPrivateStorage: { test: kept, get: kept, set: kept },
       applyClassDecorators: {
         decorators: calledOrChanged,
-        target: calledOrChanged,
+        target: changedOrReturned,
         name: kept,
         metadata: calledOrChanged,
         initializers: calledOrChanged,
@@ -333,7 +411,7 @@ export default b.declarations(
       },
       applyPrivateMethodDecorators: {
         decorators: calledOrChanged,
-        value: calledOrChanged,
+        value: changedOrReturned,
         element: calledOrChanged,
         test: calledOrChanged,
         metadata: calledOrChanged,
@@ -370,8 +448,9 @@ export default b.declarations(
         valueInitializers: calledOrChanged,
         extraInitializers: calledOrChanged,
       },
+      keepInitializerLists: { lists: calledOrChanged },
       runInitializers: { initializers: calledOrChanged, receiver: calledOrChanged },
-      runValueInitializers: { initializers: calledOrChanged, receiver: calledOrChanged, value: calledOrChanged },
+      runValueInitializers: { initializers: calledOrChanged, receiver: calledOrChanged, value: changedOrReturned },
     }),
     maxOfList: extremumOfList("maxOfList"),
     minOfList: extremumOfList("minOfList"),
@@ -398,14 +477,21 @@ export default b.declarations(
       mapper: calledForEachIndex(b.operand("value"), b.instance("Array")),
     }),
     sortByDifference: sortInPlace("sortByDifference"),
+    sortByKeys: sortByKeysInPlace,
     sortByReversedDifference: sortInPlace("sortByReversedDifference"),
+    toSortedByDifference: sortedCopy("toSortedByDifference"),
+    toSortedByKeys: copySortedByKeys,
+    toSortedByReversedDifference: sortedCopy("toSortedByReversedDifference"),
     // The protocol of iteration, for a loop over a value of which the engine knows nothing. The engine calls the functions directly, and goes by what their code does.
     ...helpersIn("prelude/iterator-consumers", {
       openIterator: { iterable: calledOrChanged },
       openWrappedIterator: { iterable: calledOrChanged },
       stepIterator: { iterator: calledOrChanged, next: calledOrChanged },
+      stepIteratorForPattern: { iterator: calledOrChanged, next: calledOrChanged },
       wayToStepIterator: { iterator: calledOrChanged, next: calledOrChanged },
       stepIteratorInWay: { iterator: calledOrChanged, way: calledOrChanged },
+      wayToStepMatches: { iterator: calledOrChanged, next: calledOrChanged },
+      stepMatchesInWay: { iterator: calledOrChanged, way: calledOrChanged },
       closeIterator: { iterator: calledOrChanged },
       closeIteratorAfterThrow: { iterator: calledOrChanged },
     }),

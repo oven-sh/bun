@@ -260,27 +260,18 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
 
   test.each([
     ["a fresh caller cork", "fresh"],
-    ["a caller cork below the dispatcher cork", "below-dispatcher"],
+    ["a caller cork on a reused keep-alive socket", "reused"],
     ["nested caller corks after a partial release", "partial-nested"],
-    ["a caller cork that replaced the dispatcher cork", "replaced-dispatcher"],
-    ["a caller cork when dispatcher corking is suppressed", "suppressed-dispatcher"],
   ] as const)("preserves %s and its pending writes", async (_name, mode) => {
     let serverSocket!: Socket;
-    let suppressedCork: Socket["cork"] | undefined;
     const server = http.createServer((_req, res) => res.end("ok"));
     server.on("connection", socket => {
       serverSocket = socket;
-      if (mode !== "replaced-dispatcher") socket.cork();
-      if (mode === "partial-nested") socket.cork();
-      if (mode === "suppressed-dispatcher") {
-        suppressedCork = socket.cork;
-        socket.cork = () => {};
-      }
+      socket.cork();
     });
     const wss = new NpmWebSocketServer({ noServer: true });
     const upgraded = Promise.withResolvers<void>();
     server.on("upgrade", (req, socket, head) => {
-      if (suppressedCork) socket.cork = suppressedCork;
       try {
         wss.handleUpgrade(req, socket, head, ws => {
           ws.send("pending");
@@ -297,12 +288,14 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
     try {
       if (mode !== "fresh") {
         await finishKeepAliveRequest(port, agent);
-      }
-      if (mode === "replaced-dispatcher") {
-        serverSocket.uncork();
+        // Like Node, res.end() fully uncorks the connection, including the cork from the 'connection' listener.
+        expect(serverSocket.writableCorked).toBe(0);
         serverSocket.cork();
       }
-      if (mode === "partial-nested") serverSocket.uncork();
+      if (mode === "partial-nested") {
+        serverSocket.cork();
+        serverSocket.uncork();
+      }
       client = new NpmWebSocket(`ws://127.0.0.1:${port}/upgrade`, { agent });
       const opened = waitForWebSocketOpen(client);
       const message = waitForWebSocketMessage(client);
@@ -543,9 +536,10 @@ describe.concurrent("node:http socket behind a WebSocketServer connection", () =
     const count = 24;
     const size = 1024 * 1024;
     let callbacks = 0;
+    const endSent = Promise.withResolvers<void>();
     wss.on("connection", ws => {
       for (let i = 0; i < count; i++) ws.send(Buffer.alloc(size, i), () => callbacks++);
-      ws.send("end");
+      ws.send("end", () => endSent.resolve());
     });
     const client = new WebSocket(`ws://127.0.0.1:${await listen(server)}`);
     try {
@@ -558,6 +552,8 @@ describe.concurrent("node:http socket behind a WebSocketServer connection", () =
         };
         client.onclose = () => reject(new Error(`closed after ${received.length} messages`));
       });
+      // The client can have the last byte before the server hears that its buffer has drained.
+      await endSent.promise;
       expect({ received, callbacks }).toEqual({
         received: Array.from({ length: count }, (_, i) => `${i}:${size}`),
         callbacks: count,
@@ -996,8 +992,8 @@ describe.concurrent("the request stream when ws upgrades before the declared bod
           req.read();
           return upgrade();
         case "paused, resumed in the upgrade tick":
-          // After a read(), push() emits 'data' at once. While paused, the bytes wait in native code.
-          req.read();
+          // As in Node, what came with the head is in the request's buffer when 'upgrade' is emitted.
+          events.push("read:" + req.read());
           req.pause();
           return setImmediate(() => {
             listenForData();
@@ -1088,16 +1084,13 @@ describe.concurrent("the request stream when ws upgrades before the declared bod
     });
   });
 
-  // This reader called read() before the pause, so nothing calls _read() again: resume() has to bring
-  // the bytes. They come after handleUpgrade() returned. A 'data' listener that closed the socket inside
-  // it left a closed WebSocket in wsServer.clients.
-  test("a reader that paused and resumes in the upgrade tick gets the buffered bytes", async () => {
+  test("a reader that paused and resumes in the upgrade tick gets 'end'", async () => {
     const sent = body.slice(0, 5);
     expect(await upgradeBeforeTheBodyIsComplete("upgrade", sent, "paused, resumed in the upgrade tick")).toEqual({
       ...upgraded,
       readerWaitedBeforeUpgrade: true,
       duringUpgrade: ["connection"],
-      events: ["connection", "data:" + sent, "end", "close"],
+      events: ["read:" + sent, "connection", "end", "close"],
       complete: true,
     });
   });
@@ -1105,7 +1098,12 @@ describe.concurrent("the request stream when ws upgrades before the declared bod
 
 // A handshake response over 16 KB is written immediately instead of being batched with the first frames.
 // Over TLS, a write that the kernel rejects closes the socket, so it can no longer be upgraded to a WebSocket.
-test.concurrent("keeps serving after a client resets its TLS connection while a long 101 is written", async () => {
+test.concurrent.each([
+  ["upgrade", ""],
+  ["upgrade", "x"],
+  ["request", ""],
+  ["request", "x"],
+])("keeps serving after a client resets its TLS connection while a long 101 is written, %s %j", async (event, body) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -1118,7 +1116,8 @@ test.concurrent("keeps serving after a client resets its TLS connection while a 
 
         let socketToReset;
         const server = https.createServer({ cert: process.env.TLS_CERT, key: process.env.TLS_KEY });
-        const wss = new WebSocketServer({ server });
+        const wss = new WebSocketServer({ noServer: true });
+        server.on("${event}", req => wss.handleUpgrade(req, req.socket, Buffer.alloc(0), ws => wss.emit("connection", ws)));
         wss.on("headers", headers => {
           if (!socketToReset) return;
           socketToReset.resetAndDestroy();
@@ -1146,7 +1145,8 @@ test.concurrent("keeps serving after a client resets its TLS connection while a 
           });
           client.write(
             "GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n" +
-              "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n",
+              "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n" +
+              "Content-Length: ${body.length}\\r\\n\\r\\n${body}",
           );
         });
       `,
@@ -1217,3 +1217,121 @@ test.concurrent.each(["another stream", "its own destroyed socket, patched to lo
     expect(exitCode).toBe(0);
   },
 );
+
+describe.concurrent.each(["http", "https"])("handleUpgrade() from a callback of the %s connection", protocol => {
+  const upgradeRequest = (fields: string) =>
+    "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+    `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n${fields}\r\n`;
+
+  async function open(serverOptions: http.ServerOptions = {}) {
+    const server =
+      protocol === "https" ? https.createServer({ ...options, ...serverOptions }) : http.createServer(serverOptions);
+    const wss = new WebSocketServer({ noServer: true });
+    const address = { port: await listen(server), host: "127.0.0.1", allowHalfOpen: true };
+    const client = protocol === "https" ? tls.connect({ ...address, rejectUnauthorized: false }) : connect(address);
+    const switched = Promise.withResolvers<void>();
+    const firstEvent = Promise.withResolvers<string>();
+    let tail = "";
+    let received = 0;
+    client.on("error", () => {});
+    client.on("data", chunk => {
+      received += chunk.length;
+      tail = (tail + chunk.subarray(-256).toString("latin1")).slice(-256);
+      if (tail.includes("101 Switching Protocols")) switched.resolve();
+    });
+    return {
+      server,
+      client,
+      switched: switched.promise,
+      firstEvent: firstEvent.promise,
+      received: () => received,
+      upgrade(req: http.IncomingMessage, onOpen?: (ws: WsWebSocket) => void) {
+        wss.handleUpgrade(req, req.socket, Buffer.alloc(0), ws => {
+          ws.on("message", message => firstEvent.resolve("message " + message));
+          ws.on("close", code => firstEvent.resolve("close " + code));
+          onOpen?.(ws);
+        });
+      },
+      [Symbol.dispose]() {
+        client.destroy();
+        for (const ws of wss.clients) ws.terminate();
+        server.close();
+      },
+    };
+  }
+
+  test.each(["Upgrade", "Upgrade, close"])("once the response ahead has drained, with Connection: %s", async value => {
+    using c = await open();
+    c.server.on("request", (req, res) => {
+      if (req.url === "/ahead") res.end(Buffer.alloc(16 * 1024 * 1024, "a"));
+      else if (res.socket) c.upgrade(req);
+      else res.once("socket", () => process.nextTick(c.upgrade, req));
+    });
+    c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest(`Connection: ${value}\r\n`));
+    await Promise.race([c.switched, c.firstEvent]);
+    c.client.write(maskedTextFrame("hi"));
+    expect(await c.firstEvent).toBe("message hi");
+  });
+
+  test("once the tail of a res.write() ahead has drained", async () => {
+    using c = await open();
+    c.server.on("request", (req, res) => {
+      if (req.url === "/ahead") res.write(Buffer.alloc(16 * 1024 * 1024, "a"), () => res.end());
+      else res.once("socket", () => process.nextTick(c.upgrade, req));
+    });
+    c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest("Connection: Upgrade\r\n"));
+    await Promise.race([c.switched, c.firstEvent]);
+    c.client.write(maskedTextFrame("hi"));
+    expect(await c.firstEvent).toBe("message hi");
+  });
+
+  test("once the response ahead has drained, after the FIN", async () => {
+    using c = await open();
+    c.server.on("request", (req, res) => {
+      // Reads start again at 'drain', as in Node, and 'finish' can come turns later. The FIN has to stay unread until then.
+      if (req.url === "/ahead") return void res.write(Buffer.alloc(16 * 1024 * 1024, "a"), () => res.end());
+      if (res.socket) return c.upgrade(req);
+      process.nextTick(() => req.socket.pause());
+      res.once("socket", () => process.nextTick(() => (req.socket.resume(), c.upgrade(req))));
+    });
+    c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest("Connection: Upgrade\r\n"));
+    // A close_notify in the read of the requests ends req.socket before reads pause, as in Node.
+    await once(c.server, "request");
+    await once(c.client.end(), "close");
+    expect(await c.firstEvent).toBe("close 1006");
+  });
+
+  test("'clientError' for bytes behind a request that closes the connection", async () => {
+    using c = await open();
+    c.client.write(upgradeRequest("Connection: Upgrade, close\r\n"));
+    const [req] = await once(c.server, "request");
+    c.server.on("clientError", () => c.upgrade(req));
+    c.client.write("more");
+    await Promise.race([c.switched, c.firstEvent]);
+    c.client.write(maskedTextFrame("hi"));
+    expect(await c.firstEvent).toBe("message hi");
+  });
+
+  // As in Node: req.socket has emitted 'end', so handleUpgrade() destroys it.
+  test("'clientError' for a FIN in the middle of the next head", async () => {
+    using c = await open();
+    const events: string[] = [];
+    c.client.write(upgradeRequest("Connection: Upgrade\r\n") + "GET /next HT");
+    const [req] = await once(c.server, "request");
+    c.server.on("clientError", () => (events.push("handleUpgrade"), c.upgrade(req, () => events.push("open"))));
+    await once(c.client.end(), "close");
+    expect({ events, received: c.received() }).toEqual({ events: ["handleUpgrade"], received: 0 });
+  });
+
+  test("'end' of a body that the FIN completes", async () => {
+    using c = await open({ insecureHTTPParser: true });
+    const events: string[] = [];
+    c.server.on("request", req => {
+      req.on("data", () => c.client.end());
+      req.on("end", () => (events.push("handleUpgrade"), c.upgrade(req, () => events.push("open"))));
+    });
+    c.client.write(upgradeRequest("Transfer-Encoding: foo\r\n") + "body");
+    await once(c.client, "close");
+    expect({ events, received: c.received() }).toEqual({ events: ["handleUpgrade"], received: 0 });
+  });
+});

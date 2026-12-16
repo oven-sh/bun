@@ -185,7 +185,11 @@ impl World {
         });
         each!(|it: Generics| self.generics.insert(it.def, it));
         each!(|it: LevelAt| levels.push(it));
-        each!(|it: Syntax| self.syntax.insert(it.file, Arc::new(it)));
+        each!(|it: Syntax| {
+            let is_optional =
+                it.is_optional || self.syntax(it.file).is_some_and(|it| it.is_optional);
+            (self.syntax).insert(it.file, Arc::new(Syntax { is_optional, ..it }))
+        });
         self.units.push(Loaded {
             index,
             header,
@@ -329,6 +333,28 @@ impl World {
     /// Its names mean something in this world only.
     pub fn syntax(&self, file: Sym) -> Option<&Arc<Syntax>> {
         self.syntax.get(&file)
+    }
+
+    /// The names of the macros of which a feature or a profile can leave a part out.
+    pub fn gated_macros(&self) -> FastSet<Sym> {
+        let mut gated = FastSet::default();
+        loop {
+            let before = gated.len();
+            for syntax in self.syntax.values() {
+                for it in &syntax.macros {
+                    let inside = |at: Span| at.is_within(it.body.lo, it.body.hi);
+                    if (syntax.gated.iter()).any(|it| it.by == Gate::Setting && inside(it.at))
+                        || (syntax.macro_calls.iter())
+                            .any(|it| inside(it.at) && gated.contains(&it.name))
+                    {
+                        gated.insert(it.name);
+                    }
+                }
+            }
+            if gated.len() == before {
+                return gated;
+            }
+        }
     }
 
     /// Whether a feature or a profile can replace the item.

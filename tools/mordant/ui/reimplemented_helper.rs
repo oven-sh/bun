@@ -329,6 +329,13 @@ const MODE: u8 = 0;
 pub fn mode_1(x: u32) -> u32 { match MODE { 0 => mix!(x, 22), _ => 1 } }
 pub fn mode_2(x: u32) -> u32 { match MODE { 0 => mix!(x, 22), _ => 2 } }
 
+const LOW: u32 = 1;
+const HIGH: u32 = 2;
+
+// Flagged: the second. No branch is ruled out.
+pub fn pick_1(x: u32) -> u32 { let a = if x > 3 { LOW } else { HIGH }; mix!(x, 23) + a }
+pub fn pick_2(y: u32) -> u32 { let b = if y > 3 { LOW } else { HIGH }; mix!(y, 23) + b }
+
 mod outer_1 {
     pub struct Inner(pub u8);
     pub struct Wrap(pub Inner);

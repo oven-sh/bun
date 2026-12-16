@@ -129,18 +129,31 @@ LL | pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
    |        ^^^^^^^^^^
    = help: delete this function and call the other one
 
+warning: `reimplemented_helper::pick_2` has the same signature and the same body as `reimplemented_helper::pick_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:337:8
+   |
+LL | pub fn pick_2(y: u32) -> u32 { let b = if y > 3 { LOW } else { HIGH }; mix!(y, 23) + b }
+   |        ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:336:8
+   |
+LL | pub fn pick_1(x: u32) -> u32 { let a = if x > 3 { LOW } else { HIGH }; mix!(x, 23) + a }
+   |        ^^^^^^
+   = help: delete this function and call the other one
+
 warning: `reimplemented_helper::outer_2::unwrap` has the same signature and the same body as `reimplemented_helper::outer_1::unwrap`, apart from names. A fix to one will miss the other
-  --> $DIR/reimplemented_helper.rs:342:12
+  --> $DIR/reimplemented_helper.rs:349:12
    |
 LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
    |            ^^^^^^
    |
 note: the other copy
-  --> $DIR/reimplemented_helper.rs:335:12
+  --> $DIR/reimplemented_helper.rs:342:12
    |
 LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
    |            ^^^^^^
    = help: delete this function and call the other one
 
-warning: 11 warnings emitted
+warning: 12 warnings emitted
 

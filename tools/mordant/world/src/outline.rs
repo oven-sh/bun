@@ -351,16 +351,15 @@ impl<'a> Reader<'a> {
                 }
                 Term::Opaque(_) => self.value(None),
                 // The branches that a named constant rules out are not recorded.
-                Term::Goto(..) => {
+                Term::Goto(_, Some(_)) => {
                     if let Some(StmtKind::Assign(_, Rvalue::Use(Operand::Const(it)))) =
                         block.stmts.last().map(|it| &it.kind)
                         && it.item.is_some()
-                        && matches!(it.value, Value::Int(_))
                     {
                         self.value(None);
                     }
                 }
-                Term::Return | Term::Unreachable => {}
+                Term::Goto(_, None) | Term::Return | Term::Unreachable => {}
             }
             self.shape((std::mem::discriminant(&block.term), block.term.successors()));
             self.out.statements += 1;

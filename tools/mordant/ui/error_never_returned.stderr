@@ -243,5 +243,18 @@ LL |     let _ = nested_call();
    |             ^^^^^^^^^^^^^
    = help: return the value itself
 
-warning: 18 warnings emitted
+warning: `leaf` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:443:8
+   |
+LL |     fn leaf(&self) -> Res<u8> {
+   |        ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:447:9
+   |
+LL |         self.leaf().unwrap_or(0)
+   |         ^^^^^^^^^^^
+   = help: return the value itself
+
+warning: 19 warnings emitted
 

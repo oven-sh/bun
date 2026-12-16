@@ -385,3 +385,69 @@ fn more(n: u8) {
     let _ = (from_never(n), without_twin(n), Wrap(n).put(), Wrap(n).get(), same_path(), wrapped(n));
     let _ = (empty_here(Ok(n)), alias_here(n), imported_twin(n), verify(n), closure_of_other(n));
 }
+
+// Fine: another build has more of the macro.
+macro_rules! require {
+    ($it:expr) => {
+        #[cfg(feature = "strict")]
+        if !$it {
+            return Err(Bad);
+        }
+        std::hint::black_box($it);
+    };
+}
+macro_rules! require_both {
+    ($a:expr, $b:expr) => {
+        require!($a);
+        require!($b);
+    };
+}
+fn partly_compiled(n: u8) -> Res<u8> {
+    require!(n > 0);
+    Ok(n)
+}
+fn partly_compiled_below(n: u8) -> Res<u8> {
+    require_both!(n > 0, n > 1);
+    Ok(n)
+}
+
+// Fine: a setting chooses between two imports among the same tokens.
+macro_rules! items {
+    ($($it:item)*) => { $($it)* };
+}
+mod lenient {
+    pub fn inspect(n: u8) -> super::Res<u8> {
+        Ok(n)
+    }
+}
+items! {
+    #[cfg(feature = "strict")]
+    use fails as inspect;
+    #[cfg(not(feature = "strict"))]
+    use lenient::inspect;
+}
+
+// Flagged: gated tokens that repeat a name do not import it.
+struct Counter(u8);
+macro_rules! twice {
+    () => {
+        fn both(&self) -> u8 {
+            #[cfg(feature = "strict")]
+            std::process::abort();
+            self.0 + self.0
+        }
+    };
+}
+impl Counter {
+    twice!();
+    fn leaf(&self) -> Res<u8> {
+        Ok(self.0)
+    }
+    fn read(&self) -> u8 {
+        self.leaf().unwrap_or(0)
+    }
+}
+
+fn last(n: u8) {
+    let _ = (partly_compiled(n), partly_compiled_below(n), inspect(n));
+}

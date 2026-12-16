@@ -326,6 +326,12 @@ impl Pass for ErrorNeverReturned {
         let outside = DefFlags::EXPORTED | DefFlags::EXTERN_ABI | DefFlags::FOREIGN;
         let mut names: FastMap<Sym, Vec<u32>> = FastMap::default();
         let mut files = FastSet::default();
+        let gated = world.gated_macros();
+        let calls_gated = |func: &Func| {
+            let syntax = world.syntax(func.span.file);
+            let mut calls = syntax.into_iter().flat_map(|it| &it.macro_calls);
+            calls.any(|it| it.at.is_within(func.span.lo, func.span.hi) && gated.contains(&it.name))
+        };
         for func in world.funcs() {
             let (info, path) = (world.def(func.def), world.path(func.def));
             names.entry(info.span.file).or_default().push(info.span.lo);
@@ -339,7 +345,8 @@ impl Pass for ErrorNeverReturned {
                 || info.span.expn != Expn::default()
                 || info.flags.has(DefFlags::INCLUDED | outside)
                 || !all.contains_key(&func.def)
-                || values.contains(&func.def);
+                || values.contains(&func.def)
+                || calls_gated(func);
             let (mut queue, mut done) = (vec![func.def], FastSet::default());
             while let Some(def) = queue.pop().filter(|_| !judged.is_quiet) {
                 let Some(returns) = all.get(&def) else {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::ir::*;
 use crate::tested::Flow;
-use crate::{Finding, Lint, Location, Pass, World};
+use crate::{FastSet, Finding, Lint, Location, Pass, World};
 
 /// An `unwrap` or `expect` of what the function has already tested on every way to it: `is_some`
 /// or a `match` on the value, the variant that an accessor reads, `is_empty` before `last`,
@@ -30,6 +30,7 @@ pub struct TestedThenUnwrapped {
 
 impl Pass for TestedThenUnwrapped {
     fn check(&mut self, world: &World, _found: &mut Vec<Finding>) {
+        let gated = world.gated_macros();
         let seen = world.each_body(|func, body| {
             let mut unwraps = Vec::new();
             for (block, data) in body.each_block() {
@@ -49,7 +50,8 @@ impl Pass for TestedThenUnwrapped {
             let flow = Flow::new(world, body);
             let tests = flow.tests_of(&Vec::from_iter(unwraps.iter().map(|it| it.0)));
             Vec::from_iter(unwraps.iter().zip(tests).map(|(&(_, def, at), test)| {
-                let holds = |&test: &Span| is_in_every_build(world, func, &flow, test.lo, at.lo);
+                let holds =
+                    |&test: &Span| is_in_every_build(world, &gated, func, &flow, test.lo, at.lo);
                 let tested = test.filter(holds).map(|test| Tested {
                     method: world.name(def).to_string(),
                     test: world.location(test),
@@ -84,7 +86,14 @@ impl Pass for TestedThenUnwrapped {
 }
 
 /// Whether every build runs the test on the way to the call, and nothing that this one lacks.
-fn is_in_every_build(world: &World, func: &Func, flow: &Flow<'_>, test: u32, at: u32) -> bool {
+fn is_in_every_build(
+    world: &World,
+    gated: &FastSet<Sym>,
+    func: &Func,
+    flow: &Flow<'_>,
+    test: u32,
+    at: u32,
+) -> bool {
     let Some(syntax) = world.syntax(func.span.file) else {
         return false;
     };
@@ -103,16 +112,17 @@ fn is_in_every_build(world: &World, func: &Func, flow: &Flow<'_>, test: u32, at:
             |it: &MacroCall| it.at.lo < constant.lo && constant.lo <= test && it.at.contains(test);
         syntax.branches.iter().any(by_branch) || calls().any(by_macro)
     };
-    let is_empty = |call: &MacroCall| {
+    let is_cut = |call: &MacroCall| {
         let blocks = flow.body.blocks.iter();
         let mut spans = blocks.flat_map(|it| it.stmts.iter().map(|it| it.span).chain([it.span]));
         let mut names = flow.body.locals.iter().filter_map(|it| it.name);
-        names.any(|it| call.given.contains(&it)) && !spans.any(|it| call.at.contains(it.lo))
+        names.any(|it| call.given.contains(&it))
+            && (gated.contains(&call.name) || !spans.any(|it| call.at.contains(it.lo)))
     };
     let hides = |call: &MacroCall| {
         let always_tests = matches!(world.str(call.name), "matches" | "assert");
         call.at.contains(test) && !call.at.contains(at) && !always_tests
-            || call.at.is_within(test + 1, at) && is_empty(call)
+            || call.at.is_within(test + 1, at) && is_cut(call)
     };
     let inside = |it: &&Gated| it.at.is_within(func.span.lo, func.span.hi);
     !flow.conditions.iter().any(governs)

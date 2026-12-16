@@ -31,6 +31,7 @@ struct Walk {
     branches: Vec<(Span, Span)>,
     fns: FxIndexMap<Symbol, Vec<Span>>,
     open_enums: Vec<Span>,
+    macros: Vec<Ident>,
     idents: Vec<Ident>,
 }
 
@@ -197,11 +198,16 @@ impl Walk {
     /// The names that two gated imports declare, so that a setting chooses what they mean.
     fn chosen(&self) -> FxHashSet<Symbol> {
         let imports = self.gated.iter().filter(|it| {
-            it.by == Gate::Setting && matches!(it.what, GatedCode::Import | GatedCode::Tokens)
+            it.by == Gate::Setting
+                && match it.what {
+                    GatedCode::Import => true,
+                    GatedCode::Tokens => it.declares.contains(&kw::Use),
+                    GatedCode::Module | GatedCode::Other => false,
+                }
         });
         let mut once = FxHashSet::default();
         (imports.flat_map(|it| &it.declares).copied())
-            .filter(|&it| !once.insert(it))
+            .filter(|&it| !Ident::with_dummy_span(it).is_reserved() && !once.insert(it))
             .collect()
     }
 }
@@ -239,6 +245,9 @@ impl<'a> Visitor<'a> for Walk {
                 ItemKind::Const(it) => this.declare(it.ident.name),
                 ItemKind::Static(it) => this.declare(it.ident.name),
                 ItemKind::MacCall(it) => this.declare_given(it),
+                ItemKind::MacroDef(name, def) => {
+                    (this.macros).push(Ident::new(name.name, def.body.dspan.entire()));
+                }
                 ItemKind::Enum(name, _, def) => {
                     let mut attrs = def.variants.iter().flat_map(|it| &it.attrs);
                     if attrs.any(|it| it.has_name(sym::cfg)) {
@@ -409,6 +418,12 @@ impl Recorder<'_> {
                     name: self.sym(name.as_str()),
                     at: self.span(*at),
                     given: given.iter().map(|it| self.sym(it.as_str())).collect(),
+                })
+                .collect(),
+            macros: (walk.macros.iter())
+                .map(|it| ir::MacroDef {
+                    name: self.sym(it.name.as_str()),
+                    body: self.span(it.span),
                 })
                 .collect(),
             branches: (walk.branches.iter())

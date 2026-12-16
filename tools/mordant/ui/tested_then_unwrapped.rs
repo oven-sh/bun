@@ -481,3 +481,48 @@ pass! {
 }
 
 fn main() {}
+
+// Fine: the constant comes after the test.
+fn before_constant(id: Option<u8>) -> u8 {
+    if id.is_some() || cfg!(feature = "lax") { id.unwrap() } else { 0 }
+}
+fn leaves_by_constant(id: Option<u8>) -> u8 {
+    if id.is_none() && cfg!(not(feature = "lax")) {
+        return 0;
+    }
+    id.unwrap()
+}
+const LAX: bool = cfg!(feature = "lax");
+fn before_item(id: Option<u8>) -> u8 {
+    if id.is_some() || LAX { id.unwrap() } else { 0 }
+}
+fn leaves_by_item(id: Option<u8>) -> u8 {
+    if id.is_none() && !LAX {
+        return 0;
+    }
+    id.unwrap()
+}
+fn leaves_under_item(id: Option<u8>) -> u8 {
+    if id.is_none() {
+        if !LAX {
+            return 0;
+        }
+    }
+    id.unwrap()
+}
+
+// Fine: another build has more of the macro.
+macro_rules! touch {
+    ($it:expr) => {
+        #[cfg(feature = "lax")]
+        $it.take();
+        let _seen = $it.is_some();
+    };
+}
+fn partly_compiled(mut id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    touch!(id);
+    id.unwrap()
+}

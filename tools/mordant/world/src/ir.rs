@@ -158,6 +158,7 @@ facts! {
         /// Where the enums are named that have a gated variant.
         pub open_enums: Box<[u32]>,
         pub macro_calls: Box<[MacroCall]>,
+        pub macros: Box<[MacroDef]>,
         pub branches: Box<[Branch]>,
         /// For each name that several functions have, where it is declared.
         pub namesakes: Box<[Box<[u32]>]>,
@@ -197,6 +198,12 @@ facts! {
         pub name: Sym,
         pub at: Span,
         pub given: Box<[Sym]>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MacroDef {
+        pub name: Sym,
+        pub body: Span,
     }
 
     /// An `if`, `while`, `match`, `let else`, guard, `&&` or `||`.

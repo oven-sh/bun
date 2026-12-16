@@ -490,6 +490,9 @@ impl Builtin {
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
             }
+            if redirect.stdin() {
+                body.to_blob_if_possible();
+            }
             let store = match body {
                 crate::webcore::body::Value::Blob(blob) => blob.store().cloned(),
                 _ => None,
@@ -509,8 +512,12 @@ impl Builtin {
                     else {
                         return Err(thrown);
                     };
+                    if !matches!(thrown, crate::jsc::JsError::Thrown)
+                        || !global.clear_exception_except_termination()
+                    {
+                        return Err(thrown);
+                    }
                     // As for `< path`.
-                    global.clear_exception();
                     return Ok(Some(interp.with_mut(|interp| {
                         let message = err.to_shell_system_error().message;
                         let (message, path) = (message.byte_slice(), path.slice());

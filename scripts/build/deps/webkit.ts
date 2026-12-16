@@ -603,10 +603,10 @@ function inspectorFeatureDefines(cfg: Config): string {
 //   unified bundles         WebKit's generate-unified-source-bundles.py, run at
 //                           configure like cmake does (it only writes #include
 //                           lists, and only the ones that changed)
-//   DerivedSources codegen  ~17 ruby/python/perl steps + one per .lut.h; each
+//   DerivedSources codegen  ~17 bun/python/perl steps + one per .lut.h; each
 //                           gen() restates an add_custom_command
 //   LLInt                   settings extractor exe → offsets extractor exe →
-//                           LLIntAssembly.h, each parsed by offlineasm (ruby)
+//                           LLIntAssembly.h, each parsed by offlineasm
 //   compile                 source groups with dep flags, so target/cpu/lto/
 //                           asan come from flags.ts like every dep; the objects
 //                           go straight onto bun's link line. webkitFlags()
@@ -652,7 +652,6 @@ interface WebKitFlags {
   bmallocConsumerIncludes: string[];
 }
 
-const ruby = "ruby";
 const perl = "perl";
 
 /** One generator step; cwd defaults to DerivedSources (several generators write there implicitly). */
@@ -770,7 +769,7 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };
 }
 
-/** `webkitLists` of a checkout that exists and has the AoT compiler. */
+/** `webkitLists` of a checkout that exists and has the AoT compiler and the generators that bun runs. */
 function checkoutLists(wk: WebKitBuild): WebKitLists {
   assert(existsSync(join(wk.JSC, "Sources.txt")), `local WebKit checkout not found at ${wk.W}`, {
     hint: process.env.BUN_WEBKIT_PATH
@@ -780,6 +779,9 @@ function checkoutLists(wk: WebKitBuild): WebKitLists {
   const lists = webkitLists(wk);
   assert(lists.jsc.values("JavaScriptCore_AOT_SCHEMA_INPUTS").length > 0, "this WebKit checkout has no aot/AOT.cmake", {
     hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+  });
+  assert(existsSync(join(wk.JSC, "offlineasm", "asm.ts")), "this WebKit checkout has no offlineasm/asm.ts", {
+    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
   });
   return lists;
 }
@@ -1276,8 +1278,8 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
       "BytecodeDumperGenerated.cpp",
     ].map(f => join(DS, f)),
     cmd: [
-      ruby,
-      join(JSC, "generator", "main.rb"),
+      cfg.bun,
+      join(JSC, "generator", "main.ts"),
       "--bytecodes_h",
       join(DS, "Bytecodes.h"),
       "--init_bytecodes_asm",
@@ -1292,7 +1294,11 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
       "--bytecode_dumper",
       join(DS, "BytecodeDumperGenerated.cpp"),
     ],
-    inputs: [join(JSC, "bytecode", "BytecodeList.rb"), join(JSC, "wasm", "wasm.json"), ...lists.paths("GENERATOR")],
+    inputs: [
+      join(JSC, "bytecode", "BytecodeList.rb"),
+      join(JSC, "wasm", "wasm.json"),
+      join(JSC, "generator", "main.ts"),
+    ],
     desc: "Bytecodes",
   });
   headers.push(join(DS, "Bytecodes.h"), join(DS, "BytecodeStructs.h"), join(DS, "BytecodeIndices.h"));
@@ -1302,8 +1308,8 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
   gen(wk, {
     outputs: [join(DS, "AirOpcode.h"), join(DS, "AirOpcodeGenerated.h")],
     implicitOutputs: [join(DS, "AirOpcodeUtils.h")],
-    cmd: [ruby, join(JSC, "b3", "air", "opcode_generator.rb"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
-    inputs: [join(JSC, "b3", "air", "opcode_generator.rb"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
+    cmd: [cfg.bun, join(JSC, "b3", "air", "opcode_generator.ts"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
+    inputs: [join(JSC, "b3", "air", "opcode_generator.ts"), join(JSC, "b3", "air", "AirOpcode.opcodes")],
     desc: "AirOpcode",
   });
   headers.push(join(DS, "AirOpcode.h"), join(DS, "AirOpcodeGenerated.h"), join(DS, "AirOpcodeUtils.h"));
@@ -1451,14 +1457,13 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
 
   // JSCWebPreferenceOptions.h (from WTF's unified preferences yaml).
   {
-    const script = join(WTF, "Scripts", "GeneratePreferences.rb");
+    const script = join(JSC, "Scripts", "generate-web-preference-options.ts");
     const yaml = join(WTF, "Scripts", "Preferences", "UnifiedWebPreferences.yaml");
-    const template = join(JSC, "Scripts", "PreferencesTemplates", "JSCWebPreferenceOptions.h.erb");
     const out = join(DS, "JSCWebPreferenceOptions.h");
     gen(wk, {
       outputs: [out],
-      cmd: [ruby, script, "--frontend", "JavaScriptCore", "--outputDir", DS, "--template", template, yaml],
-      inputs: [script, yaml, template],
+      cmd: [cfg.bun, script, "--outputDir", DS, yaml],
+      inputs: [script, yaml],
       desc: "JSCWebPreferenceOptions.h",
     });
     headers.push(out);
@@ -1639,7 +1644,7 @@ function standaloneExeLinkFlags(cfg: Config): string[] {
 
 /**
  * settings extractor exe → LLIntDesiredOffsets.h → offsets extractor exe →
- * LLIntAssembly.h, each step parsed by offlineasm (ruby): three generator
+ * LLIntAssembly.h, each step parsed by offlineasm: three generator
  * steps, two single-file source groups and two target executables. Returns
  * the groups and LLIntAssembly.h, the implicit input of LowLevelInterpreter.cpp.
  */
@@ -1652,12 +1657,12 @@ function llintSteps(
   const { cfg, JSC, DS, binDir } = wk;
   const offlineasm = join(JSC, "offlineasm");
   const llintAsmFiles = lists.paths("LLINT_ASM");
-  // All of them: each generator writes a hash of the directory's scripts (self_hash.rb).
-  const offlineAsmRb = filesIn(offlineasm, ".rb");
+  // All of them: each generator writes a hash of the directory's scripts (self_hash.ts).
+  const offlineAsmScripts = filesIn(offlineasm, ".ts");
   const lowLevelInterpreterAsm = join(JSC, "llint", "LowLevelInterpreter.asm");
   const backend = cfg.x64 ? "X86_64" : "ARM64";
-  // asm.rb only (OFFLINE_ASM_FORMAT_ARGS); the two extractor generators take
-  // just the backend. --binary-format=ELF makes asm.rb emit .type/.size for
+  // asm.ts only (OFFLINE_ASM_FORMAT_ARGS); the two extractor generators take
+  // just the backend. --binary-format=ELF makes asm.ts emit .type/.size for
   // each opcode label; those pair with the plain (non-.L) debug labels
   // LowLevelInterpreter.cpp only defines under OS(LINUX), so it is Linux/
   // Android only — as in JSC's CMakeLists (CMAKE_SYSTEM_NAME MATCHES Linux).
@@ -1677,14 +1682,14 @@ function llintSteps(
   gen(wk, {
     outputs: [llintDesiredSettings],
     cmd: [
-      ruby,
-      join(offlineasm, "generate_settings_extractor.rb"),
+      cfg.bun,
+      join(offlineasm, "generate_settings_extractor.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       llintDesiredSettings,
       backend,
     ],
-    inputs: [...llintAsmFiles, ...offlineAsmRb, join(DS, "InitBytecodes.asm")],
+    inputs: [...llintAsmFiles, ...offlineAsmScripts, join(DS, "InitBytecodes.asm")],
     desc: "LLIntDesiredSettings.h",
   });
   // LLIntSettingsExtractor: target executable, parsed (not run) by offlineasm.
@@ -1699,8 +1704,8 @@ function llintSteps(
   gen(wk, {
     outputs: [llintDesiredOffsets],
     cmd: [
-      ruby,
-      join(offlineasm, "generate_offset_extractor.rb"),
+      cfg.bun,
+      join(offlineasm, "generate_offset_extractor.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       settingsExe,
@@ -1711,7 +1716,7 @@ function llintSteps(
     inputs: [
       settingsExe,
       ...llintAsmFiles,
-      ...offlineAsmRb,
+      ...offlineAsmScripts,
       join(DS, "InitBytecodes.asm"),
       join(DS, "AirOpcode.h"),
       join(DS, "WasmOps.h"),
@@ -1729,8 +1734,8 @@ function llintSteps(
   gen(wk, {
     outputs: [llintAssembly],
     cmd: [
-      ruby,
-      join(offlineasm, "asm.rb"),
+      cfg.bun,
+      join(offlineasm, "asm.ts"),
       `-I${DS}/`,
       lowLevelInterpreterAsm,
       offsetsExe,
@@ -1738,7 +1743,7 @@ function llintSteps(
       buildVariants,
       ...offlineAsmFormatArgs,
     ],
-    inputs: [offsetsExe, ...llintAsmFiles, ...offlineAsmRb, join(DS, "InitBytecodes.asm")],
+    inputs: [offsetsExe, ...llintAsmFiles, ...offlineAsmScripts, join(DS, "InitBytecodes.asm")],
     env: { CMAKE_CXX_COMPILER_ID: "Clang", GCC_OFFLINEASM_SOURCE_MAP: "OFF" },
     desc: "LLIntAssembly.h",
   });

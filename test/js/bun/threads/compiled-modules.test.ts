@@ -1966,7 +1966,7 @@ test.concurrent.each([
   120_000,
 );
 
-const needsFlag = `TypeError: Cannot start a thread, because this test run can mock modules. Run "bun test --aot --useJSThreads"`;
+const needsFlag = `TypeError: Cannot start a thread, because this test run can mock modules. Run "bun test --aot --useJSThreads --isolate"`;
 const startsThread = `export function start() { try { return new Thread(() => "started").join(); } catch (error) { return String(error); } }`;
 const startsInWorker = {
   "start.mjs": `export const start = () => new Promise((onmessage, onerror) => Object.assign(new Worker(new URL("./worker.mjs", import.meta.url)), { onmessage, onerror })).then(it => it.data);`,
@@ -2030,35 +2030,69 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "a thread's require() does not return the module of a load that began after resetModules()",
-  async () => {
+test.concurrent.each([
+  [
+    "the factory of a mock",
+    `vi.doMock("./mocked.mjs", async () => (await pause(), { x: 2 }))`,
+    /^TypeError: Module ".*importer\.mjs" was reset while require\(\) was loading it$/,
+  ],
+  ["a top-level await", `vi.doUnmock("./mocked.mjs")`, /: require\(\) async module ".*importer\.mjs"/],
+])(
+  "a thread's require() does not return the module of a load that began after resetModules() and waits for %s",
+  async (_, change, message) => {
     using tests = tempDir("threads-compiled-reset-in-require", {
       "helpers.cjs": helpers,
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
-        import { outcome, signal, until } from "./helpers.cjs";
+        import { signal, until } from "./helpers.cjs";
         test("reset", async () => {
           globalThis.inBody = () => {};
           vi.doMock("./mocked.mjs", () => ({ x: 1 }));
           await import("./importer.mjs");
           vi.resetModules();
           globalThis.inBody = () => (signal("body"), until("loading"));
-          const thread = new Thread(() => outcome(() => require("./importer.mjs").copy));
+          const thread = new Thread(() => { try { return require("./importer.mjs").copy; } catch (error) { return error; } });
           until("body");
 
           const [called, gate] = [Promise.withResolvers(), Promise.withResolvers()];
+          globalThis.pause = () => (called.resolve(), gate.promise);
           vi.resetModules();
-          vi.doMock("./mocked.mjs", async () => (called.resolve(), await gate.promise, { x: 2 }));
+          ${change};
           const later = import("./importer.mjs");
           await called.promise;
           signal("loading");
-          const required = await thread.asyncJoin();
+          const required = String(await thread.asyncJoin());
           gate.resolve();
-          expect([required, (await later).copy]).toEqual(["TypeError", 2]);
+          expect([required, (await later).copy]).toEqual([expect.stringMatching(${message}), 2]);
         }, 60_000);`,
       "importer.mjs": `import { x } from "./mocked.mjs"; export var copy = x; inBody();`,
-      "mocked.mjs": `export var x = Number("1");`,
+      "mocked.mjs": `await pause(); export var x = Number("2");`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
+  },
+  120_000,
+);
+
+test.concurrent(
+  "after resetModules(), a thread can require() the asynchronous cycle that has started it",
+  async () => {
+    using tests = tempDir("threads-compiled-reset-async-cycle", {
+      "main.test.mjs": `
+        import { expect, test, vi } from "bun:test";
+        test("cycle", async () => {
+          vi.doMock("./mocked.mjs", () => ({ x: 1 }));
+          globalThis.inBody = () => {};
+          await import("./root.mjs");
+          vi.resetModules();
+          const read = () => [require("./member.mjs").early, require("./root.mjs").hoisted()];
+          globalThis.inBody = async () => [new Thread(read).join(), await new Thread(read).asyncJoin()];
+          expect((await import("./root.mjs")).seen).toEqual([[1, 2], [1, 2]]);
+        }, 60_000);`,
+      "root.mjs": `export { seen } from "./member.mjs"; export function hoisted() { return 2; }`,
+      "member.mjs": `import "./root.mjs"; import { x } from "./mocked.mjs"; export var early = x; await 0; export var seen = await inBody();`,
+      "mocked.mjs": `export var x = Number("0");`,
     });
     expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
       endOfCompiledTestRun(1),

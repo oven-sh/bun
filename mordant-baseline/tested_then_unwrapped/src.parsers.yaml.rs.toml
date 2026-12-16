@@ -1,0 +1,2 @@
+[bun_parsers]
+"tested_then_unwrapped:src/parsers/yaml.rs" = 1

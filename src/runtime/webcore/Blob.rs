@@ -1038,7 +1038,7 @@ impl BlobExt for Blob {
 
             // When no JS overrides were supplied, hand the store's *base*
             // credentials to the upload.
-            return crate::webcore::__s3_client::upload_stream(
+            return Ok(crate::webcore::__s3_client::upload_stream(
                 if extra_options.is_some() {
                     aws_options.credentials.dupe()
                 } else {
@@ -1058,7 +1058,7 @@ impl BlobExt for Blob {
                 None,
                 aws_options.request_payer,
                 None,
-            );
+            ));
         }
 
         if !matches!(store.data, store::Data::File(_)) {
@@ -3147,7 +3147,7 @@ pub(crate) fn write_file_with_source_destination(
                         )?,
                         cx.global(),
                     )? {
-                        return s3_client::upload_stream(
+                        return Ok(s3_client::upload_stream(
                             if options.extra_options.is_some() {
                                 aws_options.credentials.dupe()
                             } else {
@@ -3165,7 +3165,7 @@ pub(crate) fn write_file_with_source_destination(
                             None,
                             aws_options.request_payer,
                             None,
-                        );
+                        ));
                     } else {
                         return Ok(JSPromise::rejected_promise(
                             cx.global(),
@@ -3220,7 +3220,7 @@ pub(crate) fn write_file_with_source_destination(
                     )?,
                     cx.global(),
                 )? {
-                    return s3_client::upload_stream(
+                    return Ok(s3_client::upload_stream(
                         if options.extra_options.is_some() {
                             aws_options.credentials.dupe()
                         } else {
@@ -3238,7 +3238,7 @@ pub(crate) fn write_file_with_source_destination(
                         None,
                         aws_options.request_payer,
                         None,
-                    );
+                    ));
                 } else {
                     return Ok(JSPromise::rejected_promise(
                         cx.global(),
@@ -3484,7 +3484,7 @@ pub(crate) fn write_file_internal(
                                 None,
                                 aws_options.request_payer,
                                 None,
-                            )?));
+                            )));
                         }
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "ReadableStream has already been used"

@@ -1296,21 +1296,17 @@ impl<'a> SelectorParser<'a> {
         &mut self,
         loc: css::SourceLocation,
         name: &'bump [u8],
-    ) -> CResult<'bump, PseudoClass<'bump>> {
+    ) -> PseudoClass<'bump> {
         // @compileError(css.todo_stuff.match_ignore_ascii_case);
-        let pseudo_class: PseudoClass = 'pseudo_class: {
-            if let Some(pseudo) = lookup_non_ts_pseudo_class(name) {
-                break 'pseudo_class pseudo;
-            }
-            if strings::starts_with_char(name, b'_') {
-                self.options.warn(&loc.new_custom_error(
-                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
-                ));
-            }
-            return Ok(PseudoClass::Custom { name });
-        };
-
-        Ok(pseudo_class)
+        if let Some(pseudo) = lookup_non_ts_pseudo_class(name) {
+            return pseudo;
+        }
+        if strings::starts_with_char(name, b'_') {
+            self.options.warn(&loc.new_custom_error(
+                SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
+            ));
+        }
+        PseudoClass::Custom { name }
     }
 
     pub(crate) fn parse_host(&mut self) -> bool {
@@ -3634,7 +3630,7 @@ pub(crate) fn parse_simple_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
         }
     }
 
-    let pseudo_class = parser.parse_non_ts_pseudo_class(location, name)?;
+    let pseudo_class = parser.parse_non_ts_pseudo_class(location, name);
     if state.contains(SelectorParsingState::AFTER_WEBKIT_SCROLLBAR) {
         if !pseudo_class.is_valid_after_webkit_scrollbar() {
             return Err(location.new_custom_error(

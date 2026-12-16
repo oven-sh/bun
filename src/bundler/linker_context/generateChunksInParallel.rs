@@ -686,8 +686,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 c.options.public_path,
                 &from_html_dir,
             ));
-            standalone_sourcemaps[ci] =
-                output.finish_code(c, &chunks[ci], &mut code_result, &link)?;
+            standalone_sourcemaps[ci] = output.finish_code(c, &chunks[ci], &mut code_result, &link);
 
             chunks[ci].final_output_size = code_result.buffer.len();
             scc[ci] = Some(code_result.buffer);
@@ -840,9 +839,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             });
 
             let link = SidecarLink::new(public_path, &chunk.final_rel_path);
-            if let Some(output_source_map) =
-                output.finish_code(c, chunk, &mut code_result, &link)?
-            {
+            if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link) {
                 sourcemap_output_file = Some(options::OutputFile::init(options::OutputFileInit {
                     data: options::OutputFileData::Buffer {
                         data: output_source_map,
@@ -1724,13 +1721,14 @@ fn generate_chunk<'r, 'a>(
     let mut worker = Worker::get(c.bundle);
     let chunk = &chunks[chunk_index];
     let output = task.assign_compile_results(&mut worker, c, chunk);
-    panic_on_error(match chunk.content {
+    let result = match chunk.content {
         crate::chunk::Content::Javascript(_) => {
             post_process_js_chunk(c, &worker, chunks, chunk, chunk_index, output)
         }
         crate::chunk::Content::Css(_) => post_process_css_chunk(c, chunks, chunk, output),
-        crate::chunk::Content::Html => post_process_html_chunk(c, chunks, chunk, output),
-    });
+        crate::chunk::Content::Html => return post_process_html_chunk(c, chunks, chunk, output),
+    };
+    panic_on_error(result);
 }
 
 fn panic_on_error(result: crate::Result<()>) {

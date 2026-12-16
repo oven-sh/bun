@@ -1351,13 +1351,13 @@ pub use bun_options_types::ForceNodeEnv;
 pub use bun_options_types::bundle_enums::{RequestedNodeEnv, TreeShaking};
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
-/// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
+/// The inner map's `clone()` is an inherent method (not `impl Clone`),
 /// so the outer `StringArrayHashMap::<V: Clone>::clone()` bound is unmet —
 /// rebuild entrywise instead.
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        out.put(k, bun_core::handle_oom(v.clone()));
+        out.put(k, v.clone());
     }
     out
 }
@@ -1466,8 +1466,8 @@ impl<'a> BundleOptions<'a> {
             bundler_feature_flags: self
                 .bundler_feature_flags
                 .as_deref()
-                .map(|s| Box::new(bun_core::handle_oom(s.clone()))),
-            loaders: bun_core::handle_oom(self.loaders.clone()),
+                .map(|s| Box::new(s.clone())),
+            loaders: self.loaders.clone(),
             jsx: self.jsx.clone(),
             ts_config: self.ts_config,
             auto_import_jsx: self.auto_import_jsx,
@@ -1522,10 +1522,10 @@ impl<'a> BundleOptions<'a> {
             macro_remap: clone_macro_remap(&self.macro_remap),
             no_macros: self.no_macros,
             conditions: ESMConditions {
-                default: bun_core::handle_oom(self.conditions.default.clone()),
-                import: bun_core::handle_oom(self.conditions.import.clone()),
-                require: bun_core::handle_oom(self.conditions.require.clone()),
-                style: bun_core::handle_oom(self.conditions.style.clone()),
+                default: self.conditions.default.clone(),
+                import: self.conditions.import.clone(),
+                require: self.conditions.require.clone(),
+                style: self.conditions.style.clone(),
             },
             tree_shaking: self.tree_shaking,
             tree_shaking_override: self.tree_shaking_override,

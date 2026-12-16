@@ -390,21 +390,21 @@ pub(crate) fn upload_stream(
     proxy: Option<&[u8]>,
     request_payer: bool,
     callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
-) -> JsResult<JSValue> {
+) -> JSValue {
     bun_removable_features::removable_definition!(S3Client, upload_stream);
     if readable_stream.is_disturbed(cx.global()) {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
+        return bun_jsc::JSPromise::rejected_promise(
             cx.global(),
             cx.global()
                 .create_error_instance(format_args!("ReadableStream is already disturbed")),
         )
-        .to_js());
+        .to_js();
     }
     if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
         && let Some(err) = stream.take_pending_error()
     {
         let js_err = err.to_js(cx.global());
-        return Ok(bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js());
+        return bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js();
     }
 
     let target = Target {
@@ -443,7 +443,7 @@ pub(crate) fn upload_stream(
             if let Some(err) = byte_stream.take_pending_error() {
                 byte_stream.detach_sink(Some(&err));
                 sink.on_pump_rejected(err.to_js(cx.global()));
-                return Ok(end_promise_value);
+                return end_promise_value;
             }
 
             let buffered = StreamResult::Owned(byte_stream.take_buffer());
@@ -460,7 +460,7 @@ pub(crate) fn upload_stream(
                 // Wake the producer after the older bytes are in the sink.
                 byte_stream.signal_drained();
             }
-            return Ok(end_promise_value);
+            return end_promise_value;
         }
         // sink already attached: fall through to the JS pump.
     }
@@ -476,7 +476,7 @@ pub(crate) fn upload_stream(
     );
     if let Some(err) = pump.to_error() {
         sink.on_pump_rejected(err);
-        return Ok(end_promise_value);
+        return end_promise_value;
     }
     let Some(promise) = pump.as_any_promise() else {
         if pump.is_termination_exception() {
@@ -486,7 +486,7 @@ pub(crate) fn upload_stream(
             sink.finish_input();
             sink.on_pump_done();
         }
-        return Ok(end_promise_value);
+        return end_promise_value;
     };
     match promise.status() {
         // The ref rides a cell the reaction owns: a pump that never settles releases it when the promise is collected.
@@ -502,7 +502,7 @@ pub(crate) fn upload_stream(
             sink.on_pump_rejected(promise.result(cx.global().vm()));
         }
     }
-    Ok(end_promise_value)
+    end_promise_value
 }
 
 /// download a file from s3 chunk by chunk aka streaming (used on readableStream)

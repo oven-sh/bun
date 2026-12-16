@@ -903,9 +903,9 @@ pub(crate) fn resolver_bundle_options_subset(
             css: ropts::owned_string_list(ropts::bundle_options::defaults::CSS_EXTENSION_ORDER),
         },
         conditions: ropts::Conditions {
-            import: src.conditions.import.clone().expect("oom"),
-            require: src.conditions.require.clone().expect("oom"),
-            style: src.conditions.style.clone().expect("oom"),
+            import: src.conditions.import.clone(),
+            require: src.conditions.require.clone(),
+            style: src.conditions.style.clone(),
         },
         external: src.external.clone(),
         extra_cjs_extensions: src.extra_cjs_extensions.clone(),
@@ -1338,7 +1338,7 @@ impl<'a> Transpiler<'a> {
                     .options
                     .bundler_feature_flags
                     .as_deref()
-                    .and_then(|s| s.clone().ok().map(Box::new));
+                    .map(|s| Box::new(s.clone()));
                 opts.features.define_hash = self.options.define.user_hash;
                 opts.features.repl_mode = self.options.repl_mode;
 
@@ -2485,16 +2485,12 @@ impl<'a> Transpiler<'a> {
                 let dirname_fd = resolve_result.dirname_fd;
                 let ts_config = resolve_result.ts_config;
                 // `MacroRemap` (StringArrayHashMap of StringArrayHashMap) has
-                // no nested `Clone` impl (the inner clone is fallible).
-                // Rebuild the outer map, deep-cloning
-                // each inner map (fallible), matching the build-command
-                // conversion.
+                // no nested `Clone` impl. Rebuild the outer map, deep-cloning
+                // each inner map, matching the build-command conversion.
                 let macro_remappings = {
                     let mut m = MacroRemap::default();
                     for (k, v) in self.options.macro_remap.iter() {
-                        let inner = v
-                            .clone()
-                            .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?;
+                        let inner = v.clone();
                         m.insert(k, inner);
                     }
                     m

@@ -443,6 +443,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 .create_batch(self.bundle, &self.graph, reachable);
         let mut files = reachable.to_vec();
         files.retain(|index| !self.expects_contents_from_map(index.get()));
+        if self.options.css_source_maps == SourceMapOption::None {
+            files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
+        }
         batch.push((self.source_maps.quoted_contents).create_batch(
             self.bundle,
             &self.graph,

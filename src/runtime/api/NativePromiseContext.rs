@@ -22,7 +22,7 @@ use core::ptr::NonNull;
 
 use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSValue};
+use bun_jsc::{JSGlobalObject, JSValue, js_threads};
 use bun_ptr::{AnyRefCounted, RefPtr};
 
 use crate::api::html_rewriter;
@@ -206,6 +206,14 @@ macro_rules! claims {
                 }
             }
 
+            /// That of the request's server, which does not close before the request is released. Safe during sweep.
+            fn owner(&self) -> Option<js_threads::Owner> {
+                match self {
+                    $(Self::$Request(ctx) => ctx.try_server()?.owner(),)*
+                    $(Self::$Tag(_) => None,)*
+                }
+            }
+
             /// `promise_cell` is about to dangle, and `on_abort` reads it. A plain field write, safe during sweep.
             fn clear_remembered_cell(&self) {
                 match self {
@@ -271,9 +279,13 @@ impl DeferredDerefTask {
             return;
         }
 
+        let owner = claim.owner();
         let (ctx, tag) = claim.into_raw();
         let task = Self(ctx.map_addr(|addr| addr | tag as usize));
-        vm.event_loop().enqueue_task(Task::new::<Self>(task));
+        match owner {
+            None => vm.event_loop().enqueue_task(Task::new::<Self>(task)),
+            Some(owner) => owner.post::<Self>(task),
+        }
     }
 
     pub(crate) fn run_from_js_thread(self) {

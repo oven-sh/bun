@@ -72,6 +72,39 @@ const scenarios: Record<string, () => unknown> = {
     return { lost: lost(), open: range(256).filter(isOpen) };
   },
 
+  async "dropped requests of a thread that never yields"() {
+    const state = { open: 4 };
+    const collecting = new Thread(() => {
+      while (Atomics.load(state, "open")) {
+        Bun.gc(true);
+        Atomics.wait(state, "open", 0, 1);
+      }
+    });
+    const threads = Array.from({ length: state.open }, () =>
+      new Thread(async () => {
+        const { promise: received, resolve: onReceive } = Promise.withResolvers<void>();
+        const server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch() {
+            onReceive();
+            return new Promise<Response>(() => {});
+          },
+        });
+        const client = new AbortController();
+        const response = fetch(server.url, { signal: client.signal }).catch(error => error.name);
+        await received;
+        client.abort();
+        const result = await response;
+        await server.stop();
+        Atomics.sub(state, "open", 1);
+        return result;
+      }).asyncJoin(),
+    );
+    const results = await Promise.all(threads);
+    await collecting.asyncJoin();
+    return results;
+  },
   "dropped writers of a thread that never yields"() {
     const large = Buffer.alloc(100_000, "y").toString();
     const endings: Record<string, (writer: Bun.FileSink) => string> = {

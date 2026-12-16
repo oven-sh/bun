@@ -124,6 +124,14 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     expectResult("dropped writers of a thread that never yields", { lost: [], open: [] }),
   );
 
+  test("a server stops though a thread that never yields has collected the promise of its last request", async () => {
+    const onOneNativeThread = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const result = await run("dropped requests of a thread that never yields", {
+      env: { ...env, ...onOneNativeThread },
+    });
+    expect(result).toEqual(success(Array(4).fill("AbortError")));
+  });
+
   test.skipIf(isWindows)("collected writers of a pipe are flushed in order", () =>
     expectResult("dropped writers of a pipe", "0123456789"),
   );

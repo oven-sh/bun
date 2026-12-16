@@ -4,6 +4,7 @@
 use core::ops::Range;
 use std::borrow::Cow;
 
+use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, String, StringView};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
@@ -155,16 +156,9 @@ impl Arg {
             text
         }
         let length = after_dash.length() + 1;
-        Self::OfGroup(if after_dash.is_utf16() {
-            fill(
-                String::create_uninitialized_utf16(length),
-                after_dash.utf16(),
-            )
-        } else {
-            fill(
-                String::create_uninitialized_latin1(length),
-                after_dash.latin1(),
-            )
+        Self::OfGroup(match after_dash.to_encoded_slice().code_units() {
+            CodeUnits::U8(units) => fill(String::create_uninitialized_latin1(length), units),
+            CodeUnits::U16(units) => fill(String::create_uninitialized_utf16(length), units),
         })
     }
 

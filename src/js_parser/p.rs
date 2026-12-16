@@ -8101,6 +8101,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
             }
 
+            // "var a = 1; { var a; use(a) }": the linker does not find the parts of a symbol through its link.
+            // esbuild drops the first declaration.
+            let mut redeclared = RefMap::default();
+            for symbol in self.symbols.iter().filter(|it| it.has_link()) {
+                let ref_ = js_ast::symbol::follow_symbols(&self.symbols, symbol.link.get());
+                if symbol.kind == js_ast::symbol::Kind::Hoisted
+                    && symbol.use_count_estimate > 0
+                    && let Some(declaring) = top_level_symbols_to_parts.get(&ref_)
+                    && redeclared.insert(ref_, ()).is_none()
+                {
+                    for &index in declaring.iter() {
+                        parts[index as usize].can_be_removed_if_unused = false;
+                    }
+                }
+            }
+
             // Pulling in the exports of this module always pulls in the export part
             top_level_symbols_to_parts
                 .entry(self.exports_ref)

@@ -2020,6 +2020,20 @@ describe("bundler", () => {
     define: { PRODUCTION: "true" },
     run: { stdout: `[{},2,["en","fr"]]` },
   });
+  itBundled("dce/VarOnlyUsedInBlockThatRedeclaresIt", {
+    files: {
+      "/entry.js": /* js */ `
+        var config = (function () { return { retries: 3 } })();
+        var total = 0;
+        var REMOVE = 1;
+        var REMOVE = 2;
+        if (Date) { var config = config || {}; console.log(config.retries) }
+        for (const n of [1]) { var total; { var total = total + n; console.log(total) } }
+      `,
+    },
+    dce: true,
+    run: { stdout: "3\n1" },
+  });
   itBundled("dce/TreeShakingNoBundleIIFE", {
     files: {
       "/entry.js": /* js */ `

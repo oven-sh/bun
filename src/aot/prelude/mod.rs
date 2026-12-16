@@ -10,6 +10,7 @@ pub const FILES: &[(&str, fn() -> &'static [u8])] = files![
     "array-search.ts",
     "array-sort.ts",
     "decorators.ts",
+    "import-phases.ts",
     "iterator-consumers.ts",
     "rejected-imports.ts",
     "test-files.ts",

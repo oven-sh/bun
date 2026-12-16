@@ -46,6 +46,7 @@ fn files_are_listed_once() {
         "array-search.ts",
         "array-sort.ts",
         "decorators.ts",
+        "import-phases.ts",
         "iterator-consumers.ts",
         "rejected-imports.ts",
         "test-files.ts",

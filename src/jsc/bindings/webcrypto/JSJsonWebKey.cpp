@@ -400,6 +400,8 @@ JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject& lexicalGlobalObject, J
 String convertDictionaryToJSON(const JsonWebKey& dictionary)
 {
     StringBuilder json(OverflowPolicy::RecordOverflow);
+    // `k` has no limit, so it is not copied again for the members behind it.
+    json.reserveCapacity(dictionary.k.length() + 256);
     auto name = [&](ASCIILiteral name) {
         json.append(json.isEmpty() ? '{' : ',', '"', name, "\":"_s);
     };

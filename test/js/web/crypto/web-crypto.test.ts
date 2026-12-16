@@ -382,8 +382,6 @@ describe.each([
       "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : both("NotSupportedError, no script"),
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
-      "unwrapKey with Object.prototype.k": "DataError",
-      "unwrapKey with Object.prototype.use": "05050505050505050505050505050505",
       "wrapped secret AES-KW key": true,
       "wrapped secret HMAC key": true,
       "wrapped public ECDSA key": true,

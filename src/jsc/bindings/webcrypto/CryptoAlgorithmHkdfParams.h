@@ -61,10 +61,17 @@ public:
         return m_infoVector;
     }
 
-    size_t infoLength() const { return m_infoVector.isEmpty() ? info.length() : m_infoVector.size(); }
+    // Node caps info at 1024 bytes (OpenSSL 3.x EVP_PKEY_CTX_add1_hkdf_info);
+    // BoringSSL imposes no such limit, so match Node explicitly.
+    static constexpr size_t maximumInfoLength = 1024;
+    bool isInfoTooLong() const { return (m_infoVector.isEmpty() ? info.length() : m_infoVector.size()) > maximumInfoLength; }
 
     Class parametersClass() const final { return Class::HkdfParams; }
-    bool tryCopyBuffers() final { return tryCopy(salt, m_saltVector) && tryCopy(info, m_infoVector); }
+    bool tryCopyBuffers() final
+    {
+        // One byte over the limit is enough for isInfoTooLong().
+        return tryCopy(salt, m_saltVector) && m_infoVector.tryAppend(std::span { info.data(), std::min(info.length(), maximumInfoLength + 1) });
+    }
 
     CryptoAlgorithmHkdfParams isolatedCopy() const
     {

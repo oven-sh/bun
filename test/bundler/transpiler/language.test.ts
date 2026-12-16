@@ -10,7 +10,10 @@ function systemKnowsLettersOfUnicode17() {
   }
 }
 
-const programs: Record<string, { code: string; output: string; file?: string; runs?: string[]; skip?: boolean }> = {
+const programs: Record<
+  string,
+  { code: string; output: string; file?: string; type?: string; runs?: string[]; skip?: boolean }
+> = {
   "a function in a block of sloppy code": {
     code: `
       console.log(typeof inBlock, typeof inIf, typeof inSwitch);
@@ -106,14 +109,25 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       try { throw 1; } catch (f) { { console.log(outer(), typeof f); function f() {} console.log(outer()); } console.log(typeof f); }`,
     output: "undefined function\nfunction\nnumber",
   },
+  "a function in a block below other statements and beside eval": {
+    code: `
+      function outer() { return typeof f; }
+      { console.log(outer(), typeof f); function f() {} eval(""); console.log(outer()); }`,
+    output: "undefined function\nfunction",
+    runs: ["run", "--format=cjs"],
+  },
   "a function in a block beside an unreachable declaration of its name": {
     code: `
       var f = 1, g = 2, h = 3;
       a: { switch (1) { case 1: function f() {} } break a; let f; }
       b: { switch (1) { case 1: function g() {} } break b; class g {} }
       c: { switch (1) { case 1: function h() {} } break c; const { x: [h] } = {}; }
-      console.log(typeof f, typeof g, typeof h);`,
-    output: "number number number",
+      var i = 4;
+      function dead() { if (false) { { eval(""); function i() {} } let i; } return i; }
+      var j = 5;
+      d: { switch (1) { case 1: function j() {} default: eval(""); } break d; let j; }
+      console.log(typeof f, typeof g, typeof h, typeof dead(), typeof j);`,
+    output: "number number number number number",
     runs: ["run", "--target=bun", "--minify", "--minify-syntax"],
   },
   "a function in a dead switch beside eval": {
@@ -134,6 +148,17 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       switch (1) { case 1: function __dirname() {} }
       console.log(typeof module, typeof exports, typeof __filename, typeof __dirname);`,
     output: "object object string string",
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper, in TypeScript": {
+    file: "entry.cts",
+    code: `{ function module() {} function require() { return 1; } } console.log(typeof module, require("node:path").sep.length);`,
+    output: "object 1",
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper, in a CommonJS package": {
+    file: "entry.js",
+    type: "commonjs",
+    code: `{ function module() {} function exports() {} } console.log(typeof module, typeof exports);`,
+    output: "object object",
   },
   "a function named arguments in a block": {
     file: "entry.cjs",
@@ -309,9 +334,9 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
 
 describe.concurrent.each(Object.entries(programs))(
   "%s",
-  (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"], skip = false }) => {
+  (_, { code, output, file = "entry.cjs", type, runs = ["run", "--target=bun", "--minify"], skip = false }) => {
     test.skipIf(skip).each(runs)("%s", async mode => {
-      using dir = tempDir("language", { [file]: code });
+      using dir = tempDir("language", { [file]: code, "package.json": JSON.stringify({ type }) });
       async function run(...args: string[]) {
         await using proc = Bun.spawn({
           cmd: [bunExe(), ...args],

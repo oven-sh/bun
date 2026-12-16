@@ -262,7 +262,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) macro_call_count: MacroCallCountType,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
-    /// Each keeps a function in an inner block from being hoisted. Empty if a renamer runs.
+    /// Each keeps a function in an inner block from being hoisted.
     pub(crate) names_that_stop_hoisting: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
@@ -2939,9 +2939,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => {
                         // If this were inlined, the engine would hoist a function in a `switch`
                         existing.use_count_estimate += u32::from(keeps_names);
-                        if keeps_names {
-                            self.names_that_stop_hoisting.insert(ref_, ());
-                        }
+                        self.names_that_stop_hoisting.insert(ref_, ());
                         return false;
                     }
                 }
@@ -2954,11 +2952,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
                 self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
             }
-            // Node.js wraps a CommonJS file in a function with these parameters
-            None if matches!(
-                name,
-                b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
-            ) =>
+            // Node.js wraps a CommonJS file in a function with these parameters.
+            // Without a renamer the function stays as it is, and the engine takes care of this.
+            None if !keeps_names
+                && matches!(
+                    name,
+                    b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
+                ) =>
             {
                 self.options.module_type != options::ModuleType::Cjs
                     && !matches!(self.source.path.name().ext, b".cjs" | b".cts")

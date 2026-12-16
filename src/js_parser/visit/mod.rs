@@ -1423,6 +1423,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if before.len() > 0 {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
+                let mut functions_beside_eval: Vec<(Ref, Stmt)> = Vec::new();
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1438,11 +1439,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
                             let written_name = p.load_name_from_ref(name.ref_);
-                            if !p.will_use_renamer() && !p.current_scope.contains_direct_eval {
-                                non_fn_stmts.extend(p.store_block_function_of_repl(name));
-                            }
                             if p.current_scope.contains_direct_eval {
-                                non_fn_stmts.push(stmt);
+                                functions_beside_eval.push((name.ref_, stmt));
                                 continue;
                             }
                             // Nothing runs that could call it. A later case of a `switch` can still have a
@@ -1493,22 +1491,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // The block can use the function from its start, but the "var" only gets it
                 // when the declaration is reached: "{ g(); function f() {} }"
-                if p.will_use_renamer() || p.current_scope.contains_direct_eval {
-                    let mut with_vars = ListManaged::with_capacity_in(visited.len() + 1, p.arena);
-                    let mut copied = 0;
-                    for functions in places_of_functions.chunk_by(|a, b| a.0 == b.0) {
-                        let place = functions[0].0;
-                        with_vars.extend_from_slice(&visited[copied..place]);
-                        copied = place;
-                        let decls: Vec<G::Decl> = functions
-                            .iter()
-                            .filter_map(|&(_, name)| p.hoisted_decl_for_block_level_fn(name))
-                            .collect();
-                        with_vars.extend(p.hoisted_decls_to_stmt(&decls));
+                let mut with_vars = ListManaged::with_capacity_in(visited.len() + 1, p.arena);
+                let mut functions_beside_eval = functions_beside_eval.into_iter().peekable();
+                let mut copied = 0;
+                for functions in places_of_functions.chunk_by(|a, b| a.0 == b.0) {
+                    let place = functions[0].0;
+                    with_vars.extend_from_slice(&visited[copied..place]);
+                    copied = place;
+                    let mut var_decls: Vec<G::Decl> = Vec::new();
+                    for &(_, name) in functions {
+                        if p.will_use_renamer() || p.current_scope.contains_direct_eval {
+                            var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                        } else {
+                            with_vars.extend(p.store_block_function_of_repl(name));
+                        }
+                        with_vars.extend(
+                            functions_beside_eval
+                                .next_if(|(ref_, _)| ref_.eql(name.ref_))
+                                .map(|(_, stmt)| stmt),
+                        );
                     }
-                    with_vars.extend_from_slice(&visited[copied..]);
-                    visited = with_vars;
+                    with_vars.extend(p.hoisted_decls_to_stmt(&var_decls));
                 }
+                with_vars.extend_from_slice(&visited[copied..]);
+                debug_assert!(functions_beside_eval.next().is_none());
+                visited = with_vars;
 
                 // A directive only counts while it comes first, so the prologue of
                 // `visited` moves ahead of these statements.
@@ -1530,7 +1537,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut end: usize = 0;
                 for idx in 0..visited.len() {
                     let item = visited[idx];
-                    if !SideEffects::should_keep_stmt_in_dead_control_flow(item, p.arena) {
+                    if !SideEffects::should_keep_stmt_in_dead_control_flow(item, p.arena)
+                        && !p.stops_hoisting_of_function(item)
+                    {
                         continue;
                     }
 

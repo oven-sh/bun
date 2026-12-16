@@ -392,6 +392,11 @@ describe("Bun.Transpiler replMode", () => {
       ["nothing", [";{ function f() {} } typeof f", "typeof f"], ["function", "function"]],
       ["nothing, read in front", ["typeof f; { function f() {} }", "typeof f"], [undefined, "function"]],
       [
+        "nothing, read from outside before the declaration",
+        ["const g = () => typeof f; let r; { r = g(); function f() {} } r", "typeof f"],
+        ["undefined", "function"],
+      ],
+      [
         "nothing, in a switch",
         ["switch (1) { case 1: function f() {} } typeof f", "typeof f"],
         ["function", "function"],

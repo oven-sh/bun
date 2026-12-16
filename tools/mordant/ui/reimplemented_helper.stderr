@@ -130,13 +130,13 @@ LL | pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
    = help: delete this function and call the other one
 
 warning: `reimplemented_helper::outer_2::unwrap` has the same signature and the same body as `reimplemented_helper::outer_1::unwrap`, apart from names. A fix to one will miss the other
-  --> $DIR/reimplemented_helper.rs:336:12
+  --> $DIR/reimplemented_helper.rs:342:12
    |
 LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
    |            ^^^^^^
    |
 note: the other copy
-  --> $DIR/reimplemented_helper.rs:329:12
+  --> $DIR/reimplemented_helper.rs:335:12
    |
 LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
    |            ^^^^^^

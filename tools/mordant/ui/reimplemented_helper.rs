@@ -323,6 +323,12 @@ pub fn same_dyn_2(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
 pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
 pub fn same_cfg_2(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
 
+const MODE: u8 = 0;
+
+// Fine: they differ in an arm that the constant rules out.
+pub fn mode_1(x: u32) -> u32 { match MODE { 0 => mix!(x, 22), _ => 1 } }
+pub fn mode_2(x: u32) -> u32 { match MODE { 0 => mix!(x, 22), _ => 2 } }
+
 mod outer_1 {
     pub struct Inner(pub u8);
     pub struct Wrap(pub Inner);

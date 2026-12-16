@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::calls::{Calls, Foreign};
 use crate::codec::{Codec, Maps, Reader};
@@ -27,6 +27,7 @@ struct Loaded {
 #[derive(Default)]
 pub struct World {
     pub target: String,
+    pub pointer_bits: u8,
     /// The directory that the names of files start from, if it is not the current one.
     pub root: std::path::PathBuf,
     /// To be set before the first use of [`World::calls`].
@@ -46,6 +47,7 @@ pub struct World {
     implementors: FastMap<Def, Vec<Def>>,
     exports: FastMap<Sym, Def>,
     members: FastSet<Sym>,
+    syntax: FastMap<Sym, Arc<Syntax>>,
     units: Vec<Loaded>,
     pub(crate) by_segment: OnceLock<Vec<(u64, Def)>>,
     calls: OnceLock<Calls>,
@@ -130,6 +132,7 @@ impl World {
         let mut compiled: FastMap<Sym, Vec<Span>> = FastMap::default();
         let mut compiles = |span: Span| compiled.entry(span.file).or_default().push(span);
         let header: Header = read(&bytes, &mut at, &maps);
+        self.pointer_bits = header.pointer_bits;
         self.members
             .insert(Sym(self.syms.add(header.krate.clone())));
         macro_rules! each {
@@ -182,6 +185,7 @@ impl World {
         });
         each!(|it: Generics| self.generics.insert(it.def, it));
         each!(|it: LevelAt| levels.push(it));
+        each!(|it: Syntax| self.syntax.insert(it.file, Arc::new(it)));
         self.units.push(Loaded {
             index,
             header,
@@ -211,7 +215,7 @@ impl World {
         }
         (self.funcs, self.func_of, self.tys, self.adts) = Default::default();
         (self.calls, self.may_call) = Default::default();
-        self.generics = Default::default();
+        (self.generics, self.syntax) = Default::default();
     }
 
     pub fn str(&self, sym: Sym) -> &str {
@@ -320,6 +324,27 @@ impl World {
 
     pub fn in_macro(&self, span: Span, names: &[&str]) -> bool {
         self.macros(span).any(|it| names.contains(&it))
+    }
+
+    /// Its names mean something in this world only.
+    pub fn syntax(&self, file: Sym) -> Option<&Arc<Syntax>> {
+        self.syntax.get(&file)
+    }
+
+    /// Whether a feature or a profile can replace the item.
+    pub fn has_twin(&self, item: Def) -> bool {
+        let DefInfo { span, name, .. } = *self.def(item);
+        self.syntax(span.file).is_some_and(|syntax| {
+            let times = |it: &Gated| it.declares.iter().filter(|&&it| it == name).count();
+            let is_elsewhere =
+                |it: &Gated| it.by == Gate::Setting && !it.at.contains(span.lo) && times(it) > 0;
+            syntax.is_optional
+                || syntax.set_around(span.lo).any(|it| match it.what {
+                    GatedCode::Module => true,
+                    GatedCode::Tokens if times(it) > 1 => true,
+                    _ => syntax.gated.iter().any(is_elsewhere),
+                })
+        })
     }
 
     /// The text of the code, as it is on disk now.

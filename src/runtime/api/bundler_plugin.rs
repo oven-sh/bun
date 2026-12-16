@@ -30,6 +30,7 @@ fn with_request<R>(plugin: JsLocal<'_>, id: u64, f: impl FnOnce(Request<'_>) -> 
     scopeguard::defer! { JSBundlerPlugin__unlockRequests(plugin.to_js()); }
     let held = |is_load| JSBundlerPlugin__heldRequest(plugin.to_js(), id, is_load);
     // SAFETY: a held request is the box that `dispatch` handed to the plugin. Only its answer takes it back, which waits for the lock.
+    // `defer()` does not wait, and writes only fields that no `f` uses.
     let request = unsafe {
         match held(false).cast::<Resolve>().as_mut() {
             Some(resolve) => Request::Resolve(resolve),

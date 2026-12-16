@@ -553,10 +553,14 @@ const cases: Record<string, () => unknown> = {
         );
         build.onLoad({ filter: /./, namespace: "parts" }, ({ path, pluginData }) => {
           data.push(pluginData);
-          return loaded({ contents: "", ...many(`load ${path}`) });
+          return loaded({ contents: `import "below";`, pluginData: path, ...many(`load ${path}`) });
+        });
+        build.onResolve({ filter: /^below/ }, ({ path, pluginData }) => {
+          data.push(pluginData);
+          return { path, external: true };
         });
       });
-      assert.deepEqual([logs.length, data.sort()], [4 * THREADS * 200, names]);
+      assert.deepEqual([logs.length, data.sort()], [4 * THREADS * 200, names.flatMap(name => [name, name])]);
     }
   },
 

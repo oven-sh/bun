@@ -931,28 +931,25 @@ pub fn loaders_from_transform_options(
         loaders.insert(ext, loader_values[i]);
     }
 
-    // contains+insert (only when absent); `Loader` is not `Default`
-    // so the `V: Default`-gated `StringArrayHashMap::get_or_put_value` does not
-    // apply.
     for ext in DEFAULT_LOADER_EXT {
-        if !loaders.contains(*ext) {
-            loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-        }
+        loaders
+            .entry_ref(*ext)
+            .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
     }
 
     if target.is_bun() {
         for ext in DEFAULT_LOADER_EXT_BUN {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
     if target == Target::Browser {
         for ext in DEFAULT_LOADER_EXT_BROWSER {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 

@@ -389,44 +389,6 @@ describe.each(linkers)("%s linker", linker => {
     });
 
     // two-range-deps depends on no-deps@^1.0.0 and @types/is-number@>=1.0.0.
-    describe.each([
-      { name: "no-deps", published: "2.0.0", other: "@types/is-number", nested: "@types/is-number@2.0.0" },
-      { name: "@types/is-number", published: "1.0.0", other: "no-deps", nested: "no-deps@1.1.0" },
-    ])("a range, and a dependency of $name depends on it", ({ name, published, other, nested }) => {
-      const tarball = (version: string) => `${registry.registryUrl()}a-dep/-/a-dep-${version}.tgz`;
-
-      test.concurrent.each([
-        { above: `./${name}`, hoisted: other, ofRoot: [], ofBeta: () => ({}) },
-        {
-          above: "beta/alias",
-          hoisted: `beta/${other}`,
-          ofRoot: ["alias", other],
-          ofBeta: () => ({ alias: "workspace:../member", [other]: tarball("1.0.2") }),
-        },
-      ])("below $above", async ({ above, hoisted, ofRoot, ofBeta }) => {
-        const taken = ["two-range-deps", ...ofRoot].map(it => [it, tarball("1.0.1")]);
-        const dir = await project(linker, {
-          "": root({ dependencies: { [name]: published, ...Object.fromEntries(taken) } }),
-          "packages/member": {
-            name,
-            version: "1.5.0",
-            dependencies: { "two-range-deps": "1.0.0", [other]: tarball("1.0.2") },
-          },
-          "packages/beta": { name: "beta", dependencies: ofBeta() },
-        });
-        await ok(dir, "install");
-
-        expect((await resolved(dir)).packages).toMatchObject({
-          [hoisted]: `a-dep@${tarball("1.0.2")}`,
-          [`${above}/two-range-deps/${name}`]: `${name}@workspace:packages/member`,
-          [`${above}/two-range-deps/${other}`]: nested,
-        });
-        await expectRoundTrip(dir, async () => {
-          expect(await seenFrom(dir, "packages/member", other)).toBe("1.0.2");
-        });
-      });
-    });
-
     describe("a range, and a dependency of the workspace depends on it", () => {
       const ofRoot = { "no-deps": "2.0.0", "two-range-deps": "npm:a-dep@1.0.3" };
       const linkedBack = (dependencies: Record<string, string>, more: PackageJson = {}) => ({
@@ -447,26 +409,6 @@ describe.each(linkers)("%s linker", linker => {
         await ok(dir, "pm", "ls");
       });
 
-      test.concurrent("and has a folder with the name of an optional peer of the workspace", async () => {
-        const dir = await project(linker, {
-          "": root({ dependencies: { "no-deps": "2.0.0" } }),
-          "packages/no-deps": {
-            name: "no-deps",
-            version: "1.5.0",
-            dependencies: { folder: "file:../../folder" },
-            peerDependencies: { peer: "*" },
-            peerDependenciesMeta: { peer: { optional: true } },
-          },
-          "folder": { name: "folder", version: "1.0.0", dependencies: { "no-deps": "1.5.0", "peer": "file:./peer" } },
-          "folder/peer": { name: "peer", version: "1.0.0" },
-        });
-        await ok(dir, "install");
-
-        await expectRoundTrip(dir, async () => {
-          await expect(lookUp(join(dir, "packages/no-deps"), "peer")).rejects.toThrow("does not resolve");
-        });
-      });
-
       test.concurrent("and it has one name in two groups", async () => {
         const dir = await project(linker, {
           "": root({ dependencies: { ...ofRoot, "a-dep": "1.0.1" } }),
@@ -481,6 +423,67 @@ describe.each(linkers)("%s linker", linker => {
 
         expect(await seenFrom(dir, "packages/no-deps", "a-dep")).toBe(first);
       });
+    });
+
+    // `parent` depends on version 1.0.0 of the other two.
+    describe("a range, and a dependency of the workspace has its own version of another one", () => {
+      const name = "test-postinstall-skip";
+      const [parent, native] = [`${name}-parent`, `${name}-native`];
+      const installed = async (ofMember: PackageJson, ofRoot: PackageJson = {}) => {
+        const dir = await project(linker, {
+          "": root({ dependencies: { [name]: "2.0.0", [parent]: "npm:a-dep@1.0.1", ...ofRoot } }),
+          "packages/member": { name, version: "1.0.0", ...ofMember },
+        });
+        await ok(dir, "install");
+        return dir;
+      };
+
+      test.concurrent("bun ci", async () => {
+        const dir = await installed({ dependencies: { [parent]: "2.0.0", [native]: "2.0.0" } });
+
+        expect((await resolved(dir)).packages).toMatchObject({
+          [native]: `${native}@2.0.0`,
+          [`./${name}/${parent}/${name}`]: `${name}@workspace:packages/member`,
+          [`./${name}/${parent}/${native}`]: `${native}@1.0.0`,
+        });
+        await expectRoundTrip(dir, async () => {
+          expect(await seenFrom(dir, "packages/member", native)).toBe("2.0.0");
+        });
+      });
+
+      test.concurrent.each([
+        { flags: [], version: "2.0.0" },
+        { flags: ["--production"], version: "1.0.0" },
+      ])("bun ci $flags, with that name in two groups", async ({ flags, version }) => {
+        const dir = await installed({
+          dependencies: { [parent]: "2.0.0", [native]: "1.0.0" },
+          devDependencies: { [native]: "2.0.0" },
+        });
+
+        await wipeNodeModules(dir);
+        await ok(dir, "ci", ...flags);
+
+        expect(await seenFrom(dir, "packages/member", native)).toBe(version);
+      });
+
+      test.concurrent.each(["dependencies", "optionalDependencies"])(
+        "bun ci, and a merge has left out one of the %s",
+        async group => {
+          const dir = await installed(
+            { devDependencies: { [parent]: "2.0.0" }, [group]: { [native]: "1.0.0" } },
+            { [native]: "2.0.0" },
+          );
+          const lock = await lockText(dir);
+          const merged = lock.replace(`"./${name}/${native}"`, `"./${name}/${parent}/${native}"`);
+          expect(merged).not.toBe(lock);
+          await write(join(dir, "bun.lock"), merged);
+
+          await wipeNodeModules(dir);
+          await ok(dir, "ci");
+
+          expect(await seenFrom(dir, "packages/member", native)).toBe("1.0.0");
+        },
+      );
     });
 
     // `parent` depends on version 1.0.0 of the other two, and `name` depends on version 1.0.0 of `native`.

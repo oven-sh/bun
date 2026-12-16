@@ -18,7 +18,7 @@ const kMocked = Symbol("mocked");
 const kNative = Symbol("native client");
 const kProxy = Symbol("proxy");
 
-// What decides who sends a request calls nothing that script can replace.
+// Loops by hand and `$` names: a spy on a built-in must not make Bun's client drop an option of an agent.
 
 /** What script has put on Object.prototype is no option. */
 const own = (options: any) => ({ __proto__: null, ...options });

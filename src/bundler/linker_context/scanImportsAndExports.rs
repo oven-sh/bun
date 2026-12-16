@@ -1070,6 +1070,31 @@ pub(crate) fn scan_imports_and_exports(
                 && (async_dependencies.next().is_some()
                     || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
 
+            // Unlike in esbuild, a file with dynamic exports keeps the exports object of each file that it
+            // imports. Programs rely on the side effects that this keeps behind a barrel without any.
+            // An `export *` that an entry point prints as it is does not count.
+            let keeps_imported_files = export_kind == ExportsKind::EsmWithDynamicFallback
+                && 'found: {
+                    let (mut pending, mut visited) = (vec![id], bun_hash::FxHashSet::default());
+                    while let Some(file) = pending.pop() {
+                        let prints_star = entry_point_kinds[file].is_entry_point()
+                            && output_format.keep_es6_import_export_syntax();
+                        for &star in ast.export_star_import_records[file].iter() {
+                            let other =
+                                ast.import_records[file][star as usize].source_index.get() as usize;
+                            match ast.exports_kind.get(other) {
+                                None if prints_star => {}
+                                None | Some(ExportsKind::Cjs) => break 'found true,
+                                Some(kind) if kind.is_dynamic() && visited.insert(other) => {
+                                    pending.push(other)
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    false
+                };
+
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
@@ -1289,6 +1314,18 @@ pub(crate) fn scan_imports_and_exports(
                                     .insert(flag);
                             }
                         }
+                    } else if kind == ImportKind::Stmt
+                        && keeps_imported_files
+                        && !rec_source_index.is_runtime()
+                        && !uses.ast_flags[other_id].contains(AstFlags::HAS_LAZY_EXPORT)
+                    {
+                        uses.generate_symbol_import_and_use(
+                            source_index,
+                            part_index as u32,
+                            exports_refs[other_id],
+                            1,
+                            Index::source(other_source_index),
+                        );
                     }
 
                     if kind == ImportKind::Stmt

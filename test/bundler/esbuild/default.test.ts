@@ -3730,7 +3730,17 @@ describe.concurrent("bundler", () => {
         export const a = String(1);
       `,
     },
+    format: "iife",
     run: { stdout: "1" },
+  });
+  itBundled("default/TopLevelAwaitESMDeadBranchKeepsOrder", {
+    files: {
+      "/entry.js": `import("./boot.js");`,
+      "/boot.js": `import "./setup.js"; import "./app.js";`,
+      "/setup.js": `console.log("setup"); await 0;`,
+      "/app.js": `if (false) await 0; console.log("app");`,
+    },
+    run: { stdout: "setup\napp" },
   });
   itBundled("default/TopLevelAwaitESM", {
     files: {

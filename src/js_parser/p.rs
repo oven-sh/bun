@@ -7231,10 +7231,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Returns false for a top-level `await` in dead code, which a bundle leaves out.
+    /// Returns false for a top-level `await` in dead code, if the output format cannot have one.
     #[cold]
     pub(crate) fn keep_top_level_await(&mut self, loc: bun_ast::Loc) -> bool {
-        if self.options.bundle && self.is_control_flow_dead {
+        if self.is_control_flow_dead && !self.options.features.top_level_await {
             return false;
         }
         self.live_top_level_await_keyword = js_lexer::range_of_identifier(self.source, loc);

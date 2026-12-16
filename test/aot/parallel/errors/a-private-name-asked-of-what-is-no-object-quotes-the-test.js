@@ -71,3 +71,7 @@ tell("another object", () => [Kinds.ofName({}), Kinds.methodOfName({}), Kinds.st
 // Text that the program evaluates is compiled when it runs.
 const evaluated = (0, eval)("(class { #field = 1; static has(value) { if (!(#field in value)) throw missingAsyncResourceError(); return true; } })");
 for (const value of values) tell("evaluated, " + String(value), () => evaluated.has(value));
+// A getter of the library that starts with such a test.
+const { Dir } = require("node:fs");
+for (const value of values) tell("Dir.prototype.path, " + String(value), () => Reflect.get(Dir.prototype, "path", value));
+tell("Dir.prototype.path, another object", () => Reflect.get(Dir.prototype, "path", {}));

@@ -465,6 +465,7 @@ describe("compile/aot/private names", () => {
 
     test("the message of a private `in` test names a short operand where it quotes the test", () => {
       const withoutFlags = (flags === "--minify" ? plainWithText : plain).operands;
+      expect(withoutFlags.length > 0).toBe(flags === "--minify");
       expect(short.operands).toHaveLength(withoutFlags.length);
       for (const operand of short.operands) expect(operand).toMatch(/^[A-Za-z_$][\w$]{0,4}$/);
     });

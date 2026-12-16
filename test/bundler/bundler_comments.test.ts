@@ -578,16 +578,16 @@ describe("magic comments", () => {
     format: "cjs" as const,
   };
 
+  itBundled("are not prose that starts like an option", {
+    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
+  });
+
   itBundled("are kept", {
     ...options,
     onAfterBundle(api) {
       api.expectFile("/out.js").toEndWith(cases.map(it => `${it.at(-1)}\n`).join(""));
     },
-  });
-
-  itBundled("are not prose that starts like an option", {
-    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
-    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
   });
 
   itBundled("are removed with the whitespace", {

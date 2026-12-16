@@ -1852,7 +1852,7 @@ test.concurrent("onEndTag() on a parked element whose rewrite was collected", as
 
 // Reading the output resumes a rewrite that was held back, so a handler runs inside clone() or
 // text(). A shell redirect marked the body used whatever was reading it. (The first case leaked a
-// root. All four used the replaced body, which crashed debug builds.) Now the command streams the body, and the reader gets an error.
+// root. All four used the replaced body, which crashed debug builds.) Now the redirect is refused.
 describe.concurrent("a handler redirects the output body to a command while it is being read", () => {
   async function check(method: string, makeStream: string) {
     const code = /* js */ `
@@ -1872,13 +1872,13 @@ describe.concurrent("a handler redirects the output body to a command while it i
         const out = new HTMLRewriter()
           .on("b", {
             element() {
-              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => "ran", () => "failed");
+              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => "ran", e => e.code);
             },
           })
           .transform(input);
         ${makeStream};
         const ranBefore = !!shell;
-        const result = (async () => out.${method}())().then(() => "read", e => e.name);
+        const result = (async () => out.${method}())().then(it => (it instanceof Response ? it.text() : it)).then(it => it.length, e => e.name);
         return { ranInside: !ranBefore && !!shell, bodyUsed: out.bodyUsed, result };
       }
       const { ranInside, bodyUsed, result } = run();
@@ -1904,9 +1904,9 @@ describe.concurrent("a handler redirects the output body to a command while it i
     expect(stdout).toBe(
       JSON.stringify({
         ranInside: true,
-        bodyUsed: true,
-        reader: method === "text" ? "AbortError" : "TypeError",
-        command: method === "text" ? "ran" : "failed",
+        bodyUsed: method === "text",
+        reader: 32771,
+        command: "ERR_BODY_ALREADY_USED",
         rootedStreams: 0,
       }),
     );

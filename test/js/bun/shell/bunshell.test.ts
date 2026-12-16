@@ -695,6 +695,11 @@ describe("bunshell", () => {
         await error($\`cat < \${stream(true)}\`.quiet()),
         await error($\`cat < \${endless} | cat < \${used}\`.quiet()),
       ];
+      for (const file of [Bun.file("missing.txt"), Bun.file("missing.txt").slice(1, 3)]) {
+        const { stdout, stderr, exitCode } = await $\`cat < \${new Response(file)}; echo next\`.nothrow().quiet();
+        results.push([stdout.toString(), stderr.toString(), exitCode]);
+        results.push((await $\`cat < \${new Response(file)}\`.nothrow().quiet()).exitCode);
+      }
       await cancelled;
       console.log(JSON.stringify(results));
     `;
@@ -713,6 +718,10 @@ describe("bunshell", () => {
       32 * 64 * 1024,
       "the body failed",
       "Body already used",
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
     ]);
     expect(exitCode).toBe(0);
   });

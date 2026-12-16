@@ -151,6 +151,7 @@ pub struct PendingValue {
     pub(crate) content_type: Option<Box<blob::BlobContentType>>,
 
     pub(crate) action: Action,
+    pub(crate) is_being_cloned: bool,
 }
 
 // `Value` is pooled, and `ValueError` is its largest arm in a release build.
@@ -255,6 +256,7 @@ impl PendingValue {
             facts: BodyFacts::empty(),
             content_type: None,
             action: Action::None,
+            is_being_cloned: false,
         }
     }
 
@@ -1060,6 +1062,10 @@ impl Value {
                 .throw())
         };
         match self {
+            // Starting a read can run script before the stream is locked.
+            Value::Locked(locked) if locked.has_consumer() || locked.is_being_cloned => {
+                return used("Body already used");
+            }
             Value::Locked(_) => {}
             Value::Used => return used("Body already used"),
             Value::Error(err) => return Err(global.throw_value(err.to_js(global))),
@@ -1398,7 +1404,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             .and_then(ReadableStream::from_js_direct);
         let cloned = match self.get_body_value().stream_to_tee(cx, cached)? {
             None => self.get_body_value().dupe(cx.global()),
-            Some(readable) => match readable.tee(cx.global())? {
+            Some(readable) => match self.tee(readable, cx.global())? {
                 Some((ours, theirs)) => {
                     if let Value::Locked(locked) = self.get_body_value() {
                         locked.readable.set(ours, cx.global());
@@ -1415,6 +1421,22 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         }
         self.check_body_stream_ref(cx.global());
         Ok(cloned)
+    }
+
+    fn tee(
+        &self,
+        readable: ReadableStream,
+        global: &JSGlobalObject,
+    ) -> JsResult<Option<(ReadableStream, ReadableStream)>> {
+        let set_is_being_cloned = |to| {
+            if let Value::Locked(locked) = self.get_body_value() {
+                locked.is_being_cloned = to;
+            }
+        };
+        set_is_being_cloned(true);
+        let branches = readable.tee(global);
+        set_is_being_cloned(false);
+        branches
     }
 
     fn read_locked_body(

@@ -159,7 +159,8 @@ impl Yield {
                 Yield::Spawn(cmd) => Cmd::spawn(interp, cmd),
                 Yield::BuiltinJsRedirect(cmd, redirect) => {
                     match Builtin::init_js_redirect(interp, cmd, redirect) {
-                        Ok(()) => interp.with_mut(|interp| Builtin::start(interp, cmd)),
+                        Ok(None) => interp.with_mut(|interp| Builtin::start(interp, cmd)),
+                        Ok(Some(failed)) => failed,
                         Err(_) => Yield::Failed(cmd),
                     }
                 }

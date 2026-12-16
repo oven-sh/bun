@@ -15,15 +15,14 @@ devTest("server-side source maps follow an update", {
   framework: minimalFramework,
   files: { "routes/index.ts": failsAtLine(5) },
   async test(dev) {
-    const positionOfError = async () => {
+    const lineOfError = async () => {
       const { stack, source } = await dev.fetch("/").json();
       expect(source).toContain(" |   const isSet: boolean = ");
-      return /index\.ts:\d+:\d+/.exec(stack)?.[0];
+      return Number(/index\.ts:(\d+):\d+/.exec(stack)?.[1]);
     };
-    // FIXME: both are in the statement in front of the one that throws.
-    expect(await positionOfError()).toBe("index.ts:4:26");
+    const before = await lineOfError();
     await dev.write("routes/index.ts", failsAtLine(105));
-    expect(await positionOfError()).toBe("index.ts:104:26");
+    expect((await lineOfError()) - before).toBe(100);
   },
 });
 

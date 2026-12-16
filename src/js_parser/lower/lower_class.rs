@@ -317,7 +317,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) -> Option<Box<Self>> {
         let info = Self::compute_class_lowering_info(p, class, form)?;
         let arena = p.arena;
-        if class.has_decorators && p.warns_about_weird_code() {
+        if class.decorators != G::ClassDecorators::None && p.warns_about_weird_code() {
             Self::report_invalid_decorators(p, class, form);
         }
 
@@ -383,9 +383,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
         let use_define_for_class_fields = !TYPESCRIPT
             || p.options.use_define_for_class_fields
-            || class.should_lower_standard_decorators
+            || class.decorators == G::ClassDecorators::StandardToLower
             || (class.has_auto_accessor && p.options.features.standard_decorators);
-        let needs_lowering = class.has_decorators
+        let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
             || !use_define_for_class_fields
             || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
@@ -393,9 +393,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return None;
         }
 
-        let decorators = if class.should_lower_standard_decorators {
+        let decorators = if class.decorators == G::ClassDecorators::StandardToLower {
             Decorators::Standard
-        } else if class.has_decorators
+        } else if class.decorators != G::ClassDecorators::None
             && !p.options.features.standard_decorators
             && form == Form::Declaration
         {
@@ -602,7 +602,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
         let properties = replace(&mut self.out.properties, BumpVec::new_in(p.arena));
         class.properties = StoreSlice::from_bump(properties);
-        class.should_lower_standard_decorators = false;
+        if class.decorators == G::ClassDecorators::StandardToLower {
+            class.decorators = G::ClassDecorators::Present;
+        }
     }
 
     /// A parameter default, a field initializer or a loop head has no statements of its own. An arrow

@@ -53,6 +53,14 @@ pub struct ExportStarAlias {
     pub original_name: StoreStr,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClassDecorators {
+    None,
+    Present,
+    /// `Present` once they are lowered.
+    StandardToLower,
+}
+
 #[derive(Clone, Copy)]
 pub struct Class {
     pub class_keyword: crate::Range,
@@ -62,8 +70,7 @@ pub struct Class {
     pub body_loc: crate::Loc,
     pub close_brace_loc: crate::Loc,
     pub properties: StoreSlice<Property>,
-    pub has_decorators: bool,
-    pub should_lower_standard_decorators: bool,
+    pub decorators: ClassDecorators,
     /// As written. Lowering leaves it set.
     pub has_auto_accessor: bool,
 }
@@ -78,8 +85,7 @@ impl Default for Class {
             body_loc: crate::Loc::EMPTY,
             close_brace_loc: crate::Loc::EMPTY,
             properties: StoreSlice::EMPTY,
-            has_decorators: false,
-            should_lower_standard_decorators: false,
+            decorators: ClassDecorators::None,
             has_auto_accessor: false,
         }
     }
@@ -91,7 +97,7 @@ impl Class {
             return false;
         }
 
-        if self.has_decorators {
+        if self.decorators != ClassDecorators::None {
             return false;
         }
 

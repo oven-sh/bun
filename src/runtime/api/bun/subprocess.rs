@@ -111,8 +111,6 @@ pub struct Subprocess {
     pub(crate) exited_due_to_maxbuf: Cell<Option<MaxBuf::Kind>>,
 }
 
-bun_event_loop::impl_timer_owner!(Subprocess; from_timer_ptr => event_loop_timer);
-
 // Note: no `Default` impl for `Subprocess`. `js_bun_spawn_bindings::
 // spawn_maybe_sync` fills every field explicitly (see note there), and
 // `*mut Process` has no sound placeholder anyway.
@@ -210,13 +208,10 @@ impl Subprocess {
     }
 
     pub(crate) fn resource_usage(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        self.create_resource_usage_object(cx.global())
+        Ok(self.create_resource_usage_object(cx.global()))
     }
 
-    pub(crate) fn create_resource_usage_object(
-        &self,
-        global_object: &JSGlobalObject,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn create_resource_usage_object(&self, global_object: &JSGlobalObject) -> JSValue {
         let rusage = 'brk: {
             if let Some(r) = self.pid_rusage.get() {
                 break 'brk r;
@@ -230,9 +225,9 @@ impl Subprocess {
                 }
             }
 
-            return Ok(JSValue::UNDEFINED);
+            return JSValue::UNDEFINED;
         };
-        Ok(ResourceUsage { rusage }.to_js(global_object))
+        ResourceUsage { rusage }.to_js(global_object)
     }
 
     pub(crate) fn has_exited(&self) -> bool {

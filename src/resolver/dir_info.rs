@@ -158,6 +158,8 @@ bitflags::bitflags! {
         const InsideNodeModules = 1 << 2;
         /// The package.json of this directory has a valid "browser" field
         const IsBrowserScope    = 1 << 3;
+        /// This directory has files that the "paths" or "baseUrl" of its installed package are for
+        const HasPackageSources = 1 << 4;
     }
 }
 impl Flags {
@@ -268,7 +270,7 @@ mod tests {
         let map = unsafe { &mut *overflowing_map() };
         let indices: Vec<IndexType> = (0..OVERFLOWING)
             .map(|i| {
-                let mut result = map.get_or_put(i.to_string().as_bytes()).unwrap();
+                let mut result = map.get_or_put(i.to_string().as_bytes());
                 map.put(&mut result, i).unwrap();
                 map.put(&mut result, i + 1).unwrap();
                 result.index

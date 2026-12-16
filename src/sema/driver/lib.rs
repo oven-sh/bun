@@ -61,6 +61,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -124,7 +125,7 @@ impl ThreadCaches {
 
     /// Frees the buffers of the parser and the binder, which have the capacity of the largest file a thread has loaded.
     /// Call outside a parallel region.
-    pub(crate) fn drop_parser_caches(&self) {
+    pub fn drop_parser_caches(&self) {
         drop(bun_sema_parser::ThreadCaches::take());
         drop(bun_sema::bind::ThreadCaches::take());
         for set in self.idle.lock().iter_mut() {
@@ -1437,8 +1438,9 @@ pub struct PlanOptions {
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
     /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
-    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
-    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
+    /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
+    /// the second and the third.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -3814,14 +3816,14 @@ impl Graph<'_> {
         self.tasks.insert(key(&config), (config, Some(root)));
         while let Some(config) = queued.pop() {
             let path = key(&config);
-            if self.tasks.contains_key(&path) {
+            let Entry::Vacant(task) = self.tasks.entry(path) else {
                 continue;
-            }
+            };
             let resolved = ahead.remove(&config).flatten();
             if let Some(project) = &resolved {
                 queued.extend(referenced(project));
             }
-            self.tasks.insert(path, (config, resolved));
+            task.insert((config, resolved));
         }
     }
 
@@ -5771,8 +5773,12 @@ fn check_named_files(
     }
     // If many files are checked, their tasks spread the inference over the threads.
     const LEAST_FILES_PER_CHECKED_FILE: usize = 4;
-    let to_infer = (pass.as_ref().map(|it| it.to_infer))
-        .filter(|_| to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check);
+    // But one statement can lead to all the files that are left out, and every discard evaluates it again.
+    const MANY_FILES_LEFT_OUT: usize = 2000;
+    let to_infer = (pass.as_ref().map(|it| it.to_infer)).filter(|_| {
+        to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check
+            || to_check.len() + MANY_FILES_LEFT_OUT <= files_of_full_check
+    });
     let report = check_loaded_files(LoadedFiles {
         host,
         request,
@@ -6675,6 +6681,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
                     visit.files_done = files_done.load(Ordering::Acquire);
+                    visit.imports_awaited = Vec::new();
                 }
                 {
                     let final_files = final_files.lock();
@@ -6863,6 +6870,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         seen.retain(|&it| {
                             !final_files.0[it] && component_of(it) != component_of(index)
                         });
+                        drop(final_files);
+                        seen.shrink_to_fit();
                         seen
                     };
                     {
@@ -7122,10 +7131,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let at = declarations_taken.fetch_add(1, Ordering::Relaxed);
                 (at < all.len() && !is_too_late()).then_some(at)
             };
-            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded.
+            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded. A large program has many
+            // of those, so a thread goes on while it keeps more of its work than it loses.
             const MOST_TIME_LOST: Duration = Duration::from_millis(50);
             let (mut spare, mut time_lost) = (None, Duration::ZERO);
-            while time_lost < MOST_TIME_LOST
+            let started = Instant::now();
+            while time_lost < MOST_TIME_LOST.max(started.elapsed() / 2)
                 && let Some(first) = take()
             {
                 let (mut at, mut began) = (first, Instant::now());
@@ -7501,9 +7512,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             *found_by_pass = Some(incremental::Found {
                 semantic: std::mem::take(&mut per_file_lists),
                 declaration: std::mem::take(&mut emit_diagnostics.lock()),
+                variances: program.take_variances_of_cycles(),
                 sharing: program.take_files_that_share_errors(),
                 reporting_once: program.take_files_reporting_once(),
-                cycles: program.take_cycles_met(),
+                encounters: program.take_encounters(),
                 searching: checked
                     .filter(|&it| program.has_searched_program(it))
                     .collect(),

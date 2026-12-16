@@ -5,11 +5,7 @@ use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn find_symbol(
-        &mut self,
-        loc: bun_ast::Loc,
-        name: &'a [u8],
-    ) -> Result<FindSymbolResult, crate::Error> {
+    pub(crate) fn find_symbol(&mut self, loc: bun_ast::Loc, name: &'a [u8]) -> FindSymbolResult {
         self.find_symbol_with_record_usage::<true>(loc, name)
     }
 
@@ -17,7 +13,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         loc: bun_ast::Loc,
         name: &'a [u8],
-    ) -> Result<FindSymbolResult, crate::Error> {
+    ) -> FindSymbolResult {
         // Every `break 'brk` below assigns `declare_loc` first; the one
         // early-`return` builds its own `FindSymbolResult` without reading it.
         let declare_loc: bun_ast::Loc;
@@ -104,11 +100,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Allocate an "unbound" symbol
             self.check_for_non_bmp_code_point(loc, name);
             if !RECORD_USAGE {
-                return Ok(FindSymbolResult {
+                return FindSymbolResult {
                     r#ref: Ref::NONE,
                     declare_loc: Some(loc),
                     is_inside_with_scope,
-                });
+                };
             }
 
             let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
@@ -137,12 +133,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Track how many times we've referenced this symbol
         if RECORD_USAGE {
             self.record_usage_impl(ref_, scope_use);
+            if let Some(found) = &mut self.found_symbols {
+                found.push(ref_);
+            }
         }
 
-        Ok(FindSymbolResult {
+        FindSymbolResult {
             r#ref: ref_,
             declare_loc: Some(declare_loc),
             is_inside_with_scope,
-        })
+        }
     }
 }

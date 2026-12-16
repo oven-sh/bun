@@ -869,7 +869,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         if id != 0 {
             let h = clipboard.data(id);
             if !h.is_null() {
-                if let Some(b) = dup_global::<0>(h)? {
+                if let Some(b) = dup_global::<0>(h) {
                     return Ok(Some(b));
                 }
             }
@@ -885,7 +885,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         if h.is_null() {
             continue;
         }
-        let Some(mut buf) = dup_global::<14>(h)? else {
+        let Some(mut buf) = dup_global::<14>(h) else {
             continue;
         };
         if buf.len() < 14 + 40 || buf.len() as u64 > u32::MAX as u64 {
@@ -920,20 +920,16 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
 
 /// Copy a clipboard HGLOBAL into the global allocator, optionally leaving
 /// `PREFIX` zero bytes at the front for the caller to fill (BITMAPFILEHEADER).
-fn dup_global<const PREFIX: usize>(
-    h: *mut c_void,
-) -> Result<Option<Vec<u8>>, bun_alloc::AllocError> {
+fn dup_global<const PREFIX: usize>(h: *mut c_void) -> Option<Vec<u8>> {
     // SAFETY: h is a non-null HGLOBAL from GetClipboardData.
     let size = unsafe { GlobalSize(h) };
     if size == 0 {
-        return Ok(None);
+        return None;
     }
     // SAFETY: h is a non-null HGLOBAL, and the clipboard is open.
-    let Some(locked) = (unsafe { LockedGlobal::new(h) }) else {
-        return Ok(None);
-    };
+    let locked = unsafe { LockedGlobal::new(h) }?;
     let mut out = vec![0u8; PREFIX + size];
     // SAFETY: `size` valid bytes inside the locked HGLOBAL.
     out[PREFIX..].copy_from_slice(unsafe { bun_core::ffi::slice(locked.bytes, size) });
-    Ok(Some(out))
+    Some(out)
 }

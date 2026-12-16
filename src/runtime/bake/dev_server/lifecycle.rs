@@ -289,7 +289,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         // out so the refresh runtime is registered at index 0 in all builds.
         let idx = dev
             .graphs
-            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client)?;
+            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client);
         debug_assert!(idx == incremental_graph::FileIndex::<{ bake::Side::Client }>::init(0));
     }
 
@@ -316,7 +316,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 &fsr.entry_server,
                 bake::Graph::Server,
                 incremental_graph::RouteKind::Route,
-            )?;
+            );
 
             // Types with a missing root were skipped above, so this can differ from the index in the config.
             let type_index = router::TypeIndex::init(u8::try_from(types.len()).expect("int cast"));
@@ -337,24 +337,22 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 allow_layouts: fsr.allow_layouts,
                 client_pages: fsr.client_pages,
                 server_file: to_opaque_file_id::<{ bake::Side::Server }>(server_file),
-                client_file: if let Some(client) = &fsr.entry_client {
-                    Some(to_opaque_file_id::<{ bake::Side::Client }>(
+                client_file: fsr.entry_client.as_ref().map(|client| {
+                    to_opaque_file_id::<{ bake::Side::Client }>(
                         dev.graphs
-                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client)?,
-                    ))
-                } else {
-                    None
-                },
+                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client),
+                    )
+                }),
                 server_file_string: jsc::StrongOptional::empty(),
             });
 
             dev.graphs.route_lookup.put(
                 server_file,
                 RouteIndexAndRecurseFlag::new(router::Type::root_route_index(type_index), true),
-            )?;
+            );
         }
 
-        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice())?;
+        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice());
     };
 
     // TODO: move scanning to be one tick after server startup. this way the
@@ -558,19 +556,17 @@ impl DevServer {
             &mut self.server_transpiler.resolver,
             router::InsertionContext::wrap(&mut self.graphs),
         )?;
-
-        self.graphs.server.ensure_stale_bit_capacity(true)?;
-        self.graphs.client.ensure_stale_bit_capacity(true)?;
         Ok(())
     }
 
     /// Returns true if a catch-all handler was attached.
     #[inline(never)] // --trim cuts the routes of the development server at this call.
+    #[must_use]
     pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
@@ -622,9 +618,9 @@ impl DevServer {
         // router types. Otherwise, this can just be Bun.serve's default handler.
         if !self.framework.file_system_router_types.is_empty() {
             route!(None, b"/*", DevHandlerId::Request);
-            Ok(true)
+            true
         } else {
-            Ok(false)
+            false
         }
     }
 }

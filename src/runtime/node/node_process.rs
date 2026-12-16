@@ -28,10 +28,11 @@ extern "C" fn create_argv0(global_object: &JSGlobalObject) -> JSValue {
 
 #[unsafe(export_name = "Bun__Process__getExecPath")]
 extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
-    if let Some(file) = bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get()
-        && file.can_be_started
+    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
+    if let Some(file) = FILE_IN_PLACE_OF_EXECUTABLE.get()
+        && file.start == ProgramFileStart::ByLauncher
     {
-        return EncodedSlice::from_bytes(&file.path).to_js(global_object);
+        return EncodedSlice::from_bytes(file.path.as_bytes()).to_js(global_object);
     }
     let Ok(out) = bun_core::self_exe_path() else {
         // if for any reason we are unable to get the executable path, we just return argv[0]
@@ -356,10 +357,10 @@ mod _impl {
                                 let mut k = Vec::with_capacity(2 + name.len());
                                 k.extend_from_slice(b"--");
                                 k.extend_from_slice(name);
-                                bun_core::handle_oom(set.insert(&k));
+                                set.insert(&k);
                             }
                             if let Some(name) = param.names.short {
-                                bun_core::handle_oom(set.insert(&[b'-', name]));
+                                set.insert(&[b'-', name]);
                             }
                         }
                     }
@@ -367,7 +368,7 @@ mod _impl {
                     // land above; an alias takes a value iff its target does.
                     for (from, to) in crate::cli::arguments::NODE_SHORT_ALIASES {
                         if set.contains(to) {
-                            bun_core::handle_oom(set.insert(from));
+                            set.insert(from);
                         }
                     }
                     set

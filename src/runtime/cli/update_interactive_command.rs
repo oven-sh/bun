@@ -24,8 +24,8 @@ use bun_install::package_manager_real::package_json_editor::{
 };
 use bun_install::update_scope::selects;
 use bun_install::{
-    CommandLineArguments, GetJsonOptions, GetJsonResult, INVALID_PACKAGE_ID, PackageID,
-    PackageManager, WorkspacePackageJsonCacheEntry, resolution,
+    CommandLineArguments, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
+    WorkspacePackageJsonCacheEntry, resolution,
 };
 use bun_install_types::DependencyGroup;
 use bun_paths::Path;
@@ -312,8 +312,8 @@ impl UpdateInteractiveCommand {
         let mut workspace_groups: StringHashMap<Vec<usize>> = StringHashMap::default();
         for (i, update) in updates.iter().enumerate() {
             workspace_groups
-                .get_or_put(&update.workspace_path)?
-                .value_ptr
+                .entry_ref(&update.workspace_path)
+                .or_default()
                 .push(i);
         }
 
@@ -362,7 +362,7 @@ impl UpdateInteractiveCommand {
                     E::EString::init(cli_dupe(&version_with_prefix)),
                     version_query.expr.loc,
                 );
-                dep_obj.put(bump, &update.name, new_expr)?;
+                dep_obj.put(bump, &update.name, new_expr);
                 modified = true;
             }
 
@@ -397,7 +397,7 @@ impl UpdateInteractiveCommand {
                 package_name,
                 new_version,
                 *in_range,
-            )?;
+            );
         }
 
         Self::save_package_json(package_json, package_json_path, log)
@@ -423,9 +423,6 @@ impl UpdateInteractiveCommand {
                 let root_pkg_id = manager
                     .root_package_id
                     .get(&manager.lockfile, manager.workspace_name_hash);
-                if root_pkg_id == INVALID_PACKAGE_ID {
-                    return Ok(());
-                }
                 vec![root_pkg_id]
             };
 
@@ -438,7 +435,7 @@ impl UpdateInteractiveCommand {
         }
 
         let (mut outdated_packages, checked) =
-            Self::get_outdated_packages(manager, &workspace_pkg_ids, groups)?;
+            Self::get_outdated_packages(manager, &workspace_pkg_ids, groups);
 
         if outdated_packages.is_empty() {
             if not_silent {
@@ -509,7 +506,7 @@ impl UpdateInteractiveCommand {
 
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id];
             let workspace_path: &[u8] = match workspace_resolution.kind() {
                 resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b"", // Root workspace
@@ -558,17 +555,15 @@ impl UpdateInteractiveCommand {
     }
 
     /// One row per catalog entry, with the workspaces that use it in `workspace_name`.
-    fn group_catalog_dependencies(
-        packages: Vec<OutdatedPackage>,
-    ) -> crate::Result<Vec<OutdatedPackage>> {
+    fn group_catalog_dependencies(packages: Vec<OutdatedPackage>) -> Vec<OutdatedPackage> {
         let mut catalog_map: StringHashMap<Vec<OutdatedPackage>> = StringHashMap::default();
         let mut result: Vec<OutdatedPackage> = Vec::new();
 
         for pkg in packages {
             if pkg.catalog.is_some() {
                 catalog_map
-                    .get_or_put(&pkg.catalog_key())?
-                    .value_ptr
+                    .entry_ref(&pkg.catalog_key())
+                    .or_default()
                     .push(pkg);
             } else {
                 result.push(pkg);
@@ -598,14 +593,14 @@ impl UpdateInteractiveCommand {
             result.push(first);
         }
 
-        Ok(result)
+        result
     }
 
     fn get_outdated_packages(
         manager: &mut PackageManager,
         workspace_pkg_ids: &[PackageID],
         groups: UpdateGroups,
-    ) -> crate::Result<(Vec<OutdatedPackage>, usize)> {
+    ) -> (Vec<OutdatedPackage>, usize) {
         // By value, so that the loop body holds only disjoint borrows of `manager`.
         let cache_ctx = manager.manifest_disk_cache_ctx();
         let min_age_ms = manager.options.minimum_release_age_ms;
@@ -629,11 +624,10 @@ impl UpdateInteractiveCommand {
             if !selects(groups, dep.behavior) {
                 continue;
             }
-            let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
+            let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
             let name_slice = dep.name.slice(json_buf);
-            let package_name =
-                manager.lockfile.packages.items_name()[package_id as usize].slice(string_buf);
+            let package_name = manager.lockfile.packages.items_name()[package_id].slice(string_buf);
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
@@ -669,9 +663,9 @@ impl UpdateInteractiveCommand {
 
             // The root is not shown as a workspace.
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[workspace_pkg_id];
             let workspace_name: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                manager.lockfile.packages.items_name()[workspace_pkg_id as usize].slice(string_buf)
+                manager.lockfile.packages.items_name()[workspace_pkg_id].slice(string_buf)
             } else {
                 b""
             };
@@ -701,7 +695,7 @@ impl UpdateInteractiveCommand {
             });
         }
 
-        let mut grouped_result = Self::group_catalog_dependencies(outdated_packages)?;
+        let mut grouped_result = Self::group_catalog_dependencies(outdated_packages);
 
         index_sort::sort_slice_by(&mut grouped_result, |a, b| {
             a.dependency_type
@@ -715,7 +709,7 @@ impl UpdateInteractiveCommand {
                 })
         });
 
-        Ok((grouped_result, checked))
+        (grouped_result, checked)
     }
 
     fn calculate_column_widths(packages: &[OutdatedPackage]) -> ColumnWidths {
@@ -1408,21 +1402,20 @@ fn update_catalog(
     package_name: &[u8],
     new_version: &[u8],
     in_range: bool,
-) -> crate::Result<()> {
+) {
     let Some(mut catalog) = catalog_object_of(package_json, catalog_name, package_name) else {
-        return Ok(());
+        return;
     };
     let Some(literal) = (*catalog)
         .get(package_name)
         .and_then(|declared| declared.data.e_string())
         .and_then(|declared| chosen_version_literal(declared.data.slice(), new_version, in_range))
     else {
-        return Ok(());
+        return;
     };
     let bump = crate::cli::cli_arena();
     let literal = Expr::allocate(bump, E::EString::init(cli_dupe(&literal)), Loc::EMPTY);
-    catalog.put(bump, package_name, literal)?;
-    Ok(())
+    catalog.put(bump, package_name, literal);
 }
 
 /// Returns what `bun update` would write in place of `declared`, or what `bun update --latest`

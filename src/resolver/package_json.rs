@@ -3,7 +3,6 @@ use std::borrow::Cow;
 
 use bun_ast as js_ast;
 use bun_collections::{ArrayHashMap, StringArrayHashMap};
-use bun_core::Output;
 use bun_core::StackCheck;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
@@ -27,10 +26,11 @@ use bun_parsers::json_parser;
 // all install-tier value types are the canonical `bun_install_types` shapes.
 
 use ::bun_install_types::resolver_hooks::Behavior as DependencyBehavior;
+use ::bun_install_types::resolver_hooks::OptionalPackageID;
+pub use ::bun_install_types::resolver_hooks::PackageID;
 pub use ::bun_install_types::resolver_hooks::{
     Dependency, DependencyGroup, DependencyVersion, DependencyVersionTag,
 };
-pub use ::bun_install_types::resolver_hooks::{INVALID_PACKAGE_ID, PackageID};
 // Deliberately a bare alias rather than `bun_collections::StringMap` (which
 // wraps the same `StringArrayHashMap<Box<[u8]>>` with a `dupe_keys` flag the
 // resolver never needs); callers here use the map API directly.
@@ -80,6 +80,7 @@ fn slice_in_source_buf<'a>(
 type DependencyHashMap =
     ArrayHashMap<SemverString, Dependency /* , SemverString::ArrayHashContext */>;
 
+#[derive(Default)]
 pub struct PackageJSON {
     pub name: Box<[u8]>,
     pub source: bun_ast::Source<'static>,
@@ -98,7 +99,7 @@ pub struct PackageJSON {
     // Values borrow the source buffer (lifetime-erased; owned by `source_contents`).
     pub config: Option<Box<StringArrayHashMap<&'static [u8]>>>,
 
-    pub(crate) package_manager_package_id: PackageID,
+    pub(crate) package_manager_package_id: OptionalPackageID,
     pub dependencies: DependencyMap,
     /// Used instead of `dependencies` for a package in node_modules, so that auto-install only
     /// parses the row it looks up. Each range is where a group's rows are in `json_tape`.
@@ -138,34 +139,6 @@ pub struct PackageJSON {
     pub(crate) imports: Option<ExportsMap>,
 }
 
-// hand-rolled `Default` because `#[derive(Default)]` would zero
-// `package_manager_package_id` (a valid lockfile id — typically the root
-// package). The field defaults to `Install.invalid_package_id` (= `u32::MAX`);
-// `node_fallbacks.rs` relies on `..Default::default()` matching that. Likewise
-// `arch`/`os` default to `*::all()`.
-impl Default for PackageJSON {
-    fn default() -> Self {
-        PackageJSON {
-            name: Box::default(),
-            source: bun_ast::Source::default(),
-            source_contents: Box::default(),
-            json_tape: None,
-            main_fields: MainFieldMap::default(),
-            module_type: ModuleType::default(),
-            version: Box::default(),
-            scripts: None,
-            config: None,
-            package_manager_package_id: INVALID_PACKAGE_ID,
-            dependencies: DependencyMap::default(),
-            installed_dependency_rows: Default::default(),
-            side_effects: SideEffects::default(),
-            browser_map: BrowserMap::default(),
-            exports: None,
-            imports: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IncludeScripts {
     IgnoreScripts,
@@ -188,7 +161,7 @@ impl PackageJSON {
     /// package.json.
     pub(crate) fn lists_dependencies(&self) -> bool {
         self.dependencies.map.count() > 0
-            || self.package_manager_package_id != INVALID_PACKAGE_ID
+            || self.package_manager_package_id.is_some()
             || self
                 .installed_dependency_rows
                 .iter()
@@ -216,27 +189,17 @@ impl PackageJSON {
 
 #[derive(Default)]
 pub enum SideEffects {
-    /// either `package.json` is missing "sideEffects", it is true, or some
-    /// other unsupported value. Treat all files as side effects
+    /// "sideEffects" is missing or has an unsupported value.
     #[default]
     Unspecified,
-    /// "sideEffects": false
+    True,
+    /// `false` or `[]`
     False,
-    /// "sideEffects": ["file.js", "other.js"]
-    Map(SideEffectsMap),
-    /// "sideEffects": ["side_effects/*.js"]. Patterns and paths have `/` for `\`, which a glob reads as an escape.
-    Glob(GlobList),
-    /// "sideEffects": ["file.js", "side_effects/*.js"] - mixed patterns
-    Mixed(MixedPatterns),
-}
-
-type SideEffectsMap = bun_collections::HashMap<StringHashMapUnownedKey, ()>;
-
-type GlobList = Vec<glob::Prepared<Box<[u8]>>>;
-
-pub struct MixedPatterns {
-    pub(crate) exact: SideEffectsMap,
-    pub(crate) globs: GlobList,
+    /// "sideEffects": ["./file.js", "side_effects/*.js"]. Relative to the package, with `/` for `\`, which a glob reads as an escape.
+    Listed {
+        exact: bun_collections::HashMap<StringHashMapUnownedKey, ()>,
+        globs: Vec<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 /// For text where `\` is no name on any platform, even behind a leading `/`: "sideEffects", globs and URLs.
@@ -245,44 +208,64 @@ fn with_slashes(text: &[u8]) -> Cow<'_, [u8]> {
 }
 
 impl SideEffects {
-    pub(crate) fn has_side_effects(&self, path: &[u8]) -> bool {
-        match self {
-            SideEffects::Unspecified => true,
-            SideEffects::False => false,
-            SideEffects::Map(map) => map.contains_key(&StringHashMapUnownedKey::init(path)),
-            SideEffects::Glob(glob_list) => {
-                let normalized_path = with_slashes(path);
+    fn parse(json: &js_ast::Expr) -> SideEffects {
+        let js_ast::ExprData::EArrayJSON(array) = &json.data else {
+            return match json.as_bool() {
+                Some(true) => SideEffects::True,
+                Some(false) => SideEffects::False,
+                None => SideEffects::Unspecified,
+            };
+        };
 
-                for pattern in glob_list.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
-            }
-            SideEffects::Mixed(mixed) => {
-                // First check exact matches
-                if mixed
-                    .exact
-                    .contains_key(&StringHashMapUnownedKey::init(path))
-                {
-                    return true;
-                }
-                // Then check glob patterns with normalized path
-                let normalized_path = with_slashes(path);
+        let mut exact = bun_collections::HashMap::default();
+        let mut globs = Vec::new();
+        for item in array.get().items().iter().filter_map(|item| item.as_str()) {
+            // https://github.com/webpack/webpack/blob/ed175cd22f89eb9fecd0a70572a3fd0be028e77c/lib/optimize/SideEffectsFlagPlugin.js
+            let item = with_slashes(item);
+            let start: &[u8] = match strings::contains_char(&item, b'/') {
+                true => b".",
+                false => b"**",
+            };
+            let pattern: &[u8] = &Path::join(&[start, &item]).into_portable();
 
-                for pattern in mixed.globs.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
+            // "./[id].js" is a glob and the name of a file.
+            let _ = exact.insert(StringHashMapUnownedKey::init(pattern), ());
+            if strings::index_of_any(pattern, b"*?[{").is_some()
+                || glob::has_extglob_prefix(pattern)
+            {
+                globs.push(glob::Prepared::new(pattern.into()));
             }
+        }
+        match exact.is_empty() {
+            true => SideEffects::False,
+            false => SideEffects::Listed { exact, globs },
         }
     }
 }
 
 impl PackageJSON {
+    /// What "sideEffects" says of the file at `path`. `None` if there is neither that nor a name:
+    /// the `{"type": "module"}` in a "dist" folder leaves it to its package.
+    pub(crate) fn side_effects_of(&self, path: &[u8]) -> Option<js_ast::SideEffects> {
+        Some(match &self.side_effects {
+            SideEffects::Unspecified if self.name.is_empty() => return None,
+            SideEffects::Unspecified | SideEffects::True => js_ast::SideEffects::HasSideEffects,
+            SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
+            SideEffects::Listed { exact, globs } => {
+                let dir = bun_paths::dirname_or_root(self.source.path.text);
+                let relative = Path::relative(dir, path);
+                let relative = with_slashes(&relative);
+                if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
+                    || globs.iter().any(|glob| glob.r#match(&relative).matches())
+                {
+                    js_ast::SideEffects::HasSideEffects
+                } else {
+                    js_ast::SideEffects::NoSideEffectsPackageJsonArray
+                }
+            }
+        })
+    }
+
     pub fn parse_macros_json(
         macros: js_ast::Expr,
         log: &bun_ast::Log,
@@ -443,20 +426,7 @@ impl PackageJSON {
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
 
-        let parsed_json = match r.caches.json.parse_package_json(r_log, &json_source) {
-            Ok(Some(v)) => v,
-            Ok(None) => return None,
-            Err(err) => {
-                if cfg!(debug_assertions) {
-                    Output::print_error(format_args!(
-                        "{}: JSON parse error: {}",
-                        bstr::BStr::new(package_json_path),
-                        bstr::BStr::new(err.name())
-                    ));
-                }
-                return None;
-            }
-        };
+        let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
 
         if !json.is_object() {
@@ -480,7 +450,7 @@ impl PackageJSON {
             main_fields: MainFieldMap::default(),
             scripts: None,
             config: None,
-            package_manager_package_id: INVALID_PACKAGE_ID,
+            package_manager_package_id: OptionalPackageID::NONE,
             dependencies: DependencyMap::default(),
             installed_dependency_rows: Default::default(),
             side_effects: SideEffects::Unspecified,
@@ -555,8 +525,7 @@ impl PackageJSON {
                     if !str.is_empty() {
                         package_json
                             .main_fields
-                            .put(main, converted_spelling(str, from_portable_rooted).into())
-                            .expect("unreachable");
+                            .put(main, converted_spelling(str, from_portable_rooted).into());
                     }
                 }
             }
@@ -584,39 +553,19 @@ impl PackageJSON {
 
                     // Remap all files in the browser field
                     for prop in obj.get().properties() {
-                        // Normalize the path so we can compare against it without getting
-                        // confused by "./". There is no distinction between package paths and
-                        // relative paths for these values because some tools (i.e. Browserify)
-                        // don't make such a distinction.
-                        //
-                        // This leads to weird things like a mapping for "./foo" matching an
-                        // import of "foo", but that's actually not a bug. Or arguably it's a
-                        // bug in Browserify but we have to replicate this bug because packages
-                        // do this in the wild.
-                        let key = Path::join(&[b".", &with_slashes(prop.key.slice())]);
-                        let key = match bun_paths::without_trailing_sep(&key) {
-                            b"." => b"",
-                            key => key,
-                        };
+                        let key = &crate::browser_map::normalize_key(prop.key.slice());
 
                         match &prop.value {
                             js_ast::E::JsonValue::String(str) => {
                                 // If this is a string, it's a replacement package
-                                package_json
-                                    .browser_map
-                                    .put(
-                                        key,
-                                        converted_spelling(str.slice(), from_portable_specifier)
-                                            .into(),
-                                    )
-                                    .expect("unreachable");
+                                package_json.browser_map.put(
+                                    key,
+                                    converted_spelling(str.slice(), from_portable_specifier).into(),
+                                );
                             }
                             js_ast::E::JsonValue::Boolean(boolean) => {
                                 if !*boolean {
-                                    package_json
-                                        .browser_map
-                                        .put(key, Box::default())
-                                        .expect("unreachable");
+                                    package_json.browser_map.put(key, Box::default());
                                 }
                             }
                             _ => {
@@ -652,98 +601,8 @@ impl PackageJSON {
             }
         }
 
-        if let Some(side_effects_field) = json.get(b"sideEffects") {
-            if let Some(boolean) = side_effects_field.as_bool() {
-                if !boolean {
-                    package_json.side_effects = SideEffects::False;
-                }
-            } else if let js_ast::ExprData::EArrayJSON(e_array) = &side_effects_field.data {
-                // Handle arrays, including empty arrays
-                let items = e_array.get().items();
-                let mut map = SideEffectsMap::default();
-                let mut glob_list = GlobList::default();
-                let mut has_globs = false;
-                let mut has_exact = false;
-
-                // First pass: check if we have glob patterns and exact patterns
-                for item in items {
-                    if let Some(name) = item.as_str() {
-                        if strings::contains_char(name, b'*')
-                            || strings::contains_char(name, b'?')
-                            || strings::contains_char(name, b'[')
-                            || strings::contains_char(name, b'{')
-                            || glob::has_extglob_prefix(name)
-                        {
-                            has_globs = true;
-                        } else {
-                            has_exact = true;
-                        }
-                    }
-                }
-
-                let dir = json_source.path.name().dir_with_trailing_slash();
-                let in_package = |name: &[u8]| Path::join(&[dir, &with_slashes(name)]);
-
-                // If the array is empty, treat it as false (no side effects)
-                if !has_globs && !has_exact {
-                    package_json.side_effects = SideEffects::False;
-                } else if has_globs && has_exact {
-                    // Mixed patterns - use both exact and glob matching
-                    map.reserve(items.len());
-                    glob_list.reserve(items.len());
-
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            let pattern: &[u8] = &in_package(name);
-
-                            if strings::contains_char(name, b'*')
-                                || strings::contains_char(name, b'?')
-                                || strings::contains_char(name, b'[')
-                                || strings::contains_char(name, b'{')
-                                || glob::has_extglob_prefix(name)
-                            {
-                                glob_list.push(glob::Prepared::new(with_slashes(pattern).into()));
-                            } else {
-                                let _ = map.insert(StringHashMapUnownedKey::init(pattern), ());
-                            }
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Mixed(MixedPatterns {
-                        exact: map,
-                        globs: glob_list,
-                    });
-                } else if has_globs {
-                    // Only glob patterns
-                    glob_list.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            let pattern: &[u8] = &in_package(name);
-                            glob_list.push(glob::Prepared::new(with_slashes(pattern).into()));
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Glob(glob_list);
-                } else {
-                    // Only exact matches
-                    map.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            let _ =
-                                map.insert(StringHashMapUnownedKey::init(&in_package(name)), ());
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Map(map);
-                }
-            }
+        if let Some(side_effects) = json.get(b"sideEffects") {
+            package_json.side_effects = SideEffects::parse(&side_effects);
         }
 
         if INCLUDE_DEPENDENCIES == IncludeDependencies::Main
@@ -751,7 +610,7 @@ impl PackageJSON {
         {
             'update_dependencies: {
                 if let Some(pkg) = package_id {
-                    package_json.package_manager_package_id = pkg;
+                    package_json.package_manager_package_id = pkg.into();
                     break 'update_dependencies;
                 }
 
@@ -779,8 +638,8 @@ impl PackageJSON {
                                         &dependency_version,
                                         &package_json.version,
                                     ) {
-                                        package_json.package_manager_package_id = resolved;
-                                        if resolved > 0 {
+                                        package_json.package_manager_package_id = resolved.into();
+                                        if resolved > PackageID::ROOT {
                                             break 'update_dependencies;
                                         }
                                     }
@@ -867,8 +726,7 @@ impl PackageJSON {
                     package_json
                         .dependencies
                         .map
-                        .ensure_total_capacity(total_dependency_count)
-                        .expect("unreachable");
+                        .ensure_total_capacity(total_dependency_count);
 
                     for group in dependency_groups {
                         if let Some(group_json) = json.get(group.prop()) {
@@ -940,7 +798,7 @@ impl PackageJSON {
                     };
                     let obj = obj.get();
                     let mut map = StringArrayHashMap::<&'static [u8]>::default();
-                    map.ensure_total_capacity(obj.properties().len()).ok()?;
+                    map.ensure_total_capacity(obj.properties().len());
                     for p in obj.properties() {
                         let key = p.key.slice();
                         let Some(value) = p.value.as_str() else {
@@ -1600,6 +1458,13 @@ impl<'a> ESModule<'a> {
     }
 
     pub(crate) fn resolve_imports(&mut self, specifier: &[u8], imports: &Entry) -> Resolution {
+        if specifier == b"#" {
+            return Resolution {
+                status: Status::InvalidModuleSpecifier,
+                ..Default::default()
+            };
+        }
+
         if !matches!(imports.data, EntryData::Map(_)) {
             return Resolution {
                 status: Status::InvalidPackageConfiguration,
@@ -2180,6 +2045,7 @@ impl<'a> ESModule<'a> {
                         || result.status == Status::Null
                     {
                         last_exception = result.status;
+                        continue;
                     }
 
                     if result.status.is_undefined() {

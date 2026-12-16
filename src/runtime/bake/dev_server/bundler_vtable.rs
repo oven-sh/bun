@@ -10,10 +10,7 @@ bun_bundler::link_impl_DevServerHandle! {
     Bake for DevServer => |this| {
         barrel_needed_exports() => &raw mut (*this).barrel_needed_exports,
         log_for_resolution_failures(abs_path, graph) => {
-            match (*this).get_log_for_resolution_failures(abs_path, graph) {
-                Ok(log) => log,
-                Err(_) => bun_alloc::out_of_memory(),
-            }
+            (*this).get_log_for_resolution_failures(abs_path, graph)
         },
         finalize_bundle(bv2, result, had_sent_hmr_event) => {
             // `bv2` borrows the `Transpiler`s stored inline in `DevServer`
@@ -23,18 +20,17 @@ bun_bundler::link_impl_DevServerHandle! {
                 .map_err(|e| bun_bundler::Error::from(crate::Error::from(e)))
         },
         handle_parse_task_failure(err, graph, abs_path, log, bv2) => {
-            (*this)
-                .handle_parse_task_failure(&err.into(), graph, abs_path, &*log, &mut *bv2)
-                .map_err(Into::into)
+            (*this).handle_parse_task_failure(&err.into(), graph, abs_path, &*log, &mut *bv2);
+            Ok(())
         },
         put_or_overwrite_asset(path, contents, content_hash) => {
             let blob = crate::webcore::blob::Any::from_owned_slice(contents.to_vec());
-            (*this).put_or_overwrite_asset(path, blob, content_hash).map_err(Into::into)
+            (*this).put_or_overwrite_asset(path, blob, content_hash);
+            Ok(())
         },
         track_resolution_failure(import_source, specifier, renderer, loader) => {
-            (*this)
-                .track_resolution_failure(import_source, specifier, renderer, loader)
-                .map_err(Into::into)
+            (*this).track_resolution_failure(import_source, specifier, renderer, loader);
+            Ok(())
         },
         is_file_cached(abs_path, side) => {
             (*this).is_file_cached(abs_path, side).map(|e| {
@@ -60,18 +56,12 @@ bun_bundler::link_impl_DevServerHandle! {
             finalized
         },
         register_barrel_with_deferrals(path) => {
-            let _ = (*this)
-                .barrel_files_with_deferrals
-                .get_or_put(path)
-                .map_err(|_| bun_alloc::out_of_memory());
+            (*this).barrel_files_with_deferrals.insert(path, ());
             Ok(())
         },
         register_barrel_export(barrel_path, alias) => {
-            // Silently drop on alloc failure.
-            let Ok(gop) = (*this).barrel_needed_exports.get_or_put(barrel_path) else {
-                return;
-            };
-            let _ = gop.value_ptr.get_or_put(alias);
+            let needed = (*this).barrel_needed_exports.entry_ref(barrel_path).or_default();
+            needed.fetch_put(alias, ());
         },
     }
 }

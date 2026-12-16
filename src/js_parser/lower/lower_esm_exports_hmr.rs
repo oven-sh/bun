@@ -114,15 +114,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // When React Fast Refresh needs to tag the default export, the statement
                 // cannot be moved, since a local reference is required.
                 if p.options.features.react_fast_refresh
-                    && matches!(st.value, js_ast::StmtOrExpr::Stmt(s) if matches!(s.data, js_ast::StmtData::SFunction(_)))
+                    && let js_ast::StmtOrExpr::Stmt(s) = &st.value
+                    && let js_ast::StmtData::SFunction(f) = s.data
                 {
                     'fast_refresh_edge_case: {
-                        let js_ast::StmtOrExpr::Stmt(s) = &st.value else {
-                            unreachable!()
-                        };
-                        let js_ast::StmtData::SFunction(f) = s.data else {
-                            unreachable!()
-                        };
                         let Some(symbol) = f.func.name else {
                             break 'fast_refresh_edge_case;
                         };
@@ -189,7 +184,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             })?;
                         self.last_part
                             .symbol_uses
-                            .put_no_clobber(temp_id, js_ast::symbol::Use::unscoped(1))?;
+                            .put_no_clobber(temp_id, js_ast::symbol::Use::unscoped(1));
                         VecExt::append(&mut p.current_scope.generated, temp_id);
 
                         self.export_props.push(G::Property {
@@ -293,7 +288,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.loc,
                     None,
                     stmt.loc,
-                )?;
+                );
                 for item in st.items.slice_mut().iter_mut() {
                     let ref_ = item.name.ref_;
                     let symbol = &mut p.symbols[ref_.inner_index() as usize];
@@ -335,7 +330,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.loc,
                     None,
                     stmt.loc,
-                )?;
+                );
 
                 if let Some(alias) = &st.alias {
                     // 'export * as ns from' creates one named property.
@@ -364,6 +359,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // named/default imports here as we always rewrite them as
             // full qualified property accesses (needed for live-bindings)
             js_ast::StmtData::SImport(st) => {
+                // To the HMR runtime the source of a module is another module than the module itself.
+                let record = &p.import_records.items()[st.import_record_index as usize];
+                if record.phase == bun_ast::ImportPhase::Source {
+                    self.stmts.push(stmt);
+                    return Ok(());
+                }
                 let _ = self.deduplicated_import(
                     p,
                     st.import_record_index,
@@ -372,7 +373,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     st.star_name_loc,
                     st.default_name,
                     stmt.loc,
-                )?;
+                );
                 return Ok(());
             }
             _ => stmt,
@@ -393,11 +394,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         star_name_loc: bun_ast::Loc,
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
-    ) -> Result<DeduplicatedImportResult, AllocError> {
+    ) -> DeduplicatedImportResult {
         let path_text = p.import_records.items()[import_record_index as usize]
             .path
             .text;
-        let gop = self.imports_seen.get_or_put(path_text)?;
+        let gop = self.imports_seen.get_or_put(path_text);
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't
@@ -437,10 +438,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             if namespace_ref.is_valid() {
                 if !stmt.namespace_ref.is_valid() {
                     stmt.namespace_ref = namespace_ref;
-                    return Ok(DeduplicatedImportResult {
+                    return DeduplicatedImportResult {
                         namespace_ref,
                         import_record_index: stmt.import_record_index,
-                    });
+                    };
                 } else {
                     // Erase this namespace ref, but since it may be used in
                     // existing AST trees, a link must be established.
@@ -463,10 +464,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.default_name = Some(dn);
                 }
             }
-            return Ok(DeduplicatedImportResult {
+            return DeduplicatedImportResult {
                 namespace_ref: stmt.namespace_ref,
                 import_record_index: stmt.import_record_index,
-            });
+            };
         }
 
         self.stmts.push(Stmt::alloc(
@@ -477,7 +478,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 items,
                 namespace_ref,
                 star_name_loc,
-                phase_defer: false,
             },
             loc,
         ));
@@ -485,10 +485,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         *gop.value_ptr = ImportRef {
             stmt_index: u32::try_from(self.stmts.len() - 1).expect("int cast"),
         };
-        Ok(DeduplicatedImportResult {
+        DeduplicatedImportResult {
             namespace_ref,
             import_record_index,
-        })
+        }
     }
 
     fn visit_binding_to_export<'p, const TS: bool>(
@@ -572,7 +572,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 })?;
             self.last_part
                 .symbol_uses
-                .put_no_clobber(arg1, js_ast::symbol::Use::unscoped(1))?;
+                .put_no_clobber(arg1, js_ast::symbol::Use::unscoped(1));
             VecExt::append(&mut p.current_scope.generated, arg1);
 
             // 'get abc() { return abc }'
@@ -611,6 +611,23 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
+    fn take_exports_object(&mut self) -> Expr {
+        let star_props = core::mem::take(&mut self.export_star_props);
+        let mut props = core::mem::take(&mut self.export_props);
+        for prop in &mut props {
+            if let Some(key) = &prop.key {
+                prop.flags |= E::own_key_property_flags(key);
+            }
+        }
+        Expr::init(
+            E::Object {
+                properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
+                ..Default::default()
+            },
+            bun_ast::Loc::EMPTY,
+        )
+    }
+
     pub(crate) fn finalize<'p, const TS: bool>(
         &mut self,
         p: &mut P<'p, '_, TS>,
@@ -621,15 +638,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         head_parts: &mut [js_ast::Part],
     ) -> Result<(), AllocError> {
         if !self.export_star_props.is_empty() || !self.export_props.is_empty() {
-            let star_props = core::mem::take(&mut self.export_star_props);
-            let props = core::mem::take(&mut self.export_props);
-            let obj = Expr::init(
-                E::Object {
-                    properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
-                    ..Default::default()
-                },
-                bun_ast::Loc::EMPTY,
-            );
+            let obj = self.take_exports_object();
 
             // `hmr.exports = ...`
             self.stmts.push(Stmt::alloc(
@@ -654,7 +663,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // mark a dependency on module_ref so it is renamed
             self.last_part
                 .symbol_uses
-                .put(p.module_ref, js_ast::symbol::Use::unscoped(1))?;
+                .put(p.module_ref, js_ast::symbol::Use::unscoped(1));
             self.last_part
                 .declared_symbols
                 .append(js_ast::DeclaredSymbol {
@@ -705,7 +714,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             for i in 0..part.symbol_uses.count() {
                 let k = part.symbol_uses.keys()[i];
                 let v = part.symbol_uses.values()[i];
-                let gop = self.last_part.symbol_uses.get_or_put(k)?;
+                let gop = self.last_part.symbol_uses.get_or_put(k);
                 if !gop.found_existing {
                     *gop.value_ptr = v;
                 } else {

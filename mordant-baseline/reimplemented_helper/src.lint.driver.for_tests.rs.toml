@@ -1,0 +1,2 @@
+[bun_lint_driver]
+"reimplemented_helper:src/lint/driver/for_tests.rs" = 1

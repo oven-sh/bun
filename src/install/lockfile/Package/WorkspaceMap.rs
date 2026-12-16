@@ -24,7 +24,6 @@ pub(crate) struct WorkspaceMap {
 
 type Map = StringArrayHashMap<Entry>;
 
-#[derive(Default)]
 pub struct Entry {
     pub(crate) name: Box<[u8]>,
     pub(crate) version: Option<Box<[u8]>>,
@@ -102,13 +101,8 @@ impl WorkspaceMap {
     }
 
     /// `key` is the member's directory relative to the workspace root.
-    fn insert(&mut self, key: &[u8], value: Entry) -> Result<(), bun_alloc::AllocError> {
-        let entry = self.map.get_or_put(key)?;
-        if !entry.found_existing {
-            *entry.key_ptr = Box::<[u8]>::from(key);
-        }
-        *entry.value_ptr = value;
-        Ok(())
+    fn insert(&mut self, key: &[u8], value: Entry) {
+        self.map.put(key, value)
     }
 }
 
@@ -199,7 +193,7 @@ fn process_workspace_name(
 
     let name = match workspace_json.root.get(b"name") {
         Some(name_expr) => name_expr
-            .as_string_cloned(&scratch)?
+            .as_string_cloned(&scratch)
             .filter(|name| !name.is_empty()),
         None => None,
     };
@@ -222,18 +216,15 @@ fn process_workspace_name(
         return Ok(None);
     };
 
-    let hoisting_limits: Option<Box<[u8]>> = match workspace_json
+    let hoisting_limits: Option<Box<[u8]>> = workspace_json
         .root
         .get(b"installConfig")
         .and_then(|c| c.get(b"hoistingLimits"))
-    {
-        Some(h) => Some(match h.as_string_cloned(&scratch)? {
+        .map(|h| match h.as_string_cloned(&scratch) {
             Some(v) => Box::<[u8]>::from(v),
             // present but not a string
             None => Box::<[u8]>::from(&b"<non-string>"[..]),
-        }),
-        None => None,
-    };
+        });
     let entry = Entry {
         name: Box::<[u8]>::from(name),
         hoisting_limits: hoisting_limits.as_deref() == Some(b"workspaces".as_slice()),
@@ -244,7 +235,7 @@ fn process_workspace_name(
         },
         version: 'brk: {
             if let Some(version_expr) = workspace_json.root.get(b"version") {
-                if let Some(version) = version_expr.as_string_cloned(&scratch)? {
+                if let Some(version) = version_expr.as_string_cloned(&scratch) {
                     break 'brk Some(Box::<[u8]>::from(version));
                 }
             }
@@ -432,14 +423,14 @@ impl WorkspaceMap {
             let Some(workspace_entry) = workspace_entry else {
                 continue;
             };
-            workspace_names.insert(&dir, workspace_entry)?;
+            workspace_names.insert(&dir, workspace_entry);
         }
 
         if workspace_globs.len() > 0 {
             for user_pattern in &workspace_globs {
                 let glob_pattern: &[u8] = &Path::join(&[user_pattern, b"package.json"]);
 
-                let mut walker = match GlobWalker::init_with_cwd(
+                let mut walker = GlobWalker::init_with_cwd(
                     glob_pattern,
                     root_dir,
                     glob::walk::Options {
@@ -447,15 +438,8 @@ impl WorkspaceMap {
                         ..Default::default()
                     },
                     Some(ignored_workspace_paths),
-                )? {
-                    Ok(mut w) => {
-                        w.follow_matched_symlinks();
-                        w
-                    }
-                    Err(e) => {
-                        return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
-                    }
-                };
+                );
+                walker.follow_matched_symlinks();
                 let mut iter = glob::walk::Iterator::new(&mut walker);
                 if let Err(e) = iter.init()? {
                     return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
@@ -548,7 +532,7 @@ impl WorkspaceMap {
                             is_behind_link,
                             ..workspace_entry
                         },
-                    )?;
+                    );
                 }
             }
         }

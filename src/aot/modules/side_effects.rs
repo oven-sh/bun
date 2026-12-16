@@ -21,6 +21,9 @@ fn is_pattern(entry: &[u8]) -> bool {
 }
 
 pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
+    if strings::index_of_any(entry, b"/\\").is_none() {
+        return names(directory, &[b"**/", entry].concat(), path);
+    }
     match is_pattern(entry) {
         true => {
             // Hides the escapes from the join, which reads `\` as `/`.
@@ -69,7 +72,7 @@ mod tests {
 
     #[test]
     fn listed_path_has_side_effects() {
-        for entries in [[b"./a.js".as_slice()], [b"a.js"], [b"lib/../a.js"]] {
+        for entries in [[b"./a.js".as_slice()], [b"lib/../a.js"]] {
             assert!(
                 !is_free(&entries, "a.js"),
                 "{:?}",
@@ -82,7 +85,8 @@ mod tests {
 
     #[test]
     fn file_that_pattern_matches_has_side_effects() {
-        let cases: [(&[u8], &[&str], &[&str]); 5] = [
+        let cases: [(&[u8], &[&str], &[&str]); 6] = [
+            (b"a.js", &["a.js", "lib/a.js"], &["b.js", "lib/ba.js"]),
             (
                 b"./lib/*.js",
                 &["lib/a.js"],

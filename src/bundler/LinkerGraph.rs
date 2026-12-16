@@ -82,12 +82,16 @@ pub mod js_meta {
     pub struct ExportData {
         pub(crate) potentially_ambiguous_export_star_refs: AstVec<ImportData>,
         pub(crate) data: ImportTracker,
+        /// The `export *` on the way to this export that calls the wrapper of its file. Nothing
+        /// else keeps that statement if it is in a file without side effects.
+        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
     impl Default for ExportData {
         fn default() -> Self {
             Self {
                 potentially_ambiguous_export_star_refs: AstAlloc::vec(),
                 data: ImportTracker::default(),
+                initialized_by: None,
             }
         }
     }
@@ -119,10 +123,10 @@ pub mod js_meta {
                 Self::None => {
                     let mut set =
                         ArrayHashMap::<&'static [u8], (), AutoContext, AstAlloc>::default();
-                    bun_core::handle_oom(set.put(alias, ()));
+                    set.put(alias, ());
                     *self = Self::Partial(set);
                 }
-                Self::Partial(set) => bun_core::handle_oom(set.put(alias, ())),
+                Self::Partial(set) => set.put(alias, ()),
             }
         }
         pub fn merge_partial(&mut self, aliases: &[bun_ast::StoreStr]) {
@@ -144,6 +148,14 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
+        /// Of a lazy export: an importer wrote `* as ns`, or a key that is not an identifier.
+        pub(crate) needs_string_exports: bool,
+        /// Entry points are linked together, so one of them may also be a part of another.
+        pub(crate) is_imported: bool,
+        /// A `require()` in a `try` block loads this file, directly or through other files.
+        pub(crate) is_required_in_try: bool,
+        /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
+        pub(crate) needs_late_fold: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;
@@ -243,7 +255,7 @@ pub struct LinkerGraph<'a> {
     pub(crate) is_scb_bitset: BitSet,
 
     /// This is for cross-module inlining of detected inlinable constants
-    // const_values: bun_ast::Ast::ConstValuesMap,
+    pub(crate) const_values: bun_ast::ConstValuesMap,
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
@@ -297,6 +309,7 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
+            const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
@@ -370,7 +383,7 @@ pub(crate) fn add_part_to_file(
     top_level_symbols_to_parts: &[bundled_ast::TopLevelSymbolToParts],
     id: u32,
     part: Part,
-) -> Result<u32, bun_alloc::AllocError> {
+) -> u32 {
     let part_id = parts[id as usize].len() as u32;
     parts[id as usize].push(part);
 
@@ -405,7 +418,7 @@ pub(crate) fn add_part_to_file(
         slot.push(part_id);
     });
 
-    Ok(part_id)
+    part_id
 }
 
 /// The columns that say which part declares and which part uses a symbol.
@@ -431,9 +444,9 @@ impl SymbolUseColumns<'_, '_> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if count == 0 {
-            return Ok(());
+            return;
         }
         bun_core::scoped_log!(
             LinkerGraph,
@@ -459,9 +472,9 @@ impl SymbolUseColumns<'_, '_> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if use_count == 0 {
-            return Ok(());
+            return;
         }
 
         let exports_ref_v = self.exports_ref[source_index as usize];
@@ -471,7 +484,7 @@ impl SymbolUseColumns<'_, '_> {
         {
             let part: &mut Part =
                 &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize];
-            let uses_entry = part.symbol_uses.get_or_put(ref_)?;
+            let uses_entry = part.symbol_uses.get_or_put(ref_);
             if !uses_entry.found_existing {
                 *uses_entry.value_ptr = symbol::Use::unscoped(use_count);
             } else {
@@ -502,7 +515,7 @@ impl SymbolUseColumns<'_, '_> {
                     },
                     ..Default::default()
                 },
-            )?;
+            );
         }
 
         // Pull in all parts that declare this symbol
@@ -518,7 +531,6 @@ impl SymbolUseColumns<'_, '_> {
             source_index: source_index_to_import_from,
             part_index: part_id,
         }));
-        Ok(())
     }
 }
 
@@ -592,7 +604,7 @@ impl<'a> LinkerGraph<'a> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns()
             .generate_runtime_symbol_import_and_use(
                 source_index,
@@ -602,11 +614,7 @@ impl<'a> LinkerGraph<'a> {
             )
     }
 
-    pub(crate) fn add_part_to_file(
-        &mut self,
-        id: u32,
-        part: Part,
-    ) -> Result<u32, bun_alloc::AllocError> {
+    pub(crate) fn add_part_to_file(&mut self, id: u32, part: Part) -> u32 {
         let ast = self.ast.split_mut();
         add_part_to_file(
             ast.parts,
@@ -624,7 +632,7 @@ impl<'a> LinkerGraph<'a> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns().generate_symbol_import_and_use(
             source_index,
             part_index,
@@ -808,7 +816,11 @@ impl<'a> LinkerGraph<'a> {
             self.symbols = symbol::Map::init_list(symbols);
         }
 
-        // TODO: const_values
+        for const_values in self.ast.items_const_values() {
+            for (&ref_, &value) in const_values.keys().iter().zip(const_values.values()) {
+                self.const_values.put(ref_, value);
+            }
+        }
 
         {
             let mut count: usize = 0;
@@ -816,7 +828,7 @@ impl<'a> LinkerGraph<'a> {
                 count += ts_enums.count();
             }
             if count > 0 {
-                self.ts_enums.ensure_total_capacity(count)?;
+                self.ts_enums.ensure_total_capacity(count);
                 for ts_enums in self.ast.items_ts_enums().iter() {
                     debug_assert_eq!(ts_enums.keys().len(), ts_enums.values().len());
                     for (key, value) in ts_enums.keys().iter().zip(ts_enums.values().iter()) {
@@ -837,9 +849,7 @@ impl<'a> LinkerGraph<'a> {
             .enumerate()
         {
             let mut resolved = ResolvedExports::default();
-            resolved
-                .ensure_total_capacity(src.count())
-                .expect("unreachable");
+            resolved.ensure_total_capacity(src.count());
             debug_assert_eq!(src.keys().len(), src.values().len());
             for (key, value) in src.keys().iter().zip(src.values().iter()) {
                 resolved.put_assume_capacity(

@@ -136,7 +136,8 @@ pub fn apply_standalone_runtime_flags(
     use bun_options_types::schema::api::DotEnvBehavior;
     let disable_env = graph.flags.contains(Flags::DISABLE_DEFAULT_ENV_FILES);
     b.options.env.disable_default_env_files = disable_env;
-    b.options.env.behavior = if disable_env {
+    // `disable` also drops `--env-file`, and inlines `NODE_ENV` into code from disk.
+    b.options.env.behavior = if disable_env && graph.compiled_program.is_none() {
         DotEnvBehavior::disable
     } else {
         DotEnvBehavior::LoadAllWithoutInlining
@@ -146,24 +147,11 @@ pub fn apply_standalone_runtime_flags(
     b.resolver.opts.load_package_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_PACKAGE_JSON);
 }
 
-// A runtime `suffix: &[u8]` parameter cannot be
-// const-concatenated. All callers pass either `""` or `"root/"`, so the runtime
-// variant special-cases those two literals (`unreachable!` guards anything new).
-pub fn target_base_public_path(
-    target: bun_core::Environment::OperatingSystem,
-    suffix: &'static [u8],
-) -> &'static [u8] {
+/// [`BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX`] of `target`.
+pub fn target_base_public_path(target: bun_core::Environment::OperatingSystem) -> &'static [u8] {
     match target {
-        bun_core::Environment::OperatingSystem::Windows => match suffix {
-            b"" => b"B:/~BUN/",
-            b"root/" => b"B:/~BUN/root/",
-            _ => unreachable!("target_base_public_path: unsupported suffix literal"),
-        },
-        _ => match suffix {
-            b"" => b"/$bunfs/",
-            b"root/" => b"/$bunfs/root/",
-            _ => unreachable!("target_base_public_path: unsupported suffix literal"),
-        },
+        bun_core::Environment::OperatingSystem::Windows => b"B:/~BUN/root/",
+        _ => b"/$bunfs/root/",
     }
 }
 
@@ -327,11 +315,11 @@ impl StandaloneModuleGraph {
             }
             let rel = &key[prefix.len()..];
             if recursive {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             } else if let Some(sep) = strings::index_of_char(rel, b'/') {
-                let _ = seen.put(&rel[..sep as usize], SourcePathKind::Directory);
+                seen.put(&rel[..sep as usize], SourcePathKind::Directory);
             } else {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             }
         };
         // An entry point that was compiled ahead of time is listed below, under the name of its source, and so is an embedded copy of that source, which has a later record with the same module.
@@ -1534,7 +1522,7 @@ impl StandaloneModuleGraph {
                     slice_to_z(raw_const, raw_len, module.bytecode_origin_path),
                 )
             };
-            let _ = modules.put(
+            modules.put(
                 name.as_bytes(),
                 File {
                     name: name.as_bytes(),
@@ -1604,10 +1592,9 @@ impl StandaloneModuleGraph {
             let mut rest: &[u8] = key;
             while let Some(sep) = strings::last_index_of_char(rest, b'/') {
                 rest = &rest[..sep as usize];
-                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.contains_key(rest) {
+                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.insert(rest, ()).is_some() {
                     break;
                 }
-                let _ = dirs.put(rest, ());
             }
         }
         if let Some(program) = &compiled_program {
@@ -1874,7 +1861,7 @@ pub(crate) fn to_bytes(
         string_builder.cap += compiled_program::capacity(program);
     }
 
-    string_builder.allocate()?;
+    string_builder.allocate();
 
     let mut module_files: Vec<&OutputFile> = Vec::with_capacity(module_count);
     let mut entry_point_file: Option<&OutputFile> = None;
@@ -1892,8 +1879,8 @@ pub(crate) fn to_bytes(
 
         // Same `[name]` and `[hash]` means the same bytes: keep the first copy.
         if seen_paths
-            .get_or_put(module_dest_path(output_file))?
-            .found_existing
+            .insert(module_dest_path(output_file), ())
+            .is_some()
         {
             continue;
         }
@@ -2372,7 +2359,7 @@ impl CompileErrorReason {
     pub fn message(self) -> &'static [u8] {
         match self {
             CompileErrorReason::NoEntryPoint => b"No entry point found for compilation",
-            CompileErrorReason::NoOutputFiles => b"No output files to bundle",
+            CompileErrorReason::NoOutputFiles => options::NO_SCRIPT_TO_START.as_bytes(),
         }
     }
 }
@@ -2382,6 +2369,13 @@ impl CompileError {
         let mut v = Vec::new();
         let _ = write!(&mut v, "{}", args);
         CompileError::Message(v)
+    }
+
+    fn is_directory(outfile: &[u8]) -> CompileError {
+        CompileError::fmt(format_args!(
+            "{} is a directory. Please choose a different --outfile or delete the directory",
+            bstr::BStr::new(outfile)
+        ))
     }
 
     pub fn slice(&self) -> &[u8] {
@@ -2412,19 +2406,127 @@ pub(crate) struct TemporaryExecutable {
 }
 
 impl TemporaryExecutable {
-    fn create(template: &ZStr, dir: Fd, path: path::Path) -> bun_sys::Result<Self> {
+    /// Beside the output file, so that a rename puts it in place.
+    fn create_beside(
+        output_path: &path::Path,
+        root_dir: Fd,
+        template: Option<&ZStr>,
+        mode: bun_sys::Mode,
+    ) -> Result<Self, CompileError> {
+        let mut temp_name_buf = bun_paths::path_buffer_pool::get();
+        let temp_name = bun_fs::FileSystem::tmpname(
+            b"bun-build",
+            &mut temp_name_buf[..],
+            // tmpname OR's this seed with nano_timestamp(). milli_timestamp() is a
+            // bit-subset of nanos and so adds zero entropy; fast_random() is seeded
+            // from the OS CSPRNG per process, which keeps concurrent
+            // `bun build --compile` invocations from colliding on the same temp
+            // name in a shared directory (the per-process counter is always 0 here).
+            bun_core::fast_random(),
+        )
+        .map_err(|e| {
+            CompileError::fmt(format_args!(
+                "failed to get temporary file name: {}",
+                <&str>::from(e)
+            ))
+        })?;
+        let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
+        Self::create(template, root_dir, temp_path, mode).map_err(|err| {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let directory = match output_path.dirname() {
+                Some(directory) => directory,
+                None => bun_sys::get_fd_path(root_dir, &mut buf).map_or(&b"."[..], |path| path),
+            };
+            CompileError::fmt(format_args!(
+                "failed to create a temporary file in {}: {}",
+                bstr::BStr::new(directory),
+                bstr::BStr::new(err.name())
+            ))
+        })
+    }
+
+    #[cfg(windows)]
+    fn move_to(
+        self,
+        output_path: &path::Path,
+        _root_dir: Fd,
+        outfile: &[u8],
+    ) -> Result<(), CompileError> {
+        use bun_sys::windows::{self, Win32ErrorExt as _};
+        // Close the file handle before moving (Windows requires this)
+        drop(self.file);
+
+        let wide = |path: &ZStr| {
+            bun_sys::win32_path(path, bun_sys::Tag::rename).map_err(|err| err.get_errno())
+        };
+        let moved = wide(&self.path).and_then(|from| {
+            let flags = windows::MOVEFILE_REPLACE_EXISTING | windows::MOVEFILE_WRITE_THROUGH;
+            windows::MoveFileExW(&from, &wide(output_path)?, flags).map_err(|err| err.to_e())
+        });
+        match moved {
+            Ok(()) => {
+                self.path.keep();
+                Ok(())
+            }
+            Err(E::EISDIR) => Err(CompileError::is_directory(outfile)),
+            Err(err) => Err(CompileError::fmt(format_args!(
+                "failed to move the output to {}: {}",
+                bstr::BStr::new(output_path.as_bytes()),
+                err
+            ))),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn move_to(
+        self,
+        output_path: &path::Path,
+        root_dir: Fd,
+        outfile: &[u8],
+    ) -> Result<(), CompileError> {
+        let rename = || Syscall::renameat(root_dir, &self.path, root_dir, output_path);
+        let renamed = rename().or_else(|err| {
+            if err.get_errno() != E::EISDIR {
+                return Err(err);
+            }
+            // An empty directory is replaced.
+            let _ = Syscall::rmdirat(root_dir, output_path);
+            rename()
+        });
+        match renamed {
+            Ok(()) => {
+                self.path.keep();
+                Ok(())
+            }
+            Err(e) if e.get_errno() == E::EISDIR => Err(CompileError::is_directory(outfile)),
+            Err(e) => Err(CompileError::fmt(format_args!(
+                "failed to rename {} to {}: {}",
+                bstr::BStr::new(self.path.as_bytes()),
+                bstr::BStr::new(outfile),
+                bstr::BStr::new(e.name())
+            ))),
+        }
+    }
+
+    /// `mode`: of a file that is no clone of `template`.
+    fn create(
+        template: Option<&ZStr>,
+        dir: Fd,
+        path: path::Path,
+        mode: bun_sys::Mode,
+    ) -> bun_sys::Result<Self> {
         use bun_sys::O;
         #[cfg(windows)]
         let unfinished = UnfinishedFile::new(&bun_sys::win32_path(&path, bun_sys::Tag::open)?);
         #[cfg(not(windows))]
         let unfinished = UnfinishedFile::new(dir, &path);
 
-        let (file, is_clone) = match Self::clone_template(template, dir, &path) {
+        let clone = template.and_then(|template| Self::clone_template(template, dir, &path));
+        let (file, is_clone) = match clone {
             Some(file) => (file, true),
             None => {
                 let flags = O::CLOEXEC | O::RDWR | O::CREAT | O::EXCL;
-                // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
-                let create = || ExecutableFile::openat(dir, &path, flags, 0o600);
+                let create = || ExecutableFile::openat(dir, &path, flags, mode);
                 let is_transient = |err: &bun_sys::Error| {
                     matches!(err.get_errno(), E::EPERM | E::EAGAIN | E::EBUSY)
                 };
@@ -2595,6 +2697,12 @@ pub(crate) fn inject(
                     return None;
                 }
             };
+            if additions.trims()
+                && let Err(e) = bun_pe::remove_payload(&mut input_bytes)
+            {
+                bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
+                return None;
+            }
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }
@@ -2840,7 +2948,7 @@ pub(crate) fn download_to_path(
 
         // TODO: This is way too much code necessary to send a single HTTP request...
         let mut compressed_archive_bytes =
-            Box::new(bun_core::MutableString::init(24 * 1024 * 1024)?);
+            Box::new(bun_core::MutableString::init(24 * 1024 * 1024));
         let mut url_buffer = [0u8; 2048];
         let url_str = match target.to_npm_registry_url(&mut url_buffer) {
             Ok(s) => s,
@@ -3120,7 +3228,7 @@ fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
 }
 
 /// In `root_dir`, or absolute where that's the working directory, which may change while the executable is written.
-fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
+fn output_path(root_dir: Fd, outfile: &[u8]) -> Result<path::Path, CompileError> {
     // Off Windows the caller has opened its folder as `root_dir`.
     let name = if cfg!(windows) {
         outfile
@@ -3131,8 +3239,34 @@ fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
         return Ok(path::Path::from(name));
     }
     let mut cwd_buf = bun_paths::path_buffer_pool::get();
-    let len = bun_sys::getcwd(&mut cwd_buf)?;
+    let len = bun_sys::getcwd(&mut cwd_buf).map_err(|err| {
+        CompileError::fmt(format_args!(
+            "failed to get the current directory: {}",
+            bstr::BStr::new(err.name())
+        ))
+    })?;
     Ok(path::Path::resolve(&[&cwd_buf[..len], name]))
+}
+
+/// Writes `parts` where and as `to_executable` writes an executable.
+pub(crate) fn write_in_place_of_executable(
+    root_dir: Fd,
+    outfile: &[u8],
+    parts: &[&[u8]],
+    mode: bun_sys::Mode,
+) -> Result<(), CompileError> {
+    let output_path = output_path(root_dir, outfile)?;
+    let temporary = TemporaryExecutable::create_beside(&output_path, root_dir, None, mode)?;
+    for part in parts {
+        temporary.file.write_all(part).map_err(|err| {
+            CompileError::fmt(format_args!(
+                "failed to write {}: {}",
+                bun_core::fmt::quote(outfile),
+                bstr::BStr::new(err.name())
+            ))
+        })?;
+    }
+    temporary.move_to(&output_path, root_dir, outfile)
 }
 
 pub fn to_executable(
@@ -3194,49 +3328,15 @@ pub fn to_executable(
     let mut payload = PayloadParts::new(&mut bytes, image, image_outside_graph);
     let output_path = match output_path(root_dir, outfile) {
         Ok(path) => path,
-        Err(err) => {
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to get the current directory: {}",
-                bstr::BStr::new(err.name())
-            )));
-        }
+        Err(e) => return Ok(CompileResult::Err(e)),
     };
-    let mut temp_name_buf = bun_paths::path_buffer_pool::get();
-    let temp_name = match bun_fs::FileSystem::tmpname(
-        b"bun-build",
-        &mut temp_name_buf[..],
-        // tmpname OR's this seed with nano_timestamp(). milli_timestamp() is a
-        // bit-subset of nanos and so adds zero entropy; fast_random() is seeded
-        // from the OS CSPRNG per process, which keeps concurrent
-        // `bun build --compile` invocations from colliding on the same temp
-        // name in a shared directory (the per-process counter is always 0 here).
-        bun_core::fast_random(),
-    ) {
-        Ok(name) => name,
-        Err(e) => {
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to get temporary file name: {}",
-                <&str>::from(e)
-            )));
-        }
-    };
-    // Beside the output file, so that a rename puts it in place.
-    let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
-    let temporary = match TemporaryExecutable::create(&self_exe, root_dir, temp_path) {
-        Ok(temporary) => temporary,
-        Err(err) => {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let directory = match output_path.dirname() {
-                Some(directory) => directory,
-                None => bun_sys::get_fd_path(root_dir, &mut buf).map_or(&b"."[..], |path| path),
-            };
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to create a temporary file in {}: {}",
-                bstr::BStr::new(directory),
-                bstr::BStr::new(err.name())
-            )));
-        }
-    };
+    // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
+    let mode = 0o600;
+    let temporary =
+        match TemporaryExecutable::create_beside(&output_path, root_dir, Some(&self_exe), mode) {
+            Ok(temporary) => temporary,
+            Err(e) => return Ok(CompileResult::Err(e)),
+        };
     let injected = inject(
         &mut payload,
         &self_exe,
@@ -3262,34 +3362,14 @@ pub fn to_executable(
         let _ = Syscall::fchmod(fd, 0o755);
     }
 
+    if let Err(e) = temporary.move_to(&output_path, root_dir, outfile) {
+        return Ok(CompileResult::Err(e));
+    }
+
     #[cfg(windows)]
     {
-        let temp_w = bun_sys::win32_path(&temporary.path, bun_sys::Tag::rename)?;
+        use bun_sys::windows;
         let dest_w = bun_sys::win32_path(&output_path, bun_sys::Tag::rename)?;
-
-        // Close the file handle before moving (Windows requires this)
-        drop(temporary.file);
-
-        use bun_sys::windows::{self, Win32ErrorExt as _};
-        if let Err(err) = windows::MoveFileExW(
-            &temp_w,
-            &dest_w,
-            windows::MOVEFILE_REPLACE_EXISTING | windows::MOVEFILE_WRITE_THROUGH,
-        ) {
-            let err = err.to_e();
-            if err == bun_sys::SystemErrno::EISDIR {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "{} is a directory. Please choose a different --outfile or delete the directory",
-                    bstr::BStr::new(outfile)
-                )));
-            }
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to move executable to {}: {}",
-                bstr::BStr::new(output_path.as_bytes()),
-                err
-            )));
-        }
-        temporary.path.keep();
 
         // Set Windows icon and/or metadata using unified function
         if windows_options.icon.is_some()
@@ -3331,39 +3411,9 @@ pub fn to_executable(
                 )));
             }
         }
-        return Ok(CompileResult::Success);
     }
 
-    #[cfg(not(windows))]
-    {
-        let rename = || Syscall::renameat(root_dir, &temporary.path, root_dir, &output_path);
-        let renamed = rename().or_else(|err| {
-            if err.get_errno() != E::EISDIR {
-                return Err(err);
-            }
-            // An empty directory is replaced.
-            let _ = Syscall::rmdirat(root_dir, &output_path);
-            rename()
-        });
-        if let Err(e) = renamed {
-            if e.get_errno() == bun_errno::SystemErrno::EISDIR {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "{} is a directory. Please choose a different --outfile or delete the directory",
-                    bstr::BStr::new(outfile)
-                )));
-            } else {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "failed to rename {} to {}: {}",
-                    bstr::BStr::new(temporary.path.as_bytes()),
-                    bstr::BStr::new(outfile),
-                    bstr::BStr::new(e.name())
-                )));
-            }
-        }
-        temporary.path.keep();
-
-        Ok(CompileResult::Success)
-    }
+    Ok(CompileResult::Success)
 }
 
 impl StandaloneModuleGraph {

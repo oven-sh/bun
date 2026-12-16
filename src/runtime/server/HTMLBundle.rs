@@ -219,7 +219,7 @@ impl Route {
                             bstr::BStr::new(req.url())
                         );
                     }
-                    bun_core::handle_oom(self.schedule_bundle(server));
+                    self.schedule_bundle(server);
                     continue;
                 }
                 State::Building => {
@@ -290,20 +290,19 @@ impl Route {
     }
 
     /// Schedule a bundle to be built.
-    fn schedule_bundle(self: &RefPtr<Self>, server: AnyServer) -> Result<(), crate::Error> {
+    fn schedule_bundle(self: &RefPtr<Self>, server: AnyServer) {
         match server.get_or_load_plugins(ServePluginsCallback::HtmlBundleRoute(self)) {
             GetOrStartLoadResult::Err => {
                 self.state.set(State::Err);
             }
             GetOrStartLoadResult::Ready(plugins) => {
                 let plugins = plugins.map(NonNull::from);
-                Self::on_plugins_resolved(PendingBuild::new(self.clone()), plugins)?;
+                Self::on_plugins_resolved(PendingBuild::new(self.clone()), plugins);
             }
             GetOrStartLoadResult::Pending => {
                 self.state.set(State::Building);
             }
         }
-        Ok(())
     }
 
     /// The build task will not deliver (the context that started it stopped, or the VM is going):
@@ -323,7 +322,7 @@ impl Route {
     pub(crate) fn on_plugins_resolved(
         this: PendingBuild,
         plugins: Option<NonNull<JSBundler::Plugin>>,
-    ) -> Result<(), crate::Error> {
+    ) {
         let global = this.bundle.global;
         let server = this.server.get().expect("server set");
         let development = server.config().development;
@@ -344,7 +343,7 @@ impl Route {
         let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
         // `Config` owns its fields and
         // drops on early-return.
-        config.entry_points.insert(&this.bundle.path)?;
+        config.entry_points.insert(&this.bundle.path);
         // An import attribute or a bunfig `[loader]` entry may have made this html. `ext` is `""` without one.
         config.loaders = Some(bun_options_types::schema::api::LoaderMap {
             extensions: vec![Box::from(
@@ -354,12 +353,12 @@ impl Route {
         });
         if let Some(public_path) = xform.serve_public_path.as_deref() {
             if !public_path.is_empty() {
-                config.public_path.append_slice(public_path)?;
+                config.public_path.append_slice(public_path);
             } else {
-                config.public_path.append_char(b'/')?;
+                config.public_path.append_char(b'/');
             }
         } else {
-            config.public_path.append_char(b'/')?;
+            config.public_path.append_char(b'/');
         }
 
         if xform.serve_env_behavior != bun_options_types::schema::api::DotEnvBehavior::_none {
@@ -367,7 +366,7 @@ impl Route {
             if config.env_behavior == bun_options_types::schema::api::DotEnvBehavior::Prefix {
                 config
                     .env_prefix
-                    .append_slice(xform.serve_env_prefix.as_deref().unwrap_or(b""))?;
+                    .append_slice(xform.serve_env_prefix.as_deref().unwrap_or(b""));
             }
         }
 
@@ -397,25 +396,28 @@ impl Route {
         } else {
             (b"false", b"true", b"\"production\"")
         };
-        config.define.put(b"import.meta.env.DEV", dev_bool)?;
-        config.define.put(b"import.meta.env.PROD", prod_bool)?;
-        config.define.put(b"import.meta.env.MODE", mode_str)?;
-        config.define.put(b"import.meta.env.SSR", b"false")?;
-        config.define.put(b"import.meta.env.STATIC", b"false")?;
+        config.define.put(b"import.meta.env.DEV", dev_bool);
+        config.define.put(b"import.meta.env.PROD", prod_bool);
+        config.define.put(b"import.meta.env.MODE", mode_str);
+        config.define.put(b"import.meta.env.SSR", b"false");
+        config.define.put(b"import.meta.env.STATIC", b"false");
 
         if let Some(define) = &args.serve_define {
             debug_assert_eq!(define.keys.len(), define.values.len());
             // `StringMap` exposes only put/insert (no bulk re-index);
             // profile if hot.
             for (k, v) in define.keys.iter().zip(define.values.iter()) {
-                config.define.put(k, v)?;
+                if is_development || !bun_bundler::defines::is_node_env_key(k) {
+                    config.define.put(k, v);
+                }
             }
         }
 
         if !is_development {
             config
                 .define
-                .put(b"process.env.NODE_ENV", b"\"production\"")?;
+                .put(b"process.env.NODE_ENV", b"\"production\"");
+            config.force_node_env = bundler_options::ForceNodeEnv::Production;
             config.jsx.development = false;
         } else {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;
@@ -429,11 +431,17 @@ impl Route {
             started_at_ns: bun_core::util::Timespec::now_allow_mocked_time().ns(),
         };
         // The build is the server's: it continues the script that made the server.
-        JSBundleCompletionTask::schedule(config, &global, server.context_id(), owner, None);
-        Ok(())
+        JSBundleCompletionTask::schedule(
+            config,
+            bun_ast::Log::init(),
+            &global,
+            server.context_id(),
+            owner,
+            None,
+        );
     }
 
-    pub(crate) fn on_plugins_rejected(&self) -> Result<(), crate::Error> {
+    pub(crate) fn on_plugins_rejected(&self) {
         bun_output::scoped_log!(
             debug,
             "HTMLBundleRoute(0x{:x}) plugins rejected",
@@ -441,7 +449,6 @@ impl Route {
         );
         self.state.set(State::Err);
         self.resume_pending_responses();
-        Ok(())
     }
 
     /// Called by the build task, which holds the [`PendingBuild`] across the call.

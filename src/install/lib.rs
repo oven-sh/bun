@@ -718,13 +718,13 @@ impl RunCommand {
         // loader snapshots `environ` before flag parsing runs, so the
         // `setenv()` in `enable()` isn't reflected here.
         if bun_io::parent_death_watchdog::is_enabled() {
-            let _ = env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
+            env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
         }
 
         // we have no way of knowing what version they're expecting without
         // running the node executable; running the node executable is too
         // slow, so we will just hardcode it to LTS
-        let _ = env_loader.map.put_default(
+        env_loader.map.put_default(
             b"npm_config_user_agent",
             // the use of npm/? is copying yarn
             // e.g.
@@ -745,7 +745,7 @@ impl RunCommand {
         if env_loader.get(b"npm_execpath").is_none() {
             // we don't care if this fails
             if let Ok(self_exe) = bun_core::self_exe_path() {
-                let _ = env_loader
+                env_loader
                     .map
                     .put_default(b"npm_execpath", self_exe.as_bytes());
             }
@@ -807,16 +807,28 @@ pub(crate) fn initialize_mini_store() {
     });
 }
 
-// MOVE_DOWN: identity/sentinel scalar aliases live in `bun_install_types::resolver_hooks`
-// (single canonical definition shared with `bun_resolver`). Re-exported here so existing
-// `bun_install::PackageID` / `INVALID_PACKAGE_ID` / etc. paths continue to resolve.
+// They live in `bun_install_types::resolver_hooks`, which `bun_resolver` shares.
 pub use bun_install_types::{
-    DependencyID, INVALID_DEPENDENCY_ID, INVALID_PACKAGE_ID, PackageID, PackageNameHash,
+    DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
     TruncatedPackageNameHash,
 };
-// Phase-A drafts use the field-style lowercase names; alias both spellings.
-pub(crate) const invalid_package_id: PackageID = INVALID_PACKAGE_ID;
-pub(crate) const invalid_dependency_id: DependencyID = INVALID_DEPENDENCY_ID;
+
+/// An index into a list that has no id type. It is never zero inside, so an `Option` of it takes
+/// four bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Position(core::num::NonZero<u32>);
+
+impl Position {
+    #[inline(always)]
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(core::num::NonZero::<u32>::MIN.saturating_add(index as u32))
+    }
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
 pub(crate) const bun_hash_tag: &[u8] = BUN_HASH_TAG;
 
 pub(crate) type PackageNameAndVersionHash = u64;

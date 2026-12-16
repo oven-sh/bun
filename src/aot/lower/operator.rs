@@ -117,7 +117,12 @@ pub(in crate::lower) fn lower_binary(
             }
         }
         OperatorClass::In => return lowering.lower_in(expression, left, right),
-        OperatorClass::Plain | OperatorClass::Ordering | OperatorClass::ControlFlow => {}
+        OperatorClass::Ordering => {
+            if let Some(test) = lowering.try_lower_test_value(expression) {
+                return test;
+            }
+        }
+        OperatorClass::Plain | OperatorClass::ControlFlow => {}
     }
     lowering.lower_binary_spine(expression, op, left, right)
 }

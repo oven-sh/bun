@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
 use bun_bundler::options::BundleOptions;
-use bun_collections::{StringSet, index_sort};
-use bun_core::{StringOrTinyString, UnwrapOrOom as _, strings};
+use bun_collections::{HashMap, StringSet, index_sort};
+use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
 use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix};
 use bun_ptr::Interned;
@@ -26,6 +25,7 @@ pub(crate) struct Scanner<'a> {
     pub(crate) dirs_to_scan: Fifo,
     /// Paths to test files found while scanning.
     pub(crate) test_files: Vec<Interned>,
+    first_found_by: HashMap<&'static [u8], FoundBy>,
     pub(crate) options: &'a BundleOptions<'a>,
     pub(crate) has_iterated: bool,
     pub(crate) search_count: usize,
@@ -41,6 +41,12 @@ pub(crate) struct Scanner<'a> {
     dirs_in_cycles: StringSet,
     /// Of the `SymlinkToAncestor` entries that were scanned.
     scanned_target_keys: StringSet,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FoundBy {
+    Name,
+    Listing,
 }
 
 struct ResolvedDir {
@@ -118,18 +124,16 @@ impl DirEntryIterator for Scanner<'_> {
 }
 
 impl<'a> Scanner<'a> {
-    pub(crate) fn init(
-        transpiler: &'a Transpiler,
-        initial_results_capacity: usize,
-    ) -> Result<Scanner<'a>, AllocError> {
+    pub(crate) fn init(transpiler: &'a Transpiler, initial_results_capacity: usize) -> Scanner<'a> {
         let results = Vec::with_capacity(initial_results_capacity);
-        Ok(Scanner {
+        Scanner {
             exclusion_names: &[],
             filter_names: &[],
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
             options: &transpiler.options,
             test_files: results,
+            first_found_by: HashMap::new(),
             has_iterated: false,
             search_count: 0,
             current_dir: None,
@@ -139,7 +143,7 @@ impl<'a> Scanner<'a> {
             current_symlinked_dir: None,
             dirs_in_cycles: StringSet::new(),
             scanned_target_keys: StringSet::new(),
-        })
+        }
     }
 
     #[inline]
@@ -157,10 +161,17 @@ impl<'a> Scanner<'a> {
         fs::FilenameStore::instance()
     }
 
+    /// One argument can name a file in the directory that another one names.
+    fn add_test_file(&mut self, path: Interned, by: FoundBy) {
+        if *self.first_found_by.entry(path.as_bytes()).or_insert(by) == by {
+            self.test_files.push(path);
+        }
+    }
+
     /// Take the list of test files out of this scanner. Caller owns the returned
     /// allocation.
-    pub(crate) fn take_found_test_files(&mut self) -> Result<Box<[Interned]>, AllocError> {
-        Ok(core::mem::take(&mut self.test_files).into_boxed_slice())
+    pub(crate) fn take_found_test_files(&mut self) -> Box<[Interned]> {
+        core::mem::take(&mut self.test_files).into_boxed_slice()
     }
 
     #[optimize(size)]
@@ -193,7 +204,7 @@ impl<'a> Scanner<'a> {
                         .append_slice(path)
                         .map_err(|_| ScanError::OutOfMemory)?;
                     let rel_path = Interned::from_static(stored);
-                    self.test_files.push(rel_path);
+                    self.add_test_file(rel_path, FoundBy::Name);
                 }
             } else if e == bun_resolver::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                 return Err(ScanError::DoesNotExist);
@@ -204,29 +215,6 @@ impl<'a> Scanner<'a> {
                     bstr::BStr::new(path),
                     root_err.original_err.name()
                 );
-            }
-        }
-
-        // you typed "." and we already scanned it
-        if !self.has_iterated {
-            if let EntriesOption::Entries(entries) = root {
-                // Collect first so `self.next(…)` doesn't overlap the
-                // `entries.data` borrow.
-                // this branch is taken when the resolver already has
-                // `path` cached (e.g. `run_env_loader`/`read_dir_info` read the
-                // cwd before the scanner runs), so `read_directory_with_iterator`
-                // returned the cached `EntryMap` without invoking `iterator.next`.
-                // Hash-map iteration order is not stable. Sort by (lowercased)
-                // base name so test-file discovery order is deterministic —
-                // regression/issue/26851 relies on `a_*.test` running before
-                // `b_*.test` under `--bail`.
-                let mut entries: Vec<&fs::Entry> = entries.data.values().copied().collect();
-                index_sort::sort_slice_by(&mut entries, |a, b| {
-                    a.base_lowercase().cmp(b.base_lowercase())
-                });
-                for entry in entries {
-                    self.next(entry);
-                }
             }
         }
 
@@ -251,7 +239,7 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if let SymlinkedScanEntryKind::SymlinkToAncestor { target_key } = &entry.kind {
-                self.scanned_target_keys.insert(target_key)?;
+                self.scanned_target_keys.insert(target_key);
             }
             if let Ok(dir) = open_dir(Fd::cwd(), &dir_path) {
                 self.current_symlinked_dir = Some(entry.dir);
@@ -296,7 +284,7 @@ impl<'a> Scanner<'a> {
                 (parent.ancestors()).position(|ancestor| ancestor.real_path == entry.dir.real_path)
             {
                 for dir in parent.ancestors().take(cycle_start + 1) {
-                    self.dirs_in_cycles.insert(&dir.real_path).unwrap_or_oom();
+                    self.dirs_in_cycles.insert(&dir.real_path);
                 }
                 return;
             }
@@ -374,10 +362,23 @@ impl<'a> Scanner<'a> {
         name: &[u8],
         handle: Option<Fd>,
     ) -> crate::Result<&'static EntriesOption> {
-        self.fs()
-            .fs
-            .read_directory_with_iterator(name, handle, 0, false, self)
-            .map_err(Into::into)
+        self.has_iterated = false;
+        let listing = (self.fs().fs).read_directory_with_iterator(name, handle, 0, false, self)?;
+
+        // The resolver doesn't iterate a listing that it has cached, such as that of the cwd.
+        if !self.has_iterated
+            && let EntriesOption::Entries(entries) = listing
+        {
+            // The order of the map is not stable, and regression/issue/26851 relies on the order of names.
+            let mut entries: Vec<&fs::Entry> = entries.data.values().copied().collect();
+            index_sort::sort_slice_by(&mut entries, |a, b| {
+                a.base_lowercase().cmp(b.base_lowercase())
+            });
+            for entry in entries {
+                self.next(entry);
+            }
+        }
+        Ok(listing)
     }
 
     pub(crate) fn could_be_test_file<const NEEDS_TEST_SUFFIX: bool>(&self, name: &[u8]) -> bool {
@@ -532,7 +533,7 @@ impl<'a> Scanner<'a> {
                     Err(_) => bun_core::out_of_memory(),
                 };
                 let abs_path = entry.abs_path_or_fill(|| Interned::from_static(stored));
-                self.test_files.push(abs_path);
+                self.add_test_file(abs_path, FoundBy::Listing);
             }
             fs::EntryKind::Dangling => {}
         }

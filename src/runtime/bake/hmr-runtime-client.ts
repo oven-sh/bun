@@ -15,6 +15,7 @@ import { initWebSocket } from "./client/websocket";
 import "./debug";
 import { MessageId } from "./generated";
 import {
+  compileModuleSources,
   emitEvent,
   fullReload,
   loadModuleAsync,
@@ -22,6 +23,7 @@ import {
   onServerSideReload,
   replaceModules,
   setRefreshRuntime,
+  waitForSourcesOf,
 } from "./hmr-module";
 import { td } from "./shared";
 
@@ -368,6 +370,10 @@ try {
     const refreshRuntime = await loadModuleAsync(refresh, false, null);
     setRefreshRuntime(refreshRuntime);
   }
+
+  compileModuleSources({ ...unloadedModuleRegistry });
+  const compiling = waitForSourcesOf(config.main);
+  if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);
 

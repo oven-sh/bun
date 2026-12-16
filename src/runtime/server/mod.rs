@@ -103,7 +103,7 @@ pub(crate) use request_context::RequestContext as NewRequestContext;
 
 #[path = "AnyRequestContext.rs"]
 pub(crate) mod any_request_context;
-pub(crate) use any_request_context::AnyRequestContext;
+pub(crate) use any_request_context::{AnyRequestContext, AnyRequestContextRef};
 
 /// Run `$body` once for each attached multiplexed app (`h3_app`, then
 /// `$app.http2()`) with `$mux` bound to it, or to its `Router`. A macro rather than
@@ -442,7 +442,7 @@ impl DispatchedRequest<'_> {
     ) -> SavedRequest {
         let ctx = AnyRequestContext::init(&raw const **dispatch);
         // Before `to_async`, which releases the context of a request that is already aborted.
-        let ctx = any_request_context::AnyRequestContextRef::new(ctx);
+        let ctx = AnyRequestContextRef::new(ctx);
         // By saving a request, all information from `req` must be
         // copied since the provided uws.Request will be re-used for
         // future requests (stack allocated).
@@ -1589,9 +1589,7 @@ impl<const SSL: bool> NewServer<SSL> {
                         // SAFETY: `dev` is the live `*mut DevServer` snapshotted
                         // from `self.dev_server` above; no other `&mut` to it
                         // is live in this loop.
-                        bun_core::handle_oom(
-                            unsafe { &mut *dev }.html_router.put(&entry.path, r.clone()),
-                        );
+                        unsafe { &mut *dev }.html_router.put(&entry.path, r.clone());
                     }
                     needs_plugins = true;
                 }
@@ -1637,8 +1635,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // dev.setRoutes might register its own "/*" HTTP handler
             // SAFETY: `dev` is the live `*mut DevServer` snapshotted from
             // `self.dev_server` above; no other `&mut` to it is live.
-            let has_dev_server_for_star_path =
-                bun_core::handle_oom(unsafe { &mut *dev }.set_routes(self, app));
+            let has_dev_server_for_star_path = unsafe { &mut *dev }.set_routes(self, app);
             if has_dev_server_for_star_path {
                 // Assume dev server "/*" covers all methods if it exists
                 has_any_method_route_for_star_path = true;
@@ -2606,15 +2603,12 @@ impl AnyServer {
         resp: uws::AnyResponse,
         global: &jsc::JSGlobalObject,
         method: Option<bun_http::Method>,
-    ) -> jsc::JsResult<Option<SavedRequest>> {
-        Ok(any_server_dispatch!(self, |s| {
-            let Some((request, ctx)) =
-                s.prepare_js_request_context::<false>(req.into(), resp, method, None)
-            else {
-                return Ok(None);
-            };
+    ) -> Option<SavedRequest> {
+        any_server_dispatch!(self, |s| {
+            let (request, ctx) =
+                s.prepare_js_request_context::<false>(req.into(), resp, method, None)?;
             Some(DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, resp))
-        }))
+        })
     }
 
     /// Invoke the user's route handler for a request that
@@ -2782,7 +2776,7 @@ pub(crate) struct SavedRequest {
     pub(crate) js_request: jsc::Strong,
     /// What `js_request` wraps.
     pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
-    pub(crate) ctx: any_request_context::AnyRequestContextRef,
+    pub(crate) ctx: AnyRequestContextRef,
     pub(crate) response: uws::StoredResponse,
 }
 

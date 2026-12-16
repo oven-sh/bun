@@ -2,6 +2,7 @@ use bun_lint_oxlint::ast_util::get_inner_expression;
 use crate::jest;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ast_utils::semicolon_in_place_of_type;
 
 /// Prefer the `jest.mocked()` helper over type assertions for typing mocked functions.
 pub struct PreferJestMocked;
@@ -36,7 +37,9 @@ impl Rule for PreferJestMocked {
             let report = cx.report(node, USE_JEST_MOCKED);
             if can_fix(node) {
                 report.fix(|fixer| {
-                    fixer.replace(node, [b"jest.mocked(".as_slice(), get_inner_expression(expr).text(), b")".as_slice()].concat())
+                    let semicolon = semicolon_in_place_of_type(node);
+                    let text = [b"jest.mocked(", get_inner_expression(expr).text(), b")", semicolon.as_bytes()];
+                    fixer.replace(node, text.concat())
                 });
             }
         }

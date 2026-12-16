@@ -10,15 +10,35 @@ use bun_js_printer::{self as js_printer, PrintResult, PrintResultSuccess};
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::generic_path_with_pretty_initialized;
 use crate::linker_context_mod::{StmtList, StmtListWhich};
-use crate::options::Format as OutputFormat;
+use crate::options::{Format as OutputFormat, Loader};
 use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
-use bun_ast::{B, Binding, E, Expr, G, Ref, S, Stmt};
-use bun_js_parser::lexer as js_lexer;
+use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
+
+/// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
+fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
+    let script = c.wrapped_script(script)? as usize;
+    let loc = Loc::EMPTY;
+    let call = E::Call {
+        target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[script], loc),
+        ..Default::default()
+    };
+    let mut value = Expr::init(call, loc);
+    if c.graph.meta.items_flags()[script].is_async_or_has_async_dependency {
+        value = Expr::init(E::Await { value }, loc);
+    }
+    Some(Stmt::alloc(
+        S::SExpr {
+            value,
+            ..Default::default()
+        },
+        loc,
+    ))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_code_for_file_in_chunk_js(
@@ -74,11 +94,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
             for part in parts {
                 let part_stmts: &[Stmt] = part.stmts.slice();
-                if let Err(err) =
-                    convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast)
-                {
-                    return PrintResult::Err(err.into());
-                }
+                convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast);
             }
 
             let main_stmts_len =
@@ -246,6 +262,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     }
 
     let parts_live = &c.graph.parts_live[source_index];
+    let is_page = c.parse_graph().input_files.items_loader()[source_index] == Loader::Html;
 
     if namespace_export_part_index >= part_range.part_index_begin
         && namespace_export_part_index < part_range.part_index_end
@@ -261,7 +278,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         {
             ns_part_stmts = rest;
         }
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -270,9 +287,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
 
         match flags.wrap {
             WrapKind::Esm => {
@@ -286,8 +301,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 let suffix = core::mem::take(&mut stmts.inside_wrapper_suffix);
                 stmts
                     .inside_wrapper_prefix
-                    .append_non_dependency_slice(suffix.as_slice())
-                    .expect("unreachable");
+                    .append_non_dependency_slice(suffix.as_slice());
                 stmts.inside_wrapper_suffix = suffix;
             }
         }
@@ -312,6 +326,16 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             // Skip the wrapper part because we already handled it above
             needs_wrapper = true;
             continue;
+        }
+
+        if is_page {
+            for &record_index in part.import_record_indices.slice() {
+                if let Some(call) =
+                    call_of_wrapped_script(c, &ast.import_records[record_index as usize])
+                {
+                    stmts.inside_wrapper_prefix.append_non_dependency(call);
+                }
+            }
         }
 
         let mut single_stmts_list: [Stmt; 1] = [Stmt::empty()];
@@ -371,12 +395,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 for prop in new_properties.slice_mut() {
                     let name: &[u8] = match prop.key.as_ref().map(|key| &key.data) {
                         Some(ExprData::EString(s)) if prop.value.is_some() => {
-                            bun_core::handle_oom(s.flattened(temp_arena).string(temp_arena))
+                            s.flattened(temp_arena).string(temp_arena)
                         }
                         _ => continue,
                     };
-                    if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
-                    {
+                    if name == b"default" || name == b"__esModule" {
                         continue;
                     }
 
@@ -389,11 +412,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         if parts_live.is_set(part_idx) {
                             let value_loc =
                                 prop.value.as_ref().expect("infallible: prop has value").loc;
-                            *prop = G::Property {
-                                key: prop.key,
-                                value: Some(Expr::init_identifier(export_ref, value_loc)),
-                                ..Default::default()
-                            };
+                            prop.value = Some(Expr::init_identifier(export_ref, value_loc));
                         }
                     }
                 }
@@ -419,7 +438,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             part_stmts = &single_stmts_list[..];
         }
 
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -428,9 +447,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
     }
 
     // Hoist all import statements before any normal statements. ES6 imports
@@ -504,7 +521,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
-                // TODO: variants of the runtime functions
                 let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
@@ -527,7 +543,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     E::Call {
                         target: Expr::init(
                             E::Identifier {
-                                ref_: c.cjs_runtime_ref,
+                                ref_: c.cjs_runtime_ref_for(source_index),
                                 ..Default::default()
                             },
                             bun_ast::Loc::EMPTY,
@@ -657,8 +673,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 for decl in local.decls.slice() {
                                     if let Some(initializer) = decl.value {
                                         // Keep in sync with `needs_wrapper_ref` in the parser.
+                                        // Code in front of a "var" can read, assign or declare it.
                                         if initializer.can_be_moved()
-                                            && matches!(decl.binding.data, B::B::BIdentifier(_))
+                                            && let B::B::BIdentifier(id) = decl.binding.data
+                                            && ((end == 0 && value.is_empty())
+                                                || !c.graph.symbol(id.r#ref).is_hoisted())
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {
@@ -865,10 +884,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
 
     if out_stmts.is_empty() {
-        return PrintResult::Result(PrintResultSuccess {
-            code: Box::new([]),
-            source_map: None,
-        });
+        return PrintResult::Result(PrintResultSuccess::default());
     }
 
     c.print_code_for_file_in_chunk_js(

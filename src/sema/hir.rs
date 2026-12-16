@@ -35,7 +35,8 @@ pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
 pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
-    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
+    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, may_name_lexical_binding,
+    parameter_properties,
 };
 pub use stretch::Stretch;
 pub(crate) use trimmable::Run;
@@ -1061,6 +1062,8 @@ bitflags::bitflags! {
         const CLASS_ELEMENT = 1 << 27;
         /// A function whose parameters and body a build has written in place of the program's: the output of the React Compiler.
         const REPLACED_BODY = 1 << 28;
+        /// A constant that a build has made of a variable, which nothing reads ahead of its declaration.
+        const INITIALIZED_FIRST = 1 << 29;
     }
 }
 
@@ -2334,6 +2337,8 @@ pub enum SpecifierKind {
     SideEffect,
     /// `import("m").T`
     ImportType,
+    /// `import("m").T` in a JSDoc tag that isn't reparsed. It adds a file to the program, and the checker never sees it.
+    IgnoredImportType,
     /// `import("m")`
     ImportCall,
     /// `require("m")`, in JavaScript
@@ -2362,7 +2367,8 @@ impl SpecifierKind {
     /// `ForEachDynamicImportOrRequireCall`: in `file.Imports()` these come after the statements' specifiers.
     #[inline]
     pub fn is_dynamic(self) -> bool {
-        self.is_call() || self == SpecifierKind::ImportType
+        use SpecifierKind::*;
+        self.is_call() || matches!(self, ImportType | IgnoredImportType)
     }
 }
 

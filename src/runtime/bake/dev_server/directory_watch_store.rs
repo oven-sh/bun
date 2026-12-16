@@ -83,26 +83,26 @@ impl DevServer {
         specifier: &[u8],
         renderer: Graph,
         loader: bun_ast::Loader,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         use bun_ast::Loader;
         // When it does not resolve to a file path, there is nothing to track.
         if specifier.is_empty() {
-            return Ok(());
+            return;
         }
         if !bun_paths::is_absolute(import_source) {
-            return Ok(());
+            return;
         }
 
         match loader {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
                 if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
-                    return Ok(());
+                    return;
                 }
             }
             // Imports in CSS can resolve to relative files without './'
             // Imports in HTML can resolve to project-relative paths by
             // prefixing with '/', but that is done in HTMLScanner.
-            Loader::Css | Loader::Html => {}
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Html => {}
             // Multiple parts of DevServer rely on the fact that these
             // loaders do not depend on importing other files.
             _ => debug_assert!(false),
@@ -114,14 +114,14 @@ impl DevServer {
         let _g = self.graph_safety_lock.guard();
         let source_file = match renderer {
             Graph::Client => AnyFileIndex::Client(
-                (self.graphs.client).insert_empty(import_source, FileKind::Unknown)?,
+                (self.graphs.client).insert_empty(import_source, FileKind::Unknown),
             ),
             Graph::Server | Graph::Ssr => AnyFileIndex::Server(
-                (self.graphs.server).insert_empty(import_source, FileKind::Unknown)?,
+                (self.graphs.server).insert_empty(import_source, FileKind::Unknown),
             ),
         };
 
-        self.insert_directory_watch(dir, source_file, specifier)
+        self.insert_directory_watch(dir, source_file, specifier);
     }
 
     fn insert_directory_watch(
@@ -129,7 +129,7 @@ impl DevServer {
         dir_name_to_watch: &[u8],
         source_file: AnyFileIndex,
         specifier: &[u8],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         debug_assert!(!specifier.is_empty());
         // TODO: watch the parent dir too.
         let store = &mut self.directory_watchers;
@@ -148,7 +148,7 @@ impl DevServer {
 
         // Note: reshaped for borrowck — capture gop scalars before
         // calling methods that need &mut store.
-        let gop = store.watches.get_or_put(dir_name_to_watch)?;
+        let gop = store.watches.get_or_put(dir_name_to_watch);
         let gop_index = gop.index;
         let found_existing = gop.found_existing;
 
@@ -170,7 +170,7 @@ impl DevServer {
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
                 if dep.source_file == source_file && dep.specifier == specifier_cloned {
-                    return Ok(());
+                    return;
                 }
                 it = dep.next;
             }
@@ -180,7 +180,7 @@ impl DevServer {
                 specifier: specifier_cloned,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
-            return Ok(());
+            return;
         }
 
         let Ok(watch_index) = self
@@ -189,7 +189,7 @@ impl DevServer {
         else {
             // TODO: watch the parent of a directory that does not exist yet (BUN-10968).
             let _ = store.watches.swap_remove_at(gop_index);
-            return Ok(()); // ignoring watch errors.
+            return; // ignoring watch errors.
         };
 
         let dep = store.append_dep_assume_capacity(Dep {
@@ -201,7 +201,6 @@ impl DevServer {
             first_dep: dep,
             watch_index,
         };
-        Ok(())
     }
 }
 

@@ -78,6 +78,7 @@ pub(crate) struct Config {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
 }
@@ -103,6 +104,7 @@ impl Default for Config {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
+            minify_restructure: false,
             no_macros: false,
             repl_mode: false,
         }
@@ -135,10 +137,10 @@ fn code_from_js(
 /// is needed wherever the map is assigned by value.
 fn clone_macro_map(src: &MacroMap) -> MacroMap {
     let mut out = MacroMap::default();
-    bun_core::handle_oom(out.ensure_unused_capacity(src.count()));
+    out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
-        let inner = v.clone().expect("OOM");
+        let inner = v.clone();
         out.put_assume_capacity(k, inner);
     }
     out
@@ -287,7 +289,7 @@ impl Config {
                         &mut t.resolver.caches.json,
                     )
                 });
-                if let Ok(Some(parsed_tsconfig)) = parsed {
+                if let Some(parsed_tsconfig) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
             }
@@ -333,7 +335,7 @@ impl Config {
                         bun_resolver::tsconfig_json::JsonMode::Json,
                     )
                 });
-                let Ok(Some(json)) = parsed else {
+                let Some(json) = parsed else {
                     break 'macros;
                 };
                 self.macro_map = PackageJSON::parse_macros_json(json, &self.log, &source);
@@ -380,6 +382,10 @@ impl Config {
                     }
                     if let Some(syntax) = minify.identifiers {
                         self.minify_identifiers = syntax;
+                    }
+                    if let Some(restructure) = minify.restructure {
+                        self.minify_restructure = restructure;
+                        self.minify_syntax |= restructure;
                     }
                 }
             }
@@ -445,9 +451,7 @@ impl Config {
                 if total_name_buf_len > 0 {
                     let mut buf: Vec<u8> = Vec::with_capacity(total_name_buf_len as usize);
                     // errdefer buf.deinit(allocator) → Drop
-                    bun_core::handle_oom(
-                        replacements.ensure_unused_capacity(string_count as usize),
-                    );
+                    replacements.ensure_unused_capacity(string_count as usize);
                     {
                         let mut length_iter = JSArrayIterator::init(eliminate, global)?;
                         while let Some(value) = length_iter.next()? {
@@ -486,7 +490,7 @@ impl Config {
                 let iter = JSPropertyIterator::init(global, replace_obj, PROP_ITER_OPTS)?;
 
                 if iter.len > 0 {
-                    bun_core::handle_oom(replacements.ensure_unused_capacity(iter.len));
+                    replacements.ensure_unused_capacity(iter.len);
 
                     // Exception cleanup is covered by RAII: a pending exception
                     // always surfaces as `Err(JsError::Thrown)` through `?`, and
@@ -516,8 +520,7 @@ impl Config {
                         // slot).
                         if let Some(expr) = export_replacement_value(value, global, arena)? {
                             replacements
-                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr))
-                                .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr));
                             continue;
                         }
 
@@ -537,15 +540,13 @@ impl Config {
                                     )));
                                 }
 
-                                replacements
-                                    .put(
-                                        &key,
-                                        bun_ast::runtime::ReplaceableExport::Inject {
-                                            name: replacement_name.into(),
-                                            value: to_replace,
-                                        },
-                                    )
-                                    .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                replacements.put(
+                                    &key,
+                                    bun_ast::runtime::ReplaceableExport::Inject {
+                                        name: replacement_name.into(),
+                                        value: to_replace,
+                                    },
+                                );
                                 continue;
                             }
                         }
@@ -645,7 +646,7 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: config.replace_exports.clone().expect("OOM"),
+            replace_exports: config.replace_exports.clone(),
             // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
             // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
             transpiler: core::mem::ManuallyDrop::new(unsafe {
@@ -703,11 +704,7 @@ impl TransformTask {
             virtual_source: Some(source),
             data_url_body: None,
             replace_exports: Some(&self.replace_exports),
-            experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: tsconfig
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
             macro_last_argument: None,
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
@@ -770,7 +767,7 @@ impl TransformTask {
             let error_value: JsResult<JSValue> = 'brk: {
                 if let Some(err) = &self.err {
                     if !self.log.has_any() {
-                        break 'brk bun_jsc::BuildMessage::create(
+                        break 'brk Ok(bun_jsc::BuildMessage::create(
                             global,
                             bun_ast::Msg {
                                 data: bun_ast::Data {
@@ -779,7 +776,7 @@ impl TransformTask {
                                 },
                                 ..Default::default()
                             },
-                        );
+                        ));
                     }
                 }
 
@@ -942,6 +939,7 @@ impl JSTranspiler {
         transpiler.options.dead_code_elimination =
             config.dead_code_elimination && !config.repl_mode;
         transpiler.options.minify_whitespace = config.minify_whitespace;
+        transpiler.options.minify_restructure = config.minify_restructure;
 
         // Keep defaults for these
         if config.minify_syntax {
@@ -1019,19 +1017,9 @@ impl JSTranspiler {
             data_url_body: None,
             replace_exports: Some(&config.replace_exports),
             macro_last_argument,
-            experimental_decorators: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: config
-                .tsconfig
-                .as_deref()
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: (config.tsconfig.as_deref())
+                .map(TSConfigJSON::settings)
+                .unwrap_or_default(),
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,

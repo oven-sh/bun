@@ -2257,9 +2257,9 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // FOR SPEED: every alias gets here each time it is resolved, and nearly none has such a module. So the ones
-        // of a file are found once.
+        // of a file are found once, for all tasks.
         let file = alias.file;
-        if let Some(of_file) = self.aliases_with_exports_to_resolve.get(&file) {
+        if let Some(of_file) = self.p.aliases_with_exports_to_resolve.get_ref(&file) {
             let at = of_file.binary_search_by_key(&alias.id, |it| it.0).ok()?;
             return Some(of_file[at].1);
         }
@@ -2275,7 +2275,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let found = of_file.iter().find(|it| it.0 == alias.id).map(|it| it.1);
-        (self.aliases_with_exports_to_resolve).insert(file, of_file.into_boxed_slice());
+        (self.p.aliases_with_exports_to_resolve).insert_ref(file, of_file.into_boxed_slice());
         found
     }
 
@@ -2639,6 +2639,7 @@ impl<'p, 's> Checker<'p, 's> {
             } => true,
             TypeData::Synth(shape) => match shape.literal {
                 Literalness::Literal => true,
+                Literalness::Partial => shape.created_from.is_none(),
                 // `createJsxAttributesTypeFromAttributesProperty`: an element's attributes go
                 // through `getSpreadType`, with or without a spread attribute.
                 Literalness::JsxAttributes => shape.props.is_empty(),
@@ -2926,7 +2927,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 TypeData::Synth(shape) => {
                     let mut shape = shape.to_shape(self.arena);
-                    (shape.literal, shape.is_regular) = shape.literal.widened();
+                    (shape.literal, shape.is_regular) = (shape.literal.widened(), false);
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
                         prop.flags.remove(PropFlags::REGULAR);
@@ -2993,11 +2994,7 @@ impl<'p, 's> Checker<'p, 's> {
             shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
             shape.pattern_at = widened.pattern_at();
             shape.default_of = widened.default_of();
-            (shape.literal, shape.is_regular) = widened.literal.widened();
-            // See `is_partially_inferable`.
-            if shape.is_regular {
-                (shape.props.iter_mut()).for_each(|it| it.flags.remove(PropFlags::REGULAR));
-            }
+            shape.literal = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);
@@ -3074,9 +3071,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut names: Vec<&'p Prop<'p>> = Vec::new();
         let mut name_indexes: FxHashMap<Atom, usize> = FxHashMap::default();
         for &t in self.get_siblings_of_context(context).iter() {
-            if !self.is_closed_object_literal_type(t)
-                && !matches!(self.data(t), TypeData::Synth(shape) if shape.literal == Literalness::Partial)
-            {
+            if !self.is_closed_object_literal_type(t) {
                 continue;
             }
             let Some(members) = self.members(t) else {
@@ -6340,6 +6335,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.task.commit_only_between_files();
         let visited = self.task.file;
+        // Only the first of the files that await it can get the error.
+        if !self.discard_if_ahead() {
+            self.p.files_that_share_errors.lock().extend(visited);
+        }
         self.task.discard_unless_first(|| {
             visited.is_some_and(|file| self.files().module(file).is_closed())
                 && (!reports && self.stack.iter().all(|q| q.syntax() == visited)

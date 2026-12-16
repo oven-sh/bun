@@ -1592,8 +1592,11 @@ impl StandaloneModuleGraph {
             .map(|(key, file)| (&key[..], file.contents()))
     }
 
-    /// A file that `--asset` or an import put into the executable of a compiled program as it is.
+    /// A file that `--asset` or an import put into the executable of a compiled program as it is, or the "copy" loader into any executable.
     pub fn is_asset_of_compiled_program(&self, name: &[u8], file: &File) -> bool {
+        if file.loader == bun_ast::Loader::Copy {
+            return true;
+        }
         let Some(program) = self.compiled_program.as_ref() else {
             return false;
         };
@@ -1993,10 +1996,26 @@ impl StandaloneModuleGraph {
     }
 
     /// `path.join(import.meta.dir, "../a")` is `/$bunfs/a`; `import.meta.dir + "/../a"` is `/$bunfs/root/../a`.
+    /// `/$bunfs/root/_.._/a` is the path that the program gets for an embedded addon above the root.
     pub(crate) fn key_of_file_above_root(&self, name: &[u8]) -> Option<Vec<u8>> {
         let program = self.compiled_program.as_ref()?;
-        let is_below_root = name.starts_with(BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes());
-        if is_below_root && is_normalized_posix_path(name) {
+        let root = BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes();
+        let below_root = name.strip_prefix(root);
+        if let Some(path) = below_root.filter(|it| it.starts_with(b"_.._/")) {
+            let folders = path.as_chunks::<5>().0.iter();
+            let levels = folders.take_while(|&it| it == b"_.._/").count();
+            let written = [root, &b"../".repeat(levels)[..], &path[5 * levels..]].concat();
+            let is_folder = |folder: &[u8]| {
+                Self::key_under_own_root(program, folder).is_some_and(|key| self.find_dir(&key))
+            };
+            let mut folders_left = split_at_parent_steps(&written).skip(levels);
+            let leaves_file = !cfg!(windows) && !folders_left.all(is_folder);
+            if requests_directory(name) || leaves_file {
+                return None;
+            }
+            return Self::key_under_own_root(program, &written);
+        }
+        if below_root.is_some() && is_normalized_posix_path(name) {
             return None;
         }
         if requests_directory(name) || self.traverses_non_directory(name) {
@@ -3175,6 +3194,7 @@ pub(crate) mod tests {
                 output_files: &[
                     entry_point_file(b"main.js", Some(0)),
                     asset(b"../lib/data.txt", b"the text"),
+                    asset(b"../../top/a.node", b"an addon"),
                     asset(b"inner/below.txt", b"below the root"),
                     asset(b"../elsewhere/sub/note.txt", b"a note"),
                     asset(b"../other/elsewhere/more.txt", b"more"),
@@ -3191,6 +3211,10 @@ pub(crate) mod tests {
                 let shown = String::from_utf8_lossy(name);
                 assert_eq!(file.map(|file| file.name), Some(key), "{levels} {shown}");
             }
+            let found = graph.find_ref(b"/$bunfs/root/_.._/lib/data.txt");
+            assert_eq!(found.map(|file| file.name), Some(key), "{levels}");
+            let addon = graph.find_library(b"/$bunfs/root/_.._/_.._/top/a.node");
+            assert!(addon.is_some(), "{levels}");
             assert!(graph.find_ref(b"/$bunfs/root/lib/data.txt").is_none());
             assert!(graph.find_ref(b"/$bunfs/root/data.txt/sub").is_none());
             let note = graph.find_ref(b"/$bunfs/root/elsewhere/sub/note.txt");
@@ -3223,6 +3247,7 @@ pub(crate) mod tests {
                 b"/$bunfs/root/../lib/./data.txt",
                 b"/$bunfs/root/../lib//data.txt",
                 b"/$bunfs/root/../lib/../lib/data.txt",
+                b"/$bunfs/root/_.._/lib/../lib/data.txt",
             ] {
                 let file = graph.find_ref(untidy);
                 let shown = String::from_utf8_lossy(untidy);
@@ -3234,6 +3259,11 @@ pub(crate) mod tests {
                     .is_none()
             );
             assert!(graph.find_ref(b"/$bunfs/root/../lib/data.txt/").is_none());
+            let climbs = &b"/$bunfs/root/_.._/none/../lib/data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            let climbs = &b"/$bunfs/root/_.._/lib/data.txt/../data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            assert!(graph.find_ref(b"/$bunfs/root/_.._/lib/data.txt/").is_none());
             let folder = &key[..key.len() - b"/data.txt".len()];
             let listed = graph.readdir(folder, false).unwrap();
             assert_eq!(

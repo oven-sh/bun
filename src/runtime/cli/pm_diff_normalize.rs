@@ -631,6 +631,7 @@ fn print_js<'a>(
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let symbols = bun_ast::symbol::Map::init_with_one_list(symbols);
     let print_opts = bun_js_printer::Options {
+        normalize: true,
         minify_syntax: options.minify_syntax,
         require_ref: Some(ast.require_ref),
         import_meta_ref: ast.import_meta_ref,
@@ -763,8 +764,7 @@ struct Locals<'a> {
     members: Vec<u32>,
     /// 0 if the module's scope is the only one.
     nesting: u32,
-    /// Exports, which are the module's interface, and what direct eval reads by name. The parser only sees to that in
-    /// nested scopes.
+    /// Exports, which are the module's interface.
     pinned: Vec<u32>,
 }
 
@@ -772,10 +772,7 @@ impl<'a> Locals<'a> {
     fn take_from(ast: &mut bun_ast::Ast<'a>) -> Option<Self> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
-        let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
-        if ast.module_scope.contains_direct_eval {
-            pinned.extend((ast.module_scope.members.values()).map(|it| it.ref_.inner_index()));
-        }
+        let pinned = exports.map(|export| export.ref_.inner_index()).collect();
         Some(Locals {
             pinned,
             profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,

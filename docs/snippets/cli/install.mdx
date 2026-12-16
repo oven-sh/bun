@@ -174,10 +174,11 @@ bun install <name>@<version>
 </ParamField>
 
 <ParamField path="--trust" type="boolean">
-  Add the packages named on the command line to <code>trustedDependencies</code> in the project's package.json and
-  install them. With no package names, <code>bun install --trust</code> trusts nothing: blocked lifecycle scripts stay
-  blocked. Use <code>bun pm trust</code> for packages that are already installed. Bun rejects <code>--trust</code>{" "}
-  together with <code>--frozen-lockfile</code> or <code>--production</code>
+  Install the packages named on the command line and run their lifecycle scripts, and those of the registry packages
+  they depend on. Bun adds each package whose scripts it runs this way to <code>trustedDependencies</code> in the
+  project's package.json. With no package names, <code>bun install --trust</code> trusts nothing: blocked lifecycle
+  scripts stay blocked. Use <code>bun pm trust</code> for packages that are already installed. Bun rejects{" "}
+  <code>--trust</code> together with <code>--frozen-lockfile</code> or <code>--production</code>
 </ParamField>
 
 ### Concurrency & Performance

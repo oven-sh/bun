@@ -24,19 +24,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     /// - Wraps code with await in async IIFE with variable hoisting
     ///
     /// `directives` is the prologue of the line. The transform puts it back in front of the
-    /// statements. Returns `false` when it left `parts` as they were and did not place it.
-    #[must_use]
+    /// statements.
     pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         bump: &'bump Bump,
         directives: &[Stmt],
-    ) -> bool {
-        // Skip transform if there's a top-level return (indicates module pattern)
-        if self.has_top_level_return {
-            return false;
-        }
-
+    ) {
         // Collect all statements
         let mut total_stmts_count: usize = directives.len();
         for part in parts.iter() {
@@ -44,7 +38,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         }
 
         if total_stmts_count == 0 {
-            return true;
+            return;
         }
 
         // Collect all statements into a single array
@@ -70,7 +64,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
         // Apply transform with is_async based on presence of top-level await
         self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await);
-        true
     }
 
     /// The line becomes the body of a function, and its variables are declared around that. A function declared in a block
@@ -88,16 +81,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 == 1
     }
 
-    /// Whether the function `name` of a block is also a variable of the line: no `let`, `const` or class has that name.
-    pub(crate) fn is_variable_of_repl(&self, name: Ref) -> bool {
-        let follow = |found: Ref| follow_symbols(self.symbols.as_slice(), found);
-        let member = self
-            .module_scope()
-            .members
-            .get(self.load_name_from_ref(name));
-        member.is_some_and(|member| follow(member.ref_) == follow(name))
-    }
-
     /// `{ const value = test; { let f; switch (value) { case 0: function f() {} } } }`. The `let` keeps `f` from becoming a
     /// variable of the function around it.
     pub(crate) fn keep_functions_in_switch(
@@ -109,11 +92,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     ) -> Stmt {
         let arena = self.arena;
         let test_loc = switch.test.loc;
-        let value = if self.will_use_renamer() {
-            self.generate_temp_ref(Some(b"switchValue"))
-        } else {
-            self.new_symbol(js_ast::symbol::Kind::Other, b"__switchValue")
-        };
+        let value = self.generate_temp_var(b"__switchValue");
         self.record_usage(value);
         let read = self.new_expr(
             E::Identifier {
@@ -157,9 +136,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         block(self, outer)
     }
 
-    /// `this.name = name`
-    pub(crate) fn store_block_function_of_repl(&mut self, name: js_ast::LocRef) -> Stmt {
-        self.block_functions_of_repl.push(name);
+    /// `this.name = name`, if the function is also a variable of the line: no `let`, `const` or class has that name.
+    pub(crate) fn store_block_function_of_repl(&mut self, name: js_ast::LocRef) -> Option<Stmt> {
+        let ref_ = *self.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)?;
+        self.block_functions_of_repl
+            .push(js_ast::LocRef { ref_, ..name });
         self.record_usage(name.ref_);
         let target = self.new_expr(E::This {}, name.loc);
         let left = self.new_expr(
@@ -186,13 +167,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             },
             name.loc,
         );
-        self.s(
+        Some(self.s(
             S::SExpr {
                 value,
                 ..Default::default()
             },
             name.loc,
-        )
+        ))
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -412,6 +393,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let record =
                         &self.import_records.items()[import_data.import_record_index as usize];
                     let (path_str, phase) = (record.path.text, record.phase);
+                    let options = record.loader.map_or(Expr::EMPTY, |loader| {
+                        use crate::lower::import_meta_glob::object_of;
+                        let name = E::String::init(loader.type_attribute().as_bytes());
+                        object_of(b"with", object_of(b"type", Expr::init(name, stmt.loc)))
+                    });
                     let str_expr = self.new_expr(
                         E::String {
                             data: path_str.into(),
@@ -422,7 +408,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let import_expr = self.new_expr(
                         E::Import {
                             expr: str_expr,
-                            options: Expr::EMPTY,
+                            options,
                             import_record_index: E::Import::no_record(phase),
                             namespace_ref: bun_ast::Ref::NONE,
                         },

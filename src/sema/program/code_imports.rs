@@ -27,6 +27,20 @@ pub(super) fn resolve_code_imports<'s, 'r>(
     let mut targets = Vec::new();
     let folder_of_text = context.host.directory_of(key.path);
     let required = context.files_required_by_unknown_names_in(key.path);
+    let mut names = sites.iter().enumerate().filter_map(|(index, site)| {
+        let ImportSpecifier::Constant(name) = site.specifier else {
+            return None;
+        };
+        let name = atoms.bytes(name);
+        let is_resolved_from_file = !site.is_host_value
+            && !matches!(site.kind, ImportSiteKind::ImportEquals(_))
+            && !is_macro_import(hir, site)
+            && !context.host.is_name_for_transpiler_alone(name)
+            && analyzed.analysis.path_to_resolve_from(index).is_none();
+        let kind = CodeImportKind::from_site(site.kind);
+        is_resolved_from_file.then(|| (name, kind, CodeImportForm::from_site(site.kind)))
+    });
+    context.host.prepare_to_resolve(key.path, &mut names);
     for (index, site) in sites.iter().enumerate() {
         let key = match analyzed.analysis.path_to_resolve_from(index) {
             Some(ResolvedFrom::File(path)) => LoadKey {

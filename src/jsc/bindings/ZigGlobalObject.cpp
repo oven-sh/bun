@@ -340,7 +340,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         locksBuiltinsWithoutImage = locksBuiltins;
         if (locksBuiltins)
             JSC::AOT::lockBuiltinsWithoutImage();
+#if OS(DARWIN) || defined(BUN_SYSTEM_ICU)
         Bun__ensureICUDefaultLocale();
+#endif
         JSC::Config::enableRestrictedOptions();
         // JSC options come from BUN_JSC_* (applied in the callback below), not JSC_*.
         JSC::Config::disableEnvironmentOptions();
@@ -2395,17 +2397,18 @@ ALWAYS_INLINE void runBodySharedByFeatures(Body&& body)
 } // namespace
 
 #if ENABLE(AOT)
-// src/crash_handler/build_id.rs: a note of 16 bytes, then the 16 bytes of the build ID.
-extern "C" const uint8_t Bun__buildIdNote[32];
+extern "C" void Bun__buildId(uint8_t out[16]);
 
 static String buildIDAsUUID()
 {
+    uint8_t bytes[16];
+    Bun__buildId(bytes);
     std::array<Latin1Character, 36> text;
     size_t length = 0;
     for (size_t i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10)
             text[length++] = '-';
-        uint8_t byte = Bun__buildIdNote[16 + i];
+        uint8_t byte = bytes[i];
         text[length++] = "0123456789abcdef"[byte >> 4];
         text[length++] = "0123456789abcdef"[byte & 15];
     }
@@ -3360,6 +3363,80 @@ private:
     }
 };
 
+// Private native functions, all `DontDelete | ReadOnly`.
+struct PrivateFunction {
+    WebCore::BunBuiltinNames::Name name;
+    uint8_t length;
+    JSC::EncodedJSValue(JSC_HOST_CALL_ATTRIBUTES* function)(JSC::JSGlobalObject*, JSC::CallFrame*);
+};
+static constexpr PrivateFunction privateFunctionsWithoutName[] = {
+    { WebCore::BunBuiltinNames::Name::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
+    { WebCore::BunBuiltinNames::Name::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
+    { WebCore::BunBuiltinNames::Name::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
+    { WebCore::BunBuiltinNames::Name::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
+    { WebCore::BunBuiltinNames::Name::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
+    { WebCore::BunBuiltinNames::Name::k_webStreamClosedPromise, 1, jsWebStreamClosedPromise },
+    { WebCore::BunBuiltinNames::Name::k_webStreamControllerError, 2, jsWebStreamControllerError },
+    { WebCore::BunBuiltinNames::Name::k_esmNamespaceForCjs, 2, functionEsmNamespaceForCjs },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryDelete, 2, functionEsmRegistryDelete },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheWillSet, 3, functionRequireCacheWillSet },
+    { WebCore::BunBuiltinNames::Name::k_isHiddenFromRequireCache, 1, functionIsHiddenFromRequireCache },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheDidDelete, 2, functionRequireCacheDidDelete },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheCompiledEntry, 2, functionRequireCacheCompiledEntry },
+    { WebCore::BunBuiltinNames::Name::k_esmLoadSync, 2, functionEsmLoadSync },
+    { WebCore::BunBuiltinNames::Name::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
+    { WebCore::BunBuiltinNames::Name::k_toClass, 1, jsFunctionToClass },
+    { WebCore::BunBuiltinNames::Name::k_inherits, 1, jsFunctionInherits },
+    { WebCore::BunBuiltinNames::Name::k_makeAbortError, 1, jsFunctionMakeAbortError },
+};
+
+// putDirectNativeFunction names these "anonymous". A stack taken while a module loads has the frame of requireCommonJS or requireNativeModule.
+static constexpr PrivateFunction anonymousPrivateFunctions[] = {
+    { WebCore::BunBuiltinNames::Name::k_createUninitializedArrayBuffer, 1, functionCreateUninitializedArrayBuffer },
+    { WebCore::BunBuiltinNames::Name::k_resolveSync, 1, functionImportMeta__resolveSyncPrivate },
+    { WebCore::BunBuiltinNames::Name::k_createInternalModuleById, 1, InternalModuleRegistry::jsCreateInternalModuleById },
+    { WebCore::BunBuiltinNames::Name::k_requireCommonJS, 5, Bun::jsFunctionRequireCommonJS },
+    { WebCore::BunBuiltinNames::Name::k_requireNativeModule, 1, Bun::jsFunctionRequireNativeModule },
+    { WebCore::BunBuiltinNames::Name::k_createCommonJSModule, 2, Bun::jsFunctionCreateCommonJSModule },
+    { WebCore::BunBuiltinNames::Name::k_evaluateCommonJSModule, 2, Bun::jsFunctionEvaluateCommonJSModule },
+    { WebCore::BunBuiltinNames::Name::k_evictIsolationSourceProviderCache, 1, jsFunctionEvictIsolationSourceProviderCache },
+};
+
+static JSC::EncodedJSValue materializePrivateGlobal(JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::JSValue value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
+    globalObject->putDirect(vm, name, value, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    return JSValue::encode(value);
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateFunction, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& builtinNames = WebCore::builtinNames(vm);
+    for (auto& entry : privateFunctionsWithoutName) {
+        if (builtinNames.privateName(entry.name).impl() == name.uid())
+            return materializePrivateGlobal(globalObject, name, JSFunction::create(vm, globalObject, entry.length, String(), entry.function, ImplementationVisibility::Public));
+    }
+    for (auto& entry : anonymousPrivateFunctions) {
+        if (builtinNames.privateName(entry.name).impl() == name.uid())
+            return materializePrivateGlobal(globalObject, name, JSFunction::create(vm, globalObject, entry.length, vm.propertyNames->anonymous.string(), entry.function, ImplementationVisibility::Public));
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateArrayBuffer, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, globalObject->arrayBufferConstructor());
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateRequireMap, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireMap());
+}
+
 void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -3370,45 +3447,19 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 
     // ----- Private/Static Properties -----
 
-    // Private native functions, all `DontDelete | ReadOnly` with no name.
-    using BuiltinName = WebCore::BunBuiltinNames::Name;
-    struct PrivateFunction {
-        BuiltinName name;
-        uint8_t length;
-        JSC::EncodedJSValue(JSC_HOST_CALL_ATTRIBUTES* function)(JSC::JSGlobalObject*, JSC::CallFrame*);
-    };
-    static constexpr PrivateFunction privateFunctions[] = {
-        { BuiltinName::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
-        { BuiltinName::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
-        { BuiltinName::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
-        { BuiltinName::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
-        { BuiltinName::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
-        { BuiltinName::k_webStreamClosedPromise, 1, jsWebStreamClosedPromise },
-        { BuiltinName::k_webStreamControllerError, 2, jsWebStreamControllerError },
-        { BuiltinName::k_esmNamespaceForCjs, 2, functionEsmNamespaceForCjs },
-        { BuiltinName::k_esmRegistryDelete, 2, functionEsmRegistryDelete },
-        { BuiltinName::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
-        { BuiltinName::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
-        { BuiltinName::k_requireCacheWillSet, 3, functionRequireCacheWillSet },
-        { BuiltinName::k_isHiddenFromRequireCache, 1, functionIsHiddenFromRequireCache },
-        { BuiltinName::k_requireCacheDidDelete, 2, functionRequireCacheDidDelete },
-        { BuiltinName::k_requireCacheCompiledEntry, 2, functionRequireCacheCompiledEntry },
-        { BuiltinName::k_esmLoadSync, 2, functionEsmLoadSync },
-        { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
-        { BuiltinName::k_toClass, 1, jsFunctionToClass },
-        { BuiltinName::k_inherits, 1, jsFunctionInherits },
-        { BuiltinName::k_makeAbortError, 1, jsFunctionMakeAbortError },
-    };
+    // Compiled code reads these by name, and few programs read any. So each gets its value at the first read, from an accessor below, which
+    // such a read finds first. The variable stays, because the variables decide in which order the names of the global object are listed.
+    bool isInterpreterRemoved = JSC::isFeatureRemoved(JSC::RemovableFeature::Interpreter);
     Vector<GlobalPropertyInfo, 32> staticGlobals;
     staticGlobals.append(GlobalPropertyInfo { builtinNames.lazyPrivateName(),
         JSC::JSFunction::create(vm, this, 0, "@lazy"_s, JS2Native::jsDollarLazy, ImplementationVisibility::Public),
         PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | 0 });
-    for (auto& entry : privateFunctions)
-        staticGlobals.append(GlobalPropertyInfo(builtinNames.privateName(entry.name), JSFunction::create(vm, this, entry.length, String(), entry.function, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    staticGlobals.append(GlobalPropertyInfo(vm.propertyNames->builtinNames().ArrayBufferPrivateName(), arrayBufferConstructor(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    for (auto& entry : privateFunctionsWithoutName)
+        staticGlobals.append(GlobalPropertyInfo(builtinNames.privateName(entry.name), isInterpreterRemoved ? jsUndefined() : JSFunction::create(vm, this, entry.length, String(), entry.function, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(vm.propertyNames->builtinNames().ArrayBufferPrivateName(), isInterpreterRemoved ? jsUndefined() : arrayBufferConstructor(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.internalModuleRegistryPrivateName(), this->internalModuleRegistry(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), isInterpreterRemoved ? jsUndefined() : this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
@@ -3425,34 +3476,19 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 
     putDirectBuiltinFunction(vm, this, builtinNames.overridableRequirePrivateName(), commonJSOverridableRequireCodeGenerator(vm), 0);
 
-    putDirectNativeFunction(vm, this, builtinNames.createUninitializedArrayBufferPrivateName(), 1, functionCreateUninitializedArrayBuffer, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.resolveSyncPrivateName(), 1, functionImportMeta__resolveSyncPrivate, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.createInternalModuleByIdPrivateName(), 1, InternalModuleRegistry::jsCreateInternalModuleById, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    // A stack taken while a module loads has the frame of one of these two. putDirectNativeFunction names them "anonymous".
-    putDirectNativeFunction(vm, this, builtinNames.requireCommonJSPrivateName(), 5, Bun::jsFunctionRequireCommonJS, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.requireNativeModulePrivateName(), 1, Bun::jsFunctionRequireNativeModule, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-
-    putDirectNativeFunction(vm, this,
-        builtinNames.createCommonJSModulePrivateName(),
-        2,
-        Bun::jsFunctionCreateCommonJSModule,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
-    putDirectNativeFunction(vm, this,
-        builtinNames.evaluateCommonJSModulePrivateName(),
-        2,
-        Bun::jsFunctionEvaluateCommonJSModule,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
-    putDirectNativeFunction(vm, this,
-        builtinNames.evictIsolationSourceProviderCachePrivateName(),
-        1,
-        jsFunctionEvictIsolationSourceProviderCache,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
+    if (isInterpreterRemoved) {
+        constexpr unsigned attributes = PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue;
+        auto* functionGetter = JSC::CustomGetterSetter::create(vm, getPrivateFunction, nullptr);
+        for (auto& entry : privateFunctionsWithoutName)
+            putDirectCustomAccessor(vm, builtinNames.privateName(entry.name), functionGetter, attributes);
+        for (auto& entry : anonymousPrivateFunctions)
+            putDirectCustomAccessor(vm, builtinNames.privateName(entry.name), functionGetter, attributes);
+        putDirectCustomAccessor(vm, vm.propertyNames->builtinNames().ArrayBufferPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateArrayBuffer, nullptr), attributes);
+        putDirectCustomAccessor(vm, builtinNames.requireMapPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateRequireMap, nullptr), attributes);
+    } else {
+        for (auto& entry : anonymousPrivateFunctions)
+            putDirectNativeFunction(vm, this, builtinNames.privateName(entry.name), entry.length, entry.function, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    }
 
     putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, JSBuffer_getter, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamPrivateName(), CustomGetterSetter::create(vm, TransformStream_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
@@ -3745,7 +3781,7 @@ extern "C" bool JSGlobalObject__setTimeZone(JSC::JSGlobalObject* globalObject, c
 {
     auto& vm = JSC::getVM(globalObject);
 
-    if (WTF::setTimeZoneOverride(Zig::toString(*timeZone))) {
+    if (JSC::callRemovable<JSC::RemovableFeature::Date, JSC::RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(Zig::toString(*timeZone))) {
         Bun::resetDateCachesAfterTimeZoneChange(vm);
         return true;
     }

@@ -450,7 +450,7 @@ impl WebSocket {
                 "The data size must not be greater than {MAX_CONTROL_PAYLOAD} bytes. Received {length} bytes."
             )));
         }
-        let mut inline = None;
+        let mut inline = [const { core::mem::MaybeUninit::uninit() }; _];
         with_client!(self, client => {
             let encoded = payload.read(&cx.heap, |it| client.encode(it, frame, &mut inline));
             client.write(encoded);

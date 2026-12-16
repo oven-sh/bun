@@ -19,6 +19,7 @@ pub struct CompileInputs<'a, 's> {
     pub code: &'a CodeOptions,
     pub fold: &'a FoldInputs<'s>,
     pub atoms: Interner<'s>,
+    pub run: Option<&'s Run<'s>>,
 }
 
 #[derive(Copy, Clone)]
@@ -36,7 +37,15 @@ impl<'s> Files<'s> {
         inputs: &CompileInputs<'_, 's>,
     ) -> Files<'s> {
         let compile = CompileLoad { host, inputs };
-        Self::load_with(session, None, host, options, roots, &|_| {}, Some(compile))
+        Self::load_with(
+            session,
+            inputs.run,
+            host,
+            options,
+            roots,
+            &|_| {},
+            Some(compile),
+        )
     }
 }
 

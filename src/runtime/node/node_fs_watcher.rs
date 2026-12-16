@@ -763,19 +763,21 @@ impl FSWatcher {
                 Ok(r) => Some(r),
                 // A file in an executable never changes.
                 Err(err)
-                    if err.get_errno() == bun_sys::E::ENOENT
+                    if matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR)
                         && super::fs::is_held_by_executable(file_path.as_bytes()) =>
                 {
                     None
                 }
                 Err(err) => {
                     watcher.detach();
-                    return Err(bun_sys::Error {
+                    let mut err = bun_sys::Error {
                         errno: err.errno,
                         syscall: bun_sys::Tag::watch,
                         path: args.path.slice().into(),
                         ..Default::default()
-                    });
+                    };
+                    super::fs::report_as_missing(&mut err, file_path.as_bytes());
+                    return Err(err);
                 }
             }
         } else {

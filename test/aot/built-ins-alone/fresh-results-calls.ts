@@ -641,6 +641,7 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryKeys": ofTheCompiler,
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
+  "%CompilerHelpers%.toSortedByKeys": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
   "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
@@ -652,6 +653,7 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:internalErrorEntries": ofOneModule("node:util"),
+  "native:Bindgen:node_util_binding.bind.ts:moduleToForkInExecutable": ofOneModule("node:child_process"),
   "native:NewCppFunction:BunCompiledModules.cpp:jsFunctionCallOwnFunctionsWithoutParameters": ofOneModule(
     "ahead-of-time/internal/primordials",
   ),

@@ -1,6 +1,6 @@
 use bun_sema::hir::ExprId;
 
-use super::FunctionLowering;
+use super::{FunctionLowering, module};
 use crate::ir::ValueId;
 use crate::ir::generated::FunctionFlags;
 
@@ -10,6 +10,10 @@ pub(crate) fn lower_await(
     operand: ExprId,
 ) -> ValueId {
     let hir = lowering.file.hir;
+    if let Some(object) = module::lower_await_of_import(lowering, operand) {
+        lowering.set_position(hir[expression].pos);
+        return object;
+    }
     let awaited = lowering.lower_expression(operand);
     if let Some(position) = lowering.file.awaited_position(operand) {
         lowering.set_position(position);

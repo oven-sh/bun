@@ -407,7 +407,7 @@
          else
              goto create_new_ssl_ctx;
      }
-@@ -1588,8 +1607,14 @@ iquic_new_session_cb (SSL *ssl, SSL_SESSION *session)
+@@ -1588,8 +1607,15 @@ iquic_new_session_cb (SSL *ssl, SSL_SESSION *session)
          enc_sess->esi_enpub->enp_stream_if->on_sess_resume_info(
                                              enc_sess->esi_conn, buf, buf_sz);
      free(buf);
@@ -417,14 +417,15 @@
 +     * default).  Instead of dropping the SSL object after the first one,
 +     * keep ESI_WANT_TICKET set and re-arm the alarm so tickets arriving
 +     * in subsequent packets are still delivered; the alarm drops the SSL
-+     * once no more tickets show up.
++     * once no more tickets show up.  Only maybe_drop_SSL() starts it.
 +     */
-+    lsquic_alarmset_set(enc_sess->esi_alset, AL_SESS_TICKET,
++    if (lsquic_alarmset_is_set(enc_sess->esi_alset, AL_SESS_TICKET))
++        lsquic_alarmset_set(enc_sess->esi_alset, AL_SESS_TICKET,
 +                            lsquic_time_now() + SESS_TICKET_LINGER_USEC);
      return 0;
  }
  
-@@ -1968,6 +1993,13 @@ iquic_esfi_handshake (struct enc_sess_iquic *enc_sess)
+@@ -1968,6 +1994,13 @@ iquic_esfi_handshake (struct enc_sess_iquic *enc_sess)
          case SSL_ERROR_EARLY_DATA_REJECTED:
              LSQ_DEBUG("early data rejected: reset");
              SSL_reset_early_data_reject(enc_sess->esi_ssl);
@@ -438,7 +439,7 @@
              if (enc_sess->esi_conn->cn_if->ci_early_data_failed)
                  enc_sess->esi_conn->cn_if->ci_early_data_failed(
                                                          enc_sess->esi_conn);
-@@ -2562,6 +2594,9 @@ iquic_esf_get_sni (enc_session_t *enc_session_p)
+@@ -2562,6 +2595,9 @@ iquic_esf_get_sni (enc_session_t *enc_session_p)
      struct enc_sess_iquic *const enc_sess = enc_session_p;
      const char *server_name;
  
@@ -448,7 +449,7 @@
      server_name = SSL_get_servername(enc_sess->esi_ssl, TLSEXT_NAMETYPE_host_name);
  #ifndef NDEBUG
      if (!server_name)
-@@ -2594,6 +2629,17 @@ iquic_esf_global_cleanup (void)
+@@ -2594,6 +2630,17 @@ iquic_esf_global_cleanup (void)
  }
  
  
@@ -466,7 +467,7 @@
  static struct stack_st_X509 *
  iquic_esf_get_server_cert_chain (enc_session_t *enc_session_p)
  {
-@@ -3527,7 +3573,9 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
+@@ -3527,7 +3574,9 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
                              = settings->es_init_max_streams_bidi;
      params.tp_ack_delay_exponent
                              = TP_DEF_ACK_DELAY_EXP;
@@ -477,7 +478,7 @@
      params.tp_max_ack_delay = TP_DEF_MAX_ACK_DELAY;
      params.tp_active_connection_id_limit = MAX_IETF_CONN_DCIDS;
      params.tp_set |= (1 << TPI_INIT_MAX_DATA)
-@@ -3567,7 +3615,11 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
+@@ -3567,7 +3616,11 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
      }
      if (settings->es_datagrams)
      {
@@ -490,7 +491,7 @@
              params.tp_numerics[TPI_MAX_DATAGRAM_FRAME_SIZE]
                                              = params.tp_max_udp_payload_size;
          else
-@@ -3580,6 +3632,15 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
+@@ -3580,6 +3633,15 @@ lsquic_enc_sess_ietf_gen_quic_ctx (
  
      len = (version == LSQVER_ID27 ? lsquic_tp_encode_27 : lsquic_tp_encode)(
                          &params, 1, buf, bufsz);

@@ -1107,6 +1107,7 @@ pub struct Files<'s> {
     alias_symbol_links: ByNodeIndirect<Sym, AliasSymbolLinks, Frozen, &'s Session>,
     /// For `module_links` of a symbol that isn't a module.
     no_module_links: ModuleSymbolLinks<'s>,
+    files_referred_to_beside_imports: OnceLock<FxHashMap<FileId, Vec<FileId>>>,
     pub atoms: Interner<'s>,
     ambient_modules: ArenaHashMap<'s, Atom, Sym>,
     /// Keyed by the declared name, what `declare module "a.svg"` in a module creates from `declare module "*.svg"`.
@@ -1479,6 +1480,7 @@ pub struct Run<'u> {
     provided: FxHashSet<Vec<u8>>,
     /// Only declaration files are shared. Every other file is parsed for each program and freed with it.
     only_declaration_files: bool,
+    only_folder: Option<&'static [u8]>,
     parses: AtomicUsize,
     bytes: AtomicUsize,
     /// The first `Host::origin` number that isn't taken.
@@ -1493,6 +1495,7 @@ impl<'u> Run<'u> {
             parsed: ShardedMap::new_in(session),
             provided,
             only_declaration_files: false,
+            only_folder: None,
             parses: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             origins: AtomicUsize::new(1),
@@ -1504,6 +1507,24 @@ impl<'u> Run<'u> {
         Run {
             only_declaration_files: true,
             ..self
+        }
+    }
+
+    pub fn of_libraries(
+        session: &'u Session,
+        atoms: Interner<'u>,
+        folder: &'static [u8],
+    ) -> Run<'u> {
+        Run {
+            session,
+            atoms,
+            parsed: ShardedMap::new_in(session),
+            provided: FxHashSet::default(),
+            only_declaration_files: true,
+            only_folder: Some(folder),
+            parses: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            origins: AtomicUsize::new(1),
         }
     }
 
@@ -1527,6 +1548,9 @@ impl<'u> Run<'u> {
         let is_shared = !self.only_declaration_files
             || crate::resolve::is_declaration_file_name(path) && host.script_kind(path).is_none();
         is_shared
+            && self
+                .only_folder
+                .is_none_or(|folder| path.starts_with(folder))
             && (self.provided.is_empty()
                 || !(self.provided).contains(&*to_path(path, host.case_sensitivity())))
     }
@@ -1562,7 +1586,10 @@ impl<'u> Run<'u> {
         self.parses.fetch_add(1, Ordering::Relaxed);
         let arena = self.session.arena();
         // Only this thread allocates in it.
-        let before = arena.allocated_bytes();
+        let before = match self.only_folder {
+            Some(_) => 0,
+            None => arena.allocated_bytes(),
+        };
         let text = text.unwrap_or_else(|| read_types_file(host, key.extent, path));
         let is_unreadable = text.is_empty() && host.read(path).is_none();
         let (mut hir, bound) = Files::parse_and_bind(
@@ -1591,8 +1618,10 @@ impl<'u> Run<'u> {
             is_shared: true,
         });
         path_parses.push((key, parse, is_unreadable));
-        let more = arena.allocated_bytes().saturating_sub(before);
-        self.bytes.fetch_add(more, Ordering::Relaxed);
+        if self.only_folder.is_none() {
+            let more = arena.allocated_bytes().saturating_sub(before);
+            self.bytes.fetch_add(more, Ordering::Relaxed);
+        }
         parse
     }
 }
@@ -8213,6 +8242,7 @@ impl<'s> Files<'s> {
             alias_symbol_links: ByNodeIndirect::new_in(&symbols, session),
             phase: Phase::Loaded,
             no_module_links: ModuleSymbolLinks::empty_in(arena),
+            files_referred_to_beside_imports: OnceLock::new(),
             has_symbols_to_combine: AtomicBool::new(false),
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
@@ -8913,7 +8943,13 @@ impl<'s> Files<'s> {
         let parse = match run.filter(|run| run.has_file(host, path)) {
             Some(run) => {
                 let key = ParseKey {
-                    options: for_parsing,
+                    options: match run.only_folder {
+                        Some(_) => ParseOptions {
+                            experimental_decorators: false,
+                            ..for_parsing
+                        },
+                        None => for_parsing,
+                    },
                     script_kind: host.script_kind(path),
                     is_lib,
                     specifies_esm,
@@ -8921,8 +8957,10 @@ impl<'s> Files<'s> {
                     extent,
                 };
                 let parse = run.parse(host, path, key, text);
+                let mut hir = parse.hir.share(arena);
+                hir.legacy_decorators = for_parsing.experimental_decorators;
                 Parse {
-                    hir: parse.hir.share(arena),
+                    hir,
                     bound: parse.bound.share(arena),
                     is_shared: true,
                 }

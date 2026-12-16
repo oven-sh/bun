@@ -51,6 +51,7 @@ unsafe extern "C" {
     /// Not `safe fn`: past the header check it reads a C++ `bool` from the bytes unvalidated.
     fn Bun__AOT__omitsFunctionSource(image: FfiSlice<'_>) -> bool;
     fn Bun__AOT__useNoImageOnThisThread(specifier: FfiSlice<'_>) -> bool;
+    safe fn Bun__AOT__recordWorkerRunFromSource(global: &JSGlobalObject, path: &bun_core::String);
     safe fn Bun__AOT__imageCode() -> Bytes;
     safe fn Bun__AOT__takePagesForTablesOfFirstThread();
     safe fn Bun__isCompiledProgramFile(path: &bun_core::String) -> bool;
@@ -167,9 +168,15 @@ pub extern "C" fn Bun__AOT__resolveWithPlugins(
         _ => return THROWN,
     };
     let mut query_of_found = bun_core::String::EMPTY;
-    let Some(found_without_plugins) =
-        find_without_plugins(global, name, importer, &mut query_of_found)
-    else {
+    let Some(found_without_plugins) = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        find_without_plugins,
+        global,
+        name,
+        importer,
+        &mut query_of_found,
+    ) else {
         return ANSWERED;
     };
     *found = bun_core::String::clone_utf8(found_without_plugins.to_utf8().slice());
@@ -179,6 +186,7 @@ pub extern "C" fn Bun__AOT__resolveWithPlugins(
     ANSWERED
 }
 
+#[inline(never)]
 fn find_without_plugins(
     global: &JSGlobalObject,
     name: &bun_core::String,
@@ -220,7 +228,15 @@ pub extern "C" fn Bun__AOT__resolveWithoutPlugins(
     importer: &bun_core::String,
 ) -> bun_core::String {
     let mut query = bun_core::String::EMPTY;
-    match find_without_plugins(global, name, importer, &mut query) {
+    match bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        find_without_plugins,
+        global,
+        name,
+        importer,
+        &mut query,
+    ) {
         Some(found) => bun_core::String::clone_utf8(found.to_utf8().slice()),
         None => bun_core::String::DEAD,
     }
@@ -1043,8 +1059,15 @@ pub extern "C" fn Bun__AOT__setResolvesForCodeFromDisk(
     global: &JSGlobalObject,
     value: bool,
 ) -> bool {
-    (global.bun_vm().transpiler)
-        .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    let transpiler = &global.bun_vm().transpiler;
+    if !value && transpiler.get_if_made().is_none() {
+        return false;
+    }
+    // An executable that allows no code from the disk doesn't come here.
+    bun_removable_features::removable_body!(FileResolution, ReturnDefault, {
+        transpiler
+            .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    })
 }
 
 /// BunCompiledModules.cpp
@@ -1110,6 +1133,10 @@ pub(crate) fn did_start_thread() {
     Bun__AOT__didStartThread();
 }
 
+pub(crate) fn record_worker_run_from_source(global: &JSGlobalObject, path: &[u8]) {
+    Bun__AOT__recordWorkerRunFromSource(global, &bun_core::String::clone_utf8(path));
+}
+
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.
 pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
     // SAFETY: the only caller, `WebWorker::run`, calls this before the thread has a VM.
@@ -1150,6 +1177,10 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         let _ = IDENTITY.set(identity);
         bun_crash_handler::keep_own_segments();
         use_image_on_this_thread(program);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if program.backing_file.is_some() {
+            add_unwind_row(Bun__AOT__imageCode());
+        }
         Bun__AOT__takePagesForTablesOfFirstThread();
         #[cfg(not(bun_hardened))]
         write_execute::deny();
@@ -1174,6 +1205,57 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         settings_for_debugging::record_order();
         bun_analytics::features::aot.fetch_add(1, Ordering::Relaxed);
     });
+}
+
+/// What `bun_exe_format::pe_unwind` writes into an executable, for code that is mapped from a file.
+/// Without it Windows ends the process before the crash handler runs where a DLL faults under that code.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[cold]
+fn add_unwind_row(code: Bytes) {
+    use bun_exe_format::pe_unwind::RECORD;
+    use bun_sys::windows::kernel32::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, RtlAddFunctionTable,
+        VirtualAlloc, VirtualQuery,
+    };
+
+    #[repr(C)]
+    struct Table {
+        record: [u8; RECORD.len()],
+        row: [u32; 3],
+    }
+    const GRANULARITY: usize = 64 * 1024;
+
+    // The row has 32 bits for the way from the code to the record.
+    let start = code.ptr.addr();
+    let mut place = (start + code.len).next_multiple_of(GRANULARITY);
+    while let Ok(way_to_record) = u32::try_from(place - start) {
+        let address = core::ptr::without_provenance_mut(place);
+        let kind = MEM_RESERVE | MEM_COMMIT;
+        // SAFETY: the call fails where anything lies at `address`.
+        let table = unsafe { VirtualAlloc(address, size_of::<Table>(), kind, PAGE_READWRITE) };
+        if !table.is_null() {
+            let table = table.cast::<Table>();
+            let row = [0, code.len as u32, way_to_record];
+            // SAFETY: the page is new, writable and never freed.
+            unsafe {
+                table.write(Table {
+                    record: RECORD,
+                    row,
+                });
+                RtlAddFunctionTable((&raw mut (*table).row).cast(), 1, start as u64);
+            }
+            return;
+        }
+        let mut region = core::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+        // SAFETY: `region` has the size that is passed, and a call that succeeds fills it.
+        let region = unsafe {
+            if VirtualQuery(address, region.as_mut_ptr(), size_of_val(&region)) == 0 {
+                return;
+            }
+            region.assume_init()
+        };
+        place = (region.BaseAddress.addr() + region.RegionSize).next_multiple_of(GRANULARITY);
+    }
 }
 
 /// What the BUN_AOT_ variables ask for.
@@ -1240,7 +1322,7 @@ pub(crate) fn finish_order_recording() {
     Bun__AOT__finishOrderRecording();
 }
 
-fn identity_error_sentence(error: IdentityError) -> &'static str {
+pub fn identity_error_sentence(error: IdentityError) -> &'static str {
     match error {
         IdentityError::NoBuildId => "this executable has no build id",
         IdentityError::UnrecognizedExecutable => "unrecognized executable format",

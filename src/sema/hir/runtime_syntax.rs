@@ -360,6 +360,10 @@ pub fn is_marked_as_commonjs(mark: &[u8]) -> bool {
     false
 }
 
+pub fn may_name_lexical_binding(name: Atom) -> bool {
+    name != known::let_
+}
+
 pub fn is_moved_to_file_start(hir: &File, statement: StmtId) -> bool {
     let can_move = match hir[statement].kind {
         StmtKind::Class(class) => can_move_class(hir, class),

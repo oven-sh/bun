@@ -94,7 +94,8 @@ impl From<JsError> for StringifyError {
 
 type StringifyResult<T> = Result<T, StringifyError>;
 
-enum Space {
+/// `JSON.stringify`'s `space`.
+pub(super) enum Space {
     Minified,
     Number(u32),
     /// +1 WTF ref owned for the lifetime of the `Stringifier`.
@@ -102,7 +103,8 @@ enum Space {
 }
 
 impl Space {
-    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
+    #[inline]
+    pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
         if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).

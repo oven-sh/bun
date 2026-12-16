@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
 use super::{CodeBeside, EvaluatingCall, FoundText};
+use crate::load::contents::entry_points::is_relative_path;
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -820,7 +821,7 @@ impl<'a, 's> Evaluator<'a, 's> {
                 module.map_or(Value::Unknown, Value::Global)
             }
             Value::Global(Global::RequireResolve) => match args {
-                [Value::String(specifier)] if is_relative(specifier) => {
+                [Value::String(specifier)] if is_relative_path(specifier) => {
                     self.join_path(&parent_directory(self.beside.path).into(), specifier)
                 }
                 [Value::String(path)] if path.starts_with(b"/") => {
@@ -1502,7 +1503,9 @@ impl<'a, 's> Evaluator<'a, 's> {
                     (Value::Global(Global::RegExp), Some(args)) => self.create_pattern(&args),
                     (Value::Global(Global::Array), Some(args)) => self.create_array_of(args),
                     (Value::Global(Global::Url), Some(args)) => match &args[..] {
-                        [Value::String(relative), Value::Path(path)] if is_relative(relative) => {
+                        [Value::String(relative), Value::Path(path)]
+                            if is_relative_path(relative) =>
+                        {
                             self.join_path(&parent_directory(path).into(), relative)
                         }
                         _ => Value::Unknown,
@@ -2349,10 +2352,6 @@ impl<'a, 's> Evaluator<'a, 's> {
 
 fn is_nullish(value: &Value) -> bool {
     matches!(value, Value::Undefined | Value::Null)
-}
-
-fn is_relative(specifier: &[u8]) -> bool {
-    specifier.starts_with(b"./") || specifier.starts_with(b"../")
 }
 
 fn append_to_path(folder: &[u8], added: &[u8]) -> Value {

@@ -111,6 +111,36 @@ describe("Bun.serve", () => {
     expect(outcomes(await collect(2))).toEqual({ "/waits": [413, 0, undefined], "/began": [200, 2, "aborted"] });
   });
 
+  // sendfile() in the clear on Linux, and a reader under TLS.
+  test.each([false, true])("a file that shrinks while it is sent cuts the response short (tls: %p)", async secure => {
+    asExternalClient();
+    using dir = tempDir("otel-file-shrinks", { big: "", whole: "a" });
+    const big = path.join(String(dir), "big");
+    using server = Bun.serve({
+      port: 0,
+      tls: secure ? tls : undefined,
+      routes: { "/route": Bun.file(big), "/dir/*": { dir: String(dir) } as any },
+      fetch: req => new Response(Bun.file(path.join(String(dir), new URL(req.url).pathname))),
+    });
+    const options = { tls: { ca: tls.cert } };
+    for (const pathname of ["route", "dir/big", "big"]) {
+      // Sparse, and more than the socket buffers hold.
+      fs.truncateSync(big, 256 * 1024 * 1024);
+      const { body } = await fetch(server.url + pathname, options);
+      fs.truncateSync(big, 0);
+      await expect(body!.pipeTo(new WritableStream())).rejects.toMatchObject({ code: "ECONNRESET" });
+    }
+    for (const pathname of ["dir/whole", "whole"])
+      expect(await (await fetch(server.url + pathname, options)).text()).toBe("a");
+    expect(outcomes(await collect(5))).toEqual({
+      "/route": [200, 2, "aborted"],
+      "/dir/big": [200, 2, "aborted"],
+      "/big": [200, 2, "aborted"],
+      "/dir/whole": [200, 0, undefined],
+      "/whole": [200, 0, undefined],
+    });
+  });
+
   test("the 404 of a Bun.file() that is missing is no error", async () => {
     asExternalClient();
     using dir = tempDir("otel-missing-file", {});

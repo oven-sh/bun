@@ -144,7 +144,7 @@ pub(crate) enum StreamOwner {
 enum StreamEnd<'a> {
     Complete,
     Abort(AnyResponse<'a>),
-    /// `force_close()` already ran.
+    /// A read failed and `force_close()` already ran, or the file ran out early and the response was ended.
     Error,
 }
 
@@ -159,7 +159,8 @@ impl StreamOwner {
             StreamOwner::DirectoryRoute(_route, span) => end_span(span),
             StreamOwner::RequestContext(ctx) => removable_body_behind_value!(Serve, {
                 match end {
-                    StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
+                    StreamEnd::Complete => ctx.on_file_stream_complete(),
+                    StreamEnd::Error => ctx.on_file_stream_error(),
                     StreamEnd::Abort(resp) => ctx.on_abort(resp),
                 }
             }),
@@ -308,6 +309,14 @@ impl FileResponseStream {
         }
     }
 
+    fn deliver_end_of_file(&self) {
+        self.deliver(if self.ended_short() {
+            StreamEnd::Error
+        } else {
+            StreamEnd::Complete
+        });
+    }
+
     // ───────────────────────── reader backend ─────────────────────────
 
     pub(crate) fn read(&self, event: Option<IoEvent>) {
@@ -330,7 +339,7 @@ impl FileResponseStream {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
             resp.end(chunk, self.should_close_connection());
-            self.deliver(StreamEnd::Complete);
+            self.deliver_end_of_file();
             return false;
         }
 
@@ -469,7 +478,7 @@ impl FileResponseStream {
         self.detach_resp();
         let resp = self.resp.get();
         resp.end_send_file(self.sendfile.get().offset, self.should_close_connection());
-        self.deliver(StreamEnd::Complete);
+        self.deliver_end_of_file();
         // `end_send_file` bypasses every shouldCloseConnection() gate: it does
         // not go through internalEnd, and the onWritable gate is skipped
         // because this frame returns `false` to it. Run the gate here — after
@@ -504,13 +513,17 @@ impl FileResponseStream {
         self.finish();
     }
 
-    /// A file that ran out before `StartOptions::length` leaves the client waiting for the rest of its Content-Length, so close.
-    fn should_close_connection(&self) -> bool {
-        let ended_short = match self.mode.get() {
+    /// Whether the file ran out before `StartOptions::length`.
+    fn ended_short(&self) -> bool {
+        match self.mode.get() {
             Mode::Reader => self.reader.is_below_limit(),
             Mode::Sendfile => self.sendfile.get().remain > 0,
-        };
-        ended_short || self.resp.get().should_close_connection()
+        }
+    }
+
+    /// A file that ended short leaves the client waiting for the rest of its Content-Length, so close.
+    fn should_close_connection(&self) -> bool {
+        self.ended_short() || self.resp.get().should_close_connection()
     }
 
     fn fail(&self) {
@@ -553,7 +566,7 @@ impl FileResponseStream {
             // `end` writes a chunked body's final chunk, or `Content-Length: 0` if no
             // length was declared, and runs the uWS close check.
             resp.end(b"", self.should_close_connection());
-            self.deliver(StreamEnd::Complete);
+            self.deliver_end_of_file();
         }
     }
 }

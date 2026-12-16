@@ -1705,6 +1705,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
+
+        // As the body of the "if" it would become an assignment, which tree shaking keeps
+        if matches!(data.yes.data, StmtData::SLocal(_))
+            && data.no.is_none()
+            && effects.and_then(|known| known.without_side_effects()) == Some(true)
+            && p.should_remove_dead_statements()
+        {
+            return p.visit_and_append_stmt(stmts, &mut data.yes);
+        }
+
         if effects.is_some_and(|k| !k.value) {
             let old = p.is_control_flow_dead;
             p.is_control_flow_dead = true;

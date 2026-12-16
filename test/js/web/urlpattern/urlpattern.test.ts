@@ -454,6 +454,8 @@ describe("URLPattern", () => {
             { pathname: ":" + long },
             // Escaping doubles each of these base URL characters.
             { baseURL: "https://e.com/" + overHalf.replaceAll("x", "(") },
+            // A relative pathname is appended to the directory of the base URL.
+            { pathname: overHalf, baseURL: "https://e.com/" + overHalf + "/" },
           ]) {
             try {
               new URLPattern(init);
@@ -472,7 +474,7 @@ describe("URLPattern", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: "RangeError Out of memory\n".repeat(3) + "false false false\n",
+      stdout: "RangeError Out of memory\n".repeat(4) + "false false false\n",
       stderr: "",
       exitCode: 0,
     });

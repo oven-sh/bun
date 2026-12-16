@@ -9,7 +9,7 @@ use bun_sema::bind::{Binding, Decl, SymbolId};
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatId,
-    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId,
+    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use smallvec::SmallVec;
 
@@ -391,6 +391,11 @@ impl Evaluator<'_, '_> {
         Ok(())
     }
 
+    fn holds_variable(&self, pattern: PatId) -> bool {
+        let symbol = self.file.bound.declared_symbol(Decl::Var(pattern));
+        self.variables.iter().any(|entry| entry.0 == symbol)
+    }
+
     fn run_statements(&mut self, statements: IdList<StmtId>) -> Evaluated<Option<Value>> {
         for statement in self.file.hir.ids(statements) {
             if let Some(returned) = self.run_statement(statement)? {
@@ -428,6 +433,11 @@ impl Evaluator<'_, '_> {
                     let (pattern, init) = (hir[declaration].pat, hir[declaration].init);
                     let value = match init.some() {
                         Some(init) => self.evaluate(init)?,
+                        None if hir[declaration].kind == VarKind::Var
+                            && self.holds_variable(pattern) =>
+                        {
+                            continue;
+                        }
                         None => Value::Undefined,
                     };
                     self.declare(Decl::Var(pattern), pattern, value)?;

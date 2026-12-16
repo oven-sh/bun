@@ -1810,6 +1810,15 @@ impl<'a> Resolver<'a> {
             {
                 result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
                 result.ts_config = tsconfig.settings();
+                // Likewise the decorators of a linked source folder, if its own says nothing of them.
+                if tsconfig.experimental_decorators.is_none()
+                    && !core::ptr::eq(dir, found_in)
+                    && !found_in.is_inside_node_modules()
+                    && let Some(of_link) = self.enclosing_tsconfig_json(found_in)
+                    && of_link.experimental_decorators == Some(true)
+                {
+                    result.ts_config = of_link.settings();
+                }
             }
         }
 

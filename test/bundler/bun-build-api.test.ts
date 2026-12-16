@@ -95,16 +95,16 @@ describe("Bun.build", () => {
     expect((await bunRun(outputs[0].path)).stdout).toBe("div object");
   });
 
-  test.concurrent.each([false, true])(
-    "a file behind a symlink that has no tsconfig.json takes that of the link (one above both: %p)",
-    async above => {
+  test.concurrent.each([{}, { "tsconfig.json": `{}` }, { "lib/tsconfig.json": `{}` }])(
+    "a file behind a symlink has the decorators of the link, with %j",
+    async files => {
       using dir = tempDir("bun-build-api-symlink-tsconfig", {
-        ...(above && { "tsconfig.json": `{}` }),
+        ...files,
         "app/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
         "app/entry.ts": `import "./link/model";`,
-        "lib/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
+        "lib/src/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
       });
-      symlinkSync(join(String(dir), "lib"), join(String(dir), "app/link"), "junction");
+      symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
       const { outputs } = await Bun.build({
         entrypoints: [join(String(dir), "app/entry.ts")],
         outdir: join(String(dir), "out"),

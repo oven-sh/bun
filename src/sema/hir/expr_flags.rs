@@ -3,7 +3,7 @@ use crate::atom::Atom;
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
-    pub struct ExprFlags: u8 {
+    pub struct ExprFlags: u16 {
         const PARENTHESIZED = 1 << 0;
         const BRACKET_ACCESS = 1 << 1;
         const OPTIONAL_CHAIN_LINK = 1 << 2;
@@ -12,6 +12,10 @@ bitflags::bitflags! {
         const RESOLVED_AT_RUNTIME = 1 << 5;
         /// A literal that the copy of a factory has where the source reads a parameter.
         const PASSED_LITERAL = 1 << 6;
+        /// From the React Compiler, which runs after the parser has applied `--define`.
+        const REPLACED_BY_PARSER = 1 << 7;
+        /// Part of the value of a `--define`. Its id can be higher than its parent's.
+        const WRITTEN_FOR_DEFINE = 1 << 8;
     }
 }
 
@@ -123,6 +127,22 @@ impl<S: Storage> FileIn<S> {
             }
             _ => MemberKey::Computed(index),
         }
+    }
+
+    /// No `--define` applies to it, because none applies twice.
+    pub fn is_replaced_by_parser(&self, e: ExprId) -> bool {
+        self.expr_flags(e)
+            .intersects(ExprFlags::REPLACED_BY_PARSER | ExprFlags::WRITTEN_FOR_DEFINE)
+    }
+
+    /// Whether all of `value` stands in front of `name`.
+    #[inline]
+    pub fn ends_before(&self, value: ExprId, name: ExprId) -> bool {
+        value < name
+            && (!self
+                .expr_flags(name)
+                .contains(ExprFlags::WRITTEN_FOR_DEFINE)
+                || self.exprs[value.idx()].end <= self.exprs[name.idx()].pos)
     }
 
     pub fn is_name_resolved_by_transpiler(&self, access: ExprId, name: &[u8]) -> bool {

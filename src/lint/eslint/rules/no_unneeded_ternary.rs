@@ -15,9 +15,6 @@ const UNNECESSARY_CONDITIONAL_ASSIGNMENT: &Message = &Message::new(
     "Unnecessary use of conditional expression for default assignment.",
 );
 
-/// The precedence of a `UnaryExpression`.
-const UNARY_PRECEDENCE: i32 = 16;
-
 fn boolean_literal(e: Expr) -> Option<bool> {
     match e.kind() {
         ExprKind::True => Some(true),
@@ -48,7 +45,7 @@ fn invert_expression(e: Expr) -> Vec<u8> {
         .concat();
     }
     let text = ast_utils::get_parenthesised_text(e);
-    match ast_utils::get_precedence(e) < UNARY_PRECEDENCE {
+    match ast_utils::get_precedence(e) < ast_utils::UNARY_PRECEDENCE {
         true => [&b"!("[..], text, b")"].concat(),
         false => [&b"!"[..], text].concat(),
     }

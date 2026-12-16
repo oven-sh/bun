@@ -68,7 +68,8 @@ async function main() {
       await closed;
     }
     for (const connection of accepted) connection.destroy();
-    if (server.listening) await new Promise((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+    if (server.listening)
+      await new Promise((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
   }
   console.log("abort assertions passed");
 }

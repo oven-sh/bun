@@ -808,7 +808,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             && !p.options.features.is_library
                             && s.is_identifier(p.arena)
                         {
+                            // Unlike esbuild, the linker binds such a use to the export, and a call would lose its "this"
                             let is_import_property_use = e_.optional_chain.is_none()
+                                && !used_as.is_callee()
                                 && p.record_import_property_use(
                                     &e_.target,
                                     s.data.slice(),

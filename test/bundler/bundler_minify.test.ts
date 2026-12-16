@@ -2606,6 +2606,19 @@ describe("bundler", () => {
     },
   });
 
+  itMinified("minify/CallWithFoldedKeyKeepsReExportedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { handlers } from "./index.js";
+        enum Action { Create = "create" }
+        console.log(handlers[Action.Create](), handlers["cre" + "ate"]\`\`);
+      `,
+      "/index.js": `export * as handlers from "./handlers.js"`,
+      "/handlers.js": `export function create() { return this.base; } export const base = "ok"`,
+    },
+    run: { stdout: "ok ok" },
+  });
+
   itMinified("minify/IndirectCallsAreNotMethodCalls", {
     files: {
       "/entry.js": /* js */ `

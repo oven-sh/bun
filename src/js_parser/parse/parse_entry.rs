@@ -179,6 +179,9 @@ pub struct Options<'a, 'log> {
     /// A bundle entry point: its own output is needed, so a `module.exports = require(...)`-only file stays a real
     /// module rather than becoming a redirect to what it re-exports.
     pub is_entry_point: bool,
+
+    /// Only the module graph of the bundle is wanted.
+    pub is_graph_scan: bool,
 }
 
 impl Options<'_, '_> {
@@ -269,6 +272,7 @@ impl Options<'_, '_> {
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
             is_entry_point: self.is_entry_point,
+            is_graph_scan: self.is_graph_scan,
         }
     }
 
@@ -351,6 +355,7 @@ impl Options<'_, '_> {
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
             is_entry_point: false,
+            is_graph_scan: false,
         };
         opts.jsx.parse = loader.is_jsx();
         opts

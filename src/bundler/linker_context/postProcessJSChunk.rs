@@ -453,6 +453,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     if let Some(mi) = module_info.as_deref_mut() {
         let tla_keywords = c.graph.ast.items_top_level_await_keyword();
         let wraps = c.graph.meta.items_flags();
+        let is_async = |file: IndexInt| wraps[file as usize].is_async_or_has_async_dependency;
         for part_range in chunk.content.javascript().parts_in_chunk_in_order.iter() {
             let idx = part_range.source_index.get() as usize;
             if idx >= tla_keywords.len() {
@@ -461,7 +462,12 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
             if wraps[idx].wrap != crate::WrapKind::None {
                 continue;
             }
-            if !tla_keywords[idx].is_empty() {
+            // An import of an async wrapped file prints as "await init_foo()"
+            let mut inits = Vec::new();
+            if is_async(idx as IndexInt) {
+                c.top_level_inits(idx as IndexInt, &mut inits);
+            }
+            if !tla_keywords[idx].is_empty() || inits.into_iter().any(is_async) {
                 mi.flags.has_tla = true;
                 break;
             }

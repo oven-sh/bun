@@ -384,6 +384,19 @@ describe("bundler", () => {
       stdout: "value: 99",
     },
     {
+      // The only `await` outside of a function is the `await init_config()` that the linker writes.
+      name: "AwaitOfWrappedImport",
+      files: {
+        "/entry.ts": `
+          import { value } from "./config.ts";
+          if (false) await 0;
+          import("./config.ts").then(config => console.log(value, config.value));
+        `,
+        "/config.ts": `export const value = await Promise.resolve(99);`,
+      },
+      stdout: "99 99",
+    },
+    {
       // Multiple dynamic imports: several separate modules in the graph,
       // each with its own bytecode + ModuleInfo.
       name: "MultipleDynamicImports",

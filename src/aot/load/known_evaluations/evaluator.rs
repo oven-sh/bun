@@ -828,8 +828,7 @@ impl<'a, 's> Evaluator<'a, 's> {
                 }
                 // What it answers has no ".." left: none of them leads out of the folder that a link leads to.
                 [Value::String(path)] if path.starts_with(b"/") => {
-                    let start = path.iter().position(|&byte| byte != b'/');
-                    let below_root = &path[start.unwrap_or(path.len())..];
+                    let below_root = bun_paths::without_leading_sep(&**path);
                     let path: Rc<[u8]> = from_argument(b"/", below_root).into();
                     self.whole_paths.insert(Rc::clone(&path));
                     Value::Path(path)

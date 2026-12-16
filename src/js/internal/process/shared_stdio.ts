@@ -50,6 +50,7 @@ function createStreamOfWorker(
   const send = $newCppFunction("InternalThreads.cpp", "jsSendOutputOfWorker", 2);
   $newCppFunction("InternalThreads.cpp", "jsShareOutputOfWorker", 2)(isStderr, port);
   const BufferFrom: Function = Buffer.from;
+  const ArrayBufferIsView = ArrayBuffer.isView;
   const getLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!.get!;
   const lengthOf = (chunk: any): number => ($isTypedArrayView(chunk) ? getLength.$call(chunk) : chunk.length);
   const SafeSet = Set;
@@ -215,9 +216,9 @@ function createStreamOfWorker(
       encoding = undefined;
     }
     let copy: Uint8Array;
-    if (typeof chunk === "string") copy = Buffer.from(chunk, encoding);
-    else if (ArrayBuffer.isView(chunk))
-      copy = Buffer.from(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    if (typeof chunk === "string") copy = BufferFrom(chunk, encoding);
+    else if (ArrayBufferIsView(chunk))
+      copy = BufferFrom(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
     else throw $ERR_INVALID_ARG_TYPE("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk);
     lock(stream);
     try {

@@ -918,6 +918,20 @@ describe("Workers", () => {
     }
   }
 
+  prints(
+    "a thread writes to the Worker's stdout after built-ins are replaced",
+    readsOutput("stdout"),
+    ["abc", "exit 0"],
+    {
+      ...worker(`const { stdout } = process, bytes = new Uint8Array([98, 99, 10]);
+            const chunks = ["a", bytes.subarray(0, 1), new DataView(bytes.buffer, 1)];
+            Buffer.from = ArrayBuffer.isView = globalThis.Uint8Array = function () { throw new Error("called"); };
+            new Thread(() => chunks.forEach(chunk => stdout.write(chunk))).join();`),
+      // Not compiled, where they are read-only.
+      args: ["--useJSThreads", "main.js"],
+    },
+  );
+
   for (const [when, source] of Object.entries({
     "after end()": `console.log("a"), stdout.end(b), exit()`,
     "after a thread's write and end()": `new Thread(() => stdout.write(a)).join(), stdout.end(b), exit()`,

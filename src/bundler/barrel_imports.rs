@@ -438,14 +438,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
             {
                 continue;
             }
-            if ir_probe.original_path.is_empty() || dedup_fallback.contains(ir_probe.original_path)
-            {
+            if ir_probe.original_path.is_empty() {
                 continue;
             }
             if ir_probe.original_path == ir_probe.path.text {
                 continue;
             }
-            dedup_fallback.put(ir_probe.original_path, ir_probe.path);
+            dedup_fallback.get_or_put_value(ir_probe.original_path, ir_probe.path);
         }
     }
 

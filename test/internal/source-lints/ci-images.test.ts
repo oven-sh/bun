@@ -135,6 +135,35 @@ test("the packages an Alpine bake records", () => {
   ]);
 });
 
+// A release of Alpine stops at the LLVM major of its day. A bake that asks for the pinned major needs the
+// repository of another release, and no release has a major that is newer than all of them. No step on an
+// Alpine machine configures a full build, so the image has its own release's LLVM, under names without a major.
+test("an Alpine bake takes the LLVM of its own release", () => {
+  using dir = tempDir("ci-images", {});
+  const alpine = images.filter(image => image.os === "linux" && image.distro === "alpine");
+  expect(alpine.length).toBeGreaterThan(0);
+  for (const image of alpine) {
+    expect(recordSection(image, String(dir), "llvm")).toEqual([
+      "# ---- llvm",
+      "apk add --no-cache --no-interactive --no-progress llvm clang lld scudo-malloc",
+    ]);
+    const bootstrap = readFileSync(join(generateImage(image, String(dir)).directory, "bootstrap.sh"), "utf8");
+    expect(bootstrap).not.toContain("/etc/apk/repositories");
+  }
+});
+
+// scripts/prefetch-deps.ts configures a build to learn what it downloads, and configure looks for the pinned
+// LLVM (resolveToolchain() in scripts/build/configure.ts). On an image with another LLVM the bake stops there.
+test("a bake fetches dependency sources only where it installed the pinned LLVM", () => {
+  using dir = tempDir("ci-images", {});
+  const pinnedLlvm = `tool llvm: pinned ${pins.llvm.version}`;
+  const fetching = images.filter(image =>
+    recordSection(image, String(dir), "prefetch").some(line => line.includes("scripts/prefetch-deps.ts")),
+  );
+  expect(fetching.length).toBeGreaterThan(0);
+  expect(fetching.filter(image => !tools(image).map(recordedTool).includes(pinnedLlvm)).map(imageKey)).toEqual([]);
+});
+
 // .buildkite/ci.ts runs a verify-baseline step on a Linux image of the target's
 // architecture, whichever distro it picks, under the emulator at
 // `locations.qemuUser`. The step downloads no emulator, so every Linux bake has

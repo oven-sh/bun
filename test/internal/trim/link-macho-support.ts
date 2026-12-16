@@ -19,11 +19,12 @@ import {
   model,
   plainSources,
   run,
+  toolOnPath,
   writeLinkInputs,
 } from "./toy-program.ts";
 
-export const tools = Object.fromEntries(["clang", "ld64.lld", "llvm-ar", "llvm-cxxfilt"].map(name => [name, Bun.which(name)]));
-const nm = Bun.which("llvm-nm") ?? Bun.which("nm");
+export const tools = Object.fromEntries(["clang", "ld64.lld", "llvm-ar", "llvm-cxxfilt"].map(name => [name, toolOnPath(name)]));
+const nm = toolOnPath("llvm-nm") ?? Bun.which("nm");
 export const canLink = (isLinux || isMacOS) && nm !== null && Object.values(tools).every(path => path !== null);
 export const linkSkipReason = "it needs clang, ld64.lld, llvm-ar, llvm-cxxfilt and llvm-nm or nm, on Linux or macOS";
 const codesign = isMacOS && process.arch === "arm64" ? Bun.which("codesign") : null;

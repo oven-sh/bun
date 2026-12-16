@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect } from "bun:test";
-import { bunEnv, isLinux, tempDir } from "harness";
+import { bunEnv, isCI, isGlibc, isLinux, tempDir } from "harness";
 import { closeSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openElf } from "../../../scripts/build/trim/elf-file.ts";
@@ -23,15 +23,16 @@ import {
   plainSources,
   run,
   start,
+  toolOnPath,
   toyHeader,
   writeLinkInputs,
   type ProcessResult,
 } from "./toy-program.ts";
 
 const toolNames = ["clang", "ld.lld", "llvm-cxxfilt", "llvm-nm"];
-export const tools = Object.fromEntries(toolNames.map(name => [name, Bun.which(name)]));
-export const archiver = Bun.which("llvm-ar");
-export const rustc = Bun.which("rustc");
+export const tools = Object.fromEntries(toolNames.map(name => [name, toolOnPath(name)]));
+export const archiver = toolOnPath("llvm-ar");
+export const rustc = toolOnPath("rustc");
 export const canLink = isLinux && Object.values(tools).every(path => path !== null);
 export const linkSkipReason = `it needs Linux with ${toolNames.join(", ")} on PATH`;
 export const isX64 = process.arch === "x64";
@@ -50,12 +51,31 @@ export const canUseGuardHeader =
     stdin: Buffer.from(toyHeader),
     env: bunEnv,
   }).exitCode === 0;
-const llvmMajorOf = (cmd: string[], version: RegExp) =>
-  Number(version.exec(Bun.spawnSync({ cmd, env: bunEnv }).stdout.toString())?.[1]);
+/** The LLVM major that a tool prints, or an Error that says what it printed instead. */
+function llvmMajorOf(cmd: string[], version: RegExp): number | Error {
+  const { stdout, stderr, exitCode } = Bun.spawnSync({ cmd, env: bunEnv, stderr: "pipe" });
+  const major = version.exec(stdout.toString())?.[1];
+  if (major !== undefined) return Number(major);
+  const printed = `${stdout}${stderr}`.trim();
+  return new Error(`\`${cmd.join(" ")}\` exited with ${exitCode} and named no LLVM version: ${printed}`);
+}
+const llvmOfRustc = canLink && rustc !== null ? llvmMajorOf([rustc, "-vV"], /^LLVM version: (\d+)/m) : undefined;
+const llvmOfLld =
+  canLink && rustc !== null ? llvmMajorOf([tools["ld.lld"]!, "--version"], /\bLLD (\d+)/) : undefined;
+// An LLVM does not read the bitcode of a newer major. Of the bitcode of a rustc with LLVM 23, lld 21 says
+// "Invalid summary version 14. Version should be in the range [1-12]."
 export const canLinkRustBitcode =
-  canLink &&
-  rustc !== null &&
-  llvmMajorOf([rustc, "-vV"], /^LLVM version: (\d+)/m) <= llvmMajorOf([tools["ld.lld"]!, "--version"], /\bLLD (\d+)/);
+  typeof llvmOfRustc === "number" && typeof llvmOfLld === "number" && llvmOfRustc <= llvmOfLld;
+if (isCI && isLinux) {
+  for (const answer of [llvmOfRustc, llvmOfLld]) if (answer instanceof Error) throw answer;
+  // A glibc image of CI has the LLVM that rustc has. An Alpine image has the LLVM of its own release of Alpine
+  // (scripts/build/ci-images/spec.ts), which can be older: only there may CI leave the cases with Rust bitcode out.
+  if (isGlibc && !canLinkRustBitcode) {
+    throw new Error(
+      `${tools["ld.lld"]} is LLVM ${llvmOfLld} and ${rustc} has LLVM ${llvmOfRustc}. A glibc image of CI has both at one major.`,
+    );
+  }
+}
 
 export const describeLink = describe.concurrent.skipIf(!canLink);
 

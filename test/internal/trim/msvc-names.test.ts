@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { featureNamed } from "../../../scripts/build/trim/features.ts";
 import { Demangler } from "../../../scripts/build/trim/report.ts";
-import { model, skipNotice } from "./toy-program.ts";
+import { model, skipNotice, toolOnPath } from "./toy-program.ts";
 
 const namesAndParameters: [mangled: string, text: string][] = [
   ["?$S1@?1??usesLocals@Toy@@YAHH@Z@4IA", "`int __cdecl Toy::usesLocals(int)'::`2'::$S1"],
@@ -101,8 +101,8 @@ const namesAndParameters: [mangled: string, text: string][] = [
   ["??_R3Derived@Toy@@8", "Toy::Derived::`RTTI Class Hierarchy Descriptor'"],
 ];
 
-const cxxfilt = Bun.which("llvm-cxxfilt");
-const canDemangle = cxxfilt !== null && Bun.which("llvm-undname") !== null;
+const cxxfilt = toolOnPath("llvm-cxxfilt");
+const canDemangle = cxxfilt !== null && toolOnPath("llvm-undname") !== null;
 if (!canDemangle) skipNotice("msvc-names.test.ts", "llvm-cxxfilt and llvm-undname are not both on PATH");
 const demangle = (...names: string[]) => new Demangler(cxxfilt!).demangle(names);
 

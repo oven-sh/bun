@@ -1,6 +1,6 @@
 import { readTrimTable } from "bun:internal-for-testing";
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isCI, isLinux, isWindows } from "harness";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { sharedCacheDir } from "../../../scripts/build/config.ts";
@@ -110,6 +110,20 @@ export function skipNotice(file: string, reason: string): void {
   if (skipNotices.has(notice)) return;
   skipNotices.add(notice);
   console.error(notice);
+}
+
+/**
+ * Where `name` is on PATH, or null. CI prints of a file that passes its name and the time it took, so a case
+ * that skipped itself there for want of a tool would go unseen. Every Linux image of CI has the tools these tests
+ * look for (the `llvm` and `rust` tools of scripts/build/ci-images/spec.ts): on one, a missing tool is an error.
+ * What else a case skips itself for (the engine's header, a Windows sysroot, a probe that does not compile) is not asked here.
+ */
+export function toolOnPath(name: string): string | null {
+  const path = Bun.which(name);
+  if (path === null && isCI && isLinux) {
+    throw new Error(`${name} is not on PATH, and every Linux image of CI has it (scripts/build/ci-images/spec.ts)`);
+  }
+  return path;
 }
 
 export const featureFlags: string[] = [

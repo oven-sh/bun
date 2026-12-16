@@ -737,6 +737,41 @@ describe("bundler", () => {
     run: { stdout: "q\nq\n1 2" },
   });
 
+  itBundled("decorator_metadata/TypeNamedLikeParameter", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Imported } from "./imported";
+        Reflect.metadata = (key, value) => (_, member) => {
+          if (key !== "design:type") console.log(member, key, [value].flat().map(it => it?.name).join());
+        };
+        const dec = (..._) => {};
+        namespace NS { export class Inner {} }
+        class User {
+          @dec returns(User): User { return User; }
+          @dec takes(User, other: User): User { return other; }
+          @dec dotted(NS, other: NS.Inner): NS.Inner { return other; }
+          @dec imported(Imported): Imported { return Imported; }
+        }
+        class Model { constructor(@dec User, user: User, Model, model: Model) {} }
+      `,
+      "/imported.ts": `export class Imported {}`,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    run: {
+      stdout: `
+        returns design:returntype User
+        returns design:paramtypes Object
+        takes design:returntype User
+        takes design:paramtypes Object,User
+        dotted design:returntype Inner
+        dotted design:paramtypes Object,Inner
+        imported design:returntype Imported
+        imported design:paramtypes Object
+        undefined design:paramtypes Object,User,Object,Model
+      `,
+    },
+  });
+
   itBundled("decorator_metadata/TypeSerialization", {
     files: {
       "/entry.ts": /* ts */ `

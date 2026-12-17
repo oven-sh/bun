@@ -101,7 +101,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 63: The source map has the position of the call of an immediately called function.
 /// A call of `module.require` makes a file CommonJS, and "type": "commonjs" in package.json is not for `.mjs` and `.mts` files.
 /// Version 64: `module.require()` stays next to another variable named `require`.
-const EXPECTED_VERSION: u32 = 64;
+/// Version 65: A `require()` in dead code is printed as `null`.
+const EXPECTED_VERSION: u32 = 65;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

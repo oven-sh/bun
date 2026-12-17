@@ -4042,6 +4042,7 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());
+    defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
     return promise;
 }
 #pragma mark - JSC::JSPromise

@@ -91,3 +91,12 @@ describe.each([
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+test("from source: nativeConstructionTakesListAtOneMoment", async () => {
+  const name = "nativeConstructionTakesListAtOneMoment";
+  expect(await run(bunExe(), "--useJSThreads", fixture, name)).toEqual({
+    stdout: name + "\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

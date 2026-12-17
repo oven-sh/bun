@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs
 import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
 import { createServer } from "tls";
-import { bunEnv, bunExe, fakeNodeRun, isLinux, isMacOS, isWindows, tempDir, tls } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
@@ -925,6 +925,24 @@ describe.concurrent("started as node", () => {
       ].join("\n"),
       exitCode: 1,
     });
+  });
+
+  // A debug build always exposes its internals.
+  test.skipIf(isDebug).each([
+    ["internal/repl", [], "string string MODULE_NOT_FOUND\n"],
+    ["internal/repl", ["--expose-internals"], "object object undefined\n"],
+    ["internal/cluster/round_robin_handle", [], "string string MODULE_NOT_FOUND\n"],
+    ["internal/cluster/round_robin_handle", ["--expose-internals"], "function function undefined\n"],
+  ])("%s is a file of a package unless internals are exposed: %j", async (id, flags, stdout) => {
+    const files = {
+      [`node_modules/${id}.js`]: "module.exports = 'package'",
+      "a.js": `let code;
+try { require("internal/util/inspect"); } catch (e) { code = e.code; }
+console.log(typeof require("${id}"), typeof require(process.argv[2]), code);`,
+    };
+    const env = { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefined };
+    const result = await node(files, [...flags, "a.js", id], undefined, env);
+    expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 
   test("what a CommonJS entry point throws ends it ahead of ticks and jobs", async () => {

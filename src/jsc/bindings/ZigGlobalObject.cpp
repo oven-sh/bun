@@ -3882,9 +3882,10 @@ JSC_DEFINE_HOST_FUNCTION(functionJsGc,
 
     void* bunVM = globalObject->bunVM();
     auto collect = [&vm, bunVM, isMinor] {
-        if (isMinor)
+        if (isMinor) {
+            SetForScope forced(WebCore::clientData(vm)->forcedCollection, CollectionScope::Eden);
             vm.heap.collectSync(CollectionScope::Eden);
-        else
+        } else
             Bun__gc(bunVM, true);
     };
     if (!isAsync) {

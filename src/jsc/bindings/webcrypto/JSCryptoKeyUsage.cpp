@@ -24,6 +24,8 @@
 
 #include "JSCryptoKeyUsage.h"
 
+#include "ErrorCode.h"
+#include "JSDOMConvertSequences.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSString.h>
 #include <wtf/NeverDestroyed.h>
@@ -90,9 +92,44 @@ template<> std::optional<CryptoKeyUsage> parseEnumerationFromString<CryptoKeyUsa
     return std::nullopt;
 }
 
-template<> std::optional<CryptoKeyUsage> parseEnumeration<CryptoKeyUsage>(JSGlobalObject& lexicalGlobalObject, JSValue value)
+Vector<CryptoKeyUsage> convertKeyUsages(JSGlobalObject& lexicalGlobalObject, JSValue value, ASCIILiteral method, ASCIILiteral ordinal)
 {
-    return parseEnumerationFromString<CryptoKeyUsage>(value.toWTFString(&lexicalGlobalObject));
+    auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    auto context = [&] {
+        return method.isNull() ? "Value"_str : makeString("Failed to execute '"_s, method, "' on 'SubtleCrypto': "_s, ordinal, " argument"_s);
+    };
+    bool isPlainArray = isJSArray(value) && asArray(value)->isIteratorProtocolFastAndNonObservable();
+    JSValue iteratorMethodValue;
+    if (!isPlainArray && value.isObject()) {
+        iteratorMethodValue = asObject(value)->get(&lexicalGlobalObject, throwScope.vm().propertyNames->iteratorSymbol);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
+    if (!isPlainArray && (!iteratorMethodValue || !iteratorMethodValue.isCallable())) {
+        Bun::throwError(&lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString(context(), " cannot be converted to sequence."_s));
+        return {};
+    }
+    using Traits = Detail::SequenceTraits<IDLEnumeration<CryptoKeyUsage>, Vector<CryptoKeyUsage>>;
+    Vector<CryptoKeyUsage> usages;
+    auto append = [&](VM& vm, auto&&, JSValue element) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        if (element.isSymbol()) [[unlikely]] {
+            Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString(context(), '[', usages.size(), "] is a Symbol and cannot be converted to a string."_s));
+            return;
+        }
+        auto name = element.toWTFString(&lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        if (auto usage = parseEnumerationFromString<CryptoKeyUsage>(name)) [[likely]]
+            RELEASE_AND_RETURN(scope, Traits::append(lexicalGlobalObject, usages, usages.size(), WTF::move(*usage)));
+        Bun::MessageBuilder message;
+        message.append(context(), '[', usages.size(), "] '"_s, name, "' is not a valid enum value of type KeyUsage."_s);
+        Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_VALUE, message);
+    };
+    if (isPlainArray)
+        forEachInIterable(&lexicalGlobalObject, value, append);
+    else
+        forEachInIterable(lexicalGlobalObject, asObject(value), iteratorMethodValue, append);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    return usages;
 }
 
 } // namespace WebCore

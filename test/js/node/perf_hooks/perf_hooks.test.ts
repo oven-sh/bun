@@ -631,3 +631,19 @@ describe("monitorEventLoopDelay with a resolution above the int32 range", () => 
     });
   });
 });
+
+test.concurrent("gc({ type: 'minor' }) is reported as forced", async () => {
+  const source = `
+    const { PerformanceObserver, constants } = require("perf_hooks");
+    new PerformanceObserver((list, observer) => {
+      observer.disconnect();
+      const forced = list.getEntries().find(entry => entry.detail.flags === constants.NODE_PERFORMANCE_GC_FLAGS_FORCED);
+      console.log(String(forced?.detail.kind));
+      clearInterval(turns);
+    }).observe({ type: "gc" });
+    const turns = setInterval(() => {}, 1);
+    gc({ type: "minor" });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--expose-gc", "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});

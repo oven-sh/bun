@@ -5,7 +5,7 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_resolve_builtins::Gate;
 
 use crate::cli::node_options::{self, Kind, Options, Source};
-use crate::generated_bindgen::node_options_binding::{OptionAlias, OptionInfo};
+use crate::generated_bindgen::node_options_binding::{BuiltinPolicy, OptionAlias, OptionInfo};
 
 fn slices(args: &[Vec<u8>]) -> Vec<&[u8]> {
     args.iter().map(Vec::as_slice).collect()
@@ -153,6 +153,15 @@ pub(crate) fn default_tls_max_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 #[optimize(size)]
 pub(crate) fn builtin_ids() -> Vec<BunString> {
     (bun_resolve_builtins::node_builtin_ids().map(BunString::from_static_bytes)).collect()
+}
+
+#[optimize(size)]
+pub(crate) fn builtin_policies() -> impl Iterator<Item = BuiltinPolicy> {
+    (bun_resolve_builtins::POLICIES.iter()).map(|&(id, needs_prefix, gate)| BuiltinPolicy {
+        id: BunString::static_(id),
+        needs_prefix,
+        option: BunString::static_(gate.map_or("", Gate::option)),
+    })
 }
 
 #[unsafe(no_mangle)]

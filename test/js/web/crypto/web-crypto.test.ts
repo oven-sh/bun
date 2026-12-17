@@ -2958,3 +2958,18 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
     "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
   );
 });
+
+it.each<[string, string, any]>([
+  ["[1] 'foo' is not a valid enum value of type KeyUsage.", "ERR_INVALID_ARG_VALUE", ["encrypt", "foo"]],
+  ["[0] is a Symbol and cannot be converted to a string.", "ERR_INVALID_ARG_TYPE", [Symbol()]],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: 1 }],
+])("keyUsages%s", async (reason, code, usages) => {
+  const error = (context: string) => ({ name: "TypeError", code, message: context + reason });
+  const imported = crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
+  await expect(imported).rejects.toMatchObject(error("Failed to execute 'importKey' on 'SubtleCrypto': 5th argument"));
+  const made = crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, usages);
+  await expect(made).rejects.toMatchObject(error("Failed to execute 'generateKey' on 'SubtleCrypto': 3rd argument"));
+  expect(() => createSecretKey(Buffer.alloc(16)).toCryptoKey("AES-GCM", true, usages)).toThrow(
+    expect.objectContaining(error("Value")),
+  );
+});

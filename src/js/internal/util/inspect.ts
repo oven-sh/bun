@@ -265,6 +265,8 @@ interface Context {
   indentationLvl: number;
   seen: unknown[];
   currentDepth: number;
+  /** Inside of a `stack` that is not a string, where Node lines up no entries. */
+  isInStack: boolean;
   stylize: Stylize;
   showHidden: boolean;
   depth: number | null;
@@ -551,6 +553,7 @@ function inspect(value: unknown, opts?: boolean | InspectOptions | null) {
     indentationLvl: 0,
     seen: [],
     currentDepth: 0,
+    isInStack: false,
     stylize: stylizeNoColor,
     showHidden: inspectDefaultOptions.showHidden,
     depth: inspectDefaultOptions.depth,
@@ -1946,7 +1949,14 @@ function getStackString(ctx: Context, error: Error): string {
     if (ctx.depth !== null && level > ctx.depth!) return ErrorPrototypeToString.$call(error);
     ctx.seen.push(error);
     ctx.indentationLvl += 4;
-    const result = formatValue(ctx, stack, level);
+    const { isInStack } = ctx;
+    ctx.isInStack = true;
+    let result: string;
+    try {
+      result = formatValue(ctx, stack, level);
+    } finally {
+      ctx.isInStack = isInStack;
+    }
     ctx.indentationLvl -= 4;
     ctx.seen.pop();
     return `${ErrorPrototypeToString.$call(error)}\n    ${result}`;
@@ -2861,7 +2871,7 @@ function reduceToSingleString(
       // `ctx.compact`, as long as the properties are smaller than
       // `ctx.breakLength`.
       let outputLength: number;
-      if (ctx.currentDepth - recurseTimes < compact && entries === (outputLength = output.length)) {
+      if (!ctx.isInStack && ctx.currentDepth - recurseTimes < compact && entries === (outputLength = output.length)) {
         // Line up all entries on a single line in case the entries do not
         // exceed `breakLength`. Add 10 as constant to start next to all other
         // factors that may reduce `breakLength`.

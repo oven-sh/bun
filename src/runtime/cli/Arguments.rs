@@ -2055,6 +2055,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
         if node_options::is_node() {
             bun_resolve_builtins::resolve_bare_ffi_as_package();
+            bun_resolve_builtins::set_resolves_internal_as_package(
+                !bun_jsc::module_loader::is_allowed_to_use_internal_testing_apis(),
+            );
         }
         if node_options::is_node() && !has_node_flag("--experimental-quic") {
             bun_resolve_builtins::Gate::Quic.close();

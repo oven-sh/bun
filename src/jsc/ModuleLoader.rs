@@ -34,6 +34,9 @@ static IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS: core::sync::atomic::AtomicBool =
 #[inline]
 pub fn set_is_allowed_to_use_internal_testing_apis(v: bool) {
     IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS.store(v, core::sync::atomic::Ordering::Relaxed);
+    if v {
+        bun_resolve_builtins::set_resolves_internal_as_package(false);
+    }
 }
 
 /// Whether `bun:internal-for-testing` resolves: `--expose-internals` in release builds, always in debug builds.

@@ -793,6 +793,7 @@ const runsAsNode = new Set([
   "parallel/test-inspector.js",
   "parallel/test-internal-modules.js",
   "parallel/test-module-builtin-experimental.js",
+  "parallel/test-module-builtin-policies.js",
   "parallel/test-module-circular-dependency-warning.js",
   "parallel/test-module-loading-deprecated.js",
   "parallel/test-module-loading-globalpaths.js",

@@ -5547,10 +5547,10 @@ NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         // A compilation that is under way, or done and not installed yet, holds the values it was started with.
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        WebCore::clientData(*vm)->isForcingCollection = true;
+        WebCore::clientData(*vm)->forcedCollection = JSC::CollectionScope::Full;
         Bun__zeroStackBelow();
         collectInClearedFrame(vm->heap);
-        WebCore::clientData(*vm)->isForcingCollection = false;
+        WebCore::clientData(*vm)->forcedCollection = std::nullopt;
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);
 #endif

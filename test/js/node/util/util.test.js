@@ -1015,3 +1015,23 @@ describe("inspect() names the class that made an object whose prototype is now n
     expect(labels).toEqual([name, name, "Object", "Object"].map(label => `[${label}: null prototype]`));
   });
 });
+
+describe("util.inspect", () => {
+  it("does not line up the entries of a stack that is not a string", () => {
+    const error = Object.assign(new Error(), { stack: [1, 2], other: [1, 2] });
+    expect(util.inspect(error)).toBe("[Error\n    [\n      1,\n      2\n    ]] {\n  other: [ 1, 2 ]\n}");
+  });
+});
+
+it.each([
+  ["ERR_INVALID_ARG_TYPE", () => util.promisify(1)],
+  ["ERR_OUT_OF_RANGE", () => util.getSystemErrorName(1)],
+])("for-in over an %s only finds its code", (code, fail) => {
+  const found = {};
+  try {
+    fail();
+  } catch (error) {
+    for (const key in error) found[key] = error[key];
+  }
+  expect(found).toEqual({ code });
+});

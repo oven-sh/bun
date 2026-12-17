@@ -58,7 +58,7 @@ void GCPerformanceEntries::didFinishCollection(JSContextGroupRef, void* self)
     if (start < entries.m_recordingStartTime)
         return;
     // The cycle of a concurrent collection is longer than the time for which it kept the program from running, which JSC does not tell.
-    entries.m_records.append({ start, cycle, isFullCollection, isFullCollection && WebCore::clientData(entries.m_vm)->isForcingCollection });
+    entries.m_records.append({ start, cycle, isFullCollection, WebCore::clientData(entries.m_vm)->forcedCollection == heap.lastCollectionScope() });
     // No wake: the entry waits for the next turn that the loop makes.
     Bun__VM__setHasPendingGCPerformanceEntries(entries.m_bunVM, true);
 }

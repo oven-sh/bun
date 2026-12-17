@@ -245,4 +245,9 @@ function internalBinding(name: string) {
   }
 }
 
-export default { internalBinding };
+function getBuiltinModulePolicies() {
+  const policies = $bindgen("node_options_binding.bind.ts", "builtinPolicies")();
+  return policies.map(({ id, needsPrefix, option }) => [id, needsPrefix, option || null]);
+}
+
+export default { internalBinding, getBuiltinModulePolicies };

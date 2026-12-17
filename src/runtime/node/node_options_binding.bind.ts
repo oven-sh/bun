@@ -51,5 +51,9 @@ export const aliasTable = b.fn({ returns: b.array(OptionAlias) });
 
 export const builtinIds = b.fn({ returns: b.array(b.string) });
 
+/** `option` is empty for a module that needs none. */
+export const BuiltinPolicy = b.dictionary({ id: b.string, needsPrefix: b.bool, option: b.string });
+export const builtinPolicies = b.fn({ returns: b.array(BuiltinPolicy) });
+
 /** What `process.allowedNodeEnvironmentFlags` lists. */
 export const allowedEnvironmentFlags = b.fn({ returns: b.array(b.string) });

@@ -277,8 +277,8 @@ public:
 
     // Null until this VM has an observer of node:perf_hooks' 'gc' entries.
     RefPtr<Bun::GCPerformanceEntries> gcPerformanceEntries;
-    // Bun.gc(true) or gc() is on the stack.
-    bool isForcingCollection { false };
+    // Bun.gc(true) or gc() is on the stack, and asks for this.
+    std::optional<JSC::CollectionScope> forcedCollection;
 
     void* bunVM;
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).

@@ -161,6 +161,11 @@ impl IncrementalResult {
         client_components_affected: Vec::new(),
     };
 
+    /// Whether `owner` failed in the current bundle.
+    pub(crate) fn added_failure_for(&self, owner: serialized_failure::Owner) -> bool {
+        (self.failures_added.iter()).any(|failure| failure.get_owner().encode() == owner.encode())
+    }
+
     /// Clears each list retaining capacity, asserts `failures_removed` was
     /// already drained, and intentionally leaves `had_adjusted_edges`
     /// untouched.
@@ -394,6 +399,23 @@ pub(crate) struct CurrentBundle {
     /// failures can be created asynchronously, and out of order.
     pub(crate) resolution_failure_entries: ArrayHashMap<serialized_failure::OwnerPacked, Log>,
     pub(crate) pending_request: Option<PendingRequest>,
+    pub(crate) _in_flight: BundleInFlight,
+}
+
+/// Counts a bundle in `VirtualMachine::dev_server_bundles`.
+pub(crate) struct BundleInFlight(());
+
+impl BundleInFlight {
+    pub(crate) fn new(vm: &VirtualMachine) -> Self {
+        vm.dev_server_bundles.update(|n| n + 1);
+        Self(())
+    }
+}
+
+impl Drop for BundleInFlight {
+    fn drop(&mut self) {
+        VirtualMachine::get().dev_server_bundles.update(|n| n - 1);
+    }
 }
 
 pub(crate) struct NextBundle {

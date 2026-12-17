@@ -32,8 +32,17 @@ pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
     match is_pattern(entry) {
         true => {
             // Hides the escapes from the join, which reads `\` as `/`.
-            let mut named = join_unrooted(directory, &strings::replace_char(entry, b'\\', 1));
-            strings::replace_char_in_place(&mut named, 1, b'\\');
+            const ESCAPE: u8 = 1;
+            let mut literal_directory = Vec::with_capacity(directory.len());
+            for &byte in directory {
+                if matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'(' | b')') {
+                    literal_directory.push(ESCAPE);
+                }
+                literal_directory.push(byte);
+            }
+            let entry = strings::replace_char(entry, b'\\', ESCAPE);
+            let mut named = join_unrooted(&literal_directory, &entry);
+            strings::replace_char_in_place(&mut named, ESCAPE, b'\\');
             bun_glob::Prepared::new(&named[..]).r#match(path).matches()
         }
         false => join_unrooted(directory, &normalize_slashes(entry)) == path,

@@ -23,6 +23,7 @@ describe("minified syntax", () => {
         ["x = [2 ** 64, 1.7976931348623157e308]", "x=[18446744073709552e3,17976931348623157e292];"],
         ["x = [0..a, 1001..a, 1000..a, 0.5.a, 1000000000001..a]", "x=[0 .a,1001 .a,1e3.a,.5.a,0xe8d4a51001.a];"],
         ["x = a ? 0.5 : 1000 in b", "x=a?.5:1e3 in b;"],
+        ["x = (a) => class { #b; c = (a ? 2 : 2).#b }", "x=(a)=>class{#b;c=2 .#b};"],
       ],
       // Libraries find the parameters and the body in `fn.toString()` by the parentheses
       ArrowParameters: [["x = [a => b(a), async (a) => b(a)]", "x=[(a)=>b(a),async(a)=>b(a)];"]],

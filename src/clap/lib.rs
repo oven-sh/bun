@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 use bun_core::{self, Output};
 
@@ -89,7 +90,10 @@ macro_rules! comptime_table {
     ($params:expr) => {
         $crate::comptime_table!(
             @build
-            { #[cfg_attr(any(target_os = "linux", target_os = "android"), unsafe(link_section = ".rodata.startup"))] }
+            {
+                #[cfg_attr(all(any(target_os = "linux", target_os = "android"), not(bun_hardened)), unsafe(link_section = ".rodata.startup"))]
+                #[cfg_attr(bun_hardened, unsafe(link_section = ".data.rel.ro.startup"))]
+            }
             $params
         )
     };
@@ -224,6 +228,7 @@ pub enum Values {
     One,
     Many,
     OneOptional,
+    ManyOptional,
 }
 
 /// Represents a parameter for the command line.
@@ -309,7 +314,7 @@ impl Diagnostic {
     /// in `.text.unlikely`, away from the cold-start working set.
     #[cold]
     #[inline(never)]
-    pub fn report<W>(&self, _stream: W, err: crate::Error) -> crate::Result<()> {
+    pub fn report<W>(&self, _stream: W, err: crate::Error) {
         let mut name_buf = [0u8; 1024];
         let name: &[u8] = if let Some(s) = self.short {
             name_buf[0] = b'-';
@@ -341,20 +346,14 @@ impl Diagnostic {
             }
         }
         bun_core::Output::flush();
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct Help {
-    /// The description text exactly as written in the param spec — may still
-    /// contain `<tag>` colour markup. Source for the ANSI form built lazily
-    /// by [`pretty_help_desc`] on the `bun --help` colour path.
+    /// The description, with its `<tag>` markup as ANSI escapes.
     pub msg: &'static [u8],
-    /// `msg` with `<tag>` colour markup stripped — the non-TTY / piped help form.
-    /// Precomputed at compile time by `parse_param!` (the strip is the only
-    /// transform that needs to be ready without a TTY); the ANSI-coloured form is
-    /// derived from `msg` on demand instead of being baked into rodata.
+    /// The description without colour.
     pub msg_plain: &'static [u8],
     pub value: &'static [u8],
 }
@@ -367,6 +366,12 @@ impl Default for Help {
             value: b"",
         }
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct UnknownLongFlag<'a> {
+    pub name: &'a [u8],
+    pub is_from_bun_options: bool,
 }
 
 /// Options that can be set to customize the behavior of parsing.
@@ -384,8 +389,51 @@ pub struct ParseOptions<'a> {
     /// place among the others. For a command that hands flags on: `bun check --strict`. Otherwise
     /// such a flag is skipped.
     pub unknown_long_flags_are_positional: bool,
-    /// Such a flag fails the parse, unless it comes from `BUN_OPTIONS`, which is for every command.
+    /// Such a flag fails the parse, unless it comes from `BUN_OPTIONS`, which applies to every
+    /// command.
     pub unknown_long_flags_are_errors: bool,
+    pub ignored_long_flags: IgnoredLongFlags,
+    pub unknown_long_flags: Option<&'a mut Vec<UnknownLongFlag<'static>>>,
+}
+
+/// Long flags, written without the dashes, that are skipped instead of failing the parse when
+/// `unknown_long_flags_are_errors` is set.
+#[derive(Default, Clone, Copy)]
+pub struct IgnoredLongFlags {
+    /// Skips `--name`, `--no-name`, `--name=value`, `--name true` and `--name false`.
+    pub flags: &'static [&'static [u8]],
+    /// Skips `--name=value` and `--name value`, unless `value` starts with a dash. Also skips
+    /// `--no-name`, like for the command's own flags.
+    pub options: &'static [&'static [u8]],
+    /// Skips every `--name` and `--name=value` whose name starts with one of these.
+    pub prefixes: &'static [&'static [u8]],
+}
+
+impl IgnoredLongFlags {
+    /// Returns `None` if `--name` isn't skipped. Otherwise returns whether `next`, the argument
+    /// after it, is its value. `is_own_flag` tells whether the command has a flag of that name.
+    pub fn value_is_next_arg(
+        &self,
+        name: &[u8],
+        next: &[u8],
+        is_own_flag: impl Fn(&[u8]) -> bool,
+    ) -> Option<bool> {
+        if self.options.contains(&name) {
+            return Some(!next.starts_with(b"-"));
+        }
+        if self.flags.contains(&name)
+            || name.strip_prefix(b"no-").is_some_and(|positive| {
+                self.flags.contains(&positive)
+                    || self.options.contains(&positive)
+                    || (!self.flags.is_empty() && is_own_flag(positive))
+            })
+        {
+            return Some(next == b"true" || next == b"false");
+        }
+        (self.prefixes.iter())
+            .any(|prefix| name.starts_with(prefix))
+            .then_some(false)
+    }
 }
 
 // Help/usage/error rendering — none of this is on the cold-start hot chain
@@ -399,25 +447,11 @@ fn get_help_simple(param: &Param<Help>) -> &'static [u8] {
     param.id.msg
 }
 
-/// The param description with `<tag>` colour markup resolved — ANSI escapes when
-/// stdout is a colour-capable TTY, stripped otherwise.
-///
-/// The tag-stripped form ([`Help::msg_plain`]) is precomputed in rodata; the
-/// ANSI form is *not* — it is rewritten from [`Help::msg`] here, only when colour
-/// output is actually requested. That `<tag>`→ANSI rewrite only ever runs on
-/// `bun --help` / `bun run --help`; `--print` and ordinary runs never reach this
-/// path, so they pay neither the per-invocation reparse nor the extra rodata a
-/// baked-in `msg_ansi` array would cost on every flag and subcommand. (The
-/// colour case is rare enough that doing the rewrite
-/// lazily at runtime is the better trade for binary size.)
-#[cold]
-#[inline(never)]
-#[allow(clippy::disallowed_methods)] // template is a runtime help-string parameter
-fn pretty_help_desc(param: &Param<Help>) -> std::borrow::Cow<'static, [u8]> {
+fn pretty_help_desc(param: &Param<Help>) -> &'static [u8] {
     if Output::enable_ansi_colors_stdout() {
-        std::borrow::Cow::Owned(bun_core::output::pretty_fmt_runtime(param.id.msg, true))
+        param.id.msg
     } else {
-        std::borrow::Cow::Borrowed(param.id.msg_plain)
+        param.id.msg_plain
     }
 }
 
@@ -438,7 +472,8 @@ impl<Id: 'static> Args<Id> {
         self.clap.options(name)
     }
 
-    /// Whether the parameter was passed. Works for flags and for parameters that take values.
+    /// Returns true if the parameter was passed. Works for flags and for parameters that take
+    /// values.
     pub fn has(&self, name: &'static [u8]) -> bool {
         self.clap.has(name)
     }
@@ -475,6 +510,8 @@ pub fn parse<Id: 'static>(
             short_aliases: opt.short_aliases,
             unknown_long_flags_are_positional: opt.unknown_long_flags_are_positional,
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
+            ignored_long_flags: opt.ignored_long_flags,
+            unknown_long_flags: opt.unknown_long_flags,
         },
     )?;
     Ok(Args { clap })
@@ -497,6 +534,8 @@ pub fn parse_with_table<Id: 'static>(
             short_aliases: opt.short_aliases,
             unknown_long_flags_are_positional: opt.unknown_long_flags_are_positional,
             unknown_long_flags_are_errors: opt.unknown_long_flags_are_errors,
+            ignored_long_flags: opt.ignored_long_flags,
+            unknown_long_flags: opt.unknown_long_flags,
         },
     )?;
     Ok(Args { clap })
@@ -521,7 +560,7 @@ where
 
 #[cold]
 #[inline(never)]
-pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
+pub(crate) fn simple_print_param(param: &Param<Help>) {
     bun_core::pretty!("\n");
     if let Some(s) = param.names.short {
         if param.takes_value != Values::None && param.names.long.is_none() {
@@ -547,7 +586,6 @@ pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
     } else {
         bun_core::pretty!("    ");
     }
-    Ok(())
 }
 
 /// Display width of a single param's flag column: `--long` plus the literal
@@ -600,15 +638,12 @@ pub fn simple_help(params: &[Param<Help>]) {
         let num_spaces_after = max_spacing - total_len;
         let spaces_after = vec![b' '; num_spaces_after];
 
-        simple_print_param(param).expect("unreachable");
-        // `pretty_help_desc` resolves the `<tag>` markup
-        // (ANSI on a colour TTY, stripped otherwise) so `--help` output is
-        // tag-clean regardless of which helper a command uses.
+        simple_print_param(param);
         let desc = pretty_help_desc(param);
         bun_core::pretty!(
             "  {}  {}",
             bstr::BStr::new(&spaces_after),
-            bstr::BStr::new(desc.as_ref()),
+            bstr::BStr::new(desc),
         );
     }
 }
@@ -632,18 +667,16 @@ pub fn simple_help_bun_top_level(params: &[Param<Help>]) {
         if !(param.names.short.is_none() && param.names.long.is_none()) {
             let desc_text = get_help_simple(param);
             if !desc_text.is_empty() {
-                simple_print_param(param).expect("unreachable");
+                simple_print_param(param);
 
                 let total_len = param_display_width(param);
                 let num_spaces_after = MAX_SPACING - total_len;
 
-                // `pretty_help_desc`
-                // resolves the markup (ANSI on a colour TTY, stripped otherwise).
                 let desc = pretty_help_desc(param);
                 bun_core::pretty!(
                     "{}{}",
                     bstr::BStr::new(&SPACE_BUF[0..num_spaces_after]),
-                    bstr::BStr::new(desc.as_ref()),
+                    bstr::BStr::new(desc),
                 );
             }
         }
@@ -861,13 +894,29 @@ mod tests {
         assert_eq!(MACRO_PARAMS_SLICE[2].takes_value, Values::One);
     }
 
+    #[test]
+    fn parse_param_many_optional() {
+        let many_optional = parse_param!("--explain <STR>?...  Reports");
+        assert_eq!(many_optional.takes_value, Values::ManyOptional);
+        assert_eq!(many_optional.id.value, b"STR");
+        assert_eq!(many_optional.id.msg, b"Reports");
+
+        let one_optional = parse_param!("--explain <STR>?  Reports");
+        assert_eq!(one_optional.takes_value, Values::OneOptional);
+        assert_eq!(one_optional.id.msg, b"Reports");
+
+        let many = parse_param!("--explain <STR>...  Reports");
+        assert_eq!(many.takes_value, Values::Many);
+        assert_eq!(many.id.msg, b"Reports");
+    }
+
     // Compile-time check: comptime_table!/find_param_index are const-evaluable.
     const CT_PARAMS: &[Param<Help>] = concat_params!(
         &[parse_param!("-h, --help          Display this help")],
         &[parse_param!("-c, --config <STR>  Config")],
         &[parse_param!("--define <K=V>...   Define")],
     );
-    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS);
+    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS, cold);
     const CT_HELP_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"--help");
     const CT_CONFIG_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"-c");
 
@@ -879,5 +928,62 @@ mod tests {
         assert_eq!(CT_TABLE.converted[CT_HELP_IDX].id, 0);
         assert_eq!(CT_TABLE.converted[CT_CONFIG_IDX].id, 0);
         assert_eq!(CT_TABLE.converted[CT_CONFIG_IDX].takes_value, Values::One);
+    }
+
+    const CT_MULTI_PARAMS: &[Param<Help>] = concat_params!(
+        &[parse_param!("--define <K=V>...     Define")],
+        &[parse_param!("--explain <STR>?...   Reports")],
+        &[parse_param!("<POS> ...             ")],
+    );
+    static CT_MULTI_TABLE: &ConvertedTable = comptime_table!(CT_MULTI_PARAMS, cold);
+    const CT_DEFINE_IDX: usize = comptime::find_param_index(CT_MULTI_TABLE.converted, b"--define");
+    const CT_EXPLAIN_IDX: usize =
+        comptime::find_param_index(CT_MULTI_TABLE.converted, b"--explain");
+
+    #[test]
+    fn comptime_table_many_optional() {
+        assert_eq!(CT_MULTI_TABLE.n_multi, 2);
+        assert_eq!(CT_MULTI_TABLE.converted[CT_DEFINE_IDX].id, 0);
+        assert_eq!(CT_MULTI_TABLE.converted[CT_EXPLAIN_IDX].id, 1);
+    }
+
+    #[test]
+    fn parse_with_table_many_optional() {
+        const ARGS: &[&[u8]] = &[b"--explain", b"app.ts", b"--explain=json"];
+        let mut iter = args::SliceIterator { remain: ARGS };
+        let clap = ComptimeClap::<Help>::parse_with_table(
+            CT_MULTI_TABLE,
+            &mut iter,
+            ParseOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(clap.options(b"--explain"), &[b"" as &[u8], b"json"]);
+        assert_eq!(clap.positionals(), &[b"app.ts" as &[u8]]);
+        assert!(clap.has(b"--explain"));
+        assert!(!clap.has(b"--define"));
+    }
+
+    #[test]
+    fn parse_with_table_unknown_long_flags() {
+        const ARGS: &[&[u8]] = &[b"--q", b"app.ts", b"--r"];
+        let mut iter = args::SliceIterator { remain: ARGS };
+        let mut unknown = Vec::new();
+        let clap = ComptimeClap::<Help>::parse_with_table(
+            CT_MULTI_TABLE,
+            &mut iter,
+            ParseOptions {
+                stop_after_positional_at: 1,
+                unknown_long_flags: Some(&mut unknown),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(clap.positionals(), &[b"app.ts" as &[u8]]);
+        assert_eq!(clap.remaining(), &[b"--r" as &[u8]]);
+        let expected = UnknownLongFlag {
+            name: b"q",
+            is_from_bun_options: false,
+        };
+        assert_eq!(unknown, [expected]);
     }
 }

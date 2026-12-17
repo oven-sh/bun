@@ -46,14 +46,26 @@ impl<'p> Candidate<'p> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Form {
+    /// The pattern starts with an odd number of `!`.
+    Negated,
+    /// [`Pattern::names`] covers the whole pattern.
+    Names,
+    /// `**/name`, so only the last segment of a path matters.
+    LastName,
+    /// The same for `**/*` followed by the tail, so a file name that ends with a tail is a match.
+    StarAndTail,
+    General,
+}
+
 /// A compiled pattern. `Send + Sync`.
 pub struct Pattern {
     pattern: Box<[u8]>,
     /// Shapes of the whole pattern and of the part after a leading `**/`.
     shapes: Box<[Shape; 2]>,
     dots: Dots,
-    /// The pattern starts with an odd number of `!`.
-    is_negated: bool,
+    form: Form,
     /// Every match starts with one of these, followed by `/` or the end of the path. Empty if unknown.
     heads: Box<[Box<[u8]>]>,
     /// Every match starts with this many bytes of the pattern and ends with this many.
@@ -61,16 +73,10 @@ pub struct Pattern {
     tail_len: u32,
     /// Every match ends with one of these. Set instead of `tail_len` for a pattern that ends like `.{js,ts}`.
     tails: Box<[Box<[u8]>]>,
-    /// The pattern is `**/*` followed by the tail, so a file name that ends with a tail is a match.
-    is_star_and_tail: bool,
     /// Every match contains this range of the pattern.
     inner: Range<u32>,
-    /// The pattern is `**/name`, so only the last segment of a path matters.
-    is_for_name: bool,
     /// The leading segments that each match exactly one path segment.
     names: Box<[Range<u32>]>,
-    /// `names` covers the whole pattern.
-    is_names_only: bool,
 }
 
 /// Returns true for a class of letters and digits like `[jt]` or `[a-z]`, which can't match `/`.
@@ -115,20 +121,19 @@ impl Pattern {
                 Shape::of(pattern.strip_prefix(b"**/").unwrap_or_default()),
             ]),
             dots: Dots::Match,
-            is_negated: false,
+            form: Form::General,
             heads: Box::default(),
             start_len: 0,
             tail_len: 0,
             tails: Box::default(),
-            is_star_and_tail: false,
             inner: 0..0,
-            is_for_name: false,
             names: Box::default(),
-            is_names_only: false,
         };
         let bangs = matcher::negations(pattern);
         if bangs > 0 {
-            read.is_negated = bangs % 2 == 1;
+            if bangs % 2 == 1 {
+                read.form = Form::Negated;
+            }
             return read;
         }
         let shape = Shape::of(pattern);
@@ -187,13 +192,19 @@ impl Pattern {
         let parts = starts.iter().zip(ends).map(|(start, end)| *start..end);
         let names = parts.take_while(stays);
         read.names = names.map(|it| it.start as u32..it.end as u32).collect();
-        read.is_names_only = read.names.len() == starts.len();
-        read.is_for_name = pattern.starts_with(b"**/") && stays(&(3..pattern.len()));
         let (tails, tail_start) = tails(pattern, &shape);
-        read.is_star_and_tail = read.is_for_name
-            && tail_start == 4
+        read.form = if read.names.len() == starts.len() {
+            Form::Names
+        } else if !(pattern.starts_with(b"**/") && stays(&(3..pattern.len()))) {
+            Form::General
+        } else if tail_start == 4
             && pattern.is_ascii()
-            && matcher::token_at(pattern, 3, &shape) == (Token::Star, 4);
+            && matcher::token_at(pattern, 3, &shape) == (Token::Star, 4)
+        {
+            Form::StarAndTail
+        } else {
+            Form::LastName
+        };
         if tails.len() > 1 || tails[0].len() != read.tail_len as usize {
             read.tail_len = 0;
             read.tails = tails.into_iter().map(Vec::into_boxed_slice).collect();
@@ -210,8 +221,14 @@ impl Pattern {
 
     /// One element of oxc's `GlobSet::new`. A leading `./` is dropped, and a pattern without `/` matches in any directory.
     /// oxc puts the `**/` in front of a leading `!` too, which makes the `!` a literal, so `!a.js` matches no `a.js` there.
-    pub fn of_oxc_glob_set(written: &[u8]) -> Pattern {
+    pub fn of_oxfmt(written: &[u8]) -> Pattern {
         Pattern::new(&in_any_directory(&of_fast_glob(written)))
+    }
+
+    /// The same for an oxlint config, where `@(a|b)` is a group. See [`fast_glob_match_with_groups`]. The `!` of `!(a).js` isn't
+    /// at the start once the `**/` is in front, so it starts a group.
+    pub fn of_oxlint(written: &[u8]) -> Pattern {
+        Pattern::new(&from_fast_glob(&in_any_directory(written), true))
     }
 
     /// A pattern from `overrides` in bunfig.toml. It has all of `Bun.Glob`'s syntax. A leading `./` is dropped, and a pattern
@@ -223,11 +240,16 @@ impl Pattern {
     }
 
     #[inline]
+    fn is_for_name(&self) -> bool {
+        matches!(self.form, Form::LastName | Form::StarAndTail)
+    }
+
+    #[inline]
     fn asks(&self, pattern: &[u8], path: &[u8]) -> matcher::MatchResult {
         let of_part;
         let shape = match self.pattern.len() - pattern.len() {
             0 => &self.shapes[0],
-            3 if self.is_for_name => &self.shapes[1],
+            3 if self.is_for_name() => &self.shapes[1],
             _ => {
                 of_part = Shape::of(pattern);
                 &of_part
@@ -238,7 +260,7 @@ impl Pattern {
 
     /// `path` uses `/` as its separator.
     pub fn matches(&self, path: &[u8]) -> bool {
-        match self.is_for_name {
+        match self.is_for_name() {
             true => self.matches_candidate(&Candidate::new(path)),
             false => self.matches_candidate(&Candidate { path, name_at: 0 }),
         }
@@ -265,9 +287,9 @@ impl Pattern {
         }
         match path.last() {
             // `**` can't cross some dot segments. Ask the full pattern if the directory has one.
-            Some(last) if self.is_for_name && *last != b'/' => {
+            Some(last) if self.is_for_name() && *last != b'/' => {
                 let (before, name) = path.split_at(candidate.name_at);
-                let is_name_match = match self.is_star_and_tail {
+                let is_name_match = match self.form == Form::StarAndTail {
                     true => match self.dots {
                         Dots::Match => true,
                         Dots::SkipTraversal => !matches!(name, b"." | b".."),
@@ -286,7 +308,7 @@ impl Pattern {
 
     /// Returns false only if nothing inside `directory` can match.
     pub fn may_match_inside(&self, directory: &[u8]) -> bool {
-        if self.is_negated || directory.is_empty() {
+        if self.form == Form::Negated || directory.is_empty() {
             return true;
         }
         let mut names = self.names.iter();
@@ -298,11 +320,11 @@ impl Pattern {
                         return false;
                     }
                 }
-                None => return !self.is_names_only,
+                None => return self.form != Form::Names,
             }
         }
         // Anything inside has at least one more segment.
-        !self.is_names_only || names.next().is_some()
+        self.form != Form::Names || names.next().is_some()
     }
 
     /// Every match starts with one of these, followed by `/` or the end of the path. `None` if unknown.
@@ -326,11 +348,62 @@ pub fn fast_glob_match(pattern: &[u8], text: &[u8]) -> bool {
         && matcher::match_on::<false>(&of_fast_glob(pattern), text).matches()
 }
 
+/// [`fast_glob_match`], except that `?(a)`, `*(a)`, `+(a)`, `@(a|b)` and `!(a)` are groups, as they are for ESLint. oxlint takes
+/// the parentheses literally, so the patterns of a config that was migrated from ESLint match nothing there.
+pub fn fast_glob_match_with_groups(pattern: &[u8], text: &[u8]) -> bool {
+    unclosed(pattern).is_none()
+        && matcher::match_on::<false>(&from_fast_glob(pattern, true), text).matches()
+}
+
 /// Converts a pattern for the `fast-glob` crate, which oxlint and oxfmt use. It has no `@(a|b)` groups and no `{1..3}` sequences.
 pub fn of_fast_glob(written: &[u8]) -> Cow<'_, [u8]> {
+    from_fast_glob(written, false)
+}
+
+/// Marks the `(` of every group like `@(a|b)` that is closed, and closed before the braces around it are.
+fn group_starts(written: &[u8]) -> Vec<bool> {
+    let mut is_start = vec![false; written.len()];
+    // Where the `{` and the `(` are that are open.
+    let mut open: Vec<usize> = Vec::new();
+    let mut braces = 0_usize;
+    // Every `!` at the start negates, for the crate and for ESLint, also the one of `!(a)`.
+    let mut at = written.iter().take_while(|it| **it == b'!').count();
+    while let Some(&byte) = written.get(at) {
+        match byte {
+            b'\\' => at += 1,
+            b'[' => at = matcher::class_end(written, at).map_or(at, |end| end - 1),
+            b'{' => {
+                open.push(at);
+                braces += 1;
+            }
+            b'}' if braces > 0 => {
+                while open.pop().is_some_and(|it| written[it] == b'(') {}
+                braces -= 1;
+            }
+            b'?' | b'*' | b'+' | b'@' | b'!' if written.get(at + 1) == Some(&b'(') => {
+                at += 1;
+                open.push(at);
+            }
+            b')' => {
+                if let Some(start) = open.pop_if(|it| written[*it] == b'(') {
+                    is_start[start] = true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    is_start
+}
+
+fn from_fast_glob(written: &[u8], has_groups: bool) -> Cow<'_, [u8]> {
     if strings::index_of_char_usize(written, b'(').is_none() && !strings::contains(written, b"..") {
         return Cow::Borrowed(written);
     }
+    let is_group_start = match has_groups {
+        true => group_starts(written),
+        false => Vec::new(),
+    };
     let mut pattern = Vec::with_capacity(written.len() + 2);
     let mut at = 0;
     while let Some(&byte) = written.get(at) {
@@ -340,7 +413,9 @@ pub fn of_fast_glob(written: &[u8]) -> Cow<'_, [u8]> {
             _ => 1,
         };
         // An escaped `.` still matches `.`, and `{1\..3}` no longer parses as a sequence.
-        if byte == b'(' || byte == b'.' && written.get(at + 1) == Some(&b'.') {
+        if byte == b'(' && is_group_start.get(at) != Some(&true)
+            || byte == b'.' && written.get(at + 1) == Some(&b'.')
+        {
             pattern.push(b'\\');
         }
         pattern.extend_from_slice(&written[at..(at + len).min(written.len())]);

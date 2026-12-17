@@ -1,6 +1,6 @@
 use crate::util_ast::get_property_name_node;
 use crate::util_components::Components;
-use crate::util_components_list::{Children, Component, DeclaredPropType, PropTypeKind};
+use crate::util_components_list::{Component, DeclaredPropType, PropTypeKind};
 use crate::util_prop_types::declared;
 use crate::util_prop_types_declaration::UNDEFINED;
 use crate::util_used_prop_types::used;
@@ -16,8 +16,8 @@ pub struct NoUnusedPropTypes {
     skip_shape_props: bool,
 }
 
-const UNUSED_PROP_TYPE: Message =
-    Message::new("unusedPropType", "'{{name}}' PropType is defined but prop is never used");
+const UNUSED_PROP_TYPE: &Message =
+    &Message::new("unusedPropType", "'{{name}}' PropType is defined but prop is never used");
 
 impl Rule for NoUnusedPropTypes {
     const META: Meta = Meta::plugin(Plugin::React, "no-unused-prop-types", Kind::None).reports_at_the_end();
@@ -43,13 +43,13 @@ impl Rule for NoUnusedPropTypes {
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let file = cx.file();
         let prop_types = declared(&self.custom_validators);
-        // An import declares nothing.
+        // An import doesn't count as a declaration.
         let mut has_declaration = false;
         prop_types.nodes(file, &mut |node, _| has_declaration |= !matches!(node, Node::Stmt(_)));
         if !has_declaration {
             return;
         }
-        // Few files without JSX have a component, which the detection alone finds out at a fourth of the price.
+        // Files without JSX rarely have a component. Running only the detection first costs a quarter of the full pass.
         if !file.has_exprs([ExprTag::Jsx]) {
             let mut detection = Components::new(file);
             detection.finish();
@@ -72,7 +72,7 @@ impl Rule for NoUnusedPropTypes {
 fn is_annotated_with_never(node: Node<'_>) -> bool {
     let annotation = match node {
         Node::Member(signature) => signature.ty(),
-        // The `typeAnnotation` of an assertion is its type. An operator and a mapped type have one in turn.
+        // An assertion's `typeAnnotation` is its type. Type operators and mapped types have a `typeAnnotation` too.
         Node::Expr(e) => match e.kind() {
             ExprKind::As { ty, .. } | ExprKind::Satisfies { ty, .. } => match ty.kind() {
                 TypeKind::Keyof(operand) | TypeKind::Readonly(operand) | TypeKind::Unique(operand) => Some(operand),
@@ -86,8 +86,8 @@ fn is_annotated_with_never(node: Node<'_>) -> bool {
     annotation.is_some_and(|it| matches!(it.kind(), TypeKind::Keyword(Keyword::Never)))
 }
 
-/// Whether `getKeyValue` of the key of `node` is no string: `1`, `[1n]`, `[null]`, `[/a/]`.
-fn is_named_by_no_string(node: Node<'_>) -> bool {
+/// True if `getKeyValue` of `node`'s key isn't a string, e.g. `1`, `[1n]`, `[null]` or `[/a/]`.
+fn has_non_string_key(node: Node<'_>) -> bool {
     let Node::Prop(property) = node else {
         return false;
     };
@@ -98,7 +98,7 @@ fn is_named_by_no_string(node: Node<'_>) -> bool {
     }
 }
 
-/// Puts `props` on `pending`, which is taken from at its end: the first of them last.
+/// Pushes `props` onto the `pending` stack in reverse, so the first one is popped first.
 fn push_all<'p, 'a>(
     pending: &mut Vec<&'p DeclaredPropType<'a>>,
     props: &mut dyn Iterator<Item = &'p DeclaredPropType<'a>>,
@@ -111,26 +111,27 @@ fn push_all<'p, 'a>(
 }
 
 impl NoUnusedPropTypes {
-    /// upstream's `reportUnusedPropTypes`, with `reportUnusedPropType` and `isPropUsed`
+    /// Upstream's `reportUnusedPropTypes`, including `reportUnusedPropType` and `isPropUsed`.
     fn report_unused_prop_types<'a>(&self, component: &Component<'a>, cx: &Cx<'a, Self>) {
         let Some(declared_prop_types) = component.declared_prop_types.as_ref().filter(|it| !it.is_empty()) else {
             return;
         };
         let used_prop_types = component.used_prop_types.as_deref().unwrap_or_default();
-        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number)).collect();
+        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number())).collect();
         let mut pending = Vec::new();
         push_all(&mut pending, &mut declared_prop_types.iter().map(|(_, prop)| prop));
         while let Some(prop) = pending.pop() {
-            let is_shape = matches!(prop.kind, Some(PropTypeKind::Shape | PropTypeKind::Exact));
+            let is_shape = matches!(prop.kind, PropTypeKind::Shape(_) | PropTypeKind::Exact(_));
             if (is_shape && self.skip_shape_props) || prop.node.is_some_and(is_annotated_with_never) {
                 continue;
             }
             let full_name = prop.full_name.as_deref();
-            // upstream compares with `===` and `indexOf`. In a shape the full name is a string.
-            let is_number = prop.node.is_some_and(is_named_by_no_string);
+            // Upstream compares with `===` and `indexOf`, so a number never equals a string. In a shape the full name
+            // is a string.
+            let is_number = prop.node.is_some_and(has_non_string_key);
             let is_ignored = !(is_number && prop.full_name == prop.name)
                 && full_name.is_some_and(|name| self.ignore.iter().any(|it| name == &**it));
-            // Where nothing at all is used, a shape is not used either.
+            // If no prop is used at all, a shape isn't used either.
             let is_prop_used = !used_names.is_empty()
                 && (is_shape
                     || (prop.name.as_deref())
@@ -144,10 +145,12 @@ impl NoUnusedPropTypes {
                 cx.report(key.unwrap_or_else(|| node.span()), UNUSED_PROP_TYPE)
                     .data("name", prop.full_name.clone().unwrap_or(Cow::Borrowed(UNDEFINED)));
             }
-            match &prop.children {
-                Children::None => {}
-                Children::Named(children) => push_all(&mut pending, &mut children.iter().map(|(_, prop)| prop)),
-                Children::Union(children) => push_all(&mut pending, &mut children.iter()),
+            match &prop.kind {
+                PropTypeKind::Any => {}
+                PropTypeKind::Shape(children) | PropTypeKind::Exact(children) | PropTypeKind::Object(children) => {
+                    push_all(&mut pending, &mut children.iter().map(|(_, prop)| prop));
+                }
+                PropTypeKind::Union(children) => push_all(&mut pending, &mut children.iter()),
             }
         }
     }

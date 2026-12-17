@@ -9,22 +9,22 @@ use bun_lint::rule::Plugin;
 struct ForbidPropOptions {
     prop_name: Box<[u8]>,
     disallowed_for: Option<Vec<Box<[u8]>>>,
-    /// Only oxlint has it.
+    /// oxlint only.
     disallowed_values: Option<Vec<Box<[u8]>>>,
     message: Option<Box<[u8]>>,
 }
 
 /// Disallow certain props on DOM Nodes.
 pub struct ForbidDomProps {
-    /// The last of a name counts.
+    /// If a name is repeated, the last entry counts.
     forbid: Vec<ForbidPropOptions>,
 }
 
-const PROP_IS_FORBIDDEN: Message = Message::new("propIsForbidden", "Prop \"{{prop}}\" is forbidden on DOM Nodes");
-const CUSTOM: Message = Message::new("", "{{message}}");
-const FORBIDDEN_VALUE: Message =
-    Message::new("", "Prop \"{{property}}\" with value \"{{property_value}}\" is forbidden on DOM Nodes");
-const FORBIDDEN: Message = Message::new("", "Prop \"{{property}}\" is forbidden on DOM Nodes");
+const PROP_IS_FORBIDDEN: &Message = &Message::new("propIsForbidden", "Prop \"{{prop}}\" is forbidden on DOM Nodes");
+const CUSTOM: &Message = &Message::new("", "{{message}}");
+const FORBIDDEN_VALUE: &Message =
+    &Message::new("", "Prop \"{{property}}\" with value \"{{property_value}}\" is forbidden on DOM Nodes");
+const FORBIDDEN: &Message = &Message::new("", "Prop \"{{property}}\" is forbidden on DOM Nodes");
 
 impl Rule for ForbidDomProps {
     const META: Meta = Meta::plugin(Plugin::React, "forbid-dom-props", Kind::None);
@@ -47,15 +47,15 @@ impl Rule for ForbidDomProps {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        ((!file.language().is_oxlint || is_jsx(file)) && !self.forbid.is_empty()).then_some(())
+        ((!file.language().is_oxlint() || is_jsx(file)) && !self.forbid.is_empty()).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let Some(tag_name) = dom_tag_name(jsx, is_oxlint) else {
+        let tool = cx.language().tool();
+        let Some(tag_name) = dom_tag_name(jsx, tool) else {
             return;
         };
         for attribute in jsx.attrs() {
@@ -68,13 +68,14 @@ impl Rule for ForbidDomProps {
             let Some(options) = self.forbid.iter().rev().find(|it| *it.prop_name == *prop_name) else {
                 continue;
             };
-            // oxlint takes an empty list for none.
-            let disallowed_for = options.disallowed_for.as_deref().filter(|all| !is_oxlint || !all.is_empty());
+            // oxlint treats an empty list like a missing one.
+            let disallowed_for =
+                options.disallowed_for.as_deref().filter(|all| tool == Tool::Eslint || !all.is_empty());
             if disallowed_for.is_some_and(|all| !all.iter().any(|it| **it == *tag_name)) {
                 continue;
             }
-            // oxlint points at the name, and has texts of its own.
-            if !is_oxlint {
+            // oxlint reports the name, and has its own messages.
+            if tool == Tool::Eslint {
                 match options.message.as_deref().filter(|it| !it.is_empty()) {
                     Some(message) => cx.report(attribute, CUSTOM).data("message", custom_message(message, prop_name)),
                     None => cx.report(attribute, PROP_IS_FORBIDDEN).data("prop", prop_name),
@@ -100,15 +101,15 @@ impl Rule for ForbidDomProps {
     }
 }
 
-/// The name of the element, if that is not a component.
-fn dom_tag_name(jsx: Jsx<'_>, is_oxlint: bool) -> Option<&[u8]> {
+/// Returns the element's name, unless it's a component.
+fn dom_tag_name(jsx: Jsx<'_>, tool: Tool) -> Option<&[u8]> {
     let name = match jsx.tag()?.tag() {
-        // oxlint has no name for it.
-        ExprTag::This if !is_oxlint => b"this".as_slice(),
+        // oxlint has no name for `<this>`.
+        ExprTag::This if tool == Tool::Eslint => b"this".as_slice(),
         _ => get_identifier_name(jsx)?.bytes(),
     };
-    // oxlint asks for a capital of ASCII.
-    if is_oxlint {
+    // oxlint checks for an ASCII capital.
+    if tool == Tool::Oxlint {
         return (!is_react_component_name(name)).then_some(name);
     }
     // `tag[0] !== tag[0].toUpperCase()`. Half of a surrogate pair has no case.

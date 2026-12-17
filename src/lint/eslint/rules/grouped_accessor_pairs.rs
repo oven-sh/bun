@@ -1,6 +1,5 @@
-use super::accessor_pairs;
+use super::accessor_pairs::{self, AccessorKind, ByName, Members, key_of};
 use bun_lint::prelude::*;
-use smallvec::SmallVec;
 
 /// Require grouped accessor pairs in object literals and classes.
 pub struct GroupedAccessorPairs {
@@ -15,21 +14,20 @@ enum Order {
     SetBeforeGet,
 }
 
-const NOT_GROUPED: Message = Message::new(
+const NOT_GROUPED: &Message = &Message::new(
     "notGrouped",
     "Accessor pair {{ formerName }} and {{ latterName }} should be grouped.",
 );
-const INVALID_ORDER: Message = Message::new(
+const INVALID_ORDER: &Message = &Message::new(
     "invalidOrder",
     "Expected {{ latterName }} to be before {{ formerName }}.",
 );
 
-/// A getter or a setter.
 #[derive(Copy, Clone)]
-struct Accessor<'a> {
-    /// Among all that is in the object literal, the class or the type.
+pub struct Accessor<'a> {
+    /// Its index among all the members of the object literal, class or type.
     index: usize,
-    is_getter: bool,
+    kind: AccessorKind,
     key: Key<'a>,
     func: Func<'a>,
 }
@@ -38,23 +36,22 @@ impl<'a> Accessor<'a> {
     fn at(index: usize, accessor: accessor_pairs::Accessor<'a>) -> Self {
         Accessor {
             index,
-            is_getter: accessor.is_getter,
+            kind: accessor.kind,
             key: accessor.key,
             func: accessor.func,
         }
     }
 
-    fn of_member(index: usize, member: Member<'a>) -> Option<Self> {
-        accessor_pairs::Accessor::of_member(member).map(|it| Accessor::at(index, it))
+    fn from_member(index: usize, member: Member<'a>) -> Option<Self> {
+        accessor_pairs::Accessor::from_member(member).map(|it| Accessor::at(index, it))
     }
 
-    fn of_prop(index: usize, prop: Prop<'a>) -> Option<Self> {
-        accessor_pairs::Accessor::of_prop(prop).map(|it| Accessor::at(index, it))
+    fn from_prop(index: usize, prop: Prop<'a>) -> Option<Self> {
+        accessor_pairs::Accessor::from_prop(prop).map(|it| Accessor::at(index, it))
     }
 }
 
-/// ESLint's `areEqualKeys`: the same name if both are known without evaluating anything, the same
-/// tokens if neither is.
+/// ESLint's `areEqualKeys`: the same static name, or the same tokens if neither name is static.
 fn are_equal_keys<'a>(file: &'a File<'a>, left: Key<'a>, right: Key<'a>) -> bool {
     match (left.kind(), right.kind()) {
         (KeyKind::Private(left), KeyKind::Private(right)) => return left == right,
@@ -69,9 +66,15 @@ fn are_equal_keys<'a>(file: &'a File<'a>, left: Key<'a>, right: Key<'a>) -> bool
 }
 
 impl GroupedAccessorPairs {
-    /// ESLint's `checkList`, for the one setter `func` of the list.
-    fn check_list<'a>(&self, func: Func<'a>, accessors: &mut dyn Iterator<Item = Accessor<'a>>, cx: &Cx<'a, Self>) {
-        let all: SmallVec<[Accessor<'a>; 8]> = accessors.collect();
+    /// ESLint's `checkList`, for `func`, one setter in the list.
+    fn check_list<'a>(
+        &self,
+        func: Func<'a>,
+        list: (Members, usize),
+        accessors: &mut dyn Iterator<Item = Accessor<'a>>,
+        cx: &mut Cx<'a, Self>,
+    ) {
+        let all = cx.state.candidates(list, key_of(func), accessors, |it| it.key, ast_utils::get_static_key_name);
         let Some(setter) = all.iter().find(|it| it.func == func) else {
             return;
         };
@@ -83,34 +86,34 @@ impl GroupedAccessorPairs {
         }
     }
 
-    /// `getter`, and the only other accessor of that name.
+    /// Checks `getter` and `setter`, the only two accessors with that name.
     fn check_pair<'a>(&self, getter: Accessor<'a>, setter: Accessor<'a>, cx: &Cx<'a, Self>) {
-        if setter.is_getter || !getter.is_getter {
+        if setter.kind == AccessorKind::Getter || getter.kind == AccessorKind::Setter {
             return;
         }
         let is_getter_first = getter.index < setter.index;
         let (former, latter) = if is_getter_first { (getter, setter) } else { (setter, getter) };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_grouped = getter.index.abs_diff(setter.index) <= 1;
         let is_in_order = match self.order {
             Order::GetBeforeSet => is_getter_first,
             Order::SetBeforeGet => !is_getter_first,
             Order::Any => true,
         };
-        // oxlint points at the getter.
+        // oxlint reports at the getter.
         let at = if is_oxlint { getter.func } else { latter.func };
         let head = ast_utils::get_function_head_loc(at);
-        // For oxlint it ends with the key: before the `]`.
+        // For oxlint the span ends with the key, before the `]`.
         let end = if is_oxlint { getter.key.inner_span(cx.file()).end } else { head.end };
-        // oxlint says both of a pair that is neither grouped nor in order.
-        let says_order = !is_in_order && (is_grouped || is_oxlint);
-        for (is_said, message) in [(!is_grouped, NOT_GROUPED), (says_order, INVALID_ORDER)] {
-            // Of a pair that is not grouped oxlint names the getter first.
+        // oxlint reports both problems for a pair that's neither grouped nor in order.
+        let reports_order = !is_in_order && (is_grouped || is_oxlint);
+        for (is_reported, message) in [(!is_grouped, NOT_GROUPED), (reports_order, INVALID_ORDER)] {
+            // For a pair that isn't grouped, oxlint's message mentions the getter first.
             let (first, second) = match is_oxlint && message.id == NOT_GROUPED.id {
                 true => (getter, setter),
                 false => (former, latter),
             };
-            if is_said {
+            if is_reported {
                 cx.report(Span::new(head.start, end), message)
                     .data("formerName", ast_utils::get_function_name_with_kind(first.func))
                     .data("latterName", ast_utils::get_function_name_with_kind(second.func))
@@ -128,10 +131,11 @@ impl GroupedAccessorPairs {
     }
 
     /// `TSMethodSignature`s
-    fn check_signatures<'a>(&self, func: Func<'a>, members: List<'a, Member<'a>>, cx: &Cx<'a, Self>) {
+    fn check_signatures<'a>(&self, func: Func<'a>, owner: Span, members: List<'a, Member<'a>>, cx: &mut Cx<'a, Self>) {
         self.check_list(
             func,
-            &mut members.iter().enumerate().filter_map(|(index, member)| Accessor::of_member(index, member)),
+            (Members::OfType(owner), members.len()),
+            &mut members.iter().enumerate().filter_map(|(index, member)| Accessor::from_member(index, member)),
             cx,
         );
     }
@@ -140,7 +144,11 @@ impl GroupedAccessorPairs {
 impl Rule for GroupedAccessorPairs {
     const META: Meta = Meta::eslint("grouped-accessor-pairs", Kind::Suggestion);
     const ON: On = On::new().funcs();
-    no_state!();
+    type State<'a> = ByName<Accessor<'a>>;
+
+    fn start<'a>(&self, _: &'a File<'a>) -> Option<Self::State<'a>> {
+        Some(ByName::default())
+    }
 
     fn new(options: &Options) -> Self {
         GroupedAccessorPairs {
@@ -153,7 +161,7 @@ impl Rule for GroupedAccessorPairs {
         }
     }
 
-    /// A pair has one setter.
+    /// Only setters are visited, because a pair has exactly one.
     #[inline]
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         if func.kind() == FnKind::Setter {
@@ -164,7 +172,7 @@ impl Rule for GroupedAccessorPairs {
 
 impl GroupedAccessorPairs {
     #[inline(never)]
-    fn check_setter<'a>(&self, func: Func<'a>, cx: &Cx<'a, Self>) {
+    fn check_setter<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         match func.owner() {
             Node::Expr(e) => {
                 if let Node::Prop(prop) = e.parent()
@@ -173,7 +181,8 @@ impl GroupedAccessorPairs {
                 {
                     self.check_list(
                         func,
-                        &mut props.iter().enumerate().filter_map(|(index, prop)| Accessor::of_prop(index, prop)),
+                        (Members::OfObject(object.span()), props.len()),
+                        &mut props.iter().enumerate().filter_map(|(index, prop)| Accessor::from_prop(index, prop)),
                         cx,
                     );
                 }
@@ -181,23 +190,24 @@ impl GroupedAccessorPairs {
             Node::Member(member) => match member.parent() {
                 Node::Class(class) => {
                     let is_static = member.is_static();
-                    // An abstract accessor is not a `MethodDefinition`.
+                    // An abstract accessor isn't a `MethodDefinition`.
                     let mut accessors = class.members().iter().enumerate().filter_map(move |(index, member)| {
                         let flags = member.flags();
                         (flags.contains(Flags::STATIC) == is_static && !flags.contains(Flags::ABSTRACT))
-                            .then(|| Accessor::of_member(index, member))
+                            .then(|| Accessor::from_member(index, member))
                             .flatten()
                     });
-                    self.check_list(func, &mut accessors, cx);
+                    let list = (Members::beside(member, class), class.members().len());
+                    self.check_list(func, list, &mut accessors, cx);
                 }
                 Node::Type(ty) if self.enforce_for_ts_types => {
                     if let TypeKind::Object(members) = ty.kind() {
-                        self.check_signatures(func, members, cx);
+                        self.check_signatures(func, ty.span(), members, cx);
                     }
                 }
                 Node::Stmt(statement) if self.enforce_for_ts_types => {
                     if let Some(interface) = statement.as_interface() {
-                        self.check_signatures(func, interface.members(), cx);
+                        self.check_signatures(func, statement.span(), interface.members(), cx);
                     }
                 }
                 _ => {}

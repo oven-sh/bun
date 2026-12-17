@@ -5,59 +5,102 @@ use std::time::{Duration, Instant};
 
 use bun_core::{MutableString, Output, strings};
 use bun_http::{AsyncHTTP, HTTPClientResult, HTTPResponseMetadata};
+use bun_ptr::Unique;
 use bun_threading::{Condition, Guarded};
 
 use crate::package_manager_real::run_tasks::download_outcome;
-use crate::package_manager_real::{self, enqueue, package_manager_options::LogLevel};
+use crate::package_manager_real::{INBOX, enqueue, package_manager_options::LogLevel};
 use crate::{NetworkTask, PackageManager};
 
-/// Install thread only. Its tasks are not in `pending_tasks`: `pending_task_count` adds `len()`.
+/// Only used on the install thread. Its tasks aren't counted in `pending_tasks`, so
+/// `pending_task_count` adds `len()`.
 #[derive(Default)]
-pub(crate) struct RetryQueue(Vec<(Instant, *mut NetworkTask)>);
+pub(crate) struct RetryQueue {
+    waiting: Vec<(Instant, Unique<NetworkTask>)>,
+    /// True once "registry requests failed, retrying" has been printed. It's printed at most once
+    /// per install, after a timeout.
+    announced: bool,
+    /// The highest attempt for which a wait that the registry asked for was announced, since the
+    /// queue was last empty.
+    announced_asked: u16,
+}
 
 impl RetryQueue {
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.waiting.len()
     }
 
-    pub(crate) fn pop_due(&mut self) -> Option<*mut NetworkTask> {
-        if self.0.is_empty() {
+    pub(crate) fn pop_due(&mut self) -> Option<Unique<NetworkTask>> {
+        if self.waiting.is_empty() {
             return None;
         }
         let now = Instant::now();
-        let index = self.0.iter().position(|(due, _)| *due <= now)?;
-        Some(self.0.swap_remove(index).1)
+        let index = self.waiting.iter().position(|(due, _)| *due <= now)?;
+        Some(self.waiting.swap_remove(index).1)
     }
 }
 
-/// Returns the wait. `attempt` is 1 for the first retry.
-pub(crate) fn retry(
+#[derive(Default)]
+#[must_use]
+pub(crate) struct Retry {
+    pub(crate) wait: Duration,
+    /// `None` is now.
+    due: Option<Instant>,
+}
+
+impl Retry {
+    pub(crate) fn enqueue(self, manager: &mut PackageManager, task: Unique<NetworkTask>) {
+        match self.due {
+            Some(due) => manager.retry_queue.waiting.push((due, task)),
+            None => enqueue::enqueue_network_task(manager, task),
+        }
+    }
+}
+
+/// Sets the timer if there is a wait. `attempt` is 1 for the first retry.
+pub(crate) fn arm(
     manager: &mut PackageManager,
-    task: *mut NetworkTask,
     attempt: u16,
     response: &HTTPClientResult<'static>,
-) -> Duration {
+) -> Retry {
     let (wait, asked) = wait_before(manager, attempt, response);
     if wait.is_zero() {
-        enqueue::enqueue_network_task(manager, task);
-        return Duration::ZERO;
+        return Retry::default();
     }
-    // Rate limits hit many requests at once: one line per wave.
-    if asked && manager.retry_queue.len() == 0 && manager.options.log_level != LogLevel::Silent {
+    // A host that never answers costs minutes per attempt, so that is said at the first retry, also
+    // with `--verbose`, whose lines are only printed once everything is resolved.
+    let timed_out = matches!(response.fail, Some(bun_http::Error::Timeout));
+    // `--verbose` prints a line for every retry of every request.
+    let (queue, log_level) = (&mut manager.retry_queue, manager.options.log_level);
+    // The requests of a later wave start at the first attempt again.
+    if queue.len() == 0 {
+        queue.announced_asked = 0;
+    }
+    let line = if asked && attempt > queue.announced_asked {
+        queue.announced_asked = attempt;
+        Some(format!(
+            "registry asked to wait {}s before retrying",
+            wait.as_secs()
+        ))
+    } else if !asked && !queue.announced && timed_out {
+        queue.announced = true;
+        Some("registry requests failed, retrying".to_owned())
+    } else {
+        None
+    };
+    if let Some(line) = line.filter(|_| log_level != LogLevel::Silent) {
         Output::flush();
-        manager.progress.log(format_args!(
-            "warn: the registry asked to wait {}s before the next attempt\n",
-            wait.as_secs(),
-        ));
+        manager.progress.log(format_args!("warn: {line}\n"));
     }
 
     let due = Instant::now() + wait;
     if !wake_at(due) {
-        enqueue::enqueue_network_task(manager, task);
-        return Duration::ZERO;
+        return Retry::default();
     }
-    manager.retry_queue.0.push((due, task));
-    wait
+    Retry {
+        wait,
+        due: Some(due),
+    }
 }
 
 impl PackageManager {
@@ -66,13 +109,14 @@ impl PackageManager {
     /// Do not use this for a request that the registry must not get twice, like `bun publish`'s.
     pub fn send_with_retries(
         &self,
-        request: &mut AsyncHTTP<'_>,
+        mut request: Box<AsyncHTTP<'_>>,
         response_buffer: &mut MutableString,
     ) -> bun_http::Result<HTTPResponseMetadata> {
         let mut attempt: u16 = 0;
         loop {
             response_buffer.reset();
-            let response = request.send_sync_for_result(response_buffer)?;
+            let response;
+            (request, response) = request.send_sync_for_result(response_buffer)?;
             let (_, retry) = download_outcome(&response, true);
             if !retry || attempt >= self.options.max_retry_count {
                 return response.into_metadata();
@@ -81,14 +125,10 @@ impl PackageManager {
             let (wait, asked) = wait_before(self, attempt, &response);
             if self.options.log_level != LogLevel::Silent {
                 if asked {
+                    bun_core::warn!("registry asked to wait {}s before retrying", wait.as_secs(),);
+                } else if self.options.log_level.is_verbose() {
                     bun_core::warn!(
-                        "the registry asked to wait {}s before the next attempt",
-                        wait.as_secs(),
-                    );
-                } else if wait >= Duration::from_millis(750) {
-                    // A long wait is announced. The default backoff gets this long at the third retry.
-                    bun_core::warn!(
-                        "the request to the registry failed. Retry {}/{} in {}ms...",
+                        "registry request failed, retry {}/{} in {}ms",
                         attempt,
                         self.options.max_retry_count,
                         wait.as_millis(),
@@ -100,8 +140,8 @@ impl PackageManager {
     }
 }
 
-/// Returns how long to wait before retry number `attempt`, and whether the registry asked for
-/// that wait. Zero means that the retry starts at once.
+/// Returns how long to wait before retry number `attempt`, and whether the registry asked for that
+/// wait. Zero means the retry starts immediately.
 fn wait_before(
     manager: &PackageManager,
     attempt: u16,
@@ -111,7 +151,7 @@ fn wait_before(
         .env()
         .get(b"BUN_CONFIG_HTTP_RETRY_BACKOFF")
         .and_then(|ms| bun_core::parse_unsigned::<u32>(ms, 10).ok())
-        .unwrap_or(250);
+        .unwrap_or(50);
     // Under auto-install the JS thread is blocked on this request.
     if base_ms == 0 || manager.options.runtime_auto_install {
         return (Duration::ZERO, false);
@@ -150,7 +190,7 @@ static TIMER: Guarded<Timer> = Guarded::new(Timer {
 });
 static CHANGED: Condition = Condition::new();
 
-/// False when the thread could not be started: nothing would end the wait.
+/// Returns false if the thread couldn't be started, because nothing would end the wait then.
 fn wake_at(deadline: Instant) -> bool {
     let mut timer = TIMER.lock();
     if timer.thread.is_none() {
@@ -175,8 +215,7 @@ fn run() {
         let waiting = timer.deadlines.len();
         timer.deadlines.retain(|deadline| *deadline > now);
         if timer.deadlines.len() < waiting {
-            // SAFETY: the singleton that queued the deadline is never freed.
-            unsafe { PackageManager::wake_raw(package_manager_real::get()) };
+            INBOX.wake();
         }
         match timer.deadlines.iter().min().copied() {
             Some(next) => {

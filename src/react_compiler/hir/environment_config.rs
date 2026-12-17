@@ -39,8 +39,7 @@ pub struct HookConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExhaustiveEffectDepsMode {
-    Off,
+pub enum ExhaustiveDepsReportMode {
     All,
     MissingOnly,
     ExtraOnly,
@@ -71,7 +70,7 @@ pub struct EnvironmentConfig {
     pub enable_preserve_existing_memoization_guarantees: bool,
     pub validate_preserve_existing_memoization_guarantees: bool,
     pub validate_exhaustive_memoization_dependencies: bool,
-    pub validate_exhaustive_effect_dependencies: ExhaustiveEffectDepsMode,
+    pub validate_exhaustive_effect_dependencies: Option<ExhaustiveDepsReportMode>,
 
     // TODO: flowTypeProvider — requires JS function callback.
     pub enable_optional_dependencies: bool,
@@ -82,9 +81,6 @@ pub struct EnvironmentConfig {
     /// phi or in an object, stays the ref value that it was. It is then reported where `.current`
     /// is read. Upstream forgets where that was, and reports it at each use.
     pub joined_ref_values_keep_their_place: bool,
-    /// For `validate_ref_access_during_render`: a function expression knows which of the variables
-    /// that it captures are refs and values of refs. Upstream does not look at them.
-    pub captured_refs_are_known_in_functions: bool,
     /// An effect on a variable is reported where it is. Upstream puts the first effect of a kind on a variable for
     /// all the later ones, so that each write to a captured variable is reported at the first.
     pub effects_keep_their_place: bool,
@@ -106,6 +102,10 @@ pub struct EnvironmentConfig {
     /// `React.useMemo` is React's if `React` is imported from React, under whatever name. To upstream it is if the name
     /// is `React`, wherever that comes from.
     pub react_is_known_by_its_module: bool,
+    /// `a ** b` of two constants is the number that Bun's engine computes, as where the parser folds it, and a variable
+    /// that is -0 or 0 is no constant. Upstream's power is libm's, which has other last digits (`1.05 ** 4` is
+    /// 1.2155062500000002 and not 1.21550625), and -0 and 0 are one constant to it.
+    pub numbers_are_those_of_the_engine: bool,
     /// For `validate_exhaustive_*_dependencies`: the dependencies that are inferred are in the order of their bytes.
     /// Upstream's are in that of `localeCompare`: `a`, `A`, `b`.
     pub dependencies_are_sorted_by_bytes: bool,
@@ -153,13 +153,12 @@ impl Default for EnvironmentConfig {
             enable_preserve_existing_memoization_guarantees: true,
             validate_preserve_existing_memoization_guarantees: true,
             validate_exhaustive_memoization_dependencies: false,
-            validate_exhaustive_effect_dependencies: ExhaustiveEffectDepsMode::Off,
+            validate_exhaustive_effect_dependencies: None,
             enable_optional_dependencies: true,
             enable_name_anonymous_functions: false,
             validate_hooks_usage: true,
             validate_ref_access_during_render: true,
             joined_ref_values_keep_their_place: false,
-            captured_refs_are_known_in_functions: true,
             effects_keep_their_place: false,
             jsx_can_be_reordered: true,
             arguments_of_no_alias_methods_escape: true,
@@ -167,6 +166,7 @@ impl Default for EnvironmentConfig {
             unreachable_code_is_reported_at_its_function: false,
             tagged_templates_are_always_called: false,
             react_is_known_by_its_module: true,
+            numbers_are_those_of_the_engine: true,
             dependencies_are_sorted_by_bytes: false,
             validate_no_set_state_in_render: true,
             enable_use_keyed_state: false,

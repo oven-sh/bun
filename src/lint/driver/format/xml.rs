@@ -1,22 +1,23 @@
 //! `checkstyle` and `junit`.
 
 use super::Meta;
-use super::info::Source;
+use super::info::{Level, Source};
 use crate::results::FileResult;
 use bun_core::strings::xml_escape_entity;
+use bun_lint::language::Tool;
 use std::io::Write;
 
-/// What is printed of a problem.
+/// The parts of a problem that get printed.
 struct Problem<'a> {
     line: usize,
     column: usize,
     message: &'a [u8],
     /// `eslint(no-debugger)`, or nothing.
     code: Vec<u8>,
-    is_error: bool,
+    level: Level,
 }
 
-/// The problems of a file, printed.
+/// A file's problems, already printed.
 #[derive(Default)]
 struct File {
     name: Vec<u8>,
@@ -25,10 +26,10 @@ struct File {
     errors: usize,
 }
 
-/// The files that have problems. `write_problem` prints one problem.
+/// Returns the files that have problems. `write_problem` prints one problem.
 ///
-/// Names, places and texts are those of oxlint's `Info`, so all that has no place is in one file without a name. The files are
-/// sorted by name, as its `junit` sorts them.
+/// Names, locations and texts come from oxlint's `Info`, so everything without a location ends up in one file without a
+/// name. The files are sorted by name, like in oxlint's `junit`.
 fn group(
     results: &[FileResult],
     meta: &Meta,
@@ -48,7 +49,7 @@ fn group(
                 to.name = name.to_vec();
             }
             to.all += 1;
-            to.errors += usize::from(problem.is_error);
+            to.errors += usize::from(problem.level == Level::Error);
             write_problem(&mut to.problems, problem);
         };
         let source = Source::new(result, meta);
@@ -59,7 +60,7 @@ fn group(
                 column: info.start.column,
                 message: info.message,
                 code: info.code.unwrap_or_default(),
-                is_error: info.is_error,
+                level: info.level,
             };
             add(info.filename, &problem);
         }
@@ -74,8 +75,8 @@ fn group(
     files
 }
 
-/// Every value that goes into the document goes through here. oxlint prints the names of files and rules as they are, so that
-/// a file called `a"><x y=".js` shapes its report.
+/// Every value in the document is escaped here. oxlint prints file and rule names unescaped, so a file named
+/// `a"><x y=".js` can change the structure of its report.
 fn write_xml_escaped(out: &mut Vec<u8>, text: &[u8]) {
     for &byte in text {
         match xml_escape_entity(byte) {
@@ -87,7 +88,10 @@ fn write_xml_escaped(out: &mut Vec<u8>, text: &[u8]) {
 
 pub(super) fn write_checkstyle(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let files = group(results, meta, &|out, problem| {
-        let severity = if problem.is_error { "error" } else { "warning" };
+        let severity = match problem.level {
+            Level::Error => "error",
+            Level::Warning => "warning",
+        };
         let _ = write!(
             out,
             "<error line=\"{}\" column=\"{}\" severity=\"{severity}\" message=\"",
@@ -117,7 +121,10 @@ pub(super) fn write_checkstyle(out: &mut Vec<u8>, results: &[FileResult], meta: 
 
 pub(super) fn write_junit(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let files = group(results, meta, &|out, problem| {
-        let tag = if problem.is_error { "error" } else { "failure" };
+        let tag = match problem.level {
+            Level::Error => "error",
+            Level::Warning => "failure",
+        };
         out.extend_from_slice(b"\n        <testcase name=\"");
         write_xml_escaped(out, &problem.code);
         let _ = write!(out, "\">\n            <{tag} message=\"");
@@ -128,7 +135,10 @@ pub(super) fn write_junit(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     });
     let all: usize = files.iter().map(|it| it.all).sum();
     let errors: usize = files.iter().map(|it| it.errors).sum();
-    let name = if meta.is_oxlint { "Oxlint" } else { "bun lint" };
+    let name = match meta.flavor.tool() {
+        Tool::Oxlint => "Oxlint",
+        Tool::Eslint => "bun lint",
+    };
     let _ = write!(
         out,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"{name}\" tests=\"{all}\" failures=\"{}\" errors=\"{errors}\">\n",

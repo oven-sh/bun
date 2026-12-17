@@ -11,7 +11,7 @@ use bun_lint::rule::Plugin;
 /// Prefers `Array#flat()` over legacy techniques to flatten arrays.
 pub struct PreferArrayFlat;
 
-const PREFER_ARRAY_FLAT: Message = Message::new("", "Prefer Array#flat() over legacy techniques to flatten arrays.");
+const PREFER_ARRAY_FLAT: &Message = &Message::new("", "Prefer Array#flat() over legacy techniques to flatten arrays.");
 
 impl Rule for PreferArrayFlat {
     const META: Meta = Meta::oxlint(Plugin::Unicorn, "prefer-array-flat", Kind::Suggestion).fixable(Fixable::Code);
@@ -39,13 +39,14 @@ impl Rule for PreferArrayFlat {
             b"concat" if is_array_concat_case(call) => {
                 cx.report(e, PREFER_ARRAY_FLAT);
             }
-            b"call" | b"apply" => check_array_prototype_concat_case(e, call, method.is("apply"), cx),
+            b"call" => check_array_prototype_concat_case(e, call, Invocation::Call, cx),
+            b"apply" => check_array_prototype_concat_case(e, call, Invocation::Apply, cx),
             _ => {}
         }
     }
 }
 
-/// `array.method(..)` becomes `array.flat()`.
+/// Rewrites `array.method(..)` to `array.flat()`.
 fn report_with_fix<'a>(e: Expr<'a>, call: Call<'a>, cx: &Cx<'a, PreferArrayFlat>) {
     cx.report(e, PREFER_ARRAY_FLAT).fix(|fixer| {
         let (name, _) = as_member_expression(call.callee()).and_then(static_property_info)?;
@@ -53,7 +54,7 @@ fn report_with_fix<'a>(e: Expr<'a>, call: Call<'a>, cx: &Cx<'a, PreferArrayFlat>
     });
 }
 
-/// The arrow function that `e` is, if it is not `async` and has `count` parameters.
+/// Returns `e` as an arrow function, if it isn't `async` and has `count` parameters.
 fn as_arrow_function(e: Expr<'_>, count: usize) -> Option<Func<'_>> {
     e.as_fn().filter(|it| it.is_arrow() && !e.is_parenthesized() && !it.is_async() && it.params().len() == count)
 }
@@ -62,7 +63,7 @@ fn plain_identifier(e: Expr<'_>) -> Option<Name<'_>> {
     e.as_ident().filter(|_| !e.is_parenthesized())
 }
 
-/// The `a` of `...a`.
+/// The `a` in `...a`.
 fn spread_argument(e: Expr<'_>) -> Option<Expr<'_>> {
     e.operand().filter(|_| e.tag() == ExprTag::Spread)
 }
@@ -94,7 +95,7 @@ fn is_obviously_non_array_flat_map_receiver(object: Expr) -> bool {
     )
 }
 
-/// `None`: it is no `const`, or it cannot be told.
+/// `None` if it isn't a `const` or the initializer's type can't be determined.
 fn is_const_variable_initialized_with_array(ident: Expr) -> Option<bool> {
     let declaration = ident.symbol()?.declarations().next().filter(|it| !it.is_catch_parameter())?;
     let Node::VarDecl(declarator) = declaration.node()? else {
@@ -161,8 +162,19 @@ fn is_array_concat_case(call: Call) -> bool {
             .is_some_and(|it| !it.is_optional() && it.object().is_some_and(is_empty_array_expression))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invocation {
+    Call,
+    Apply,
+}
+
 /// `[].concat.apply([], array)`, `Array.prototype.concat.apply([], array)`, `[].concat.call([], ...array)`
-fn check_array_prototype_concat_case<'a>(e: Expr<'a>, call: Call<'a>, is_apply: bool, cx: &Cx<'a, PreferArrayFlat>) {
+fn check_array_prototype_concat_case<'a>(
+    e: Expr<'a>,
+    call: Call<'a>,
+    invocation: Invocation,
+    cx: &Cx<'a, PreferArrayFlat>,
+) {
     let (Some(this_argument), Some(array)) = (call.args().first(), call.args().get(1)) else {
         return;
     };
@@ -172,14 +184,14 @@ fn check_array_prototype_concat_case<'a>(e: Expr<'a>, call: Call<'a>, is_apply: 
     if call.args().len() != 2
         || call.is_optional()
         || !is_empty_array_expression(this_argument)
-        || is_apply == (array.tag() == ExprTag::Spread)
+        || (invocation == Invocation::Apply) == (array.tag() == ExprTag::Spread)
     {
         return;
     }
     let concat = member.object().and_then(as_member_expression);
     if concat.is_some_and(|it| is_prototype_property(it, "concat", "Array")) {
         cx.report(e, PREFER_ARRAY_FLAT).fix_dangerously(|fixer| {
-            plain_identifier(array).filter(|it| is_apply && !it.is("arguments"))?;
+            plain_identifier(array).filter(|it| invocation == Invocation::Apply && !it.is("arguments"))?;
             Some(fixer.replace(e, [array.text(), b".flat()"].concat()))
         });
     }

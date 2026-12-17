@@ -1,10 +1,10 @@
 //! The unary and binary operators on static values.
 
-use super::calls::pow;
 use super::js_number::{to_int32, to_uint32};
 use super::js_string;
 use super::static_value::{Eval, MAX_LEN, StaticValue, Stop};
 use crate::ast::{BinOp, UnOp};
+use bun_ast::math::libm_pow;
 use std::cmp::Ordering;
 
 /// `ToNumeric`
@@ -20,7 +20,7 @@ fn to_numeric(value: &StaticValue<'_>) -> Eval<Numeric> {
     }
 }
 
-/// `op operand`, for the operators that ESTree calls a `UnaryExpression`, but for `delete` and
+/// `op operand`, for the operators that ESTree calls a `UnaryExpression`, except `delete` and
 /// `void`.
 pub(super) fn unary<'a>(op: UnOp, operand: &StaticValue<'a>) -> Eval<StaticValue<'a>> {
     Ok(match op {
@@ -47,7 +47,7 @@ fn number_operation(op: BinOp, a: f64, b: f64) -> Eval<f64> {
         BinOp::Mul => a * b,
         BinOp::Div => a / b,
         BinOp::Rem => a % b,
-        BinOp::Pow => pow(a, b),
+        BinOp::Pow => libm_pow(a, b),
         BinOp::Shl => f64::from(to_int32(a).wrapping_shl(shift)),
         BinOp::Shr => f64::from(to_int32(a) >> shift),
         BinOp::UShr => f64::from(to_uint32(a) >> shift),
@@ -58,7 +58,7 @@ fn number_operation(op: BinOp, a: f64, b: f64) -> Eval<f64> {
     })
 }
 
-/// `None` if it throws, or if the result does not fit.
+/// `None` if it throws, or if the result doesn't fit.
 fn bigint_operation(op: BinOp, a: i128, b: i128) -> Option<i128> {
     // `a << b` for `b >= 0`
     let shift_left = |a: i128, b: i128| {
@@ -84,7 +84,7 @@ fn bigint_operation(op: BinOp, a: i128, b: i128) -> Option<i128> {
     }
 }
 
-/// `left op right`, for the operators that ESTree calls a `BinaryExpression`, but for `in` and
+/// `left op right`, for the operators that ESTree calls a `BinaryExpression`, except `in` and
 /// `instanceof`.
 pub(super) fn binary<'a>(
     op: BinOp,

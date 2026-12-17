@@ -1,12 +1,16 @@
-//! Sorting a run of imports while it is written.
+//! Sorts a run of imports while it's formatted.
 
 use super::super::compare::natord;
 use super::super::sort::stable_sort_by;
 use super::super::{How, SortImports};
-use super::options::{Modifier, Options, Selector};
+use super::options::{Modifier, Options, Selector, SortOrder};
 use crate::ir::element::{Interned, LineMode};
+use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
+use bun_core::strings;
+use bun_lint::fix::{is_file_level_comment, starts_license, starts_next_line_directive};
+use bun_lint::linter::is_flow_file;
 use std::sync::Arc;
 
 impl SortImports {
@@ -18,16 +22,16 @@ impl SortImports {
     }
 }
 
-/// oxc's `SourceLine`. The ranges are of the formatter's pool.
+/// oxc's `SourceLine`. The ranges index the formatter's pool.
 #[derive(Copy, Clone)]
 enum Line {
-    /// An import, with the comments before and after it on its line. `index`: which of the run.
+    /// An import, with the comments before and after it on its line. `index` is its position in the run.
     Import {
         range: Interned,
         index: u32,
     },
     Empty,
-    /// Nothing but comments.
+    /// Only comments.
     Comment(Interned),
 }
 
@@ -44,29 +48,35 @@ impl Line {
     }
 }
 
-/// An import, and what oxc makes of what is written for it: it goes by the text in the document,
-/// where a comment is text like any other.
+/// An import, and how oxc reads its output: it goes by the text in the document, where a comment is text like any
+/// other.
 #[derive(Copy, Clone)]
-struct Written<'a> {
-    import: Import<'a>,
-    /// The first text after the `from`, or after the `import` if there is none.
-    source: &'a [u8],
-    /// There is text before the `*`.
-    has_comment_for_default: bool,
+pub(crate) struct PrintedImport<'a> {
+    /// The first text after the `from`, or after the `import` if there's no `from`.
+    pub(crate) source: &'a [u8],
+    pub(crate) is_side_effect: bool,
+    pub(crate) is_type_only: bool,
+    /// Also if there's a comment before the `*`.
+    pub(crate) has_default: bool,
+    pub(crate) has_namespace: bool,
+    pub(crate) has_named: bool,
 }
 
-impl<'a> Written<'a> {
+impl<'a> PrintedImport<'a> {
     fn new(statement: Stmt<'a>, import: Import<'a>, f: &Formatter<'a>) -> Self {
         let source = import.spec_span().unwrap_or_default();
-        let mut written = Written {
-            import,
+        let mut printed = PrintedImport {
             source: f.file().slice(source),
-            has_comment_for_default: false,
+            is_side_effect: import.is_side_effect(),
+            is_type_only: import.is_type_only(),
+            has_default: import.default().is_some(),
+            has_namespace: import.namespace().is_some(),
+            has_named: !import.named().is_empty(),
         };
         let before_source = Span::new(statement.span().start, source.start);
         if f.comments().has_comment_in_span(before_source) {
             let keyword_end = statement.span().start + "import".len() as u32;
-            // Without a `from`, everything is after it.
+            // Without a `from`, everything counts as after it.
             let mut is_after_from = import.is_side_effect();
             let mut position = if is_after_from {
                 keyword_end
@@ -87,44 +97,50 @@ impl<'a> Written<'a> {
                 });
             if let Some(comment) = comment {
                 let text = f.file().slice(comment.span());
-                written.source = bun_core::strings::index_of_char_usize(text, b'\n')
+                printed.source = bun_core::strings::index_of_char_usize(text, b'\n')
                     .map_or(text, |end| text[..end].trim_ascii_end());
             }
             let star = import
                 .namespace_span()
                 .filter(|_| import.default().is_none());
-            written.has_comment_for_default = star.is_some_and(|star| {
+            printed.has_default |= star.is_some_and(|star| {
                 !f.comments()
                     .comments_in_span(Span::before(keyword_end, star))
                     .is_empty()
             });
         }
-        written
+        printed
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum UnitKind {
+    Bindings,
+    SideEffect,
+    /// It stays in place.
+    IgnoredSideEffect,
 }
 
 /// oxc's `SortableImport`
 struct Unit<'a> {
-    /// The comments directly before it, without an empty line between: a range of the lines.
+    /// The comments directly before it, with no empty line between: a range of the lines.
     leading: std::ops::Range<usize>,
     line: Line,
     group: usize,
     source: &'a [u8],
-    is_side_effect: bool,
-    /// It stays where it is.
-    is_ignored: bool,
+    kind: UnitKind,
 }
 
-/// Comments that an empty line separates from the next import. They stay where they are.
+/// Comments that an empty line separates from the next import. They stay in place.
 struct Orphan {
     lines: Vec<Line>,
-    /// After which import. `None`: before the first.
+    /// The import it follows. `None` means before the first.
     after_slot: Option<usize>,
 }
 
-/// `extract_source_path`: `"./a.js?b"` is `./a.js`.
-fn source_path(written: &[u8]) -> &[u8] {
-    let mut source = written;
+/// `extract_source_path`: `"./a.js?b"` becomes `./a.js`.
+fn source_path(raw_source: &[u8]) -> &[u8] {
+    let mut source = raw_source;
     for quote in *b"\"'" {
         while let [first, rest @ ..] = source
             && *first == quote
@@ -140,7 +156,7 @@ fn source_path(written: &[u8]) -> &[u8] {
     bun_core::strings::index_of_char_usize(source, b'?').map_or(source, |at| &source[..at])
 }
 
-/// `Path::new(source).extension()` is that of a style sheet.
+/// True if `Path::new(source).extension()` is a style sheet's.
 fn is_style(source: &[u8]) -> bool {
     let trimmed = source.len()
         - source
@@ -162,17 +178,16 @@ fn is_style(source: &[u8]) -> bool {
     }
 }
 
-/// `compute_import_metadata`: the group, and whether the import stays where it is.
-fn classify(written: Written, source: &[u8], options: &Options) -> (usize, bool) {
-    let import = written.import;
-    let (is_side_effect, is_style) = (import.is_side_effect(), is_style(source));
+/// `compute_import_metadata`: the group and the kind.
+fn classify(import: PrintedImport, source: &[u8], options: &Options) -> (usize, UnitKind) {
+    let (is_side_effect, is_style) = (import.is_side_effect, is_style(source));
     let mut selectors = Selector::Import.bit();
     let mut add =
-        |selector: Selector, is_one: bool| selectors |= if is_one { selector.bit() } else { 0 };
+        |selector: Selector, applies: bool| selectors |= if applies { selector.bit() } else { 0 };
     add(Selector::SideEffectStyle, is_side_effect && is_style);
     add(Selector::SideEffect, is_side_effect);
     add(Selector::Style, is_style);
-    add(Selector::Type, import.is_type_only());
+    add(Selector::Type, import.is_type_only);
     add(Selector::Subpath, source.starts_with(b"#"));
     // `to_path_kind`
     add(
@@ -207,26 +222,29 @@ fn classify(written: Written, source: &[u8], options: &Options) -> (usize, bool)
         true,
     );
 
-    let mut modifiers = if import.is_type_only() {
+    let mut modifiers = if import.is_type_only {
         Modifier::Type.bit()
     } else {
         Modifier::Value.bit()
     };
     let mut add =
-        |modifier: Modifier, is_one: bool| modifiers |= if is_one { modifier.bit() } else { 0 };
+        |modifier: Modifier, applies: bool| modifiers |= if applies { modifier.bit() } else { 0 };
     add(Modifier::SideEffect, is_side_effect);
-    add(
-        Modifier::Default,
-        import.default().is_some() || written.has_comment_for_default,
-    );
-    add(Modifier::Wildcard, import.namespace().is_some());
-    add(Modifier::Named, !import.named().is_empty());
+    add(Modifier::Default, import.has_default);
+    add(Modifier::Wildcard, import.has_namespace);
+    add(Modifier::Named, import.has_named);
 
-    let is_ignored = !options.sort_side_effects
-        && is_side_effect
-        && !options.regroups_side_effect
-        && !(is_style && options.regroups_side_effect_style);
-    (options.group_of(source, selectors, modifiers), is_ignored)
+    let kind = if !is_side_effect {
+        UnitKind::Bindings
+    } else if options.sort_side_effects
+        || options.regroups_side_effect
+        || (is_style && options.regroups_side_effect_style)
+    {
+        UnitKind::SideEffect
+    } else {
+        UnitKind::IgnoredSideEffect
+    };
+    (options.group_of(source, selectors, modifiers), kind)
 }
 
 /// `sort_within_group`
@@ -234,27 +252,26 @@ fn sort_within_group(indices: &mut [usize], units: &[Unit], options: &Options) {
     let by_source = |indices: &mut [usize]| {
         stable_sort_by(indices, |a, b| {
             let order = natord(units[*a].source, units[*b].source, options.ignore_case);
-            if options.is_descending {
-                order.reverse()
-            } else {
-                order
+            match options.order {
+                SortOrder::Descending => order.reverse(),
+                SortOrder::Ascending => order,
             }
         });
     };
     if options.sort_side_effects {
         return by_source(indices);
     }
-    // Those with side effects keep their places among the others.
+    // Side-effect imports keep their positions among the others.
     let mut others: Vec<usize> = indices
         .iter()
         .copied()
-        .filter(|index| !units[*index].is_side_effect)
+        .filter(|index| units[*index].kind == UnitKind::Bindings)
         .collect();
     by_source(&mut others);
     let mut others = others.into_iter();
     for index in indices
         .iter_mut()
-        .filter(|index| !units[**index].is_side_effect)
+        .filter(|index| units[**index].kind == UnitKind::Bindings)
     {
         *index = others.next().unwrap_or(*index);
     }
@@ -263,7 +280,7 @@ fn sort_within_group(indices: &mut [usize], units: &[Unit], options: &Options) {
 /// `SortSortableImports::sort`: the order of `units`.
 fn sorted_order(units: &[Unit], options: &Options) -> Vec<usize> {
     let mut sortable: Vec<usize> = (0..units.len())
-        .filter(|index| !units[*index].is_ignored)
+        .filter(|index| units[*index].kind != UnitKind::IgnoredSideEffect)
         .collect();
     crate::sort::sort_by_key(&mut sortable[..], |index| units[*index].group);
     let mut start = 0;
@@ -280,7 +297,7 @@ fn sorted_order(units: &[Unit], options: &Options) -> Vec<usize> {
     let mut sortable = sortable.into_iter();
     (0..units.len())
         .map(|index| {
-            if units[index].is_ignored {
+            if units[index].kind == UnitKind::IgnoredSideEffect {
                 index
             } else {
                 sortable.next().unwrap_or(index)
@@ -312,10 +329,10 @@ fn should_insert_newline_between(
     })
 }
 
-/// Writes the lines of a chunk, in which nothing is a boundary, with its imports sorted.
+/// Writes the lines of a chunk, which has no boundary in it, with its imports sorted.
 fn write_sorted<'a>(
     lines: &[Line],
-    imports: &[Written<'a>],
+    imports: &[PrintedImport<'a>],
     options: &Options,
     is_before_boundary: bool,
     out: &mut Vec<FormatElement>,
@@ -324,7 +341,7 @@ fn write_sorted<'a>(
     let mut units: Vec<Unit<'a>> = Vec::with_capacity(imports.len());
     let mut orphans: Vec<Orphan> = Vec::new();
     let mut slot_had_leading_blank: Vec<bool> = Vec::with_capacity(imports.len());
-    // The lines since the last import up to the last empty line, and where those after it start.
+    // The lines since the last import up to the last empty line, and the index where the lines after it start.
     let mut orphan_pending: Vec<Line> = Vec::new();
     let mut current_pending = 0;
     for (at, &line) in lines.iter().enumerate() {
@@ -343,18 +360,17 @@ fn write_sorted<'a>(
                         after_slot,
                     });
                 }
-                let Some(&written) = imports.get(index as usize) else {
+                let Some(&printed) = imports.get(index as usize) else {
                     continue;
                 };
-                let (import, source) = (written.import, source_path(written.source));
-                let (group, is_ignored) = classify(written, source, options);
+                let source = source_path(printed.source);
+                let (group, kind) = classify(printed, source, options);
                 units.push(Unit {
                     leading: current_pending..at,
                     line,
                     group,
                     source,
-                    is_side_effect: import.is_side_effect(),
-                    is_ignored,
+                    kind,
                 });
                 current_pending = at + 1;
             }
@@ -391,7 +407,7 @@ fn write_sorted<'a>(
             out.push(FormatElement::Line(LineMode::Empty));
         }
         previous_group = Some(unit.group);
-        has_seen_not_ignored |= !unit.is_ignored;
+        has_seen_not_ignored |= unit.kind != UnitKind::IgnoredSideEffect;
         lines[unit.leading.clone()]
             .iter()
             .for_each(|line| line.write(out, options.partition_by_newline));
@@ -409,14 +425,14 @@ fn write_sorted<'a>(
 /// oxc's `transform`
 fn transform<'a>(
     lines: &[Line],
-    imports: &[Written<'a>],
+    imports: &[PrintedImport<'a>],
     options: &Options,
     out: &mut Vec<FormatElement>,
 ) {
     let is_boundary = |line: &Line| match line {
         Line::Import { index, .. } => {
             options.stops_at_side_effects
-                && (imports.get(*index as usize)).is_some_and(|it| it.import.is_side_effect())
+                && (imports.get(*index as usize)).is_some_and(|it| it.is_side_effect)
         }
         Line::Empty => options.partition_by_newline,
         Line::Comment(_) => options.partition_by_comment,
@@ -436,51 +452,144 @@ fn transform<'a>(
         write_sorted(&lines[start..end], imports, options, end < lines.len(), out);
         start = end;
     }
-    // Every line is written with a line break after it. What comes after the run writes its own.
+    // Every line is written with a line break after it. Whatever follows the run writes its own.
     out.pop();
 }
 
-/// Sorts the runs of imports in a list of statements. Whoever writes the list says what it is
-/// about to write.
-pub(crate) struct ImportRun<'a> {
-    /// `None`: imports are not sorted this way, and nothing here does anything.
-    how: Option<Arc<SortImports>>,
-    /// Where the capture of the run that is being written starts.
-    slot: Option<usize>,
-    /// Whether the next statement can be part of a run, if that is known.
-    is_next_sortable: Option<bool>,
+/// A run of imports that are printed as they are. What's before the first one doesn't matter if that stays first.
+#[derive(Default)]
+pub(crate) struct UnchangedImports<'a> {
     lines: Vec<Line>,
-    imports: Vec<Written<'a>>,
-    /// Where the line that is being written starts.
-    line_start: usize,
+    imports: Vec<PrintedImport<'a>>,
 }
 
-impl<'a> ImportRun<'a> {
-    #[inline]
-    pub(crate) fn new(f: &Formatter<'a>) -> Self {
-        ImportRun {
-            how: f
-                .options()
-                .sort_imports
-                .as_ref()
-                .filter(|how| how.as_oxfmt().is_some())
-                .map(Arc::clone),
-            slot: None,
-            is_next_sortable: None,
-            lines: Vec::new(),
-            imports: Vec::new(),
-            line_start: 0,
+impl<'a> UnchangedImports<'a> {
+    fn next_range(&self) -> Interned {
+        Interned {
+            start: self.lines.len() as u32,
+            len: 0,
         }
     }
 
-    /// An import that is written as it is in the source ends a run.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.imports.is_empty()
+    }
+
+    pub(crate) fn empty_line(&mut self) {
+        self.lines.push(Line::Empty);
+    }
+
+    pub(crate) fn comment(&mut self) {
+        self.lines.push(Line::Comment(self.next_range()));
+    }
+
+    pub(crate) fn import(&mut self, import: PrintedImport<'a>) {
+        self.lines.push(Line::Import {
+            range: self.next_range(),
+            index: self.imports.len() as u32,
+        });
+        self.imports.push(import);
+    }
+
+    /// Ends the run. Returns true if sorting leaves it as it is.
+    pub(crate) fn finish(&mut self, how: &SortImports) -> bool {
+        let is_sorted = self.imports.len() < 2
+            || how.as_oxfmt().is_some_and(|options| {
+                let (mut before, mut after) = (Vec::new(), Vec::new());
+                (self.lines.iter()).for_each(|line| line.write(&mut before, true));
+                before.pop();
+                transform(&self.lines, &self.imports, options, &mut after);
+                before == after
+            });
+        self.lines.clear();
+        self.imports.clear();
+        is_sorted
+    }
+}
+
+/// Wraps [`is_file_level_comment`]. `// eslint-disable-next-line`, `// @ts-ignore` and `// @ts-expect-error` apply
+/// to the next statement, so they don't count.
+fn is_about_the_file(comment: Comment<'_>) -> bool {
+    let text = comment.text();
+    is_file_level_comment(text, comment.content())
+        // These pragmas decide how Prettier parses the file. It matches them loosely: `// @flow.` counts too.
+        || (strings::contains_char(text, b'@')
+            && (is_flow_file(text, b"") || has_pragma(text) || has_ignore_pragma(text)))
+}
+
+/// Returns how many of `comments`, those before the file's first import, stay above the imports: up to the last one that's
+/// about the file. A license that's written as `//` lines goes on up to the last of them.
+fn count_about_the_file<'a>(comments: CommentList<'a>, f: &Formatter<'a>) -> usize {
+    let mut count = 0;
+    let mut license_end = None;
+    for (index, comment) in comments.iter().enumerate() {
+        let line_of = |offset: u32| f.file().line_of(offset);
+        let continues_license = license_end
+            .is_some_and(|end| line_of(end) + 1 == line_of(comment.span().start))
+            && !starts_next_line_directive(comment.text());
+        let is_in_license =
+            comment.is_line() && (continues_license || starts_license(comment.content()));
+        license_end = is_in_license.then(|| comment.span().end);
+        if is_in_license || is_about_the_file(comment) {
+            count = index + 1;
+        }
+    }
+    count
+}
+
+/// Sorts the runs of imports in a list of statements. The caller that prints the list announces each thing it's about
+/// to print.
+pub(crate) struct ImportRun<'a> {
+    how: Arc<SortImports>,
+    /// True if the next statement can be part of a run, if that's known yet.
+    is_next_sortable: Option<bool>,
+    /// `None` before the first import.
+    runs: Option<Runs<'a>>,
+}
+
+#[derive(Default)]
+struct Runs<'a> {
+    /// `None` between runs.
+    capture: Option<Capture>,
+    lines: Vec<Line>,
+    imports: Vec<PrintedImport<'a>>,
+}
+
+#[derive(Copy, Clone)]
+struct Capture {
+    /// Where the capture of the run starts.
+    slot: usize,
+    /// Where the current line starts.
+    line_start: usize,
+}
+
+fn line_between(start: usize, end: usize) -> Interned {
+    Interned {
+        start: start as u32,
+        len: end.saturating_sub(start) as u32,
+    }
+}
+
+impl<'a> ImportRun<'a> {
+    /// Returns `None` if imports aren't sorted this way.
+    #[inline]
+    pub(crate) fn new(f: &Formatter<'a>) -> Option<Self> {
+        let how = (f.options().sort_imports.as_ref()).filter(|how| how.as_oxfmt().is_some())?;
+        Some(ImportRun {
+            how: Arc::clone(how),
+            is_next_sortable: None,
+            runs: None,
+        })
+    }
+
+    /// An import that's copied verbatim from the source ends a run.
     fn is_sortable(statement: Stmt<'a>, f: &Formatter<'a>) -> bool {
         matches!(statement.kind(), StmtKind::Import(_))
             && !f.comments().is_ignored(statement.as_ast_nodes())
     }
 
-    /// To be called before the line break between the previous statement and `next` is written.
-    /// `is_plain`: all comments between the two are written with `next`.
+    /// Call this before printing the line break between the previous statement and `next`. `is_plain` means all
+    /// comments between the two are printed with `next`.
     #[inline]
     pub(crate) fn before_separator(
         &mut self,
@@ -488,67 +597,49 @@ impl<'a> ImportRun<'a> {
         is_plain: bool,
         f: &mut Formatter<'a>,
     ) {
-        if self.how.is_some() {
-            self.end_statement(is_plain.then_some(next), f);
-        }
+        self.end_statement(is_plain.then_some(next), f);
     }
 
-    /// To be called before `statement` and the comments before it are written.
-    #[inline]
-    pub(crate) fn before_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
-        if self.how.is_some() {
-            self.start_statement(statement, f);
-        }
-    }
-
-    /// To be called after the last statement.
+    /// Call this after the last statement.
     #[inline]
     pub(crate) fn finish(&mut self, f: &mut Formatter<'a>) {
-        if self.how.is_some() {
-            self.end_statement(None, f);
-        }
+        self.end_statement(None, f);
     }
 
     #[cold]
     fn end_statement(&mut self, next: Option<Stmt<'a>>, f: &mut Formatter<'a>) {
         let is_next_sortable = next.is_some_and(|next| Self::is_sortable(next, f));
         self.is_next_sortable = Some(is_next_sortable);
-        let Some(slot) = self.slot else {
+        let Some(runs) = &mut self.runs else {
             return;
         };
-        self.lines.push(Line::Import {
-            range: self.line_until(f.elements().len()),
-            index: (self.imports.len() as u32).saturating_sub(1),
+        let Some(Capture { slot, line_start }) = runs.capture else {
+            return;
+        };
+        runs.lines.push(Line::Import {
+            range: line_between(line_start, f.elements().len()),
+            index: (runs.imports.len() as u32).saturating_sub(1),
         });
         if is_next_sortable {
             return;
         }
-        self.slot = None;
+        runs.capture = None;
         let run = f.end_capture(slot);
-        if let (true, Some(options)) = (
-            self.imports.len() >= 2,
-            self.how.as_deref().and_then(SortImports::as_oxfmt),
-        ) {
+        if let (true, Some(options)) = (runs.imports.len() >= 2, self.how.as_oxfmt()) {
             let mut out = f.take_vec();
-            transform(&self.lines, &self.imports, options, &mut out);
+            transform(&runs.lines, &runs.imports, options, &mut out);
             out.iter().for_each(|element| f.write_element(*element));
             f.recycle_vec(out);
         } else {
             f.write_element(FormatElement::Interned(run));
         }
-        self.lines.clear();
-        self.imports.clear();
+        runs.lines.clear();
+        runs.imports.clear();
     }
 
-    fn line_until(&self, end: usize) -> Interned {
-        Interned {
-            start: self.line_start as u32,
-            len: end.saturating_sub(self.line_start) as u32,
-        }
-    }
-
+    /// Call this before printing `statement` and the comments before it.
     #[cold]
-    fn start_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
+    pub(crate) fn before_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
         let is_sortable = self
             .is_next_sortable
             .take()
@@ -556,23 +647,35 @@ impl<'a> ImportRun<'a> {
         let StmtKind::Import(import) = statement.kind() else {
             return;
         };
+        let is_first_of_file = self.runs.is_none() && matches!(statement.parent(), Node::File(_));
+        let runs = self.runs.get_or_insert_default();
         if !is_sortable {
             return;
         }
-        match self.slot {
-            None => self.slot = Some(f.start_capture()),
-            Some(_) if f.elements().last() == Some(&FormatElement::Line(LineMode::Empty)) => {
-                self.lines.push(Line::Empty)
-            }
-            Some(_) => {}
-        }
-        self.imports.push(Written::new(statement, import, f));
-        self.line_start = f.elements().len();
-
-        // One line at a time. What is left for the statement to write is its own line.
+        // In `// @ts-nocheck⏎import b from "b";⏎import a from "a";` oxfmt moves the comment along with `b`, and
+        // TypeScript no longer reads it there. Here it stays at the top, along with every comment above it. They're
+        // printed before the run starts.
         let mut comments = f.comments().of_node(statement.as_ast_nodes()).leading;
+        if is_first_of_file {
+            let (about_the_file, others) = comments.split_at(count_about_the_file(comments, f));
+            write!(f, FormatLeadingComments::Comments(about_the_file));
+            comments = others;
+        }
+        let slot = match runs.capture {
+            None => f.start_capture(),
+            Some(Capture { slot, .. }) => {
+                if f.elements().last() == Some(&FormatElement::Line(LineMode::Empty)) {
+                    runs.lines.push(Line::Empty);
+                }
+                slot
+            }
+        };
+        runs.imports.push(PrintedImport::new(statement, import, f));
+        let mut line_start = f.elements().len();
+
+        // One line at a time. What's left for the statement to print is its own line.
         while let Some(first) = comments.first() {
-            // Comments without anything between them belong together.
+            // Comments with nothing between them belong together.
             let mut end = first.span().end;
             let count = 1 + comments
                 .slice(1, usize::MAX)
@@ -584,7 +687,7 @@ impl<'a> ImportRun<'a> {
             let (now, later) = comments.split_at(count);
             comments = later;
             write!(f, FormatLeadingComments::Comments(now));
-            // oxc does not see the line break after a block comment that the file starts with.
+            // oxc doesn't see the line break after a block comment at the start of the file.
             let starts_file = |it: Comment<'_>| {
                 it.is_block()
                     && f.file().text()[..it.span().start as usize]
@@ -599,13 +702,14 @@ impl<'a> ImportRun<'a> {
             if let Some(&FormatElement::Line(mode @ (LineMode::Hard | LineMode::Empty))) =
                 f.elements().last()
             {
-                self.lines
-                    .push(Line::Comment(self.line_until(f.elements().len() - 1)));
+                let line = line_between(line_start, f.elements().len() - 1);
+                runs.lines.push(Line::Comment(line));
                 if mode == LineMode::Empty {
-                    self.lines.push(Line::Empty);
+                    runs.lines.push(Line::Empty);
                 }
-                self.line_start = f.elements().len();
+                line_start = f.elements().len();
             }
         }
+        runs.capture = Some(Capture { slot, line_start });
     }
 }

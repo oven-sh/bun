@@ -1,19 +1,23 @@
 //! Type relations: whether a value of one type can be used where another type is expected.
 //!
-//! Follows `internal/checker/relater.go` of TypeScript 7.0.2 function by function. The names in
+//! Follows `internal/checker/relater.go` of TypeScript 7.1 function by function. The names in
 //! `backticks` at the head of a function are the names used there. `REPORT` is `reportErrors`. Code
 //! that only serves error elaboration is in `explain_relation.rs`.
 
+use super::commit::{NotShared, VarianceClaim};
 use super::explain_relation::{
     Chain, ErrorState, chain_depth, is_same_chain, visibility_to_string,
 };
 use super::infer::{Inference, PRIORITY_ALWAYS_STRICT, PRIORITY_NO_CONSTRAINTS};
-use super::related::Place;
+use super::links::MappedPart;
+use super::related::FileSpan;
 use super::shape::{IgnoreReturnTypes, IgnoreThisTypes, PartialMatch};
+use super::shortcuts::task_fact;
 use super::*;
-use crate::util::SharedSort;
-use crate::util::{FxHashSet, FxHasher};
+use crate::check::services::SignatureKind;
+use crate::util::{FxHashSet, FxHasher, Window, Windowed};
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::hash::Hasher;
 use std::ops::{BitAnd, BitAndAssign};
 
@@ -30,17 +34,19 @@ pub(super) enum Relation {
 
 impl Relation {
     /// `relation == assignableRelation || relation == comparableRelation`
+    #[inline]
     pub(super) fn is_lenient(self) -> bool {
         matches!(self, Relation::Assignable | Relation::Comparable)
     }
 
+    #[inline]
     pub(super) fn is_subtype(self) -> bool {
         matches!(self, Relation::Subtype | Relation::StrictSubtype)
     }
 }
 
-/// `Maybe`: true assuming that a comparison in progress succeeds. `Unknown`: during a variance
-/// computation.
+/// `MAYBE` means true, assuming that a comparison in progress succeeds. `UNKNOWN` only occurs
+/// during a variance computation.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct Ternary(u8);
 
@@ -89,6 +95,8 @@ pub(super) const STATE_REGULAR: u8 = 4;
 pub(super) const REC_SOURCE: u8 = 1;
 pub(super) const REC_TARGET: u8 = 2;
 pub(super) const REC_BOTH: u8 = 3;
+/// In `Relater::expanding`, a side expands from one declared alias to the next only. See `is_among_declared_aliases`.
+const REC_AMONG_ALIASES: u8 = 2;
 
 // RelationComparisonResult
 pub(super) const SUCCEEDED: u8 = 1;
@@ -96,8 +104,15 @@ pub(super) const FAILED: u8 = 2;
 const REPORTS_UNMEASURABLE: u8 = 8;
 const REPORTS_UNRELIABLE: u8 = 16;
 pub(super) const COMPLEXITY_OVERFLOW: u8 = 32;
-pub(super) const STACK_DEPTH_OVERFLOW: u8 = 64;
-const OVERFLOW: u8 = COMPLEXITY_OVERFLOW | STACK_DEPTH_OVERFLOW;
+
+/// A comparison shares its first entries right away (`Task::may_write_immediately`). Once it has stored this many, the
+/// rest wait for the commit. If the comparison then exceeds its budget (2859), the task is discarded, and they are
+/// discarded with it. The task that rechecks the file has to exceed the budget too, and an entry that it finds doesn't
+/// count toward it.
+const ENTRIES_SHARED_RIGHT_AWAY: i32 = 1024;
+
+/// How many pairs of types `Checker::follow_comparison` enters for one comparison.
+const MOST_COMPARISONS_FOLLOWED: usize = 64;
 
 // VarianceFlags
 pub(super) const INVARIANT: u8 = 0;
@@ -120,21 +135,39 @@ pub(super) const CALLBACK: u8 = BIVARIANT_CALLBACK | STRICT_CALLBACK;
 /// `incompatibleErrorReporter` is `reportIncompatibleConstructSignatureReturn`. Set with `reportErrors` only.
 const CONSTRUCT_SIGNATURE: u8 = 32;
 
-/// `getRelationKey`: the source, the target, and flags. The flags hold the relation in the low four bits and the intersection
-/// state above it.
+/// `getRelationKey`: the source, the target, and flags. The low four bits of the flags are the
+/// relation, and the bits above are the intersection state.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Key(TypeId, TypeId, u8);
 
 /// Flag of a `Key` for two generic type references. The two ids of such a key are the halves of a
-/// hash. `LOCAL` in the first half: the hash includes a task-local id.
+/// hash. `LOCAL` in the first half means the hash includes a task-local id.
 const GENERIC_KEY: u8 = 0x80;
+/// In place of the relation in a `Key`: the entry is the answer to a question of `aot::Queries` whether the first type is assignable to the second.
+const QUESTION_KEY: u8 = 3;
+
+#[derive(Copy, Clone)]
+pub(super) struct Question {
+    entries: i32,
+    literal: Option<(FileId, u32, u32)>,
+}
 
 impl Key {
-    /// After the merge at the barrier the same two references hash differently, so the entry is
-    /// useless to other tasks.
+    /// True if the hash includes a task-local id. Another task hashes the same two references differently, so the entry
+    /// is useless to it.
     #[inline]
     fn is_hash_of_own_ids(self) -> bool {
         self.2 & GENERIC_KEY != 0 && self.0.is_local()
+    }
+}
+
+impl Windowed for Key {
+    #[inline]
+    fn window(&self) -> Window {
+        match self.2 & GENERIC_KEY {
+            0 => Window::of_type(self.0.0.max(self.1.0)),
+            _ => Window::of_hash(self),
+        }
     }
 }
 
@@ -145,8 +178,9 @@ impl MaybeLocal for Key {
     }
 }
 
-/// Not the tuple's implementation: the halves of a hash are not ids.
+/// This can't use the tuple's implementation, because the halves of a hash aren't ids.
 impl Follow for Key {
+    #[inline]
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         let Key(source, target, flags) = *self;
         if flags & GENERIC_KEY == 0 {
@@ -158,13 +192,7 @@ impl Follow for Key {
         visitor.plain(&flags);
     }
 
-    fn follow(&mut self, link: &Link) {
-        if self.2 & GENERIC_KEY == 0 {
-            self.0.follow(link);
-            self.1.follow(link);
-        }
-    }
-
+    #[inline]
     fn is_bound(&self, own: &OwnStore) -> bool {
         if self.2 & GENERIC_KEY == 0 {
             (self.0, self.1).is_bound(own)
@@ -180,14 +208,14 @@ struct GenericKeyBuilder {
     /// The type parameters written by index so far. The source and the target share the list.
     type_params: [TypeId; 8],
     type_param_count: usize,
-    /// A constrained type parameter was written by id.
+    /// True if a constrained type parameter was written by id.
     constrained: bool,
-    /// An id with `LOCAL` was written.
+    /// True if an id with `LOCAL` was written.
     has_own_id: bool,
 }
 
 impl GenericKeyBuilder {
-    /// The index of `param` in `type_params`, appended if it is new. `None` if the list is full.
+    /// Returns the index of `param` in `type_params`, appending it if it's new. Returns `None` if the list is full.
     fn type_param_index(&mut self, param: TypeId) -> Option<usize> {
         if let Some(index) = self.type_params[..self.type_param_count]
             .iter()
@@ -217,51 +245,72 @@ pub(super) struct Relater {
     top_source: TypeId,
     top_target: TypeId,
     /// The comparisons in progress and those that succeeded assuming the ones in progress succeed.
-    pub(super) maybe_keys: Vec<Key>,
-    /// `maybeKeysSet`: the keys in `maybe_keys`.
-    pub(super) maybe_keys_set: FxHashSet<Key>,
-    pub(super) source_stack: Vec<TypeId>,
-    pub(super) target_stack: Vec<TypeId>,
-    /// See `is_last_deeply_nested`.
-    source_identities: Vec<(TypeId, RecursionId)>,
-    target_identities: Vec<(TypeId, RecursionId)>,
+    maybe_keys: Vec<Key>,
+    /// `maybeKeysSet`: the keys in `maybe_keys`, from the point where there are many of them until
+    /// there are none. Otherwise it's empty, because most comparisons are only a few levels deep,
+    /// and searching the list is cheaper than adding a key here and removing it.
+    maybe_keys_set: FxHashSet<Key>,
+    /// Each type with its push number. See `is_at_least_as_new`.
+    pub(super) source_stack: Vec<(TypeId, u32)>,
+    pub(super) target_stack: Vec<(TypeId, u32)>,
+    /// What the comparisons in progress compare without pushing it on its stack, as members of unions, each with the
+    /// number that it would have there.
+    not_pushed: Vec<(TypeId, u32)>,
+    /// An `OnStack` for each entry in a prefix of each stack, filled in by `is_last_deeply_nested`.
+    source_identities: Vec<OnStack>,
+    target_identities: Vec<OnStack>,
     pub(super) expanding: u8,
+    /// `Checker::scopes_begun` when it was taken.
+    first_scope: u64,
     pub(super) overflow: bool,
-    /// A cached `COMPLEXITY_OVERFLOW` entry answered one of the comparisons.
+    /// True if a cached `COMPLEXITY_OVERFLOW` entry answered one of the comparisons.
     hit_cached_overflow: bool,
-    /// `len(r.sourceStack)` or `len(r.targetStack)` reached 100, which is why `overflow` is set.
-    is_too_deep: bool,
-    /// `related` has already applied its own rules to `top_source` and `top_target`: no simple rule
-    /// relates them, and they are not an object type and a primitive. Consumed by the first
-    /// comparison.
+    /// True if `related` has already applied its own rules to `top_source` and `top_target`: no simple rule
+    /// relates them, and they aren't an object type and a primitive. Consumed by the first comparison.
     is_from_related: bool,
     /// The key with which `related` missed the cache for `top_source` and `top_target`, with its
     /// `constrained`. Consumed by the first comparison that needs a key.
     top_key: Option<(Key, bool)>,
     pub(super) relation_count: i32,
+    /// The check answers a question of `aot::Queries` and `relation_count` began at what such a question may cost.
+    is_for_query: bool,
+    /// `relation_count` once the comparison has stored `ENTRIES_SHARED_RIGHT_AWAY` entries.
+    waits_for_commit_below: i32,
     /// `Checker::cycles` at the start of the check. Once it has changed, no result is cacheable.
     cycles: u64,
-    /// Failures are recorded in `failed` instead of the relation cache: in the non-reporting run
-    /// that precedes a reporting run where tsgo has no such run
-    /// (`check_type_related_to_ex`), which must leave the cache as tsgo's run would find it.
-    pub(super) caches_failures: bool,
+    /// True if failures are recorded in `failed` instead of the relation cache. That's the case in
+    /// the non-reporting run that precedes a reporting run where tsgo has no such run
+    /// (`check_type_related_to_ex`). It must leave the cache as tsgo's run would find it. If it succeeds, no run
+    /// follows, and `failures_to_store` go into the cache, where tsgo's only run has put them.
+    pub(super) stores_failures_locally: bool,
     failed: FxHashSet<Key>,
-    /// `compareTypes` of `compareSignaturesRelated` is `compareTypesAssignable`: each two types are
-    /// a check of their own, and nothing else of this relater is used.
+    /// Each with its entry, and whether it replaces the entry that is there.
+    failures_to_store: Vec<(Key, u8, Stored, bool)>,
+    /// The comparisons in `maybe_keys` for which another comparison has stored an entry in
+    /// `Checker::relations_of_this_task` while this one waited for a return type. See
+    /// `Checker::take_over_any_return_comparisons`.
+    replaces: Vec<Key>,
+    /// True if `compareTypes` of `compareSignaturesRelated` is `compareTypesAssignable`. Each pair
+    /// of types is then a separate check, and nothing else in this relater is used.
     compares_types_assignable: bool,
     /// `errorNode`. An end of `0` means the end of the token at the start. This field and the
     /// following ones are read only under `reportErrors`.
-    pub(super) error_node: Place,
+    pub(super) error_node: FileSpan,
     /// `headMessage` of the first comparison, which consumes it.
     pub(super) head_message: Option<u32>,
     /// `errorChain`
     pub(super) error_chain: Chain,
     /// `relatedInfo`
     pub(super) related_info: Vec<Reported>,
+    /// Set for one call of `properties_related_to_ex`: members that the source lacks and that the brought declarations
+    /// alone have added to the target are reported last, so that what the program has done wrong by itself is found.
+    reports_brought_members_last: bool,
+    /// What that call answers: it has passed over such members.
+    lacks_brought_members: bool,
 }
 
 impl Relater {
-    pub(super) fn new(relation: Relation, cycles: u64) -> Relater {
+    pub(super) fn new(relation: Relation, cycles: u64, first_scope: u64) -> Relater {
         Relater {
             relation,
             top_source: TypeId::NEVER,
@@ -270,28 +319,90 @@ impl Relater {
             maybe_keys_set: FxHashSet::default(),
             source_stack: Vec::new(),
             target_stack: Vec::new(),
+            not_pushed: Vec::new(),
             source_identities: Vec::new(),
             target_identities: Vec::new(),
             expanding: 0,
+            first_scope,
             overflow: false,
             hit_cached_overflow: false,
-            is_too_deep: false,
             is_from_related: false,
             top_key: None,
             relation_count: 2_000_000,
+            is_for_query: false,
+            waits_for_commit_below: 2_000_000 - ENTRIES_SHARED_RIGHT_AWAY,
             cycles,
-            caches_failures: false,
+            stores_failures_locally: false,
             failed: FxHashSet::default(),
+            failures_to_store: Vec::new(),
+            replaces: Vec::new(),
             compares_types_assignable: false,
             error_node: (FileId(0), 0, 0),
             head_message: None,
             error_chain: None,
             related_info: Vec::new(),
+            reports_brought_members_last: false,
+            lacks_brought_members: false,
+        }
+    }
+
+    /// `r.relationCount = count`, at the start of a comparison.
+    #[inline]
+    pub(super) fn set_relation_count(&mut self, count: i32) {
+        self.relation_count = count;
+        self.waits_for_commit_below = count - ENTRIES_SHARED_RIGHT_AWAY;
+    }
+
+    #[inline]
+    fn has_maybe_key(&self, key: Key) -> bool {
+        if self.maybe_keys_set.is_empty() {
+            return self.maybe_keys.contains(&key);
+        }
+
+        cold_path();
+        self.maybe_keys_set.contains(&key)
+    }
+
+    #[inline]
+    fn push_maybe_key(&mut self, key: Key) {
+        self.maybe_keys.push(key);
+        if !self.maybe_keys_set.is_empty()
+            || self.maybe_keys.len() > shortcuts::MAYBE_KEYS_LINEAR_LIMIT
+        {
+            self.add_to_maybe_keys_set(key);
+        }
+    }
+
+    #[inline(never)]
+    fn add_to_maybe_keys_set(&mut self, key: Key) {
+        if !self.maybe_keys_set.is_empty() {
+            self.maybe_keys_set.insert(key);
+        } else {
+            self.maybe_keys_set.extend(self.maybe_keys.iter().copied());
+        }
+    }
+
+    #[inline]
+    fn pop_maybe_key(&mut self) -> Option<Key> {
+        let key = self.maybe_keys.pop()?;
+        if !self.maybe_keys_set.is_empty() {
+            cold_path();
+            self.maybe_keys_set.remove(&key);
+        }
+        Some(key)
+    }
+
+    #[inline]
+    fn forget_maybe_keys_from(&mut self, start: usize) {
+        while self.maybe_keys.len() > start {
+            if self.pop_maybe_key().is_none() {
+                break;
+            }
         }
     }
 }
 
-/// Where `getPropertyOfType` falls back for properties a type does not have itself: the global
+/// The fallback of `getPropertyOfType` for properties that a type doesn't have itself: the global
 /// types that every function and every object is an instance of.
 pub(super) struct Inherited<'p> {
     globals: [Atom; 3],
@@ -301,6 +412,79 @@ pub(super) struct Inherited<'p> {
     requested: usize,
 }
 
+/// A member of a union that is the type of an object literal, as `create_reduced_union` asks about it.
+struct LiteralMember<'p> {
+    members: Members<'p>,
+    /// The names of the properties that it requires and that `Object` lacks. Whatever has no property of its own under one of
+    /// them lacks the property (`getUnmatchedProperty`), and then `properties_related_to_ex` ends every relation but identity
+    /// at its first question.
+    required: SmallVec<[Atom; 4]>,
+    /// False if every literal of the union has all of them.
+    may_be_lacked: bool,
+}
+
+/// The members of a union that are types of object literals, and which members each of them has to be held against.
+#[derive(Default)]
+pub(super) struct LiteralsOfUnion<'p> {
+    /// By the place of the member in the union. Empty where the literals are few: each is held against every member then,
+    /// which affects speed alone.
+    literals: Vec<Option<LiteralMember<'p>>>,
+    /// The places of the members that every literal is held against, ascending: those that are no literals, and the literals
+    /// that require nothing.
+    held_against_by_all: Vec<usize>,
+    /// By name, the places of the literals that are found under it, ascending. A literal is found under one of the names that
+    /// it requires: the one that the fewest of the literals have.
+    by_required_name: FxHashMap<Atom, Vec<usize>>,
+}
+
+impl LiteralsOfUnion<'_> {
+    const FEW: usize = 8;
+
+    /// True if both members are literals and the first lacks a property that the second requires.
+    pub(super) fn lacks_required_property(&self, source: usize, target: usize) -> bool {
+        let (Some(Some(source)), Some(Some(target))) =
+            (self.literals.get(source), self.literals.get(target))
+        else {
+            return false;
+        };
+        let has = |name: Atom| source.members.resolved.prop(name).is_some();
+        target.may_be_lacked && !target.required.iter().all(|&name| has(name))
+    }
+
+    /// The places of the members that the one at `place` has to be held against: it lacks a property that each other member
+    /// requires. `None`: all of them.
+    pub(super) fn held_against(&self, place: usize) -> Option<PlacesInOrder<'_>> {
+        let literal = self.literals.get(place)?.as_ref()?;
+        let mut lists: SmallVec<[&[usize]; 8]> = SmallVec::new();
+        lists.push(&self.held_against_by_all[..]);
+        let names = literal.members.shape().props.iter().map(|prop| prop.name);
+        lists.extend(names.filter_map(|name| Some(&self.by_required_name.get(&name)?[..])));
+        // Going through all the members costs less than stops at most of them. That affects speed alone.
+        let held: usize = lists.iter().map(|list| list.len()).sum();
+        if 2 * held > self.literals.len() {
+            return None;
+        }
+        Some(PlacesInOrder { lists })
+    }
+}
+
+/// Goes through ascending lists that share no place, in ascending order. Whoever stops early pays for what was taken.
+pub(super) struct PlacesInOrder<'a> {
+    lists: SmallVec<[&'a [usize]; 8]>,
+}
+
+impl Iterator for PlacesInOrder<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let heads = self.lists.iter_mut().filter(|list| !list.is_empty());
+        let first = heads.min_by_key(|list| list[0])?;
+        let (&place, rest) = first.split_first()?;
+        *first = rest;
+        Some(place)
+    }
+}
+
 /// Identity shared by all instantiations of one declaration.
 pub(super) type RecursionId = (u8, u32, u32);
 
@@ -308,25 +492,76 @@ pub(super) type RecursionId = (u8, u32, u32);
 /// equality test.
 const NOT_PLAIN: RecursionId = (u8::MAX, 0, 0);
 
-/// What `Checker::recursive_relation_key` returns.
+/// The facts that `is_last_deeply_nested` caches about a type on a stack.
+#[derive(Copy, Clone)]
+struct OnStack {
+    /// `plain_recursion_identity`
+    identity: RecursionId,
+    /// `identity_bit` of every identity that `has_matching_recursion_identity` can accept for the type, now or later.
+    may_match: u64,
+}
+
+/// Returns one of 64 bits for `identity`.
+#[inline]
+fn identity_bit(identity: RecursionId) -> u64 {
+    let word = u64::from(identity.1) << 32 | u64::from(identity.2) ^ u64::from(identity.0) << 28;
+    1 << (word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
+/// Tells `reset_maybe_stack` what to do with the keys it pops.
+#[derive(Copy, Clone)]
+enum MaybeKeys {
+    /// Don't store an entry for them.
+    Forgotten,
+    /// They succeeded. A key that has an entry already keeps it.
+    Succeeded,
+    /// They succeeded, and the result replaces the entry that a key may already have. A comparison
+    /// that elaborates begins at a key whose entry is a failure, which an overflow may have cut
+    /// off. See also `recursive_type_related_to`.
+    SucceededReplacing,
+}
+
+/// The result of `Checker::recursive_relation_key`.
 struct RecursiveRelationKey {
     key: Key,
     /// See `Checker::relation_key`.
     constrained: bool,
-    /// `related` has looked the key up in the cache, where it is not.
+    /// True if `related` has already looked up the key in the cache and missed.
     missed: bool,
 }
 
-/// What `Checker::undefined_stripped_target_if_needed` returns.
+/// The result of `Checker::undefined_stripped_target_if_needed`.
 struct StrippedTarget<'p> {
-    /// The constituents of the target, if it is a union.
+    /// The target's constituents, if it's a union.
     targets: &'p [TypeId],
-    /// Those among them that are stripped.
+    /// The range of constituents that are stripped.
     skipped: std::ops::Range<usize>,
-    /// How many are left.
+    /// How many remain.
     count: usize,
-    /// Whether the constituents of the source may be a mapping of those that are left.
+    /// True if the source's constituents may be a mapping of the remaining ones.
     corresponds: bool,
+}
+
+/// A union with fewer members is searched for each type on its own. See `Checker::contains_type`.
+const MANY_TARGETS: usize = 512;
+
+/// One pass over the constituents of a large union, beside those of another. Both are in `CompareTypes` order.
+#[derive(Default)]
+struct LiteralWalk<'p> {
+    ahead: &'p [TypeId],
+    only_literals: bool,
+    /// All that is ahead, literals or not, until a type of the other union is not among it.
+    members: &'p [TypeId],
+}
+
+/// How many types `a` and `b` have in common from the start.
+fn common_prefix_len(a: &[TypeId], b: &[TypeId]) -> usize {
+    const BLOCK: usize = 32;
+    let (blocks_of_a, blocks_of_b) = (a.as_chunks::<BLOCK>().0, b.as_chunks::<BLOCK>().0);
+    let equal = blocks_of_a.iter().zip(blocks_of_b);
+    let from = BLOCK * equal.take_while(|(a, b)| a == b).count();
+    let rest = a[from..].iter().zip(&b[from..]);
+    from + rest.take_while(|(a, b)| a == b).count()
 }
 
 // Type kind predicates for callers that already have the `TypeData`.
@@ -415,6 +650,21 @@ fn is_primitive_kind(data: &TypeData) -> bool {
     }
 }
 
+/// True for two string literal types, two number literal types, two bigint literal types, or two boolean
+/// literal types. An enum member doesn't count. If the two are regular and differ, no rule of
+/// `isSimpleTypeRelatedTo` relates them, in either direction and under any relation, because each rule requires
+/// a flag that neither has. Nothing else relates them either, because neither is structured or instantiable.
+#[inline]
+fn are_literals_of_one_kind(source: &TypeData, target: &TypeData) -> bool {
+    matches!(
+        (source, target),
+        (TypeData::StringLit { .. }, TypeData::StringLit { .. })
+            | (TypeData::NumberLit { .. }, TypeData::NumberLit { .. })
+            | (TypeData::BigIntLit { .. }, TypeData::BigIntLit { .. })
+            | (TypeData::BoolLit { .. }, TypeData::BoolLit { .. })
+    )
+}
+
 /// `Checker::is_fresh_literal`
 #[inline]
 pub(super) fn is_fresh_literal_kind(data: &TypeData) -> bool {
@@ -443,6 +693,12 @@ fn is_mapped_kind(data: &TypeData) -> bool {
             ..
         }
     )
+}
+
+/// `Checker::is_mapped_or_reverse_mapped_type`
+#[inline]
+fn is_mapped_or_reverse_mapped_kind(data: &TypeData) -> bool {
+    is_mapped_kind(data) || matches!(data, TypeData::ReverseMapped { .. })
 }
 
 /// `Checker::is_object_literal_type`
@@ -479,6 +735,7 @@ fn is_normalized_kind(data: &TypeData) -> bool {
         | TypeData::Intersection(_)
         | TypeData::IndexedAccess { .. }
         | TypeData::Cond { .. }
+        | TypeData::Keyof(_)
         | TypeData::Substitution { .. } => false,
         // `t.AsTypeReference().node != nil`
         TypeData::Ref { args, .. } => args.as_deferred().is_none(),
@@ -487,6 +744,20 @@ fn is_normalized_kind(data: &TypeData) -> bool {
         }
         _ => !is_fresh_literal_kind(data),
     }
+}
+
+/// See `Checker::derived_sig`. Never 0.
+#[derive(Copy, Clone)]
+pub(super) enum DerivedSig {
+    Erased = 1,
+    Base = 2,
+}
+
+/// One operand of a comparison, as an index into the `stacks` of `is_deeply_nested_type`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelationSide {
+    Source = 0,
+    Target = 1,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -507,7 +778,22 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn are_comparable(&mut self, a: TypeId, b: TypeId) -> bool {
-        self.is_comparable(a, b) || self.is_comparable(b, a)
+        !self.are_different_literals(a, b) && (self.is_comparable(a, b) || self.is_comparable(b, a))
+    }
+
+    /// True if the two types are literals of one kind, or enum members, with different values. Then
+    /// `related` is false for each relation in both directions.
+    #[inline]
+    pub(super) fn are_different_literals(&self, a: TypeId, b: TypeId) -> bool {
+        let (a_data, b_data) = (self.data(a), self.data(b));
+        if let (&TypeData::EnumLit { value: a, .. }, &TypeData::EnumLit { value: b, .. }) =
+            (a_data, b_data)
+        {
+            // A member that is `NaN` is the same type as itself.
+            return a != b && !Self::is_equal_value(a, b);
+        }
+        are_literals_of_one_kind(a_data, b_data)
+            && self.regular_as(a, a_data).0 != self.regular_as(b, b_data).0
     }
 
     pub(super) fn is_identical(&mut self, a: TypeId, b: TypeId) -> bool {
@@ -519,38 +805,32 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline]
     pub(super) fn is_type_param(&self, ty: TypeId) -> bool {
-        matches!(
-            self.data(ty),
-            TypeData::TypeParam(..) | TypeData::ThisParam(_) | TypeData::Marker(_)
-        )
+        self.is_kind(ty, tf::TYPE_PARAMETER)
     }
 
     #[inline]
     pub(super) fn is_intersection(&self, ty: TypeId) -> bool {
-        matches!(self.data(ty), TypeData::Intersection(_))
+        self.is_kind(ty, tf::INTERSECTION)
     }
 
     #[inline]
     pub(super) fn is_union_or_intersection(&self, ty: TypeId) -> bool {
-        matches!(
-            self.data(ty),
-            TypeData::Union(_) | TypeData::Intersection(_)
-        )
+        self.is_kind(ty, tf::UNION_OR_INTERSECTION)
     }
 
     /// `TypeFlagsInstantiable`
     #[inline]
     pub(super) fn is_instantiable(&self, ty: TypeId) -> bool {
-        is_instantiable_kind(self.data(ty))
+        self.is_kind(ty, tf::INSTANTIABLE)
     }
 
-    /// `TypeFlagsPrimitive`, which `boolean` and an enum have though they are unions.
+    /// `TypeFlagsPrimitive`, which `boolean` and an enum have even though they're unions.
     #[inline]
     pub(super) fn has_primitive_flag(&self, ty: TypeId) -> bool {
         self.has_primitive_flag_as(ty, self.data(ty))
     }
 
-    /// `data`: what `ty` is.
+    /// `data` is the `TypeData` of `ty`.
     #[inline]
     fn has_primitive_flag_as(&self, ty: TypeId, data: &TypeData) -> bool {
         match data {
@@ -559,7 +839,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `TypeId::plain`, with the `TypeData` of the result. `data`: the `TypeData` of `ty`.
+    /// `TypeId::plain`, with the `TypeData` of the result. `data` is the `TypeData` of `ty`.
     #[inline]
     fn plain_as(&self, ty: TypeId, data: &'p TypeData<'p>) -> (TypeId, &'p TypeData<'p>) {
         let plain = ty.plain();
@@ -570,20 +850,41 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// A literal type as an annotation would denote it, with the `TypeData` of the result. `data`:
-    /// the `TypeData` of `ty`.
+    /// Returns a literal type as an annotation would denote it, with the `TypeData` of the result.
+    /// `data` is the `TypeData` of `ty`.
     #[inline]
     fn regular_as(&self, ty: TypeId, data: &'p TypeData<'p>) -> (TypeId, &'p TypeData<'p>) {
         if is_fresh_literal_kind(data) {
+            cold_path();
             let ty = self.with_freshness(ty, false);
             return (ty, self.data(ty));
         }
         (ty, data)
     }
 
-    /// `normalized`, with the `TypeData` of the result. `data`: the `TypeData` of `ty`.
+    /// `normalized`, with the `TypeData` of the result. `data` is the `TypeData` of `ty`.
     #[inline]
     fn normalized_as(
+        &mut self,
+        ty: TypeId,
+        data: &'p TypeData<'p>,
+        writing: bool,
+    ) -> (TypeId, &'p TypeData<'p>) {
+        if matches!(
+            data,
+            TypeData::Anon { .. }
+                | TypeData::Fns { .. }
+                | TypeData::Synth(_)
+                | TypeData::TypeParam(..)
+                | TypeData::Intrinsic(_)
+        ) {
+            return (ty, data);
+        }
+        self.normalized_as_of_other_kind(ty, data, writing)
+    }
+
+    #[inline(never)]
+    fn normalized_as_of_other_kind(
         &mut self,
         ty: TypeId,
         data: &'p TypeData<'p>,
@@ -599,14 +900,23 @@ impl<'p, 's> Checker<'p, 's> {
         if matches!(data, TypeData::Union(_)) && !self.may_be_reduced(ty) {
             return (ty, data);
         }
-        let normalized = self.normalized(ty, writing);
+        let normalized = match data {
+            TypeData::Union(_) | TypeData::Intersection(_) => {
+                let simpler = self.normalized_union_or_intersection(ty, data, writing);
+                if simpler == ty {
+                    return (ty, data);
+                }
+                self.normalized(simpler, writing)
+            }
+            _ => self.normalized(ty, writing),
+        };
         if normalized == ty {
             return (ty, data);
         }
         (normalized, self.data(normalized))
     }
 
-    /// The enum that a member belongs to. An enum maps to itself.
+    /// Returns the enum that a member belongs to. An enum maps to itself.
     fn enum_of(&self, symbol: Sym) -> Sym {
         if self.files().flags(symbol).contains(SymFlags::ENUM_MEMBER) {
             self.files()
@@ -616,7 +926,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `t.symbol` of a union that has `TypeFlagsEnumLiteral`: the enum it is the declared type of (`getDeclaredTypeOfEnum`).
+    /// `t.symbol` of a union that has `TypeFlagsEnumLiteral`: the enum whose declared type it is
+    /// (`getDeclaredTypeOfEnum`).
     pub(super) fn union_enum_symbol(&self, ty: TypeId) -> Option<Sym> {
         let (alias, _) = self.stored_alias(ty)?;
         self.files()
@@ -625,7 +936,7 @@ impl<'p, 's> Checker<'p, 's> {
             .then_some(*alias)
     }
 
-    /// `data`: what `ty` is.
+    /// `data` is the `TypeData` of `ty`.
     #[inline]
     fn is_definitely_non_nullable_as(&self, ty: TypeId, data: &TypeData) -> bool {
         (self.has_primitive_flag_as(ty, data) && !self.is_nullish(ty))
@@ -639,33 +950,42 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `anyFunctionType`: the type of a context sensitive function under `CheckModeSkipContextSensitive`.
     pub(super) fn any_function_type(&self) -> TypeId {
-        self.synth(Shape {
-            literal: Literalness::Partial,
-            ..Shape::new_in(self.arena)
+        *self.any_function_type.get_or_init(|| {
+            self.synth(Shape {
+                literal: Literalness::SkippedFunction,
+                ..Shape::new_in(self.arena)
+            })
         })
     }
 
-    pub(super) fn is_any_function_type(&self, ty: TypeId) -> bool {
-        matches!(self.data(ty), TypeData::Synth(shape) if Self::is_any_function_shape(shape))
+    fn is_any_function_shape(shape: &StoredShape) -> bool {
+        shape.literal == Literalness::SkippedFunction && Self::has_no_members(shape)
     }
 
-    fn is_any_function_shape(shape: &Shape) -> bool {
-        shape.literal == Literalness::Partial
-            && shape.symbol_declared_at.is_none()
-            && Self::has_no_members(shape)
-    }
-
-    fn has_no_members(shape: &Shape) -> bool {
+    fn has_no_members(shape: &StoredShape) -> bool {
         shape.props.is_empty()
-            && shape.call.is_empty()
-            && shape.construct.is_empty()
-            && shape.index.is_empty()
+            && shape.call().is_empty()
+            && shape.construct().is_empty()
+            && shape.index().is_empty()
+    }
+
+    /// `is_any_function_shape` for the shape that `listed` was built from.
+    fn is_any_function_listed(listed: &Listed) -> bool {
+        listed.literal == Literalness::SkippedFunction && Self::lists_nothing(listed)
+    }
+
+    /// `has_no_members` for the shape that `listed` was built from.
+    fn lists_nothing(listed: &Listed) -> bool {
+        listed.props.is_empty()
+            && listed.call.is_empty()
+            && listed.construct.is_empty()
+            && listed.index.is_empty()
     }
 
     /// `t.symbol != nil` for a synthesized object type. Not exact for the type of a signature, see
     /// `Shape::has_no_instantiable_symbol`.
-    pub(super) fn shape_has_symbol(shape: &Shape) -> bool {
-        !(shape.has_no_instantiable_symbol
+    pub(super) fn shape_has_symbol(shape: &StoredShape) -> bool {
+        !(shape.has_no_instantiable_symbol()
             || matches!(
                 shape.literal,
                 Literalness::EmptyObject
@@ -678,51 +998,87 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isEmptyResolvedType` of the resolved members of `ty`.
     fn is_empty_resolved_type(&mut self, ty: TypeId) -> bool {
-        !self.is_any_function_type(ty)
-            && (self.members(ty)).is_some_and(|m| Self::has_no_members(m.whole_shape()))
+        self.is_empty_resolved_type_as(ty, self.data(ty))
+    }
+
+    #[inline]
+    fn is_empty_resolved_type_as(&mut self, ty: TypeId, data: &TypeData) -> bool {
+        if self.class_members_by_name.is_on
+            && let Some(is_empty) = self.is_empty_unlisted_class(ty)
+        {
+            return is_empty;
+        }
+        !matches!(data, TypeData::Synth(shape) if Self::is_any_function_shape(shape))
+            && (self.members(ty)).is_some_and(|m| Self::lists_nothing(m.whole_shape()))
     }
 
     /// `isEmptyObjectType`
     pub(super) fn is_empty_object_type(&mut self, ty: TypeId) -> bool {
         match self.data(ty) {
-            TypeData::Union(parts) => parts.iter().any(|&p| self.is_empty_object_type(p)),
+            TypeData::Union(parts) => {
+                let is_large = parts.len() >= unions::MANY_MEMBERS;
+                if is_large && let Some(&is_empty) = self.unions_with_empty_member.get(&ty) {
+                    return is_empty;
+                }
+                let is_empty = !self.has_only_unrelated_classes(ty)
+                    && parts.iter().any(|&p| self.is_empty_object_type(p));
+                if is_large && self.inheriting.is_empty() {
+                    self.unions_with_empty_member.insert(ty, is_empty);
+                }
+                is_empty
+            }
             TypeData::Intersection(parts) => parts.iter().all(|&p| self.is_empty_object_type(p)),
             _ if ty == TypeId::OBJECT => true,
             data => {
                 is_object_kind(data)
                     && !(is_mapped_kind(data) && self.is_generic(ty))
-                    && self.is_empty_resolved_type(ty)
+                    && self.is_empty_resolved_type_as(ty, data)
             }
         }
     }
 
-    /// `IsEmptyAnonymousObjectType`. The members of a type that is created without them count only
-    /// once something else has resolved them (`ObjectFlagsMembersResolved`), or is instantiating
-    /// them: until that is done there are none.
+    /// `IsEmptyAnonymousObjectType`. If a type is created without its members, they count only once
+    /// something else has resolved them (`ObjectFlagsMembersResolved`) or is instantiating them.
+    /// Until the instantiation is done there are none.
     pub(super) fn is_empty_anonymous_object_type(&mut self, ty: TypeId) -> bool {
         if matches!(ty, TypeId::EMPTY_OBJECT | TypeId::EMPTY_TYPE_LITERAL) {
+            cold_path();
             return true;
         }
-        // `newAnonymousType` takes the members: `checkObjectLiteral`, `getSpreadType`,
-        // `getRestType` and `getWidenedTypeOfObjectLiteral` call it. `instantiateAnonymousType`
-        // does not.
+        // `newAnonymousType` takes the members as an argument. `checkObjectLiteral`, `getSpreadType`,
+        // `getRestType` and `getWidenedTypeOfObjectLiteral` call it. `instantiateAnonymousType` doesn't.
         let mapper = match self.data(ty) {
             // `getTypeWithSyntheticDefaultImportType` gives its result the symbol of a type literal
             // without members.
-            TypeData::Synth(shape) if shape.literal == Literalness::SyntheticDefault => {
+            TypeData::Synth(shape)
+                if matches!(
+                    shape.literal,
+                    Literalness::SyntheticDefault | Literalness::SyntheticDefaultLiteral
+                ) =>
+            {
                 return true;
             }
             TypeData::Synth(shape) => Some(shape.mapper),
             TypeData::Anon {
                 origin: Origin::ObjectLiteral(..) | Origin::WidenedLiteral(..),
                 mapper,
-            } => Some(*mapper),
+            } => {
+                cold_path();
+                Some(*mapper)
+            }
             // `ObjectFlagsMapped`, without `ObjectFlagsAnonymous`.
             TypeData::Anon {
                 origin: Origin::Mapped(..),
                 ..
             } => return false,
-            // A type literal that has an `Origin` has members in its symbol.
+            // `len(getMembersOfSymbol(t.symbol)) == 0`: the body of a generic alias.
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                ..
+            } if matches!(self.hir(file)[node].kind, TypeNodeKind::Object(members) if members.is_empty()) =>
+            {
+                return true;
+            }
             TypeData::Anon { .. } | TypeData::ReverseMapped { .. } => None,
             _ => return false,
         };
@@ -730,7 +1086,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.is_empty_resolved_type(ty);
         }
         match self.resolved_members(ty) {
-            Some(members) => Self::has_no_members(members.whole_shape()),
+            Some(members) => Self::lists_nothing(members.whole_shape()),
             None => self.has_no_members_in_place(ty),
         }
     }
@@ -750,17 +1106,22 @@ impl<'p, 's> Checker<'p, 's> {
         if !(has_undefined && has_null) {
             return false;
         }
-        // `ObjectFlagsIsUnknownLikeUnionComputed`: the first answer stays, whatever is resolved
-        // later.
-        if let Some(&known) = self.unknown_like_unions.get(&ty) {
-            return known;
+        // `ObjectFlagsIsUnknownLikeUnionComputed`: the first answer sticks, no matter what's resolved later.
+        let known = self.task_facts.get(ty);
+        if known & task_fact::UNKNOWN_LIKE_UNION_COMPUTED != 0 {
+            return known & task_fact::IS_UNKNOWN_LIKE_UNION != 0;
         }
         let before = self.non_cacheable_mark();
         let is_unknown_like = parts
             .iter()
             .any(|&p| self.is_empty_anonymous_object_type(p));
         if before == self.non_cacheable_mark() {
-            self.unknown_like_unions.insert(ty, is_unknown_like);
+            let all = task_fact::UNKNOWN_LIKE_UNION_COMPUTED | task_fact::IS_UNKNOWN_LIKE_UNION;
+            let facts = match is_unknown_like {
+                true => all,
+                false => task_fact::UNKNOWN_LIKE_UNION_COMPUTED,
+            };
+            self.task_facts.replace(ty, all, facts);
         }
         is_unknown_like
     }
@@ -769,37 +1130,15 @@ impl<'p, 's> Checker<'p, 's> {
         self.members(ty).is_some_and(|m| m.has_signatures())
     }
 
-    /// `getNonMissingTypeOfSymbol`: the type of a property as used in comparisons. It includes
-    /// `undefined` when the property is optional, unless exactOptionalPropertyTypes distinguishes
-    /// the two.
+    /// `getNonMissingTypeOfSymbol`: the type of a property as used in comparisons.
     pub(super) fn type_of_prop_as_read(&mut self, prop: &Prop, mapper: MapperId) -> TypeId {
         let ty = self.type_of_prop(prop, mapper);
-        if !prop.flags.contains(PropFlags::OPTIONAL) {
-            ty
-        } else if self.p.files.options.exact_optional_property_types {
-            self.remove_missing_type(ty, true)
-        } else if prop.flags.contains(PropFlags::WITHOUT_OPTIONALITY) {
-            ty
-        } else {
-            self.cached_optional_property(ty)
-        }
+        self.remove_missing_type(ty, prop.flags.contains(PropFlags::OPTIONAL))
     }
 
-    /// `getTypeOfSymbol` of a property: with the missing type, the placeholder for an omitted
-    /// property.
-    pub(super) fn type_of_prop_with_missing(&mut self, prop: &Prop, mapper: MapperId) -> TypeId {
-        let ty = self.type_of_prop(prop, mapper);
-        let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
-        if prop.flags & optionality == PropFlags::OPTIONAL {
-            self.optional_property(ty)
-        } else {
-            ty
-        }
-    }
-
-    /// `property_in_type`, for looking up several names in sequence. `inherited`: `inherited_of`
-    /// the shape of `members`. `ty`: the type that has `members`.
-    #[inline]
+    /// `property_in_type`, for looking up several names in sequence. `inherited` is `inherited_of`
+    /// the shape of `members`. `ty` is the type that has `members`.
+    #[inline(always)]
     pub(super) fn property_among(
         &mut self,
         ty: TypeId,
@@ -810,14 +1149,110 @@ impl<'p, 's> Checker<'p, 's> {
         match members.resolved.prop(name) {
             Some(_) if self.is_type_only_member(ty, name) => None,
             Some(prop) => Some((prop, members.mapper)),
+            None if self.is_outside_inherited_names(name) => None,
             None => self.augmented_property(ty, inherited, name),
         }
     }
 
-    pub(super) fn inherited_of(&self, shape: &Shape) -> Inherited<'p> {
+    /// `getPropertyOfType(source, name)` in `propertiesRelatedTo`. `source_lookup` is the union to look
+    /// the name up in, or else the type and members to pass to `property_among`.
+    #[inline]
+    fn property_of_source(
+        &mut self,
+        source_lookup: (Option<TypeId>, TypeId, Members<'p>),
+        inherited: &mut Inherited<'p>,
+        name: Atom,
+    ) -> Option<(&'p Prop<'p>, MapperId)> {
+        match source_lookup {
+            (Some(union), ..) => self.get_property_of_type(union, name),
+            (None, ty, members) => self.property_among(ty, &members, inherited, name),
+        }
+    }
+
+    /// True if `propertiesRelatedTo` looks the target's property `tp` up in the source (`getPropertyOfType`):
+    /// `getUnmatchedProperty` does for a property that the source must have, and the loop over the target's properties
+    /// does for one that it compares.
+    fn looks_up_property_of_source(
+        &self,
+        tp: &Prop,
+        require_optional_properties: bool,
+        excluded: &[Atom],
+        optionals_only: bool,
+        target_is_class: bool,
+    ) -> bool {
+        let is_optional = tp.flags.contains(PropFlags::OPTIONAL);
+        let partial = PropFlags::READ_PARTIAL | PropFlags::WRITE_PARTIAL;
+        let must_be_matched = (require_optional_properties
+            || !is_optional && !tp.flags.intersects(partial))
+            && !self.is_static_private_name(tp);
+        let is_compared = !(excluded.contains(&tp.name)
+            || optionals_only && !is_optional
+            || target_is_class && tp.name == known::prototype);
+        must_be_matched || is_compared
+    }
+
+    /// `None` if `ty` isn't the type of an object literal.
+    fn literal_member(&mut self, ty: TypeId) -> Option<LiteralMember<'p>> {
+        if !is_object_literal_kind(self.data(ty)) {
+            return None;
+        }
+        let members = self.members(ty)?;
+        // `anyFunctionType` has the properties of `Function` too.
+        let mut inherited = self.inherited_of(members.shape());
+        if inherited.count != 1 {
+            return None;
+        }
+        let mut required = SmallVec::new();
+        for tp in &members.shape().props {
+            if !tp.flags.contains(PropFlags::OPTIONAL)
+                && !self.is_static_private_name(tp)
+                && self.inherited_property(&mut inherited, tp.name).is_none()
+            {
+                required.push(tp.name);
+            }
+        }
+        Some(LiteralMember {
+            members,
+            required,
+            may_be_lacked: true,
+        })
+    }
+
+    pub(super) fn literals_of_union(&mut self, members: &[TypeId]) -> LiteralsOfUnion<'p> {
+        let mut found = LiteralsOfUnion::default();
+        let is_literal = |&&m: &&TypeId| is_object_literal_kind(self.data(m));
+        if members.len() <= LiteralsOfUnion::FEW
+            || members.iter().filter(is_literal).count() <= LiteralsOfUnion::FEW
+        {
+            return found;
+        }
+        found.literals = members.iter().map(|&m| self.literal_member(m)).collect();
+        let mut owners: FxHashMap<Atom, u32> = FxHashMap::default();
+        for literal in found.literals.iter().flatten() {
+            for prop in &literal.members.shape().props {
+                *owners.entry(prop.name).or_default() += 1;
+            }
+        }
+        let many = found.literals.iter().flatten().count() as u32;
+        for literal in found.literals.iter_mut().flatten() {
+            literal.may_be_lacked = literal.required.iter().any(|name| owners[name] < many);
+        }
+        for (place, literal) in found.literals.iter().enumerate() {
+            let required = literal
+                .iter()
+                .flat_map(|literal| literal.required.iter().copied());
+            match required.min_by_key(|name| owners[name]) {
+                Some(name) => found.by_required_name.entry(name).or_default().push(place),
+                None => found.held_against_by_all.push(place),
+            }
+        }
+        found
+    }
+
+    pub(super) fn inherited_of(&self, shape: &Listed) -> Inherited<'p> {
         let mut globals = [known::Object; 3];
         let mut count = 0;
-        if Self::is_any_function_shape(shape) {
+        if Self::is_any_function_listed(shape) {
             // `anyFunctionType` has the properties of `Function`.
             globals[0] = known::Function;
             count = 1;
@@ -842,7 +1277,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getPropertyOfType`: includes the properties that every function and every object has.
-    /// `members`: of `ty`.
+    /// `members` are those of `ty`.
     pub(super) fn property_in_type(
         &mut self,
         ty: TypeId,
@@ -852,6 +1287,7 @@ impl<'p, 's> Checker<'p, 's> {
         match members.resolved.prop(name) {
             Some(_) if self.is_type_only_member(ty, name) => None,
             Some(prop) => Some((prop, members.mapper)),
+            None if self.is_outside_inherited_names(name) => None,
             None => {
                 let mut inherited = self.inherited_of(members.shape());
                 self.augmented_property(ty, &mut inherited, name)
@@ -859,7 +1295,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getPropertyOfType(ty, name)` where `ty` does not have `name` itself. `inherited`:
+    /// `getPropertyOfType(ty, name)` where `ty` doesn't have `name` itself. `inherited` is
     /// `inherited_of` the shape of `ty`.
     fn augmented_property(
         &mut self,
@@ -872,16 +1308,21 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(found);
         };
         // `createUnionOrIntersectionProperty`: each constituent has the properties of its own
-        // function type and of `Object`. The property is the one that an intersection of the
-        // global types in which they find `name` has.
+        // function type and of `Object`. The result is the property of the intersection of the
+        // global types in which the constituents find `name`.
         let mut globals: SmallVec<[TypeId; 4]> = SmallVec::new();
         for &part in parts.iter() {
-            let part = self.reduced_apparent_type_as_object(part);
-            let Some(members) = self.members(part) else {
-                continue;
+            let part = self.reduced_apparent_type(part);
+            // A union has properties and no signature.
+            let part_inherited = if self.is_union(part) {
+                self.inherited_of(&Shape::new_in(self.arena).into())
+            } else {
+                let Some(members) = self.members(part) else {
+                    continue;
+                };
+                self.inherited_of(members.shape())
             };
-            let of_part = self.inherited_of(members.shape());
-            for &global in &of_part.globals[..of_part.count] {
+            for &global in &part_inherited.globals[..part_inherited.count] {
                 let global = self.plain_global_ref(global);
                 let has_name = |it: Members<'p>| it.resolved.prop(name).is_some();
                 if self.members(global).is_some_and(has_name) {
@@ -914,11 +1355,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `Checker::inherited_names`. Left unchanged if one of the four does not exist, or not yet.
+    /// Fills `Checker::inherited_names` and `Checker::inherited_name_set`. Leaves them unchanged if
+    /// one of the four global types doesn't exist, or doesn't exist yet.
     #[cold]
     fn note_inherited_names(&mut self) {
         let before = self.non_cacheable_mark();
         let mut names = [0; 4];
+        let mut name_set = FxHashSet::default();
+        let mut are_members_stored = true;
         for global in [
             known::Object,
             known::Function,
@@ -929,13 +1373,31 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(members) = self.members(global) else {
                 return;
             };
+            are_members_stored &= self.resolved_members(global).is_some();
             for prop in &members.shape().props {
                 names[prop.name.0 as usize / 64 % 4] |= 1 << (prop.name.0 % 64);
+                name_set.insert(prop.name);
             }
         }
         if self.non_cacheable_mark() == before {
             self.inherited_names = names;
+            self.inherited_name_set = are_members_stored.then_some(name_set);
         }
+    }
+
+    /// True if `inherited_property` never finds `name`, for any type, and doesn't resolve anything on the way.
+    pub(super) fn is_never_inherited(&self, name: Atom) -> bool {
+        let n = name.0 as usize;
+        let name_set = self.inherited_name_set.as_ref();
+        self.inherited_names != [0; 4]
+            && (self.inherited_names[n / 64 % 4] & 1 << (n % 64) == 0
+                || name_set.is_some_and(|names| !names.contains(&name)))
+    }
+
+    #[inline]
+    fn is_outside_inherited_names(&self, name: Atom) -> bool {
+        let n = name.0 as usize;
+        self.inherited_names[n / 64 % 4] & 1 << (n % 64) == 0 && self.inherited_names != [0; 4]
     }
 
     fn inherited_property(
@@ -950,6 +1412,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.inherited_names != [0; 4] && self.inherited_names[n / 64 % 4] & 1 << (n % 64) == 0 {
             return None;
         }
+        cold_path();
         for i in 0..from.count {
             if i == from.requested {
                 let global = self.plain_global_ref(from.globals[i]);
@@ -969,12 +1432,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isTypeRelatedTo`
     pub(super) fn related(&mut self, source: TypeId, target: TypeId, relation: Relation) -> bool {
-        let is_marker_comparison = std::mem::take(&mut self.is_marker_comparison);
         let is_trial = std::mem::take(&mut self.is_trial_comparison);
+        let entries_for_query = self.relation_entries_for_query.take();
         if source == target {
             return true;
         }
-        // A relation check made while a type is being simplified does not go through `enter`.
+        // A relation check made while a type is being simplified doesn't go through `enter`.
         if self.is_stack_low() {
             self.bailed_out();
             return false;
@@ -987,6 +1450,17 @@ impl<'p, 's> Checker<'p, 's> {
         if source == target {
             return true;
         }
+        if are_literals_of_one_kind(sd, td) || Self::are_enum_members_with_other_values(sd, td) {
+            return false;
+        }
+        if relation == Relation::Comparable
+            && entries_for_query.is_none()
+            && let Some(is_related) =
+                self.is_literal_comparable_to_union_of_units((source, sd), (target, td))
+        {
+            return is_related;
+        }
+        let are_objects = is_object_kind(sd) && is_object_kind(td);
         if relation != Relation::Identity {
             if relation == Relation::Comparable
                 && !target.is_never()
@@ -995,16 +1469,22 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return true;
             }
-        } else if (self.flags(source) | self.flags(target))
-            & (tf::UNION_OR_INTERSECTION | tf::INDEXED_ACCESS | tf::CONDITIONAL | tf::SUBSTITUTION)
-            == 0
-        {
-            // Types that may simplify to another form are excluded, so the flags are the same.
-            if self.flags(source) != self.flags(target) {
-                return false;
-            }
-            if self.flags(source) & tf::SINGLETON != 0 {
-                return true;
+        } else if !are_objects {
+            let (source_flags, target_flags) = (self.flags(source), self.flags(target));
+            if (source_flags | target_flags)
+                & (tf::UNION_OR_INTERSECTION
+                    | tf::INDEXED_ACCESS
+                    | tf::CONDITIONAL
+                    | tf::SUBSTITUTION)
+                == 0
+            {
+                // Types that may simplify to another form are excluded, so the flags are the same.
+                if source_flags != target_flags {
+                    return false;
+                }
+                if source_flags & tf::SINGLETON != 0 {
+                    return true;
+                }
             }
         }
         // `isRelatedToEx`: an object type is related to a primitive by a simple rule or not at all.
@@ -1015,16 +1495,17 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let mut missed = None;
-        if is_object_kind(sd) && is_object_kind(td) {
+        if are_objects {
             let key = self.relation_key_as(source, sd, target, td, relation, STATE_NONE);
-            if let Some(entry) = self.p.relations.get(&self.task, &key.0) {
-                // The cache is shared between threads, so another thread measuring the same symbol may have stored this
-                // comparison already. Without its flags the variances would lack `UNMEASURABLE` or `UNRELIABLE`.
-                if is_marker_comparison {
-                    self.reliability |= entry & (REPORTS_UNMEASURABLE | REPORTS_UNRELIABLE);
-                }
+            if entries_for_query.is_none()
+                && let Some(entry) = self.known_relation(&key.0)
+            {
+                // A hit raises what the comparison raised when it ran. So a variance has the same `UNMEASURABLE` and
+                // `UNRELIABLE` whichever measurement, on whichever thread, compared the two types first.
+                self.reliability |= entry & (REPORTS_UNMEASURABLE | REPORTS_UNRELIABLE);
                 // The comparison of these two types was aborted when it ran.
                 if entry & COMPLEXITY_OVERFLOW != 0 {
+                    cold_path();
                     self.relation_too_complex = true;
                 }
                 return entry & SUCCEEDED != 0;
@@ -1032,16 +1513,28 @@ impl<'p, 's> Checker<'p, 's> {
             missed = Some(key);
         }
         if is_structured_or_instantiable_kind(sd) || is_structured_or_instantiable_kind(td) {
-            return self.check_type_related_to(source, target, relation, missed, is_trial);
+            let around = self.is_comparing_for_query;
+            self.is_comparing_for_query |= entries_for_query.is_some();
+            let is_related = self.check_type_related_to(
+                source,
+                target,
+                relation,
+                missed,
+                is_trial,
+                entries_for_query,
+                STATE_NONE,
+            );
+            self.is_comparing_for_query = around;
+            return is_related;
         }
         false
     }
 
-    /// `checkTypeRelatedToEx` without an `errorNode`: an overflow is reported at `c.currentNode`.
-    /// `related` has found no simple rule for the two types. `missed`: the key of its cache miss,
-    /// if it did a lookup.
-    /// `is_trial`: see `Relater::caches_failures`. The caller has the `errorNode`, and
-    /// `relation_too_complex` tells it to report 2859 there.
+    /// `checkTypeRelatedToEx` without an `errorNode`, so an overflow is reported at `c.currentNode`.
+    /// `related` has found no simple rule for the two types. `missed` is the key of its cache miss,
+    /// if it did a lookup. For `is_trial`, see `Relater::stores_failures_locally`. In that case the caller
+    /// has the `errorNode`, and `relation_too_complex` tells it to report 2859 there.
+    /// `entries_for_query`: see `Relater::is_for_query`.
     fn check_type_related_to(
         &mut self,
         source: TypeId,
@@ -1049,13 +1542,20 @@ impl<'p, 's> Checker<'p, 's> {
         relation: Relation,
         missed: Option<(Key, bool)>,
         is_trial: bool,
+        entries_for_query: Option<i32>,
+        state: u8,
     ) -> bool {
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let question = || Key(source, target, QUESTION_KEY | state << 4);
+        if entries_for_query.is_some()
+            && let Some(entry) = self.p.relations.get(&self.task, &question())
+        {
+            self.relation_too_complex |= entry & COMPLEXITY_OVERFLOW != 0;
+            return entry & SUCCEEDED != 0;
+        }
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0 && !is_trial {
-            let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
+            cold_path();
+            let (key, _) = self.relation_key(source, target, relation, state, false);
             if let Some(&(under, is_related)) = self.relations_cut_short.get(&key)
                 && under == outermost
             {
@@ -1067,51 +1567,83 @@ impl<'p, 's> Checker<'p, 's> {
         let mut r = self
             .free_relaters
             .pop()
-            .unwrap_or_else(|| Relater::new(relation, self.cycles));
+            .unwrap_or_else(|| Box::new(Relater::new(relation, self.cycles, self.scopes_begun)));
         r.relation = relation;
         r.top_source = source;
         r.top_target = target;
-        r.relation_count = self.initial_relation_count(relation);
+        let count = self.initial_relation_count(relation);
+        r.set_relation_count(entries_for_query.map_or(count, |entries| count.min(entries)));
+        r.is_for_query = entries_for_query.is_some();
         r.cycles = self.cycles;
         // Under the identity relation `related` uses other rules.
         r.is_from_related = relation != Relation::Identity;
         r.top_key = missed;
-        r.caches_failures = is_trial;
-        let result = self.is_related_to_ex::<false>(&mut r, source, target, REC_BOTH, STATE_NONE);
+        r.stores_failures_locally = is_trial;
+        r.first_scope = self.scopes_begun;
+        let scope = entries_for_query.map(|_| self.begin_scope());
+        let question_around = self.question_in_progress;
+        let relations_of_question_around = match (entries_for_query, question_around) {
+            (Some(_), Some(_)) => {
+                let own = self.spare_relations_of_query.pop().unwrap_or_default();
+                Some(std::mem::replace(&mut self.relations_of_query, own))
+            }
+            _ => None,
+        };
+        if let Some(entries) = entries_for_query {
+            let literal = self.span_of_object_literal(source);
+            self.question_in_progress = Some(Question { entries, literal });
+        }
+        let result = self.is_related_to_ex::<false>(&mut r, source, target, REC_BOTH, state);
+        self.question_in_progress = question_around;
+        let stored = scope.and_then(|scope| self.end_scope(scope).ok());
+        let is_for_query = std::mem::take(&mut r.is_for_query);
         let overflow = r.overflow;
-        // `relationCount <= 0`. Running out of nesting depth or native stack is not a complexity overflow.
-        let is_too_complex = overflow && r.relation_count <= 0 && self.cycles == r.cycles;
+        // `relationCount <= 0`. Running out of native stack isn't a complexity overflow.
+        let has_run_out = r.relation_count <= 0 || is_for_query;
+        let is_too_complex = overflow && has_run_out && self.cycles == r.cycles;
         let hit_cached_overflow = r.hit_cached_overflow;
-        let is_too_deep = overflow && std::mem::take(&mut r.is_too_deep) && !is_trial;
-        r.is_from_related = false;
-        r.top_key = None;
         r.maybe_keys.clear();
-        r.maybe_keys_set.clear();
+        if !r.maybe_keys_set.is_empty() {
+            r.maybe_keys_set.clear();
+        }
         r.source_stack.clear();
         r.target_stack.clear();
+        r.not_pushed.clear();
+        r.source_identities.clear();
+        r.target_identities.clear();
         r.expanding = 0;
         r.overflow = false;
         r.hit_cached_overflow = false;
+        r.replaces.clear();
         if is_trial {
-            r.caches_failures = false;
+            cold_path();
             r.failed.clear();
+            if overflow || is_for_query || !result.holds() {
+                r.failures_to_store.clear();
+            }
+            for (key, entry, stored, replaces) in r.failures_to_store.drain(..) {
+                match replaces {
+                    true => self.set_relation(key, entry, stored),
+                    false => self.insert_relation(key, entry, stored),
+                }
+            }
         }
         self.free_relaters.push(r);
         self.end_comparison(is_outermost);
-        self.relation_too_deep = is_too_deep;
-        if is_too_complex || is_too_deep {
-            let (code, kind) = match is_too_complex {
-                true => (2859, COMPLEXITY_OVERFLOW),
-                false => (2321, STACK_DEPTH_OVERFLOW),
-            };
-            self.set_relation_overflow(source, target, relation, kind);
-            self.relation_too_complex |= is_too_complex;
-            if !is_trial {
+        if is_too_complex {
+            cold_path();
+            if !is_for_query {
+                self.set_relation_overflow(source, target, relation);
+            }
+            self.relation_too_complex = true;
+            if !is_trial && !is_for_query {
                 let types = [Arg::Type(source), Arg::Type(target)];
-                self.error_about_comparison_at_current_node(code, &types);
+                self.error_about_comparison_at_current_node(&types);
             }
         } else if hit_cached_overflow && !overflow && !result.holds() {
-            // `reportRelationError`: the overflow replaces the relation error only if it was recorded for `source` and `target`.
+            cold_path();
+            // `reportRelationError`: the overflow replaces the relation error only if it was
+            // recorded for `source` and `target`.
             let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
             if self
                 .p
@@ -1123,17 +1655,87 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let is_related = !overflow && result.holds();
-        // `checkTypeRelatedToEx` records an overflow "such that we don't attempt the overflowing operation again". Where these limits are hit
-        // depends on the caller, so the record is private to this checker.
+        if is_for_query {
+            self.forget_relations_of_query();
+            if let Some(around) = relations_of_question_around {
+                let own = std::mem::replace(&mut self.relations_of_query, around);
+                self.spare_relations_of_query.push(own);
+            }
+            // Where the native stack runs low, or a cycle is found, depends on more than the two types.
+            if let Some(stored) = stored
+                && self.cuts() == cuts
+                && (!overflow || is_too_complex)
+            {
+                let entry = match is_related {
+                    true => SUCCEEDED,
+                    false if !overflow => FAILED,
+                    false => FAILED | COMPLEXITY_OVERFLOW,
+                };
+                self.insert_relation(question(), entry, stored);
+            }
+        }
+        // `checkTypeRelatedToEx` records an overflow "such that we don't attempt the overflowing operation
+        // again". Where these limits are hit depends on the caller, so the record is private to this checker.
         if self.cuts() != cuts && !is_trial {
-            let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
+            let (key, _) = self.relation_key(source, target, relation, state, false);
             self.relations_cut_short
                 .insert(key, (outermost, is_related));
         }
         is_related
     }
 
-    /// `isSimpleTypeRelatedTo`. `sd`, `td`: the `TypeData` of `s` and `t`.
+    fn span_of_object_literal(&self, ty: TypeId) -> Option<(FileId, u32, u32)> {
+        let (file, literal) = match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::ObjectLiteral(file, literal, ..),
+                ..
+            } => (file, literal),
+            TypeData::Synth(ref shape) => {
+                let (file, _, literal) = shape.symbol_declared_at?;
+                (file, literal)
+            }
+            _ => return None,
+        };
+        let literal = self.hir(file).exprs.get(literal.idx())?;
+        Some((file, literal.pos, literal.end))
+    }
+
+    fn ask_about_nested_literal(
+        &mut self,
+        r: &mut Relater,
+        source: TypeId,
+        target: TypeId,
+        state: u8,
+    ) -> Option<Ternary> {
+        let Question { entries, literal } = self.question_in_progress?;
+        let (file, pos, end) = self.span_of_object_literal(source)?;
+        if let Some(around) = literal
+            && !(file == around.0
+                && around.1 <= pos
+                && end <= around.2
+                && (pos, end) != (around.1, around.2))
+        {
+            return None;
+        }
+        r.relation_count -= 1;
+        let too_complex_around = std::mem::replace(&mut self.relation_too_complex, false);
+        let is_related = self.check_type_related_to(
+            source,
+            target,
+            r.relation,
+            None,
+            false,
+            Some(entries),
+            state,
+        );
+        if std::mem::replace(&mut self.relation_too_complex, too_complex_around) {
+            r.overflow = true;
+            return Some(Ternary::FALSE);
+        }
+        Some(Ternary::of(is_related))
+    }
+
+    /// `isSimpleTypeRelatedTo`. `sd` and `td` are the `TypeData` of `s` and `t`.
     #[inline]
     fn is_simple_type_related_to(
         &mut self,
@@ -1151,7 +1753,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_simple_type_related_to_by_rule(s, t, relation, error_reporter)
     }
 
-    /// The rules of `is_simple_type_related_to`: `isSimpleTypeRelatedTo`, over `s` and `t` as there.
+    /// The rules of `isSimpleTypeRelatedTo`. `s` and `t` mean the same as there.
     fn is_simple_type_related_to_by_rule(
         &mut self,
         source: TypeId,
@@ -1165,12 +1767,18 @@ impl<'p, 's> Checker<'p, 's> {
             || source == TypeId::UNRESOLVED
             || source == TypeId::WILDCARD
         {
+            cold_path();
             return true;
         }
         if t & tf::UNKNOWN != 0 && !(relation == Relation::StrictSubtype && s & tf::ANY != 0) {
+            cold_path();
             return true;
         }
         if t & tf::NEVER != 0 {
+            return false;
+        }
+        // Every rule below is about a primitive or `any` as the source, or about `object` or a union as the target.
+        if s & (tf::PRIMITIVE | tf::ANY) == 0 && t & (tf::NON_PRIMITIVE | tf::UNION) == 0 {
             return false;
         }
         if s & tf::STRING_LIKE != 0 && t & tf::STRING != 0
@@ -1191,6 +1799,7 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         if s & t & tf::ENUM_LIKE != 0
+            && (s & t & (tf::ENUM | tf::UNION) != 0 || is_same_value)
             && let (Some(a), Some(b)) = (
                 self.symbol_of_enum_like(source),
                 self.symbol_of_enum_like(target),
@@ -1207,6 +1816,7 @@ impl<'p, 's> Checker<'p, 's> {
         if s & tf::UNDEFINED != 0 && (is_lax || t & (tf::UNDEFINED | tf::VOID) != 0)
             || s & tf::NULL != 0 && (is_lax || t & tf::NULL != 0)
         {
+            cold_path();
             return true;
         }
         if s & tf::OBJECT != 0
@@ -1231,6 +1841,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `t.AsLiteralType().value`, of a string or a number.
+    #[inline(always)]
     fn literal_value(&self, ty: TypeId) -> Option<EnumValue> {
         match *self.data(ty) {
             TypeData::StringLit { value, .. } => Some(EnumValue::String(value)),
@@ -1249,7 +1860,61 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    #[inline]
+    fn are_enum_members_with_other_values(source: &TypeData, target: &TypeData) -> bool {
+        matches!(
+            (source, target),
+            (TypeData::EnumLit { value: a, .. }, TypeData::EnumLit { value: b, .. })
+                if !Self::is_equal_value(*a, *b)
+        )
+    }
+
+    fn is_literal_comparable_to_union_of_units(
+        &self,
+        (source, sd): (TypeId, &'p TypeData<'p>),
+        (target, td): (TypeId, &'p TypeData<'p>),
+    ) -> Option<bool> {
+        let (union, members, literal, data) = match (sd, td) {
+            (TypeData::Union(members), data) => (source, members, target, data),
+            (data, TypeData::Union(members)) => (target, members, source, data),
+            _ => return None,
+        };
+        let is_enum_member = match data {
+            TypeData::StringLit { .. }
+            | TypeData::NumberLit { .. }
+            | TypeData::BigIntLit { .. }
+            | TypeData::BoolLit { .. } => false,
+            TypeData::EnumLit { .. } => true,
+            _ => return None,
+        };
+        let kinds = self.types().member_flags(union);
+        if kinds & !(tf::LITERAL | tf::ENUM_LITERAL | tf::NULLABLE) != 0
+            || kinds & tf::NULLABLE != 0 && !self.p.files.options.strict_null_checks
+            || !self.has_no_fresh_literal(union)
+            || self.may_be_reduced(union)
+        {
+            return None;
+        }
+        if self.contains_type(members, literal) {
+            return Some(true);
+        }
+        if is_enum_member || kinds & tf::ENUM_LITERAL != 0 {
+            let value = self.literal_value(literal);
+            let has_same_value = |&member: &TypeId| {
+                matches!(
+                    (value, self.literal_value(member)),
+                    (Some(a), Some(b)) if Self::is_equal_value(a, b)
+                )
+            };
+            if members.iter().any(has_same_value) {
+                return None;
+            }
+        }
+        Some(false)
+    }
+
     /// `t.symbol`, of a type with `TypeFlagsEnumLike`.
+    #[inline(always)]
     fn symbol_of_enum_like(&self, ty: TypeId) -> Option<Sym> {
         match *self.data(ty) {
             TypeData::Enum { symbol, .. } | TypeData::EnumLit { member: symbol, .. } => {
@@ -1270,16 +1935,13 @@ impl<'p, 's> Checker<'p, 's> {
         if source == target {
             return true;
         }
-        // A `const enum` is related to itself alone.
+        // A `const enum` is related only to itself.
         if self.files().symbol(source).name != self.files().symbol(target).name
             || !self.files().flags(source).contains(SymFlags::REGULAR_ENUM)
             || !self.files().flags(target).contains(SymFlags::REGULAR_ENUM)
         {
             return false;
         }
-        // `EnumRelationKey`
-        self.get_symbol_id(source);
-        self.get_symbol_id(target);
         if let Some(&is_related) = self.enum_relation.get(&(source, target))
             && (is_related || error_reporter.is_none())
         {
@@ -1289,7 +1951,7 @@ impl<'p, 's> Checker<'p, 's> {
         let theirs = self.exports_in_order(target);
         let is_related = 'members: {
             for (name, member) in self.exports_in_order(source) {
-                // An export of a namespace merged with the enum is not an enum member.
+                // An export of a namespace merged with the enum isn't an enum member.
                 if !self.files().flags(member).contains(SymFlags::ENUM_MEMBER) {
                     continue;
                 }
@@ -1344,13 +2006,14 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn normalized(&mut self, ty: TypeId, writing: bool) -> TypeId {
         let mut t = ty;
         loop {
-            let n = match self.data(t) {
+            let data = self.data(t);
+            let n = match data {
                 // A union only changes if one of its members is an intersection.
                 TypeData::Union(_) if !self.may_be_reduced(t) => return t,
                 TypeData::Union(_) | TypeData::Intersection(_) => {
-                    self.normalized_union_or_intersection(t, writing)
+                    self.normalized_union_or_intersection(t, data, writing)
                 }
-                TypeData::IndexedAccess { .. } | TypeData::Cond { .. } => {
+                TypeData::IndexedAccess { .. } | TypeData::Cond { .. } | TypeData::Keyof(_) => {
                     self.simplified(t, writing)
                 }
                 TypeData::Tuple {
@@ -1370,9 +2033,18 @@ impl<'p, 's> Checker<'p, 's> {
                     self.substitution_intersection(base, constraint)
                 }
                 // `createTypeReference(t.Target(), getTypeArguments(t))`, of a deferred type reference.
-                TypeData::Tuple { .. } => return self.without_alias_of_reference(t),
+                TypeData::Tuple { .. } => {
+                    let n = self.without_alias_of_reference(t);
+                    if n != t {
+                        self.note_reference_of_deferred(t, n);
+                    }
+                    return n;
+                }
                 TypeData::Ref { .. } => match self.without_alias_of_reference(t) {
-                    n if n != t => n,
+                    n if n != t => {
+                        self.note_reference_of_deferred(t, n);
+                        n
+                    }
                     _ => self.single_base_for_non_augmenting_subtype(t).unwrap_or(t),
                 },
                 data if is_fresh_literal_kind(data) => self.with_freshness(t, false),
@@ -1386,18 +2058,32 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNormalizedUnionOrIntersectionType`
-    fn normalized_union_or_intersection(&mut self, t: TypeId, writing: bool) -> TypeId {
+    fn normalized_union_or_intersection(
+        &mut self,
+        t: TypeId,
+        data: &'p TypeData<'p>,
+        writing: bool,
+    ) -> TypeId {
         let reduced = self.reduced(t);
         if reduced != t {
             return reduced;
         }
-        if let TypeData::Intersection(parts) = self.data(t) {
+        if let TypeData::Intersection(parts) = data {
             // `Partial<T>[K] & {}` is `T[K] & {}`.
-            let has_instantiable = parts.iter().any(|&p| self.is_instantiable(p));
-            let has_nullable_or_empty = parts.iter().any(|&p| {
-                p.is_null() || p.is_undefined() || self.is_empty_anonymous_object_type(p)
+            if !self.maybe_type_of_kind(t, tf::INSTANTIABLE) {
+                return t;
+            }
+            // `shouldNormalizeIntersection`
+            let (mut has_instantiable, mut has_nullable_or_empty) = (false, false);
+            let should_normalize = parts.iter().any(|&p| {
+                has_instantiable = has_instantiable || self.is_instantiable(p);
+                has_nullable_or_empty = has_nullable_or_empty
+                    || p.is_null()
+                    || p.is_undefined()
+                    || self.is_empty_anonymous_object_type(p);
+                has_instantiable && has_nullable_or_empty
             });
-            if has_instantiable && has_nullable_or_empty {
+            if should_normalize {
                 let normalized: Vec<TypeId> =
                     parts.iter().map(|&p| self.normalized(p, writing)).collect();
                 if normalized[..] != parts[..] {
@@ -1413,26 +2099,39 @@ impl<'p, 's> Checker<'p, 's> {
         match self.data(t) {
             TypeData::IndexedAccess { .. } => self.simplified_indexed_access(t, writing),
             TypeData::Cond { .. } => self.simplified_conditional(t, writing),
+            TypeData::Keyof(target) => self.simplified_index_type(t, *target),
             _ => t,
         }
     }
 
+    /// `getSimplifiedIndexType` of `t`, which is `keyof target`.
+    fn simplified_index_type(&mut self, t: TypeId, target: TypeId) -> TypeId {
+        if self.is_generic_mapped_type(target)
+            && self.mapped_name_type(target).is_some()
+            && let Some((file, node, _)) = self.mapped_origin(target)
+            && !matches!(self.mapped_modifiers_source(file, node), Some((_, true)))
+        {
+            return self.get_index_type_for_mapped_type(target, IndexFlags::empty());
+        }
+        t
+    }
+
     /// `getSimplifiedIndexedAccessType`
     fn simplified_indexed_access(&mut self, t: TypeId, writing: bool) -> TypeId {
-        if let Some(&known) = self.simplified.get(&(t, writing)) {
+        if let Some(known) = self.simplified[usize::from(writing)].get(t) {
             return known;
         }
         let cycles_before = self.cycles;
-        self.simplified.insert((t, writing), t);
+        self.simplified[usize::from(writing)].insert(t, t);
         let mut result = self.simplified_indexed_access_worker(t, writing);
         if result != t {
             result = self.filter(result, |_, m| m != t);
         }
-        // A result computed while a resolution cycle was hit is not cacheable.
+        // A result computed while a resolution cycle was hit isn't cacheable.
         if self.cycles != cycles_before {
-            self.simplified.remove(&(t, writing));
+            self.simplified[usize::from(writing)].remove(t);
         } else if result != t {
-            self.simplified.insert((t, writing), result);
+            self.simplified[usize::from(writing)].insert(t, result);
         }
         result
     }
@@ -1441,8 +2140,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::IndexedAccess { obj, index, .. } = *self.data(t) else {
             return t;
         };
-        let object = obj;
-        let object = self.simplified(object, writing);
+        let object = self.simplified(obj, writing);
         let index_ty = self.simplified(index, writing);
         // T[A | B] is T[A] | T[B] for reading, T[A] & T[B] for writing.
         if let TypeData::Union(parts) = self.data(index_ty) {
@@ -1459,39 +2157,15 @@ impl<'p, 's> Checker<'p, 's> {
                 self.union(&types)
             };
         }
-        if !self.is_instantiable(index_ty) {
-            // (T | U)[K] is T[K] | U[K] for reading, T[K] & U[K] for writing. (T & U)[K] is T[K] &
-            // U[K].
-            let parts = match self.data(object) {
-                TypeData::Union(parts) => Some((parts, false)),
-                TypeData::Intersection(parts)
-                    if !(parts.iter().any(|&p| self.is_instantiable(p))
-                        && parts
-                            .iter()
-                            .any(|&p| self.is_empty_anonymous_object_type(p))) =>
-                {
-                    Some((parts, true))
-                }
-                _ => None,
-            };
-            if let Some((parts, is_intersection)) = parts {
-                let types: Vec<TypeId> = parts
-                    .iter()
-                    .map(|&p| {
-                        let one = self.indexed_access(p, index_ty);
-                        self.simplified(one, writing)
-                    })
-                    .collect();
-                return if is_intersection || writing {
-                    self.intersection(&types)
-                } else {
-                    self.union(&types)
-                };
-            }
+        if !self.is_instantiable(index_ty)
+            && let Some(distributed) =
+                self.distribute_index_over_object_type(object, index_ty, writing)
+        {
+            return distributed;
         }
-        // A tuple with a `...T` element, at an index that is not one of the fixed elements: the
-        // union of all its element types for `number`, otherwise of those from the first non-fixed
-        // element on. `getElementTypeOfSliceOfTupleType`
+        // `getElementTypeOfSliceOfTupleType`. A tuple with a `...T` element, indexed outside its
+        // fixed elements, gives the union of all its element types for `number`, and otherwise the
+        // union of the element types from the first non-fixed element on.
         if let TypeData::Tuple { flags, .. } = self.data(object)
             && self.is_generic_tuple_type(object)
             && self.is_number_like(index_ty)
@@ -1559,8 +2233,8 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// `substituteIndexedMappedType`, for a mapped type whose keys are not resolved yet. `None`:
-    /// its `as` clause renames them (`MappedTypeNameTypeKindRemapping`).
+    /// `substituteIndexedMappedType`, for a mapped type whose keys aren't resolved yet. Returns
+    /// `None` if its `as` clause renames them (`MappedTypeNameTypeKindRemapping`).
     pub(super) fn substitute_indexed_generic_mapped(
         &mut self,
         object: TypeId,
@@ -1587,9 +2261,9 @@ impl<'p, 's> Checker<'p, 's> {
         let template = self.instantiate(template, with_key);
         // Unless it declares `?` itself, the optionality comes from its modifiers type, with or
         // without `-?`.
-        let optional = mapped.optional == MappedModifier::Add || {
+        let optional = mapped.optional() == MappedModifier::Add || {
             let modifiers = self.mapped_modifiers_type(object);
-            modifiers.is_some_and(|m| self.combined_mapped_optionality(m) > 0)
+            modifiers.is_some_and(|m| self.combined_mapped_optionality(m) == MappedModifier::Add)
         };
         Some(if optional {
             self.optional_property(template)
@@ -1600,14 +2274,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSimplifiedConditionalType`: `T extends U ? T : never` and `T extends U ? never : T`.
     fn simplified_conditional(&mut self, t: TypeId, writing: bool) -> TypeId {
-        if let Some(&known) = self.simplified.get(&(t, writing)) {
+        if let Some(known) = self.simplified[usize::from(writing)].get(t) {
             return known;
         }
         let cycles_before = self.cycles;
         let result = self.simplified_conditional_worker(t, writing);
-        // A result computed while a resolution cycle was hit is not cacheable.
+        // A result computed while a resolution cycle was hit isn't cacheable.
         if self.cycles == cycles_before {
-            self.simplified.insert((t, writing), result);
+            self.simplified[usize::from(writing)].insert(t, result);
         }
         result
     }
@@ -1661,7 +2335,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if !self.has_non_circular_base_constraint(t) {
                     return None;
                 }
-                self.constraint_of_indexed_access(obj, index, undefined)
+                self.constraint_from_indexed_access(t, obj, index, undefined)
             }
             // `getConstraintOfConditionalType`
             TypeData::Cond { .. } => (self.has_non_circular_base_constraint(t))
@@ -1678,9 +2352,36 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getConstraintFromIndexedAccess`. `undefined`: the part of `accessFlags` that the indexed
-    /// access type stores.
-    fn constraint_of_indexed_access(
+    /// `getConstraintFromIndexedAccess`, computed once (`resolvedConstraint`). `t` is `obj[index]`.
+    fn constraint_from_indexed_access(
+        &mut self,
+        t: TypeId,
+        obj: TypeId,
+        index: TypeId,
+        undefined: bool,
+    ) -> Option<TypeId> {
+        // A type parameter of `getUniqueTypeParameters` may have the id of one from an earlier call. In tsgo it's new,
+        // and so is a type that mentions it, so a result from before the last call isn't read.
+        let renames = self.links.restrictive_resets();
+        if let Some(&(cached, computed_at)) = self.indexed_access_constraint_memo.get(&t)
+            && computed_at == renames
+        {
+            return cached;
+        }
+        let before = self.non_cacheable_mark();
+        let result = self.compute_constraint_from_indexed_access(obj, index, undefined);
+        // A result computed while a resolution cycle or an unreported limit was hit may be incomplete, so it isn't
+        // cached.
+        if self.non_cacheable_mark() == before {
+            self.indexed_access_constraint_memo
+                .insert(t, (result, renames));
+        }
+        result
+    }
+
+    /// `computeConstraintFromIndexedAccess`. `undefined` is the part of `accessFlags` that the indexed access type
+    /// stores.
+    fn compute_constraint_from_indexed_access(
         &mut self,
         obj: TypeId,
         index: TypeId,
@@ -1706,14 +2407,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasNonCircularBaseConstraint`
     pub(super) fn has_non_circular_base_constraint(&mut self, t: TypeId) -> bool {
         self.base_constraint(t);
-        // `circularConstraintType`: marked while the computation is in progress, stored with the
-        // value afterwards. The read always hits: every caller passes a type of a kind that has an
-        // entry.
+        // `circularConstraintType`: marked while the computation is in progress, stored with the value
+        // afterwards. The read always hits, because every caller passes a kind of type that has an entry.
         !self.constraints_marked_circular.contains(&t)
-            && !(self.p.constraints.get(&self.task, &t)).is_some_and(|(_, is_circular)| is_circular)
+            && !(self.known_constraint(t)).is_some_and(|(_, is_circular)| is_circular)
     }
 
-    /// `getBaseConstraintOfType`. `None`: there is none.
+    /// `getBaseConstraintOfType`. Returns `None` if there is none.
     pub(super) fn base_constraint_of(&mut self, t: TypeId) -> Option<TypeId> {
         let data = self.data(t);
         if is_union_or_intersection_kind(data)
@@ -1744,7 +2444,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         for &t in types {
             if self.is_instantiable(t) {
-                // Only while it is known not to be circular, hence not through `T[K]`.
+                // Follow constraints only while they're known not to be circular, so not through `T[K]`.
                 let mut constraint = self.constraint_of(t);
                 let mut steps = 0;
                 while let Some(c) = constraint
@@ -1800,10 +2500,59 @@ impl<'p, 's> Checker<'p, 's> {
         (file, node, mapper, [check, extends, yes, no])
     }
 
+    /// `checkType`, `extendsType`, `resolvedTrueType` or `resolvedFalseType` of the conditional type `t`.
     pub(super) fn cond_piece(&mut self, t: TypeId, which: usize) -> TypeId {
+        if let Some(cached_value) = self.cached_part(t, links::Kind::Conditional, which) {
+            return cached_value;
+        }
+        cold_path();
+        self.derive_and_cache_cond_piece(t, which)
+    }
+
+    #[inline(never)]
+    fn derive_and_cache_cond_piece(&mut self, t: TypeId, which: usize) -> TypeId {
+        let (file, _, mapper, nodes) = self.cond_origin(t);
+        self.derive_part(
+            (t, links::Kind::Conditional, which),
+            |c| c.derive_cond_piece(t, which),
+            |c| c.is_mapper_idle(mapper) && c.is_type_node_settled(file, nodes[which]),
+        )
+    }
+
+    fn derive_cond_piece(&mut self, t: TypeId, which: usize) -> TypeId {
         let (file, _, mapper, nodes) = self.cond_origin(t);
         let declared = self.type_from_node(file, nodes[which]);
         self.instantiate(declared, mapper)
+    }
+
+    /// `getNonDistributedConditionalType`: the conditional type `t` with the distributed form of its check type
+    /// mapped back to the type parameter. `cachedTypes` has the result, so only the first call instantiates.
+    pub(super) fn non_distributed_conditional_type(&mut self, t: TypeId) -> TypeId {
+        let check = self.cond_check(t);
+        let type_parameter = self.non_distributed(check);
+        if type_parameter == check {
+            return t;
+        }
+        let part = links::NON_DISTRIBUTED_CONDITIONAL_TYPE;
+        if let Some(cached_value) = self.cached_part(t, links::Kind::Conditional, part) {
+            return cached_value;
+        }
+        // `newSimpleTypeMapper(typeParameter, typeParameter)`: a mapper that changes no type argument. A mapper of
+        // identity pairs is no mapper here, so this one has the pair of an identity instantiation instead: see
+        // `identity_instantiation_mapper`.
+        let mapper = self.types().mapper_of(&[(check, type_parameter)]);
+        self.derive_part(
+            (t, links::Kind::Conditional, part),
+            |c| {
+                let instantiated = c.instantiate(t, mapper);
+                // The identity instantiation of a conditional type stays deferred, unless a limit ends it.
+                match c.data(instantiated) {
+                    TypeData::Cond { .. } => instantiated,
+                    _ => t,
+                }
+            },
+            |c| c.is_mapper_idle(mapper),
+        )
     }
 
     pub(super) fn cond_check(&mut self, t: TypeId) -> TypeId {
@@ -1824,7 +2573,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.cond_piece(t, 3)
     }
 
-    pub(super) fn cond_infer_params(&mut self, t: TypeId) -> Vec<TypeId> {
+    /// `root.inferTypeParameters`
+    pub(super) fn cond_infer_params(&mut self, t: TypeId) -> SmallVec<[TypeId; 4]> {
         let (file, _, _, nodes) = self.cond_origin(t);
         let mut params = Vec::new();
         self.collect_infer_params(file, nodes[1], &mut params);
@@ -1834,17 +2584,15 @@ impl<'p, 's> Checker<'p, 's> {
             .collect()
     }
 
-    /// The check type, if it is a naked type parameter: the conditional type then distributes over
-    /// union members.
+    /// Returns the check type if it's a naked type parameter. The conditional type then distributes over union members.
     fn cond_distributes_over(&mut self, t: TypeId) -> Option<TypeId> {
         let (file, _, _, nodes) = self.cond_origin(t);
         let declared = self.type_from_node(file, nodes[0]);
-        (self.flags(declared) & tf::TYPE_PARAMETER != 0).then_some(declared)
+        (self.flags(declared) & tf::TYPE_PARAMETER != 0).then(|| self.non_distributed(declared))
     }
 
-    /// `getInferredTrueTypeFromConditionalType`: the true branch instantiated with
-    /// `combinedMapper`. `getConditionalType` creates it before it defers the conditional type,
-    /// here it is created again.
+    /// `getInferredTrueTypeFromConditionalType`: the true branch instantiated with `combinedMapper`.
+    /// `getConditionalType` creates that mapper before it defers the conditional type. Here it's recreated.
     fn cond_inferred_true(&mut self, t: TypeId) -> TypeId {
         let params = self.cond_infer_params(t);
         if params.is_empty() {
@@ -1862,26 +2610,28 @@ impl<'p, 's> Checker<'p, 's> {
         let check_type_deferred =
             self.is_generic(check) || check_tuples && self.has_generic_element(check);
         let mut context = Inference::for_params(&params, None);
-        context.around = mapper;
+        context.conditional_outer_mapper = mapper;
         if !check_type_deferred {
             let extends = self.cond_extends(t);
             let priority = PRIORITY_NO_CONSTRAINTS | PRIORITY_ALWAYS_STRICT;
             self.infer(&mut context, check, extends, priority);
         }
-        let mut pairs = self.types().mapping(mapper).to_vec();
+        let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
+            SmallVec::from_slice(self.types().mapping(mapper));
         for (i, &param) in params.iter().enumerate() {
             // `combineTypeMappers(context.mapper, mapper)`: an inferred type is instantiated
             // with `mapper`.
             let inferred = self.get_inferred_type(&context, i, false);
             pairs.push((param, self.instantiate(inferred, mapper)));
         }
-        let combined = self.types().mapper(pairs);
+        let combined = self.types().mapper_of(&pairs);
         let declared = self.type_from_node(file, nodes[2]);
         self.instantiate(declared, combined)
     }
 
     /// `getDefaultConstraintOfConditionalType`
     pub(super) fn default_constraint_of_conditional(&mut self, t: TypeId) -> TypeId {
+        self.links.note_uncached_derivation();
         let (yes, no) = (self.cond_inferred_true(t), self.cond_false(t));
         // A branch that is `any` would make the whole assignable to anything.
         if self.is_any(yes) {
@@ -1898,15 +2648,15 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(&cached) = self.cond_distributive_memo.get(&t) {
             return cached;
         }
-        // A type that `getRestrictiveInstantiation` has returned by now has none. A conditional
-        // type inside one has.
+        // A type that `getRestrictiveInstantiation` has already returned has no such constraint. A
+        // conditional type nested in one does.
         if self.restrictive_instantiations.contains(&t) {
             self.cond_distributive_memo.insert(t, None);
             return None;
         }
         let cycles_before = self.cycles;
         let result = self.constraint_of_distributive_conditional_worker(t);
-        // A result computed while a resolution cycle was hit may be incomplete, so it is not cached.
+        // A result computed while a resolution cycle was hit may be incomplete, so it isn't cached.
         if self.cycles == cycles_before {
             self.cond_distributive_memo.insert(t, result);
         }
@@ -1917,14 +2667,16 @@ impl<'p, 's> Checker<'p, 's> {
         let param = self.cond_distributes_over(t)?;
         let (file, node, mapper, _) = self.cond_origin(t);
         let check = self.cond_check(t);
-        let mut constraint = self.simplified(check, false);
-        if constraint == check {
-            constraint = self.constraint_of(check)?;
-        }
+        let constraint = self.simplified_or_constraint(check)?;
         if constraint == check {
             return None;
         }
         let with_constraint = self.prepend_type_mapping(param, constraint, mapper);
+        // `prependTypeMapping` returns a mapper even where `t` has none and the constraint is the type parameter: see
+        // `identity_instantiation_mapper`.
+        let conditional = self.hir(file).node(node);
+        let with_constraint =
+            self.identity_instantiation_mapper(file, conditional, with_constraint);
         let instantiated = self.conditional_type_uncached(file, node, with_constraint, true, None);
         (!instantiated.is_never()).then_some(instantiated)
     }
@@ -1950,7 +2702,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let scope = self.bound(file).type_scope[node.idx()];
-        let referenced = self.identity_mapper_for_node(file, scope, node);
+        let referenced = self.possibly_referenced_type_params(file, scope, node);
         self.types().map(referenced, tp).is_some()
     }
 
@@ -1972,12 +2724,13 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, node, _)) = self.mapped_origin(t) else {
             return TypeId::UNRESOLVED;
         };
+        self.links.note_uncached_derivation();
         let mapped = self.mapped_decl(file, node);
         if mapped.ty.is_none() {
             return TypeId::ERROR;
         }
         let declared = self.type_from_node(file, mapped.ty);
-        let declared = if mapped.optional == MappedModifier::Add {
+        let declared = if mapped.optional() == MappedModifier::Add {
             self.optional_property(declared)
         } else {
             declared
@@ -1996,8 +2749,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.cloned_type_param(file, param, mapper)
     }
 
-    /// `MappedType.mapper`: maps the outer type parameters of the mapped type `t`, and the declared
-    /// type parameter to the one of `t`.
+    /// `MappedType.mapper`: maps the outer type parameters of the mapped type `t`, and maps the
+    /// declared type parameter to `t`'s own.
     fn mapped_mapper(&mut self, t: TypeId) -> MapperId {
         let Some((file, node, mapper)) = self.mapped_origin(t) else {
             return MapperId::IDENTITY;
@@ -2013,7 +2766,35 @@ impl<'p, 's> Checker<'p, 's> {
         self.types().mapper(pairs)
     }
 
+    /// `getConstraintTypeFromMappedType`
     pub(super) fn mapped_keys(&mut self, t: TypeId) -> TypeId {
+        // `mapped_constraint` returns the error type for a key that's in progress, and keeps returning it from
+        // then on. A cycle can still be found after the part is cached, where `instantiate` ignores older
+        // results. That's an error, and rare, so once the task finds one, nothing is cached or read anymore.
+        if !self.mapped_constraints_in_progress.is_empty()
+            || self.links.has_found_circular_mapped_constraint()
+        {
+            self.links.note_uncached_derivation();
+            return self.derive_mapped_keys(t);
+        }
+        let part = MappedPart::ConstraintType;
+        if let Some(cached_value) = self.cached_part(t, links::Kind::Mapped, part as usize) {
+            return cached_value;
+        }
+        cold_path();
+        let Some((_, _, mapper)) = self.mapped_origin(t) else {
+            return TypeId::UNRESOLVED;
+        };
+        // The type it instantiates is in `Program::mapped_param_constraints`, which is guarded by
+        // the same counters and never overwrites an entry.
+        self.derive_part(
+            (t, links::Kind::Mapped, part as usize),
+            |c| c.derive_mapped_keys(t),
+            |c| c.is_mapper_idle(mapper) && !c.links.has_found_circular_mapped_constraint(),
+        )
+    }
+
+    fn derive_mapped_keys(&mut self, t: TypeId) -> TypeId {
         let Some((file, node, mapper)) = self.mapped_origin(t) else {
             return TypeId::UNRESOLVED;
         };
@@ -2026,6 +2807,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.mapped_decl(file, node).name_ty.is_none() {
             return None;
         }
+        self.links.note_uncached_derivation();
         let declared = self.declared_name_type_of_mapped(file, node);
         let mapper = self.mapped_mapper(t);
         Some(self.instantiate(declared, mapper))
@@ -2033,22 +2815,57 @@ impl<'p, 's> Checker<'p, 's> {
 
     pub(super) fn mapped_optional_modifier(&self, t: TypeId) -> MappedModifier {
         match self.mapped_origin(t) {
-            Some((file, node, _)) => self.mapped_decl(file, node).optional,
+            Some((file, node, _)) => self.mapped_decl(file, node).optional(),
             None => MappedModifier::None,
         }
     }
 
-    /// `getModifiersTypeFromMappedType`. `None`: `unknown`.
+    /// `getModifiersTypeFromMappedType`. `None` means `unknown`.
     pub(super) fn mapped_modifiers_type(&mut self, t: TypeId) -> Option<TypeId> {
         let (file, node, mapper) = self.mapped_origin(t)?;
+        self.links.note_uncached_derivation();
         let (declared, _) = self.mapped_modifiers_source(file, node)?;
         Some(self.instantiate(declared, mapper))
     }
 
-    /// `getApparentMappedTypeKeys` for `{ [P in keyof X as N]: .. }`: `N` (`name`) applied to the
-    /// known keys of `X`.
-    /// `None`: the constraint is not declared with `keyof`
-    /// (`isMappedTypeWithKeyofConstraintDeclaration`).
+    /// `getApparentTypeOfMappedType`
+    pub(super) fn apparent_type_of_mapped(&mut self, t: TypeId) -> TypeId {
+        // It begins with the constraint type of the mapped type as declared, so the same applies as in `mapped_keys`.
+        if !self.mapped_constraints_in_progress.is_empty()
+            || self.links.has_found_circular_mapped_constraint()
+        {
+            self.links.note_uncached_derivation();
+            return self.derive_apparent_type_of_mapped(t).0;
+        }
+        let part = MappedPart::ApparentType;
+        if let Some(cached_value) = self.cached_part(t, links::Kind::Mapped, part as usize) {
+            return cached_value;
+        }
+        cold_path();
+        let Some((file, node, mapper)) = self.mapped_origin(t) else {
+            return t;
+        };
+        // The base constraint of the modifiers type is in `Program::constraints`, guarded by the
+        // counters. An array or a tuple is rebuilt each time, from instantiations with other
+        // mappers, which are all final if no instantiation is in progress.
+        let ((apparent, _), stored) = self.derive_settled(
+            |c| c.derive_apparent_type_of_mapped(t),
+            |c, &(apparent, has_modifiers_type)| {
+                !c.links.has_found_circular_mapped_constraint()
+                    && (!has_modifiers_type
+                        || c.is_mapper_idle(mapper)
+                            && c.is_mapped_modifiers_source_settled(file, node)
+                            && (apparent == t || c.instantiation_depth == 0))
+            },
+        );
+        if let Some(stored) = stored {
+            self.cache_part((t, links::Kind::Mapped, part as usize), apparent, stored);
+        }
+        apparent
+    }
+
+    /// `getApparentMappedTypeKeys` for `{ [P in keyof X as N]: .. }`: `N` (`name`) applied to the known keys of `X`.
+    /// Returns `None` if the constraint isn't declared with `keyof` (`isMappedTypeWithKeyofConstraintDeclaration`).
     pub(super) fn apparent_mapped_type_keys(
         &mut self,
         name: TypeId,
@@ -2088,15 +2905,14 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.union(&keys))
     }
 
-    /// `getCombinedMappedTypeOptionality`: -1 optionality is stripped, 1 it is added.
-    pub(super) fn combined_mapped_optionality(&mut self, t: TypeId) -> i32 {
+    /// `getCombinedMappedTypeOptionality`
+    pub(super) fn combined_mapped_optionality(&mut self, t: TypeId) -> MappedModifier {
         if self.mapped_origin(t).is_some() {
             return match self.mapped_optional_modifier(t) {
-                MappedModifier::Remove => -1,
-                MappedModifier::Add => 1,
+                written @ (MappedModifier::Remove | MappedModifier::Add) => written,
                 MappedModifier::None => match self.mapped_modifiers_type(t) {
                     Some(of) if of != t => self.combined_mapped_optionality(of),
-                    _ => 0,
+                    _ => MappedModifier::None,
                 },
             };
         }
@@ -2108,10 +2924,10 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 first
             } else {
-                0
+                MappedModifier::None
             };
         }
-        0
+        MappedModifier::None
     }
 
     /// `isMappedTypeGenericIndexedAccess`
@@ -2123,7 +2939,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         let mapped = self.mapped_decl(file, node);
-        mapped.optional != MappedModifier::Remove
+        mapped.optional() != MappedModifier::Remove
             && mapped.name_ty.is_none()
             && !self.is_generic_mapped_type(obj)
             && self.is_generic_index_type(index)
@@ -2131,8 +2947,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     // ───────────────────────────── variance ─────────────────────────────
 
-    /// A marker type parameter of a variance computation was inspected in a way that the variance
-    /// does not account for. `instantiateType(t, reportUnreliableMapper)`
+    /// `instantiateType(t, reportUnreliableMapper)`. Call when a marker type parameter of a
+    /// variance computation was inspected in a way that the variance doesn't account for.
     fn report_unreliable(&mut self, t: TypeId) {
         if self
             .types()
@@ -2172,11 +2988,10 @@ impl<'p, 's> Checker<'p, 's> {
         self.are_marker_arguments(*target, &params, args)
     }
 
-    /// Whether the instantiation of `sym`, whose type parameters are `params`, with `args` was
-    /// created by `createMarkerType`: each parameter maps to itself, except one that is replaced by
-    /// a marker. `variances_of` creates these once it has started on `sym`. Until then such an
-    /// instantiation uses the variances of `sym` like any other, which is what starts the
-    /// computation.
+    /// True if the instantiation of `sym` (whose type parameters are `params`) with `args` was created
+    /// by `createMarkerType`, that is, each parameter maps to itself except one that's replaced by a
+    /// marker. `variances_of` creates these once it has started on `sym`. Until then such an
+    /// instantiation uses the variances of `sym` like any other, which is what starts the computation.
     pub(super) fn are_marker_arguments(
         &mut self,
         sym: Sym,
@@ -2205,30 +3020,38 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         let modifiers = self.type_param_modifiers(sym, param) & (Flags::IN | Flags::OUT);
-        // `checkTypeParameterDeferred` creates marker types with its own two markers, for a parameter declared `in` or `out` but not both.
+        // `checkTypeParameterDeferred` creates marker types with its own two markers, for a
+        // parameter declared `in` or `out` but not both.
         if marker == TypeId::MARKER_SUPER_FOR_CHECK || marker == TypeId::MARKER_SUB_FOR_CHECK {
             if modifiers != Flags::IN && modifiers != Flags::OUT {
                 return false;
             }
-            let is_created = self.has_type_parameter_deferred_check_started(sym, param);
-            if !is_created {
-                // The answer changes later, so a comparison that depends on it is not stored. tsgo
-                // repeats a failed one, since this check compares with `reportErrors`.
-                self.mark_tainted_by_pattern_from(self.frames.len());
-            }
-            return is_created;
+            // The answer depends on the current node, which isn't part of a relation's cache key. Don't
+            // cache a comparison that depends on it, because a task checking an earlier file could hit
+            // the entry. tsgo repeats a failed one anyway, since this check compares with `reportErrors`.
+            self.mark_tainted_by_pattern_from(self.frames.len());
+            return self.has_type_parameter_deferred_check_started(sym, param);
         }
-        // `getVariancesWorker` takes the variance of a parameter declared `in` or `out` from the modifiers and creates no marker type.
+        // `getVariancesWorker` takes the variance of a parameter declared `in` or `out` from the
+        // modifiers and doesn't create a marker type.
         if !modifiers.is_empty() {
             return false;
         }
-        self.variances_in_progress.contains(&sym)
-            || self.p.variances.get(&self.task, &sym).is_some()
+        if self.variances_in_progress.last() == Some(&sym) {
+            return true;
+        }
+        if self.variances_in_progress.contains(&sym) || self.suspended_variances.contains(&sym) {
+            self.measurements_crossed += 1;
+            self.has_other_assumptions = true;
+            return true;
+        }
+        self.p.variances.get(&self.task, &sym).is_some()
+            || self.variances_taken_of_cycles.contains_key(&sym)
     }
 
-    /// Whether `checkTypeParameterDeferred` has come to a declaration of the type parameter `param`
-    /// of `sym`: `createMarkerType` adds its two marker types to `markerTypes` there.
-    /// `c.currentNode` is the type parameter that it is at now.
+    /// True if `checkTypeParameterDeferred` has reached a declaration of the type parameter `param`
+    /// of `sym`. That's where `createMarkerType` adds its two marker types to `markerTypes`.
+    /// `c.currentNode` is the type parameter it's checking now.
     fn has_type_parameter_deferred_check_started(&self, sym: Sym, param: TypeId) -> bool {
         let Some(CurrentNode::Node(current_file, current)) = self.current_source_element else {
             return true;
@@ -2248,28 +3071,24 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        // Each checker of `checkerPool` has its own `markerTypes`.
-        let (files, checker_count) = (self.files(), self.task.checker_count);
-        let checker_of = |f: FileId| files.rank_of_file(f).checked_rem(checker_count);
         let now = self.place_in_deferred_nodes(current_file, current);
         lists.iter().any(|&(file, params)| {
             self.reports_semantic_errors(file)
-                && checker_of(file) == checker_of(current_file)
                 && params.iter().any(|tp| {
                     self.hir(file)[tp].name == name && self.place_in_deferred_nodes(file, tp) <= now
                 })
         })
     }
 
-    /// When `checkDeferredNodes` comes to the type parameter `tp` of a class, an interface or a type
-    /// alias: the files in program order, and `links.deferredNodes` of a file in the order of
-    /// `checkNodeDeferred`. A deferred node defers what it contains when it is checked itself,
-    /// so that comes after everything deferred until then.
+    /// Returns a sort key for when `checkDeferredNodes` reaches the type parameter `tp` of a class,
+    /// interface or type alias. It visits the files in program order, and a file's
+    /// `links.deferredNodes` in `checkNodeDeferred` order. A deferred node defers its contents only
+    /// when it's checked itself, so they come after everything deferred until then.
     fn place_in_deferred_nodes(&self, file: FileId, tp: TypeParamId) -> (u32, u32, u32) {
         let hir = self.hir(file);
-        // `checkClassExpression` checks the type parameters of the class at once.
+        // `checkClassExpression` checks the type parameters of the class immediately.
         let declaration = hir.parent(hir.node(tp));
-        let mut deferred_around = 0;
+        let mut enclosing_deferred = 0;
         hir.find_ancestor(hir.parent(declaration), |node| {
             if let NodeData::Expr(e) = hir.data(node)
                 && matches!(
@@ -2280,20 +3099,20 @@ impl<'p, 's> Checker<'p, 's> {
                         | ExprKind::Unary { op: UnOp::Void, .. }
                 )
             {
-                deferred_around += 1;
+                enclosing_deferred += 1;
             }
             false
         });
         (
             self.files().rank_of_file(file),
-            deferred_around,
+            enclosing_deferred,
             hir[tp].start,
         )
     }
 
-    /// The type parameter list of each declaration of the class, interface or type alias `sym`.
+    /// Returns the type parameter list of each declaration of the class, interface or type alias `sym`.
     fn type_parameter_lists(&self, sym: Sym) -> Vec<(FileId, Span<TypeParamId>)> {
-        let declarations = self.files().decls(sym).into_iter();
+        let declarations = self.files().decls_of(sym).into_iter();
         declarations
             .filter_map(|(file, decl)| match decl {
                 crate::bind::Decl::Class(c) => Some((file, self.hir(file)[c].type_params)),
@@ -2307,6 +3126,20 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypeParameterModifiers`: the modifiers that any declaration of `sym` has on its type
     /// parameter `param`.
     pub(super) fn type_param_modifiers(&self, sym: Sym, param: TypeId) -> Flags {
+        let known = self
+            .modifiers_of_type_parameters
+            .borrow()
+            .get(&(sym, param))
+            .copied();
+        known.unwrap_or_else(|| {
+            let modifiers = self.find_type_param_modifiers(sym, param);
+            let mut known = self.modifiers_of_type_parameters.borrow_mut();
+            known.insert((sym, param), modifiers);
+            modifiers
+        })
+    }
+
+    fn find_type_param_modifiers(&self, sym: Sym, param: TypeId) -> Flags {
         let TypeData::TypeParam(of, id, ..) = *self.data(param) else {
             return Flags::empty();
         };
@@ -2364,35 +3197,96 @@ impl<'p, 's> Checker<'p, 's> {
         self.variances_worker(sym)
     }
 
+    /// Called when a symbol's variances are requested while they're being measured.
+    ///
+    /// The results of a cycle of several symbols can depend on where it was entered. A restart can store "succeeded"
+    /// for a comparison that a suspended measurement is still working on and then fails. typescript-go overwrites the
+    /// entry. A published entry can't be replaced, so until the next commit the task keeps what it stores in its own
+    /// buffer.
+    fn note_variance_cycle(&mut self, sym: Sym) {
+        self.in_progress_variance_reads += 1;
+        if self.variances_in_progress.last() != Some(&sym) {
+            self.measurements_crossed += 1;
+        }
+        self.task.stop_writing_immediately();
+    }
+
+    #[inline]
+    fn close_cycle_through_measurement(&mut self, sym: Sym) {
+        let measurements = &self.unfinished_measurements;
+        let is_inside = measurements
+            .last()
+            .is_some_and(|innermost| self.stack.len() > innermost.stack_height);
+        let of_sym = measurements.iter().rfind(|it| it.sym == sym);
+        if is_inside && let Some(&of_sym) = of_sym {
+            self.close_cycle_of_measurement(of_sym);
+        }
+    }
+
     /// `getVariancesWorker`. The caller's cache lookup of `sym` missed.
     fn variances_worker(&mut self, sym: Sym) -> &'s [u8] {
         if Some(sym) == self.global_type_of_arity(known::Array, 1)
             || Some(sym) == self.global_type_of_arity(known::ReadonlyArray, 1)
         {
-            let scope = self.begin_scope();
-            let variances: &'s [u8] = &[COVARIANT];
-            return match self.end_scope_as(scope, false) {
-                Ok(stored) => self.p.variances.insert(&self.task, sym, variances, stored),
-                Err(_) => variances,
-            };
+            return self.take_shared_variances(sym, &[COVARIANT]);
         }
-        if self.variances_in_progress.contains(&sym) {
-            self.variance_cycles += 1;
+        if let Some(taken) = self.variances_taken_of_cycles.get(&sym) {
+            return taken;
+        }
+        // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its measurement finishes.
+        if self.variances_marked_empty.contains(&sym) {
+            self.note_variance_cycle(sym);
+            self.close_cycle_through_measurement(sym);
             return &[];
         }
-        // The value of the first task in serial order, for a task that is retried (`Program::validate`).
-        let serial = self.p.serial_variances.lock().get(&sym).copied();
-        if let Some(variances) = serial {
-            let scope = self.begin_scope();
-            return match self.end_scope_as(scope, false) {
-                Ok(stored) => self.p.variances.insert(&self.task, sym, variances, stored),
-                Err(_) => variances,
-            };
+        // Variances measured inside a cycle of generic types depend on which type was measured first. On re-entry,
+        // restart from the cycle's first-declared type with an empty stack and keep those results. For a type in two
+        // cycles the result can still depend on which type is compared first, as in tsc.
+        if let Some(at) = (self.variances_in_progress.iter()).position(|&it| it == sym) {
+            self.note_variance_cycle(sym);
+            let mut first = sym;
+            for &other in &self.variances_in_progress[at + 1..] {
+                if self.compare_symbols(other, first).is_lt() {
+                    first = other;
+                }
+            }
+            if first != sym && self.is_half_of_stack_in_use() {
+                // Not enough native stack to nest a restart (typescript-go's stack grows). The result depends on
+                // which type was measured first.
+                let cycle = std::iter::once(crate::util::fx_hash(&first));
+                self.task.close_cycle(|| false, cycle);
+            } else if first != sym {
+                let in_progress = std::mem::take(&mut self.variances_in_progress);
+                let resolution_start =
+                    std::mem::replace(&mut self.resolution_start, self.stack.len());
+                let suspended = self.suspended_variances.len();
+                self.suspended_variances.extend_from_slice(&in_progress);
+                self.variances_of(first);
+                self.suspended_variances.truncate(suspended);
+                self.resolution_start = resolution_start;
+                self.variances_in_progress = in_progress;
+            }
+            let known = self.p.variances.get(&self.task, &sym);
+            // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its in-progress measurement finishes.
+            return known.unwrap_or_else(|| {
+                self.variances_marked_empty.push(sym);
+                self.close_cycle_through_measurement(sym);
+                &[]
+            });
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        // This has the value from the first valid commit, and what finished measurements have
+        // shared. See `commit::Claims`.
+        let measures_again = self.measures_again(sym);
+        let serial = self.p.serial_variances.lock().get(&sym).copied();
+        if let Some(variances) = serial
+            && !measures_again
+        {
+            if self.in_variance_computation && self.task.commits() {
+                self.discard_task_if_measured_in_cycle(sym);
+            }
+            return self.take_shared_variances(sym, variances);
+        }
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0
             && let Some((under, known)) = self.variances_cut_short.get(&sym)
             && *under == outermost
@@ -2401,20 +3295,45 @@ impl<'p, 's> Checker<'p, 's> {
             self.cut_short_again();
             return known;
         }
-        self.variances_in_progress.push(sym);
-        let was_computing = std::mem::replace(&mut self.in_variance_computation, true);
-        let variance_cycles = self.variance_cycles;
-        if !was_computing {
-            self.variances_measured.clear();
+        if let Some(undecided) = self.take_undecided(sym) {
+            return undecided;
         }
+        // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
+        let mut has_claim = false;
+        if self.task.commits() && !self.in_variance_computation && !measures_again {
+            match self.p.claim_variances(sym, cuts == 0) {
+                VarianceClaim::Known(variances) => {
+                    return self.take_shared_variances(sym, variances);
+                }
+                VarianceClaim::Mine => has_claim = true,
+                VarianceClaim::Unclaimed => {}
+            }
+            if !has_claim && let Some(undecided) = self.take_undecided(sym) {
+                return undecided;
+            }
+        }
+        let before = self.sharing_blockers();
+        self.variances_in_progress.push(sym);
+        self.unfinished_measurements.push(UnfinishedMeasurement {
+            sym,
+            stack_height: self.stack.len(),
+        });
+        let was_computing = std::mem::replace(&mut self.in_variance_computation, true);
         // `resolutionStart`: resolutions in progress when the outermost variance computation began
         // are restarted if needed, and the computation in progress stops them from recursing
         // forever.
         let resolution_start = self.resolution_start;
         if !was_computing {
+            self.variances_measured.clear();
+            self.assumed_comparisons.clear();
+            self.decisive_symbols.clear();
+            self.has_other_assumptions = false;
+            self.measured_before_crossing = 0;
+            self.crossed_before_measuring = self.measurements_crossed;
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
+        let any_returns = self.any_returns_in_resolution;
         let flags = self.files().flags(sym);
         let is_alias = flags.contains(SymFlags::TYPE_ALIAS)
             && !flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE);
@@ -2440,18 +3359,18 @@ impl<'p, 's> Checker<'p, 's> {
                 let saved = std::mem::replace(&mut self.reliability, 0);
                 let with_super = self.create_marker_type(sym, &params, i, TypeId::MARKER_SUPER);
                 let with_sub = self.create_marker_type(sym, &params, i, TypeId::MARKER_SUB);
-                let mut variance = if self.is_marker_assignable(with_sub, with_super) {
+                let mut variance = if self.is_assignable(with_sub, with_super) {
                     COVARIANT
                 } else {
                     0
                 };
-                if self.is_marker_assignable(with_super, with_sub) {
+                if self.is_assignable(with_super, with_sub) {
                     variance |= CONTRAVARIANT;
                 }
-                // Related both ways: possibly because the type parameter is not used at all.
+                // Related both ways, possibly because the type parameter isn't used at all.
                 if variance == BIVARIANT {
                     let with_other = self.create_marker_type(sym, &params, i, TypeId::MARKER_OTHER);
-                    if self.is_marker_assignable(with_other, with_super) {
+                    if self.is_assignable(with_other, with_super) {
                         variance = INDEPENDENT;
                     }
                 }
@@ -2464,49 +3383,408 @@ impl<'p, 's> Checker<'p, 's> {
                 self.reliability = saved;
                 variance
             };
+            // A restart already measured `sym`.
+            if self.p.variances.get(&self.task, &sym).is_some() {
+                break;
+            }
             variances.push(variance);
         }
         self.in_variance_computation = was_computing;
         self.resolution_start = resolution_start;
         self.variances_in_progress.pop();
-        // Kept until the check ends, published or not: a few bytes.
+        self.unfinished_measurements.pop();
+        self.variances_marked_empty.retain(|&it| it != sym);
+        // It stays allocated until the check ends, published or not. It's only a few bytes.
         let variances: &'s [u8] = self.arena.alloc_slice_copy(&variances);
-        let variances = match self.end_scope(scope) {
-            Ok(stored) => {
+        let mut is_open = false;
+        // If a restart already measured `sym`, the loop above stopped early and `variances` is incomplete.
+        let known = self.p.variances.get(&self.task, &sym);
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
+        let variances = match (self.end_scope(scope), known) {
+            (Ok(_), Some(known)) => known,
+            (Err(_), None) if has_any_for_return && self.cuts() == cuts => {
+                self.has_uncommitted_measurement_cycle = true;
+                self.close_cycle(0);
+                self.variances_measured.push((sym, variances));
+                (self.p.variances).insert(&self.task, sym, variances, Stored::new())
+            }
+            (Ok(stored), None) => {
                 self.variances_measured.push((sym, variances));
                 self.p.variances.insert(&self.task, sym, variances, stored)
             }
-            Err(_) => {
+            (Err(_), Some(known)) => {
+                is_open = true;
+                known
+            }
+            (Err(_), None) => {
+                is_open = true;
                 if self.cuts() != cuts {
                     self.variances_cut_short.insert(sym, (outermost, variances));
                 }
                 variances
             }
         };
-        if !was_computing && self.variance_cycles != variance_cycles {
-            for (sym, variances) in self.variances_measured.drain(..) {
-                let at = self.task.order_dependent_variances.len() as u32;
-                self.order_dependent.insert(sym, at);
-                self.order_dependent_filter |= Self::order_dependent_bit(sym);
-                self.task.order_dependent_variances.push(OrderDependent {
-                    sym,
-                    variances,
-                    compared: 0,
-                    failed: 0,
-                    void_targets: 0,
-                    inferred: 0,
-                });
-            }
+        debug_assert_eq!(variances.len(), params.len());
+        if self.measurements_crossed == self.crossed_before_measuring {
+            self.measured_before_crossing = self.variances_measured.len();
+        }
+        if !was_computing && self.task.commits() {
+            self.share_measured_variances((sym, has_claim), before, is_open);
         }
         variances
     }
 
-    #[inline]
-    fn order_dependent_bit(sym: Sym) -> u64 {
-        1 << ((sym.id.0 ^ sym.file.0) & 63)
+    /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
+    /// compared marker types with variances that weren't final. A measurement that finds those comparisons can get another
+    /// result.
+    ///
+    /// A recheck would get here again, until another task has measured what this one was measuring.
+    #[cold]
+    #[inline(never)]
+    fn discard_task_if_measured_in_cycle(&mut self, sym: Sym) {
+        if self.task.was_discarded() || !self.p.variances_of_cycles.lock().contains_key(&sym) {
+            return;
+        }
+        self.task.discard_unless_first(|| false);
+        if self.task.was_discarded() {
+            self.undecided_variances = Vec::from_iter(self.variances_in_progress.first().copied());
+        }
     }
 
-    /// Call right after `relate_variances` on the type arguments `sources` and `targets` of `sym`. `holds`: they are related.
+    /// The variances of `sym` that another task has measured, if a file before the visited one decides them. The task is
+    /// discarded then, so it only needs some variances to get to its next statement with.
+    fn take_undecided(&mut self, sym: Sym) -> Option<&'s [u8]> {
+        if !self.task.commits() || self.task.decides_variances() {
+            return None;
+        }
+        let variances = self.p.undecided_variances_of(sym)?;
+        self.discard_until_decided(sym);
+        self.variances_taken_of_cycles.insert(sym, variances);
+        Some(variances)
+    }
+
+    /// Discards the task until another one has decided the variances of `sym`.
+    #[cold]
+    fn discard_until_decided(&mut self, sym: Sym) {
+        if !self.task.was_discarded() {
+            self.task.discard_until_recheck();
+            self.undecided_variances = vec![sym];
+        }
+    }
+
+    /// Stores `variances`, which this task didn't measure, as the variances of `sym`.
+    /// They're stored like one of this task's own results, so from now on `are_marker_arguments`
+    /// recognizes the marker types of `sym`, as after a measurement.
+    fn take_shared_variances(&mut self, sym: Sym, variances: &'s [u8]) -> &'s [u8] {
+        // Those of a cycle are published by the file that decides them, together with the comparisons that they come from.
+        // If this task committed them first, a file in between might not see them (`View::hides`).
+        if self.p.variances_of_cycles.lock().contains_key(&sym) {
+            self.variances_taken_of_cycles.insert(sym, variances);
+            return variances;
+        }
+        let scope = self.begin_scope();
+        match self.end_scope_as(scope, false) {
+            Ok(stored) => self.p.variances.insert(&self.task, sym, variances, stored),
+            Err(_) => variances,
+        }
+    }
+
+    /// Returns the counters that a measurement must leave unchanged to be shared immediately: the
+    /// diagnostics reported, the diagnostics settled, the uses of order-dependent variances, and
+    /// `measurements_crossed`.
+    fn sharing_blockers(&self) -> (usize, usize, u64, u64) {
+        (
+            self.reported.len(),
+            self.task.diagnostics.len(),
+            self.order_dependent_uses,
+            self.measurements_crossed,
+        )
+    }
+
+    /// Call in a task that commits, when an outermost measurement, of `sym`, has ended. `has_claim`
+    /// means this thread holds the claim on `sym`. `before` is `sharing_blockers` when the
+    /// measurement began. `is_open` means its result wasn't stored.
+    ///
+    /// `variances_measured` has what was stored since it began: the variances of `sym` and of the symbols
+    /// measured inside it. Each is valid for every caller in this task (`end_scope`), which is what lets
+    /// the task commit it. It's shared now, with running tasks, only if all of these also hold:
+    /// - Nothing was reported. A thread that takes the result doesn't evaluate the code that reported it.
+    /// - Nothing was used that could make the next commit find this task invalid, and the task
+    ///   isn't discarded. What such a task computed is dropped, and what's shared can't be
+    ///   retracted. What happens to the task later doesn't matter, because the measurement is over.
+    /// - The task has committed every cycle through a measurement. A thread that takes the variances evaluates the query
+    ///   in the cycle with them and closes no cycle, so they wait for the commit that has the query's result.
+    ///   `share_variances_awaiting_commit` is the exception: if a limit discards the visit of the first file in program
+    ///   order that isn't checked yet, its commit won't come, and it shares the measurements that it has finished.
+    /// - No symbol's measurement depended on that of another that
+    ///   was in progress (`measurements_crossed`). The results of a cycle of several symbols can depend on where it was
+    ///   entered, and then the first task in program order decides them (`Program::is_invalid`). That task can share them,
+    ///   and any task can if they're the same from everywhere (`are_variances_order_independent`).
+    /// - The task has recorded nothing that wasn't shared, or it's the first in program order. The commit of any other task
+    ///   can be discarded for what it recorded, with the errors it reported. A thread that takes the result then doesn't
+    ///   evaluate the code that reported them.
+    /// - Nothing that the task stores is published before the file ends (`Checker::keep_until_checked`).
+    ///
+    /// A value that isn't shared is recorded (`OrderDependent`) as if every variance in it had been used.
+    /// The next commit compares it with the entry in `serial_variances` at that point, and registers it
+    /// if there's no entry. Otherwise a task that enters the same cycle elsewhere and commits first could
+    /// register a different value, and it would go unnoticed that this task used its own.
+    ///
+    /// A thread that takes the flags instead of measuring misses out on two things:
+    /// - The entries of `relations` for the marker types and for what was compared inside. Without such a cycle they're
+    ///   plain results, so a thread that needs one computes it. Each has its own `REPORTS_UNMEASURABLE` and
+    ///   `REPORTS_UNRELIABLE`, every hit adds them to `reliability`, and the code that sets them checks
+    ///   the type (`HAS_MARKER`), not whether a measurement is in progress. So a later measurement gets
+    ///   the same marks from an entry as from the comparison. The only test of `in_variance_computation`,
+    ///   in `type_arguments_related_to`, is about a type with a marker. A measurement's markers are only
+    ///   compared during a measurement, and `checkTypeParameterDeferred` has its own markers.
+    /// - `instantiation_count` and `relation_sizes` are lower. They only matter at a limit (2589,
+    ///   2859), where the task is discarded.
+    fn share_measured_variances(
+        &mut self,
+        (sym, has_claim): (Sym, bool),
+        before: (usize, usize, u64, u64),
+        is_open: bool,
+    ) {
+        let now = self.sharing_blockers();
+        let has_crossed = now.3 != before.3;
+        let decides = self.task.decides_variances();
+        let has_notes = !self.task.order_dependent_variances.is_empty();
+        let depends_on_entry = !decides
+            && !self.task.was_discarded()
+            && (now.2 != before.2 && self.task.has_entry_dependent_variances()
+                || has_crossed && (is_open || !self.are_variances_order_independent()));
+        let is_decided_elsewhere = depends_on_entry || has_notes && !decides;
+        let reason = match () {
+            _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
+            _ if now.2 != before.2
+                || is_decided_elsewhere
+                || self.has_uncommitted_measurement_cycle
+                || self.task.commits_only_between_files()
+                || self.task.overlaps_a_cycle_commit()
+                || self.task.was_discarded() =>
+            {
+                Some(NotShared::Notes)
+            }
+            _ => None,
+        };
+        if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
+            self.task.note_unshared_variances();
+            if depends_on_entry {
+                self.p.note_undecided_variances(&self.variances_measured);
+                self.discard_until_decided(sym);
+            }
+        }
+        if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
+            self.note_variances_awaiting_commit();
+        }
+        let measured = &self.variances_measured[..];
+        if has_crossed {
+            let in_cycles = measured[self.measured_before_crossing..].iter();
+            let name = |sym: Sym| {
+                let name = self.files().symbol(sym).name;
+                crate::util::fx_hash(&name.is_some().then(|| self.atoms().bytes(name)))
+            };
+            (self.p.variances_of_cycles.lock()).extend(in_cycles.map(|it| (it.0, name(it.0))));
+        }
+        let may_share = reason.is_none();
+        // What was measured inside can be complete even if the outermost result isn't.
+        let reason = reason.or_else(|| is_open.then_some(NotShared::Open));
+        let claimed = has_claim.then_some((sym, reason));
+        let not_registered = self.p.share_variances(measured, may_share, claimed);
+        for (sym, variances) in not_registered {
+            let Entry::Vacant(entry) = self.order_dependent.entry(sym) else {
+                continue;
+            };
+            let at = self.task.order_dependent_variances.len() as u32;
+            entry.insert(at);
+            self.task.order_dependent_variances.push(OrderDependent {
+                sym,
+                variances,
+                depends_on_entry,
+                compared: u32::MAX,
+                failed: 0,
+                void_targets: 0,
+                inferred: 0,
+            });
+        }
+    }
+
+    /// True if every symbol of `variances_measured` has the same variances whichever of them is measured first. Then it
+    /// makes no difference which task measures them, and no visit is thrown away because another file decides.
+    ///
+    /// Each measurement is made in a task of its own, which finds what is published and nothing else of this one. It's
+    /// dropped with everything it stored and reported.
+    ///
+    /// A measurement that begins at another of them can reach more symbols, whose variances depend on it in turn. If this task
+    /// shared its own, the first task in program order wouldn't get there. So those are measured first as well.
+    ///
+    /// What ended before a measurement in progress was crossed depends on none, so measuring it first changes nothing. What
+    /// ended later may have used the results of a cycle. If it's measured first and crosses none, it hasn't, and the same task
+    /// measures the next one. Otherwise that's as many symbols as were measured. For a large cycle a thrown-away visit is cheaper.
+    fn are_variances_order_independent(&mut self) -> bool {
+        const LARGEST_CYCLE: usize = 16;
+        if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
+            return false;
+        }
+        if self.do_assumed_comparisons_hold() {
+            return true;
+        }
+        let mut spare = self.spare_of_probes.take();
+        let mut measured = self.variances_measured.clone();
+        let mut entry = self.measured_before_crossing;
+        let mut is_independent = true;
+        let mut probe = None;
+        while is_independent && let Some(&(first, _)) = measured.get(entry) {
+            entry += 1;
+            let mut checker = match probe.take() {
+                Some(probe) => probe,
+                None => self.new_variance_probe(spare.take()),
+            };
+            checker.variances_of(first);
+            let has_crossed = checker.measurements_crossed != 0;
+            let reached = checker.measured_before_crossing..checker.variances_measured.len();
+            if has_crossed {
+                for &(sym, _) in &measured {
+                    checker.variances_of(sym);
+                }
+            }
+            let known = measured.len();
+            for (i, &(sym, variances)) in checker.variances_measured.iter().enumerate() {
+                match measured[..known].iter().find(|it| it.0 == sym) {
+                    Some(it) => is_independent &= it.1 == variances,
+                    None if reached.contains(&i) => measured.push((sym, variances)),
+                    None => {}
+                }
+            }
+            is_independent &= measured.len() <= LARGEST_CYCLE
+                && !checker.task.was_discarded()
+                && checker.task.order_dependent_variances.is_empty();
+            match has_crossed {
+                true => spare = Some(checker.end_probe()),
+                false => probe = Some(checker),
+            }
+        }
+        self.spare_of_probes = match probe {
+            Some(checker) => Some(checker.end_probe()),
+            None => spare,
+        };
+        is_independent
+    }
+
+    /// Begins a task that finds what is published and nothing else of this one, for `are_variances_order_independent`.
+    fn new_variance_probe(&self, spare: Option<Box<Spare<'s>>>) -> Box<Checker<'p, 's>> {
+        let mut checker = Box::new(self.p.checker_reusing(spare));
+        checker.set_requested(self.expected);
+        checker.copy_left_out_from(self);
+        checker.stack_base = self.stack_base;
+        checker.stack_limit = self.stack_limit;
+        checker.stack_limit_of_rings = self.stack_limit_of_rings;
+        checker.most_stack_of_rings = self.most_stack_of_rings;
+        checker.is_stack_of_rings_known = self.is_stack_of_rings_known;
+        checker.lacks_stack_of_rings = self.lacks_stack_of_rings;
+        checker.begin_task(u32::MAX, 0);
+        checker.begin_probe();
+        // Inside another measurement a task neither claims nor shares.
+        checker.in_variance_computation = true;
+        checker
+    }
+
+    /// True if what has just been measured can't depend on which symbol of the cycle is measured first. That only decides
+    /// which comparisons find variances in progress and are assumed to hold. So it makes no difference if all comparisons by
+    /// variances of the cycle hold, the assumed ones included.
+    fn do_assumed_comparisons_hold(&mut self) -> bool {
+        let cycle = &self.variances_measured[self.measured_before_crossing..];
+        let is_decisive = |sym: Sym| self.decisive_symbols.contains(&sym);
+        let is_uncertain = |variances: &[u8]| {
+            let mut variances = variances.iter();
+            variances.any(|it| it & ALLOWS_STRUCTURAL_FALLBACK != 0)
+        };
+        if self.has_other_assumptions
+            || (cycle.iter()).any(|&(sym, variances)| is_decisive(sym) || is_uncertain(variances))
+        {
+            return false;
+        }
+        let before = (self.variances_measured.len(), self.measurements_crossed);
+        let reliability = self.reliability;
+        self.in_variance_computation = true;
+        let assumed = std::mem::take(&mut self.assumed_comparisons);
+        let hold = (assumed.iter()).all(|&(source, target)| self.is_assignable(source, target));
+        self.in_variance_computation = false;
+        self.reliability = reliability;
+        hold && (self.variances_measured.len(), self.measurements_crossed) == before
+    }
+
+    #[cold]
+    fn note_decisive_symbol(&mut self, sym: Sym) {
+        if !self.decisive_symbols.contains(&sym) {
+            self.decisive_symbols.push(sym);
+        }
+    }
+
+    /// Call where a comparison of two types with the data `sd` and `td` has failed.
+    #[inline]
+    fn note_failed_comparison(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if self.in_variance_computation {
+            self.note_failed_in_measurement(r, sd, td);
+        }
+    }
+
+    /// What's being measured is compared as well, and that fails in at least one direction. So it doesn't count.
+    #[cold]
+    fn note_failed_in_measurement(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if let (TypeData::Ref { target: s, .. }, TypeData::Ref { target: t, .. }) = (sd, td)
+            && s == t
+            && !(r.source_stack.is_empty() && r.target_stack.is_empty())
+        {
+            self.note_decisive_symbol(*s);
+        }
+    }
+
+    /// Call where `source` is taken to be related to `target`, because the variances that decide it are being measured.
+    fn note_assumed_comparison(&mut self, relation: Relation, source: TypeId, target: TypeId) {
+        match relation {
+            Relation::Assignable => self.assumed_comparisons.push((source, target)),
+            _ => self.has_other_assumptions = true,
+        }
+    }
+
+    fn note_variances_awaiting_commit(&mut self) {
+        let awaiting = self.variances_awaiting_commit.get_mut();
+        let uses_no_others =
+            (self.order_dependent.keys()).all(|noted| awaiting.iter().any(|(sym, _)| sym == noted));
+        if uses_no_others
+            && self.task.is_trusted_about_every_cycle()
+            && !self.task.overlaps_a_cycle_commit()
+            && !self.task.was_discarded()
+        {
+            awaiting.extend_from_slice(&self.variances_measured);
+        }
+    }
+
+    pub(super) fn share_variances_awaiting_commit(&self) {
+        let awaiting = self.variances_awaiting_commit.take();
+        if !awaiting.is_empty() && !self.task.is_trusted() && !self.task.was_discarded() {
+            self.p.share_variances(&awaiting, true, None);
+            if let Some(file) = self.task.file {
+                let mut by_file = self.p.variances_of_discarded_visits.lock();
+                by_file.extend(awaiting.iter().map(|&(sym, _)| (sym, file)));
+            }
+        }
+    }
+
+    /// True if a visit of this file that a limit discarded shared the variances of `sym`. The last visit measures them
+    /// again, because the queries in the measurement's cycles get their results from it.
+    fn measures_again(&self, sym: Sym) -> bool {
+        self.task.is_trusted()
+            && self.task.file.is_some_and(|file| {
+                self.p.variances_of_discarded_visits.lock().get(&sym) == Some(&file)
+            })
+    }
+
+    /// Call right after `relate_variances` on the type arguments `sources` and `targets` of `sym`.
+    /// `holds` means they're related.
     #[inline]
     fn note_compared_by_variances<const REPORT: bool>(
         &mut self,
@@ -2515,9 +3793,13 @@ impl<'p, 's> Checker<'p, 's> {
         targets: &[TypeId],
         holds: bool,
     ) {
-        if self.order_dependent_filter & Self::order_dependent_bit(sym) != 0
-            && let Some(&at) = self.order_dependent.get(&sym)
-        {
+        if !holds && self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
+        if let Some(&at) = self.order_dependent.get(&sym) {
+            self.order_dependent_uses += 1;
+            self.task.hold_back();
+            self.task.stop_writing_immediately();
             // How many pairs were compared.
             let count = match holds {
                 true => sources.len().min(targets.len()),
@@ -2543,29 +3825,18 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `infer_from_type_arguments` has read the variances of the first `count` type parameters of `sym`.
+    /// Call when `infer_from_type_arguments` has read the variances of the first `count` type parameters of `sym`.
     #[inline]
     pub(super) fn note_inferred_by_variances(&mut self, sym: Sym, count: usize) {
-        if self.order_dependent_filter & Self::order_dependent_bit(sym) != 0
-            && let Some(&at) = self.order_dependent.get(&sym)
-        {
+        if self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
+        if let Some(&at) = self.order_dependent.get(&sym) {
+            self.order_dependent_uses += 1;
+            self.task.hold_back();
+            self.task.stop_writing_immediately();
             let all = u32::MAX.checked_shr(32 - count.min(32) as u32).unwrap_or(0);
             self.task.order_dependent_variances[at as usize].inferred |= all;
-        }
-    }
-
-    fn is_marker_assignable(&mut self, source: TypeId, target: TypeId) -> bool {
-        self.is_marker_comparison = true;
-        let result = self.is_assignable(source, target);
-        self.is_marker_comparison = false;
-        result
-    }
-
-    /// `variances_of`, as a list.
-    fn variances_list(&mut self, sym: Sym) -> List<'p, u8> {
-        match self.p.variances.get_ref(&self.task, &sym) {
-            Some(known) => List::Kept(known),
-            None => List::Kept(self.variances_worker(sym)),
         }
     }
 
@@ -2642,6 +3913,24 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return Ternary::of(is_related);
         }
+        // The texts alone decide it. Such a comparison isn't stored, and `r.relation_count` doesn't count it.
+        if let TypeData::Template { texts, .. } = original_td
+            && relation != Relation::Identity
+            && self.is_definitely_not_related_to_template_literal(original_sd, texts, relation)
+        {
+            if REPORT {
+                let (source, _) = self.normalized_as(original_source, original_sd, false);
+                self.report_error_results(
+                    r,
+                    original_source,
+                    original_target,
+                    source,
+                    original_target,
+                    head,
+                );
+            }
+            return Ternary::FALSE;
+        }
         // The recursion stops here.
         if REPORT && self.is_stack_low() {
             self.report_error_results(
@@ -2664,21 +3953,27 @@ impl<'p, 's> Checker<'p, 's> {
             state
         };
         if source == target {
+            cold_path();
             return Ternary::TRUE;
         }
         if relation == Relation::Identity {
-            if self.flags(source) != self.flags(target) {
-                return Ternary::FALSE;
-            }
-            if self.flags(source) & tf::SINGLETON != 0 {
-                return Ternary::TRUE;
+            cold_path();
+            if !(is_object_kind(sd) && is_object_kind(td)) {
+                let flags = self.flags(source);
+                if flags != self.flags(target) {
+                    return Ternary::FALSE;
+                }
+                if flags & tf::SINGLETON != 0 {
+                    return Ternary::TRUE;
+                }
             }
             return self.recursive_type_related_to::<false>(
                 r, source, sd, target, td, STATE_NONE, recursion,
             );
         }
-        // A type parameter compared with exactly its constraint: very common.
+        // Fast path: a type parameter compared with exactly its constraint, which is very common.
         if is_type_param_kind(sd) && self.constraint_of_type_param(source) == Some(target) {
+            cold_path();
             return Ternary::TRUE;
         }
         // A source that is never null or undefined, compared with `X | null | undefined`, is
@@ -2700,8 +3995,11 @@ impl<'p, 's> Checker<'p, 's> {
                 td = self.data(target);
             }
         }
+        let are_distinct_literals =
+            are_literals_of_one_kind(sd, td) || Self::are_enum_members_with_other_values(sd, td);
         let error_reporter = REPORT.then_some(&mut *r);
         if !(is_from_related && source == original_source && target == original_target)
+            && !are_distinct_literals
             && (relation == Relation::Comparable
                 && !target.is_never()
                 && self.is_simple_type_related_to(target, td, source, sd, relation, None)
@@ -2711,17 +4009,25 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let source_is_structured_or_instantiable = is_structured_or_instantiable_kind(sd);
         if source_is_structured_or_instantiable || is_structured_or_instantiable_kind(td) {
+            if !REPORT
+                && r.is_for_query
+                && state & !STATE_REGULAR == 0
+                && is_object_literal_kind(sd)
+                && let Some(answer) = self.ask_about_nested_literal(r, source, target, state)
+            {
+                return answer;
+            }
             if state & (STATE_TARGET | STATE_REGULAR) == 0
                 && is_fresh_object_literal_kind(sd)
                 && self.has_excess_properties::<REPORT>(r, source, target)
             {
                 if REPORT {
-                    let shown = if self.has_alias(original_target) {
+                    let printed_target = if self.has_alias(original_target) {
                         original_target
                     } else {
                         target
                     };
-                    self.report_relation_error(r, head, source, shown);
+                    self.report_relation_error(r, head, source, printed_target);
                 }
                 return Ternary::FALSE;
             }
@@ -2733,8 +4039,9 @@ impl<'p, 's> Checker<'p, 's> {
                 && (relation != Relation::Comparable || self.is_unit(source))
                 && !(matches!(sd, TypeData::Ref { .. })
                     && self.is_reference_to_global(source, known::Object, 0))
-                && self.is_weak_type(target)
+                && self.is_weak_type_as(target, td)
                 && {
+                    cold_path();
                     let apparent = self.reduced_apparent_type_as_object(source);
                     self.members(apparent)
                         .is_some_and(|m| !m.shape().props.is_empty() || m.has_signatures())
@@ -2752,9 +4059,9 @@ impl<'p, 's> Checker<'p, 's> {
                         target
                     };
                     let mut is_intended_to_be_called = false;
-                    for construct in [false, true] {
+                    for kind in [SignatureKind::Call, SignatureKind::Construct] {
                         if !is_intended_to_be_called
-                            && let Some(&first) = self.signatures(source, construct).first()
+                            && let Some(&first) = self.signatures(source, kind).first()
                         {
                             let returned = self.sig_return(first);
                             is_intended_to_be_called =
@@ -2800,7 +4107,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if REPORT {
-            // `typeRelatedToSomeType` goes on with `getRegularTypeOfObjectLiteral(source)`.
+            // `typeRelatedToSomeType` continues with `getRegularTypeOfObjectLiteral(source)`.
             let regular = |c: &mut Self, ty| match state & STATE_REGULAR {
                 0 => ty,
                 _ => c.regular_type_of_object_literal(ty),
@@ -2829,7 +4136,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         // `isSignatureAssignableTo`
-        let mut r = Relater::new(Relation::Assignable, self.cycles);
+        let mut r = Relater::new(Relation::Assignable, self.cycles, self.scopes_begun);
         r.compares_types_assignable = true;
         self.compare_signatures_related::<false>(
             &mut r,
@@ -2854,7 +4161,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let (sd, td) = (self.data(source), self.data(target));
         // `ObjectFlagsJSLiteral` on the target itself: without noImplicitAny a JS literal accepts any property.
-        if !self.p.files.options.no_implicit_any && self.has_js_literal_flag(target) {
+        if self.has_js_literal_flag(target) {
             return false;
         }
         // A target that accepts anything accepts any object literal, but not any JSX attribute.
@@ -2866,10 +4173,6 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        // The type of an object literal checked under `CheckModeSkipContextSensitive` is fresh. It reaches the strict subtype relation
-        // through `removeSubtypes`. `chooseOverload` compares its `getRegularTypeOfObjectLiteral`, under the other relations.
-        let is_fresh_partial = r.relation == Relation::StrictSubtype
-            && matches!(sd, TypeData::Synth(shape) if shape.literal == Literalness::Partial);
         let mut reduced_target = target;
         let is_union = matches!(td, TypeData::Union(_));
         if is_union {
@@ -2897,19 +4200,17 @@ impl<'p, 's> Checker<'p, 's> {
             if is_jsx && bun_core::strings::contains_char(self.atoms().bytes(prop.name), b'-') {
                 continue;
             }
-            // `shouldCheckAsExcessProperty`: properties copied by a spread are not checked.
+            // `shouldCheckAsExcessProperty`: properties copied by a spread aren't checked.
             let written_here = match (&prop.source, literal) {
                 (PropSource::Literal(file, p), Some((of, e))) => {
                     *file == of && self.bound(of).prop_owner[p.idx()] == e
                 }
                 (PropSource::Literal(..), None) => true,
-                // The synthesized children property is declared in the attributes node, so it is
-                // checked like an explicit attribute. `JSX_CHILDREN` is set only where the
-                // attributes type is fresh. A property copied by a spread is declared elsewhere.
-                // A `Partial` shape holds only properties declared in the literal.
+                // The synthesized children property is declared in the attributes node, so it's checked like an
+                // explicit attribute. `JSX_CHILDREN` is set only where the attributes type is fresh. A property copied
+                // by a spread is declared elsewhere.
                 (PropSource::Type(_) | PropSource::Copy(..), None) => {
-                    is_fresh_partial
-                        || prop.flags.contains(PropFlags::WRITTEN)
+                    prop.flags.contains(PropFlags::DECLARED_IN_LITERAL)
                         || is_jsx && prop.flags.contains(PropFlags::JSX_CHILDREN)
                 }
                 _ => false,
@@ -2929,7 +4230,7 @@ impl<'p, 's> Checker<'p, 's> {
                             && let Some(owner) = self.bound(file).prop_owner[p.idx()].some()
                             && matches!(self.hir(file)[owner].kind, ExprKind::Jsx(_))
                         {
-                            let p = self.bound(file).declarations_of_literal_member(p)[0];
+                            let p = self.bound(file).first_declaration_of_literal_member(p);
                             let end = self.end_of_jsx_attr_name(file, p);
                             r.error_node = (file, self.hir(file)[p].pos, end);
                         }
@@ -2941,12 +4242,12 @@ impl<'p, 's> Checker<'p, 's> {
                     // `prop.ValueDeclaration`
                     let is_identifier = match Self::value_declaration(prop) {
                         Some(&PropSource::Literal(file, p)) if r.error_node.0 == file => {
-                            let p = self.bound(file).declarations_of_literal_member(p)[0];
-                            let (hir, written) = (self.hir(file), &self.hir(file)[p]);
-                            r.error_node = (file, written.pos, self.end_of_prop_name(file, p));
-                            matches!(written.key, PropKey::Name(_))
+                            let p = self.bound(file).first_declaration_of_literal_member(p);
+                            let (hir, prop_node) = (self.hir(file), &self.hir(file)[p]);
+                            r.error_node = (file, prop_node.pos, self.end_of_prop_name(file, p));
+                            matches!(prop_node.key, PropKey::Name(_))
                                 && !matches!(
-                                    hir.text.get(written.pos as usize),
+                                    hir.text.get(prop_node.pos as usize),
                                     Some(b'"' | b'\'' | b'.' | b'[' | b'0'..=b'9')
                                 )
                         }
@@ -2955,9 +4256,9 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut suggestion = None;
                     if is_identifier {
                         let properties = self.properties_of_type(error_target);
-                        let written = self.atoms().bytes(prop.name);
+                        let name_bytes = self.atoms().bytes(prop.name);
                         suggestion = self
-                            .suggested_property(written, properties)
+                            .suggested_property(name_bytes, properties)
                             .map(|i| Arg::Atom(properties[i].name));
                     }
                     match suggestion {
@@ -2990,21 +4291,28 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `ast.IsJsxOpeningLikeElement(node) || ast.IsJsxOpeningLikeElement(node.Parent)` for the error
-    /// node at `place`: an opening fragment, or the tag name of an opening element. No error node
+    /// node at `error_span`: an opening fragment, or the tag name of an opening element. No error node
     /// is a `JsxAttributes`.
-    fn is_in_jsx_opening_like_element(&self, place: Place) -> bool {
-        let hir = self.hir(place.0);
+    fn is_in_jsx_opening_like_element(&self, error_span: FileSpan) -> bool {
+        let hir = self.hir(error_span.0);
         hir.jsx.iter().any(|jsx| match jsx.tag.some() {
-            Some(tag) => (hir[tag].pos, hir[tag].end) == (place.1, place.2),
-            None => jsx.opening_end == place.2,
+            Some(tag) => (hir[tag].pos, hir[tag].end) == (error_span.1, error_span.2),
+            None => jsx.opening_end == error_span.2,
         })
     }
 
     /// `isTypeSubsetOf(globalObjectType, target)`
-    pub(super) fn contains_global_object_type(&self, target: TypeId) -> bool {
-        self.parts(target)
-            .iter()
-            .any(|&p| self.is_reference_to_global(p, known::Object, 0))
+    pub(super) fn contains_global_object_type(&mut self, target: TypeId) -> bool {
+        let is_large = self.has_many_members(target);
+        if is_large && let Some(&has_object) = self.unions_with_global_object.get(&target) {
+            return has_object;
+        }
+        let mut parts = self.parts(target).iter();
+        let has_object = parts.any(|&p| self.is_reference_to_global(p, known::Object, 0));
+        if is_large {
+            self.unions_with_global_object.insert(target, has_object);
+        }
+        has_object
     }
 
     /// `getTypeOfPropertyInType`
@@ -3026,7 +4334,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .and_then(|members| Some((members.resolved.prop(name)?, members.mapper))),
         };
         if let Some((prop, mapper)) = prop {
-            return self.type_of_prop_with_missing(prop, mapper);
+            return self.type_of_prop(prop, mapper);
         }
         let Some(members) = self.members_for_index_infos(t) else {
             return TypeId::UNDEFINED;
@@ -3044,7 +4352,10 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Intersection(parts) => parts
                 .iter()
                 .all(|&p| self.is_excess_property_check_target(p)),
-            TypeData::Substitution { base, .. } => self.is_excess_property_check_target(*base),
+            TypeData::Substitution { base, .. } => {
+                cold_path();
+                self.is_excess_property_check_target(*base)
+            }
             // `ObjectFlagsObjectLiteralPatternWithComputedProperties`: its other properties are
             // unknown.
             TypeData::Synth(shape) => shape.literal != Literalness::PatternWithComputedNames,
@@ -3056,21 +4367,25 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn is_known_property(&mut self, t: TypeId, name: Atom) -> bool {
         match self.data(t) {
             TypeData::Union(parts) | TypeData::Intersection(parts) => {
+                cold_path();
                 self.is_excess_property_check_target(t)
                     && parts.iter().any(|&p| self.is_known_property(p, name))
             }
-            TypeData::Substitution { base, .. } => self.is_known_property(*base, name),
+            TypeData::Substitution { base, .. } => {
+                cold_path();
+                self.is_known_property(*base, name)
+            }
             data => {
                 if !is_object_kind(data) {
                     return false;
                 }
                 let Some(members) = self.members(t) else {
+                    cold_path();
                     return true;
                 };
                 if members.resolved.prop(name).is_some()
                     || self
                         .applicable_index_info_for_name(&members, name)
-                        .map(|info| info.value)
                         .is_some()
                 {
                     return true;
@@ -3085,22 +4400,30 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `isWeakType`: properties, all of them optional, and nothing else.
+    /// `isWeakType`: the type has properties, all of them optional, and nothing else.
     pub(super) fn is_weak_type(&mut self, t: TypeId) -> bool {
         match self.data(t) {
-            data if is_object_kind(data) => self.members(t).is_some_and(|m| {
-                let s = m.whole_shape();
-                !s.props.is_empty()
-                    && s.call.is_empty()
-                    && s.construct.is_empty()
-                    && s.index.is_empty()
-                    && s.props
-                        .iter()
-                        .all(|p| p.flags.contains(PropFlags::OPTIONAL))
-            }),
-            TypeData::Substitution { base, .. } => self.is_weak_type(*base),
-            TypeData::Intersection(parts) => parts.iter().all(|&p| self.is_weak_type(p)),
-            _ => false,
+            data if is_object_kind(data) => self.members(t).is_some_and(|m| m.resolved.is_weak()),
+            TypeData::Substitution { base, .. } => {
+                cold_path();
+                self.is_weak_type(*base)
+            }
+            TypeData::Intersection(parts) => {
+                cold_path();
+                parts.iter().all(|&p| self.is_weak_type(p))
+            }
+            _ => {
+                cold_path();
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn is_weak_type_as(&mut self, t: TypeId, data: &TypeData) -> bool {
+        match is_object_kind(data) {
+            true => self.members(t).is_some_and(|m| m.resolved.is_weak()),
+            false => self.is_weak_type(t),
         }
     }
 
@@ -3120,7 +4443,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `filterPrimitivesIfContainsNonPrimitive`
     pub(super) fn filter_primitives_if_contains_non_primitive(&mut self, union: TypeId) -> TypeId {
-        if self.maybe_type_of_kind(union, |_, m| m == TypeId::OBJECT) {
+        if self.maybe_type_of_kind(union, tf::NON_PRIMITIVE) {
             let result = self.filter(union, |c, m| !c.has_primitive_flag(m));
             if !result.is_never() {
                 return result;
@@ -3129,7 +4452,7 @@ impl<'p, 's> Checker<'p, 's> {
         union
     }
 
-    /// `findMatchingDiscriminantType`. `is_related_to`: `isRelatedTo`, as "is not `TernaryFalse`".
+    /// `findMatchingDiscriminantType`. `is_related_to` is `isRelatedTo`, reduced to "isn't `TernaryFalse`".
     pub(super) fn find_matching_discriminant_type(
         &mut self,
         source: TypeId,
@@ -3144,17 +4467,17 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(matching);
         }
         let sm = self.members(source)?;
-        let telling: SmallVec<[&Prop; 4]> = sm
+        let discriminants: SmallVec<[&Prop; 4]> = sm
             .shape()
             .props
             .iter()
             .filter(|p| self.is_discriminant_property(target, p.name))
             .collect();
-        if telling.is_empty() {
+        if discriminants.is_empty() {
             return None;
         }
         let mut items: SmallVec<[(Atom, TypeId); 8]> = SmallVec::new();
-        for prop in telling {
+        for prop in discriminants {
             items.push((prop.name, self.type_of_prop(prop, sm.mapper)));
         }
         let discriminated = self.discriminate_by_items(target, &items, is_related_to);
@@ -3164,7 +4487,7 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── unions and intersections ─────────────────────────────
 
     /// `unionOrIntersectionRelatedTo`. The order matters: unions before intersections, "each"
-    /// before "some". `sd`, `td`: the `TypeData` of `source` and `target`.
+    /// before "some". `sd` and `td` are the `TypeData` of `source` and `target`.
     fn union_or_intersection_related_to_as<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -3193,7 +4516,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return Ternary::TRUE;
             }
-            // `TypeFlagsPrimitive`: `boolean` and an enum have it, some of the members of an enum have not.
+            // `TypeFlagsPrimitive`: `boolean` and an enum have it, but a union of only some members of an enum doesn't.
             if REPORT && !self.is_boolean(source) && self.union_enum_symbol(source).is_none() {
                 return if r.relation == Relation::Comparable {
                     self.some_type_related_to_type::<true>(r, source, target, state)
@@ -3211,7 +4534,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `getRegularTypeOfObjectLiteral`: the regular type is no longer fresh but is still an
             // object literal type, which is what allows a subtype to omit optional properties, and
             // still a JSX attributes type, where a name with a hyphen is always known. Nothing in
-            // it is widened: alternatives do not get each other's properties.
+            // it is widened, so alternatives don't get each other's properties.
             let state = if is_object_literal_kind(sd) {
                 if state & STATE_REGULAR == 0 {
                     self.resolve_spread_symbols_of_regular_literal(source);
@@ -3233,7 +4556,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `2`.
         let mut source = source;
         if r.relation == Relation::Comparable && self.has_primitive_flag_as(target, td) {
-            let types = self.parts_of_intersection(source);
+            let types = self.constituents(source);
             let constraints: SmallVec<[TypeId; 8]> = types
                 .iter()
                 .map(|&t| {
@@ -3260,15 +4583,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // Not reported: whether some member of it is related gives no useful elaboration.
+        // Not reported, because whether some member of it is related gives no useful elaboration.
         self.some_type_related_to_type::<false>(r, source, target, STATE_SOURCE)
-    }
-
-    fn parts_of_intersection(&self, t: TypeId) -> &'p [TypeId] {
-        match self.data(t) {
-            TypeData::Intersection(parts) => parts,
-            _ => self.parts(t),
-        }
     }
 
     pub(super) fn constituents(&self, t: TypeId) -> &'p [TypeId] {
@@ -3278,7 +4594,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `constituents`, and whether `t` is a union.
+    /// `constituents`, plus a flag that's true if `t` is a union.
     #[inline]
     fn constituents_and_is_union(&self, t: TypeId) -> (&'p [TypeId], bool) {
         match self.data(t) {
@@ -3300,6 +4616,10 @@ impl<'p, 's> Checker<'p, 's> {
         if is_union && self.contains_type(types, target) {
             return Ternary::TRUE;
         }
+        let as_met = (REPORT && is_union)
+            .then(|| self.members_as_met(types))
+            .flatten();
+        let types = as_met.as_deref().unwrap_or(types);
         for (i, &t) in types.iter().enumerate() {
             let related = if REPORT && i + 1 == types.len() {
                 self.is_related_to_ex::<true>(r, t, target, REC_SOURCE, state)
@@ -3323,14 +4643,28 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Ternary {
         let mut result = Ternary::TRUE;
         let sources = self.constituents(source);
+        if REPORT && let Some(sources) = self.members_as_met(sources) {
+            for t in sources {
+                let related = self.is_related_to_ex::<true>(r, t, target, REC_SOURCE, state);
+                if !related.holds() {
+                    return Ternary::FALSE;
+                }
+                result &= related;
+            }
+            return result;
+        }
         let StrippedTarget {
             targets,
             skipped,
             count,
             corresponds,
         } = self.undefined_stripped_target_if_needed(sources, target);
-        for (i, &t) in sources.iter().enumerate() {
-            // Many unions are mappings of one another: the members at the same index are related.
+        let (mut walk, in_common) = self.begin_literal_walk(sources, target);
+        for (i, &t) in sources.iter().enumerate().skip(in_common) {
+            if self.is_ahead(&mut walk, t) {
+                continue;
+            }
+            // Many unions are mappings of one another, so the members at the same index are related.
             if corresponds {
                 let at = i % count;
                 let at = if at < skipped.start {
@@ -3353,9 +4687,59 @@ impl<'p, 's> Checker<'p, 's> {
         result
     }
 
+    /// The walk over the constituents of `target`, and how many of `sources` it begins with, which the walk is already past.
+    fn begin_literal_walk(&self, sources: &[TypeId], target: TypeId) -> (LiteralWalk<'p>, usize) {
+        let targets: &'p [TypeId] = match self.data(target) {
+            TypeData::Union(parts) if parts.len() >= MANY_TARGETS => parts,
+            _ => return (LiteralWalk::default(), 0),
+        };
+        let only_literals = self.types().member_flags(target) & !tf::LITERAL == 0;
+        let in_common = match only_literals {
+            true => common_prefix_len(sources, targets),
+            false => 0,
+        };
+        let walk = LiteralWalk {
+            ahead: &targets[in_common..],
+            only_literals,
+            members: targets,
+        };
+        (walk, in_common)
+    }
+
+    /// True if `walk` has `t` ahead of it. The members of a filtered union are met on one way through the union.
+    fn is_ahead(&self, walk: &mut LiteralWalk<'p>, t: TypeId) -> bool {
+        if self.is_literal_ahead(walk, t) {
+            return true;
+        }
+        let found = walk.members.iter().position(|&member| member == t);
+        walk.members = found.map_or(&[], |at| &walk.members[at + 1..]);
+        found.is_some()
+    }
+
+    /// True if `t` is a literal that `walk` has ahead of it. The walk moves behind `t`, or to where it would be.
+    #[inline]
+    fn is_literal_ahead(&self, walk: &mut LiteralWalk<'p>, t: TypeId) -> bool {
+        let Some((&first, rest)) = walk.ahead.split_first() else {
+            return false;
+        };
+        if walk.only_literals && first == t {
+            walk.ahead = rest;
+            return true;
+        }
+        if self.flags(t) & tf::LITERAL == 0 {
+            return false;
+        }
+        let (is_found, passed) = match self.binary_search_types(walk.ahead, t) {
+            Ok(at) => (true, at + 1),
+            Err(at) => (false, at),
+        };
+        walk.ahead = &walk.ahead[passed..];
+        is_found
+    }
+
     /// `getUndefinedStrippedTargetIfNeeded`: `undefined`, which optionality adds, would break the
-    /// positional correspondence with `sources`. Its position in a union: the constituents are in
-    /// the order of `CompareTypes`, which starts with the flags.
+    /// positional correspondence with `sources`. It's found by position, because a union's
+    /// constituents are in `CompareTypes` order, which starts with the flags.
     fn undefined_stripped_target_if_needed(
         &self,
         sources: &[TypeId],
@@ -3419,16 +4803,20 @@ impl<'p, 's> Checker<'p, 's> {
             // A literal is related to a union of primitives only if the union contains it, in its
             // fresh or its regular form, or contains its primitive type.
             let sd = self.data(source);
-            let is_such_a_literal = match sd {
+            let is_plain_literal = match sd {
                 TypeData::StringLit { .. }
                 | TypeData::BoolLit { .. }
                 | TypeData::BigIntLit { .. } => true,
-                TypeData::NumberLit { .. } => r.relation.is_subtype(),
+                // Beyond that, a number is only assignable to an enum or to a member of one.
+                TypeData::NumberLit { .. } => {
+                    r.relation.is_subtype()
+                        || self.types().member_flags(target) & tf::ENUM_LIKE == 0
+                }
                 _ => false,
             };
             if r.relation != Relation::Comparable
-                && is_such_a_literal
-                && types.iter().all(|&t| is_primitive_kind(self.data(t)))
+                && is_plain_literal
+                && self.is_union_of_primitives(target)
             {
                 let alternate = self.with_freshness(source, !is_fresh_literal_kind(sd));
                 let primitive = match sd {
@@ -3438,12 +4826,7 @@ impl<'p, 's> Checker<'p, 's> {
                     _ => None,
                 };
                 // Pattern literal types are primitives too, and need a full comparison.
-                if !types.iter().any(|&t| {
-                    matches!(
-                        self.data(t),
-                        TypeData::Template { .. } | TypeData::StringMapping { .. }
-                    )
-                }) {
+                if !self.maybe_type_of_kind(target, tf::TEMPLATE_LITERAL | tf::STRING_MAPPING) {
                     return Ternary::of(
                         primitive.is_some_and(|p| self.contains_type(types, p))
                             || self.contains_type(types, alternate),
@@ -3474,6 +4857,12 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         Ternary::FALSE
+    }
+
+    /// True if every member of `union` is primitive.
+    fn is_union_of_primitives(&self, union: TypeId) -> bool {
+        // An intersection is never primitive.
+        self.types().member_flags(union) & !tf::PRIMITIVE == 0 && !self.may_be_reduced(union)
     }
 
     /// `typeRelatedToEachType`
@@ -3515,15 +4904,25 @@ impl<'p, 's> Checker<'p, 's> {
 
     // ───────────────────────────── recursive types ─────────────────────────────
 
-    /// `isTypeReferenceWithGenericArguments`. A tuple is a reference to its tuple target. A marker does not count as a type
-    /// parameter: the reliability flags cached with a comparison depend on its markers, so it must not share a key with a
-    /// comparison that has type parameters in their place.
+    /// `isTypeReferenceWithGenericArguments`. A tuple is a reference to its tuple target. A marker
+    /// doesn't count as a type parameter. The reliability flags cached with a comparison depend on its
+    /// markers, so it must not share a key with a comparison that has type parameters in their place.
     #[inline]
     fn is_type_reference_with_generic_arguments(&self, t: TypeId) -> bool {
         self.has_type_variables(t) && self.has_generic_arguments(t)
     }
 
     fn has_generic_arguments(&self, t: TypeId) -> bool {
+        if let Some(known) = self.types().has_generic_arguments(t) {
+            return known;
+        }
+        // The worker reads the type and its type arguments.
+        let has_generic_arguments = self.has_generic_arguments_worker(t);
+        (self.types()).set_has_generic_arguments(t, has_generic_arguments);
+        has_generic_arguments
+    }
+
+    fn has_generic_arguments_worker(&self, t: TypeId) -> bool {
         // `isNonDeferredTypeReference`
         let (TypeData::Ref {
             args: TypeArguments::Given(args),
@@ -3545,7 +4944,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTupleKey`: the element flags, the labels and `readonly` identify a tuple target. A label
-    /// is hashed by its text: the id of an atom of a HIR depends on which parser thread came first.
+    /// is hashed by its text, because the id of a HIR atom depends on which parser thread came first.
     fn write_tuple_target(&self, hasher: &mut FxHasher, flags: &[ElemFlags], readonly: bool) {
         hasher.write_u8(if readonly { b'!' } else { b't' });
         hasher.write_usize(flags.len());
@@ -3604,7 +5003,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getRelationKey`. The second value is `constrained`: a constrained type parameter was written by id.
+    /// `getRelationKey`. The second value is `constrained`, true if a constrained type parameter was written by id.
     #[inline]
     pub(super) fn relation_key(
         &mut self,
@@ -3617,7 +5016,7 @@ impl<'p, 's> Checker<'p, 's> {
         let flags = relation as u8 | state << 4;
         // tsgo orders the pair by id. The order decides how `generic_relation_key` numbers the type parameters.
         let is_swapped =
-            relation == Relation::Identity && self.creation_order(source, target).is_gt();
+            relation == Relation::Identity && self.content_order(source, target).is_gt();
         let (source, target) = if is_swapped {
             (target, source)
         } else {
@@ -3631,8 +5030,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.generic_relation_key(source, target, flags, ignore_constraints)
     }
 
-    /// `relation_key` that does not ignore constraints. `sd`, `td`: the `TypeData` of `source` and
-    /// `target`.
+    /// `relation_key` that doesn't ignore constraints. `sd` and `td` are the `TypeData` of `source` and `target`.
     #[inline]
     fn relation_key_as(
         &mut self,
@@ -3647,17 +5045,28 @@ impl<'p, 's> Checker<'p, 's> {
         let is_reference =
             |data: &TypeData| matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. });
         if is_reference(sd) && is_reference(td) {
-            return self.relation_key(source, target, relation, state, false);
+            return self.relation_key_of_references(source, target, relation, state);
         }
         let flags = relation as u8 | state << 4;
-        if relation == Relation::Identity && self.creation_order(source, target).is_gt() {
+        if relation == Relation::Identity && self.content_order(source, target).is_gt() {
             (Key(target, source, flags), false)
         } else {
             (Key(source, target, flags), false)
         }
     }
 
-    /// `writeGenericTypeReferences`. `flags`: those of the key.
+    #[inline(never)]
+    fn relation_key_of_references(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+        relation: Relation,
+        state: u8,
+    ) -> (Key, bool) {
+        self.relation_key(source, target, relation, state, false)
+    }
+
+    /// `writeGenericTypeReferences`. `flags` are the key's flags.
     fn generic_relation_key(
         &mut self,
         source: TypeId,
@@ -3676,12 +5085,13 @@ impl<'p, 's> Checker<'p, 's> {
         self.write_type_reference(&mut key, source, 0, ignore_constraints);
         key.hasher.write_u8(b',');
         self.write_type_reference(&mut key, target, 0, ignore_constraints);
-        // A constraint that could not be resolved does not tell whether its type parameter is constrained.
+        // If a constraint couldn't be resolved, it's unknown whether its type parameter is constrained.
         if self.cycles != cycles_before {
             return (Key(source, target, flags), false);
         }
         let hash = key.hasher.finish();
-        // In a hash the bit `LOCAL` is noise. Symbols, indices and published ids are the same for every task, now and later.
+        // In a hash the bit `LOCAL` is noise. Symbols, indices and published ids are the same for
+        // every task, now and later.
         let local = match key.has_own_id {
             true => crate::local::LOCAL,
             false => 0,
@@ -3696,8 +5106,9 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    /// The key of the comparison that `recursive_type_related_to` makes. `sd`, `td`: the `TypeData`
-    /// of `source` and `target`.
+    /// Returns the key of the comparison that `recursive_type_related_to` makes. `sd` and `td` are
+    /// the `TypeData` of `source` and `target`.
+    #[inline]
     fn recursive_relation_key(
         &mut self,
         r: &mut Relater,
@@ -3723,9 +5134,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `recursiveTypeRelatedTo`: the cached result if there is one; `Maybe` if the comparison is in
-    /// progress or if both types expand infinitely; otherwise a structural comparison. `sd`, `td`:
-    /// the `TypeData` of `source` and `target`.
+    /// `recursiveTypeRelatedTo`. Returns the cached result if there is one, `MAYBE` if the
+    /// comparison is in progress or both types expand infinitely, and otherwise compares
+    /// structurally. `sd` and `td` are the `TypeData` of `source` and `target`.
     fn recursive_type_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -3737,6 +5148,7 @@ impl<'p, 's> Checker<'p, 's> {
         recursion: u8,
     ) -> Ternary {
         if r.overflow {
+            cold_path();
             return Ternary::FALSE;
         }
         let RecursiveRelationKey {
@@ -3746,176 +5158,447 @@ impl<'p, 's> Checker<'p, 's> {
         } = self.recursive_relation_key(r, source, sd, target, td, state);
         let cached = match missed {
             true => None,
-            false => self.p.relations.get(&self.task, &key),
+            false if r.is_for_query => self.relations_of_query.get(&key).copied(),
+            false => self.known_relation(&key),
         };
         if let Some(entry) = cached
             // A cached failure is recomputed to produce its error elaboration.
-            && !(REPORT && entry & FAILED != 0 && entry & OVERFLOW == 0)
+            && !(REPORT && entry & FAILED != 0 && entry & COMPLEXITY_OVERFLOW == 0)
         {
             self.reliability |= entry & (REPORTS_UNMEASURABLE | REPORTS_UNRELIABLE);
-            if REPORT && entry & OVERFLOW != 0 {
-                let code = if entry & COMPLEXITY_OVERFLOW != 0 {
-                    2859
-                } else {
-                    2321
-                };
-                self.report_error(r, code, &[Arg::Type(source), Arg::Type(target)]);
+            if REPORT && entry & COMPLEXITY_OVERFLOW != 0 {
+                self.report_error(r, 2859, &[Arg::Type(source), Arg::Type(target)]);
             }
             if entry & COMPLEXITY_OVERFLOW != 0 {
+                cold_path();
                 // The comparison was aborted when it ran.
                 r.hit_cached_overflow = true;
             }
-            return Ternary::of(entry & SUCCEEDED != 0);
+            let succeeded = entry & SUCCEEDED != 0;
+            if !succeeded {
+                self.note_failed_comparison(r, sd, td);
+            }
+            return Ternary::of(succeeded);
         }
-        if !REPORT && r.caches_failures && r.failed.contains(&key) {
+        if !REPORT && r.stores_failures_locally && r.failed.contains(&key) {
+            cold_path();
             return Ternary::FALSE;
         }
-        if r.relation_count <= 0 {
+        let waiting = if r.is_for_query {
+            r.maybe_keys.len() as i32
+        } else {
+            0
+        };
+        if r.relation_count <= waiting {
+            if !r.is_for_query {
+                self.note_gave_up();
+            }
             r.overflow = true;
             return Ternary::FALSE;
         }
-        // The key is inserted into the set here, and removed on every path that does not start the
-        // comparison after all.
-        if !r.maybe_keys_set.insert(key) {
+        if r.has_maybe_key(key) {
             return Ternary::MAYBE;
         }
         // `broadestEquivalentId`: the key the comparison would have if no type parameter had a constraint.
         if constrained {
+            cold_path();
             let (broadest, _) = self.relation_key(source, target, r.relation, state, true);
-            if broadest != key && r.maybe_keys_set.contains(&broadest) {
-                r.maybe_keys_set.remove(&key);
+            if broadest != key && r.has_maybe_key(broadest) {
                 return Ternary::MAYBE;
             }
         }
-        let is_too_deep = r.source_stack.len() == 100 || r.target_stack.len() == 100;
-        if is_too_deep || self.is_stack_low() {
-            r.is_too_deep |= is_too_deep;
-            r.maybe_keys_set.remove(&key);
+        // A backstop for infinite recursion that `is_deeply_nested_type` didn't catch. Which comparison is the 100th
+        // depends on where the outermost one started and on what is cached, so only the last round's task answers. Any
+        // other task is discarded, and ends the comparison right away. The results that follow from the answer stay in
+        // the task, like those of `REC_BOTH` below. A question of `aot::Queries` is given up: what is built on its answer takes no comparison on trust.
+        if r.source_stack.len() == 100 || r.target_stack.len() == 100 {
+            if r.is_for_query {
+                r.overflow = true;
+                return Ternary::FALSE;
+            }
+            self.note_gave_up();
+            if self.task.was_discarded() {
+                r.overflow = true;
+                return Ternary::FALSE;
+            }
+            self.comparisons_of_deeply_nested_types += 1;
+            return Ternary::MAYBE;
+        }
+        if self.is_stack_low() || self.rejects_comparison() {
             r.overflow = true;
             return Ternary::FALSE;
         }
         let maybe_start = r.maybe_keys.len();
-        let scope = self.begin_scope();
-        r.maybe_keys.push(key);
+        let variance_reads = self.in_progress_variance_reads;
+        let (scope, other_taints) = (self.begin_scope(), self.taints_not_by_circular_returns);
+        let returns_inferred = self.returns_inferred;
+        let cuts = self.comparisons_of_deeply_nested_types;
+        let any_returns = self.any_returns_in_resolution;
+        r.push_maybe_key(key);
         let save_expanding = r.expanding;
+        // A member of a union or a constraint is pushed on one stack only, so an index doesn't give the push order.
+        let push = 2 * (r.source_stack.len() + r.target_stack.len()) as u32;
         if recursion & REC_SOURCE != 0 {
-            r.source_stack.push(source);
+            r.source_stack.push((source, push + 1));
             if r.expanding & REC_SOURCE == 0
                 && r.source_stack.len() >= 3
-                && self.is_last_deeply_nested(&r.source_stack, &mut r.source_identities, 3)
+                && self.is_last_deeply_nested(
+                    [&r.source_stack, &r.target_stack],
+                    RelationSide::Source,
+                    &mut r.source_identities,
+                )
             {
-                r.expanding |= REC_SOURCE;
+                let is_among_aliases =
+                    self.is_among_declared_aliases(&r.source_stack, &r.not_pushed, r.first_scope);
+                r.expanding |= match is_among_aliases {
+                    true => REC_SOURCE << REC_AMONG_ALIASES,
+                    false => REC_SOURCE,
+                };
             }
+        } else {
+            r.not_pushed.push((source, push + 1));
         }
         if recursion & REC_TARGET != 0 {
-            r.target_stack.push(target);
+            r.target_stack.push((target, push));
             if r.expanding & REC_TARGET == 0
                 && r.target_stack.len() >= 3
-                && self.is_last_deeply_nested(&r.target_stack, &mut r.target_identities, 3)
+                && self.is_last_deeply_nested(
+                    [&r.source_stack, &r.target_stack],
+                    RelationSide::Target,
+                    &mut r.target_identities,
+                )
             {
-                r.expanding |= REC_TARGET;
+                let is_among_aliases =
+                    self.is_among_declared_aliases(&r.target_stack, &r.not_pushed, r.first_scope);
+                r.expanding |= match is_among_aliases {
+                    true => REC_TARGET << REC_AMONG_ALIASES,
+                    false => REC_TARGET,
+                };
             }
+        } else {
+            r.not_pushed.push((target, push));
         }
         let save_reliability = std::mem::replace(&mut self.reliability, 0);
-        let result = if r.expanding == REC_BOTH {
+        let after_failed_variances = self.comparisons_after_failed_variances;
+        let result = if r.expanding & REC_BOTH != 0
+            && (r.expanding | r.expanding >> REC_AMONG_ALIASES) & REC_BOTH == REC_BOTH
+        {
+            cold_path();
             self.comparisons_of_deeply_nested_types += 1;
+            self.task.hold_back();
             Ternary::MAYBE
         } else {
             self.structured_type_related_to::<REPORT>(r, source, sd, target, td, state)
         };
+        // Without `REPORT` the same comparison fails.
+        if REPORT
+            && result.holds()
+            && self.comparisons_after_failed_variances != after_failed_variances
+        {
+            self.close_cycle(self.stack.len().saturating_sub(1));
+            // A task that finds this result has run no query for it, and what it infers from it is stored further down.
+            self.task.log_at_cycles_until_idle();
+        }
+        // Past the limit, the entry waits for the commit. An entry about the visited file is never shared in the
+        // first place, as long as it isn't held back. If it were, the commit would publish it.
+        if !r.is_for_query
+            && r.relation_count < r.waits_for_commit_below
+            && !key.is_of_visited_file(&self.task.own)
+        {
+            cold_path();
+            self.task.hold_back();
+        }
+        let limits = scope.counters.1;
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
         let stored = self.end_scope(scope).ok();
+        // tsc stores the result no matter what the comparison ran into. One that got the error type from a circular
+        // type resolution is found from then on, so it doesn't ask for that type again.
+        let is_circular = stored.is_none()
+            && self.limits == limits
+            && self.taints_not_by_circular_returns == other_taints;
+        // A task that found the result wouldn't ask for the type here. It would infer it later, when `this` or a
+        // parameter of the function can have another type.
+        let is_circular = is_circular
+            || stored.is_some() && self.returns_inferred != returns_inferred && self.task.commits();
+        let replaces = self.in_progress_variance_reads != variance_reads;
         let propagating = self.reliability;
         self.reliability |= save_reliability;
         if recursion & REC_SOURCE != 0 {
             r.source_stack.pop();
+            if r.source_identities.len() > r.source_stack.len() {
+                r.source_identities.truncate(r.source_stack.len());
+            }
+        } else {
+            r.not_pushed.pop();
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.pop();
+            if r.target_identities.len() > r.target_stack.len() {
+                r.target_identities.truncate(r.target_stack.len());
+            }
+        } else {
+            r.not_pushed.pop();
         }
         r.expanding = save_expanding;
         if result.holds() {
             if result == Ternary::TRUE || r.source_stack.is_empty() && r.target_stack.is_empty() {
                 // Results that were true under assumptions are definite now that no assumption is
                 // left. Unknown results stay unknown.
-                self.reset_maybe_stack(
-                    r,
-                    maybe_start,
-                    propagating,
-                    result == Ternary::TRUE || result == Ternary::MAYBE,
-                    stored,
-                    REPORT,
+                // Where two types count as deeply nested depends on the comparisons around this one.
+                let is_cut = self.comparisons_of_deeply_nested_types != cuts;
+                let outer_per_task = std::mem::replace(
+                    &mut self.stores_relations_per_task,
+                    is_cut && self.task.commits() || is_circular,
                 );
+                let stored = stored.or_else(|| is_circular.then(Stored::new));
+                let keys = match result == Ternary::TRUE || result == Ternary::MAYBE {
+                    true if REPORT || replaces => MaybeKeys::SucceededReplacing,
+                    true => MaybeKeys::Succeeded,
+                    false => MaybeKeys::Forgotten,
+                };
+                self.reset_maybe_stack(r, maybe_start, propagating, keys, stored);
+                self.stores_relations_per_task = outer_per_task;
             }
         } else {
-            // A result that is false under assumptions is false without them, and so is one that
-            // an overflow has cut off. Not so where the native stack ran low, which is no overflow
-            // in typescript-go.
-            let is_cut_short = r.overflow && !r.is_too_deep && r.relation_count > 0;
-            if r.caches_failures {
+            self.note_failed_comparison(r, sd, td);
+            if !r.replaces.is_empty() {
+                self.forget_replaced_comparison(r, key);
+            }
+            // A result that's false under assumptions is false without them, and so is one that an overflow cut
+            // off. That doesn't hold if the native stack ran low, which isn't an overflow in typescript-go.
+            let is_cut_short = r.overflow && (r.is_for_query || r.relation_count > 0);
+            if r.stores_failures_locally {
+                cold_path();
                 if !is_cut_short {
                     r.failed.insert(key);
+                    if let Some(stored) = stored {
+                        let entry = FAILED | propagating;
+                        r.failures_to_store.push((key, entry, stored, replaces));
+                    }
+                }
+            } else if is_circular {
+                cold_path();
+                if !is_cut_short && cached.is_none() {
+                    let relations = match r.is_for_query {
+                        true => &mut self.relations_of_query,
+                        false => &mut self.relations_of_this_task,
+                    };
+                    relations.entry(key).or_insert(FAILED | propagating);
                 }
             } else if let Some(stored) = stored
                 && !is_cut_short
                 && cached.is_none()
             {
-                self.insert_relation(key, FAILED | propagating, stored);
+                // A variance measurement during this comparison may have compared the same generic key and stored its own
+                // result. As in typescript-go, this one replaces it (see `note_variance_cycle`).
+                // Otherwise the first result stays. That matches typescript-go's output where a comparison re-enters
+                // itself through the type of a variable whose initializer is being checked.
+                match replaces {
+                    _ if r.is_for_query => {
+                        self.relations_of_query.insert(key, FAILED | propagating);
+                    }
+                    true => self.set_relation(key, FAILED | propagating, stored),
+                    false => self.insert_relation(key, FAILED | propagating, stored),
+                }
             }
             r.relation_count -= 1;
-            self.reset_maybe_stack(r, maybe_start, propagating, false, stored, REPORT);
+            r.forget_maybe_keys_from(maybe_start);
+        }
+        // After `forget_replaced_comparison`, because an entry that is there stays.
+        if has_any_for_return && !r.is_for_query && !r.overflow {
+            self.keep_any_return_comparison(key, result, propagating);
         }
         result
     }
 
     #[inline]
-    /// `checkTypeRelatedToEx` after a run with `reportErrors` that set `r.overflow`: the code of the
-    /// error. The comparison is recorded as failed, "such that we don't attempt the overflowing
-    /// operation again". `None`: the native stack ran low, which is no overflow in typescript-go.
+    /// `checkTypeRelatedToEx` after a run with `reportErrors` that set `r.overflow`. Returns the error
+    /// code. The comparison is recorded as failed, "such that we don't attempt the overflowing operation
+    /// again". Returns `None` if the native stack ran low, which isn't an overflow in typescript-go.
     pub(super) fn record_overflow(
         &mut self,
         r: &Relater,
         source: TypeId,
         target: TypeId,
     ) -> Option<u32> {
-        let (code, kind) = match () {
-            _ if r.relation_count <= 0 => (2859, COMPLEXITY_OVERFLOW),
-            _ if r.is_too_deep => (2321, STACK_DEPTH_OVERFLOW),
-            _ => return None,
-        };
-        self.set_relation_overflow(source, target, r.relation, kind);
-        Some(code)
+        if r.relation_count > 0 {
+            return None;
+        }
+        self.set_relation_overflow(source, target, r.relation);
+        Some(2859)
     }
 
-    /// `relation.set(id, RelationComparisonResultFailed|kind)` of `checkTypeRelatedToEx`. It
-    /// replaces the plain failure that `recursive_type_related_to` has stored for the two types.
-    fn set_relation_overflow(
-        &mut self,
-        source: TypeId,
-        target: TypeId,
-        relation: Relation,
-        kind: u8,
-    ) {
+    /// `relation.set(id, RelationComparisonResultFailed|RelationComparisonResultComplexityOverflow)`
+    /// of `checkTypeRelatedToEx`. It replaces the plain failure that `recursive_type_related_to` has
+    /// stored for the two types.
+    fn set_relation_overflow(&mut self, source: TypeId, target: TypeId, relation: Relation) {
+        self.note_gave_up();
         let (key, _) = self.relation_key(source, target, relation, STATE_NONE, false);
         let scope = self.begin_scope();
         if let Ok(stored) = self.end_scope_as(scope, false) {
-            self.set_relation(key, FAILED | kind, stored);
+            self.set_relation(key, FAILED | COMPLEXITY_OVERFLOW, stored);
         }
     }
 
     /// `relation.set(key, entry)`
     fn set_relation(&mut self, key: Key, entry: u8, stored: Stored) {
-        if self.p.relations.get(&self.task, &key).is_none() {
+        if self.stores_relations_per_task || self.p.relations.get(&self.task, &key).is_none() {
             self.insert_relation(key, entry, stored);
         } else {
             (self.p.relations).rewrite(&self.task, key, entry, stored);
+            // The failure is published already.
+            if entry & SUCCEEDED != 0 && self.p.relations.get(&self.task, &key) != Some(entry) {
+                self.relations_of_this_task.insert(key, entry);
+            }
+        }
+    }
+
+    /// `getNonCircularReturnTypeOfSignature`, for the comparisons of `r`.
+    fn return_type_to_compare(&mut self, r: &mut Relater, sig: SigId) -> TypeId {
+        if let Some(cached_type) = self.cached_return_type(sig) {
+            return cached_type;
+        }
+        let waiting = std::mem::take(&mut r.maybe_keys);
+        self.comparisons_waiting_for_returns.push(waiting);
+        let stored_before = self.replaced_any_return_comparisons.len();
+        let ty = self.non_circular_return_type_of_signature(sig);
+        r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
+        if self.replaced_any_return_comparisons.len() > stored_before {
+            self.take_over_any_return_comparisons(r, stored_before);
+        }
+        ty
+    }
+
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. If that
+    /// one compares the same types, it replaces the entry. It's only valid for the task, which began there.
+    #[cold]
+    #[inline(never)]
+    fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
+        let entry = match result {
+            Ternary::TRUE => SUCCEEDED,
+            _ if result.holds() => return,
+            _ => FAILED,
+        };
+        self.insert_relation_of_this_task(key, entry | propagating);
+    }
+
+    fn insert_relation_of_this_task(&mut self, key: Key, entry: u8) {
+        let entries = &mut self.relations_of_this_task;
+        let count = entries.len();
+        entries.entry(key).or_insert(entry);
+        if entries.len() != count
+            && (self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key))
+        {
+            self.replaced_any_return_comparisons.push(key);
+        }
+    }
+
+    /// `r` has the return type that it waited for. `r.relation.get` finds what was stored since `stored_before` for the
+    /// comparisons that `r` has in progress, until `r.relation.set` stores their own results. So the entries stay, and
+    /// `r` notes which ones its results replace.
+    #[cold]
+    #[inline(never)]
+    fn take_over_any_return_comparisons(&mut self, r: &mut Relater, stored_before: usize) {
+        let in_progress = &r.maybe_keys;
+        let stored = &mut self.replaced_any_return_comparisons;
+        (r.replaces).extend(stored.extract_if(stored_before.., |key| in_progress.contains(key)));
+    }
+
+    /// `r` has its own result for `key`. If `r` took over an entry for it, that entry goes, as with `r.relation.set`.
+    #[cold]
+    #[inline(never)]
+    fn forget_replaced_comparison(&mut self, r: &mut Relater, key: Key) {
+        if let Some(at) = r.replaces.iter().position(|&replaced| replaced == key) {
+            r.replaces.swap_remove(at);
+            self.relations_of_this_task.remove(&key);
         }
     }
 
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
-        self.generic_relation_entries_not_published += u64::from(key.is_hash_of_own_ids());
         self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
+        if self.stores_relations_per_task {
+            cold_path();
+            self.insert_relation_of_this_task(key, entry);
+            return;
+        }
+        // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're
+        // published together, by the commit.
+        let stored = match self.in_variance_computation {
+            true => stored.held_back(),
+            false => stored,
+        };
         self.p.relations.insert(&self.task, key, entry, stored);
+    }
+
+    fn forget_relations_of_query(&mut self) {
+        const MOST_ENTRIES_KEPT_ALLOCATED: usize = 1 << 10;
+        match self.relations_of_query.capacity() > MOST_ENTRIES_KEPT_ALLOCATED {
+            true => self.relations_of_query = FxHashMap::default(),
+            false => self.relations_of_query.clear(),
+        }
+    }
+
+    /// `getIndexedAccessTypeOrUndefined(baseObjectType, baseIndexType, accessFlags)` of `structuredTypeRelatedToWorker`: what can be written to `T[K]`.
+    fn write_constraint(
+        &mut self,
+        object: TypeId,
+        index: TypeId,
+        access_flags: AccessFlags,
+    ) -> Option<TypeId> {
+        // With no query in progress, what is evaluated here depends on the arguments alone.
+        if !self.is_comparing_for_query || !self.stack.is_empty() {
+            return self.indexed_access_with_flags(object, index, access_flags);
+        }
+        let key = (object, index, access_flags.bits());
+        if self.write_constraints_refused_for_size.contains(&key) {
+            debug_assert!(
+                self.indexed_access_with_flags(object, index, access_flags) == Some(TypeId::ERROR)
+            );
+            self.refuse_cross_product_of_two_unions();
+            return Some(TypeId::ERROR);
+        }
+        // Whatever else keeps a result from being stored.
+        let other_marks = |c: &Self| {
+            let refusals = c.size_refusals_in_queries;
+            let (unmarked_rejections, cuts, rejected_at) = c.interruptions();
+            (
+                c.cycles,
+                c.taints.wrapping_sub(refusals),
+                unmarked_rejections,
+                cuts.wrapping_sub(refusals),
+                rejected_at,
+            )
+        };
+        let (refusals, before) = (self.size_refusals_in_queries, other_marks(self));
+        let constraint = self.indexed_access_with_flags(object, index, access_flags);
+        if constraint == Some(TypeId::ERROR)
+            && self.size_refusals_in_queries != refusals
+            && other_marks(self) == before
+        {
+            self.write_constraints_refused_for_size.insert(key);
+        }
+        constraint
+    }
+
+    /// Returns the entry in `relations_of_this_task`, or else in `Program::relations`. Anything
+    /// computed from the former is also only valid for this task.
+    #[inline]
+    fn known_relation(&mut self, key: &Key) -> Option<u8> {
+        // Another task that doesn't find the failure can cut the comparison off where this one fails.
+        let is_failure = |entry| entry & FAILED != 0;
+        let known = (self.p.relations).get_and_hold_back_if(&self.task, key, is_failure);
+        if self.relations_of_this_task.is_empty() || known.is_some_and(|entry| entry & FAILED == 0)
+        {
+            return known;
+        }
+        let Some(&cached_value) = self.relations_of_this_task.get(key) else {
+            return known;
+        };
+        self.comparisons_of_deeply_nested_types += 1;
+        self.task.hold_back();
+        Some(cached_value)
     }
 
     /// `(16_000_000 - relation.size()) / 8`, see `Checker::relation_sizes`.
@@ -3923,62 +5606,117 @@ impl<'p, 's> Checker<'p, 's> {
         (16_000_000 - self.relation_sizes[relation as usize]) / 8
     }
 
-    /// `resetMaybeStack`. `report_errors`: a comparison that elaborates begins at a key whose entry
-    /// is a failure, which an overflow may have cut off.
+    /// `resetMaybeStack`
     fn reset_maybe_stack(
         &mut self,
         r: &mut Relater,
         maybe_start: usize,
         propagating: u8,
-        mark_all_as_succeeded: bool,
+        keys: MaybeKeys,
         stored: Option<Stored>,
-        report_errors: bool,
     ) {
         while r.maybe_keys.len() > maybe_start {
-            let Some(key) = r.maybe_keys.pop() else {
+            let Some(key) = r.pop_maybe_key() else {
                 break;
             };
-            r.maybe_keys_set.remove(&key);
-            if mark_all_as_succeeded {
-                match stored {
-                    Some(stored) if report_errors => {
-                        self.set_relation(key, SUCCEEDED | propagating, stored);
-                    }
-                    Some(stored) => self.insert_relation(key, SUCCEEDED | propagating, stored),
-                    None => {}
-                }
-                r.relation_count -= 1;
+            if !r.replaces.is_empty() && !matches!(keys, MaybeKeys::Forgotten) {
+                self.forget_replaced_comparison(r, key);
             }
+            match (keys, stored) {
+                (MaybeKeys::Forgotten, _) => continue,
+                (MaybeKeys::Succeeded | MaybeKeys::SucceededReplacing, Some(_))
+                    if r.is_for_query =>
+                {
+                    self.relations_of_query.insert(key, SUCCEEDED | propagating);
+                }
+                (MaybeKeys::Succeeded, Some(stored)) => {
+                    self.insert_relation(key, SUCCEEDED | propagating, stored);
+                }
+                (MaybeKeys::SucceededReplacing, Some(stored)) => {
+                    self.set_relation(key, SUCCEEDED | propagating, stored);
+                }
+                (_, None) => {}
+            }
+            r.relation_count -= 1;
         }
     }
 
-    /// `isDeeplyNestedType`: `stack` contains `max_depth` instantiations of the declaration that
-    /// `t` is an instantiation of, each created later than the previous one. A homomorphic mapped
-    /// type is as deeply nested as the type it is applied to.
+    /// `isDeeplyNestedType`. True if `stack` contains `max_depth` instantiations of the declaration
+    /// that `t` is an instantiation of, each created later than the previous one. A homomorphic
+    /// mapped type is as deeply nested as the type it's applied to. `stacks` are the source stack
+    /// and the target stack, and `stack` is the one of `side`. `by_request`: see `is_at_least_as_new`.
+    #[inline]
     pub(super) fn is_deeply_nested_type(
         &mut self,
         t: TypeId,
-        stack: &[TypeId],
+        stacks: [&[(TypeId, u32)]; 2],
+        side: RelationSide,
         max_depth: usize,
+        by_request: Option<SigId>,
     ) -> bool {
+        stacks[side as usize].len() >= max_depth
+            && self.is_deeply_nested_among(t, stacks, side, &[], max_depth, by_request)
+    }
+
+    /// `isDeeplyNestedType(source, sourceStack, sourceDepth, 10)` for a conditional type. On the way into
+    /// `Exclude<Exclude<.., A>, B>` tsgo compares the instantiations that the constraint of each level makes, which are
+    /// newer level by level. Here a level's constraint is the type inside it, which is lower, so height says nothing
+    /// about which is newer. Every level is pushed after the one around it.
+    fn is_conditional_source_deeply_nested(
+        &mut self,
+        source: TypeId,
+        source_stack: &[(TypeId, u32)],
+    ) -> bool {
+        let max_depth = 10;
+        if source_stack.len() < max_depth {
+            return false;
+        }
+        let identity = self.recursion_identity(source);
+        let mut count = 0;
+        for &(on_stack, _) in source_stack {
+            if self.has_matching_recursion_identity(on_stack, identity) {
+                count += 1;
+                if count >= max_depth {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `known` has an `OnStack` for each entry of the stack, or is empty.
+    fn is_deeply_nested_among(
+        &mut self,
+        t: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+        side: RelationSide,
+        known: &[OnStack],
+        max_depth: usize,
+        by_request: Option<SigId>,
+    ) -> bool {
+        let stack = stacks[side as usize];
         if stack.len() < max_depth {
             return false;
         }
-        let (t, data) = self.mapped_target_with_symbol(t);
-        if let TypeData::Intersection(parts) = data
-            && parts
-                .iter()
-                .any(|&p| self.is_deeply_nested_type(p, stack, max_depth))
-        {
-            return true;
+        let (t, data) = self.recursion_identity_target(t);
+        if let TypeData::Intersection(parts) = data {
+            cold_path();
+            return parts.iter().any(|&p| {
+                self.is_deeply_nested_among(p, stacks, side, known, max_depth, by_request)
+            });
         }
-        let identity = self.recursion_identity_as(t, data);
+        let identity = self.recursion_identity_from_target(t, data);
+        let bit = identity_bit(identity);
         let mut count = 0;
         let mut last = None;
-        for &on_stack in stack {
+        for (i, &(on_stack, _)) in stack.iter().enumerate() {
+            if known.get(i).is_some_and(|known| known.may_match & bit == 0) {
+                continue;
+            }
             if self.has_matching_recursion_identity(on_stack, identity) {
-                // `t.id >= lastTypeId`
-                if last.is_none_or(|last| self.creation_order(on_stack, last).is_ge()) {
+                if last.is_none_or(|last| {
+                    self.is_at_least_as_new(on_stack, last, stacks, max_depth, by_request)
+                }) {
                     count += 1;
                     if count >= max_depth {
                         return true;
@@ -3990,43 +5728,610 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// `is_deeply_nested_type` of the last entry of `stack`. `identities`: for a prefix of the
-    /// stack as of the previous call, the type and its `plain_recursion_identity`.
-    fn is_last_deeply_nested(
+    /// True if `Types::serial` is tsgo's order, which takes a program with one file to check. With more, timing decides
+    /// which task creates a type, and a task that finds a result doesn't create the types that led to it.
+    #[inline]
+    pub(super) fn knows_order_of_creation(&self) -> bool {
+        (self.file_with_known_order).is_some_and(|file| self.task.file == Some(file))
+    }
+
+    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`.
+    ///
+    /// Unless `knows_order_of_creation`, it's an estimate. Height doesn't order two instantiations with the
+    /// same height. Counting each as newer than the other would cut off a comparison that only swaps the same two
+    /// types between the source stack and the target stack. tsgo creates an instantiation when a comparison first
+    /// reaches it, and the target's before the source's, so the type that was pushed first is the older one. Push
+    /// numbers grow with every level, and a level's target has a lower one than its source. No two entries share one,
+    /// so of two different types with the same height, exactly one is newer. A lower type is older: a walk into a finite
+    /// type meets its parts, and a declaration's own instantiations exist before the one that is compared. The exception
+    /// is a type that only exists once something asks for it (`is_created_on_demand`), pushed later than a `last` of
+    /// that kind which isn't built from it. The walk made it after `last`: `Exclude<A, 3>` for the constraint of
+    /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`.
+    ///
+    /// `by_request`: the stacks are those of the inference of the type arguments of a call of this signature, where
+    /// `is_asked_no_earlier` orders the instantiations of a function type.
+    fn is_at_least_as_new(
         &mut self,
-        stack: &[TypeId],
-        identities: &mut Vec<(TypeId, RecursionId)>,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
         max_depth: usize,
+        by_request: Option<SigId>,
     ) -> bool {
-        if stack.len() < max_depth {
+        if self.types().is_constant(t) || self.types().is_constant(last) {
+            return t.0 >= last.0;
+        }
+        if t != last
+            && matches!(self.data(t), TypeData::IndexedAccess { .. })
+            && let Some(newer) = self.conditional_type_created_after_keys(t, stacks)
+            && self.comes_with_no_newer_type(newer, last, stacks)
+        {
             return false;
         }
-        for (i, &on_stack) in stack.iter().enumerate() {
-            if identities.get(i).is_none_or(|known| known.0 != on_stack) {
-                identities.truncate(i);
-                identities.push((on_stack, self.plain_recursion_identity(on_stack)));
+        if self.knows_order_of_creation() {
+            return self.types().serial(t) >= self.types().serial(last);
+        }
+        let pushed = |t: TypeId| {
+            let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
+            stacks.into_iter().filter_map(first).min()
+        };
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun() {
+            return self.compare_ids(t, last).is_ge();
+        }
+        if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
+            return t == last;
+        }
+        // `inferFromTypes` makes the intersection without an alias from the members of the one that has it.
+        if let (TypeData::Intersection(x), TypeData::Intersection(y)) =
+            (self.data(t), self.data(last))
+            && x[..] == y[..]
+            && self.stored_alias(last).is_none()
+        {
+            return false;
+        }
+        if let Some(callee) = by_request
+            && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks, callee)
+        {
+            return is_no_earlier;
+        }
+        match self.types().nesting_order(t, last) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => match (pushed(t), pushed(last)) {
+                // The outermost two exist before they're compared.
+                (Some(a @ 0..2), Some(b @ 0..2)) => {
+                    self.is_written_after(t, last).unwrap_or(a >= b)
+                }
+                (a, b) => a >= b,
+            },
+            std::cmp::Ordering::Less => {
+                // An inference, which stops at depth 2, causes false errors if it's wrongly cut off.
+                (self.is_created_on_demand(t) && self.is_created_on_demand(last)
+                    || max_depth > 2 && self.is_as_high_as_mapped_reference(t, last))
+                    && pushed(t) > pushed(last)
+                    && !self.is_type_built_from(last, t)
+                    && !self.comes_with_no_newer_type(t, last, stacks)
             }
         }
-        let identities = &identities[..stack.len()];
-        let Some(&(t, kept)) = identities.last() else {
+    }
+
+    /// True if `t` is no newer than `last`, where each counts as created with the outermost type that's built from it. Source
+    /// and target swap at a parameter and at the keys of a mapped type, so that type can be on either stack.
+    fn comes_with_no_newer_type(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        if self.knows_order_of_creation() {
+            return self.types().serial(t) <= self.types().serial(last);
+        }
+        let mut push_of_outermost = |part: TypeId| {
+            let outermost = stacks.into_iter().filter_map(|stack| {
+                (stack.iter()).find(|it| it.0 == part || self.is_type_built_from(it.0, part))
+            });
+            outermost.map(|it| it.1).min()
+        };
+        let (Some(of_t), Some(of_last)) = (push_of_outermost(t), push_of_outermost(last)) else {
             return false;
         };
-        if kept == NOT_PLAIN {
-            return self.is_deeply_nested_type(t, stack, max_depth);
+        // A level's target is created before its source, except for the branches of two conditional types.
+        let level = of_t / 2;
+        let is_branch = |stack: &[(TypeId, u32)]| {
+            let outer = stack.iter().rfind(|it| it.1 / 2 < level);
+            outer.is_some_and(|it| matches!(self.data(it.0), TypeData::Cond { .. }))
+        };
+        match of_last / 2 == level && stacks.into_iter().all(is_branch) {
+            true => of_t >= of_last,
+            false => of_t <= of_last,
         }
-        let identity = self.recursion_identity_by_now(t, kept);
+    }
+
+    /// If `t` is a part of the simplified keys of a mapped type on one of the `stacks`, returns the conditional type below it
+    /// that's built from that mapped type. tsgo simplifies the keys at the first `getConstraintTypeFromMappedType`
+    /// (`hasNonCircularBaseConstraint`), which is when it decides to defer the conditional type. Here the comparison does.
+    fn conditional_type_created_after_keys(
+        &mut self,
+        t: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> Option<TypeId> {
+        for stack in stacks {
+            for (i, &(mapped, _)) in stack.iter().enumerate() {
+                if let Some((file, node, mapper)) = self.mapped_origin(mapped)
+                    && let Some(&(conditional, _)) = stack[..i].iter().rfind(|below| {
+                        matches!(self.data(below.0), TypeData::Cond { .. })
+                            && self.is_type_built_from(below.0, mapped)
+                    })
+                    && let keys = self.mapped_constraint(file, node, mapper)
+                    && let keys = self.simplified(keys, false)
+                    && (keys == t || self.is_type_built_from(keys, t))
+                {
+                    return Some(conditional);
+                }
+            }
+        }
+        None
+    }
+
+    /// True if `t` is written after `last` in one checked file. `None` unless a type literal among the type arguments of
+    /// each tells where.
+    #[cold]
+    #[inline(never)]
+    fn is_written_after(&self, t: TypeId, last: TypeId) -> Option<bool> {
+        let place_of_literal = |&argument: &TypeId| match *self.data(argument) {
+            TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                mapper: MapperId::IDENTITY,
+            } if self.alias_symbol_of_type(argument).is_none() => Some((file, node.0)),
+            _ => None,
+        };
+        let place = |t: TypeId| match self.data(t) {
+            TypeData::Ref { args, .. } => args.actual()?.iter().find_map(place_of_literal),
+            _ => self.alias_of_type(t)?.1.iter().find_map(place_of_literal),
+        };
+        let (a, b) = (place(t)?, place(last)?);
+        (a != b && a.0 == b.0 && self.reports_semantic_errors(a.0)).then_some(a.1 > b.1)
+    }
+
+    /// True for a type that tsgo may create only when something asks for it: a conditional type, which a comparison
+    /// makes for a constraint, and what a function type, a type literal or a mapped type inside a generic declaration
+    /// becomes in an instantiation of that declaration. Not an instantiation of an alias, which a type node can name.
+    /// Where an earlier check has asked for the type, it's older in tsgo. Here it's as if the walk asks first.
+    fn is_created_on_demand(&self, t: TypeId) -> bool {
+        match self.data(t) {
+            TypeData::Cond { .. } => true,
+            &TypeData::Fns { mapper, .. } | &TypeData::Anon { mapper, .. } => {
+                self.stored_alias(t).is_none()
+                    && !(self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `last` is a mapped type like `Omit<Query<A>, K>`, and `t` is a reference that's no lower than `Query<A>`. The
+    /// members of `last` are those of `Query<A>`, so the height that the mapping adds says nothing about what they lead to.
+    fn is_as_high_as_mapped_reference(&mut self, t: TypeId, last: TypeId) -> bool {
+        matches!(self.data(t), TypeData::Ref { .. }) && {
+            let (reference, _) = self.mapped_target_with_symbol(last, self.data(last));
+            self.types().nesting_order(t, reference).is_ge()
+        }
+    }
+
+    /// Notes that the check of the visited file asks for `t`, if `t` is an instantiation of a function type, as the type
+    /// of a method of `Array<string>` is. tsgo creates such a type at the first request (`getTypeOfInstantiatedSymbol`),
+    /// so its id says when that was. Only the requests that every check of the file makes are noted: those of the
+    /// inference of a call's type arguments, of `a.b` and `a[b]`, of an iteration (`note_iteration_asked`), and of the
+    /// comparison of a generator's type with its return type annotation (`note_generator_compared`). Any other comparison
+    /// may find its result in the store of another task and ask for nothing.
+    #[inline]
+    pub(super) fn note_member_type_asked(&mut self, t: TypeId) {
+        if let TypeData::Fns { mapper, .. } = self.data(t)
+            && *mapper != MapperId::IDENTITY
+        {
+            let asked_before = self.requests_noted();
+            (self.member_types_asked.entry(t)).or_insert(asked_before);
+        }
+    }
+
+    /// The number of requests that the visit has noted so far.
+    #[inline]
+    pub(super) fn requests_noted(&self) -> u32 {
+        let noted = self.member_types_asked.len() + self.iterations_asked.len();
+        (noted + self.generators_compared.len()) as u32
+    }
+
+    /// Notes that the check of the visited file compares `generator`, the type of the generator `func`, with `annotation`,
+    /// the type of its return type annotation (`check_generator_return_annotation`). That asks for the types of the
+    /// annotation's methods, unless `isRelatedTo` finds its result. It stores two references with their type parameters
+    /// by position, so every `function*<T>(): Iterable<T>` finds the result of the first one. So this also tells every
+    /// task where in the program `func` is, under each key that `follow_comparison` gets to.
+    pub(super) fn note_generator_compared(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        generator: TypeId,
+        annotation: TypeId,
+    ) {
+        let place = (self.files().rank_of_file(file), self.hir(file)[func].start);
+        let by = (file, func, Some(place));
+        self.follow_comparison(generator, annotation, by, &mut Vec::new(), &mut Vec::new());
+        if !(self.generators_compared.iter()).any(|noted| (noted.0, noted.1) == (file, func)) {
+            let asked_before = self.requests_noted();
+            self.generators_compared.push((file, func, asked_before));
+        }
+    }
+
+    /// True if `check_generator_return_annotation` of the generator `func` asked for `t`.
+    pub(super) fn is_asked_by_check_of_generator(
+        &mut self,
+        t: TypeId,
+        file: FileId,
+        func: FnId,
+    ) -> bool {
+        let Some((generator, annotation)) = self.generator_comparison(file, func) else {
+            return false;
+        };
+        // Which generators the earlier files have is only known once their checks are done.
+        self.task.discard_unless_first(|| false);
+        let mut asked = Vec::new();
+        let by = (file, func, None);
+        self.follow_comparison(generator, annotation, by, &mut Vec::new(), &mut asked);
+        asked.contains(&t)
+    }
+
+    /// Adds to `asked` the types of properties that `isRelatedTo(source, target)` asks for in the check of the generator
+    /// `by`, which comes with its place in the program where `note_generator_compared` registers it.
+    ///
+    /// Between two object types `structuredTypeRelatedTo` asks, for each property of the target that the source has as
+    /// another symbol, for the type of the target's and then of the source's (`isPropertySymbolTypeRelated`), and
+    /// compares those two types and what their only signatures return. It compares two references only if no generator
+    /// before `by` compares two under the same key (`Program::generators_compared`), and two instantiations of one
+    /// declaration by their type arguments.
+    ///
+    /// This takes every member of a union, which is right for an optional method, and goes on where the comparison
+    /// fails. It leaves out parameters, generic signatures, arrays and tuples, a key that only this task has, and
+    /// whatever is beyond `MOST_COMPARISONS_FOLLOWED` pairs of types.
+    fn follow_comparison(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+        by: (FileId, FnId, Option<(u32, u32)>),
+        compared: &mut Vec<(TypeId, TypeId)>,
+        asked: &mut Vec<TypeId>,
+    ) {
+        if source == target
+            || compared.len() == MOST_COMPARISONS_FOLLOWED
+            || compared.contains(&(source, target))
+        {
+            return;
+        }
+        compared.push((source, target));
+        if self.is_union(source) || self.is_union(target) {
+            for &source in self.parts(source) {
+                for &target in self.parts(target) {
+                    self.follow_comparison(source, target, by, compared, asked);
+                }
+            }
+            return;
+        }
+        if !self.is_object_type(source)
+            || !self.is_object_type(target)
+            || self.is_array_or_tuple(source)
+            || self.is_array_or_tuple(target)
+        {
+            return;
+        }
+        if let TypeData::Ref { target: of, .. } = self.data(source)
+            && let TypeData::Ref { target: other, .. } = self.data(target)
+        {
+            if of == other {
+                let (sources, targets) = (self.type_arguments(source), self.type_arguments(target));
+                for (&source, &target) in sources.iter().zip(targets) {
+                    self.follow_comparison(source, target, by, compared, asked);
+                }
+                return;
+            }
+            let (key, _) =
+                self.relation_key(source, target, Relation::Assignable, STATE_NONE, false);
+            if key.0.is_local() || key.1.is_local() {
+                return;
+            }
+            let (file, func, place) = by;
+            let mut generators = self.p.generators_compared.lock();
+            if let Some(place) = place {
+                let first = generators.entry(key).or_insert((place, file, func));
+                if place < first.0 {
+                    *first = (place, file, func);
+                }
+            }
+            if !matches!(generators.get(&key), Some(first) if (first.1, first.2) == (file, func)) {
+                return;
+            }
+        }
+        let (Some(sm), Some(tm)) = (self.members(source), self.members(target)) else {
+            return;
+        };
+        for tp in &tm.shape().props {
+            let Some((sp, source_mapper)) = self.get_property_of_type(source, tp.name) else {
+                continue;
+            };
+            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+                continue;
+            }
+            let expected = self.type_of_prop_as_read(tp, tm.mapper);
+            asked.extend_from_slice(self.parts(expected));
+            if self.is_any(expected) || expected == TypeId::UNKNOWN {
+                continue;
+            }
+            let actual = self.type_of_prop_as_read(sp, source_mapper);
+            asked.extend_from_slice(self.parts(actual));
+            self.follow_comparison(actual, expected, by, compared, asked);
+        }
+        if let (&[of_source], &[of_target]) = (sm.call_signatures(), tm.call_signatures())
+            && self.sig_type_params(of_source).is_empty()
+            && self.sig_type_params(of_target).is_empty()
+        {
+            let expected = self.sig_return(of_target);
+            if expected != TypeId::VOID && !self.is_any(expected) {
+                let actual = self.sig_return(of_source);
+                self.follow_comparison(actual, expected, by, compared, asked);
+            }
+        }
+    }
+
+    /// True if `t.id >= last.id` in tsgo, for two types that `note_member_type_asked` has noted: the visit asked for
+    /// `last` first. `None` for any other type. A lower one of them isn't older: nothing asks for the type of a method of
+    /// `string[]` before something reads it, whatever has asked for the same method of `string[][]`. `callee`: see
+    /// `is_at_least_as_new`.
+    fn is_asked_no_earlier(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+        callee: SigId,
+    ) -> Option<bool> {
+        if !self.member_types_asked.contains_key(&t) || !self.member_types_asked.contains_key(&last)
+        {
+            return None;
+        }
+        // tsgo creates a type after those that it's built from, whatever it's asked for.
+        if self.is_type_built_from(last, t) || self.is_type_built_from(t, last) {
+            return None;
+        }
+        let of_t = self.first_request_for(t, stacks, callee)?;
+        let of_last = self.first_request_for(last, stacks, callee)?;
+        // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.
+        if !std::mem::replace(&mut self.has_ordered_member_types, true)
+            && let Some(file) = self.task.file
+        {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
+        Some(of_t >= of_last)
+    }
+
+    /// When `t` was first asked for, if `note_member_type_asked` has noted a request: 0 if the check of an earlier file
+    /// asked for it (`is_asked_by_earlier_check_of_generator`), or else one more than the number of the visit's first
+    /// request. That's the one noted, or before it the check of a generator (`is_asked_by_check_of_generator`) or the
+    /// iteration of a type below `t` on its stack (`is_asked_by_iteration`).
+    fn first_request_for(
+        &mut self,
+        t: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+        callee: SigId,
+    ) -> Option<u32> {
+        let mut first = *self.member_types_asked.get(&t)?;
+        if self.is_asked_by_earlier_check_of_generator(t, callee) {
+            return Some(0);
+        }
+        for at in 0..self.generators_compared.len() {
+            let (file, func, asked) = self.generators_compared[at];
+            if asked < first && self.is_asked_by_check_of_generator(t, file, func) {
+                first = asked;
+            }
+        }
+        if self.iterations_asked.is_empty() {
+            return Some(first + 1);
+        }
+        for stack in stacks {
+            let Some(at) = stack.iter().position(|it| it.0 == t) else {
+                continue;
+            };
+            for &(iterated, _) in &stack[..at] {
+                if let Some(&asked) = self.iterations_asked.get(&iterated)
+                    && asked < first
+                    && self.is_asked_by_iteration(t, iterated)
+                {
+                    first = asked;
+                }
+            }
+        }
+        Some(first + 1)
+    }
+
+    /// True if a type argument of `last` is on a stack between `last` and `t`, and it's a function type or a type literal
+    /// as it's written, in a file that's checked. `checkTypeReferenceNode` checks the type arguments first, so what's
+    /// written in them has lower ids than the reference. In a file that isn't checked, and in an instantiation, the
+    /// types of signatures and members are created when they're first requested.
+    fn is_reached_through_checked_type_node(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        stacks.into_iter().any(|stack| {
+            let from = stack.iter().position(|it| it.0 == last);
+            let to = stack.iter().rposition(|it| it.0 == t);
+            let path = match (from, to) {
+                (Some(from), Some(to)) if from < to => &stack[from..=to],
+                _ => return false,
+            };
+            let between = path[1..path.len() - 1].iter().map(|it| it.0);
+            let mut written = between.filter(|&it| self.is_as_written_in_checked_file(it));
+            match self.data(last) {
+                &TypeData::Anon { mapper, .. } => {
+                    written.any(|it| (self.types().mapping(mapper).iter()).any(|pair| pair.1 == it))
+                }
+                TypeData::Ref { args, .. } => written
+                    .any(|it| (args.actual()).is_some_and(|arguments| arguments.contains(&it))),
+                // A function type can also be a member of an instantiation that's written there.
+                TypeData::Fns { .. } => {
+                    written.next().is_some() && self.ends_at_part_of_first(path)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    fn is_as_written_in_checked_file(&self, t: TypeId) -> bool {
+        let (file, mapper) = match self.data(t) {
+            TypeData::Fns { decls, mapper } => match decls.first() {
+                Some(first) => (first.0, *mapper),
+                None => return false,
+            },
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, _),
+                mapper,
+            } => (file, mapper),
+            _ => return false,
+        };
+        (self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
+            && self.reports_semantic_errors(file)
+    }
+
+    /// True if the last type of `path` is a part of the first. The parts of a type are the types that it's built from or that
+    /// are written in it, and their parts.
+    fn ends_at_part_of_first(&mut self, path: &[(TypeId, u32)]) -> bool {
+        let mut part = 0;
+        for i in 1..path.len() {
+            if part + 1 == i && self.is_as_written_in_checked_file(path[part].0)
+                || self.is_type_built_from(path[part].0, path[i].0)
+            {
+                part = i;
+            }
+        }
+        part + 1 == path.len()
+    }
+
+    /// `Types::is_built_from`. Every comparison asks it about the same types on the stacks again.
+    pub(super) fn is_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.types_built_from.get(&(whole, part)) {
+            return known;
+        }
+        let is_built_from = self.types().is_built_from(whole, part);
+        (self.types_built_from).insert((whole, part), is_built_from);
+        is_built_from
+    }
+
+    /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
+    #[cold]
+    #[inline(never)]
+    fn note_reference_of_deferred(&mut self, t: TypeId, reference: TypeId) {
+        let deferred = self.types().deferred(t);
+        if !self.answers_lowering && deferred.is_some_and(|it| it.mapper == MapperId::IDENTITY) {
+            self.references_of_declared_aliases
+                .insert(reference, self.scopes_begun);
+        }
+    }
+
+    /// True if the last type on `stack`, which is deeply nested, is so because the comparisons that the `Relater` has
+    /// begun since `first_scope` go from one array or tuple to the next that aliases without type parameters declare.
+    /// There are finitely many of those, so if it's true of both sides, the comparison ends without being cut off. tsgo
+    /// may cut it off, depending on which types earlier comparisons have made, and the answer then depends on which of
+    /// the comparisons below it have been made before. Those can be another task's.
+    ///
+    /// What isn't from such a declaration, as the types of the outermost comparison, is fine if it isn't nested deeply.
+    #[cold]
+    #[inline(never)]
+    fn is_among_declared_aliases(
+        &self,
+        stack: &[(TypeId, u32)],
+        not_pushed: &[(TypeId, u32)],
+        first_scope: u64,
+    ) -> bool {
+        let declared = &self.references_of_declared_aliases;
+        let is_declared = |t| declared.get(&t).is_some_and(|&noted| noted >= first_scope);
+        let is_other_reference = |&&(t, _): &&(TypeId, u32)| {
+            matches!(self.data(t), TypeData::Ref { .. } | TypeData::Tuple { .. }) && !is_declared(t)
+        };
+        let Some((&(t, at), below)) = stack.split_last() else {
+            return false;
+        };
+        // A type literal or a union is nested in itself. A source's number is odd, a target's even.
+        let before = below.iter().rfind(|below| below.0 == t);
+        let is_since = |number| before.is_none_or(|before| number > before.1);
+        let is_nested_by_declared = match self.data(t) {
+            TypeData::Union(_) => true,
+            TypeData::Anon { mapper, .. } => *mapper == MapperId::IDENTITY,
+            _ => false,
+        } && (below.iter().chain(not_pushed))
+            .any(|&(t, number)| number % 2 == at % 2 && is_since(number) && is_declared(t));
+        (is_nested_by_declared || is_declared(t))
+            && !self.answers_lowering
+            && stack.iter().filter(is_other_reference).count() < 3
+    }
+
+    /// `is_deeply_nested_type` of the last entry of the stack, at depth 3. `identities` has an `OnStack` for
+    /// each entry of a prefix of the stack. The caller truncates it when it pops.
+    fn is_last_deeply_nested(
+        &mut self,
+        stacks: [&[(TypeId, u32)]; 2],
+        side: RelationSide,
+        identities: &mut Vec<OnStack>,
+    ) -> bool {
+        let (stack, max_depth) = (stacks[side as usize], 3);
+        if stack.len() < max_depth {
+            cold_path();
+            return false;
+        }
+        for &(on_stack, _) in &stack[identities.len()..] {
+            let identity = self.plain_recursion_identity(on_stack);
+            let may_match = if identity == NOT_PLAIN {
+                self.identities_that_may_match(on_stack)
+            } else if matches!(
+                self.data(on_stack),
+                TypeData::Ref { .. } | TypeData::Tuple { .. }
+            ) {
+                identity_bit(identity) | identity_bit((0, on_stack.0, 0))
+            } else {
+                identity_bit(identity)
+            };
+            identities.push(OnStack {
+                identity,
+                may_match,
+            });
+        }
+        let (
+            Some(&(t, _)),
+            Some(&OnStack {
+                identity: cached_value,
+                ..
+            }),
+        ) = (stack.last(), identities.last())
+        else {
+            return false;
+        };
+        if cached_value == NOT_PLAIN {
+            return self.is_deeply_nested_among(t, stacks, side, identities, max_depth, None);
+        }
+        let identity = self.current_recursion_identity(t, cached_value);
+        let bit = identity_bit(identity);
         let mut count = 0;
         let mut last = None;
-        for &(on_stack, kept) in identities {
-            let matches = if kept == NOT_PLAIN {
+        for (&(on_stack, _), known) in stack.iter().zip(identities.iter()) {
+            if known.may_match & bit == 0 {
+                continue;
+            }
+            let cached_value = known.identity;
+            let matches = if cached_value == NOT_PLAIN {
                 self.has_matching_recursion_identity(on_stack, identity)
             } else {
-                (kept == identity || identity == (0, on_stack.0, 0))
-                    && self.recursion_identity_by_now(on_stack, kept) == identity
+                (cached_value == identity || identity == (0, on_stack.0, 0))
+                    && self.current_recursion_identity(on_stack, cached_value) == identity
             };
             if matches {
-                // `t.id >= lastTypeId`
-                if last.is_none_or(|last| self.creation_order(on_stack, last).is_ge()) {
+                if last.is_none_or(|last| {
+                    self.is_at_least_as_new(on_stack, last, stacks, max_depth, None)
+                }) {
                     count += 1;
                     if count >= max_depth {
                         return true;
@@ -4038,34 +6343,85 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// `recursion_identity`. `NOT_PLAIN` for a mapped type, which uses the type it is applied to,
-    /// and for an intersection, which uses its members.
+    /// See `OnStack::may_match`.
+    fn identities_that_may_match(&mut self, t: TypeId) -> u64 {
+        let (t, data) = self.leftmost_object_type(t);
+        let is_mapped = is_mapped_kind(data);
+        let (of, data) = self.mapped_target_with_symbol(t, data);
+        // The next request may find another target.
+        if is_mapped && self.p.mapped_targets.get(&self.task, &t).is_none() {
+            return u64::MAX;
+        }
+        match data {
+            TypeData::Intersection(parts) => parts
+                .iter()
+                .fold(0, |bits, &part| bits | self.identities_that_may_match(part)),
+            // See `current_recursion_identity`.
+            TypeData::Ref { .. } | TypeData::Tuple { .. } => {
+                identity_bit(self.recursion_identity_from_target(of, data))
+                    | identity_bit((0, of.0, 0))
+            }
+            data => identity_bit(self.recursion_identity_from_target(of, data)),
+        }
+    }
+
+    /// `recursion_identity`. Returns `NOT_PLAIN` for a mapped type, which uses the type it's
+    /// applied to, for an indexed access, which uses its object type, and for an intersection,
+    /// which uses its members.
     fn plain_recursion_identity(&self, t: TypeId) -> RecursionId {
         let data = self.data(t);
-        if is_mapped_kind(data) || matches!(data, TypeData::Intersection(_)) {
+        if is_mapped_kind(data)
+            || matches!(
+                data,
+                TypeData::Intersection(_) | TypeData::IndexedAccess { .. }
+            )
+        {
             NOT_PLAIN
         } else {
-            self.recursion_identity_as(t, data)
+            self.recursion_identity_from_target(t, data)
         }
     }
 
-    /// `recursion_identity` of `t`, given the identity `kept` computed earlier. `mark_from_type_node` may have run since then, and a
-    /// reference or tuple with the flag is its own identity.
+    /// `recursion_identity` of `t`, given the identity `cached_value` computed earlier. `mark_from_type_node`
+    /// may have run since then, and a reference or tuple with the flag is its own identity.
     #[inline]
-    fn recursion_identity_by_now(&self, t: TypeId, kept: RecursionId) -> RecursionId {
-        if matches!(kept.0, 1 | 5) && self.types().is_from_type_node(t) {
+    fn current_recursion_identity(&self, t: TypeId, cached_value: RecursionId) -> RecursionId {
+        if matches!(cached_value.0, 1 | 5) && self.types().is_from_type_node(t) {
             (0, t.0, 0)
         } else {
-            kept
+            cached_value
         }
     }
 
-    /// `getMappedTargetWithSymbol`: the type a homomorphic mapped type is applied to, through any
-    /// number of nested ones, provided that type has a symbol. `Id<{ x: .. }>` is then
-    /// distinguished by the type literal it is applied to. Returned with its `TypeData`.
-    #[inline]
-    fn mapped_target_with_symbol(&mut self, t: TypeId) -> (TypeId, &'p TypeData<'p>) {
-        let data = self.data(t);
+    /// Returns `A` for `A[P1][P2][P3]`, and any other type as it is, with its `TypeData`.
+    #[inline(always)]
+    fn leftmost_object_type(&self, mut t: TypeId) -> (TypeId, &'p TypeData<'p>) {
+        let mut data = self.data(t);
+        while let TypeData::IndexedAccess { obj, .. } = data {
+            cold_path();
+            t = *obj;
+            data = self.data(t);
+        }
+        (t, data)
+    }
+
+    /// `getRecursionIdentityTarget`: the leftmost object type of an indexed access, and then
+    /// `mapped_target_with_symbol`. An indexed access has no symbol, so none follows a mapped type.
+    #[inline(always)]
+    pub(super) fn recursion_identity_target(&mut self, t: TypeId) -> (TypeId, &'p TypeData<'p>) {
+        let (t, data) = self.leftmost_object_type(t);
+        self.mapped_target_with_symbol(t, data)
+    }
+
+    /// Returns the type a homomorphic mapped type is applied to, through any number of nested ones, provided
+    /// that type has a symbol. `Id<{ x: .. }>` is then distinguished by the type literal it's applied to.
+    /// `data` is the `TypeData` of `t`, and the result has its own.
+    #[inline(always)]
+    fn mapped_target_with_symbol(
+        &mut self,
+        t: TypeId,
+        data: &'p TypeData<'p>,
+    ) -> (TypeId, &'p TypeData<'p>) {
         if is_mapped_kind(data) {
             let t = self.target_with_symbol_of_mapped(t);
             (t, self.data(t))
@@ -4078,6 +6434,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(known) = self.p.mapped_targets.get(&self.task, &of) {
             return known;
         }
+        cold_path();
         let scope = self.begin_scope();
         let mut t = of;
         let has_symbol = |c: &Self, ty: TypeId| match c.data(ty) {
@@ -4117,29 +6474,32 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `hasMatchingRecursionIdentity`
-    fn has_matching_recursion_identity(&mut self, t: TypeId, identity: RecursionId) -> bool {
-        let (t, data) = self.mapped_target_with_symbol(t);
+    pub(super) fn has_matching_recursion_identity(
+        &mut self,
+        t: TypeId,
+        identity: RecursionId,
+    ) -> bool {
+        let (t, data) = self.recursion_identity_target(t);
         match data {
             TypeData::Intersection(parts) => parts
                 .iter()
                 .any(|&p| self.has_matching_recursion_identity(p, identity)),
-            // Fast path: the identity of a reference that is not deferred is either the type
-            // itself or its target symbol.
+            // Fast path: the identity of a reference that isn't deferred is either the type itself
+            // or its target symbol.
             TypeData::Ref {
                 target,
                 args: TypeArguments::Given(_),
             } if identity != (0, t.0, 0) && identity != (1, target.file.0, target.id.0) => false,
-            data => self.recursion_identity_as(t, data) == identity,
+            data => self.recursion_identity_from_target(t, data) == identity,
         }
     }
 
-    /// The type of an array literal that contains object literals, unwidened or widened. Here the
-    /// members of an object literal are resolved lazily, in tsgo eagerly, where
-    /// `isDeeplyNestedType` therefore never treats the inner array type as newer than the enclosing
-    /// one. `data`: the `TypeData` of `t`.
-    fn holds_object_literals(&self, t: TypeId, data: &TypeData) -> bool {
+    /// True for the type of an array literal that contains object literals, widened or not. Here an object
+    /// literal's members are resolved lazily. tsgo resolves them eagerly, so its `isDeeplyNestedType` never
+    /// treats the inner array type as newer than the enclosing one. `data` is the `TypeData` of `t`.
+    fn contains_object_literals(&self, t: TypeId, data: &TypeData) -> bool {
         let inside: &[TypeId] = match data {
-            // A type declared by a type node is not the type of an array literal.
+            // A type declared by a type node isn't the type of an array literal.
             TypeData::Tuple {
                 elems: TypeArguments::Given(elems),
                 ..
@@ -4163,12 +6523,32 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getRecursionIdentity`
-    pub(super) fn recursion_identity(&self, t: TypeId) -> RecursionId {
-        self.recursion_identity_as(t, self.data(t))
+    pub(super) fn recursion_identity(&mut self, t: TypeId) -> RecursionId {
+        let (t, data) = self.recursion_identity_target(t);
+        self.recursion_identity_from_target(t, data)
     }
 
-    /// `data`: the `TypeData` of `t`.
-    fn recursion_identity_as(&self, t: TypeId, data: &TypeData) -> RecursionId {
+    /// `recursion_identity` as if no type node had named `t`.
+    pub(super) fn recursion_identity_of_family(&self, t: TypeId) -> RecursionId {
+        let (t, data) = self.leftmost_object_type(t);
+        self.recursion_identity_given(t, data, false)
+    }
+
+    /// `getRecursionIdentityFromTarget`. `data` is the `TypeData` of `t`.
+    #[inline]
+    fn recursion_identity_from_target(&self, t: TypeId, data: &TypeData) -> RecursionId {
+        let is_from_type_node = matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. })
+            && self.types().is_from_type_node(t);
+        self.recursion_identity_given(t, data, is_from_type_node)
+    }
+
+    /// `data` is the `TypeData` of `t`, `is_from_type_node` its `ObjectFlagsFromTypeNode`.
+    fn recursion_identity_given(
+        &self,
+        t: TypeId,
+        data: &TypeData,
+        is_from_type_node: bool,
+    ) -> RecursionId {
         match data {
             // `t.AsTypeReference().node != nil`
             TypeData::Ref {
@@ -4181,9 +6561,9 @@ impl<'p, 's> Checker<'p, 's> {
             } => (2, deferred.file.0, deferred.node.0),
             // `ObjectFlagsFromTypeNode`, `isObjectOrArrayLiteralType`
             TypeData::Ref { .. } | TypeData::Tuple { .. }
-                if self.types().is_from_type_node(t)
+                if is_from_type_node
                     || self.types().is_array_literal(t)
-                    || self.holds_object_literals(t, data) =>
+                    || self.contains_object_literals(t, data) =>
             {
                 (0, t.0, 0)
             }
@@ -4206,6 +6586,10 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Fns { decls, .. } => (4, decls[0].0.0, decls[0].1.0),
             // All clones of a type parameter have its symbol.
             TypeData::TypeParam(file, tp, _) => (3, file.0, tp.0),
+            TypeData::Marker(Marker::Distributed(of)) => match *self.data(*of) {
+                TypeData::TypeParam(file, tp, _) => (3, file.0, tp.0),
+                _ => (0, t.0, 0),
+            },
             TypeData::Tuple {
                 flags, readonly, ..
             } => {
@@ -4214,19 +6598,11 @@ impl<'p, 's> Checker<'p, 's> {
                 (5, flags.len() as u32, hasher.finish() as u32)
             }
             TypeData::Cond { file, node, .. } => (2, file.0, node.0),
-            TypeData::IndexedAccess { obj, .. } => {
-                // The leftmost object type: `A` in `A[P1][P2][P3]`.
-                let mut of = *obj;
-                while let TypeData::IndexedAccess { obj, .. } = self.data(of) {
-                    of = *obj;
-                }
-                (0, of.0, 0)
-            }
             _ => (0, t.0, 0),
         }
     }
 
-    /// `structuredTypeRelatedTo`. `sd`, `td`: the `TypeData` of `source` and `target`.
+    /// `structuredTypeRelatedTo`. `sd` and `td` are the `TypeData` of `source` and `target`.
     fn structured_type_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -4240,6 +6616,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut result =
             self.structured_type_related_to_worker::<REPORT>(r, source, sd, target, td, state);
         if r.relation == Relation::Identity {
+            cold_path();
             return result;
         }
         let source_is_intersection = matches!(sd, TypeData::Intersection(_));
@@ -4267,9 +6644,8 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_generic_object_type(target)
             && (is_object_kind(sd) || source_is_intersection)
         {
-            // A constituent-by-constituent comparison does not detect excess or missing properties
-            // in nested types. The properties of a literal that is no longer fresh are not fresh
-            // either (`getRegularTypeOfObjectLiteral`).
+            // A constituent-by-constituent comparison doesn't detect excess or missing properties in nested types. The
+            // properties of a literal that's no longer fresh aren't fresh either (`getRegularTypeOfObjectLiteral`).
             result &= self.properties_of_apparent_type_related_to::<REPORT>(
                 r,
                 source,
@@ -4281,8 +6657,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && state & STATE_REGULAR == 0
                 && self.is_fresh_object_literal_type(source)
             {
-                result &= self
-                    .index_signatures_related_to::<REPORT>(r, source, target, false, STATE_NONE);
+                result &= self.index_signatures_related_to::<REPORT>(r, source, target, STATE_NONE);
             }
         } else if result.holds()
             && is_object_kind(td)
@@ -4303,8 +6678,8 @@ impl<'p, 's> Checker<'p, 's> {
         result
     }
 
-    /// `propertiesRelatedTo`, as `structuredTypeRelatedTo` calls it. `getPropertyOfType` reads the apparent type, which is a union for
-    /// an intersection with a member whose constraint is a union.
+    /// `propertiesRelatedTo`, as `structuredTypeRelatedTo` calls it. `getPropertyOfType` reads the
+    /// apparent type, which is a union for an intersection with a member whose constraint is a union.
     pub(super) fn properties_of_apparent_type_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -4313,17 +6688,21 @@ impl<'p, 's> Checker<'p, 's> {
         optionals_only: bool,
         state: u8,
     ) -> Ternary {
+        let apparent = self.apparent_type(source);
         if !self.is_intersection(source) {
-            return self.properties_related_to::<REPORT>(
+            // `getApparentTypeOfMappedType`: a tuple for `{ [P in keyof T]: T[P] }` with a `T` that extends a tuple.
+            // A mapped type over a type parameter that extends an array type has that array's properties.
+            return self.properties_related_to_ex::<REPORT>(
                 r,
                 source,
+                (apparent != source).then_some(apparent),
                 target,
                 &[],
                 optionals_only,
                 state,
+                &mut None,
             );
         }
-        let apparent = self.apparent_type(source);
         // `createUnionOrIntersectionProperty` reads the apparent type of each member.
         let mut members: SmallVec<[TypeId; 8]> = self
             .parts(apparent)
@@ -4332,50 +6711,25 @@ impl<'p, 's> Checker<'p, 's> {
             .collect();
         // `!c.isErrorType(t) && t.flags&TypeFlagsNever == 0`
         members.retain(|member| !self.is_error_type(*member) && !member.is_never());
-        if members.len() < 2 {
-            let apparent = members.first().copied().unwrap_or(source);
-            // `getPropertyOfType` finds nothing in a type that is not an object type: `any`, which
-            // `T & U` resolves to where `U` extends `any`.
-            let properties = match self.members(apparent) {
+        let properties = if members.len() < 2 {
+            let apparent = members.first().copied().unwrap_or(TypeId::NEVER);
+            // `getPropertyOfType` finds nothing in a type that isn't an object type, such as `any`,
+            // which `T & U` resolves to if `U` extends `any`.
+            match self.members(apparent) {
                 Some(_) => apparent,
                 None => self.synth(Shape::new_in(self.arena)),
-            };
-            return self.properties_related_to_noting::<REPORT>(
-                r,
-                source,
-                Some(properties),
-                target,
-                &[],
-                optionals_only,
-                state,
-                &mut None,
-            );
-        }
-        // `getPropertiesOfUnionOrIntersectionType`: "The properties of a union type are those that are present in all constituent
-        // types, so we only need to check the properties of the first type without index signature".
-        let mut props: ArenaVec<Prop> = ArenaVec::new_in(self.arena);
-        for &current in &members {
-            let Some(of_current) = self.members(current) else {
-                continue;
-            };
-            for prop in &of_current.shape().props {
-                if props.iter().all(|it| it.name != prop.name)
-                    && let Some((combined, mapper)) = self.get_property_of_type(apparent, prop.name)
-                {
-                    let mut combined = combined.clone_in(self.arena);
-                    self.instantiate_prop(&mut combined, mapper);
-                    props.push(combined);
-                }
             }
-            if self.structured(of_current).index_infos().is_empty() {
-                break;
-            }
-        }
-        let properties = self.synth(Shape {
-            props,
-            ..Shape::new_in(self.arena)
-        });
-        self.properties_related_to_noting::<REPORT>(
+        } else if is_object_literal_kind(self.data(target)) {
+            // `propertiesRelatedTo` lists the source's properties only if the target is the type of an object
+            // literal. Otherwise it looks them up by the target's property names, and a union property is
+            // created on lookup, along with the types of the properties it combines. If every member has an
+            // index signature, the list would contain the names from all of them. One real case has 150 props
+            // types with 300 properties each, where the target only has `theme` and `ownerState`.
+            self.object_of_apparent_union(apparent)
+        } else {
+            apparent
+        };
+        self.properties_related_to_ex::<REPORT>(
             r,
             source,
             Some(properties),
@@ -4387,15 +6741,42 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
+    /// Returns an object type with the properties of the union `apparent`.
+    fn object_of_apparent_union(&mut self, apparent: TypeId) -> TypeId {
+        // `getPropertiesOfUnionOrIntersectionType`: "This type will be used as the representative for checking
+        // properties of the union, as all properties must be present in all constituent types."
+        let mut props: ArenaVec<Prop> = ArenaVec::new_in(self.arena);
+        let mut names_of_props = FxHashSet::<Atom>::default();
+        let representatives = self.constituents_naming_properties(apparent);
+        let was_listing = self.union_members.set_listing(true);
+        for &current in representatives {
+            let Some(current_members) = self.listed_members_of_constituent(current) else {
+                continue;
+            };
+            for prop in &current_members.shape().props {
+                if !names_of_props.contains(&prop.name)
+                    && let Some((combined, mapper)) = self.get_property_of_type(apparent, prop.name)
+                {
+                    let mut combined = combined.clone_in(self.arena);
+                    self.instantiate_prop(&mut combined, mapper);
+                    names_of_props.insert(combined.name);
+                    props.push(combined);
+                }
+            }
+        }
+        self.union_members.set_listing(was_listing);
+        self.synth(Shape {
+            props,
+            ..Shape::new_in(self.arena)
+        })
+    }
+
     /// `isSourceIntersectionNeedingExtraCheck`
-    pub(super) fn is_source_intersection_needing_extra_check(
+    fn is_source_intersection_needing_extra_check(
         &mut self,
         source: TypeId,
         target: TypeId,
     ) -> bool {
-        if !self.is_intersection(source) {
-            return false;
-        }
         let apparent = self.apparent_type(source);
         (self.is_object_type(apparent) || self.is_union_or_intersection(apparent))
             && !self
@@ -4404,7 +6785,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .any(|&t| t == target || self.is_non_inferrable(t))
     }
 
-    /// The `relateVariances` closure of `structuredTypeRelatedToWorker`. `Some`: the final result.
+    /// The `relateVariances` closure of `structuredTypeRelatedToWorker`. `Some` is the final result.
     fn relate_variances<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -4425,8 +6806,8 @@ impl<'p, 's> Checker<'p, 's> {
             .iter()
             .any(|v| v & ALLOWS_STRUCTURAL_FALLBACK != 0)
         {
-            // The errors from the type arguments may be unhelpful: the type parameter was assumed
-            // to be the same on both sides.
+            // The errors from the type arguments may be unhelpful, because the type parameter was
+            // assumed to be the same on both sides.
             if REPORT {
                 shared.original_error_chain = None;
                 r.restore_error_state(&shared.save_error_state);
@@ -4441,15 +6822,15 @@ impl<'p, 's> Checker<'p, 's> {
             if !(REPORT && variances.iter().any(|v| v & VARIANCE_MASK == INVARIANT)) {
                 return Some(Ternary::FALSE);
             }
+            self.comparisons_after_failed_variances += 1;
             shared.original_error_chain = r.error_chain.clone();
             r.restore_error_state(&shared.save_error_state);
         }
         None
     }
 
-    /// The case `r.relation == r.c.identityRelation` of `structuredTypeRelatedToWorker`. `None`:
-    /// the comparison goes on as for any other relation. `sd`, `td`: the `TypeData` of `source`
-    /// and `target`.
+    /// The case `r.relation == r.c.identityRelation` of `structuredTypeRelatedToWorker`. Returns `None` if the
+    /// comparison continues as for any other relation. `sd` and `td` are the `TypeData` of `source` and `target`.
     fn structured_type_identical_to(
         &mut self,
         r: &mut Relater,
@@ -4508,6 +6889,10 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.cond_distributes_over(source).is_some()
                     == self.cond_distributes_over(target).is_some()
                 {
+                    let (source, target) = (
+                        self.non_distributed_conditional_type(source),
+                        self.non_distributed_conditional_type(target),
+                    );
                     let mut result = Ternary::TRUE;
                     for which in 0..4 {
                         let (s, t) = (
@@ -4559,7 +6944,7 @@ impl<'p, 's> Checker<'p, 's> {
         None
     }
 
-    /// `structuredTypeRelatedToWorker`. `sd`, `td`: the `TypeData` of `source` and `target`.
+    /// `structuredTypeRelatedToWorker`. `sd` and `td` are the `TypeData` of `source` and `target`.
     pub(super) fn structured_type_related_to_worker<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -4575,6 +6960,7 @@ impl<'p, 's> Checker<'p, 's> {
             shared.save_error_state = r.get_error_state();
         }
         if relation == Relation::Identity {
+            cold_path();
             if let Some(result) = self.structured_type_identical_to(r, source, sd, target, td) {
                 return result;
             }
@@ -4584,9 +6970,9 @@ impl<'p, 's> Checker<'p, 's> {
             if result.holds() {
                 return result;
             }
-            // Decomposing unions and intersections in order does not cover: a generic source; an
-            // object type compared with a union (`{ a, b: boolean }` and `{ a, b: true } | { a, b:
-            // false }`); an intersection compared with an object type, a union, or a generic type.
+            // Decomposing unions and intersections in order doesn't cover a generic source, an object
+            // type compared with a union (`{ a, b: boolean }` and `{ a, b: true } | { a, b: false }`),
+            // or an intersection compared with an object type, a union or a generic type.
             let target_is_union = matches!(td, TypeData::Union(_));
             if !(is_instantiable_kind(sd)
                 || is_object_kind(sd) && target_is_union
@@ -4596,10 +6982,10 @@ impl<'p, 's> Checker<'p, 's> {
                 return Ternary::FALSE;
             }
         }
-        // Two instantiations of the same generic alias: relate the type arguments by variance. tsgo
-        // limits alias variance probing to object and conditional source types; the target can be
-        // any type with that alias, including a union.
-        if self.flags(source) & (tf::OBJECT | tf::CONDITIONAL) != 0
+        // For two instantiations of the same generic alias, relate the type arguments by variance.
+        // tsgo limits alias variance probing to object and conditional source types. The target can
+        // be any type with that alias, including a union.
+        if (is_object_kind(sd) || matches!(sd, TypeData::EvolvingArray(_) | TypeData::Cond { .. }))
             && let Some((alias, source_args, target_args, true)) = self.same_alias(source, target)
             && {
                 let params = self.type_params_of_symbol(alias);
@@ -4607,21 +6993,31 @@ impl<'p, 's> Checker<'p, 's> {
                     && !self.are_marker_arguments(alias, &params, &target_args)
             }
         {
-            let variances = self.variances_list(alias);
-            // Being measured.
+            let variances = self.variances_of(alias);
+            // The variances are being measured.
             if variances.is_empty() {
+                self.note_assumed_comparison(r.relation, source, target);
                 return Ternary::UNKNOWN;
             }
             let result = self.relate_variances::<REPORT>(
                 r,
                 &source_args,
                 &target_args,
-                &variances,
+                variances,
                 state,
                 &mut shared,
             );
             let holds = result.is_some_and(Ternary::holds);
             self.note_compared_by_variances::<REPORT>(alias, &source_args, &target_args, holds);
+            // With `REPORT` this comparison continues, and two conditional types with the same `extends` type can be
+            // related structurally. That result replaces the failure. See "counts as a cycle" in `commit.rs`.
+            if shared.variance_check_failed
+                && matches!((sd, td), (TypeData::Cond { .. }, TypeData::Cond { .. }))
+                && variances.iter().any(|v| v & VARIANCE_MASK == INVARIANT)
+                && self.cond_extends(source) == self.cond_extends(target)
+            {
+                self.task.hold_back();
+            }
             if let Some(result) = result {
                 return result;
             }
@@ -4635,6 +7031,7 @@ impl<'p, 's> Checker<'p, 's> {
             && flags[0].contains(ElemFlags::VARIADIC)
             && !*readonly
         {
+            cold_path();
             let element = self.type_arguments(source)[0];
             let result = self.is_related_to(r, element, target, REC_SOURCE);
             if result.holds() {
@@ -4682,7 +7079,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if relation == Relation::Comparable && self.is_type_param(source) {
                     // Two type parameters are comparable only if one is constrained to the other.
                     if let Some(constraint) = self.constraint_of_type_param(source)
-                        && self.some_type(constraint, |c, m| c.is_type_param(m))
+                        && self.is_some_type_of_kind(constraint, tf::TYPE_PARAMETER)
                     {
                         return self.is_related_to(r, constraint, target, REC_SOURCE);
                     }
@@ -4711,7 +7108,7 @@ impl<'p, 's> Checker<'p, 's> {
                         shared.original_error_chain = r.error_chain.clone();
                     }
                 }
-                // `S` is related to `T[K]` if it is related to the type that can be written to
+                // `S` is related to `T[K]` if it's related to the type that can be written to
                 // `T[K]` for any `T` and `K`. That type is computed from their constraints.
                 if relation.is_lenient() {
                     let (base_object, base_index) = (
@@ -4720,7 +7117,7 @@ impl<'p, 's> Checker<'p, 's> {
                     );
                     if !self.is_generic_object_type(base_object)
                         && !self.is_generic_index_type(base_index)
-                        && let Some(constraint) = self.indexed_access_with_flags(
+                        && let Some(constraint) = self.write_constraint(
                             base_object,
                             base_index,
                             if base_object != object {
@@ -4738,7 +7135,7 @@ impl<'p, 's> Checker<'p, 's> {
                         if result.holds() {
                             return result;
                         }
-                        // The shorter of the two error chains.
+                        // Keep the shorter of the two error chains.
                         if REPORT
                             && shared.original_error_chain.is_some()
                             && r.error_chain.is_some()
@@ -4765,7 +7162,7 @@ impl<'p, 's> Checker<'p, 's> {
                     flags, readonly, ..
                 } = self.data(of)
                 {
-                    // Only with variadic elements.
+                    // A deferred `keyof` of a tuple means the tuple has variadic elements.
                     let known = self.known_keys_of_tuple_type(flags, *readonly);
                     let result =
                         self.is_related_to_ex::<REPORT>(r, source, known, REC_TARGET, STATE_NONE);
@@ -4803,11 +7200,12 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             TypeData::Cond { file, node, .. } => {
-                if self.is_deeply_nested_type(target, &r.target_stack, 10) {
+                let stacks: [&[_]; 2] = [&r.source_stack, &r.target_stack];
+                if self.is_deeply_nested_type(target, stacks, RelationSide::Target, 10, None) {
                     return Ternary::MAYBE;
                 }
-                // Only without `infer`, when the result does not depend on distribution, and when
-                // the source is not instantiated from the same conditional type.
+                // Only without `infer`, when the result doesn't depend on distribution, and when
+                // the source isn't instantiated from the same conditional type.
                 let same_root = matches!(*self.data(source), TypeData::Cond { file: sf, node: sn, .. } if (sf, sn) == (file, node));
                 if self.cond_infer_params(target).is_empty()
                     && !self.is_distribution_dependent(target)
@@ -4835,16 +7233,15 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            TypeData::Template { .. } => {
-                let TypeData::Template { texts, types } = self.data(target) else {
-                    unreachable!()
-                };
+            TypeData::Template {
+                ref texts,
+                ref types,
+            } => {
                 if let TypeData::Template { texts: st, .. } = self.data(source) {
                     if relation == Relation::Comparable {
                         return Ternary::of(!self.templates_definitely_unrelated(st, texts));
                     }
-                    // `foo-${number}` is related to `foo-${string}` though `number` is not related
-                    // to `string`.
+                    // `foo-${number}` is related to `foo-${string}` even though `number` isn't related to `string`.
                     self.report_unreliable(source);
                 }
                 if self.is_type_matched_by_template_literal_type(
@@ -4874,7 +7271,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let modifier = self.mapped_optional_modifier(target);
                 let param = self.mapped_type_param(target);
                 if modifier != MappedModifier::Remove {
-                    // `S` fits `{ [P in Q]: S[P] }`.
+                    // `S` is related to `{ [P in Q]: S[P] }`.
                     if !keys_remapped
                         && *self.data(template)
                             == (TypeData::IndexedAccess {
@@ -4898,15 +7295,14 @@ impl<'p, 's> Checker<'p, 's> {
                         } else {
                             None
                         };
-                        let keys_do = match filtered {
+                        let keys_match = match filtered {
                             Some(filtered) => !filtered.is_never(),
                             None => self
                                 .is_related_to(r, target_keys, source_keys, REC_BOTH)
                                 .holds(),
                         };
-                        if keys_do {
-                            // `Obj[P]`: comparing `S` with `Obj` suffices, and creates no new
-                            // types.
+                        if keys_match {
+                            // For a template `Obj[P]`, comparing `S` with `Obj` is enough and doesn't create new types.
                             let non_null =
                                 self.filter(template, |_, m| !m.is_null() && !m.is_undefined());
                             if !keys_remapped
@@ -4987,8 +7383,8 @@ impl<'p, 's> Checker<'p, 's> {
                         && let TypeData::IndexedAccess { obj, index, .. } = *self.data(source)
                         && let Some(index_constraint) = self.constraint_of(index)
                     {
-                        // `{ [P in K]: E }[X]`: `E` with `X` substituted for `P` was tried; now
-                        // with the constraint of `X`.
+                        // For `{ [P in K]: E }[X]`, `E` with `X` substituted for `P` was already
+                        // tried. Now try the constraint of `X`.
                         let access = self.indexed_access(obj, index_constraint);
                         let result = self
                             .is_related_to_ex::<REPORT>(r, access, target, REC_SOURCE, STATE_NONE);
@@ -5010,8 +7406,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 if self.is_generic_mapped_type(of) {
                     let keys = match self.mapped_name_type(of) {
-                        // Without the generic keys: they refer to a type parameter that is not in
-                        // scope outside the mapped type.
+                        // Without the generic keys, because they refer to a type parameter that
+                        // isn't in scope outside the mapped type.
                         Some(name) => self.apparent_mapped_type_keys(name, of).unwrap_or(name),
                         None => self.mapped_keys(of),
                     };
@@ -5023,10 +7419,17 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             TypeData::Cond { .. } => {
-                if self.is_deeply_nested_type(source, &r.source_stack, 10) {
+                if self.is_conditional_source_deeply_nested(source, &r.source_stack) {
                     return Ternary::MAYBE;
                 }
                 if matches!(self.data(target), TypeData::Cond { .. }) {
+                    // The pieces of a distributive conditional type that isn't instantiated reference the
+                    // distributed form of the check type. Both sides are compared in the other form, so that
+                    // the result doesn't depend on whether a side is instantiated.
+                    let (source, target) = (
+                        self.non_distributed_conditional_type(source),
+                        self.non_distributed_conditional_type(target),
+                    );
                     // `T1 extends U1 ? X1 : Y1` is related to `T2 extends U2 ? X2 : Y2` if one of
                     // `T1` and `T2` is related to the other, `U1` and `U2` are identical, `X1` is
                     // related to `X2` and `Y1` is related to `Y2`.
@@ -5034,24 +7437,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut source_extends = self.cond_extends(source);
                     let target_extends = self.cond_extends(target);
                     let mut mapper = MapperId::IDENTITY;
-                    // Also when both sides have the same extends type: the inference asks for the
-                    // variances of the generic types in it, and in a cycle of variance
-                    // computations what they are depends on who asks first.
-                    // FOR SPEED: once. Instantiated from one declaration, both sides have the same
-                    // `infer` type parameters, and each that occurs in the extends type maps to
-                    // itself: after the first time the inference changes nothing.
-                    let is_repeated = !source_params.is_empty()
-                        && source_extends == target_extends
-                        && !(self.params_mentioned_in(source_extends, &source_params))
-                            .contains(&false)
-                        && !self.inferred_between_same_extends.insert(source_extends);
-                    if !source_params.is_empty() && !is_repeated {
-                        let around = self.cond_origin(source).2;
+                    // The inference also runs when both sides have the same extends type. It requests the variances of
+                    // the generic types in it, and in a cycle of variance computations their values depend on which is
+                    // requested first.
+                    if !source_params.is_empty() {
+                        let outer_mapper = self.cond_origin(source).2;
                         let inferred = self.infer_from_types_comparing(
                             &source_params,
                             target_extends,
                             source_extends,
-                            around,
+                            outer_mapper,
                             &mut |c, s, t| c.is_related_to(r, s, t, REC_BOTH) != Ternary::FALSE,
                         );
                         mapper = self.mapper_from(&source_params, &inferred);
@@ -5077,7 +7472,7 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                     }
                 }
-                // It is one of its branches.
+                // A conditional type is one of its branches.
                 let default_constraint = self.default_constraint_of_conditional(source);
                 let result = self.is_related_to_ex::<REPORT>(
                     r,
@@ -5089,8 +7484,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if result.holds() {
                     return result;
                 }
-                // Not against another conditional type: the check type is replaced by its
-                // constraint, and too much would be related.
+                // Skipped against another conditional type, because the check type is replaced by
+                // its constraint and too much would be related.
                 if !matches!(self.data(target), TypeData::Cond { .. })
                     && self.has_non_circular_base_constraint(source)
                     && let Some(distributive) = self.constraint_of_distributive_conditional(source)
@@ -5154,8 +7549,8 @@ impl<'p, 's> Checker<'p, 's> {
         Ternary::FALSE
     }
 
-    /// The `default` case of the second `switch` of `structuredTypeRelatedToWorker`. `sd`, `td`:
-    /// the `TypeData` of `source` and `target`.
+    /// The `default` case of the second `switch` of `structuredTypeRelatedToWorker`. `sd` and `td`
+    /// are the `TypeData` of `source` and `target`.
     fn objects_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -5192,16 +7587,21 @@ impl<'p, 's> Checker<'p, 's> {
             if !is_object_kind(sd) || is_mapped_kind(sd) {
                 let apparent = self.apparent_type(source);
                 // The diagnostic prints this type, and `apparent_type` leaves some intersections
-                // unchanged. One that it has replaced is the apparent type already: that of
-                // `string & String` is `String`.
-                source = if REPORT && apparent == source {
-                    self.apparent_type_of_intersection(source)
+                // unchanged. One that it has replaced is already the apparent type. For example,
+                // the apparent type of `string & String` is `String`.
+                if REPORT && apparent == source {
+                    // If it's still an intersection, `printed_source` makes it again.
+                    let printed = self.apparent_type_of_intersection(source);
+                    if !self.is_intersection(printed) || printed != self.printed_source(source) {
+                        source = printed;
+                    }
                 } else {
-                    apparent
-                };
+                    source = apparent;
+                }
                 sd = self.data(source);
             }
         } else if self.is_generic_mapped_type(source) {
+            cold_path();
             return Ternary::FALSE;
         }
         match (sd, td) {
@@ -5214,15 +7614,16 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.is_empty_array_literal_type(source) {
                     return Ternary::TRUE;
                 }
-                // Two instantiations of one generic type: relate the type arguments by variance.
-                let variances = self.variances_list(*st);
-                // The variance computation is in progress. So only occurrences that are not inside
+                // For two instantiations of the same generic type, relate the type arguments by variance.
+                let variances = self.variances_of(*st);
+                // The variance computation is in progress. So only occurrences that aren't inside
                 // instantiations of the type itself count.
                 if variances.is_empty() {
+                    self.note_assumed_comparison(relation, source, target);
                     return Ternary::UNKNOWN;
                 }
                 let (sa, ta) = (self.type_arguments(source), self.type_arguments(target));
-                let result = self.relate_variances::<REPORT>(r, sa, ta, &variances, state, shared);
+                let result = self.relate_variances::<REPORT>(r, sa, ta, variances, state, shared);
                 let holds = result.is_some_and(Ternary::holds);
                 self.note_compared_by_variances::<REPORT>(*st, sa, ta, holds);
                 if let Some(result) = result {
@@ -5306,8 +7707,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if !shared.variance_check_failed {
                     return result;
                 }
-                // The structural comparison has nothing to report: the errors from the type
-                // arguments stand.
+                // The structural comparison has nothing to report, so the errors from the type arguments remain.
                 if REPORT {
                     if shared.original_error_chain.is_some() {
                         r.error_chain = shared.original_error_chain.clone();
@@ -5355,8 +7755,16 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
         source_is_primitive: bool,
     ) -> Ternary {
+        if !REPORT
+            && let Some(result) = self.function_expression_related_to(r, sd, target, td, state)
+        {
+            return result;
+        }
         let mut both = None;
-        let mut result = self.properties_related_to_noting::<REPORT>(
+        if REPORT {
+            r.reports_brought_members_last = true;
+        }
+        let mut result = self.properties_related_to_ex::<REPORT>(
             r,
             source,
             None,
@@ -5366,15 +7774,40 @@ impl<'p, 's> Checker<'p, 's> {
             state,
             &mut both,
         );
+        let lacks_brought_members = REPORT && std::mem::take(&mut r.lacks_brought_members);
+        let target_members = match td {
+            TypeData::Synth(_) => None,
+            _ => both.map(|(_, tm)| tm),
+        };
+        let lacks_signatures =
+            |kind| target_members.is_some_and(|tm| !tm.has_signatures_of_kind(kind));
         if result.holds() {
-            result &= self.signatures_related_to_among::<REPORT>(
-                r, source, sd, target, td, false, state, both,
-            );
-            if result.holds() {
+            if !lacks_signatures(SignatureKind::Call) {
                 result &= self.signatures_related_to_among::<REPORT>(
-                    r, source, sd, target, td, true, state, both,
+                    r,
+                    source,
+                    sd,
+                    target,
+                    td,
+                    SignatureKind::Call,
+                    state,
+                    both,
                 );
-                if result.holds() {
+            }
+            if result.holds() {
+                if !lacks_signatures(SignatureKind::Construct) {
+                    result &= self.signatures_related_to_among::<REPORT>(
+                        r,
+                        source,
+                        sd,
+                        target,
+                        td,
+                        SignatureKind::Construct,
+                        state,
+                        both,
+                    );
+                }
+                if result.holds() && !both.is_some_and(|(_, tm)| tm.index_infos().is_empty()) {
                     result &= self.index_signatures_related_to_among::<REPORT>(
                         r,
                         source,
@@ -5386,35 +7819,74 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
+        if lacks_brought_members && result.holds() {
+            return self.properties_related_to::<REPORT>(r, source, target, &[], false, state);
+        }
         result
     }
 
-    /// `members`, for `getPropertiesOfType(ty)`: an intersection has the list of properties that
-    /// `getPropertiesOfUnionOrIntersectionType` assigned, which can lack some that
-    /// `getPropertyOfType` finds by name (`listed_properties`).
-    /// Whether the list of properties that the intersection `ty` keeps lacks the members of a
-    /// constituent (`listed_members`).
-    pub(super) fn has_partial_list(&self, ty: TypeId) -> bool {
-        matches!(self.data(ty), TypeData::Intersection(_))
-            && (self.p.listed_properties.get(&self.task, &ty)).is_some_and(|listed| listed != ty)
-    }
-
-    pub(super) fn listed_members(&mut self, ty: TypeId) -> Option<Members<'p>> {
-        if matches!(self.data(ty), TypeData::Intersection(_))
-            && let Some(listed) = self.p.listed_properties.get(&self.task, &ty)
-            && listed != ty
+    /// FOR SPEED. `object_members_related_to` for the type of a function expression and a target
+    /// with one call signature and no other member. Such a source is compared about once, and its
+    /// signature is all it has, so its members aren't resolved.
+    fn function_expression_related_to(
+        &mut self,
+        r: &mut Relater,
+        sd: &'p TypeData<'p>,
+        target: TypeId,
+        td: &'p TypeData<'p>,
+        state: u8,
+    ) -> Option<Ternary> {
+        let TypeData::Fns { decls, mapper } = sd else {
+            return None;
+        };
+        let [(file, func)] = decls[..] else {
+            return None;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbol = bound.symbol_of_function(hir, func);
+        if r.relation == Relation::Identity
+            || !matches!(hir[func].kind, FnKind::Arrow | FnKind::Expr)
+            || symbol.is_some() && bound.symbol(symbol).exports.is_some()
+            || self.identity_of(*mapper) != *mapper
+            || is_mapped_kind(td)
         {
-            return self.members(listed);
+            return None;
         }
-        self.members(ty)
+        let provisional = self.provisional_shapes.len();
+        let tm = self.members(target)?;
+        let [expected] = tm.call_signatures()[..] else {
+            return None;
+        };
+        if self.provisional_shapes.len() != provisional
+            || !tm.shape().props.is_empty()
+            || !tm.construct_signatures().is_empty()
+            || !tm.index_infos().is_empty()
+        {
+            return None;
+        }
+        let expected = match tm.mapper {
+            MapperId::IDENTITY => expected,
+            _ => *self.signatures(target, SignatureKind::Call).first()?,
+        };
+        let actual = self.sig_of_declaration(file, func);
+        let erase = r.relation == Relation::Comparable;
+        Some(self.signature_related_to::<false>(
+            r,
+            actual,
+            expected,
+            erase,
+            SignatureKind::Call,
+            state,
+        ))
     }
 
-    /// The type that `getPropertiesOfType`, `getPropertyOfType` and `getIndexInfosOfType` use:
-    /// `getReducedApparentType(ty)`, and for a union the properties common to all its members
+    /// Returns the type that `getPropertiesOfType`, `getPropertyOfType` and `getIndexInfosOfType`
+    /// use: `getReducedApparentType(ty)`, and for a union the properties common to all its members
     /// (`getPropertiesOfUnionOrIntersectionType`).
     pub(super) fn reduced_apparent_type_as_object(&mut self, ty: TypeId) -> TypeId {
         let ty = self.reduced_apparent_type(ty);
         if self.is_union(ty) {
+            cold_path();
             self.union_as_object(ty)
         } else {
             ty
@@ -5447,8 +7919,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut result = Ternary::TRUE;
         for i in 0..sources.len().min(targets.len()) {
-            // Covariant when the variance is unknown: while the variance of a recursive type is
-            // being computed.
+            // Covariant when the variance is unknown, which is while the variance of a recursive
+            // type is being computed.
             let flags = variances.get(i).copied().unwrap_or(COVARIANT);
             let variance = flags & VARIANCE_MASK;
             // The type argument of an independent type parameter is never observed.
@@ -5457,8 +7929,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let (s, t) = (sources[i], targets[i]);
             let related = if flags & UNMEASURABLE != 0 {
-                // Not just invariant: with `-?` in a mapped type the outputs may be unrelated
-                // however the inputs relate.
+                // Stricter than invariant: with `-?` in a mapped type, the outputs may be unrelated
+                // no matter how the inputs relate.
                 if r.relation == Relation::Identity {
                     self.is_related_to(r, s, t, REC_BOTH)
                 } else {
@@ -5509,7 +7981,10 @@ impl<'p, 's> Checker<'p, 's> {
             Relation::Identity => {
                 let modifiers = |c: &Self, t: TypeId| {
                     c.mapped_origin(t).map(|(f, n, _)| {
-                        (c.mapped_decl(f, n).optional, c.mapped_decl(f, n).readonly)
+                        (
+                            c.mapped_decl(f, n).optional(),
+                            c.mapped_decl(f, n).readonly(),
+                        )
                     })
                 };
                 modifiers(self, source) == modifiers(self, target)
@@ -5533,7 +8008,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let target_keys = self.mapped_keys(target);
         let source_keys = self.mapped_keys(source);
-        if self.combined_mapped_optionality(source) < 0 {
+        if self.combined_mapped_optionality(source) == MappedModifier::Remove {
             self.report_unmeasurable(source_keys);
         } else {
             self.report_unreliable(source_keys);
@@ -5558,7 +8033,8 @@ impl<'p, 's> Checker<'p, 's> {
         result & self.is_related_to_ex::<REPORT>(r, st, tt, REC_BOTH, STATE_NONE)
     }
 
-    /// `typeRelatedToDiscriminatedType`. `state`: `STATE_REGULAR` if `source` is an object literal that is no longer fresh.
+    /// `typeRelatedToDiscriminatedType`. `state` is `STATE_REGULAR` if `source` is an object
+    /// literal that's no longer fresh.
     fn type_related_to_discriminated_type(
         &mut self,
         r: &mut Relater,
@@ -5569,42 +8045,42 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(sm) = self.members(source) else {
             return Ternary::FALSE;
         };
-        // `findDiscriminantProperties`, over all the properties before anything is counted: the
-        // question resolves the type of the property in every member of `target`.
-        // Each comes with its type in the source.
-        let mut telling: Vec<(&Prop, TypeId)> = Vec::new();
+        // `findDiscriminantProperties`. It runs over all the properties before anything is counted,
+        // because the test resolves the property's type in every member of `target`. Each property
+        // is paired with its type in the source.
+        let mut discriminants: Vec<(&Prop, TypeId)> = Vec::new();
         for prop in &sm.shape().props {
             if self.is_discriminant_property(target, prop.name) {
-                telling.push((prop, TypeId::NEVER));
+                discriminants.push((prop, TypeId::NEVER));
             }
         }
-        if telling.is_empty() {
+        if discriminants.is_empty() {
             return Ternary::FALSE;
         }
         let mut combinations = 1usize;
-        for (prop, ty) in &mut telling {
+        for (prop, ty) in &mut discriminants {
             *ty = self.type_of_prop_as_read(prop, sm.mapper);
             combinations *= self.parts(*ty).len();
             if combinations > 25 || combinations == 0 {
                 return Ternary::FALSE;
             }
         }
-        let excluded: Vec<Atom> = telling.iter().map(|(p, _)| p.name).collect();
+        let excluded: Vec<Atom> = discriminants.iter().map(|(p, _)| p.name).collect();
         // Every query on a member uses `getReducedApparentType`.
         let types: SmallVec<[TypeId; 8]> = self
             .parts(target)
             .iter()
             .map(|&t| self.reduced_apparent_type_as_object(t))
             .collect();
-        // Every combination must match some member. `matching_types`: in the order of the matches.
+        // Every combination must match some member. `matching_types` is in match order.
         let mut matching_types: SmallVec<[TypeId; 8]> = SmallVec::new();
         let skip_optional =
             self.p.files.options.strict_null_checks || r.relation == Relation::Comparable;
         let mut combination: SmallVec<[TypeId; 4]> =
-            SmallVec::from_elem(TypeId::NEVER, telling.len());
+            SmallVec::from_elem(TypeId::NEVER, discriminants.len());
         for i in 0..combinations {
             let mut n = i;
-            for (chosen, (_, ty)) in combination.iter_mut().zip(&telling).rev() {
+            for (chosen, (_, ty)) in combination.iter_mut().zip(&discriminants).rev() {
                 let source_types = self.parts(*ty);
                 *chosen = source_types[n % source_types.len()];
                 n /= source_types.len();
@@ -5612,7 +8088,7 @@ impl<'p, 's> Checker<'p, 's> {
             let mut has_match = false;
             'members: for &t in &types {
                 let Some(tm) = self.members(t) else { continue };
-                for (&(prop, _), &chosen) in telling.iter().zip(&combination) {
+                for (&(prop, _), &chosen) in discriminants.iter().zip(&combination) {
                     let Some((target_prop, target_mapper)) =
                         self.property_in_type(t, &tm, prop.name)
                     else {
@@ -5652,12 +8128,11 @@ impl<'p, 's> Checker<'p, 's> {
         for t in matching_types {
             result &= self.properties_related_to::<false>(r, source, t, &excluded, false, state);
             if result.holds() {
-                result &= self.signatures_related_to::<false>(r, source, t, false, STATE_NONE);
+                result &= self.signatures_related_to(r, source, t, SignatureKind::Call);
                 if result.holds() {
-                    result &= self.signatures_related_to::<false>(r, source, t, true, STATE_NONE);
+                    result &= self.signatures_related_to(r, source, t, SignatureKind::Construct);
                     if result.holds() && !(self.is_tuple(source) && self.is_tuple(t)) {
-                        result &=
-                            self.index_signatures_related_to::<false>(r, source, t, false, state);
+                        result &= self.index_signatures_related_to::<false>(r, source, t, state);
                     }
                 }
             }
@@ -5680,7 +8155,7 @@ impl<'p, 's> Checker<'p, 's> {
         optionals_only: bool,
         state: u8,
     ) -> Ternary {
-        self.properties_related_to_noting::<REPORT>(
+        self.properties_related_to_ex::<REPORT>(
             r,
             source,
             None,
@@ -5692,11 +8167,10 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    /// `properties`: an object type with the properties `getPropertiesOfType(source)` returns,
-    /// where `members(source)` lacks them.
-    /// `both`: set to the `members` of `source` and of `target`, if they were requested and are
-    /// final.
-    fn properties_related_to_noting<const REPORT: bool>(
+    /// `propertiesRelatedTo`. `properties` is an object type with the properties that `getPropertiesOfType(source)`
+    /// returns, for when `members(source)` lacks them, or a union in which each property is looked up by name.
+    /// `both` is set to the `members` of `source` and `target`, if they were requested and are final.
+    fn properties_related_to_ex<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
         source: TypeId,
@@ -5707,8 +8181,11 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
         both: &mut Option<(Members<'p>, Members<'p>)>,
     ) -> Ternary {
+        let reports_brought_members_last =
+            REPORT && std::mem::take(&mut r.reports_brought_members_last);
         if r.relation == Relation::Identity {
-            return self.properties_identical_to(r, source, target, excluded);
+            cold_path();
+            return self.properties_identical_to(r, source, target);
         }
         let mut result = Ternary::TRUE;
         let td = self.data(target);
@@ -5718,9 +8195,11 @@ impl<'p, 's> Checker<'p, 's> {
             ..
         } = td
         {
+            cold_path();
             let target_elems = self.type_arguments(target);
             let variable = ElemFlags::REST | ElemFlags::VARIADIC;
-            let target_has_rest_element = target_flags.iter().any(|f| f.intersects(variable));
+            let target_has_rest_element = target_flags.iter().any(|f| f.contains(ElemFlags::REST));
+            let target_has_variable_element = target_flags.iter().any(|f| f.intersects(variable));
             if self.is_array_or_tuple(source) {
                 let one_element;
                 let (source_elems, source_flags, source_readonly): (&[TypeId], &[ElemFlags], bool) =
@@ -5740,16 +8219,10 @@ impl<'p, 's> Checker<'p, 's> {
                 if !*target_readonly && source_readonly {
                     return Ternary::FALSE;
                 }
-                let is_required =
-                    |f: &&ElemFlags| f.intersects(ElemFlags::REQUIRED | ElemFlags::VARIADIC);
                 let (source_arity, target_arity) = (source_elems.len(), target_elems.len());
                 let source_rest = source_flags.iter().any(|f| f.contains(ElemFlags::REST));
-                let source_min_length = if self.is_tuple(source) {
-                    source_flags.iter().filter(is_required).count()
-                } else {
-                    0
-                };
-                let target_min_length = target_flags.iter().filter(is_required).count();
+                let source_min_length = Self::min_length(source_flags);
+                let target_min_length = Self::min_length(target_flags);
                 if !source_rest && source_arity < target_min_length {
                     if REPORT {
                         let args = [Arg::Number(source_arity), Arg::Number(target_min_length)];
@@ -5757,14 +8230,14 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     return Ternary::FALSE;
                 }
-                if !target_has_rest_element && target_arity < source_min_length {
+                if !target_has_variable_element && target_arity < source_min_length {
                     if REPORT {
                         let args = [Arg::Number(source_min_length), Arg::Number(target_arity)];
                         self.report_error(r, 2619, &args);
                     }
                     return Ternary::FALSE;
                 }
-                if !target_has_rest_element && (source_rest || target_arity < source_arity) {
+                if !target_has_variable_element && (source_rest || target_arity < source_arity) {
                     if REPORT {
                         if source_min_length < target_min_length {
                             self.report_error(r, 2620, &[Arg::Number(target_min_length)]);
@@ -5782,15 +8255,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let source_position_from_end = source_arity - 1 - source_position;
                     let target_position =
                         if target_has_rest_element && source_position >= target_start_count {
-                            (target_arity - 1)
-                                .checked_sub(source_position_from_end.min(target_end_count))
+                            target_arity - 1 - source_position_from_end.min(target_end_count)
                         } else {
-                            Some(source_position)
+                            source_position
                         };
-                    let Some(target_position) = target_position.filter(|&p| p < target_arity)
-                    else {
+                    if target_position >= target_arity {
+                        if REPORT {
+                            self.report_error(r, 2621, &[Arg::Number(target_arity)]);
+                        }
                         return Ternary::FALSE;
-                    };
+                    }
                     let target_flag = target_flags[target_position];
                     if target_flag.contains(ElemFlags::VARIADIC)
                         && !source_flag.contains(ElemFlags::VARIADIC)
@@ -5877,65 +8351,157 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 return result;
             }
-            if target_has_rest_element {
+            if target_has_variable_element {
                 return Ternary::FALSE;
             }
         }
         let provisional = self.provisional_shapes.len();
-        let has_properties = properties.unwrap_or(source);
-        let (Some(sm), Some(tm)) = (self.members(has_properties), self.listed_members(target))
-        else {
+        let by_name = properties.filter(|&it| self.is_union(it));
+        let has_properties = match by_name {
+            Some(_) => self.synth(Shape::new_in(self.arena)),
+            None => properties.unwrap_or(source),
+        };
+        // `getPropertiesOfType(target)`: `{ [K in keyof NoInfer<T[]>]: X }` isn't generic, and its apparent type is an
+        // array.
+        let has_target_properties = match self.is_mapped_type(target) {
+            true => {
+                cold_path();
+                self.reduced_apparent_type_as_object(target)
+            }
+            false => target,
+        };
+        let is_target_intersection = self.is_intersection(has_target_properties);
+        let require_optional_properties = r.relation.is_subtype()
+            && !self.is_object_literal_type(source)
+            && !self.is_empty_array_literal_type(source)
+            && !self.is_tuple(source);
+        // `SymbolFlagsPrototype`: the instance type of a class is compared through its construct
+        // signatures.
+        let target_is_class = matches!(
+            td,
+            TypeData::Anon {
+                origin: Origin::ClassStatic(_),
+                ..
+            }
+        );
+        // `propertiesRelatedTo` resolves the members of the source to look a property up in it, or to list them if the
+        // target is the type of an object literal. For a mapped type or a reverse mapped type nothing else does:
+        // `signaturesRelatedTo` leaves them unresolved. The target's members come first, as in `getUnmatchedProperty`.
+        if by_name.is_none()
+            && self.is_mapped_or_reverse_mapped_type(has_properties)
+            && let Some(tm) = self.members(has_target_properties)
+            && !is_object_literal_kind(td)
+            && !(tm.shape().props.iter()).any(|tp| {
+                self.looks_up_property_of_source(
+                    tp,
+                    require_optional_properties,
+                    excluded,
+                    optionals_only,
+                    target_is_class,
+                )
+            })
+        {
+            return result;
+        }
+        // While the members of a class or interface are being resolved, `getPropertyOfType(source, name)` finds what it
+        // declares without resolving them again. `signaturesRelatedTo` does resolve them, if the properties are related.
+        let is_resolving = properties.is_none()
+            && !is_object_literal_kind(td)
+            && self.is_resolving_object_type(source);
+        let unlisted = match properties {
+            None if !is_object_literal_kind(td) && !is_resolving => {
+                self.declared_by_unlisted_class(source)
+            }
+            _ => None,
+        };
+        // The members of an intersection are its properties alone, and they are not handed back in `both`.
+        let asks_for_properties_alone = |tm: Members<'p>| match tm.shape().properties_of() {
+            Some(_) => is_target_intersection,
+            None => tm.index_infos().is_empty(),
+        };
+        let target_members = unlisted.and_then(|_| self.members(has_target_properties));
+        let (by_name, sm, tm) = match (unlisted, target_members) {
+            (Some(_), Some(tm)) if asks_for_properties_alone(tm) => {
+                (Some(source), unlisted, Some(tm))
+            }
+            (Some(_), tm) => (by_name, self.members(has_properties), tm),
+            (None, _) if is_resolving => {
+                let tm = self.members(has_target_properties);
+                let nothing = self.synth(Shape::new_in(self.arena));
+                (Some(source), self.members(nothing), tm)
+            }
+            (None, _) => (
+                by_name,
+                self.members(has_properties),
+                self.members(has_target_properties),
+            ),
+        };
+        let (Some(sm), Some(tm)) = (sm, tm) else {
             return Ternary::FALSE;
         };
-        // A cached shape does not change. An intersection has its signatures elsewhere.
-        let is_intersection = |c: &Self, ty| matches!(c.data(ty), TypeData::Intersection(_));
+        // A cached shape doesn't change. An intersection has its signatures elsewhere.
         if self.provisional_shapes.len() == provisional
-            && !is_intersection(self, has_properties)
-            && !is_intersection(self, target)
+            && !is_resolving
+            && !self.is_intersection(has_properties)
+            && !is_target_intersection
+            && tm.shape().properties_of().is_none()
         {
             *both = Some((sm, tm));
         }
         // `getPropertyOfType(source, name)`
         if !self.never_in_progress.is_empty() && !tm.shape().props.is_empty() {
+            cold_path();
             self.reduce_apparent_type_of_intersection_in_progress(source);
         }
-        // `anyFunctionType` has no `ObjectFlagsObjectLiteral`.
-        let require_optional_properties = r.relation.is_subtype()
-            && (!self.is_object_literal_type(source) || self.is_any_function_type(source))
-            && !self.is_empty_array_literal_type(source)
-            && !self.is_tuple(source);
         let mut inherited = self.inherited_of(sm.shape());
+        let source_lookup = (by_name, has_properties, sm);
+        let mut lacks_brought_members = false;
         // `getUnmatchedProperty`
         for tp in &tm.shape().props {
             if !(require_optional_properties || !tp.flags.contains(PropFlags::OPTIONAL))
-                || (self.property_among(has_properties, &sm, &mut inherited, tp.name)).is_some()
+                || (self.property_of_source(source_lookup, &mut inherited, tp.name)).is_some()
                 // `isStaticPrivateIdentifierProperty`
                 || self.is_static_private_name(tp)
             {
                 continue;
             }
+            // It returns `getPropertyOfType(target, name)`, and nil means that nothing is unmatched.
+            if self.is_type_only_member(target, tp.name) {
+                break;
+            }
             // `shouldReportUnmatchedPropertyError`: a function type that lacks the properties of an
-            // object type is a mismatch of kind, not a missing property.
+            // object type is a mismatch of kind, not a missing property. It asks for the source's signatures.
+            let sm = match is_resolving && REPORT {
+                true => self.members(source).unwrap_or(sm),
+                false => sm,
+            };
             let both_have =
                 |kind| tm.has_signatures_of_kind(kind) && sm.has_signatures_of_kind(kind);
             if REPORT
                 && (!sm.has_signatures()
                     || !sm.shape().props.is_empty() && self.is_object_type(source)
-                    || both_have(false)
-                    || both_have(true))
+                    || both_have(SignatureKind::Call)
+                    || both_have(SignatureKind::Construct))
             {
                 // `getUnmatchedProperties`
                 let mut unmatched: Vec<&Prop> = Vec::new();
                 for tp in &tm.shape().props {
                     if !self.is_static_private_name(tp)
                         && (require_optional_properties || !tp.flags.contains(PropFlags::OPTIONAL))
-                        && (self.property_among(has_properties, &sm, &mut inherited, tp.name))
+                        && (self.property_of_source(source_lookup, &mut inherited, tp.name))
                             .is_none()
                     {
                         unmatched.push(tp);
                     }
                 }
-                self.report_unmatched_property(r, source, target, &sm, &unmatched);
+                if reports_brought_members_last
+                    && unmatched.iter().all(|prop| self.is_prop_brought(prop))
+                {
+                    lacks_brought_members = true;
+                    break;
+                }
+                let printed = self.printed_source(source);
+                self.report_unmatched_property(r, printed, target, &sm, &unmatched);
             }
             return Ternary::FALSE;
         }
@@ -5949,50 +8515,37 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // `SymbolFlagsPrototype`: the instance type of a class is compared through its construct
-        // signatures.
-        let target_is_class = matches!(
-            td,
-            TypeData::Anon {
-                origin: Origin::ClassStatic(_),
-                ..
-            }
-        );
-        // `getNamedMembers`: members without a declaration, the elements and the length of a tuple,
-        // come last, sorted by name. The order decides which one is reported.
-        let mut in_order: Vec<&Prop> = Vec::new();
-        if REPORT && matches!(td, TypeData::Tuple { .. }) {
-            in_order.extend(&tm.shape().props);
-            let atoms = &self.atoms();
-            let place = |tp: &Prop| match tp.source {
-                PropSource::Type(_) => (true, atoms.bytes(tp.name)),
-                _ => (false, &[][..]),
-            };
-            in_order.shared_sort_by(|a, b| place(a).cmp(&place(b)));
-        }
-        for (i, tp) in tm.shape().props.iter().enumerate() {
-            let tp = if REPORT {
-                in_order.get(i).copied().unwrap_or(tp)
-            } else {
-                tp
-            };
-            if excluded.contains(&tp.name)
+        let printed = if REPORT {
+            self.printed_source(source)
+        } else {
+            source
+        };
+        // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
+        // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
+        let distinguishes_widened = !r.relation.is_lenient();
+        for tp in &tm.shape().props {
+            if !excluded.is_empty() && excluded.contains(&tp.name)
                 || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
                 || target_is_class && tp.name == known::prototype
             {
+                cold_path();
                 continue;
             }
             let Some((sp, source_mapper)) =
-                self.property_among(has_properties, &sm, &mut inherited, tp.name)
+                self.property_of_source(source_lookup, &mut inherited, tp.name)
             else {
                 continue;
             };
-            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+            let is_widened_copy =
+                distinguishes_widened && (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
+            if !is_widened_copy
+                && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
+            {
                 continue;
             }
             let related = self.property_related_to::<REPORT>(
                 r,
-                (source, target),
+                (printed, target),
                 sp,
                 |c| c.type_of_prop_as_read(sp, source_mapper),
                 tp,
@@ -6005,33 +8558,109 @@ impl<'p, 's> Checker<'p, 's> {
             }
             result &= related;
         }
+        if REPORT {
+            r.lacks_brought_members = lacks_brought_members;
+        }
         result
+    }
+
+    /// True if `instantiateSymbol` returns `sym`, the source of `prop`, itself. Then the class or interface that declares
+    /// it and every type that inherits it have the same symbol.
+    pub(super) fn is_uninstantiated_member(&mut self, prop: &Prop, sym: Sym) -> bool {
+        prop.flags.contains(PropFlags::THISLESS) || self.is_thisless_for_this_mapper(sym)
+    }
+
+    /// True if `a` and `b` are the same member of a class or an interface, uninstantiated.
+    fn have_same_uninstantiated_symbol(&mut self, a: &Prop, b: &Prop) -> bool {
+        matches!((&a.source, &b.source), (&PropSource::Symbol(sym), &PropSource::Symbol(other))
+            if sym == other
+                && (b.flags.contains(PropFlags::THISLESS) || self.is_uninstantiated_member(a, sym)))
+    }
+
+    /// Same, for two properties that may be copies of a member. A spread copies a member with other modifiers, and the
+    /// copy is another symbol.
+    pub(super) fn is_same_uninstantiated_member(&mut self, a: &Prop, b: &Prop) -> bool {
+        let differing = (a.flags ^ b.flags).difference(PropFlags::OF_INHERITANCE);
+        differing.is_empty() && self.have_same_uninstantiated_symbol(a, b)
     }
 
     /// `a == b` for two property symbols, each with the mapper of the type that has it.
     #[inline]
-    fn is_same_property_symbol(&mut self, a: (&Prop, MapperId), b: (&Prop, MapperId)) -> bool {
+    pub(super) fn is_same_property_symbol(
+        &mut self,
+        a: (&Prop, MapperId),
+        b: (&Prop, MapperId),
+    ) -> bool {
         if a.0.source != b.0.source {
             return false;
         }
-        if (a.0.mapper, a.1) == (b.0.mapper, b.1) {
-            return true;
-        }
-        // `instantiateSymbol` returns it itself, in every type that inherits it.
-        if let PropSource::Symbol(sym) = a.0.source
-            && ((a.0.flags | b.0.flags).contains(PropFlags::THISLESS)
-                || self.is_thisless_for_this_mapper(sym))
+        if (a.0.mapper, a.1) == (b.0.mapper, b.1)
+            && self.types().separate_key(a.0) == self.types().separate_key(b.0)
         {
             return true;
         }
-        let (a, b) = (self.compose(a.0.mapper, a.1), self.compose(b.0.mapper, b.1));
+        if self.have_same_uninstantiated_symbol(a.0, b.0) {
+            return true;
+        }
+        // A type that inherits the property has it from an instantiation of the mapped type, which is the mapped type
+        // itself unless the mapper changes a type parameter that it refers to.
+        if let PropSource::Mapped(of, ..) = a.0.source
+            && a.0.mapper == b.0.mapper
+            && self.types().separate_key(a.0) == self.types().separate_key(b.0)
+        {
+            return self.instantiate(of, a.1) == self.instantiate(of, b.1);
+        }
+        let (own_a, own_b) = (self.mapper_of_prop(a.0), self.mapper_of_prop(b.0));
+        // A type has an inherited property from an instantiation of its base type. Which one that is depends only on
+        // what becomes of the base type's type arguments.
+        if own_a == own_b && own_a != MapperId::IDENTITY {
+            // As in `compose_for_member`.
+            if (a.0.flags | b.0.flags).contains(PropFlags::HAS_DEEP_MAPPER) {
+                return self.mapping_by_levels(own_a, a.1) == self.mapping_by_levels(own_a, b.1);
+            }
+            let arguments = self.types().mapping(own_a);
+            return (arguments.iter())
+                .all(|pair| self.instantiate(pair.1, a.1) == self.instantiate(pair.1, b.1));
+        }
+        let mapper_a = self.compose_for_member(a.0, own_a, a.1);
+        let mapper_b = self.compose_for_member(b.0, own_b, b.1);
         // A mapper stores `H.this -> H.this`, which maps nothing.
         let types = &self.types();
-        let moved = |m| types.mapping(m).iter().filter(|pair| pair.0 != pair.1);
-        a == b || moved(a).eq(moved(b))
+        let changed_pairs = |m| types.mapping(m).iter().filter(|pair| pair.0 != pair.1);
+        mapper_a == mapper_b
+            || changed_pairs(mapper_a).eq(changed_pairs(mapper_b))
+            || self.is_same_inherited_member(a.0, mapper_a, mapper_b)
     }
 
-    /// `propertyRelatedTo`. `of`: `source` and `target`, the two types that own the properties.
+    /// True if `a` and `b` map a member of a class in the same way. A class that inherits the member and passes it on adds its own
+    /// `this`, which is the same type as the `this` of the class that declares the member.
+    #[cold]
+    #[inline(never)]
+    fn is_same_inherited_member(&mut self, member: &Prop, a: MapperId, b: MapperId) -> bool {
+        let PropSource::Symbol(sym) = member.source else {
+            return false;
+        };
+        let Some(class) = self.declaring_class_of_symbol(sym) else {
+            return false;
+        };
+        let this = self.intern(TypeData::ThisParam(class));
+        let types = self.types();
+        let this_in = |m| types.map(m, this);
+        let Some(to) = this_in(a) else { return false };
+        if this_in(b) != Some(to) {
+            return false;
+        }
+        let concerns_member = |pair: &&(TypeId, TypeId)| {
+            let is_this_of_subclass = pair.0 != this
+                && pair.1 == to
+                && matches!(self.data(pair.0), TypeData::ThisParam(_));
+            pair.0 != pair.1 && !is_this_of_subclass
+        };
+        let pairs = |m| types.mapping(m).iter().filter(concerns_member);
+        pairs(a).eq(pairs(b))
+    }
+
+    /// `propertyRelatedTo`. `of` is `source` and `target`, the two types that own the properties.
     fn property_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -6081,14 +8710,14 @@ impl<'p, 's> Checker<'p, 's> {
                 return Ternary::FALSE;
             }
         } else if sf.contains(PropFlags::PROTECTED) {
+            cold_path();
             if REPORT {
                 let args = [Arg::Prop(target_prop), Arg::Type(source), Arg::Type(target)];
                 self.report_error(r, 2444, &args);
             }
             return Ternary::FALSE;
         }
-        // So that which of `{ readonly a }` and `{ a }` stays in a union does not depend on their
-        // source order.
+        // This way, which of `{ readonly a }` and `{ a }` survives in a union doesn't depend on their source order.
         if r.relation == Relation::StrictSubtype
             && sf.contains(PropFlags::READONLY)
             && !tf.contains(PropFlags::READONLY)
@@ -6099,6 +8728,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut expected = self.type_of_prop_as_read(target_prop, target_mapper);
         // `targetIsOptional`: `CheckFlagsPartial`
         if tf.intersects(PropFlags::READ_PARTIAL | PropFlags::WRITE_PARTIAL) {
+            cold_path();
             expected = self.optional(expected);
         }
         let related = if self.has_any_flag(expected)
@@ -6116,7 +8746,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return Ternary::FALSE;
         }
-        // `SymbolFlagsClassMember`: an export of a module, a namespace or an enum is not a member.
+        // `SymbolFlagsClassMember`: an export of a module, a namespace or an enum isn't a member.
         if !skip_optional
             && sf.contains(PropFlags::OPTIONAL)
             && !tf.contains(PropFlags::OPTIONAL)
@@ -6139,10 +8769,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The parent of `sym` if it is a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`.
+    /// Returns the parent of `sym` if it's a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`. `s.Parent`
+    /// isn't merged: an interface that another file adds to a class is no class.
     pub(super) fn declaring_class_of_symbol(&self, sym: Sym) -> Option<Sym> {
-        let parent = self.files().parent_of_symbol(sym)?;
-        (self.files().flags(parent).contains(SymFlags::CLASS)).then_some(parent)
+        let files = self.files();
+        let parent = files.symbol_parent(sym)?;
+        (files.flags(parent).contains(SymFlags::CLASS)).then(|| files.canonical(parent))
     }
 
     /// `isValidOverrideOf`
@@ -6185,7 +8817,6 @@ impl<'p, 's> Checker<'p, 's> {
         r: &mut Relater,
         source: TypeId,
         target: TypeId,
-        excluded: &[Atom],
     ) -> Ternary {
         if !self.is_object_type(source) || !self.is_object_type(target) {
             return Ternary::FALSE;
@@ -6193,21 +8824,11 @@ impl<'p, 's> Checker<'p, 's> {
         let (Some(sm), Some(tm)) = (self.members(source), self.members(target)) else {
             return Ternary::FALSE;
         };
-        let count = |m: &Members| {
-            m.shape()
-                .props
-                .iter()
-                .filter(|p| !excluded.contains(&p.name))
-                .count()
-        };
-        if count(&sm) != count(&tm) {
+        if sm.shape().props.len() != tm.shape().props.len() {
             return Ternary::FALSE;
         }
         let mut result = Ternary::TRUE;
         for sp in &sm.shape().props {
-            if excluded.contains(&sp.name) {
-                continue;
-            }
             let Some(tp) = tm.resolved.prop(sp.name) else {
                 return Ternary::FALSE;
             };
@@ -6243,10 +8864,10 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn is_abstract_signature(&self, sig: SigId) -> bool {
         match *self.types().sig(sig) {
             // `getDefaultConstructSignatures`, `getSignatureFromDeclaration`: of several class
-            // declarations with one name the first is used.
+            // declarations with the same name, the first is used.
             SigData::Construct { class, .. } | SigData::DefaultConstruct { class, .. } => self
                 .files()
-                .decls(class)
+                .decls_of(class)
                 .iter()
                 .find_map(|&(file, decl)| match decl {
                     crate::bind::Decl::Class(c) => {
@@ -6259,7 +8880,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.hir(file)[func].flags.contains(Flags::ABSTRACT)
             }
             // `someSignature`: a union signature is abstract if the signature of some member is.
-            SigData::Synth { ref of, .. } => {
+            SigData::Synth(SynthSig { of, .. }) => {
                 of.iter().any(|&part| self.is_abstract_signature(part))
             }
             // `cloneSignature` preserves the flags.
@@ -6267,8 +8888,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The `private` or `protected` modifier, or neither, of the constructor declaration of `sig`.
-    /// `None`: it has no declaration.
+    /// Returns the `private` or `protected` modifier, or neither, of the constructor declaration of
+    /// `sig`. Returns `None` if it has no declaration.
     pub(super) fn constructor_accessibility(&mut self, sig: SigId) -> Option<Flags> {
         let declared = self.declared_sig(sig);
         let (file, func, _) = self.sig_decl(declared)?;
@@ -6276,21 +8897,19 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `signaturesRelatedTo`
-    pub(super) fn signatures_related_to<const REPORT: bool>(
+    pub(super) fn signatures_related_to(
         &mut self,
         r: &mut Relater,
         source: TypeId,
         target: TypeId,
-        construct: bool,
-        state: u8,
+        kind: SignatureKind,
     ) -> Ternary {
         let (sd, td) = (self.data(source), self.data(target));
-        self.signatures_related_to_among::<REPORT>(
-            r, source, sd, target, td, construct, state, None,
-        )
+        self.signatures_related_to_among::<false>(r, source, sd, target, td, kind, STATE_NONE, None)
     }
 
-    /// `sd`, `td`: the `TypeData` of `source` and `target`. `both`: their `members`, if known.
+    /// `signaturesRelatedTo`. `sd` and `td` are the `TypeData` of `source` and `target`. `both` is
+    /// their `members`, if known.
     fn signatures_related_to_among<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -6298,7 +8917,7 @@ impl<'p, 's> Checker<'p, 's> {
         sd: &'p TypeData<'p>,
         target: TypeId,
         td: &'p TypeData<'p>,
-        construct: bool,
+        kind: SignatureKind,
         state: u8,
         both: Option<(Members<'p>, Members<'p>)>,
     ) -> Ternary {
@@ -6308,55 +8927,63 @@ impl<'p, 's> Checker<'p, 's> {
                 return Ternary::TRUE;
             }
             if matches!(td, TypeData::Synth(shape) if Self::is_any_function_shape(shape)) {
+                cold_path();
                 return Ternary::FALSE;
             }
         }
+        // `getSignaturesOfStructuredType`: a mapped type and a reverse mapped type have no signatures, and their
+        // members aren't resolved to find that out.
         let (sm, tm) = match both {
-            Some(both) => both,
-            None => match (
-                self.structured_members(source),
-                self.structured_members(target),
-            ) {
-                (Some(sm), Some(tm)) => (sm, tm),
-                _ => return Ternary::FALSE,
-            },
-        };
-        let pick = |m: &Members| {
-            if construct {
-                m.construct_signatures().len()
-            } else {
-                m.call_signatures().len()
+            Some((sm, tm)) => (Some(sm), tm),
+            None => {
+                let sm = match is_mapped_or_reverse_mapped_kind(sd) {
+                    true => None,
+                    false => match self.structured_members(source) {
+                        Some(sm) => Some(sm),
+                        None => return Ternary::FALSE,
+                    },
+                };
+                match self.structured_members(target) {
+                    Some(tm) => (sm, tm),
+                    None => return Ternary::FALSE,
+                }
             }
         };
-        if r.relation == Relation::Identity && pick(&sm) != pick(&tm) {
+        let pick = |m: &Members<'p>| -> &'p [SigId] {
+            match kind {
+                SignatureKind::Construct => m.construct_signatures(),
+                SignatureKind::Call => m.call_signatures(),
+            }
+        };
+        let source_len = sm.as_ref().map_or(0, |sm| pick(sm).len());
+        if r.relation == Relation::Identity && source_len != pick(&tm).len() {
+            cold_path();
             return Ternary::FALSE;
         }
-        if pick(&tm) == 0 {
+        if pick(&tm).is_empty() {
             return Ternary::TRUE;
         }
-        // Whatever can be called is a `Function`.
+        // Anything callable is a `Function`.
         let list =
             |c: &mut Self, ty: TypeId, data: &TypeData, m: &Members<'p>| -> List<'p, SigId> {
-                let sigs: &'p [SigId] = if construct {
-                    m.construct_signatures()
-                } else {
-                    m.call_signatures()
-                };
+                let sigs = pick(m);
                 match sigs {
-                    _ if sigs.is_empty() || m.mapper == MapperId::IDENTITY => List::Kept(sigs),
+                    _ if sigs.is_empty() || m.mapper == MapperId::IDENTITY => List::Permanent(sigs),
                     // An object type other than a mapped one is its own reduced apparent type.
-                    _ if is_object_kind(data) && !is_mapped_kind(data) => {
-                        c.signatures(ty, construct)
-                    }
+                    _ if is_object_kind(data) && !is_mapped_kind(data) => c.signatures(ty, kind),
                     [only] => List::One(c.instantiate_sig(*only, m.mapper)),
-                    _ => List::Own(
+                    _ => List::from(
                         sigs.iter()
                             .map(|&s| c.instantiate_sig(s, m.mapper))
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     ),
                 }
             };
-        let (source_sigs, target_sigs) = (list(self, source, sd, &sm), list(self, target, td, &tm));
+        let source_sigs = match &sm {
+            Some(sm) => list(self, source, sd, sm),
+            None => List::Permanent(&[]),
+        };
+        let target_sigs = list(self, target, td, &tm);
         if r.relation == Relation::Identity {
             let mut result = Ternary::TRUE;
             for (&s, &t) in source_sigs.iter().zip(&target_sigs) {
@@ -6376,8 +9003,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return result;
         }
-        if construct && !source_sigs.is_empty() {
-            // Or an abstract class could be instantiated.
+        if kind == SignatureKind::Construct && !source_sigs.is_empty() {
+            // Otherwise an abstract class could be instantiated.
             if self.is_abstract_signature(source_sigs[0])
                 && !self.is_abstract_signature(target_sigs[0])
             {
@@ -6425,37 +9052,42 @@ impl<'p, 's> Checker<'p, 's> {
                 },
             ) => a == b && is_instantiated(self, *s) && is_instantiated(self, *t),
             (TypeData::Ref { target: a, .. }, TypeData::Ref { target: b, .. }) => a == b,
+            (TypeData::Synth(_), _) | (_, TypeData::Synth(_)) => {
+                let a = self.declaration_of_instantiated_function(sd);
+                a.is_some() && a == self.declaration_of_instantiated_function(td)
+            }
             _ => false,
         };
         if same_origin && source_sigs.len() == target_sigs.len() {
-            // Instantiations of one type: signature by signature. Their type parameters are the same.
+            // Instantiations of the same type are compared signature by signature. Their type parameters are the same.
             for (&s, &t) in source_sigs.iter().zip(&target_sigs) {
-                let related = self.signature_related_to::<REPORT>(r, s, t, true, construct, state);
+                let related = self.signature_related_to::<REPORT>(r, s, t, true, kind, state);
                 if !related.holds() {
                     return Ternary::FALSE;
                 }
                 result &= related;
             }
         } else if source_sigs.len() == 1 && target_sigs.len() == 1 {
-            // A generic source is instantiated in the context of the target. With more signatures that would cost too much.
+            // A generic source is instantiated in the context of the target. With more signatures
+            // that would cost too much.
             result = self.signature_related_to::<REPORT>(
                 r,
                 source_sigs[0],
                 target_sigs[0],
                 r.relation == Relation::Comparable,
-                construct,
+                kind,
                 state,
             );
         } else {
             'targets: for &t in &target_sigs {
                 let saved = REPORT.then(|| r.get_error_state());
-                // Only the failure of the first is elaborated.
+                // Only the first failure is elaborated.
                 let mut should_elaborate = REPORT;
                 for &s in &source_sigs {
                     let related = if REPORT && should_elaborate {
-                        self.signature_related_to::<true>(r, s, t, true, construct, state)
+                        self.signature_related_to::<true>(r, s, t, true, kind, state)
                     } else {
-                        self.signature_related_to::<false>(r, s, t, true, construct, state)
+                        self.signature_related_to::<false>(r, s, t, true, kind, state)
                     };
                     if related.holds() {
                         result &= related;
@@ -6467,7 +9099,8 @@ impl<'p, 's> Checker<'p, 's> {
                     should_elaborate = false;
                 }
                 if REPORT && should_elaborate {
-                    self.report_error(r, 2658, &[Arg::Type(source), Arg::Sig(t)]);
+                    let printed = self.printed_source(source);
+                    self.report_error(r, 2658, &[Arg::Type(printed), Arg::Sig(t)]);
                 }
                 return Ternary::FALSE;
             }
@@ -6475,14 +9108,14 @@ impl<'p, 's> Checker<'p, 's> {
         result
     }
 
-    /// `signatureRelatedTo`. `construct`: selects the `incompatibleReporter` passed to it.
+    /// `signatureRelatedTo`. `kind` selects the `incompatibleReporter` passed to it.
     fn signature_related_to<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
         source: SigId,
         target: SigId,
         erase: bool,
-        construct: bool,
+        kind: SignatureKind,
         state: u8,
     ) -> Ternary {
         let check_mode = match r.relation {
@@ -6490,7 +9123,7 @@ impl<'p, 's> Checker<'p, 's> {
             Relation::StrictSubtype => STRICT_TOP_SIGNATURE | STRICT_ARITY,
             _ => 0,
         };
-        let check_mode = if REPORT && construct {
+        let check_mode = if REPORT && kind == SignatureKind::Construct {
             check_mode | CONSTRUCT_SIGNATURE
         } else {
             check_mode
@@ -6511,19 +9144,39 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    /// With every type parameter of its own replaced by `any`. `getErasedSignature`
+    /// `getErasedSignature`: `sig` with each of its own type parameters replaced by `any`.
     pub fn erased_sig(&mut self, sig: SigId) -> SigId {
-        let params = self.sig_type_params(sig);
-        if params.is_empty() {
-            return sig;
-        }
-        let anys: SmallVec<[TypeId; 8]> = SmallVec::from_elem(TypeId::ANY, params.len());
-        self.with_own_type_params(sig, &params, &anys)
+        self.derived_sig(sig, DerivedSig::Erased, |c| {
+            let params = c.sig_type_params(sig);
+            if params.is_empty() {
+                return sig;
+            }
+            let anys: SmallVec<[TypeId; 8]> = SmallVec::from_elem(TypeId::ANY, params.len());
+            c.with_own_type_params(sig, &params, &anys)
+        })
     }
 
-    /// `sig` with its own type parameters `params` replaced by `values`, and nothing else: the type
-    /// arguments already substituted for its outer type parameters may mention the same
-    /// declarations (`then` of the return type of `then`), but refer to other instances.
+    /// `erasedSignatureCache`, `baseSignatureCache`. Returns what `derive` makes of `sig`.
+    pub(super) fn derived_sig(
+        &mut self,
+        sig: SigId,
+        which: DerivedSig,
+        derive: impl FnOnce(&mut Self) -> SigId,
+    ) -> SigId {
+        if let Some(cached_value) = self.recent_derived_sigs.get(sig.0, which as u32) {
+            return SigId(cached_value);
+        }
+        let mark = self.non_cacheable_mark();
+        let derived = derive(self);
+        if derived != sig && self.non_cacheable_mark() == mark {
+            (self.recent_derived_sigs).put(sig.0, which as u32, derived.0);
+        }
+        derived
+    }
+
+    /// Returns `sig` with its own type parameters `params` replaced by `values`, and nothing else.
+    /// The type arguments already substituted for its outer type parameters may mention the same
+    /// declarations (`then` of the return type of `then`), but they refer to other instances.
     pub(super) fn with_own_type_params(
         &mut self,
         sig: SigId,
@@ -6531,13 +9184,15 @@ impl<'p, 's> Checker<'p, 's> {
         values: &[TypeId],
     ) -> SigId {
         let extended = |c: &mut Self, own: MapperId| {
-            let mut pairs = c.types().mapping(own).to_vec();
+            let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
+                SmallVec::from_slice(c.types().mapping(own));
             for (&param, &value) in params.iter().zip(values) {
-                // In an instantiation it is a clone, represented by the declared one
-                // (`cloneTypeParameter`). A mapper has one pair for a parameter, so the order of
-                // the pairs does not matter.
+                // In an instantiation it's a clone, represented by the declared one (`cloneTypeParameter`).
+                // A mapper has one pair per parameter, so the order of the pairs doesn't matter.
                 let declared = match *c.data(param) {
-                    TypeData::TypeParam(file, tp, around) if around != MapperId::IDENTITY => {
+                    TypeData::TypeParam(file, tp, outer_mapper)
+                        if outer_mapper != MapperId::IDENTITY =>
+                    {
                         let declared = c.type_param(file, tp);
                         pairs.iter().position(|pair| *pair == (declared, param))
                     }
@@ -6548,7 +9203,7 @@ impl<'p, 's> Checker<'p, 's> {
                     None => pairs.push((param, value)),
                 }
             }
-            c.types().mapper(pairs)
+            c.types().mapper_of(&pairs)
         };
         let data = match *self.types().sig(sig) {
             SigData::Decl { file, func, mapper } => SigData::Decl {
@@ -6584,8 +9239,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.types().intern_sig(data)
     }
 
-    /// `isTopSignature`: `(...args: any[]) => any`, `(...args: never) => unknown`: signatures that
-    /// every function matches.
+    /// `isTopSignature`: `(...args: any[]) => any` and `(...args: never) => unknown`, the
+    /// signatures that every function matches.
     pub(super) fn is_top_signature(&mut self, sig: SigId) -> bool {
         if !self.sig_type_params(sig).is_empty()
             || self.sig_this_type(sig).is_some_and(|t| !self.is_any(t))
@@ -6594,7 +9249,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let params = self.sig_params(sig);
         let [only] = &params[..] else { return false };
-        if !only.rest {
+        if !only.is_rest() {
             return false;
         }
         let rest = self.array_element(only.ty).unwrap_or(only.ty);
@@ -6613,8 +9268,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut type_arguments: SmallVec<[TypeId; 8]> = SmallVec::from_slice(&params);
         for argument in &mut type_arguments {
-            if let TypeData::TypeParam(file, tp, around) = *self.data(*argument)
-                && around != MapperId::IDENTITY
+            if let TypeData::TypeParam(file, tp, outer_mapper) = *self.data(*argument)
+                && outer_mapper != MapperId::IDENTITY
             {
                 let declared = self.type_param(file, tp);
                 if self.constraint_of_type_param(declared).is_none() {
@@ -6625,7 +9280,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.with_own_type_params(sig, &params, &type_arguments)
     }
 
-    /// `isInstantiatedGenericParameter`. `target`: `Signature.target` of `sig`, once it is known.
+    /// `isInstantiatedGenericParameter`. `target` caches `Signature.target` of `sig` once it's known.
     fn is_instantiated_generic_parameter(
         &mut self,
         target: &mut Option<Option<SigId>>,
@@ -6642,13 +9297,13 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `Signature.target`: the signature that `sig` was instantiated from, one step back. A
     /// signature is stored as a declaration with a single mapper. Type arguments for its own type
-    /// parameters are the last step: `getErasedSignature`, `getCanonicalSignature` and
-    /// `getSignatureInstantiation` apply them to a signature that has its outer mapping already.
+    /// parameters are the last step, because `getErasedSignature`, `getCanonicalSignature` and
+    /// `getSignatureInstantiation` apply them to a signature that already has its outer mapping.
     fn sig_target(&mut self, sig: SigId) -> Option<SigId> {
         match *self.types().sig(sig) {
             // `cloneSignature` preserves the target.
             SigData::WithReturn { sig: inner, .. } => self.sig_target(inner),
-            SigData::Synth { ref of, .. } => match of[..] {
+            SigData::Synth(SynthSig { of, .. }) => match of[..] {
                 [only] => self.sig_target(only),
                 // `createUnionSignature`, `combineUnionOrIntersectionMemberSignatures`
                 _ => None,
@@ -6711,8 +9366,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The mapper of a construct signature of `class` before its type parameters, which are those
-    /// of the class, got the type arguments that `mapper` has for them. `None`: it has none.
+    /// Returns the mapper of a construct signature of `class` before its type parameters, which are those of
+    /// the class, got the type arguments that `mapper` has for them. Returns `None` if `mapper` has none.
     pub(super) fn without_type_arguments_of_class(
         &self,
         class: Sym,
@@ -6731,11 +9386,26 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `elementInfos` of the tuple type of the rest parameter, if it has one.
     fn rest_tuple(&self, params: &[SigParam]) -> Option<&'p [ElemFlags]> {
-        let last = params.last().filter(|p| p.rest)?;
+        let last = params.last().filter(|p| p.is_rest())?;
+        cold_path();
         match self.data(last.ty) {
             TypeData::Tuple { flags, .. } => Some(flags),
             _ => None,
         }
+    }
+
+    /// True if the type of the last of `params` is the error of a cycle for a request after the one that found its type in
+    /// `params`.
+    #[inline(never)]
+    fn is_rest_parameter_circular(&self, params: &[SigParam]) -> bool {
+        (params.last().and_then(|rest| rest.declaration))
+            .is_some_and(|(file, p)| self.is_circular_parameter(file, self.hir(file)[p].pat))
+    }
+
+    /// `TupleType.minLength`
+    pub(super) fn min_length(flags: &[ElemFlags]) -> usize {
+        let is_required = |f: &&ElemFlags| f.intersects(ElemFlags::REQUIRED | ElemFlags::VARIADIC);
+        flags.iter().filter(is_required).count()
     }
 
     pub(super) fn fixed_length(flags: &[ElemFlags]) -> usize {
@@ -6745,8 +9415,8 @@ impl<'p, 's> Checker<'p, 's> {
             .unwrap_or(flags.len())
     }
 
-    /// `getParameterCount`: a rest parameter counts as one, a rest parameter of tuple type as its
-    /// number of elements.
+    /// `getParameterCount`: a rest parameter counts as one, and a rest parameter of tuple type
+    /// counts as its number of elements.
     pub(super) fn parameter_count(&self, params: &[SigParam]) -> usize {
         match self.rest_tuple(params) {
             Some(flags) => {
@@ -6760,20 +9430,75 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasEffectiveRestParameter`
     pub(super) fn has_effective_rest_parameter(&self, params: &[SigParam]) -> bool {
         match params.last() {
-            Some(last) if last.rest => self
-                .rest_tuple(params)
-                .is_none_or(|flags| Self::fixed_length(flags) != flags.len()),
+            Some(last) if last.is_rest() => self.rest_tuple(params).is_none_or(|flags| {
+                Self::fixed_length(flags) != flags.len() || self.is_rest_parameter_circular(params)
+            }),
             _ => false,
         }
     }
 
     /// `getMinArgumentCount`
     pub(super) fn min_argument_count(&mut self, params: &[SigParam]) -> usize {
+        self.min_argument_count_for(None, params)
+    }
+
+    /// `sig_params` of a signature that's compared. `getParameterCount` and `getMinArgumentCount` resolve the type of a
+    /// rest parameter, so a cycle through it is found here.
+    pub(super) fn sig_params_for_comparison(&mut self, sig: SigId) -> List<'p, SigParam> {
+        let mut params = self.sig_params_early(sig);
+        if matches!(params, List::Own(_)) && params.last().is_some_and(|last| last.is_rest()) {
+            let last = params.len() - 1;
+            self.request_compared_parameters(sig, &mut params, last..last + 1);
+        }
+        params
+    }
+
+    /// `getMinArgumentCount` of a signature that's compared. `params` is `sig_params_for_comparison(sig)`. `getTypeAtPosition`
+    /// is called for the last required parameter, and for the one before it if that accepts `void`, and so on. So a cycle
+    /// through the type of one of them is found here.
+    pub(super) fn min_argument_count_for_comparison(
+        &mut self,
+        sig: SigId,
+        params: &mut List<'p, SigParam>,
+    ) -> usize {
+        if let Some(known) = self.known_min_argument_count(sig) {
+            return known;
+        }
+        let mut least = self.min_argument_count_for(Some(sig), params);
+        if matches!(params, List::Own(_)) {
+            let mut required = Self::min_args(params);
+            while required > 0 && least <= required {
+                self.request_compared_parameters(sig, params, required - 1..required);
+                least = self.min_argument_count(params);
+                if least == required {
+                    break;
+                }
+                required -= 1;
+            }
+        }
+        least
+    }
+
+    /// `getMinArgumentCount`. If `sig` is given, `params` is its list from `sig_params_with_first`.
+    pub(super) fn min_argument_count_for(
+        &mut self,
+        sig: Option<SigId>,
+        params: &[SigParam],
+    ) -> usize {
+        if let Some(known) = sig.and_then(|sig| self.known_min_argument_count(sig)) {
+            return known;
+        }
         let mut count = None;
-        if let Some(rest) = params.last().filter(|p| p.rest) {
+        let mut is_requested = false;
+        if let Some(rest) = params.last().filter(|p| p.is_rest()) {
             self.get_type_of_parameter(rest);
         }
-        if let Some(flags) = self.rest_tuple(params) {
+        let mut rest_tuple = self.rest_tuple(params);
+        if rest_tuple.is_some() && self.is_rest_parameter_circular(params) {
+            rest_tuple = None;
+            is_requested = true;
+        }
+        if let Some(flags) = rest_tuple {
             let required = flags
                 .iter()
                 .position(|f| !f.contains(ElemFlags::REQUIRED))
@@ -6783,29 +9508,60 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let mut count = count.unwrap_or_else(|| Self::min_args(params));
+        let is_open = |param: &&SigParam| param.ty == TypeId::UNRESOLVED && !param.is_rest();
         // Trailing parameters that accept `void` are optional.
         while count > 0 {
-            let ty = match params.get(count - 1) {
-                Some(param) if !param.rest => self.get_type_of_parameter(param),
-                _ => self.param_type_at(params, count - 1).unwrap_or(TypeId::ANY),
-            };
-            if !self.some_type(ty, |_, m| m == TypeId::VOID) {
+            let mut ty = self.param_type_at(params, count - 1);
+            if ty == Some(TypeId::UNRESOLVED)
+                && let Some(sig) = sig
+                && let Some(param) = params.get(count - 1).filter(is_open)
+            {
+                cold_path();
+                is_requested |=
+                    (param.declaration).is_some_and(|(file, p)| self.hir(file)[p].ty.is_none());
+                ty = self.param_type_asked_at(sig, params, count - 1);
+            }
+            let ty = ty.unwrap_or(TypeId::ANY);
+            if !self.is_some_type_of_kind(ty, tf::VOID) {
                 break;
             }
             count -= 1;
         }
+        if is_requested
+            && let Some(sig) = sig
+            && let Some(outermost) = self.frames.first()
+        {
+            (self.min_argument_counts).insert(sig, (outermost.serial, count));
+        }
         count
     }
 
+    /// `signature.resolvedMinArgumentCount`, if a query in progress has assigned it.
+    #[inline]
+    pub(super) fn known_min_argument_count(&self, sig: SigId) -> Option<usize> {
+        if self.min_argument_counts.is_empty() {
+            return None;
+        }
+        let &(serial, count) = self.min_argument_counts.get(&sig)?;
+        let outermost = self.frames.first()?;
+        (outermost.serial == serial).then_some(count)
+    }
+
     /// `getEffectiveRestType`
+    #[inline(always)]
     pub(super) fn effective_rest_type(&mut self, params: &[SigParam]) -> Option<TypeId> {
-        let last = params.last().filter(|p| p.rest)?;
+        let last = params.last().filter(|p| p.is_rest())?;
+        cold_path();
+        self.effective_type_of_rest_parameter(last)
+    }
+
+    fn effective_type_of_rest_parameter(&mut self, last: &SigParam) -> Option<TypeId> {
         let rest = self.get_type_of_parameter(last);
         match self.data(rest) {
             TypeData::Tuple { flags, .. } => {
                 let elems = self.type_arguments(rest);
                 let fixed = Self::fixed_length(flags);
-                (fixed != flags.len()).then(|| self.tuple(&elems[fixed..], &flags[fixed..], false))
+                (fixed != flags.len()).then(|| self.slice_tuple(elems, flags, fixed, 0))
             }
             _ if self.is_any(rest) => Some(self.array_of(TypeId::ANY)),
             _ => Some(rest),
@@ -6847,7 +9603,37 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_related_to_ex::<REPORT>(r, source, target, REC_BOTH, state)
     }
 
-    /// `compareSignaturesRelated`. `as_passed`: the two signatures before type parameter erasure.
+    /// The start of `compareSignaturesRelated`, up to the check of the arity: `Some` when it decides.
+    fn compare_identical_or_top_signatures(
+        &mut self,
+        source: SigId,
+        target: SigId,
+        check_mode: u8,
+    ) -> Option<Ternary> {
+        if source == target {
+            return Some(Ternary::TRUE);
+        }
+        // tsgo creates the type of the target's rest parameter, and then the source's parameter types before the target's.
+        if self.knows_order_of_creation()
+            && !matches!(&self.sig_params_with_first(target, 0)[..], [only] if only.is_rest())
+        {
+            self.sig_params_early(source);
+        }
+        let strict_top = check_mode & STRICT_TOP_SIGNATURE != 0;
+        let (source_is_top, target_is_top) = (
+            strict_top && self.is_top_signature(source),
+            self.is_top_signature(target),
+        );
+        if !source_is_top && target_is_top {
+            return Some(Ternary::TRUE);
+        }
+        if source_is_top && !target_is_top {
+            return Some(Ternary::FALSE);
+        }
+        None
+    }
+
+    /// `compareSignaturesRelated`. `as_passed` is the two signatures before type parameter erasure.
     pub(super) fn compare_signatures_related<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -6857,39 +9643,25 @@ impl<'p, 's> Checker<'p, 's> {
         check_mode: u8,
         state: u8,
     ) -> Ternary {
-        if source == target {
-            return Ternary::TRUE;
-        }
-        let strict_top = check_mode & STRICT_TOP_SIGNATURE != 0;
-        let (source_is_top, target_is_top) = (
-            strict_top && self.is_top_signature(source),
-            self.is_top_signature(target),
-        );
-        if !source_is_top && target_is_top {
-            return Ternary::TRUE;
-        }
-        if source_is_top && !target_is_top {
-            return Ternary::FALSE;
+        if let Some(result) = self.compare_identical_or_top_signatures(source, target, check_mode) {
+            return result;
         }
         let (mut source, mut target) = (source, target);
-        let mut tp = self.sig_params(target);
+        let mut tp = self.sig_params_for_comparison(target);
         let target_count = self.parameter_count(&tp);
-        {
-            let sp = self.sig_params(source);
-            let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
-                && if check_mode & STRICT_ARITY != 0 {
-                    self.has_effective_rest_parameter(&sp)
-                        || self.parameter_count(&sp) > target_count
-                } else {
-                    self.min_argument_count(&sp) > target_count
-                };
-            if source_has_more_parameters {
-                if REPORT && check_mode & STRICT_ARITY == 0 {
-                    let least = self.min_argument_count(&sp);
-                    self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
-                }
-                return Ternary::FALSE;
+        let mut sp = self.sig_params_for_comparison(source);
+        let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
+            && if check_mode & STRICT_ARITY != 0 {
+                self.has_effective_rest_parameter(&sp) || self.parameter_count(&sp) > target_count
+            } else {
+                self.min_argument_count_for_comparison(source, &mut sp) > target_count
+            };
+        if source_has_more_parameters {
+            if REPORT && check_mode & STRICT_ARITY == 0 {
+                let least = self.min_argument_count(&sp);
+                self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
             }
+            return Ternary::FALSE;
         }
         // `instantiateSignatureEx`: `result.target = sig`
         let mut signature_targets = (
@@ -6906,14 +9678,14 @@ impl<'p, 's> Checker<'p, 's> {
             if canonical != target {
                 signature_targets.1 = Some(Some(target));
                 target = canonical;
-                tp = self.sig_params(target);
+                tp = self.sig_params_early(target);
             }
             signature_targets.0 = Some(Some(source));
             source = self.instantiate_sig_in_context(source, target, true, &mut |c, s, t| {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE
             });
+            sp = self.sig_params_early(source);
         }
-        let sp = self.sig_params(source);
         let source_count = self.parameter_count(&sp);
         let (source_rest, target_rest) =
             (self.non_array_rest_type(&sp), self.non_array_rest_type(&tp));
@@ -6929,8 +9701,10 @@ impl<'p, 's> Checker<'p, 's> {
             ),
             None => false,
         };
-        let strict_variance =
-            check_mode & CALLBACK == 0 && self.p.files.options.strict_function_types && !is_method;
+        let strict_variance = check_mode & CALLBACK == 0
+            && !is_method
+            && self.is_under_strict_function_types(source)
+            && self.is_under_strict_function_types(target);
         let mut result = Ternary::TRUE;
         if let Some(source_this) = self.sig_this_type(source)
             && source_this != TypeId::VOID
@@ -6963,12 +9737,21 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             None
         };
-        // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here.
-        let [sp, tp] = [(source, sp), (target, tp)].map(|(sig, params)| match params {
-            List::Own(_) => self.sig_params_compared_up_to(sig, param_count),
-            stored => stored,
-        });
+        let is_open = [&sp, &tp].map(|params| matches!(params, List::Own(_)));
         for i in 0..param_count {
+            // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here, unless the parameters
+            // before it aren't related.
+            let end = if Some(i) == rest_index {
+                usize::MAX
+            } else {
+                i + 1
+            };
+            if is_open[0] {
+                self.request_compared_parameters(source, &mut sp, i..end);
+            }
+            if is_open[1] {
+                self.request_compared_parameters(target, &mut tp, i..end);
+            }
             let (source_type, target_type) = if Some(i) == rest_index {
                 (
                     Some(self.rest_or_any_type_at_position(&sp, i)),
@@ -6983,10 +9766,10 @@ impl<'p, 's> Checker<'p, 's> {
             if source_type == target_type && check_mode & STRICT_ARITY == 0 {
                 continue;
             }
-            // Parameters are compared bivariantly, so that `Foo<T>` is at least covariant in `T`
-            // however it uses it. Two callback parameters are compared signature to signature in
-            // the reverse direction: the parameters of a callback are outputs, like a return value.
-            // That keeps `Promise<T>` covariant and not bivariant.
+            // Parameters are compared bivariantly, so that `Foo<T>` is at least covariant in `T` no
+            // matter how it uses it. Two callback parameters are compared signature to signature in
+            // the reverse direction, because the parameters of a callback are outputs, like a
+            // return value. That keeps `Promise<T>` covariant and not bivariant.
             let (mut source_sig, mut target_sig) = (None, None);
             if check_mode & CALLBACK == 0 {
                 if !self.is_instantiated_generic_parameter(&mut signature_targets.0, source, i) {
@@ -7002,8 +9785,8 @@ impl<'p, 's> Checker<'p, 's> {
             // `GetNonNullableType` removes.
             let nullish = |c: &Self, ty: TypeId| {
                 (
-                    c.some_type(ty, |_, m| m.is_undefined()),
-                    c.some_type(ty, |_, m| m.is_null()),
+                    c.is_some_type_of_kind(ty, tf::UNDEFINED),
+                    c.is_some_type_of_kind(ty, tf::NULL),
                 )
             };
             let callbacks = source_sig
@@ -7047,7 +9830,8 @@ impl<'p, 's> Checker<'p, 's> {
                     related
                 }
             };
-            // `(x: number | undefined) => void` is a subtype of `(x?: number | undefined) => void`, and not the other way round.
+            // `(x: number | undefined) => void` is a subtype of `(x?: number | undefined) => void`,
+            // and not the other way around.
             if related.holds()
                 && check_mode & STRICT_ARITY != 0
                 && i >= self.min_argument_count(&sp)
@@ -7073,11 +9857,11 @@ impl<'p, 's> Checker<'p, 's> {
         if check_mode & IGNORE_RETURN_TYPES != 0 {
             return result;
         }
-        let target_return = self.non_circular_return_type_of_signature(target);
+        let target_return = self.return_type_to_compare(r, target);
         if target_return == TypeId::VOID || target_return == TypeId::ANY {
             return result;
         }
-        let source_return = self.non_circular_return_type_of_signature(source);
+        let source_return = self.return_type_to_compare(r, source);
         if let Some(expected) = self.sig_predicate(target) {
             match self.sig_predicate(source) {
                 Some(actual) => {
@@ -7094,8 +9878,8 @@ impl<'p, 's> Checker<'p, 's> {
                 None => {}
             }
         } else {
-            // The return types of callbacks are compared bivariantly too, or `interface Foo<T> {
-            // add(cb: () => T): void }` would not be covariant in `T`.
+            // The return types of callbacks are compared bivariantly too, or
+            // `interface Foo<T> { add(cb: () => T): void }` wouldn't be covariant in `T`.
             let mut related = if check_mode & BIVARIANT_CALLBACK != 0 {
                 self.compare_types_related::<false>(r, target_return, source_return, state)
             } else {
@@ -7163,20 +9947,12 @@ impl<'p, 's> Checker<'p, 's> {
         r: &mut Relater,
         source: TypeId,
         target: TypeId,
-        source_is_primitive: bool,
         state: u8,
     ) -> Ternary {
-        self.index_signatures_related_to_among::<REPORT>(
-            r,
-            source,
-            target,
-            source_is_primitive,
-            state,
-            None,
-        )
+        self.index_signatures_related_to_among::<REPORT>(r, source, target, false, state, None)
     }
 
-    /// `both`: the `members` of `source` and of `target`, if known.
+    /// `indexSignaturesRelatedTo`. `both` is the `members` of `source` and `target`, if known.
     fn index_signatures_related_to_among<const REPORT: bool>(
         &mut self,
         r: &mut Relater,
@@ -7267,14 +10043,15 @@ impl<'p, 's> Checker<'p, 's> {
             && (r.relation != Relation::StrictSubtype
                 || state & STATE_REGULAR == 0 && self.is_fresh_object_literal_type(source))
         {
-            let looks = self.apparent_type_of_intersection(source);
-            if self.is_object_type_with_inferable_index(looks) {
+            let apparent_source = self.apparent_type_of_intersection(source);
+            if self.is_object_type_with_inferable_index(apparent_source) {
                 return self
                     .members_related_to_index_info::<REPORT>(r, source, &sm, key, expected, state);
             }
         }
         if REPORT {
-            self.report_error(r, 2329, &[Arg::Type(key), Arg::Type(source)]);
+            let printed = self.printed_source(source);
+            self.report_error(r, 2329, &[Arg::Type(key), Arg::Type(printed)]);
         }
         Ternary::FALSE
     }
@@ -7300,35 +10077,48 @@ impl<'p, 's> Checker<'p, 's> {
         related
     }
 
-    /// `getApparentTypeOfIntersectionType`: the intersection of the apparent types of the members
-    /// of `ty`. `apparent_type` returns an intersection whose members are all their own apparent
-    /// types unchanged.
-    /// `getTypeWithThisArgument` also replaces a member that is a reference with a `this` type. The
-    /// new reference prints like the old one, and the new intersection has no alias.
-    pub(super) fn apparent_type_of_intersection(&mut self, ty: TypeId) -> TypeId {
-        let TypeData::Intersection(parts) = self.data(ty) else {
-            return ty;
+    /// `getApparentTypeOfIntersectionType`: the intersection of the apparent types of the members of
+    /// `intersection`. `apparent_type` returns an intersection unchanged if its members are all their own
+    /// apparent types. `getTypeWithThisArgument` also replaces a member that's a reference with a
+    /// `this` type. Neither the new reference nor the new intersection has an alias.
+    pub(super) fn apparent_type_of_intersection(&mut self, intersection: TypeId) -> TypeId {
+        let TypeData::Intersection(parts) = self.data(intersection) else {
+            return intersection;
         };
         if !parts.iter().any(|&p| {
             self.intersection_member_has_other_apparent_type(p) || self.takes_this_argument(p)
         }) {
-            return ty;
+            return intersection;
         }
-        let looks: Vec<TypeId> = parts
+        let apparent_parts: Vec<TypeId> = parts
             .iter()
             .map(|&p| {
                 if self.intersection_member_has_other_apparent_type(p) {
                     self.apparent_type(p)
+                } else if self.takes_this_argument(p) {
+                    // `this` in the members stays `intersection`, with its aliases, not the type returned here.
+                    self.type_with_this_argument(p, intersection)
                 } else {
                     p
                 }
             })
             .collect();
-        self.intersection(&looks)
+        self.intersection(&apparent_parts)
+    }
+
+    /// The type that a diagnostic prints for the source of a structural comparison. The comparison
+    /// goes on with the intersection that `apparent_type` has left unchanged, so that `this` in its
+    /// members is that intersection, with its aliases. A tuple has no slot for `this`.
+    fn printed_source(&mut self, source: TypeId) -> TypeId {
+        if self.is_intersection(source) && self.apparent_type(source) == source {
+            self.apparent_type_of_intersection(source)
+        } else {
+            source
+        }
     }
 
     /// `apparent_type_of_intersection(ty).is_never()`. FOR SPEED: an intersection whose members are
-    /// their own apparent types is not made again.
+    /// their own apparent types isn't rebuilt.
     pub(super) fn is_apparent_type_of_intersection_never(&mut self, ty: TypeId) -> bool {
         let TypeData::Intersection(parts) = self.data(ty) else {
             return false;
@@ -7339,12 +10129,12 @@ impl<'p, 's> Checker<'p, 's> {
             && self.apparent_type_of_intersection(ty).is_never()
     }
 
-    /// Whether `apparent_type_of_intersection` replaces the member `p` by another type.
-    fn intersection_member_has_other_apparent_type(&self, p: TypeId) -> bool {
+    /// True if `apparent_type_of_intersection` replaces the member `p` with another type.
+    pub(super) fn intersection_member_has_other_apparent_type(&self, p: TypeId) -> bool {
         p == TypeId::OBJECT || self.is_deferred(p) || self.has_primitive_flag(p)
     }
 
-    /// `isObjectTypeWithInferableIndex`: known to have no properties other than the visible ones.
+    /// `isObjectTypeWithInferableIndex`: the type is known to have no properties other than the visible ones.
     pub(super) fn is_object_type_with_inferable_index(&mut self, t: TypeId) -> bool {
         // `t.symbol.Flags`
         let flags = match *self.data(t) {
@@ -7353,13 +10143,13 @@ impl<'p, 's> Checker<'p, 's> {
                     .iter()
                     .all(|&p| self.is_object_type_with_inferable_index(p));
             }
-            // It has no symbol.
+            // A reverse mapped type has no symbol.
             TypeData::ReverseMapped { source, .. } => {
                 return self.is_object_type_with_inferable_index(source);
             }
             // The symbol of an instantiation expression type has no flags.
             TypeData::Synth(ref shape)
-                if !Self::shape_has_symbol(shape) || shape.instantiation_expression.is_some() =>
+                if !Self::shape_has_symbol(shape) || shape.instantiation_expression().is_some() =>
             {
                 return false;
             }
@@ -7400,8 +10190,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.has_call_or_construct_signatures(t)
     }
 
-    /// `isApplicableIndexType(getLiteralTypeFromProperty(prop, ..), key)`. `owner`: the type that
-    /// has `prop`.
+    /// `isApplicableIndexType(getLiteralTypeFromProperty(prop, ..), key)`. `owner` is the type that has `prop`.
     pub(super) fn is_property_applicable_to_index(
         &mut self,
         owner: TypeId,
@@ -7416,8 +10205,8 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::NUMBER => return !is_symbol && self.is_numeric_name(name),
             _ => {}
         }
-        // A name that is a numeric literal in the source is a number, which no template literal
-        // type accepts. `neverType`, for a private name, is assignable to every type.
+        // A name that's a numeric literal in the source is a number, which no template literal type
+        // accepts. `neverType`, for a private name, is assignable to every type.
         match self.key_type_of_prop(owner, prop) {
             Some(literal) => self.is_assignable(literal, key),
             None => true,
@@ -7492,7 +10281,66 @@ impl<'p, 's> Checker<'p, 's> {
         ss[..start] != ts[..start] || se[se.len() - end..] != te[te.len() - end..]
     }
 
-    /// `isTypeMatchedByTemplateLiteralType`. `compare`: `compareTypes`, as "is not `TernaryFalse`".
+    /// `isDefinitelyNotRelatedToTemplateLiteral`: the texts of the source with the data `sd` can't fit `target`, the
+    /// texts of a template literal type. True only if `is_type_matched_by_template_literal_type` finds no match and no
+    /// other rule of the relation relates the two.
+    fn is_definitely_not_related_to_template_literal(
+        &self,
+        sd: &TypeData,
+        target: &[Atom],
+        relation: Relation,
+    ) -> bool {
+        let atoms = &self.atoms();
+        let last = target.len() - 1;
+        let target_ends = || (atoms.bytes(target[0]), atoms.bytes(target[last]));
+        match sd {
+            // `TypeFlagsStringLiteral`, which a string enum member has too.
+            TypeData::StringLit { value, .. }
+            | TypeData::EnumLit {
+                value: EnumValue::String(value),
+                ..
+            } => {
+                let (value, (target_start, target_end)) = (atoms.bytes(*value), target_ends());
+                if value.len() < target_start.len() + target_end.len()
+                    || !value.starts_with(target_start)
+                    || !value.ends_with(target_end)
+                {
+                    return true;
+                }
+                // Each middle text of the target that isn't empty occurs in the rest of the source, in order.
+                let mut middle = &value[target_start.len()..value.len() - target_end.len()];
+                for &delimiter in &target[1..last] {
+                    let delimiter = atoms.bytes(delimiter);
+                    if !delimiter.is_empty() {
+                        let Some(at) = bun_core::strings::index_of(middle, delimiter) else {
+                            return true;
+                        };
+                        middle = &middle[at + delimiter.len()..];
+                    }
+                }
+                false
+            }
+            TypeData::Template { texts, types } => {
+                if relation == Relation::Comparable {
+                    return self.templates_definitely_unrelated(texts, target);
+                }
+                let (source_start, source_end) =
+                    (atoms.bytes(texts[0]), atoms.bytes(texts[texts.len() - 1]));
+                let (target_start, target_end) = target_ends();
+                if source_start.starts_with(target_start) && source_end.ends_with(target_end) {
+                    return false;
+                }
+                // A placeholder that is a type variable or another instantiable type can be related by another rule.
+                types.iter().all(|&t| {
+                    let flags = self.flags(t);
+                    flags & tf::PRIMITIVE != 0 && flags & tf::INSTANTIABLE == 0
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// `isTypeMatchedByTemplateLiteralType`. `compare` is `compareTypes`, reduced to "isn't `TernaryFalse`".
     pub(super) fn is_type_matched_by_template_literal_type(
         &mut self,
         source: TypeId,
@@ -7500,7 +10348,8 @@ impl<'p, 's> Checker<'p, 's> {
         types: &[TypeId],
         compare: &mut dyn FnMut(&mut Self, TypeId, TypeId) -> bool,
     ) -> bool {
-        let Some(inferences) = self.infer_types_from_template_literal_type(source, texts, types)
+        let Some(inferences) =
+            self.infer_types_from_template_literal_type(source, texts, types, compare)
         else {
             return false;
         };
@@ -7509,12 +10358,13 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// `inferTypesFromTemplateLiteralType`
+    /// `inferTypesFromTemplateLiteralType`. See `is_type_matched_by_template_literal_type` for `compare`.
     pub(super) fn infer_types_from_template_literal_type(
         &mut self,
         source: TypeId,
         texts: &[Atom],
         types: &[TypeId],
+        compare: &mut dyn FnMut(&mut Self, TypeId, TypeId) -> bool,
     ) -> Option<Vec<TypeId>> {
         match self.data(source) {
             // `TypeFlagsStringLiteral`, which a string enum member has too.
@@ -7530,17 +10380,17 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut pieces = Vec::with_capacity(sy.len());
                 for (&s, &t) in sy.iter().zip(types) {
                     let (sb, tb) = (self.constraint_or_self(s), self.constraint_or_self(t));
-                    // An `infer` in a template represents a substring, though it declares no such
-                    // constraint.
+                    // An `infer` in a template represents a substring, even though it doesn't
+                    // declare such a constraint.
                     let tb = if tb == TypeId::UNKNOWN {
                         TypeId::STRING
                     } else {
                         tb
                     };
                     pieces.push(
-                        if self.is_assignable(sb, tb)
+                        if compare(self, sb, tb)
                             || self.is_any(s)
-                            || self.every_type(s, Self::is_string_like)
+                            || self.is_every_type_of_kind(s, tf::STRING_LIKE)
                         {
                             s
                         } else {
@@ -7567,8 +10417,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.is_assignable(source, target)
             }
             TypeData::StringMapping { .. } => {
-                // Applying the same string mappings leaves it unchanged, and it is related to the
-                // type that is mapped.
+                // Applying the same string mappings leaves it unchanged, and it's related to the type that's mapped.
                 let (mapped, inner) = self.apply_target_string_mapping_to_source(source, target);
                 mapped == source && self.is_member_of_string_mapping(source, inner)
             }
@@ -7584,10 +10433,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::StringMapping { kind, ty } = *self.data(target) else {
             return (source, target);
         };
-        let (mut source, mut inner) = (source, ty);
-        if matches!(self.data(inner), TypeData::StringMapping { .. }) {
-            (source, inner) = self.apply_target_string_mapping_to_source(source, inner);
-        }
+        let (source, inner) = self.apply_target_string_mapping_to_source(source, ty);
         (self.string_mapping(kind, source), inner)
     }
 
@@ -7686,7 +10532,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_deferred(ty) {
             self.base_constraint(ty)
         } else {
-            ty
+            self.base_constraint_or_type(ty)
         }
     }
 
@@ -7717,7 +10563,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     _ if hole.is_undefined() => text == b"undefined",
                     _ if hole.is_null() => text == b"null",
-                    // A string mapping or a template literal type that it is a member of accepts it
+                    // A string mapping or a template literal type that it's a member of accepts it
                     // as is, which was checked above.
                     _ => false,
                 }
@@ -7732,16 +10578,16 @@ impl<'p, 's> Checker<'p, 's> {
     }
 }
 
-/// The test of `constructorVisibilitiesAreCompatible`. `source`, `target`: `sourceAccessibility`,
-/// `targetAccessibility`.
+/// The test in `constructorVisibilitiesAreCompatible`. `source` and `target` are
+/// `sourceAccessibility` and `targetAccessibility`.
 fn are_accessibilities_compatible(source: Flags, target: Flags) -> bool {
     target == Flags::PRIVATE
         || target == Flags::PROTECTED && source != Flags::PRIVATE
         || target != Flags::PROTECTED && source.is_empty()
 }
 
-/// `getStartElementCount(t, ElementFlagsNonRest)`. `flags`: those of the elements of `t`. `arity`:
-/// the result if none of them is a rest element.
+/// `getStartElementCount(t, ElementFlagsNonRest)`. `flags` are those of the elements of `t`.
+/// `arity` is the result if none of them is a rest element.
 fn non_rest_start_element_count(flags: &[ElemFlags], arity: usize) -> usize {
     let is_rest = |f: &ElemFlags| f.contains(ElemFlags::REST);
     flags.iter().position(is_rest).unwrap_or(arity)
@@ -7753,8 +10599,8 @@ fn non_rest_end_element_count(flags: &[ElemFlags], arity: usize) -> usize {
     flags.iter().rev().position(is_rest).unwrap_or(arity)
 }
 
-/// `forEachProperty`: a property of an intersection represents the properties of the constituents,
-/// any other property itself.
+/// `forEachProperty`: a property of an intersection represents the constituents' properties, and
+/// any other property represents itself.
 pub(super) fn for_each_property<'a>(prop: &'a Prop, callback: &mut impl FnMut(&'a Prop)) {
     match &prop.source {
         PropSource::Intersected(_, parts) => parts
@@ -7764,7 +10610,7 @@ pub(super) fn for_each_property<'a>(prop: &'a Prop, callback: &mut impl FnMut(&'
     }
 }
 
-/// `isValidNumberString(s, false)`: `Number(s)` is a number, and not an infinite one.
+/// `isValidNumberString(s, false)`: `Number(s)` is a finite number.
 fn is_valid_number_string(s: &[u8]) -> bool {
     !s.is_empty() && number_from_string(s).is_finite()
 }
@@ -7774,7 +10620,8 @@ pub(super) fn number_from_string(s: &[u8]) -> f64 {
     let Ok(s) = std::str::from_utf8(s) else {
         return f64::NAN;
     };
-    // `isStrWhiteSpace`: NEL is white space to Rust and not to JavaScript, the byte order mark the other way round.
+    // `isStrWhiteSpace`: NEL is white space to Rust but not to JavaScript, and the byte order mark
+    // is the other way around.
     let s = s.trim_matches(|c: char| c.is_whitespace() && c != '\u{85}' || c == '\u{feff}');
     match s {
         "" => return 0.0,
@@ -7799,7 +10646,7 @@ pub(super) fn number_from_string(s: &[u8]) -> f64 {
             return value.filter(|_| !digits.is_empty()).unwrap_or(f64::NAN);
         }
     }
-    // `parse_f64` knows other spellings of infinity and of NaN.
+    // `parse_f64` accepts other spellings of infinity and of NaN.
     let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
     if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
         return f64::NAN;
@@ -7807,9 +10654,10 @@ pub(super) fn number_from_string(s: &[u8]) -> f64 {
     bun_core::fmt::parse_f64(s.as_bytes()).unwrap_or(f64::NAN)
 }
 
-/// `isValidBigIntString(s, false)`: with an `n` after it, it is scanned as a bigint literal without separators, or `-` and one.
+/// `isValidBigIntString(s, false)`: with an `n` appended, `s` scans as a bigint literal without
+/// separators, optionally after a `-`.
 fn is_valid_bigint_string(s: &[u8]) -> bool {
-    // `Scan` goes on to the next token after U+0085, U+2028 and U+2029 even with `skipTrivia` off.
+    // `Scan` continues to the next token after U+0085, U+2028 and U+2029 even with `skipTrivia` off.
     fn next_token(mut s: &[u8]) -> &[u8] {
         while let [0xC2, 0x85, rest @ ..] | [0xE2, 0x80, 0xA8 | 0xA9, rest @ ..] = s {
             s = rest;
@@ -7825,7 +10673,7 @@ fn is_valid_bigint_string(s: &[u8]) -> bool {
                 b'x' => 16,
                 b'o' => 8,
                 b'b' => 2,
-                // A decimal literal does not start with a zero.
+                // A decimal literal doesn't start with a zero.
                 _ => return false,
             };
             !digits.is_empty() && digits.iter().all(|&b| char::from(b).is_digit(radix))

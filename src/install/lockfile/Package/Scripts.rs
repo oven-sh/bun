@@ -6,8 +6,7 @@ use bun_core::strings;
 use bun_install::lockfile::Lockfile;
 use bun_install::lockfile::Scripts as LockfileScripts;
 use bun_install::{Resolution, ResolutionTag, initialize_store};
-use bun_paths::resolve_path::{join_abs_string_buf_z, platform};
-use bun_paths::{self, SEP_STR};
+use bun_paths::{Path, SEP_STR};
 use bun_semver::String as SemverString;
 use bun_sys::{self, Fd};
 
@@ -98,12 +97,6 @@ impl Scripts {
         scripts
     }
 
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        for hook in self.hooks() {
-            builder.count(hook.slice(buf));
-        }
-    }
-
     pub(crate) fn has_any(&self) -> bool {
         for hook in self.hooks() {
             if !hook.is_empty() {
@@ -113,18 +106,14 @@ impl Scripts {
         false
     }
 
-    /// npm's rule for the default `node-gyp rebuild` script. `None`: read `gypfile` if it matters.
+    /// npm's rule for the default `node-gyp rebuild` script. Pass `None` to read `gypfile` from
+    /// disk only if it matters.
     pub(crate) fn wants_default_node_gyp(&self, package_dir: &[u8], gypfile: Option<bool>) -> bool {
         if !self.install.is_empty() || !self.preinstall.is_empty() {
             return false;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let binding_gyp =
-            join_abs_string_buf_z::<platform::Auto>(package_dir, &mut buf.0, &[b"binding.gyp"]);
-        if !bun_sys::exists_z(binding_gyp) {
-            return false;
-        }
-        gypfile.unwrap_or_else(|| read_gypfile(package_dir, &mut buf.0))
+        bun_sys::exists_z(&Path::join(&[package_dir, b"binding.gyp"]))
+            && gypfile.unwrap_or_else(|| read_gypfile(package_dir))
     }
 
     /// return: (first_index, total, entries)
@@ -135,30 +124,25 @@ impl Scripts {
         lockfile_buf: &[u8],
         resolution_tag: ResolutionTag,
         add_node_gyp_rebuild_script: bool,
-    ) -> (i8, u8, [Option<Box<[u8]>>; SCRIPT_NAMES_LEN]) {
-        let mut script_index: u8 = 0;
-        let mut first_script_index: i8 = -1;
+    ) -> (Option<usize>, u8, [Option<Box<[u8]>>; SCRIPT_NAMES_LEN]) {
+        let mut script_index: usize = 0;
+        let mut first_script_index: Option<usize> = None;
         let mut scripts: [Option<Box<[u8]>>; 6] = [const { None }; 6];
         let mut counter: u8 = 0;
 
         if add_node_gyp_rebuild_script {
             {
                 script_index += 1;
-                if first_script_index == -1 {
-                    first_script_index = i8::try_from(script_index).expect("int cast");
-                }
-                scripts[script_index as usize] =
-                    Some(Box::<[u8]>::from(b"node-gyp rebuild".as_slice()));
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] = Some(Box::<[u8]>::from(b"node-gyp rebuild".as_slice()));
                 script_index += 1;
                 counter += 1;
             }
 
             // missing install and preinstall, only need to check postinstall
             if !self.postinstall.is_empty() {
-                if first_script_index == -1 {
-                    first_script_index = i8::try_from(script_index).expect("int cast");
-                }
-                scripts[script_index as usize] =
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] =
                     Some(Box::<[u8]>::from(self.postinstall.slice(lockfile_buf)));
                 counter += 1;
             }
@@ -168,11 +152,8 @@ impl Scripts {
 
             for script in install_scripts {
                 if !script.is_empty() {
-                    if first_script_index == -1 {
-                        first_script_index = i8::try_from(script_index).expect("int cast");
-                    }
-                    scripts[script_index as usize] =
-                        Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
                     counter += 1;
                 }
                 script_index += 1;
@@ -185,11 +166,8 @@ impl Scripts {
 
                 for script in prepare_scripts {
                     if !script.is_empty() {
-                        if first_script_index == -1 {
-                            first_script_index = i8::try_from(script_index).expect("int cast");
-                        }
-                        scripts[script_index as usize] =
-                            Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                        first_script_index.get_or_insert(script_index);
+                        scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
                         counter += 1;
                     }
                     script_index += 1;
@@ -198,10 +176,8 @@ impl Scripts {
             ResolutionTag::Workspace => {
                 script_index += 1;
                 if !self.prepare.is_empty() {
-                    if first_script_index == -1 {
-                        first_script_index = i8::try_from(script_index).expect("int cast");
-                    }
-                    scripts[script_index as usize] =
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] =
                         Some(Box::<[u8]>::from(self.prepare.slice(lockfile_buf)));
                     counter += 1;
                 }
@@ -215,42 +191,37 @@ impl Scripts {
     pub(crate) fn create_list(
         &self,
         lockfile_buf: &[u8],
-        cwd_: &mut bun_paths::AutoAbsPath,
+        cwd_: &[u8],
         package_name: &[u8],
         resolution_tag: ResolutionTag,
         add_node_gyp_rebuild_script: bool,
     ) -> Option<List> {
         let (first_index, total, scripts) =
             self.get_script_entries(lockfile_buf, resolution_tag, add_node_gyp_rebuild_script);
-        if first_index != -1 {
+        if let Some(first_index) = first_index {
             #[cfg(windows)]
             let mut cwd_buf = bun_paths::path_buffer_pool::get();
 
             #[cfg(not(windows))]
-            let cwd: &[u8] = cwd_.slice();
+            let cwd: &[u8] = cwd_;
 
             #[cfg(windows)]
             let cwd: &[u8] = 'brk: {
                 let Ok(cwd_handle) =
-                    bun_sys::open_dir_no_renaming_or_deleting_windows(Fd::INVALID, cwd_.slice_z())
+                    bun_sys::open_dir_no_renaming_or_deleting_windows(Fd::INVALID, cwd_)
+                        .map(bun_sys::Dir::from_fd)
                 else {
-                    break 'brk cwd_.slice();
+                    break 'brk cwd_;
                 };
-                // Resolve the canonical path, then close the directory HANDLE.
-                // (`Fd` is `Copy` with no `Drop`, so without this explicit
-                // close one kernel directory HANDLE leaks per script-bearing
-                // package.)
-                let path = bun_sys::get_fd_path(cwd_handle, &mut cwd_buf);
-                let _ = bun_sys::close(cwd_handle);
-                match path {
+                match cwd_handle.get_fd_path(&mut cwd_buf) {
                     Ok(p) => p,
-                    Err(_) => cwd_.slice(),
+                    Err(_) => cwd_,
                 }
             };
 
             return Some(List {
                 items: scripts,
-                first_index: u8::try_from(first_index).expect("int cast"),
+                first_index,
                 total,
                 is_dependency: !matches!(
                     resolution_tag,
@@ -259,30 +230,11 @@ impl Scripts {
                 // Owned NUL-terminated copy.
                 cwd: ZBox::from_bytes(cwd),
                 package_name: Box::<[u8]>::from(package_name),
+                bin_conflicts: Vec::new(),
             });
         }
 
         None
-    }
-
-    // Generic over `bun_semver::StringBuilder`
-    // so both `lockfile_real::StringBuilder` and `bun_semver::semver_string::Builder`
-    // are accepted (both impl the trait).
-    pub(crate) fn parse_count<B: bun_semver::StringBuilder>(builder: &mut B, json: Expr) {
-        if let Some(scripts_prop) = json.as_property(b"scripts") {
-            if scripts_prop.expr.is_object() {
-                for script_name in LockfileScripts::NAMES {
-                    if let Some(script) = scripts_prop.expr.get(script_name.as_bytes()) {
-                        // The JSON parser
-                        // produces UTF-8 `EString`s, so the alloc-free literal accessor
-                        // is sufficient here.
-                        if let Some(input) = script.as_utf8_string_literal() {
-                            builder.count(input);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn parse_alloc<B: bun_semver::StringBuilder>(
@@ -304,67 +256,52 @@ impl Scripts {
         }
     }
 
-    /// Runs on the isolated linker's task threads. `trusted`: also `true` to list what would run.
+    /// Runs on the isolated linker's task threads. Pass `trusted: true` to also list the scripts
+    /// that would run.
     pub fn get_list(
         &mut self,
-        log: &mut bun_ast::Log,
-        lockfile: &Lockfile,
-        folder_path: &mut bun_paths::AutoAbsPath,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
         folder_name: &[u8],
         resolution: &Resolution,
         trusted: bool,
     ) -> Result<Option<List>, crate::Error> {
-        if !self.has_any() && !self.filled {
-            let list = self.create_from_package_json(log, folder_path, folder_name, resolution.tag);
-            // A `link:` dependency may point to a directory without a package.json.
-            if resolution.tag == ResolutionTag::Symlink
-                && matches!(list, Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)))
-            {
-                return Ok(None);
-            }
-            return list;
-        }
-
-        let add_node_gyp_rebuild_script =
-            trusted && self.wants_default_node_gyp(folder_path.slice(), None);
-
-        Ok(self.create_list(
-            lockfile.buffers.string_bytes.as_slice(),
+        let allow_node_gyp = trusted || (!self.has_any() && !self.filled);
+        // `self` may come from a bun.lockb.
+        *self = Scripts::default();
+        let list = self.create_from_package_json(
+            log,
             folder_path,
             folder_name,
             resolution.tag,
-            add_node_gyp_rebuild_script,
-        ))
+            allow_node_gyp,
+        );
+        // A `link:` or `file:` dependency may point to a directory without a package.json.
+        if matches!(
+            resolution.tag,
+            ResolutionTag::Symlink | ResolutionTag::Folder
+        ) && matches!(list, Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)))
+        {
+            return Ok(None);
+        }
+        list
     }
 
     /// Also returns the `gypfile` setting for `wants_default_node_gyp`.
     pub(crate) fn fill_from_package_json(
         &mut self,
         string_builder: &mut LockfileStringBuilder<'_>,
-        log: &mut bun_ast::Log,
-        folder_path: &mut bun_paths::AutoAbsPath,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
     ) -> Result<bool, crate::Error> {
-        if folder_path.len() + "/package.json".len() >= bun_paths::MAX_PATH_BYTES {
-            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG));
-        }
-        let json_buf;
-        let parsed;
-        let json: Expr = {
-            // `defer save.restore()` — `save()` returns an RAII guard that
-            // restores the path length on Drop and derefs to the path.
-            let mut save = folder_path.save();
-            let _ = save.append(b"package.json");
+        let json_path = Path::from_parts(&[folder_path, b"package.json"]);
+        let json_buf = bun_sys::File::read_from(Fd::cwd(), &json_path)?;
+        let json_src = bun_ast::Source::init_path_string(json_path.as_bytes(), json_buf.as_slice());
 
-            json_buf = bun_sys::File::read_from(Fd::cwd(), save.slice_z())?;
-            let json_src = bun_ast::Source::init_path_string(save.slice(), json_buf.as_slice());
+        initialize_store();
+        let parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
+        let json: Expr = parsed.root;
 
-            initialize_store();
-            parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
-            parsed.root
-        };
-
-        Scripts::parse_count(string_builder, json);
-        string_builder.allocate()?;
         self.parse_alloc(string_builder, json);
         self.filled = true;
         Ok(gypfile_from_json(json))
@@ -372,10 +309,11 @@ impl Scripts {
 
     pub(crate) fn create_from_package_json(
         &mut self,
-        log: &mut bun_ast::Log,
-        folder_path: &mut bun_paths::AutoAbsPath,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
         folder_name: &[u8],
         resolution_tag: ResolutionTag,
+        allow_node_gyp: bool,
     ) -> Result<Option<List>, crate::Error> {
         let mut tmp = RealLockfile::init_empty_value();
         // `defer tmp.deinit()` — `tmp` stays empty (only `string_builder` borrows it), so field
@@ -384,7 +322,7 @@ impl Scripts {
         let gypfile = self.fill_from_package_json(&mut builder, log, folder_path)?;
 
         let add_node_gyp_rebuild_script =
-            self.wants_default_node_gyp(folder_path.slice(), Some(gypfile));
+            allow_node_gyp && self.wants_default_node_gyp(folder_path, Some(gypfile));
 
         Ok(self.create_list(
             tmp.buffers.string_bytes.as_slice(),
@@ -402,15 +340,15 @@ pub(crate) fn gypfile_from_json(json: Expr) -> bool {
 }
 
 /// An unreadable package.json keeps the default script.
-fn read_gypfile(package_dir: &[u8], buf: &mut [u8]) -> bool {
-    let path = join_abs_string_buf_z::<platform::Auto>(package_dir, buf, &[b"package.json"]);
-    let Ok(json_buf) = bun_sys::File::read_from(Fd::cwd(), path) else {
+fn read_gypfile(package_dir: &[u8]) -> bool {
+    let path = Path::join(&[package_dir, b"package.json"]);
+    let Ok(json_buf) = bun_sys::File::read_from(Fd::cwd(), &path) else {
         return true;
     };
     let json_src = bun_ast::Source::init_path_string(path.as_bytes(), json_buf.as_slice());
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     initialize_store();
-    bun_json::ParsedJson::parse_package_json(&json_src, &mut log)
+    bun_json::ParsedJson::parse_package_json(&json_src, &log)
         .map_or(true, |parsed| gypfile_from_json(parsed.root))
 }
 
@@ -424,18 +362,20 @@ pub enum PrintFormat {
 
 // `Clone` — `List` owns `cwd`/`package_name`/`items`, but
 // `runTasks.rs` (`.run_scripts` arm) and `lifecycle_script_runner` need a
-// by-value copy while the original allocation in `Store.entries.scripts`
+// by-value copy while the original allocation in the isolated `Task.scripts`
 // must stay live for the post-install pass, so a deep clone is required.
 #[derive(Clone)]
 pub struct List {
     pub items: [Option<Box<[u8]>>; SCRIPT_NAMES_LEN],
-    pub(crate) first_index: u8,
+    pub(crate) first_index: usize,
     pub total: u8,
-    /// Neither the project's nor a workspace's own scripts.
+    /// True if these aren't the project's or a workspace's own scripts.
     pub(crate) is_dependency: bool,
     // Owned NUL-terminated heap string, not a borrow.
     pub(crate) cwd: ZBox,
     pub(crate) package_name: Box<[u8]>,
+    /// Set for a package in a hoisted tree.
+    pub bin_conflicts: Vec<crate::bin::BinConflict>,
 }
 
 impl List {
@@ -452,7 +392,7 @@ impl List {
             bun_core::pretty!(
                 "<d>.{s}{s} @{f}<r>\n",
                 BStr::new(SEP_STR.as_bytes()),
-                escape_control_chars(strings::without_trailing_slash(
+                escape_control_chars(bun_paths::without_trailing_sep(
                     &self.cwd.as_bytes()[i + 1..]
                 )),
                 resolution,
@@ -460,7 +400,7 @@ impl List {
         } else {
             bun_core::pretty!(
                 "<d>{s} @{f}<r>\n",
-                escape_control_chars(strings::without_trailing_slash(self.cwd.as_bytes())),
+                escape_control_chars(bun_paths::without_trailing_sep(self.cwd.as_bytes())),
                 resolution,
             );
         }
@@ -487,7 +427,7 @@ impl List {
     // No manual deinit: `Box<[u8]>` fields drop automatically.
 
     pub(crate) fn append_to_lockfile(&self, lockfile: &mut Lockfile) {
-        for (i, maybe_script) in self.items.iter().enumerate() {
+        for (maybe_script, hook) in self.items.iter().zip(lockfile.scripts.hooks_mut()) {
             if let Some(script) = maybe_script {
                 bun_output::scoped_log!(
                     Lockfile,
@@ -496,10 +436,7 @@ impl List {
                     BStr::new(&self.package_name),
                     BStr::new(self.cwd.as_bytes()),
                 );
-                lockfile
-                    .scripts
-                    .hook_mut(i)
-                    .push(script.to_vec().into_boxed_slice());
+                hook.push(script.to_vec().into_boxed_slice());
             }
         }
     }

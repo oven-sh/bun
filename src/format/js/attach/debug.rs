@@ -1,13 +1,13 @@
-//! For the tests, which compare this with what Prettier does.
+//! Debug output for the tests, which compare it with Prettier's attachments.
 
 use super::surrounding_nodes::AttachContext;
-use super::{Marker, Options, Owner, Placement, attach};
+use super::{IgnoreEffect, Marker, Options, Owner, Placement, attach};
 use crate::js::ast_nodes::AST_KIND_NAMES;
 use bun_lint::ast::comments::NodeOrName;
 use bun_lint::ast::{File, Node};
 use std::io::Write;
 
-/// A line for each comment: where it is, and what owns it. And one for each node that is ignored by a comment that another
+/// Writes one line per comment with its span and its owner, plus one line per node that's ignored by a comment another
 /// node owns.
 pub(crate) fn list<'a>(
     file: &'a File<'a>,
@@ -43,9 +43,9 @@ pub(crate) fn list<'a>(
             Marker::Extends => "extends",
             Marker::Mixins => "mixins",
         };
-        let unignore = match attachment.is_unignored {
-            true => " unignore",
-            false => "",
+        let unignore = match attachment.ignore {
+            IgnoreEffect::Unignored => " unignore",
+            IgnoreEffect::None | IgnoreEffect::IgnoresOwner => "",
         };
         let mut line = Vec::new();
         let _ = write!(

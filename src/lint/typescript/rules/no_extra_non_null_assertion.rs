@@ -3,14 +3,14 @@ use bun_lint::prelude::*;
 /// Disallow extra non-null assertions.
 pub struct NoExtraNonNullAssertion;
 
-const NO_EXTRA_NON_NULL_ASSERTION: Message =
-    Message::new("noExtraNonNullAssertion", "Forbidden extra non-null assertion.");
+const NO_EXTRA_NON_NULL_ASSERTION: &Message =
+    &Message::new("noExtraNonNullAssertion", "Forbidden extra non-null assertion.");
 
 impl NoExtraNonNullAssertion {
     fn check<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // All but the last `!` of `x!!!`.
         // oxlint points at the `!`.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         for inner in e.inner_non_null_spans() {
             let assertion = Span::new(inner.end - 1, inner.end);
             cx.report(if is_oxlint { assertion } else { inner }, NO_EXTRA_NON_NULL_ASSERTION)
@@ -27,7 +27,7 @@ impl NoExtraNonNullAssertion {
             ExprKind::NonNull(_) => true,
             _ => false,
         };
-        // `(a?.b!)!`: there is a `ChainExpression` between the two.
+        // `(a?.b!)!` has a `ChainExpression` between the two.
         if !is_extra || e.is_chain_root() {
             return;
         }

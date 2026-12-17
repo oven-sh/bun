@@ -9,19 +9,21 @@ pub(crate) fn write_numeric_literal<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
 }
 
 pub(crate) fn write_string_literal<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
-    let is_jsx = matches!(e.parent(), Node::Prop(property) if property.is_jsx_attribute())
-        && matches!(e.ast_parent(), AstNodes::JSXAttribute(_));
+    let parent_kind = if matches!(e.parent(), Node::Prop(property) if property.is_jsx_attribute())
+        && matches!(e.ast_parent(), AstNodes::JSXAttribute(_))
+    {
+        StringLiteralParentKind::JsxAttribute
+    } else {
+        StringLiteralParentKind::Expression
+    };
     let source = f.source_text().text_for(&e);
     if let Some(context) = context_of_string(source, f)
-        && let place = (e.span(), e.ast_parent())
-        && let Some(printed) = sorted_string_literal(source, is_jsx, place, context, f)
+        && let location = (e.span(), e.ast_parent())
+        && let Some(printed) = sorted_string_literal(source, parent_kind, location, context, f)
     {
         return write!(f, text(&printed));
     }
-    write!(
-        f,
-        FormatLiteralStringToken::new(source, is_jsx, StringLiteralParentKind::Expression)
-    );
+    write!(f, FormatLiteralStringToken::new(source, parent_kind));
 }
 
 pub(crate) fn write_big_int_literal<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
@@ -32,7 +34,7 @@ pub(crate) fn write_big_int_literal<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
     }
 }
 
-/// An error: `/a/é`. The characters are sorted as JavaScript sorts strings, by UTF-16 code units.
+/// Invalid flags, as in `/a/é`. They're sorted the way JavaScript sorts strings, by UTF-16 code units.
 #[cold]
 fn write_reg_exp_literal_with_unknown_flags<'a>(
     raw: &'a [u8],
@@ -55,7 +57,7 @@ fn write_reg_exp_literal_with_unknown_flags<'a>(
     });
 }
 
-/// The flags are sorted.
+/// Prints the regex with its flags sorted.
 pub(crate) fn write_reg_exp_literal<'a>(e: Expr<'a>, regex: Regex<'a>, f: &mut Formatter<'a>) {
     let (raw, flags) = (f.source_text().text_for(&e), regex.flags());
     if flags.is_sorted() {

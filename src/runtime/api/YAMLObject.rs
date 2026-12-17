@@ -2,39 +2,43 @@ use bun_collections::VecExt;
 use core::ffi::c_void;
 
 use bun_ast::{Expr, expr::Data as ExprData};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{HashMap, StringHashMap};
 use bun_core::StackCheck;
 use bun_core::String as BunString;
+use bun_jsc::bindgen::{JsBytes, JsLocal, JsScope};
 use bun_jsc::{
-    self as jsc, CallFrame, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue,
-    JsError, JsResult, MarkedArgumentBuffer, wtf,
+    JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError, JsResult,
+    MarkedArgumentBuffer, wtf,
 };
 use bun_parsers::yaml::{CyclicAliases, YAML, YamlParseError};
 
-pub(crate) fn create(global_this: &JSGlobalObject) -> JSValue {
-    jsc::create_host_function_object(
-        global_this,
-        &[
-            ("parse", __jsc_host_parse, 1),
-            ("stringify", __jsc_host_stringify, 3),
-        ],
-    )
-}
-
-#[bun_jsc::host_fn]
-fn stringify(global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-    MarkedArgumentBuffer::new(|roots| stringify_impl(global, call_frame, roots))
+pub(crate) fn stringify<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    replacer: JsLocal<'a>,
+    space: JsLocal<'a>,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    MarkedArgumentBuffer::new(|roots| {
+        stringify_impl(
+            global,
+            value.to_js(),
+            replacer.to_js(),
+            space.to_js(),
+            roots,
+        )
+    })
 }
 
 fn stringify_impl(
     global: &JSGlobalObject,
-    call_frame: &CallFrame,
+    value: JSValue,
+    replacer: JSValue,
+    space_value: JSValue,
     roots: &mut MarkedArgumentBuffer,
 ) -> JsResult<JSValue> {
-    let [value, replacer, space_value] = call_frame.arguments_as_array::<3>();
-
-    value.ensure_still_alive();
-
     if value.is_undefined() || value.is_symbol() || value.is_function() {
         return Ok(JSValue::UNDEFINED);
     }
@@ -83,10 +87,9 @@ enum Space {
 impl Space {
     fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
-        if space.is_number() {
+        if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
             // toInt32() wraps large values and Infinity to 0, which is wrong.
-            let num_f = space.as_number();
             if num_f.is_nan() || num_f < 1.0 {
                 // handles NaN, -Infinity, 0, negatives
                 return Ok(Space::Minified);
@@ -110,19 +113,6 @@ pub(crate) struct AnchorAlias {
     anchored: bool,
     used: bool,
     name: AnchorAliasName,
-}
-
-impl Default for AnchorAlias {
-    fn default() -> Self {
-        // Exists only because `HashMap::get_or_put` requires `V: Default` to
-        // fill the freshly-inserted slot; the value is immediately overwritten
-        // by the caller (see `find_anchors_and_aliases`).
-        AnchorAlias {
-            anchored: false,
-            used: false,
-            name: AnchorAliasName::Root,
-        }
-    }
 }
 
 impl AnchorAlias {
@@ -204,7 +194,7 @@ impl<'a> Stringifier<'a> {
         let mut prop_names: StringHashMap<usize> = StringHashMap::default();
         // always rename anchors named "root" to avoid collision with
         // root anchor/alias
-        prop_names.put(b"root", 0)?;
+        prop_names.put(b"root", 0);
 
         Ok(Stringifier {
             stack_check: StackCheck::init(),
@@ -255,18 +245,19 @@ impl<'a> Stringifier<'a> {
 
         debug_assert!(unwrapped.is_object());
 
-        let object_entry = self.known_collections.get_or_put(unwrapped)?;
-        if object_entry.found_existing {
+        let object_entry = self.known_collections.entry(unwrapped);
+        if let MapEntry::Occupied(known) = object_entry {
+            let known = known.into_mut();
             // this will become an alias. increment counters here because
             // now the anchor/alias is confirmed used.
 
-            if object_entry.value_ptr.used {
+            if known.used {
                 return Ok(());
             }
 
-            object_entry.value_ptr.used = true;
+            known.used = true;
 
-            match &mut object_entry.value_ptr.name {
+            match &mut known.name {
                 AnchorAliasName::Root => {
                     // only one possible
                 }
@@ -282,20 +273,19 @@ impl<'a> Stringifier<'a> {
                     } else {
                         b"value"
                     };
-                    let name_entry = self.prop_names.get_or_put(key)?;
-                    if name_entry.found_existing {
-                        *name_entry.value_ptr += 1;
-                    } else {
-                        *name_entry.value_ptr = 0;
-                    }
-
-                    *counter = *name_entry.value_ptr;
+                    *counter = match self.prop_names.entry_ref(key) {
+                        EntryRef::Occupied(uses) => {
+                            *uses += 1;
+                            *uses
+                        }
+                        EntryRef::Vacant(uses) => *uses.insert(0),
+                    };
                 }
             }
             return Ok(());
         }
 
-        *object_entry.value_ptr = AnchorAlias::init(origin);
+        object_entry.insert(AnchorAlias::init(origin));
         self.known_collection_roots.append(unwrapped);
 
         if unwrapped.is_array() {
@@ -357,13 +347,12 @@ impl<'a> Stringifier<'a> {
             return Ok(());
         }
 
-        if unwrapped.is_number() {
-            if unwrapped.is_int32() {
-                self.builder.append_int(unwrapped.as_int32());
+        if let Some(num) = unwrapped.get_number() {
+            if let Some(int) = unwrapped.get_int32() {
+                self.builder.append_int(int);
                 return Ok(());
             }
 
-            let num = unwrapped.as_number();
             if num.is_infinite() && num.is_sign_negative() {
                 self.builder.append_latin1(b"-.inf");
                 // } else if num.is_infinite() && num.is_sign_positive() {
@@ -374,8 +363,8 @@ impl<'a> Stringifier<'a> {
                 self.builder.append_latin1(b".nan");
             } else if num == 0.0 && num.is_sign_negative() {
                 self.builder.append_latin1(b"-0");
-            } else if num == 0.0 && num.is_sign_positive() {
-                self.builder.append_latin1(b"+0");
+            } else if num == 0.0 {
+                self.builder.append_latin1(b"0");
             } else {
                 self.builder.append_double(num);
             }
@@ -388,8 +377,8 @@ impl<'a> Stringifier<'a> {
                 .into());
         }
 
-        if unwrapped.is_boolean() {
-            if unwrapped.as_boolean() {
+        if let Some(boolean) = unwrapped.get_boolean() {
+            if boolean {
                 self.builder.append_latin1(b"true");
             } else {
                 self.builder.append_latin1(b"false");
@@ -1062,25 +1051,51 @@ fn is_inf_suffix(str: &BunString, i: usize) -> bool {
         || (a == 0x49 /* 'I' */ && b == 0x4e /* 'N' */ && c == 0x46/* 'F' */)
 }
 
-#[bun_jsc::host_fn]
-pub(crate) fn parse(global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult<JSValue> {
-    // `NullishInput::ToString` preserves YAML's coerce-undefined-to-"undefined" behavior.
-    super::with_text_format_source(
-        global,
-        call_frame,
-        b"input.yaml",
-        super::BlobOrBufferInput::Bytes,
-        super::NullishInput::ToString,
-        |arena, log, source| {
-            // `ParserCtx::to_js` materializes each `E::Array`/`E::Object`
-            // once by pointer identity, so a cyclic graph is fine here.
-            let root = match YAML::parse(source, log, arena, CyclicAliases::Allow) {
+pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
+    MarkedArgumentBuffer::new(|roots| {
+        let mut pending = Vec::new();
+        // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
+        // returns without reading `input` again.
+        let global = unsafe { cx.heap.global() };
+        let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        let global = cx.global();
+        for PendingProperty {
+            mapping,
+            key,
+            value,
+        } in pending
+        {
+            mapping.put_may_be_index(global, &key.to_bun_string(global)?, value)?;
+        }
+        Ok(result)
+    })
+}
+
+/// A property that waits for the tree to be gone. Its key is a sequence or a mapping, or it comes after one that is.
+/// `ToString` of those is JavaScript, which can free the input that the tree points into.
+struct PendingProperty {
+    mapping: JSValue,
+    key: JSValue,
+    value: JSValue,
+}
+
+fn parse_to_values(
+    global: &JSGlobalObject,
+    input: &[u8],
+    roots: &mut MarkedArgumentBuffer,
+    pending: &mut Vec<PendingProperty>,
+) -> JsResult<JSValue> {
+    super::with_text_format_source(global, input, b"input.yaml", |arena, log, source| {
+        // `ParserCtx::to_js` materializes each `E::Array`/`E::Object`
+        // once by pointer identity, so a cyclic graph is fine here.
+        let root =
+            match YAML::parse(source, log, arena, CyclicAliases::Allow) {
                 Ok(root) => root,
                 Err(YamlParseError::OutOfMemory) => return Err(JsError::OutOfMemory),
                 Err(YamlParseError::StackOverflow) => return Err(global.throw_stack_overflow()),
                 Err(YamlParseError::SyntaxError) => {
                     if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs[0];
+                        let first_msg = &log.msgs.get_mut()[0];
                         let error_text = &first_msg.data.text;
                         return Err(global.throw_value(global.create_syntax_error_instance(
                             format_args!("YAML Parse error: {}", bstr::BStr::new(error_text)),
@@ -1092,19 +1107,19 @@ pub(crate) fn parse(global: &JSGlobalObject, call_frame: &CallFrame) -> JsResult
                 }
             };
 
-            let mut ctx = ParserCtx {
-                seen_objects: HashMap::default(),
-                stack_check: StackCheck::init(),
-                global,
-                root,
-                result: JSValue::ZERO,
-            };
+        let mut ctx = ParserCtx {
+            seen_objects: HashMap::default(),
+            stack_check: StackCheck::init(),
+            global,
+            pending,
+        };
 
-            MarkedArgumentBuffer::run(&mut ctx, ParserCtx::run);
-
-            Ok(ctx.result)
-        },
-    )
+        ctx.to_js(roots, root).map_err(|err| match err {
+            ToJsError::OutOfMemory => JsError::OutOfMemory,
+            ToJsError::JsError => JsError::Thrown,
+            ToJsError::StackOverflow => global.throw_stack_overflow(),
+        })
+    })
 }
 
 struct ParserCtx<'a> {
@@ -1112,9 +1127,8 @@ struct ParserCtx<'a> {
     stack_check: StackCheck,
 
     global: &'a JSGlobalObject,
-    root: Expr,
-
-    result: JSValue,
+    /// The `MarkedArgumentBuffer` holds what these do.
+    pending: &'a mut Vec<PendingProperty>,
 }
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
@@ -1155,28 +1169,6 @@ impl From<bun_ast::ToJSError> for ToJsError {
 impl<'a> ParserCtx<'a> {
     // deinit: seen_objects has Drop; no explicit impl needed.
 
-    extern "C" fn run(ctx: *mut ParserCtx<'a>, args: *mut MarkedArgumentBuffer) {
-        // SAFETY: MarkedArgumentBuffer::run passes valid non-null pointers for the duration of the call
-        let (ctx, args) = unsafe { (&mut *ctx, &mut *args) };
-        let root = ctx.root;
-        ctx.result = match ctx.to_js(args, root) {
-            Ok(v) => v,
-            Err(ToJsError::OutOfMemory) => {
-                ctx.result = ctx.global.throw_out_of_memory_value();
-                return;
-            }
-            Err(ToJsError::JsError) => {
-                ctx.result = JSValue::ZERO;
-                return;
-            }
-            Err(ToJsError::StackOverflow) => {
-                let _ = ctx.global.throw_stack_overflow();
-                ctx.result = JSValue::ZERO;
-                return;
-            }
-        };
-    }
-
     fn to_js(&mut self, args: &mut MarkedArgumentBuffer, expr: Expr) -> Result<JSValue, ToJsError> {
         if !self.stack_check.is_safe_to_recurse() {
             return Err(ToJsError::StackOverflow);
@@ -1199,7 +1191,7 @@ impl<'a> ParserCtx<'a> {
                     JSValue::create_empty_array(self.global, e_array.items.len_u32() as usize)?;
 
                 args.append(arr);
-                self.seen_objects.put(key, arr)?;
+                self.seen_objects.put(key, arr);
 
                 for (_i, item) in e_array.slice().iter().enumerate() {
                     let i: u32 = u32::try_from(_i).expect("int cast");
@@ -1221,14 +1213,28 @@ impl<'a> ParserCtx<'a> {
                 );
 
                 args.append(obj);
-                self.seen_objects.put(key, obj)?;
+                self.seen_objects.put(key, obj);
 
+                // Those after the first that waits wait too, to be defined in the order they are written in.
+                let mut is_pending = false;
                 for prop in e_object.properties.slice() {
                     let key_expr = prop.key.expect("infallible: prop has key");
                     let value_expr = prop.value.expect("infallible: prop has value");
 
                     let key = self.to_js(args, key_expr)?;
                     let value = self.to_js(args, value_expr)?;
+
+                    is_pending |= key.is_object();
+                    if is_pending {
+                        args.append(key);
+                        args.append(value);
+                        self.pending.push(PendingProperty {
+                            mapping: obj,
+                            key,
+                            value,
+                        });
+                        continue;
+                    }
 
                     let key_str = key.to_bun_string(self.global)?;
                     obj.put_may_be_index(self.global, &key_str, value)?;

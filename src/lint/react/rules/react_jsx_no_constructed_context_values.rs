@@ -1,6 +1,6 @@
 use bun_lint_oxlint::ast_util::{as_function, as_method_definition, get_inner_expression};
 use crate::jsx::get_prop_value;
-use crate::react::{FlagsOfVariables, Variables, is_jsx};
+use crate::react::{VariableFlags, Variables, is_jsx};
 use crate::util_components::Components;
 use crate::util_components_list::At;
 use crate::util_is_create_element::is_member_called;
@@ -14,37 +14,37 @@ use smallvec::{SmallVec, smallvec};
 /// Disallows JSX context provider values from taking values that will cause needless rerenders
 pub struct JsxNoConstructedContextValues;
 
-const WITH_IDENTIFIER_MSG: Message = Message::new(
+const WITH_IDENTIFIER_MSG: &Message = &Message::new(
     "withIdentifierMsg",
     "The '{{variableName}}' {{type}} (at line {{nodeLine}}) passed as the value prop to the Context provider (at line {{usageLine}}) changes every render. To fix this consider wrapping it in a useMemo hook.",
 );
-const WITH_IDENTIFIER_MSG_FUNC: Message = Message::new(
+const WITH_IDENTIFIER_MSG_FUNC: &Message = &Message::new(
     "withIdentifierMsgFunc",
     "The '{{variableName}}' {{type}} (at line {{nodeLine}}) passed as the value prop to the Context provider (at line {{usageLine}}) changes every render. To fix this consider wrapping it in a useCallback hook.",
 );
-const DEFAULT_MSG: Message = Message::new(
+const DEFAULT_MSG: &Message = &Message::new(
     "defaultMsg",
     "The {{type}} passed as the value prop to the Context provider (at line {{nodeLine}}) changes every render. To fix this consider wrapping it in a useMemo hook.",
 );
-const DEFAULT_MSG_FUNC: Message = Message::new(
+const DEFAULT_MSG_FUNC: &Message = &Message::new(
     "defaultMsgFunc",
     "The {{type}} passed as the value prop to the Context provider (at line {{nodeLine}}) changes every render. To fix this consider wrapping it in a useCallback hook.",
 );
-const JSX_NO_CONSTRUCTED_CONTEXT_VALUES: Message =
-    Message::new("", "The Context `value` prop should not be constructed.");
+const JSX_NO_CONSTRUCTED_CONTEXT_VALUES: &Message =
+    &Message::new("", "The Context `value` prop should not be constructed.");
 
 #[derive(Default)]
 pub struct State<'a> {
     inside_component: AncestorMemo<'a, ()>,
-    /// 1 for a variable that is made anew each time the function that declares it runs.
-    constructed_variables: FlagsOfVariables<'a>,
-    /// What such a variable is in the end, for upstream.
+    /// 1 for a variable that gets a new value every time the function that declares it runs.
+    constructed_variables: VariableFlags<'a>,
+    /// For upstream: the construction that such a variable ultimately refers to.
     ends: IdMap<Symbol<'a>, Option<End<'a>>>,
-    /// What upstream reports if the element is in a component.
+    /// The constructions that upstream reports if the element is in a component.
     constructions: Vec<Construction<'a>>,
 }
 
-/// What upstream's `isConstruction` returns.
+/// The result of upstream's `isConstruction`.
 struct Construction<'a> {
     element: Expr<'a>,
     kind: &'static str,
@@ -52,47 +52,47 @@ struct Construction<'a> {
     usage: Option<Expr<'a>>,
 }
 
-/// `type` and `node` of that.
+/// That result's `type` and `node`.
 #[derive(Copy, Clone)]
 struct End<'a> {
     kind: &'static str,
     node: Node<'a>,
 }
 
-/// A variable on the way to its end, with the `type` as far as its own initializer decides about it.
+/// A variable on the path to its construction, with the `type` if its own initializer determines it.
 struct Step<'a> {
     variable: Symbol<'a>,
     kind: Option<&'static str>,
 }
 
-/// An expression on the way from the value of the attribute to what is made anew.
+/// An expression on the path from the attribute's value to the construction.
 #[derive(Copy, Clone)]
-struct Way<'a> {
+struct Trace<'a> {
     expr: Expr<'a>,
-    /// The outermost variable, object of a member expression or assignment that the way leads through.
+    /// The outermost variable, member expression object or assignment on the path.
     usage: Option<Expr<'a>>,
-    /// `type`, as far as the way decides about it.
+    /// `type`, if the path so far determines it.
     kind: Option<&'static str>,
 }
 
-/// Where a way ends.
+/// The end of a path.
 struct Found<'a> {
-    way: Way<'a>,
-    /// `way.expr` is this variable, which is made anew.
+    trace: Trace<'a>,
+    /// `trace.expr` is this variable, which is constructed on every run.
     variable: Option<Symbol<'a>>,
 }
 
-/// oxlint asks one thing of the value of the attribute and another of what a variable is initialized with.
+/// oxlint checks the attribute's value differently from a variable's initializer.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Place {
+enum Origin {
     Value,
     Init,
 }
 
-/// What a variable is declared as.
+/// How a variable is declared.
 enum Definition<'a> {
     /// A function or a class.
-    Made(Node<'a>),
+    FunctionOrClass(Node<'a>),
     Init(Expr<'a>),
 }
 
@@ -107,13 +107,13 @@ impl Rule for JsxNoConstructedContextValues {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
-        // Which function is a component depends for upstream on what comes before it.
-        if file.language().is_oxlint { on } else { on.finish() }
+        // For upstream, whether a function is a component depends on what comes before it.
+        if file.language().is_oxlint() { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         (file.has_exprs([ExprTag::Jsx])
-            && (!file.language().is_oxlint || is_jsx(file))
+            && (!file.language().is_oxlint() || is_jsx(file))
             && file.mentions("value")
             && file.mentions_any(&["Provider", "createContext"]))
         .then(State::default)
@@ -123,13 +123,13 @@ impl Rule for JsxNoConstructedContextValues {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        if !jsx.tag().is_some_and(|name| is_context_provider(name, is_oxlint)) {
+        let tool = cx.language().tool();
+        if !jsx.tag().is_some_and(|name| is_context_provider(name, tool)) {
             return;
         }
         // For oxlint every function is a component.
         let is_component = |node: Node<'a>| as_function(node).is_some() || as_method_definition(node).is_some();
-        if is_oxlint
+        if tool == Tool::Oxlint
             && cx
                 .state
                 .inside_component
@@ -138,16 +138,16 @@ impl Rule for JsxNoConstructedContextValues {
         {
             return;
         }
-        // upstream looks at the first.
-        let count = if is_oxlint { usize::MAX } else { 1 };
+        // upstream only checks the first one.
+        let count = if tool == Tool::Oxlint { usize::MAX } else { 1 };
         for attribute in jsx.attrs().iter().filter(|it| it.key().is_some_and(|key| key.is("value"))).take(count) {
             let Some(construction) = get_prop_value(attribute)
                 .and_then(|it| it.as_expression())
-                .and_then(|it| cx.state.is_construction(it, e, is_oxlint))
+                .and_then(|it| cx.state.is_construction(it, e, tool))
             else {
                 continue;
             };
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 cx.report(attribute, JSX_NO_CONSTRUCTED_CONTEXT_VALUES);
             } else {
                 cx.state.constructions.push(construction);
@@ -189,15 +189,18 @@ impl<'a> Construction<'a> {
 }
 
 /// `<A.Provider>`, or `<A>` with `const A = createContext()`
-fn is_context_provider(name: Expr, is_oxlint: bool) -> bool {
+fn is_context_provider(name: Expr, tool: Tool) -> bool {
     match name.kind() {
         ExprKind::Dot { name, .. } => name.name().is("Provider"),
-        // For oxlint `<a>` is the name of an element of HTML.
-        ExprKind::Ident(ident) if is_oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => false,
+        // For oxlint `<a>` is an HTML element's name.
+        ExprKind::Ident(ident) if tool == Tool::Oxlint && ident.bytes().first().is_some_and(u8::is_ascii_lowercase) => {
+            false
+        }
         ExprKind::Ident(ident) => {
-            // upstream looks for the name, be it that of a type.
-            let variable = if is_oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
-            let is_created = |init: Expr| is_create_context_call(init, is_oxlint);
+            // upstream looks the name up, even if it's a type's name.
+            let variable =
+                if tool == Tool::Oxlint { name.symbol() } else { Node::Expr(name).scope().resolve_name(ident) };
+            let is_created = |init: Expr| is_create_context_call(init, tool);
             matches!(variable.and_then(|it| it.declarations().next()).and_then(Declaration::node),
             Some(Node::VarDecl(declarator)) if declarator.init().is_some_and(is_created))
         }
@@ -206,16 +209,16 @@ fn is_context_provider(name: Expr, is_oxlint: bool) -> bool {
 }
 
 /// `createContext()`, `React.createContext()`
-fn is_create_context_call(expr: Expr, is_oxlint: bool) -> bool {
-    // Parentheses are nodes for oxlint.
-    let is_plain = |it: Expr| !it.is_chain_root() && !(is_oxlint && it.is_parenthesized());
+fn is_create_context_call(expr: Expr, tool: Tool) -> bool {
+    // oxlint's AST keeps parentheses as nodes.
+    let is_plain = |it: Expr| !it.is_chain_root() && !(tool == Tool::Oxlint && it.is_parenthesized());
     let Some(callee) = expr.as_call().map(Call::callee).filter(|it| is_plain(expr) && is_plain(*it)) else {
         return false;
     };
     match callee.kind() {
         ExprKind::Ident(name) => name.is("createContext"),
-        // For upstream also `React[createContext]()` and `React.#createContext()`.
-        _ if !is_oxlint => {
+        // upstream also accepts `React[createContext]()` and `React.#createContext()`.
+        _ if tool == Tool::Eslint => {
             is_member_called(callee, "createContext") && callee.object().is_some_and(|it| it.is_ident("React"))
         }
         ExprKind::Dot { obj, name, .. } => {
@@ -226,22 +229,23 @@ fn is_create_context_call(expr: Expr, is_oxlint: bool) -> bool {
 }
 
 impl<'a> State<'a> {
-    /// upstream's `isConstruction`. For oxlint: whether there is one.
-    fn is_construction(&mut self, value: Expr<'a>, element: Expr<'a>, is_oxlint: bool) -> Option<Construction<'a>> {
-        let mut ask = |it| is_constructed(&mut self.constructed_variables, it, is_oxlint);
-        let (way, scope) = (Way { expr: value, usage: None, kind: None }, Node::Expr(element).scope());
-        let Found { way, variable } = way.find_construction(Place::Value, scope, is_oxlint, &mut ask)?;
-        let end = match variable.filter(|_| !is_oxlint) {
-            None => End { kind: "", node: normalize(Node::Expr(way.expr)) },
+    /// upstream's `isConstruction`. For oxlint only `Some` or `None` matters.
+    fn is_construction(&mut self, value: Expr<'a>, element: Expr<'a>, tool: Tool) -> Option<Construction<'a>> {
+        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, tool);
+        let (trace, scope) = (Trace { expr: value, usage: None, kind: None }, Node::Expr(element).scope());
+        let Found { trace, variable } =
+            trace.find_construction(Origin::Value, scope, tool, &mut is_constructed_variable)?;
+        let end = match variable.filter(|_| tool == Tool::Eslint) {
+            None => End { kind: "", node: normalize(Node::Expr(trace.expr)) },
             Some(variable) => self.end_of(variable)?,
         };
-        Some(Construction { element, kind: way.kind.unwrap_or(end.kind), node: end.node, usage: way.usage })
+        Some(Construction { element, kind: trace.kind.unwrap_or(end.kind), node: end.node, usage: trace.usage })
     }
 
-    /// Each variable is looked at once. `None` where upstream never ends.
+    /// Visits each variable once. Returns `None` where upstream would recurse forever.
     fn end_of(&mut self, mut variable: Symbol<'a>) -> Option<End<'a>> {
-        let is_oxlint = false;
-        let mut ask = |it| is_constructed(&mut self.constructed_variables, it, is_oxlint);
+        let tool = Tool::Eslint;
+        let mut is_constructed_variable = |it| is_constructed(&mut self.constructed_variables, it, tool);
         let mut path: SmallVec<[Step<'a>; 4]> = SmallVec::new();
         let mut end = loop {
             let mut is_new = false;
@@ -252,20 +256,22 @@ impl<'a> State<'a> {
             if !is_new {
                 break known;
             }
-            let init = match definition_of(variable, is_oxlint) {
+            let init = match definition_of(variable, tool) {
                 None => break None,
-                Some(Definition::Made(node)) => {
+                Some(Definition::FunctionOrClass(node)) => {
                     path.push(Step { variable, kind: None });
                     break Some(End { kind: "function declaration", node });
                 }
-                Some(Definition::Init(init)) => Way { expr: init, usage: None, kind: None },
+                Some(Definition::Init(init)) => Trace { expr: init, usage: None, kind: None },
             };
-            let Some(found) = init.find_construction(Place::Init, variable.scope(), is_oxlint, &mut ask) else {
+            let Some(found) =
+                init.find_construction(Origin::Init, variable.scope(), tool, &mut is_constructed_variable)
+            else {
                 break None;
             };
-            path.push(Step { variable, kind: found.way.kind });
+            path.push(Step { variable, kind: found.trace.kind });
             match found.variable {
-                None => break Some(End { kind: "", node: normalize(Node::Expr(found.way.expr)) }),
+                None => break Some(End { kind: "", node: normalize(Node::Expr(found.trace.expr)) }),
                 Some(next) => variable = next,
             }
         };
@@ -277,25 +283,25 @@ impl<'a> State<'a> {
     }
 }
 
-fn is_constructed<'a>(known: &mut FlagsOfVariables<'a>, variable: Symbol<'a>, is_oxlint: bool) -> bool {
-    known.of_variable(variable, |it| declared_with(it, is_oxlint)) != 0
+fn is_constructed<'a>(known: &mut VariableFlags<'a>, variable: Symbol<'a>, tool: Tool) -> bool {
+    known.of_variable(variable, |it| declared_with(it, tool)) != 0
 }
 
-impl<'a> Way<'a> {
-    /// upstream's `isConstruction`, oxlint's `is_constructed_expression` and `is_construction_expression`, up to the
-    /// first expression that is made anew each time, or that is a variable of which `is_constructed` says so.
+impl<'a> Trace<'a> {
+    /// upstream's `isConstruction`, oxlint's `is_constructed_expression` and `is_construction_expression`. Stops at the
+    /// first expression that creates a new value every time, or at a variable for which `is_constructed` returns true.
     fn find_construction(
         self,
-        place: Place,
+        origin: Origin,
         scope: Scope<'a>,
-        is_oxlint: bool,
+        tool: Tool,
         is_constructed: &mut dyn FnMut(Symbol<'a>) -> bool,
     ) -> Option<Found<'a>> {
-        let is_value_for_oxlint = is_oxlint && place == Place::Value;
-        let mut pending: SmallVec<[Way<'a>; 8]> = smallvec![self];
-        while let Some(way) = pending.pop() {
-            // oxlint looks through all that TypeScript puts around an expression, upstream through `as`.
-            let expr = if is_oxlint { get_inner_expression(way.expr) } else { way.expr };
+        let is_value_for_oxlint = tool == Tool::Oxlint && origin == Origin::Value;
+        let mut pending: SmallVec<[Trace<'a>; 8]> = smallvec![self];
+        while let Some(trace) = pending.pop() {
+            // oxlint looks through every TypeScript wrapper, upstream only through `as`.
+            let expr = if tool == Tool::Oxlint { get_inner_expression(trace.expr) } else { trace.expr };
             let kind = match expr.kind() {
                 ExprKind::Object(_) => "object",
                 ExprKind::Array(_) => "array",
@@ -326,61 +332,65 @@ impl<'a> Way<'a> {
                 }
                 ExprKind::Template(template) if is_value_for_oxlint && !template.exprs().is_empty() => "",
                 ExprKind::Unary { operand, .. } if is_value_for_oxlint => {
-                    pending.push(Way { expr: operand, ..way });
+                    pending.push(Trace { expr: operand, ..trace });
                     continue;
                 }
                 ExprKind::Binary { op, left, right }
                     if matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish)
                         || (is_value_for_oxlint && left.tag() != ExprTag::PrivateIdentifier) =>
                 {
-                    pending.extend([Way { expr: right, ..way }, Way { expr: left, ..way }]);
+                    pending.extend([Trace { expr: right, ..trace }, Trace { expr: left, ..trace }]);
                     continue;
                 }
                 ExprKind::Cond { yes, no, .. } => {
-                    pending.extend([Way { expr: no, ..way }, Way { expr: yes, ..way }]);
+                    pending.extend([Trace { expr: no, ..trace }, Trace { expr: yes, ..trace }]);
                     continue;
                 }
                 ExprKind::Assign { value, .. } => {
-                    let usage = way.usage.or(Some(expr));
-                    pending.push(Way { expr: value, usage, kind: Some("assignment expression") });
+                    let usage = trace.usage.or(Some(expr));
+                    pending.push(Trace { expr: value, usage, kind: Some("assignment expression") });
                     continue;
                 }
                 ExprKind::As { expr: inner, .. } | ExprKind::AsConst(inner) if !expr.is_angle_bracket_assertion() => {
-                    pending.push(Way { expr: inner, ..way });
+                    pending.push(Trace { expr: inner, ..trace });
                     continue;
                 }
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if !is_oxlint && !expr.is_chain_root() => {
-                    pending.push(Way { expr: obj, usage: way.usage.or(Some(obj)), ..way });
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
+                    if tool == Tool::Eslint && !expr.is_chain_root() =>
+                {
+                    pending.push(Trace { expr: obj, usage: trace.usage.or(Some(obj)), ..trace });
                     continue;
                 }
                 ExprKind::Ident(name) => {
-                    // upstream knows the variables of the scope that the element is in, and no other.
-                    let variable = if is_oxlint { expr.symbol() } else { scope.get_name(name) };
+                    // upstream only sees the variables of the element's own scope.
+                    let variable = if tool == Tool::Oxlint { expr.symbol() } else { scope.get_name(name) };
                     if variable.is_some_and(&mut *is_constructed) {
-                        return Some(Found { way: Way { expr, usage: way.usage.or(Some(expr)), ..way }, variable });
+                        return Some(Found { trace: Trace { expr, usage: trace.usage.or(Some(expr)), ..trace }, variable });
                     }
                     continue;
                 }
                 _ => continue,
             };
-            return Some(Found { way: Way { expr, kind: way.kind.or(Some(kind)), ..way }, variable: None });
+            return Some(Found { trace: Trace { expr, kind: trace.kind.or(Some(kind)), ..trace }, variable: None });
         }
         None
     }
 }
 
-fn definition_of(variable: Symbol<'_>, is_oxlint: bool) -> Option<Definition<'_>> {
-    // For oxlint what is declared at the top level is made once.
-    if is_oxlint && matches!(variable.scope().node(), Node::File(_)) {
+fn definition_of(variable: Symbol<'_>, tool: Tool) -> Option<Definition<'_>> {
+    // For oxlint a top-level declaration is only evaluated once.
+    if tool == Tool::Oxlint && matches!(variable.scope().node(), Node::File(_)) {
         return None;
     }
-    // oxlint goes by the first declaration, upstream by the last.
+    // oxlint uses the first declaration, upstream the last.
     let mut declarations = variable.declarations();
-    let declaration = if is_oxlint { declarations.next() } else { declarations.next_back() }?;
+    let declaration = if tool == Tool::Oxlint { declarations.next() } else { declarations.next_back() }?;
     match declaration {
-        // For upstream a `TSDeclareFunction` is no function and a class is unusual.
-        Declaration::Fn(function) if is_oxlint || function.has_body() => Some(Definition::Made(Node::Func(function))),
-        Declaration::Class(class) if is_oxlint => Some(Definition::Made(Node::Class(class))),
+        // For upstream a `TSDeclareFunction` isn't a function, and a class isn't handled.
+        Declaration::Fn(function) if tool == Tool::Oxlint || function.has_body() => {
+            Some(Definition::FunctionOrClass(Node::Func(function)))
+        }
+        Declaration::Class(class) if tool == Tool::Oxlint => Some(Definition::FunctionOrClass(Node::Class(class))),
         Declaration::Var(_) => match declaration.node() {
             Some(Node::VarDecl(declarator)) => declarator.init().map(Definition::Init),
             _ => None,
@@ -389,20 +399,20 @@ fn definition_of(variable: Symbol<'_>, is_oxlint: bool) -> Option<Definition<'_>
     }
 }
 
-/// 1 if the declaration of a variable makes something new, and the variables that it can be as well.
-fn declared_with(variable: Symbol<'_>, is_oxlint: bool) -> (u8, Variables<'_>) {
+/// Returns 1 if the variable's declaration creates a new value, plus the variables it can also evaluate to.
+fn declared_with(variable: Symbol<'_>, tool: Tool) -> (u8, Variables<'_>) {
     let mut variables = Variables::new();
-    let is_made = match definition_of(variable, is_oxlint) {
+    let creates_value = match definition_of(variable, tool) {
         None => false,
-        Some(Definition::Made(_)) => true,
+        Some(Definition::FunctionOrClass(_)) => true,
         Some(Definition::Init(init)) => {
-            let way = Way { expr: init, usage: None, kind: None };
+            let trace = Trace { expr: init, usage: None, kind: None };
             let mut add = |it| {
                 variables.push(it);
                 false
             };
-            way.find_construction(Place::Init, variable.scope(), is_oxlint, &mut add).is_some()
+            trace.find_construction(Origin::Init, variable.scope(), tool, &mut add).is_some()
         }
     };
-    (u8::from(is_made), variables)
+    (u8::from(creates_value), variables)
 }

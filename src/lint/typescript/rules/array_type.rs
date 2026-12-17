@@ -24,27 +24,37 @@ impl Style {
     }
 }
 
-const ERROR_STRING_ARRAY: Message = Message::new(
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ArrayReference {
+    /// `Array<T>`
+    Array,
+    /// `ReadonlyArray<T>`
+    ReadonlyArray,
+    /// `Readonly<T[]>`
+    ReadonlyOfArray,
+}
+
+const ERROR_STRING_ARRAY: &Message = &Message::new(
     "errorStringArray",
     "Array type using '{{className}}<{{type}}>' is forbidden. Use '{{readonlyPrefix}}{{type}}[]' instead.",
 );
-const ERROR_STRING_ARRAY_READONLY: Message = Message::new(
+const ERROR_STRING_ARRAY_READONLY: &Message = &Message::new(
     "errorStringArrayReadonly",
     "Array type using '{{className}}<{{type}}>' is forbidden. Use '{{readonlyPrefix}}{{type}}' instead.",
 );
-const ERROR_STRING_ARRAY_SIMPLE: Message = Message::new(
+const ERROR_STRING_ARRAY_SIMPLE: &Message = &Message::new(
     "errorStringArraySimple",
     "Array type using '{{className}}<{{type}}>' is forbidden for simple types. Use '{{readonlyPrefix}}{{type}}[]' instead.",
 );
-const ERROR_STRING_ARRAY_SIMPLE_READONLY: Message = Message::new(
+const ERROR_STRING_ARRAY_SIMPLE_READONLY: &Message = &Message::new(
     "errorStringArraySimpleReadonly",
     "Array type using '{{className}}<{{type}}>' is forbidden for simple types. Use '{{readonlyPrefix}}{{type}}' instead.",
 );
-const ERROR_STRING_GENERIC: Message = Message::new(
+const ERROR_STRING_GENERIC: &Message = &Message::new(
     "errorStringGeneric",
     "Array type using '{{readonlyPrefix}}{{type}}[]' is forbidden. Use '{{className}}<{{type}}>' instead.",
 );
-const ERROR_STRING_GENERIC_SIMPLE: Message = Message::new(
+const ERROR_STRING_GENERIC_SIMPLE: &Message = &Message::new(
     "errorStringGenericSimple",
     "Array type using '{{readonlyPrefix}}{{type}}[]' is forbidden for non-simple types. Use '{{className}}<{{type}}>' instead.",
 );
@@ -91,7 +101,7 @@ fn message_type(ty: TypeNode<'_>) -> &[u8] {
     if is_simple_type(ty) { ty.text() } else { b"T" }
 }
 
-/// Whether a scope around `ty`, other than the global scope, declares `name`.
+/// True if a scope around `ty`, other than the global scope, declares `name`.
 fn is_shadowed<'a>(ty: TypeNode<'a>, name: Name<'a>) -> bool {
     Node::Type(ty)
         .scope()
@@ -154,24 +164,23 @@ impl ArrayType {
         let Some(name) = name.as_ident().map(Ident::name) else {
             return;
         };
-        let (is_readonly, is_readonly_with_array) = match name.bytes() {
-            b"Array" => (false, false),
-            b"ReadonlyArray" => (true, false),
-            // oxlint does not know it.
-            b"Readonly" if cx.language().is_oxlint => return,
+        let reference = match name.bytes() {
+            b"Array" => ArrayReference::Array,
+            b"ReadonlyArray" => ArrayReference::ReadonlyArray,
+            // oxlint doesn't handle `Readonly`.
+            b"Readonly" if cx.language().is_oxlint() => return,
             b"Readonly" if args.first().is_some_and(|it| it.tag() == TypeTag::Array) => {
-                (true, true)
+                ArrayReference::ReadonlyOfArray
             }
             _ => return,
         };
-        let style = if is_readonly {
-            self.readonly
-        } else {
-            self.default
+        let (style, readonly_prefix) = match reference {
+            ArrayReference::Array => (self.default, ""),
+            ArrayReference::ReadonlyArray | ArrayReference::ReadonlyOfArray => (self.readonly, "readonly "),
         };
-        // oxlint takes `Array` for `Array<any>`.
+        // oxlint treats `Array` as `Array<any>`.
         if args.is_empty()
-            && cx.language().is_oxlint
+            && cx.language().is_oxlint()
             && style != Style::Generic
             && !cx.file().is_javascript()
             && utils::estree_type_name(Node::Type(ty)) == "TSTypeReference"
@@ -181,7 +190,6 @@ impl ArrayType {
             } else {
                 ERROR_STRING_ARRAY_SIMPLE
             };
-            let readonly_prefix = if is_readonly { "readonly " } else { "" };
             cx.report(ty, message)
                 .data("type", "any")
                 .data("className", name)
@@ -199,20 +207,19 @@ impl ArrayType {
         {
             return;
         }
-        let message = match (style, is_readonly_with_array) {
-            (Style::Array, true) => ERROR_STRING_ARRAY_READONLY,
-            (Style::Array, false) => ERROR_STRING_ARRAY,
-            (_, true) => ERROR_STRING_ARRAY_SIMPLE_READONLY,
-            (_, false) => ERROR_STRING_ARRAY_SIMPLE,
+        let message = match (style, reference) {
+            (Style::Array, ArrayReference::ReadonlyOfArray) => ERROR_STRING_ARRAY_READONLY,
+            (Style::Array, ArrayReference::Array | ArrayReference::ReadonlyArray) => ERROR_STRING_ARRAY,
+            (_, ArrayReference::ReadonlyOfArray) => ERROR_STRING_ARRAY_SIMPLE_READONLY,
+            (_, ArrayReference::Array | ArrayReference::ReadonlyArray) => ERROR_STRING_ARRAY_SIMPLE,
         };
-        let readonly_prefix = if is_readonly { "readonly " } else { "" };
         cx.report(ty, message)
             .data("type", message_type(argument))
             .data("className", name)
             .data("readonlyPrefix", readonly_prefix)
             .fix(|fixer| {
                 let type_parens = type_needs_parentheses(argument);
-                let parent_parens = is_readonly
+                let parent_parens = reference != ArrayReference::Array
                     && ty
                         .parent()
                         .as_type()
@@ -226,7 +233,7 @@ impl ArrayType {
                 let end = format!(
                     "{}{}{}",
                     if type_parens { ")" } else { "" },
-                    if is_readonly_with_array { "" } else { "[]" },
+                    if reference == ArrayReference::ReadonlyOfArray { "" } else { "[]" },
                     if parent_parens { ")" } else { "" },
                 );
                 let (whole, inner) = (ty.span(), argument.span());

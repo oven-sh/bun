@@ -21,10 +21,9 @@
  * `cargo-config.ts` — it's a constant manifest, not a build edge.
  */
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CodegenFields } from "./config.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 
 /** Rust string literal for `s`. JSON escaping is a strict subset of Rust's. */
 const rstr = (s: string): string => JSON.stringify(s);
@@ -36,7 +35,7 @@ const rstr = (s: string): string => JSON.stringify(s);
  */
 const rbstr = (s: string): string => `${JSON.stringify(s)}.as_bytes()`;
 
-export function generateBuildOptionsRs(cfg: CodegenFields): string {
+export function generateBuildOptionsRs(n: Graph, cfg: CodegenFields): string {
   const outPath = resolve(cfg.codegenDir, "build_options.rs");
   const [major, minor, patch] = cfg.version.split(".");
 
@@ -78,7 +77,6 @@ export function generateBuildOptionsRs(cfg: CodegenFields): string {
   const allow = "#[allow(dead_code, unreachable_pub, unused)]";
   const withAllow = lines.flatMap(l => (l.startsWith("pub const ") ? [allow, l] : [l]));
 
-  mkdirSync(cfg.codegenDir, { recursive: true });
-  writeIfChanged(outPath, withAllow.join("\n"));
-  return outPath;
+  if (cfg.revisionPin !== undefined && cfg.revision !== "unknown") n.file(cfg.revisionPin, cfg.revision + "\n");
+  return n.file(outPath, withAllow.join("\n"));
 }

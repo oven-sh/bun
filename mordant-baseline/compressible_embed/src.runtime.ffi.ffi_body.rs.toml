@@ -1,0 +1,2 @@
+[bun_runtime]
+"compressible_embed:src/runtime/ffi/ffi_body.rs" = 11

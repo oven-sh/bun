@@ -25,4 +25,11 @@ size_t maxDequeSize()
     return std::max<size_t>(std::bit_floor(maxVectorSize<T>()), 1) - 1;
 }
 
+// Fallible append for a Vector whose size is controlled by script. The caller should throw if it returns false.
+template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc, typename U>
+bool tryAppendWithinLimit(WTF::Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>& vector, U&& value)
+{
+    return vector.size() < maxVectorSize<T>() && vector.tryAppend(std::forward<U>(value));
+}
+
 } // namespace Bun

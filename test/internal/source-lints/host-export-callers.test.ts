@@ -37,13 +37,13 @@ const root = path.resolve(import.meta.dir, "..", "..", "..");
 // Same grammar as `markerRe` in src/codegen/generate-host-exports.ts: the
 // marker is the whole line. Prose such as "from the `// HOST_EXPORT(Sym, c)`
 // markers" in a doc comment does not match. Group 1 is the symbol, group 2
-// the abi (`jsc` when absent).
+// the abi (`c` when absent).
 const MARKER = /^\s*\/\/\s*HOST_EXPORT\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:,\s*(jsc|c|rust))?\s*\)\s*$/;
 
 const GENERATED_PREFIXES = ["js2native_"];
 
-// The C++ side of the boundary. Vendored C libraries (the sqlite amalgamation,
-// llhttp) never call back into Rust and are 10 MB of text, so they are excluded.
+// The C++ side of the boundary. The sqlite amalgamation never calls back into
+// Rust and is 10 MB of text, so it is excluded.
 const CALLER_PATHSPECS = [
   ":(glob)src/**/*.cpp",
   ":(glob)src/**/*.cc",
@@ -52,7 +52,6 @@ const CALLER_PATHSPECS = [
   ":(glob)src/**/*.hpp",
   ":(glob)src/**/*.mm",
   ":(exclude)src/jsc/bindings/sqlite/",
-  ":(exclude)src/jsc/bindings/node/http/llhttp/",
 ];
 
 function gitGrep(args: string[]): string[] {
@@ -76,8 +75,10 @@ function gitGrep(args: string[]): string[] {
     stdout: "pipe",
     stderr: "pipe",
   });
-  // Exit code 1 is "no match", anything above is a real failure.
-  if (r.exitCode > 1) throw new Error(`git grep failed (${r.exitCode}): ${r.stderr.toString()}`);
+  // Exit code 1 is "no match". Any other code but 0 is a real failure, and so is a signal (`null`).
+  if (r.exitCode !== 0 && r.exitCode !== 1) {
+    throw new Error(`git grep failed (${r.exitCode ?? r.signalCode}): ${r.stderr.toString()}`);
+  }
   return r.stdout.toString().split("\n").filter(Boolean);
 }
 

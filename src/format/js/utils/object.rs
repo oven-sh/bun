@@ -1,4 +1,4 @@
-//! The names of properties and members. Prettier's `print/key.js`.
+//! Property and member names. Prettier's `print/key.js`.
 
 use super::number::format_trimmed_number;
 use super::string::{
@@ -12,15 +12,16 @@ use crate::ir::width::string_width;
 use crate::js::format::format_name;
 use crate::prelude::*;
 use crate::write;
-use bun_lint::linter::goes_to_flow;
+use bun_lint::linter::is_flow_file;
+use bun_lint::utils::LINEAR_SEARCH_MAX;
 use std::borrow::Cow;
 
-/// Prettier's `printKey`, without the brackets of a computed key, with the comments around it.
-/// Quotes are added and removed as `quoteProps` says.
+/// Prettier's `printKey`, without a computed key's brackets, with the comments around it. Quotes are added and removed
+/// according to `quoteProps`.
 #[derive(Copy, Clone)]
 pub(crate) struct FormatKey<'a> {
     key: Key<'a>,
-    /// What it is the name of.
+    /// The node it names.
     parent: AstNodes<'a>,
 }
 
@@ -30,8 +31,8 @@ impl<'a> FormatKey<'a> {
     }
 }
 
-/// What a key is the name of. Most keys are written without a look at it, so what kind of node a member or a property is gets
-/// found out only when it is asked for.
+/// The node that a key names. Most keys are printed without looking at it, so the node kind of a member or property is
+/// only computed on demand.
 #[derive(Copy, Clone)]
 pub(crate) enum KeyParent<'a> {
     Node(AstNodes<'a>),
@@ -50,7 +51,7 @@ impl<'a> KeyParent<'a> {
     }
 }
 
-/// Writes `key`, which is not an expression in brackets. Returns the number of columns that it takes.
+/// Prints `key`, which isn't an expression in brackets. Returns its width in columns.
 fn write_key<'a>(key: Key<'a>, parent: KeyParent<'a>, f: &mut Formatter<'a>) -> usize {
     let span = key.inner_span(file_of(f));
     let is_name = matches!(key.kind(), KeyKind::Ident(_) | KeyKind::Private(_));
@@ -76,7 +77,7 @@ fn write_key<'a>(key: Key<'a>, parent: KeyParent<'a>, f: &mut Formatter<'a>) -> 
         Cow::Borrowed(_) if is_name => write!(f, source_text(span)),
         _ => write!(f, text(&printed)),
     });
-    // With a line break in it, it is not one string to Prettier, which asks for the width of nothing else.
+    // With a line break in it, it isn't a single string to Prettier, which only measures the width of single strings.
     match bun_core::strings::contains_char(&printed, b'\n') {
         true => usize::MAX,
         false => string_width(&printed) as usize,
@@ -98,7 +99,7 @@ fn file_of<'a>(f: &Formatter<'a>) -> &'a File<'a> {
     f.file()
 }
 
-/// `text` in the quotes of the options. It has no quotes in it.
+/// `text` wrapped in the configured quotes. It has no quotes in it.
 fn quoted<'a>(text: &[u8], f: &Formatter<'a>) -> Cow<'a, [u8]> {
     let quote = f.options().quote_style.as_byte();
     let mut quoted = Vec::with_capacity(text.len() + 2);
@@ -108,7 +109,7 @@ fn quoted<'a>(text: &[u8], f: &Formatter<'a>) -> Cow<'a, [u8]> {
     Cow::Owned(quoted)
 }
 
-/// `text` with `\n` for `\r\n` and for `\r`: what Prettier is given.
+/// `text` with `\r\n` and `\r` replaced by `\n`, which is what Prettier gets.
 fn with_normalized_newlines(text: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     if !bun_core::strings::contains_char(&text, b'\r') {
         return text;
@@ -118,7 +119,7 @@ fn with_normalized_newlines(text: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     Cow::Owned(normalized)
 }
 
-/// What is written for `key`, which is at `span` and is not an expression in brackets.
+/// The printed form of `key`, which is at `span` and isn't an expression in brackets.
 fn printed_key<'a>(
     key: Key<'a>,
     span: Span,
@@ -127,14 +128,20 @@ fn printed_key<'a>(
 ) -> Cow<'a, [u8]> {
     let source = f.source_text().text_for(&span);
     let string_literal = || {
-        FormatLiteralStringToken::new(source, false, StringLiteralParentKind::Expression)
+        FormatLiteralStringToken::new(source, StringLiteralParentKind::Expression)
             .clean_text(f)
             .into_text()
     };
     if matches!(key.kind(), KeyKind::String(_) | KeyKind::ComputedString(_))
         && !source.starts_with(b"`")
         && let Some(context) = context_of_string(source, f)
-        && let Some(sorted) = sorted_string_literal(source, false, (span, parent), context, f)
+        && let Some(sorted) = sorted_string_literal(
+            source,
+            StringLiteralParentKind::Expression,
+            (span, parent),
+            context,
+            f,
+        )
     {
         return Cow::Owned(sorted);
     }
@@ -144,7 +151,7 @@ fn printed_key<'a>(
             f.context().tailwind_context(),
             f.options().tailwind.as_deref(),
         )
-        && let context = match context.follows_plugin {
+        && let context = match context.follows_plugin() {
             true => context.in_template_at(span, parent, f),
             false => context,
         }
@@ -172,9 +179,9 @@ fn printed_key<'a>(
         KeyKind::ComputedNumber(_) => format_trimmed_number(source),
         KeyKind::Number(name) => {
             let printed = format_trimmed_number(source);
-            // Prettier's `isKeySafeToQuote`: not in TypeScript, where it changes the type, and only
-            // if the number is written the way it is converted to a string.
-            let is_safe_to_quote = (f.context().has_tree_of_babel() || f.file().is_flow())
+            // Prettier's `isKeySafeToQuote`: not in TypeScript, where it changes the type, and only if the number is
+            // written the same way it converts to a string.
+            let is_safe_to_quote = (f.context().has_babel_tree() || f.file().is_flow())
                 && is_simple_number(&printed)
                 && name.bytes() == &*printed;
             match is_safe_to_quote && should_quote_keys(parent, f) {
@@ -185,15 +192,14 @@ fn printed_key<'a>(
     }
 }
 
-/// Whether Prettier's `parser` is `babel` and the like, not one of those for an expression in HTML or for JSX in MDX,
-/// which it does not name where it takes a number out of its quotes.
+/// True if Prettier's `parser` is `babel` or similar, not one of the parsers for an expression in HTML or for JSX in
+/// MDX. Prettier doesn't list those where it unquotes a number.
 fn is_parser_for_programs(f: &Formatter<'_>) -> bool {
     matches!(f.options().in_html.root, HtmlRoot::None | HtmlRoot::Program)
-        && !f.options().is_mdx_jsx
+        && f.options().mdx != Some(MdxBlock::Jsx)
 }
 
-/// Prettier's `isKeySafeToUnquote`. `string`: a string literal that is the name of `parent`.
-/// Returns it without its quotes.
+/// Prettier's `isKeySafeToUnquote`. `string` is a string literal that names `parent`. Returns it without its quotes.
 fn unquoted<'a>(
     string: &'a [u8],
     parent: Option<AstNodes<'a>>,
@@ -223,7 +229,7 @@ fn unquoted<'a>(
                     && is_canonical_simple_number(content)
                     && !f.file().is_flow()
                     && (f.options().flavor.is_oxfmt()
-                        || !goes_to_flow(
+                        || !is_flow_file(
                             bun_core::strings::without_utf8_bom(f.file().text()),
                             f.filepath(),
                         )))
@@ -232,8 +238,8 @@ fn unquoted<'a>(
     is_safe.then_some(content)
 }
 
-/// Whether `key`, the name of `parent`, is a string that cannot do without its quotes. With
-/// `quoteProps: "consistent"`, the names next to it are quoted then.
+/// True if `key`, which names `parent`, is a string that needs its quotes. With `quoteProps: "consistent"`, the names
+/// next to it are then quoted too.
 pub(crate) fn key_requires_quotes<'a>(
     key: Key<'a>,
     parent: AstNodes<'a>,
@@ -242,7 +248,7 @@ pub(crate) fn key_requires_quotes<'a>(
     requires_quotes(key, Some(parent), f)
 }
 
-/// [`key_requires_quotes`] without what only holds for the names of some kinds of members.
+/// [`key_requires_quotes`] without the checks that only apply to the names of some kinds of members.
 pub(crate) fn should_preserve_quote<'a>(key: Key<'a>, f: &Formatter<'a>) -> bool {
     requires_quotes(key, None, f)
 }
@@ -257,16 +263,23 @@ fn requires_quotes<'a>(key: Key<'a>, parent: Option<AstNodes<'a>>, f: &Formatter
         )
 }
 
-/// With `quoteProps: "consistent"`, `{ "1": a, b: c }` is `{ 1: a, b: c }` for Prettier and `{ "1": a, "b": c }` for oxfmt.
+/// With `quoteProps: "consistent"`, Prettier prints `{ "1": a, b: c }` as `{ 1: a, b: c }` and oxfmt as `{ "1": a, "b":
+/// c }`.
 fn number_in_quotes_requires_them(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
 
-/// Prettier's `hasSiblingsRequireQuoted`. `parent`: what has the name.
+/// Prettier's `hasSiblingsRequireQuoted`. `parent` is the node with the name.
 ///
-/// Objects, classes, interfaces and enums, which can be large, have put the answer in the context.
-/// For patterns, this looks at all the names.
+/// Objects, classes, interfaces and enums have already cached the answer in the context.
 fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
+    let cached =
+        |pattern: Span, len: usize, answer: &dyn Fn() -> bool| match len > LINEAR_SEARCH_MAX {
+            true => *(f.context().quote_needed_in_patterns.borrow_mut())
+                .entry(pattern)
+                .or_insert_with(answer),
+            false => answer(),
+        };
     match parent {
         AstNodes::ObjectProperty(_)
         | AstNodes::TSPropertySignature(_)
@@ -277,16 +290,16 @@ fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool 
         | AstNodes::TSEnumMember(_) => f.context().is_quote_needed(),
         AstNodes::BindingProperty(property) => match property.parent() {
             Node::Pat(pattern) => {
-                matches!(pattern.kind(), PatKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, AstNodes::BindingProperty(it), f))
+                matches!(pattern.kind(), PatKind::Object(properties) if cached(pattern.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,
         },
         AstNodes::AssignmentTargetPropertyProperty(property) => match property.parent() {
             Node::Expr(object) => {
-                matches!(object.kind(), ExprKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, parent, f))
+                matches!(object.kind(), ExprKind::Object(properties) if cached(object.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,
@@ -295,12 +308,12 @@ fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool 
     }
 }
 
-/// The part of Prettier's `shouldQuoteKey` that is the same for all the names of an object.
+/// The part of Prettier's `shouldQuoteKey` that's the same for all of an object's names.
 fn should_quote_keys<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
     f.options().quote_properties.is_consistent() && siblings_require_quotes(parent, f)
 }
 
-/// The part of Prettier's `shouldUnquoteKey` that is the same for all the names of an object.
+/// The part of Prettier's `shouldUnquoteKey` that's the same for all of an object's names.
 fn should_unquote_keys<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
     match f.options().quote_properties {
         QuoteProperties::AsNeeded => true,
@@ -321,7 +334,7 @@ pub(crate) fn format_computed_or_property_key<'a>(
     }
 }
 
-/// Writes a key that is not computed. Returns the number of columns that it takes.
+/// Prints a key that isn't computed. Returns its width in columns.
 #[inline]
 pub(crate) fn write_member_name<'a>(
     key: Key<'a>,

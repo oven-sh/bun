@@ -8,22 +8,27 @@ pub struct NoUselessRename {
     ignore_export: bool,
 }
 
-const UNNECESSARILY_RENAMED: Message =
-    Message::new("unnecessarilyRenamed", "{{type}} {{name}} unnecessarily renamed.");
+const UNNECESSARILY_RENAMED: &Message =
+    &Message::new("unnecessarilyRenamed", "{{type}} {{name}} unnecessarily renamed.");
 
-/// What is reported: the node, and the part of it that is left after the fix.
+/// A problem to report: the node, and the part of it that the fix keeps.
 #[derive(Copy, Clone)]
 struct Renamed<'a> {
     node: Span,
     replacement: Span,
     name: Name<'a>,
-    kind: &'static str,
-    is_fixable: bool,
-    /// `type a as a`
-    is_type_only: bool,
+    kind: Renaming,
 }
 
-/// The name that a key which is not computed has as a string.
+/// `is_type_only`: `type a as a`
+#[derive(Copy, Clone)]
+enum Renaming {
+    Destructuring { is_fixable: bool },
+    Import { is_type_only: bool },
+    Export { is_type_only: bool },
+}
+
+/// Returns a non-computed key's name as a string.
 fn name_of_key(key: Key<'_>) -> Option<Name<'_>> {
     match key.kind() {
         KeyKind::Ident(name) | KeyKind::String(name) => Some(name),
@@ -33,24 +38,33 @@ fn name_of_key(key: Key<'_>) -> Option<Name<'_>> {
 
 impl NoUselessRename {
     fn report<'a>(cx: &Cx<'a, Self>, renamed: Renamed<'a>) {
-        let Renamed { node, replacement, name, kind, is_fixable, is_type_only } = renamed;
-        // Of an import and an export, oxlint points at the local name.
-        let place = if cx.language().is_oxlint && kind != "Destructuring assignment" { replacement } else { node };
-        cx.report(place, UNNECESSARILY_RENAMED).data("name", name).data("type", kind).fix(|fixer| {
+        let Renamed { node, replacement, name, kind } = renamed;
+        // For an import or an export, oxlint points at the local name.
+        let (text, oxlint_location) = match kind {
+            Renaming::Destructuring { .. } => ("Destructuring assignment", node),
+            Renaming::Import { .. } => ("Import", replacement),
+            Renaming::Export { .. } => ("Export", replacement),
+        };
+        let location = if cx.language().is_oxlint() { oxlint_location } else { node };
+        cx.report(location, UNNECESSARILY_RENAMED).data("name", name).data("type", text).fix(|fixer| {
             let file = fixer.file();
-            // oxlint does not look for comments, and keeps the `type`.
-            if file.language().is_oxlint && is_fixable {
-                let modifier: &[u8] = if is_type_only { b"type " } else { b"" };
+            let modifier: &[u8] = match kind {
+                Renaming::Destructuring { is_fixable: false } => return None,
+                Renaming::Import { is_type_only: true } | Renaming::Export { is_type_only: true } => b"type ",
+                Renaming::Destructuring { .. } | Renaming::Import { .. } | Renaming::Export { .. } => b"",
+            };
+            // oxlint doesn't check for comments, and keeps the `type`.
+            if file.language().is_oxlint() {
                 return Some(fixer.replace(node, [modifier, file.slice(replacement)].concat()));
             }
-            if !is_fixable || file.comments_in(node).len() > file.comments_in(replacement).len() {
+            if file.comments_in(node).len() > file.comments_in(replacement).len() {
                 return None;
             }
             Some(fixer.replace(node, file.slice(replacement)))
         });
     }
 
-    /// A `Property` of an `ObjectPattern` that is assigned to.
+    /// Checks a `Property` of an `ObjectPattern` in an assignment target.
     fn check_property<'a>(prop: Prop<'a>, cx: &Cx<'a, Self>) {
         if prop.kind() != PropKind::Init || prop.is_jsx_attribute() {
             return;
@@ -72,13 +86,12 @@ impl NoUselessRename {
             node: prop.span(),
             replacement: value.span(),
             name,
-            kind: "Destructuring assignment",
-            is_fixable: !(has_default && left.is_parenthesized()),
-            is_type_only: false,
+            kind: Renaming::Destructuring { is_fixable: !(has_default && left.is_parenthesized()) },
         });
     }
 
-    /// `target`: what an assignment, a `for`-`in` or a `for`-`of` assigns to. The way down of [`Expr::is_assignment_target`].
+    /// `target` is what an assignment, a `for`-`in` or a `for`-`of` assigns to. This is the top-down counterpart of
+    /// [`Expr::is_assignment_target`].
     fn check_target<'a>(target: Expr<'a>, cx: &Cx<'a, Self>) {
         if !matches!(target.tag(), ExprTag::Object | ExprTag::Array | ExprTag::Spread) {
             return;
@@ -136,7 +149,7 @@ impl Rule for NoUselessRename {
         on
     }
 
-    /// An `ObjectPattern` in a declaration or a parameter.
+    /// Checks an `ObjectPattern` in a declaration or a parameter.
     fn pat<'a>(&self, pat: Pat<'a>, cx: &mut Cx<'a, Self>) {
         let PatKind::Object(props) = pat.kind() else {
             return;
@@ -153,9 +166,7 @@ impl Rule for NoUselessRename {
                     node: prop.span(),
                     replacement: Span::new(prop.value().span().start, prop.span().end),
                     name,
-                    kind: "Destructuring assignment",
-                    is_fixable: true,
-                    is_type_only: false,
+                    kind: Renaming::Destructuring { is_fixable: true },
                 });
             }
         }
@@ -181,9 +192,7 @@ impl Rule for NoUselessRename {
                 node: spec.span(),
                 replacement: spec.local().span(),
                 name: spec.imported().name(),
-                kind: "Import",
-                is_fixable: true,
-                is_type_only: spec.is_type_only(),
+                kind: Renaming::Import { is_type_only: spec.is_type_only() },
             });
         }
     }
@@ -194,9 +203,7 @@ impl Rule for NoUselessRename {
                 node: spec.span(),
                 replacement: spec.local().span(),
                 name: spec.local().name(),
-                kind: "Export",
-                is_fixable: true,
-                is_type_only: spec.is_type_only(),
+                kind: Renaming::Export { is_type_only: spec.is_type_only() },
             });
         }
     }

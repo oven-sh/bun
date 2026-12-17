@@ -1,4 +1,4 @@
-#![feature(allocator_api)]
+#![feature(core_io_borrowed_buf)]
 #![warn(unused_must_use)]
 //! `bun_sourcemap` — source map parsing, encoding, and lookup.
 //!
@@ -11,6 +11,8 @@ pub use error::{Error, Result};
 
 #[path = "Chunk.rs"]
 pub mod chunk;
+#[path = "InputSourceMap.rs"]
+pub mod input_source_map;
 #[path = "InternalSourceMap.rs"]
 pub mod internal_source_map;
 #[path = "LineOffsetTable.rs"]
@@ -19,6 +21,7 @@ pub mod line_offset_table;
 pub mod mapping;
 #[path = "ParsedSourceMap.rs"]
 pub mod parsed_source_map;
+pub mod url;
 
 pub use bun_base64::vlq;
 pub use vlq::VLQ;
@@ -28,15 +31,7 @@ pub use line_offset_table::{LineOffsetTable, LineOffsetTableColumns};
 pub use mapping::Mapping;
 pub use parsed_source_map::{ParsedSourceMap, SourceContentPtr};
 
-// SAFETY: `ParsedSourceMap` is shared across threads via the thread-safe
-// `SavedSourceMap` store (its `ref_count` is an `AtomicU32`). The auto-trait
-// inference fails only because `InternalSourceMap` holds the blob's raw data
-// pointer (owned by this map, or borrowed from the embedded standalone
-// section); `SourceContentPtr`'s provider handles are packed as plain
-// integers and never dereferenced off the JS thread.
-unsafe impl Send for ParsedSourceMap {}
-// SAFETY: see the `Send` rationale above — refcount is atomic and the raw
-// provider pointers are opaque, never dereferenced off the JS thread.
+// SAFETY: only `mappings` is not `Sync`, for its `MultiArrayList`. `&mapping::List` only reads it.
 unsafe impl Sync for ParsedSourceMap {}
 
 // `bun.Ordinal = OrdinalT(c_int)` lives in bun_core (lower tier). Re-export so
@@ -45,6 +40,7 @@ unsafe impl Sync for ParsedSourceMap {}
 pub use bun_core::Ordinal;
 
 pub use chunk::Chunk;
+pub use input_source_map::InputSourceMap;
 pub use internal_source_map::InternalSourceMap;
 
 // ── leaf types that compile cleanly today ─────────────────────────────────
@@ -167,6 +163,8 @@ impl LineColumnOffset {
             debug_assert!(i >= offset);
             debug_assert!((i as usize) < input.len());
 
+            this.columns = this.columns.add_scalar((i - offset) as i32);
+
             let iter = strings::CodepointIterator::init(input);
             let mut cursor = strings::Cursor {
                 i,
@@ -254,9 +252,13 @@ pub struct SourceMapPieces {
     pub prefix: Vec<u8>,
     pub mappings: Vec<u8>,
     pub suffix: Vec<u8>,
+    /// Where the entries of `sourcesContent` start in `prefix`.
+    pub contents_offset: usize,
+    /// The source indices of the files, if those entries are left for the writer to insert.
+    pub omitted_contents: Vec<u32>,
 }
 
-/// This function is extremely hot.
+#[inline(always)]
 pub(crate) fn append_mapping_to_buffer(
     buffer: &mut bun_core::MutableString,
     last_byte: u8,
@@ -265,52 +267,95 @@ pub(crate) fn append_mapping_to_buffer(
 ) {
     let needs_comma = last_byte != 0 && last_byte != b';' && last_byte != b'"';
 
-    let vlqs: [VLQ; 4] = [
-        // Record the generated column (the line is recorded using ';' elsewhere)
-        VLQ::encode(
-            current_state
-                .generated_column
-                .saturating_sub(prev_state.generated_column),
-        ),
-        // Record the generated source
-        VLQ::encode(
-            current_state
-                .source_index
-                .saturating_sub(prev_state.source_index),
-        ),
-        // Record the original line
-        VLQ::encode(
-            current_state
-                .original_line
-                .saturating_sub(prev_state.original_line),
-        ),
-        // Record the original column
-        VLQ::encode(
-            current_state
-                .original_column
-                .saturating_sub(prev_state.original_column),
-        ),
-    ];
+    // The generated line is recorded using ';' elsewhere
+    let (prev, current) = (prev_state, current_state);
+    append_deltas(
+        &mut buffer.list,
+        needs_comma,
+        current.generated_column.wrapping_sub(prev.generated_column),
+        current.source_index.wrapping_sub(prev.source_index),
+        current.original_line.wrapping_sub(prev.original_line),
+        current.original_column.wrapping_sub(prev.original_column),
+    );
+}
 
-    // Count exactly how many bytes we need to write
-    let total_len =
-        vlqs[0].len as usize + vlqs[1].len as usize + vlqs[2].len as usize + vlqs[3].len as usize;
-
-    // Instead of updating .len 5 times, we only need to update it once.
-    let mut writable = buffer
-        .writable_n_bytes(total_len + needs_comma as usize)
-        .expect("unreachable");
-
-    // Put commas in between mappings
-    if needs_comma {
-        writable[0] = b',';
-        writable = &mut writable[1..];
+/// This function is extremely hot. Most mappings are put together in a register and stored once.
+#[inline(never)]
+fn append_deltas(
+    buffer: &mut Vec<u8>,
+    needs_comma: bool,
+    generated_column: i32,
+    source_index: i32,
+    original_line: i32,
+    original_column: i32,
+) {
+    /// The one or two digits of -256 to 255.
+    static SHORT: [u16; 512] = {
+        let mut table = [0; 512];
+        let mut i = 0;
+        while i < table.len() {
+            let [first, second, ..] = *VLQ::encode(i as i32 - 256).padded();
+            table[i] = u16::from_le_bytes([first, second]);
+            i += 1;
+        }
+        table
+    };
+    let short = |delta: i32| SHORT.get(delta.wrapping_add(256) as u32 as usize);
+    if source_index == 0
+        && let Some(&generated_column) = short(generated_column)
+        && let Some(&original_line) = short(original_line)
+        && let Some(&original_column) = short(original_column)
+    {
+        let mut len = usize::from(needs_comma);
+        let mut text = u64::from(needs_comma) * u64::from(b',');
+        for digits in [
+            generated_column,
+            b'A'.into(),
+            original_line,
+            original_column,
+        ] {
+            text |= u64::from(digits) << (len * 8);
+            len += 1 + usize::from(digits > 0xFF);
+        }
+        let end = buffer.len() + len;
+        buffer.extend_from_slice(&text.to_le_bytes());
+        return buffer.truncate(end);
     }
 
-    for item in &vlqs {
-        let n = item.len as usize;
-        writable[..n].copy_from_slice(item.slice());
-        writable = &mut writable[n..];
+    if needs_comma {
+        buffer.push(b',');
+    }
+    for delta in [
+        generated_column,
+        source_index,
+        original_line,
+        original_column,
+    ] {
+        append_vlq(buffer, delta);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn append_vlq(buffer: &mut Vec<u8>, value: i32) {
+    let vlq = VLQ::encode(value);
+    let end = buffer.len() + usize::from(vlq.len);
+    buffer.extend_from_slice(vlq.padded());
+    buffer.truncate(end);
+}
+
+/// `items.partition_point(is_before)`, which is likely to be close to `hint`.
+#[inline]
+pub(crate) fn partition_point_near<T>(
+    items: &[T],
+    hint: usize,
+    is_before: impl Fn(&T) -> bool,
+) -> usize {
+    let start = hint.saturating_sub(6);
+    match items.get(start..).and_then(<[T]>::first_chunk::<18>) {
+        Some([first, near @ .., last]) if is_before(first) && !is_before(last) => {
+            start + 1 + near.partition_point(is_before)
+        }
+        _ => items.partition_point(is_before),
     }
 }
 
@@ -332,7 +377,7 @@ impl core::fmt::Display for DebugIDFormatter {
 // when we want to lookup this data, we will then resolve it to a ParsedSourceMap if it does.
 //
 // This is used for files that were pre-bundled with `bun build --target=bun --sourcemap`
-bun_opaque::opaque_ffi! { pub struct SourceProviderMap; }
+bun_opaque::opaque_handle! { pub struct SourceProviderMap; }
 
 unsafe extern "C" {
     // `SourceProviderMap` is an UnsafeCell-backed opaque ZST (Rust holds zero
@@ -350,7 +395,7 @@ impl SourceProviderMap {
     }
 
     pub(crate) fn to_source_content_ptr(&self) -> SourceContentPtr {
-        SourceContentPtr::from_provider(self)
+        SourceContentPtr::from_source_provider::<Self>(self)
     }
 }
 
@@ -512,19 +557,9 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                     }
                 }
 
-                let mut load_path_buf = bun_paths::path_buffer_pool::get();
-                // `+ 4` for ".map" plus a trailing NUL for the
-                // `&ZStr` open path; reserve `+ 5`.
-                if source_filename.len() + 5 > load_path_buf.len() {
-                    break 'try_external;
-                }
-                load_path_buf[..source_filename.len()].copy_from_slice(source_filename);
-                load_path_buf[source_filename.len()..source_filename.len() + 4]
-                    .copy_from_slice(b".map");
-                load_path_buf[source_filename.len() + 4] = 0;
-                // SAFETY: byte at `len` was just set to NUL; buffer outlives `load_path`.
-                let load_path =
-                    bun_core::ZStr::from_buf(&load_path_buf[..], source_filename.len() + 4);
+                let mut load_path = bun_paths::Path::from(source_filename);
+                load_path.extend_from_slice(b".map");
+                let load_path: &bun_core::ZStr = &load_path;
 
                 // `bun_sys::File::read_from` returns an owned `Vec<u8>`,
                 // freed on scope exit by `Vec`'s Drop.
@@ -622,7 +657,7 @@ pub mod SavedSourceMap {
 // in a module so `crate::SerializedSourceMap::Loaded` resolves as a path.
 #[allow(non_snake_case)]
 pub mod SerializedSourceMap {
-    use bun_core::StringPointer;
+    use bun_core::{StringPointer, Unaligned};
     use core::mem::size_of;
 
     /// Following the header bytes:
@@ -633,58 +668,62 @@ pub mod SerializedSourceMap {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct Header {
-        pub(crate) source_files_count: u32,
+        pub source_files_count: u32,
         pub map_bytes_length: u32,
     }
+
+    bun_core::impl_pod!(Header);
 
     /// The on-disk view (`bytes` points into the standalone-graph trailer, so
     /// it lives for the process — modelled as `'static`).
     #[derive(Clone, Copy)]
     pub struct SerializedSourceMap {
-        pub(crate) bytes: &'static [u8],
+        pub bytes: &'static [u8],
+    }
+
+    pub struct Parts {
+        pub file_names: &'static [Unaligned<StringPointer>],
+        pub compressed_files: &'static [Unaligned<StringPointer>],
+        pub mapping_blob: &'static [u8],
     }
 
     impl SerializedSourceMap {
-        #[inline]
-        fn header(self) -> Header {
-            // read_unaligned because the blob
-            // sits at an arbitrary offset inside the executable.
-            // SAFETY: callers guarantee `bytes.len() >= size_of::<Header>()`.
-            unsafe { core::ptr::read_unaligned(self.bytes.as_ptr().cast::<Header>()) }
+        /// `None` if `bytes` is too short for what the header says.
+        pub fn parts(self) -> Option<Parts> {
+            let header: Header = bun_core::read_prefix(self.bytes)?;
+            let table = header.source_files_count as usize * size_of::<StringPointer>();
+            let (file_names, rest) = self.bytes[size_of::<Header>()..].split_at_checked(table)?;
+            let (compressed_files, rest) = rest.split_at_checked(table)?;
+            Some(Parts {
+                file_names: Unaligned::slice_of(file_names),
+                compressed_files: Unaligned::slice_of(compressed_files),
+                mapping_blob: rest.get(..header.map_bytes_length as usize)?,
+            })
         }
 
-        fn compressed_source_file_at(self, index: usize) -> StringPointer {
-            let count = self.header().source_files_count as usize;
-            // SAFETY: second contiguous `StringPointer` array immediately
-            // follows the first (see `Header` layout doc); caller guarantees
-            // `index < count` so the offset stays within `bytes`.
-            unsafe {
-                core::ptr::read_unaligned(
-                    self.bytes
-                        .as_ptr()
-                        .add(size_of::<Header>() + (count + index) * size_of::<StringPointer>())
-                        .cast::<StringPointer>(),
-                )
-            }
+        pub fn get(self, ptr: StringPointer) -> Option<&'static [u8]> {
+            let rest = self.bytes.get(ptr.offset as usize..)?;
+            rest.get(..ptr.length as usize)
         }
     }
 
     /// Once loaded, this map stores additional data for keeping track of
-    /// source code. Held behind `ParsedSourceMap.underlying_provider` as a raw
-    /// pointer (see `ParsedSourceMap::standalone_module_graph_data`).
-    pub(crate) struct Loaded {
-        pub(crate) map: SerializedSourceMap,
+    /// source code. Held by `ParsedSourceMap::standalone_module_graph`.
+    pub struct Loaded {
+        pub map: SerializedSourceMap,
+        pub compressed_files: &'static [Unaligned<StringPointer>],
         /// Only decompress source code once! Once a file is decompressed,
         /// it is stored here. Decompression failure is recorded as an empty
         /// `Vec`, which `source_file_contents` treats as "no contents".
-        pub(crate) decompressed_files: Box<[std::sync::OnceLock<Vec<u8>>]>,
+        pub decompressed_files: Box<[std::sync::OnceLock<Vec<u8>>]>,
     }
 
     impl Loaded {
         pub(crate) fn source_file_contents(&self, index: usize) -> Option<&[u8]> {
             let decompressed = self.decompressed_files[index].get_or_init(|| {
-                let sp = self.map.compressed_source_file_at(index);
-                let compressed_file = sp.slice(self.map.bytes);
+                let Some(compressed_file) = self.map.get(self.compressed_files[index].get()) else {
+                    return Vec::new();
+                };
                 bun_zstd::decompress_alloc(compressed_file).unwrap_or_else(|err| {
                     bun_core::warn!("Source map decompression error: {}", err);
                     Vec::new()
@@ -706,15 +745,12 @@ impl SourceMapPieces {
         SourceMapPieces::default()
     }
 
-    pub fn finalize(
-        &mut self,
-        shifts_: &[SourceMapShifts],
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    pub fn finalize(&mut self, shifts_: &[SourceMapShifts]) -> Box<[u8]> {
         // Nothing to splice: avoid re-joining (and re-allocating) the entire
         // source-map JSON when there are no mappings or suffix to merge in.
         if self.mappings.is_empty() && self.suffix.is_empty() {
             debug_assert!(self.prefix.first() == Some(&b'{')); // invalid json
-            return Ok(core::mem::take(&mut self.prefix).into_boxed_slice());
+            return core::mem::take(&mut self.prefix).into_boxed_slice();
         }
 
         let mut shifts = shifts_;
@@ -748,15 +784,9 @@ impl SourceMapPieces {
 
             let potential_start_of_run = current;
 
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-
-            if current < mappings.len() {
-                let c = mappings[current];
-                if c != b',' && c != b';' {
-                    current = decode_vlq_assume_valid(mappings, current).start;
-                }
+            // Skip over the original position and name, if present
+            while !matches!(mappings.get(current), None | Some(b',' | b';')) {
+                current += 1;
             }
 
             if current < mappings.len() && mappings[current] == b',' {
@@ -797,9 +827,9 @@ impl SourceMapPieces {
 
         j.push_static(&mappings[start_of_run..]);
 
-        let str = j.done_with_end(&self.suffix)?;
+        let str = j.done_with_end(&self.suffix);
         debug_assert!(str[0] == b'{'); // invalid json
-        Ok(str)
+        str
     }
 }
 
@@ -868,7 +898,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     use std::sync::Arc;
 
     let json_src = bun_ast::Source::init_path_string("sourcemap.json", source);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     // `defer log.deinit()` → Drop
 
     // the allocator given to the JS parser is not respected for all parts
@@ -878,7 +908,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     bun_ast::initialize_store();
     let _store_scope = DataStoreScope::new();
     bun_core::scoped_log!(SourceMapLog, "parse (JSON, {} bytes)", source.len());
-    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &mut log) {
+    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &log) {
         Ok(p) => p,
         Err(_) => return Err(crate::Error::InvalidJSON),
     };
@@ -944,7 +974,6 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
             mappings_vlq,
             None,
             i32::MAX,
-            i32::MAX as usize,
             mapping::ParseOptions {
                 allow_names: matches!(
                     hint,
@@ -981,7 +1010,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
                             names_list.push(bun_semver::String::init_append_if_needed(
                                 &mut names_buffer,
                                 str,
-                            )?);
+                            ));
                         }
 
                         map_data.mappings.names = names_list.into_boxed_slice();
@@ -992,11 +1021,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         }
 
         let mut psm = map_data;
-        psm.external_source_names = source_paths_slice.unwrap();
-        // ParsedSourceMap is `Arc`-managed in the Rust port; the embedded
-        // `ref_count` field is layout parity only and FFI ref/deref routes
-        // through `Arc::{increment,decrement}_strong_count` (see
-        // `ParsedSourceMap::ref_`).
+        psm.external_source_names = source_paths_slice.unwrap().into_boxed_slice();
         Some(Arc::new(psm))
     } else {
         None
@@ -1058,7 +1083,7 @@ pub fn append_source_map_chunk<'a>(
     prev_end_state_: SourceMapState,
     start_state_: SourceMapState,
     source_map_: &'a [u8],
-) -> crate::Result<()> {
+) {
     let mut prev_end_state = prev_end_state_;
     let mut start_state = start_state_;
     // Handle line breaks in between this mapping and the previous one
@@ -1066,7 +1091,7 @@ pub fn append_source_map_chunk<'a>(
         j.push_owned(bun_core::strings::repeating_alloc(
             usize::try_from(start_state.generated_line).expect("int cast"),
             b';',
-        )?);
+        ));
         prev_end_state.generated_column = 0;
     }
 
@@ -1111,7 +1136,24 @@ pub fn append_source_map_chunk<'a>(
 
     // Then append everything after that without modification.
     j.push_static(source_map);
-    Ok(())
+}
+
+/// Like [`append_source_map_chunk`], for one mapping that only has a generated position.
+pub fn append_null_mapping(
+    j: &mut bun_core::string_joiner::StringJoiner<'_>,
+    prev_end_state: SourceMapState,
+    start_state: SourceMapState,
+) {
+    let mut mapping = vec![b';'; start_state.generated_line.max(0) as usize];
+    let mut column = start_state.generated_column;
+    if mapping.is_empty() {
+        column -= prev_end_state.generated_column;
+        if j.last_byte() != b';' {
+            mapping.push(b',');
+        }
+    }
+    mapping.extend_from_slice(VLQ::encode(column).slice());
+    j.push_owned(mapping.into_boxed_slice());
 }
 
 /// Always returns UTF-8.
@@ -1126,7 +1168,7 @@ fn find_source_mapping_url_u8(source: &[u8]) -> Option<bun_core::Utf8Bytes<'_>> 
 
 fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'static>> {
     let needle: &[u16] = bun_core::w!("\n//# sourceMappingURL=");
-    let found = bun_core::strings::last_index_of_t(source, needle)?;
+    let found = bun_core::strings::last_index_of_utf16(source, needle)?;
     let start = found + needle.len();
     let end = bun_core::strings::index_of_scalar(&source[start..], u16::from(b'\n'))
         .map(|p| start + p)

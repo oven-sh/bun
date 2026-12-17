@@ -1,8 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from "node:fs";
-import { join } from "path";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "path";
 
 // Minimal ustar tarball builder (pathnames must be <100 bytes). `name` accepts
 // a Buffer so tests can put raw, non-UTF-8 byte sequences into the name field.
@@ -38,6 +50,16 @@ function ustarHeader(
 function ustarEntry(name: string | Buffer, data: Buffer): Buffer {
   const pad = Buffer.alloc((512 - (data.length % 512)) % 512);
   return Buffer.concat([ustarHeader(name, data.length), data, pad]);
+}
+
+function ustarSymlink(name: string, target: string): Buffer {
+  const h = ustarHeader(name, 0, "2");
+  h.write(target, 157);
+  h.write("        ", 148);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += h[i];
+  h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+  return h;
 }
 
 // GNU tar base-256 ("binary") form of a numeric header field: the top bit of
@@ -153,6 +175,19 @@ function paxSparseEntry(name: string, realSize: number, chunks: SparseChunk[]): 
 
 describe("Bun.Archive", () => {
   describe("new Archive()", () => {
+    test("reads new.target.prototype before it looks for the realm of new.target", () => {
+      const { proxy, revoke } = Proxy.revocable(function () {}, {});
+      revoke();
+      const keys: PropertyKey[] = [];
+      const newTarget = new Proxy(proxy, {
+        get(target, key) {
+          keys.push(key);
+        },
+      });
+      expect(() => Reflect.construct(Bun.Archive, [{}], newTarget)).toThrow(TypeError);
+      expect(keys).toEqual(["prototype"]);
+    });
+
     test("creates archive from object with string values", async () => {
       const archive = new Bun.Archive({
         "hello.txt": "Hello, World!",
@@ -357,7 +392,7 @@ describe("Bun.Archive", () => {
     });
 
     test("gzip level affects compression ratio", async () => {
-      const largeContent = Buffer.alloc(50000, "Hello, World!");
+      const largeContent = await Bun.file(import.meta.path).bytes();
       const level1Archive = new Bun.Archive({ "large.txt": largeContent }, { compress: "gzip", level: 1 });
       const level12Archive = new Bun.Archive({ "large.txt": largeContent }, { compress: "gzip", level: 12 });
 
@@ -630,13 +665,9 @@ describe("Bun.Archive", () => {
       }).toThrow();
     });
 
-    test.skipIf(!isWindows)("skips tar entries whose normalized path is absolute", async () => {
+    test.skipIf(!isWindows)("a drive becomes a directory", async () => {
       using dir = tempDir("archive-extract-absolute", {});
 
-      // A tar entry whose name looks like a Windows drive-letter path. After
-      // tokenize + normalize this becomes `C:\...`, which is absolute —
-      // `openatWindows` would ignore the extraction directory and write the
-      // file to the drive root. The extractor must drop the entry.
       const uniq = `bun-archive-absolute-${crypto.randomUUID()}.txt`;
       const driveEntry = `C:/${uniq}`;
       const windowsAbsPath = `C:\\${uniq}`;
@@ -656,9 +687,7 @@ describe("Bun.Archive", () => {
         // The absolute entry must not land at its drive-letter target.
         expect(existsSync(windowsAbsPath)).toBe(false);
 
-        // The absolute entry is skipped entirely, so only `safe.txt` remains
-        // in the extraction directory.
-        expect(readdirSync(String(dir))).toEqual(["safe.txt"]);
+        expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual(["C_", join("C_", uniq), "safe.txt"]);
       } finally {
         if (existsSync(windowsAbsPath)) {
           rmSync(windowsAbsPath, { force: true });
@@ -667,7 +696,7 @@ describe("Bun.Archive", () => {
     });
 
     test("extracts entries whose mode field has bits above the permission bits", async () => {
-      // libarchive hands back whatever the header's mode field encoded, and a
+      // The tar reader hands back whatever the header's mode field encoded, and a
       // base-256 field can encode far more than the 12 mode bits. Only the
       // permission bits may reach mkdirat()/openat(); the rest are dropped.
       const high = 1n << 31n;
@@ -712,28 +741,10 @@ describe("Bun.Archive", () => {
     test.skipIf(isWindows)("creates symlink entries", async () => {
       using dir = tempDir("archive-extract-symlink", {});
 
-      const symlinkEntry = (name: string, target: string): Buffer => {
-        const h = Buffer.alloc(512);
-        h.write(name, 0, 100, "utf8");
-        h.write("0000777\0", 100);
-        h.write("0000000\0", 108);
-        h.write("0000000\0", 116);
-        h.write("00000000000\0", 124);
-        h.write("00000000000\0", 136);
-        h.write("        ", 148);
-        h.write("2", 156);
-        h.write(target, 157, 100, "utf8");
-        h.write("ustar\0", 257);
-        h.write("00", 263);
-        let sum = 0;
-        for (let i = 0; i < 512; i++) sum += h[i];
-        h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
-        return h;
-      };
       const tarball = new Uint8Array(
         Buffer.concat([
           ustarEntry("index.js", Buffer.from("module.exports = 1;")),
-          symlinkEntry("link.js", "index.js"),
+          ustarSymlink("link.js", "index.js"),
           Buffer.alloc(1024),
         ]),
       );
@@ -744,9 +755,110 @@ describe("Bun.Archive", () => {
       expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
       expect(readlinkSync(linkPath)).toBe("index.js");
     });
+
+    test.each([undefined, "**"])("counts what it makes, with the glob %p", async glob => {
+      using dir = tempDir("archive-extract-count", {});
+      const others = ["1", "3", "4", "6"].map(type => ustarHeader("type" + type, 0, type));
+      const entries = [ustarHeader("./", 0, "5"), ustarEntry("a", Buffer.of()), ...others, ustarSymlink("up", "..")];
+      expect(
+        await new Bun.Archive(Buffer.concat([...entries, Buffer.alloc(1024)])).extract(String(dir), { glob }),
+      ).toBe(1);
+      expect(readdirSync(String(dir))).toEqual(["a"]);
+    });
+
+    test.each([undefined, "**"])("a file whose name ends in a slash, with the glob %p", async glob => {
+      using dir = tempDir("archive-extract-slash", {});
+      const damaged = Buffer.from("12 mtime=-x\n");
+      const archive = new Bun.Archive(
+        Buffer.concat([
+          ustarHeader("PaxHeaders/0", damaged.length, "x"),
+          damaged,
+          Buffer.alloc(512 - damaged.length),
+          ustarEntry("a/b/", Buffer.from("x")),
+          Buffer.alloc(1024),
+        ]),
+      );
+      expect([...(await archive.files(glob)).keys()]).toEqual(["a/b/"]);
+      const error = await archive.extract(String(dir), { glob }).catch(error => error);
+      expect(error).toMatchObject({ code: "EISDIR", path: join("a", "b") });
+      expect(await archive.extract(String(dir), { glob: "!a/**" })).toBe(0);
+      expect(readdirSync(String(dir))).toEqual([]);
+    });
+
+    test("a modification time that no file system has", async () => {
+      using dir = tempDir("archive-extract-time", {});
+      const times = [2n ** 62n, -(2n ** 62n), 2n ** 63n - 1n];
+      const entries = times.map((time, i) => ustarHeader(String(i), 0, "0", { mtime: base256(time, 12) }));
+      expect(await new Bun.Archive(Buffer.concat([...entries, Buffer.alloc(1024)])).extract(String(dir))).toBe(3);
+      expect(readdirSync(String(dir)).sort()).toEqual(["0", "1", "2"]);
+    });
+
+    test.each([0, 1, "false", {}])("throws for mtime: %p", async mtime => {
+      using dir = tempDir("archive-extract-time", {});
+      expect(() => new Bun.Archive({ a: "" }).extract(String(dir), { mtime: mtime as any })).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+      );
+    });
+
+    // 4 KiB each, and as much as Deflate can make of the archive, but at least 64 MiB.
+    test("has a limit for directories", async () => {
+      using dir = tempDir("archive-extract-directories", {});
+      const headers = Array.from({ length: 16384 + 1 }, (_, i) => ustarHeader(`${i}/`, 0, "5"));
+      const extract = (count: number, padding: Buffer) => {
+        // Twice, so that the size is that of the padding.
+        const inner = Bun.gzipSync(Buffer.concat([...headers.slice(0, count), Buffer.alloc(1024)]), { level: 9 });
+        const archive = new Bun.Archive(Buffer.concat([Bun.gzipSync(inner, { level: 9 }), padding]));
+        return archive.extract(String(dir), { glob: "none" }).catch(error => error.message);
+      };
+      expect(await extract(16384, Buffer.of())).toBe(0);
+      expect(await extract(16384 + 1, Buffer.of())).toBe("The archive has too many directories");
+      expect(await extract(16384 + 1, Buffer.alloc(66_000))).toBe(0);
+    });
+
+    // `tar --acls` stores these. GNU tar and node-tar take the permissions from the header.
+    describe("ACL records", () => {
+      const withAcl = (acl: string, mode: string, typeflag = "0", name = "run.sh") => {
+        const body = ` SCHILY.acl.access=${acl}\n`;
+        let length = body.length + 1;
+        while (String(length).length + body.length !== length) length++;
+        const records = Buffer.from(`${length}${body}`);
+        return Buffer.concat([
+          ustarHeader("PaxHeaders/0", records.length, "x"),
+          records,
+          Buffer.alloc(512 - records.length),
+          ustarHeader(name, 0, typeflag, { mode: Buffer.from(mode + "\0") }),
+          Buffer.alloc(1024),
+        ]);
+      };
+
+      test.skipIf(isWindows)("do not change the permissions of a file", async () => {
+        using dir = tempDir("archive-acl-file", {});
+        await new Bun.Archive(withAcl("user::rw-,group::r--,other::r--", "0000755")).extract(String(dir));
+        expect(statSync(join(String(dir), "run.sh")).mode & 0o100).toBe(0o100);
+      });
+
+      test.skipIf(isWindows)("do not change the permissions of a directory", async () => {
+        using dir = tempDir("archive-acl-dir", {});
+        await new Bun.Archive(withAcl("user::---,group::---,other::---", "0000755", "5", "d/")).extract(String(dir));
+        expect(statSync(join(String(dir), "d")).mode & 0o700).toBe(0o700);
+      });
+    });
   });
 
   describe("corrupted archives", () => {
+    test("a damaged block between two files is skipped, and Bun.inspect counts what files() returns", async () => {
+      const archive = new Bun.Archive(
+        Buffer.concat([
+          ustarEntry("a", Buffer.from("a")),
+          Buffer.alloc(512, "junk"),
+          ustarEntry("b", Buffer.from("b")),
+          Buffer.alloc(1024),
+        ]),
+      );
+      expect([...(await archive.files()).keys()]).toEqual(["a", "b"]);
+      expect(Bun.inspect(archive)).toContain("files: 2");
+    });
+
     test("throws when extracting corrupted archive data", async () => {
       // Create garbage data that's not a valid archive
       const corruptedData = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -811,7 +923,7 @@ describe("Bun.Archive", () => {
 
     test("files() does not leak entries when readData fails mid-stream", async () => {
       // Regression test: a tarball with two valid 64KB entries followed by a third
-      // entry whose header advertises 64KB but whose data is truncated. libarchive
+      // entry whose header advertises 64KB but whose data is truncated. The reader
       // successfully reads the first two entries (allocating path + data for each),
       // then readData() fails on the third. The already-collected entries must be
       // freed on that error path; previously they were leaked on every call.
@@ -927,12 +1039,43 @@ describe("Bun.Archive", () => {
   });
 
   describe("path safety", () => {
-    test("skips tar entries whose pathname exceeds the platform path limit", async () => {
+    test("a backslash in an entry name separates, and `..` behind one stays inside", async () => {
+      using dir = tempDir("archive-backslash", {});
+      const out = join(String(dir), "a", "b", "out");
+      const archive = new Bun.Archive({ "p\\q.txt": "q", "..\\..\\up.txt": "up" });
+      expect(await archive.extract(out)).toBe(2);
+      expect(readdirSync(String(dir), { recursive: true }).map(String).sort()).toEqual(
+        ["a", "a/b", "a/b/out", "a/b/out/p", "a/b/out/p/q.txt", "a/b/out/up.txt"].map(name => join(name)),
+      );
+    });
+
+    test.skipIf(isWindows).each([
+      ["\\..\\..\\up.txt", undefined],
+      ["\\..\\..\\up.txt", { glob: "**" }],
+      ["/../../up.txt", undefined],
+      ["/../../up.txt", { glob: "**" }],
+    ])("`..` behind the leading slash of %j stays inside with %j", async (name, options) => {
+      using dir = tempDir("archive-leading-slash", {});
+      const out = join(String(dir), "a", "b", "out");
+      expect(await new Bun.Archive({ [name]: "up" }).extract(out, options)).toBe(1);
+      expect(readdirSync(String(dir), { recursive: true }).map(String).sort()).toEqual([
+        "a",
+        "a/b",
+        "a/b/out",
+        "a/b/out/up.txt",
+      ]);
+    });
+
+    test.skipIf(isWindows)("a character outside of ASCII and a colon is not a drive", async () => {
+      using dir = tempDir("archive-colon", {});
+      const archive = new Bun.Archive({ "注:説明.txt": "1", "é:/inner.txt": "2" });
+      expect(await archive.extract(String(dir), { glob: "**/*.txt" })).toBe(2);
+    });
+
+    test("rejects for a tar entry whose pathname exceeds the platform path limit", async () => {
       // GNU `@LongLink` ('L') records let a tar entry carry a pathname of
       // arbitrary length, far beyond what fits in the extractor's fixed-size
-      // path buffer (PATH_MAX). Such an entry must be skipped during
-      // extraction instead of aborting the process, and the remaining entries
-      // in the archive must still be extracted.
+      // path buffer (PATH_MAX).
       // ~40 K characters: longer than the platform path buffer everywhere,
       // including Windows where wide paths may be up to 32767 UTF-16 code units.
       const longName = Buffer.alloc(40000, "d/").toString() + "payload.txt";
@@ -974,8 +1117,7 @@ describe("Bun.Archive", () => {
           const tar = fs.readFileSync("input.tar");
           fs.mkdirSync("out", { recursive: true });
           const archive = new Bun.Archive(new Uint8Array(tar));
-          const count = await archive.extract("out");
-          console.log("count:" + count);
+          console.log("code:" + (await archive.extract("out").catch(error => error.code)));
           console.log("safe:" + fs.readFileSync("out/safe.txt", "utf8"));
         `,
       });
@@ -992,10 +1134,7 @@ describe("Bun.Archive", () => {
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      // The well-formed entry is still extracted; the overlong one is skipped
-      // and does not contribute to the returned count.
-      expect(stdout).toContain("count:1");
-      expect(stdout).toContain("safe:safe contents");
+      expect(stdout).toBe("code:ENAMETOOLONG\nsafe:safe contents\n");
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
@@ -1139,6 +1278,474 @@ describe("Bun.Archive", () => {
       expect(existsSync(join(extractPath, "safe_dir"))).toBe(true);
       // The normalized "escaped_dir" may or may not exist inside extractPath
       // (depending on whether normalization keeps it), but it must NOT be outside
+    });
+
+    // Where a path leads depends on the symlinks already on disk, whether the
+    // user made them or an earlier archive did. Windows still follows the ones
+    // a user made, and no archive makes one there.
+    describe.skipIf(isWindows)("symlinks in the destination", () => {
+      const file = (name: string) => ustarEntry(name, Buffer.from("from the archive"));
+      const directory = (name: string) => ustarHeader(name + "/", 0, "5");
+      type Case = {
+        /** `[path, target]`, made in the destination before anything is extracted. `$` is the directory it is in. */
+        links?: [string, string][];
+        /** Extracted one after the other. */
+        archives: Buffer[][];
+      };
+      /** What each `extract()` resolves to, or the message it rejects with, after its `code` and `path` if it has them. */
+      type Expected = { results: (number | string)[] };
+      const refused = (path: string) =>
+        `EXDEV ${path}: A symlink in the destination is absolute or leads outside of it`;
+      const leaving: Record<string, Case & Expected> = {
+        "a file through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[file("out/new.txt")]],
+          results: [refused("out/new.txt")],
+        },
+        "a file through an absolute symlink": {
+          links: [["out", "$/outside"]],
+          archives: [[file("out/new.txt")]],
+          results: [refused("out/new.txt")],
+        },
+        "a file and its parents through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[file("out/a/b/new.txt")]],
+          results: [refused("out/a/b/new.txt")],
+        },
+        "a file through a symlink below a directory": {
+          links: [["deep/er/out", "../../../outside"]],
+          archives: [[file("deep/er/out/new.txt")]],
+          results: [refused("deep/er/out/new.txt")],
+        },
+        "a file through a symlink that comes back": {
+          links: [["back", "../dest/real"]],
+          archives: [[directory("real"), file("back/new.txt")]],
+          results: [refused("back/new.txt")],
+        },
+        "a file through a symlink that goes down first": {
+          links: [
+            ["deep/er/unused", "unused"],
+            ["deep/out", "er/../../../outside"],
+          ],
+          archives: [[file("deep/out/new.txt")]],
+          results: [refused("deep/out/new.txt")],
+        },
+        "a file through a symlink through a symlink": {
+          links: [
+            ["a/up", ".."],
+            ["out", "a/up/../outside"],
+          ],
+          archives: [[file("out/new.txt")]],
+          results: [refused("out/new.txt")],
+        },
+        "a file over a symlink": {
+          links: [["victim.txt", "../outside/victim.txt"]],
+          archives: [[file("victim.txt")]],
+          results: [1],
+        },
+        "a file over a dangling symlink": {
+          links: [["new.txt", "../outside/new.txt"]],
+          archives: [[file("new.txt")]],
+          results: [1],
+        },
+        "a directory through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[directory("out/new")]],
+          results: [refused("out/new")],
+        },
+        "a directory and its parents through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[directory("out/a/b/new")]],
+          results: [refused("out/a/b/new")],
+        },
+        "a symlink through a symlink": {
+          links: [["out", "../outside"]],
+          archives: [[ustarSymlink("out/new", "victim.txt")]],
+          results: [0],
+        },
+        // Each target stays inside going by the path of its symlink. The second
+        // symlink is not where its path says: `a/up` is the destination, so
+        // its `..` is the directory above.
+        "a symlink through the symlink of an earlier archive": {
+          archives: [[ustarSymlink("a/up", "..")], [ustarSymlink("a/up/esc", "..")], [file("esc/new.txt")]],
+          results: [1, 0, 1],
+        },
+        // macOS follows the last name of a path that ends in a slash, which the name of a directory entry does.
+        "a directory over a dangling symlink": {
+          links: [["new", "../outside/new"]],
+          archives: [[directory("new")]],
+          results: [refused("new")],
+        },
+        "a directory over a dangling symlink below a directory": {
+          links: [["deep/new", "../../outside/new"]],
+          archives: [[directory("deep/new")]],
+          results: [refused("deep/new")],
+        },
+        "a symlink whose name ends in a slash over a dangling symlink": {
+          links: [["new", "../outside/new"]],
+          archives: [[ustarSymlink("new/", "victim.txt")]],
+          results: [1],
+        },
+        "a symlink whose name ends in a slash over the symlink of an earlier archive": {
+          archives: [[ustarSymlink("a/l", "../b")], [ustarSymlink("a/l/", "..")], [file("b/new.txt")]],
+          results: [1, 1, 1],
+        },
+        "a symlink whose name ends in a slash": {
+          archives: [[ustarSymlink("a/l/", "../..")], [file("a/l/new.txt")]],
+          results: [0, 1],
+        },
+      };
+
+      function tree(root: string, prefix = "", out: Record<string, string> = {}): Record<string, string> {
+        for (const entry of readdirSync(join(root, prefix), { withFileTypes: true })) {
+          const path = join(prefix, entry.name);
+          if (entry.isSymbolicLink()) out[path] = "-> " + readlinkSync(join(root, path));
+          else if (!entry.isDirectory()) out[path] = readFileSync(join(root, path), "utf8");
+          else tree(root, path, Object.assign(out, { [path]: "directory" }));
+        }
+        return out;
+      }
+
+      const fixture = {
+        "extract-fixture.ts": `
+          import { readFileSync } from "node:fs";
+          process.umask(0o002);
+          const { options, cases } = JSON.parse(readFileSync("cases.json", "utf8"));
+          const results = {};
+          for (const { name, dest, archives } of cases) {
+            results[name] = [];
+            for (const path of archives) {
+              results[name].push(
+                await new Bun.Archive(readFileSync(path))
+                  .extract(dest, options)
+                  .catch(e => (e.code ? e.code + " " + e.path + ": " : "") + e.message),
+              );
+            }
+          }
+          console.log(JSON.stringify(results));
+        `,
+      };
+
+      /** `dir` is a `tempDir` of `fixture`. Case number `i` is extracted to `i/dest`, next to `i/outside`. */
+      async function extractAll(
+        dir: string,
+        cases: Record<string, Case>,
+        mode: "plain" | "glob",
+        env: Record<string, string>,
+      ) {
+        const list = Object.entries(cases).map(([name, { links = [], archives }], i) => {
+          const root = join(dir, String(i));
+          mkdirSync(join(root, "dest"), { recursive: true });
+          mkdirSync(join(root, "outside"));
+          writeFileSync(join(root, "outside", "victim.txt"), "original");
+          for (const [path, target] of links) {
+            mkdirSync(dirname(join(root, "dest", path)), { recursive: true });
+            symlinkSync(target.replace("$", root), join(root, "dest", path));
+          }
+          return {
+            name,
+            root,
+            dest: join(root, "dest"),
+            archives: archives.map((entries, j) => {
+              writeFileSync(join(root, `${j}.tar`), Buffer.concat([...entries, Buffer.alloc(1024)]));
+              return join(root, `${j}.tar`);
+            }),
+          };
+        });
+        writeFileSync(
+          join(dir, "cases.json"),
+          JSON.stringify({ options: mode === "glob" ? { glob: "**" } : undefined, cases: list }),
+        );
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "extract-fixture.ts"],
+          env: { ...bunEnv, ...env },
+          cwd: dir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout.slice(0, 1), stderr, exitCode }).toEqual({ stdout: "{", stderr: "", exitCode: 0 });
+        return { list, results: JSON.parse(stdout) as Record<string, (number | string)[]> };
+      }
+
+      /** `count` symlinks, each to the next, and the last to `real`. */
+      const chain = (count: number): [string, string][] =>
+        Array.from({ length: count }, (_, i) => [`link${i}`, i + 1 < count ? `link${i + 1}` : "real"]);
+
+      describe.each([
+        ["by default", {}],
+        ["when the kernel is not asked", { BUN_FEATURE_FLAG_DISABLE_RESOLVE_BENEATH: "1" }],
+      ] as const)("%s", (_, env) => {
+        test.concurrent.each(["plain", "glob"] as const)("nothing is written outside of it (%s)", async mode => {
+          using dir = tempDir("archive-symlinks", fixture);
+          const { list, results } = await extractAll(String(dir), leaving, mode, env);
+          const untouched = { "victim.txt": "original" };
+          expect(
+            Object.fromEntries(
+              list.map(({ name, root, archives }) => [
+                name,
+                {
+                  results: results[name],
+                  outside: tree(join(root, "outside")),
+                  siblings: readdirSync(root).length - archives.length,
+                },
+              ]),
+            ),
+          ).toEqual(
+            Object.fromEntries(
+              Object.entries(leaving).map(([name, expected]) => [
+                name,
+                { results: expected.results, outside: untouched, siblings: 2 },
+              ]),
+            ),
+          );
+        });
+
+        test.concurrent.each(["plain", "glob"] as const)("one that stays inside (%s)", async mode => {
+          using dir = tempDir("archive-symlinks", fixture);
+          const loop = (path: string) => `ELOOP ${path}: ELOOP: too many symbolic links encountered, open`;
+          /** Without a `message`, it is followed. */
+          const cases: Record<string, Case & { message?: string }> = {
+            "file": {
+              links: [["alias", "real"]],
+              archives: [[directory("real"), file("alias/new.txt")]],
+            },
+            "up": {
+              links: [["a/up", ".."]],
+              archives: [[directory("real"), file("a/up/real/new.txt")]],
+            },
+            "down and up": {
+              links: [["a/b/alias", "../b/./../../real//"]],
+              archives: [[directory("real"), file("a/b/alias/new.txt")]],
+            },
+            // macOS follows 32 for one path and Linux 40.
+            "30 of them": {
+              links: chain(30),
+              archives: [[directory("real"), file("link0/new.txt")]],
+            },
+            "41 of them": {
+              message: loop("link0/new.txt"),
+              links: chain(41),
+              archives: [[directory("real"), file("link0/new.txt")]],
+            },
+            "to itself": {
+              message: loop("alias/new.txt"),
+              links: [["alias", "alias"]],
+              archives: [[directory("real"), file("alias/new.txt")]],
+            },
+            // The kernels refuse every absolute one.
+            "absolute": {
+              message: refused("alias/new.txt"),
+              links: [["alias", "$/dest/real"]],
+              archives: [[directory("real"), file("alias/new.txt")]],
+            },
+          };
+          const { list, results } = await extractAll(String(dir), cases, mode, env);
+          const before = (root: string, links: [string, string][]) =>
+            Object.fromEntries(
+              links.flatMap(([path, target]) => {
+                const names = path.split("/");
+                const parents = names.slice(1).map((_, i) => [join(...names.slice(0, i + 1)), "directory"]);
+                return [...parents, [join(...names), "-> " + target.replace("$", root)]];
+              }),
+            );
+          expect(
+            Object.fromEntries(list.map(({ name, dest }) => [name, { results: results[name], tree: tree(dest) }])),
+          ).toEqual(
+            Object.fromEntries(
+              list.map(({ name, root }) => [
+                name,
+                {
+                  results: [cases[name].message ?? 2],
+                  tree: {
+                    ...before(root, cases[name].links!),
+                    "real": "directory",
+                    ...(!cases[name].message && { [join("real", "new.txt")]: "from the archive" }),
+                  },
+                },
+              ]),
+            ),
+          );
+        });
+
+        // Below a symlink, a symlink entry is not where its path says. Its target is judged from where it is.
+        test.concurrent.each(["plain", "glob"] as const)(
+          "a symlink entry below one that stays inside (%s)",
+          async mode => {
+            using dir = tempDir("archive-symlinks", fixture);
+            /** What is in the destination afterwards, besides `links`. */
+            const cases: Record<string, Case & { result: number; tree: Record<string, string> }> = {
+              "to a name beside it": {
+                links: [["alias", "real"]],
+                archives: [[directory("real"), ustarSymlink("alias/link", "new.txt")]],
+                result: 2,
+                tree: { "real": "directory", "real/link": "-> new.txt" },
+              },
+              "in directories that are not there yet": {
+                links: [["alias", "real"]],
+                archives: [[directory("real"), ustarSymlink("alias/a/b/link", "new.txt")]],
+                result: 2,
+                tree: {
+                  "real": "directory",
+                  "real/a": "directory",
+                  "real/a/b": "directory",
+                  "real/a/b/link": "-> new.txt",
+                },
+              },
+              "to the directory above, which is inside": {
+                links: [["alias", "real/deep"]],
+                archives: [[directory("real"), directory("real/deep"), ustarSymlink("alias/link", "../new.txt")]],
+                result: 3,
+                tree: { "real": "directory", "real/deep": "directory", "real/deep/link": "-> ../new.txt" },
+              },
+              "to the directory above, which is outside": {
+                links: [["a/up", ".."]],
+                archives: [[ustarSymlink("a/up/link", "..")]],
+                result: 0,
+                tree: { "a": "directory" },
+              },
+            };
+            const { list, results } = await extractAll(String(dir), cases, mode, env);
+            expect(
+              Object.fromEntries(list.map(({ name, dest }) => [name, { results: results[name], tree: tree(dest) }])),
+            ).toEqual(
+              Object.fromEntries(
+                list.map(({ name }) => [
+                  name,
+                  {
+                    results: [cases[name].result],
+                    tree: {
+                      ...cases[name].tree,
+                      ...Object.fromEntries(cases[name].links!.map(([path, target]) => [path, "-> " + target])),
+                    },
+                  },
+                ]),
+              ),
+            );
+          },
+        );
+
+        test.concurrent.each(["plain", "glob"] as const)("one that goes back and forth 400 times (%s)", async mode => {
+          using dir = tempDir("archive-symlinks", fixture);
+          const deep = Buffer.alloc(80, "d/").toString();
+          const backAndForth = Buffer.alloc(200 * 5, "x/../").toString();
+          const { list, results } = await extractAll(
+            String(dir),
+            {
+              "long": {
+                links: [
+                  [deep + "first", backAndForth + "second"],
+                  [deep + "second", backAndForth + "real"],
+                ],
+                archives: [[directory(deep + "x"), directory(deep + "real"), file(deep + "first/new")]],
+              },
+            },
+            mode,
+            env,
+          );
+          expect({ results, written: existsSync(join(list[0].dest, deep, "real", "new")) }).toEqual({
+            results: { long: [3] },
+            written: true,
+          });
+        });
+
+        test.concurrent.each(["plain", "glob"] as const)("only so many names are looked up (%s)", async mode => {
+          using dir = tempDir("archive-symlinks", fixture);
+          const deep = Buffer.alloc(200, "d/").toString();
+          const targets = {
+            "stays": Buffer.alloc(900, "./").toString(),
+            "goes around": Buffer.alloc(180 * 5, "../d/").toString(),
+          };
+          const cases = Object.entries(targets).map(([name, way]): [string, Case] => [
+            name,
+            {
+              links: [
+                ["start", deep + "link0"],
+                [deep + "real/unused", "unused"],
+                ...chain(8).map(([from, to]): [string, string] => [deep + from, way + to]),
+              ],
+              archives: [[ustarSymlink("start/new", "x")]],
+            },
+          ]);
+          const { results } = await extractAll(String(dir), Object.fromEntries(cases), mode, env);
+          expect(results).toEqual({ "stays": [1], "goes around": [0] });
+        });
+
+        test.concurrent.each(["plain", "glob"] as const)(
+          "a symlink whose name ends in a slash is made without it (%s)",
+          async mode => {
+            using dir = tempDir("archive-symlinks", fixture);
+            const { list, results } = await extractAll(
+              String(dir),
+              { "slash": { archives: [[ustarSymlink("a/l/", "b")]] } },
+              mode,
+              env,
+            );
+            expect({ results, dest: tree(list[0].dest) }).toEqual({
+              results: { slash: [1] },
+              dest: { "a": "directory", [join("a", "l")]: "-> b" },
+            });
+          },
+        );
+
+        test.concurrent.each(["plain", "glob"] as const)(
+          "directories that no entry names get what the umask leaves (%s)",
+          async mode => {
+            using dir = tempDir("archive-symlinks", fixture);
+            const { list } = await extractAll(
+              String(dir),
+              { "implied": { archives: [[file("a/b/new.txt"), ustarSymlink("c/d/link", "new.txt")]] } },
+              mode,
+              env,
+            );
+            const paths = ["a", "a/b", "c", "c/d"];
+            expect(paths.map(path => (statSync(join(list[0].dest, path)).mode & 0o7777).toString(8))).toEqual(
+              paths.map(() => "775"),
+            );
+          },
+        );
+
+        // Only its search permission is needed to create something in a directory. Root needs no permission, so it shows nothing there.
+        (isRoot ? test.skip : test.concurrent).each(["plain", "glob"] as const)(
+          "in a directory that cannot be listed (%s)",
+          async mode => {
+            using dir = tempDir("archive-symlinks", fixture);
+            const unlisted = join(String(dir), "0", "dest", "d");
+            using _ = { [Symbol.dispose]: () => existsSync(unlisted) && chmodSync(unlisted, 0o700) };
+            mkdirSync(unlisted, { recursive: true });
+            chmodSync(unlisted, 0o300);
+            const { list, results } = await extractAll(
+              String(dir),
+              {
+                "unlisted": {
+                  archives: [
+                    [
+                      ustarHeader("d/", 0, "5", { mode: Buffer.from("0000300\0") }),
+                      directory("d/e"),
+                      file("d/e/new.txt"),
+                      ustarSymlink("d/link", "e"),
+                    ],
+                  ],
+                },
+              },
+              mode,
+              env,
+            );
+            const permissions = statSync(unlisted).mode & 0o777;
+            chmodSync(unlisted, 0o700);
+            expect({ permissions, results, tree: tree(list[0].dest) }).toEqual({
+              permissions: 0o300,
+              results: { unlisted: [4] },
+              tree: {
+                "d": "directory",
+                [join("d", "e")]: "directory",
+                [join("d", "e", "new.txt")]: "from the archive",
+                [join("d", "link")]: "-> e",
+              },
+            });
+          },
+        );
+      });
     });
   });
 
@@ -1547,7 +2154,7 @@ describe("Bun.Archive", () => {
     });
 
     test.skipIf(isWindows)("files() keys an entry whose name is not even valid UTF-8", async () => {
-      // "foo\xff\xfe.txt": 0xFF and 0xFE are never valid UTF-8, so libarchive
+      // "foo\xff\xfe.txt": 0xFF and 0xFE are never valid UTF-8, so the reader
       // hands the raw header bytes back verbatim. They must not collapse onto
       // an empty Map key.
       const invalidUtf8Name = Buffer.from([0x66, 0x6f, 0x6f, 0xff, 0xfe, 0x2e, 0x74, 0x78, 0x74]);
@@ -1584,6 +2191,63 @@ describe("Bun.Archive", () => {
       expect(dataFile).toBeInstanceOf(File);
       expect(dataFile!.name).toBe("data.json");
       expect(await dataFile!.text()).toBe(JSON.stringify({ foo: "bar" }));
+    });
+
+    describe.each([
+      ["a tar", (tar: Buffer) => tar],
+      ["a tar.gz", (tar: Buffer) => Buffer.from(Bun.gzipSync(tar))],
+    ])("the files of %s", (_, wrap) => {
+      const a = Buffer.alloc(3000, "a");
+      const b = randomBytes(70_000);
+      const archive = () =>
+        new Bun.Archive(
+          wrap(Buffer.concat([ustarEntry("a", a), ustarEntry("empty", Buffer.alloc(0)), ustarEntry("b", b), end])),
+        );
+      const end = Buffer.alloc(1024);
+
+      test("can be read in every way a File can", async () => {
+        const files = await archive().files();
+        expect([...files].map(([name, file]) => [name, file.name, file.size])).toEqual([
+          ["a", "a", a.length],
+          ["empty", "empty", 0],
+          ["b", "b", b.length],
+        ]);
+        expect(await files.get("a")!.text()).toBe(a.toString());
+        expect(await files.get("empty")!.text()).toBe("");
+        expect(Buffer.from(await files.get("b")!.arrayBuffer())).toEqual(b);
+        expect(Buffer.from(await files.get("b")!.bytes())).toEqual(b);
+        expect(Buffer.from(await new Response(files.get("b")!.stream()).arrayBuffer())).toEqual(b);
+        expect(Buffer.from(await files.get("b")!.slice(10, 5000).arrayBuffer())).toEqual(b.subarray(10, 5000));
+        expect(Buffer.from(await new Blob([files.get("a")!, files.get("b")!]).arrayBuffer())).toEqual(
+          Buffer.concat([a, b]),
+        );
+      });
+
+      test("print like any other File", async () => {
+        const [whole, one] = [await archive().files(), await archive().files("a")];
+        const shown = (file: Blob) => Bun.inspect(file).replace(/\s+/g, " ");
+        expect(shown(whole.get("a")!)).toBe('File (3.0 KB) { name: "a" }');
+        expect(shown(one.get("a")!)).toBe(shown(whole.get("a")!));
+        expect(shown(whole.get("a")!.slice(1, 3))).toContain("offset: 1 ");
+      });
+
+      test("outlive the archive", async () => {
+        const files = await archive().files();
+        Bun.gc(true);
+        expect(Buffer.from(await files.get("b")!.arrayBuffer())).toEqual(b);
+      });
+
+      test("are the same whether one or all are asked for", async () => {
+        const [[name, file], ...rest] = await archive().files("a");
+        expect(rest).toEqual([]);
+        expect([name, await file.text()]).toEqual(["a", a.toString()]);
+      });
+
+      test("can be written to disk", async () => {
+        using dir = tempDir("archive-files-write", {});
+        await Bun.write(join(String(dir), "b"), (await archive().files()).get("b")!);
+        expect(readFileSync(join(String(dir), "b"))).toEqual(b);
+      });
     });
 
     test("returns empty Map for empty archive", async () => {
@@ -2067,6 +2731,79 @@ describe("Bun.Archive", () => {
       expect(JSON.parse(stdout)).toEqual({ settled: "rejected", allocated: 0 });
       expect(exitCode).toBe(0);
     });
+
+    // Holes are the only bytes of a member that the archive does not hold, so
+    // a member of any size takes a few hundred bytes of archive. In memory
+    // they are zeros that have to be written. On disk they are nothing.
+    // 1,024 times the size of the archive, but not less than 64 MiB or more than 1 GiB.
+    describe("more holes than files() reads", () => {
+      const limit = 64 * 2 ** 20;
+      const data = Buffer.alloc(512, 0x41);
+      const member = (build: typeof paxSparseEntry, name: string, holes: number) =>
+        build(name, data.length + holes, [{ offset: 0, data }]);
+      const tooLarge = (limit: number) =>
+        `The holes of sparse files add up to more than ${limit} bytes, the most that is read into memory from an archive of this size`;
+      const message = tooLarge(limit);
+
+      test.each([
+        ["gnu", oldGnuSparseEntry],
+        ["pax", paxSparseEntry],
+      ] as const)("files() rejects them in one member (%s)", async (_, build) => {
+        const bytes = Buffer.concat([member(build, "big.bin", limit + 1), Buffer.alloc(1024)]);
+        expect(await new Bun.Archive(bytes).files().catch(e => e.message)).toBe(message);
+      });
+
+      test("files() rejects them in all members together", async () => {
+        const first = 2 ** 20;
+        const bytes = Buffer.concat([
+          member(paxSparseEntry, "small.bin", first),
+          member(paxSparseEntry, "big.bin", limit - first + 1),
+          Buffer.alloc(1024),
+        ]);
+        expect(await new Bun.Archive(bytes).files().catch(e => e.message)).toBe(message);
+        // A member that is not read does not count.
+        const files = await new Bun.Archive(bytes).files("small.bin");
+        expect([...files].map(([name, file]) => [name, file.size])).toEqual([["small.bin", data.length + first]]);
+      });
+
+      test("how many of them files() reads depends on the size of the archive", async () => {
+        const sizes = async (padding: number, holes: (length: number) => number) => {
+          const archive = (holes: number) =>
+            Buffer.concat([
+              ustarEntry("padding.bin", Buffer.alloc(padding)),
+              member(paxSparseEntry, "big.bin", holes),
+              Buffer.alloc(1024),
+            ]);
+          const files = await new Bun.Archive(archive(holes(archive(limit).length))).files("big.bin");
+          return [...files].map(([, file]) => file.size - data.length);
+        };
+        const length = 68 * 1024;
+        expect({
+          "8 MiB, 4 KiB of archive": await sizes(0, () => 8 * 2 ** 20),
+          "1,024 times an archive of 68 KiB": await sizes(64 * 1024, length => length * 1024),
+          "and 1 byte": await sizes(64 * 1024, length => length * 1024 + 1).catch(e => e.message),
+          "1 GiB and 1 byte, 2 MiB of archive": await sizes(2 * 2 ** 20, () => 2 ** 30 + 1).catch(e => e.message),
+        }).toEqual({
+          "8 MiB, 4 KiB of archive": [8 * 2 ** 20],
+          "1,024 times an archive of 68 KiB": [length * 1024],
+          "and 1 byte": tooLarge(length * 1024),
+          "1 GiB and 1 byte, 2 MiB of archive": tooLarge(2 ** 30),
+        });
+      });
+
+      test.each([
+        ["without a glob", undefined],
+        ["with a glob", { glob: "**" }],
+      ] as const)("extract() writes them (%s)", async (_, options) => {
+        using dir = tempDir("sparse-many-holes", {});
+        const holes = 2 ** 30 + 1;
+        const bytes = Buffer.concat([member(paxSparseEntry, "big.bin", holes), Buffer.alloc(1024)]);
+        expect(await new Bun.Archive(bytes).extract(String(dir), options)).toBe(1);
+        const stat = statSync(join(String(dir), "big.bin"));
+        expect(stat.size).toBe(data.length + holes);
+        if (isLinux || isWindows) expect(stat.blocks * 512).toBeLessThan(1024 * 1024);
+      });
+    });
   });
 
   // A full disk, a quota or a file size limit refuses a write in the middle of
@@ -2081,7 +2818,7 @@ describe("Bun.Archive", () => {
       "big.tar.gz": Buffer.from(Bun.gzipSync(Buffer.concat([ustarEntry("big.bin", data), Buffer.alloc(1024)]))),
       "extract.mjs": `
         const archive = new Bun.Archive(await Bun.file("big.tar.gz").bytes());
-        console.log(await archive.extract("out").then(() => "resolved", e => "rejected " + e.message));
+        console.log(await archive.extract("out").then(() => "resolved", e => "rejected " + e.code + " " + e.path));
       `,
     });
 
@@ -2096,12 +2833,8 @@ describe("Bun.Archive", () => {
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout.trim()).toBe("rejected ReadError");
-
-    // What stays of the file is its start, byte for byte.
-    const left = join(String(dir), "out", "big.bin");
-    const written = existsSync(left) ? readFileSync(left) : Buffer.alloc(0);
-    expect(written.equals(data.subarray(0, written.length))).toBe(true);
+    expect(stdout.trim()).toBe("rejected EFBIG big.bin");
+    expect(readdirSync(join(String(dir), "out"))).toEqual([]);
     expect(exitCode).toBe(0);
   });
 
@@ -2226,6 +2959,30 @@ describe("Bun.Archive", () => {
       expect(await Bun.file(join(String(dir), "src/index.ts")).exists()).toBe(true);
       expect(await Bun.file(join(String(dir), "node_modules/pkg/index.js")).exists()).toBe(false);
       expect(await Bun.file(join(String(dir), "src/utils.test.ts")).exists()).toBe(false);
+    });
+
+    test.each([
+      ["lib/**", ["./lib/a", "/lib/b", "x/../lib/c", "lib/../d"], ["lib/a", "lib/b", "lib/c"]],
+      ["./lib/*", ["./lib/a", "/lib/b", "x/../lib/c"], ["lib/a", "lib/b", "lib/c"]],
+      ["/lib/*", ["/lib/b"], []],
+      ["!lib/**", ["lib/../d"], ["d"]],
+      ["!././lib/*", ["lib/../d"], ["d"]],
+      ["!x/**", ["./lib/a", "/lib/b", "x/../lib/c", "lib/../d"], ["d", "lib/a", "lib/b", "lib/c"]],
+      ["!*/*/*", ["./lib/a", "/lib/b", "x/../lib/c", "lib/../d"], ["d", "lib/a", "lib/b", "lib/c"]],
+      [
+        ["lib/**", "!**/.*", "!**/.*/**"],
+        ["./lib/a", "/lib/b", "x/../lib/c"],
+        ["lib/a", "lib/b", "lib/c"],
+      ],
+      ["d", ["lib/../d"], ["d"]],
+      ["./", [], []],
+    ])("files() returns all that extract() writes with %p", async (glob, keys, written) => {
+      const names = ["./lib/a", "/lib/b", "x/../lib/c", "lib/../d"];
+      const archive = new Bun.Archive(buildTarball(names.map(name => ({ name, data: "" }))));
+      using dir = tempDir("archive-glob-both", {});
+      expect([...(await archive.files(glob)).keys()]).toEqual(keys);
+      expect(await archive.extract(String(dir), { glob })).toBe(written.length);
+      expect([...new Bun.Glob("**").scanSync(String(dir))].sort()).toEqual(written.map(it => join(it)));
     });
 
     test("extracts all files when no patterns are provided", async () => {
@@ -2383,6 +3140,173 @@ describe("Bun.Archive", () => {
       const readArchive = new Bun.Archive(await bunFile.bytes());
       const files = await readArchive.files();
       expect(await files.get("test.txt")!.text()).toBe("test content");
+    });
+  });
+
+  describe.concurrent("a slice of a Blob", () => {
+    const tar = (name: string) => Buffer.concat([ustarEntry(name, Buffer.from(name)), Buffer.alloc(1024)]);
+    const [before, inside, after] = ["before", "inside", "after"].map(tar);
+    const slice = () => new Blob([before, inside, after]).slice(before.length, before.length + inside.length);
+    const names = (bytes: Uint8Array) =>
+      Buffer.from(bytes)
+        .toString("latin1")
+        .match(/before|inside|after/g);
+
+    test.each([
+      ["blob.slice()", async () => slice()],
+      ["a slice of a slice", async () => new Blob([before, inside, after]).slice(1, -1).slice(2047, -2047)],
+      ["new Blob([slice])", async () => new Blob([slice()])],
+      ["new File([slice])", async () => new File([slice()], "a.tar")],
+      ["new Response(slice).blob()", () => new Response(slice()).blob()],
+    ])("%s is all that the archive holds", async (_, make) => {
+      using dir = tempDir("archive-slice", {});
+      const at = (name: string) => join(String(dir), name);
+      const blob = await make();
+      const archive = new Bun.Archive(blob);
+      const gzipped = new Bun.Archive(blob, { compress: "gzip" });
+      await Promise.all([
+        Bun.Archive.write(at("blob"), blob),
+        Bun.Archive.write(at("blob.gz"), blob, { compress: "gzip" }),
+        Bun.Archive.write(at("archive"), archive),
+        Bun.Archive.write(at("archive.gz"), gzipped),
+        Bun.write(at("bun-write"), archive),
+      ]);
+      const written = {
+        "bytes()": await archive.bytes(),
+        "blob()": await (await archive.blob()).bytes(),
+        "bytes(), gzip": Bun.gunzipSync(await gzipped.bytes()),
+        "blob(), gzip": Bun.gunzipSync(await (await gzipped.blob()).bytes()),
+        "write(blob)": readFileSync(at("blob")),
+        "write(blob), gzip": Bun.gunzipSync(readFileSync(at("blob.gz"))),
+        "write(archive)": readFileSync(at("archive")),
+        "write(archive), gzip": Bun.gunzipSync(readFileSync(at("archive.gz"))),
+        "Bun.write()": readFileSync(at("bun-write")),
+      };
+      expect(Object.entries(written).map(([how, bytes]) => [how, inside.equals(bytes) || names(bytes)])).toEqual(
+        Object.keys(written).map(how => [how, true]),
+      );
+      expect({
+        files: [...(await archive.files()).keys()],
+        extract: [await archive.extract(at("all")), readdirSync(at("all"))],
+        glob: [await archive.extract(at("glob"), { glob: "**" }), readdirSync(at("glob"))],
+        inspect: Bun.inspect(archive),
+      }).toEqual({
+        files: ["inside"],
+        extract: [1, ["inside"]],
+        glob: [1, ["inside"]],
+        inspect: Bun.inspect(new Bun.Archive(inside)),
+      });
+    });
+
+    test.each([
+      ["an empty slice", new Blob([inside]).slice(5, 5)],
+      ["no bytes", new Uint8Array(0)],
+    ])("an archive of %s is empty, and so is one of its blob()", async (_, data) => {
+      using dir = tempDir("archive-empty", {});
+      const archive = new Bun.Archive(data);
+      const blob = await archive.blob();
+      await Bun.Archive.write(join(String(dir), "written"), blob);
+      expect({
+        bytes: (await archive.bytes()).length,
+        blob: blob.size,
+        again: (await new Bun.Archive(blob).bytes()).length,
+        written: readFileSync(join(String(dir), "written")).length,
+      }).toEqual({ bytes: 0, blob: 0, again: 0, written: 0 });
+    });
+
+    test("of a file stays one in blob()", async () => {
+      using dir = tempDir("archive-file-slice", { all: Buffer.concat([before, inside, after]) });
+      const file = Bun.file(join(String(dir), "all")).slice(before.length, before.length + inside.length);
+      expect(names(await (await new Bun.Archive(file).blob()).bytes())).toEqual(names(inside));
+    });
+
+    test("is all that goes to S3", async () => {
+      const uploads: Uint8Array[] = [];
+      await using bucket = Bun.serve({
+        port: 0,
+        async fetch(request) {
+          uploads.push(await request.bytes());
+          return new Response("", { headers: { etag: '"e"' } });
+        },
+      });
+      const s3 = new Bun.S3Client({ accessKeyId: "t", secretAccessKey: "t", endpoint: bucket.url.href, bucket: "b" });
+      const counts = [
+        await Bun.write(s3.file("k"), new Bun.Archive(slice())),
+        await Bun.write(s3.file("k"), slice()),
+        await Bun.write(s3.file("k"), new Response(slice())),
+        await s3.write("k", slice()),
+      ];
+      expect({ counts, uploads: uploads.map(bytes => inside.equals(bytes) || names(bytes)) }).toEqual({
+        counts: Array(4).fill(inside.length),
+        uploads: Array(4).fill(true),
+      });
+    });
+  });
+
+  // 1,032 times the size of the archive, which is as far as one layer goes, but not less than 64 MiB.
+  describe.concurrent("gzip inside gzip", () => {
+    const MiB = 2 ** 20;
+    const floor = 64 * MiB;
+    const gzip = (bytes: Uint8Array) => Buffer.from(Bun.gzipSync(bytes));
+    const tooLarge = (limit: number) =>
+      `The gzip layers inside the first one decompress to more than ${limit} bytes, the most that is read from an archive of this size`;
+    // A file, then zeros up to `length`. One member to a MiB, as compressing them all takes long.
+    const zeros = gzip(Buffer.alloc(MiB));
+    function gzippedTar(length: number) {
+      const file = ustarEntry("file", Buffer.from("x"));
+      const rest = length - file.length;
+      return Buffer.concat([gzip(file), ...Array(Math.floor(rest / MiB)).fill(zeros), gzip(Buffer.alloc(rest % MiB))]);
+    }
+    const files = (bytes: Uint8Array) =>
+      new Bun.Archive(bytes).files().then(
+        files => [...files.keys()],
+        e => e.message,
+      );
+
+    test("is read up to 64 MiB", async () => {
+      expect(await Promise.all([floor, floor + 1].map(length => files(gzip(gzippedTar(length)))))).toEqual([
+        ["file"],
+        tooLarge(floor),
+      ]);
+    });
+
+    test("is read further in a longer archive", async () => {
+      const size = 129 * 512;
+      // What follows the outer layer is not read, but it is part of the archive.
+      const padded = (bytes: Buffer) => Buffer.concat([bytes, Buffer.alloc(size - bytes.length, "-")]);
+      const lengths = [size * 1032, size * 1032 + 1];
+      expect(await Promise.all(lengths.map(length => files(padded(gzip(gzippedTar(length))))))).toEqual([
+        ["file"],
+        tooLarge(size * 1032),
+      ]);
+    });
+
+    // The longest extra field there is.
+    function withExtraField(member: Buffer) {
+      const header = Buffer.from(member.subarray(0, 10)).fill(4, 3, 4);
+      return Buffer.concat([header, Buffer.from([0xff, 0xff]), Buffer.alloc(0xffff), member.subarray(10)]);
+    }
+
+    test.each([
+      ["behind the tar", ustarEntry("file", Buffer.from("x")), Infinity],
+      ["inside the header of the next layer", withExtraField(gzippedTar(2048)), 0x10000],
+    ])("counts the layers in the middle (%s)", async (_, contents, at) => {
+      const emptyMembers = Array(floor / 0x10000).fill(gzip(withExtraField(gzip(Buffer.alloc(0)))));
+      const [before, after] = [contents.subarray(0, at), contents.subarray(at)].map(part => gzip(gzip(part)));
+      expect(await files(gzip(Buffer.concat([before, ...emptyMembers, after])))).toBe(tooLarge(floor));
+    });
+
+    test.each([
+      ["without a glob", undefined],
+      ["with a glob", { glob: "**" }],
+    ] as const)("extract() stops there too (%s)", async (_, options) => {
+      using dir = tempDir("archive-inner-layers", {});
+      const archive = new Bun.Archive(gzip(gzippedTar(floor + 512)));
+      expect(await archive.extract(String(dir), options).catch(e => e.message)).toBe("ReadError");
+    });
+
+    test("one layer has no such limit", async () => {
+      expect(await files(gzippedTar(floor + 512))).toEqual(["file"]);
     });
   });
 

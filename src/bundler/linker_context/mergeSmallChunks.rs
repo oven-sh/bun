@@ -2,6 +2,7 @@ use crate::mal_prelude::*;
 use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecordFlags};
 use bun_collections::{ArrayHashMap, AutoBitSet, MapEntry};
+use bun_sort::{NumberKey, SortByNumber};
 
 use crate::linker_context_mod::debug;
 use crate::options::{Loader, Target};
@@ -29,7 +30,7 @@ pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
         })
 }
 
-impl LinkerContext<'_> {
+impl LinkerContext<'_, '_> {
     /// None of the file's live parts run anything at the top level:
     /// declarations only, `"sideEffects": false`, or a lazily initialized
     /// `__esm` / `__commonJS` wrapper. An entry point never qualifies (its
@@ -228,12 +229,12 @@ impl Group {
     }
 }
 
-fn merge_sorted<T: Ord + Copy>(into: &mut Vec<T>, from: &[T]) {
+fn merge_sorted<T: NumberKey + PartialEq>(into: &mut Vec<T>, from: &[T]) {
     if from.is_empty() {
         return;
     }
     into.extend_from_slice(from);
-    into.sort_unstable();
+    into.sort_numbers();
     into.dedup();
 }
 
@@ -764,7 +765,7 @@ pub(crate) fn merge_small_chunks(
     {
         return Ok(());
     }
-    let css_asts = this.graph.ast.items_css();
+    let css_asts = &this.parse_graph().css_asts;
     let ast_targets = this.graph.ast.items_target();
     let import_records = this.graph.ast.items_import_records();
     let parts = this.graph.ast.items_parts();
@@ -1043,7 +1044,7 @@ pub(crate) fn merge_small_chunks(
                 },
             );
         }
-        inits.sort_unstable();
+        inits.sort_numbers();
         inits.dedup();
         let entry = groups.entry(temp.alloc_slice_copy(bits.bytes(entry_points_len)));
         let group_index = match &entry {
@@ -1061,8 +1062,8 @@ pub(crate) fn merge_small_chunks(
                         e.insert((class, vec![group_index]));
                     }
                 }
-                let pinned = bits.count() == 1
-                    && pin_entry_chunk(bits.find_first_set().expect("one bit set"));
+                let pinned =
+                    bits.count() == 1 && bits.find_first_set().is_some_and(pin_entry_chunk);
                 entry.insert(Group::new(target, bits, pinned, source_index)?)
             }
         };
@@ -1086,10 +1087,12 @@ pub(crate) fn merge_small_chunks(
     for class_index in 0..classes.count() {
         let key = classes.keys()[class_index];
         let class = &classes.values()[class_index].0;
-        if class.count() != 1 || groups.contains(&key) {
+        let (1, Some(entry_id)) = (class.count(), class.find_first_set()) else {
+            continue;
+        };
+        if groups.contains(&key) {
             continue;
         }
-        let entry_id = class.find_first_set().expect("one bit set");
         let source_index = entry_source_indices[entry_id];
         if !is_live_js(source_index) {
             continue;
@@ -1102,7 +1105,7 @@ pub(crate) fn merge_small_chunks(
         )?;
         group.pure = false;
         classes.values_mut()[class_index].1.push(groups.count());
-        groups.put(key, group)?;
+        groups.put(key, group);
     }
 
     for (group, loads) in entries_loaded_mid_evaluation(
@@ -1155,7 +1158,7 @@ pub(crate) fn merge_small_chunks(
         }
     }
     for (group_index, group) in groups.values_mut().iter_mut().enumerate() {
-        group.deps.sort_unstable();
+        group.deps.sort_numbers();
         group.deps.dedup();
         group.deps.retain(|&d| d != usize::MAX && d != group_index);
     }
@@ -1291,7 +1294,7 @@ pub(crate) fn merge_small_chunks(
         }
     }
     for group in groups.iter_mut() {
-        group.importers.sort_unstable();
+        group.importers.sort_numbers();
         group.importers.dedup();
     }
     let mut load_size: Vec<u64> = vec![0; entry_points_len];
@@ -1351,7 +1354,7 @@ pub(crate) fn merge_small_chunks(
                 ));
             }
         }
-        by_preference.sort_unstable();
+        by_preference.sort_by_number(|it| (it.0, it.1, it.2 as u32));
         for &(_, _, group_index) in &by_preference {
             for_each_bit(groups[group_index].loaded.words(), |entry_id| {
                 groups_by_entry[entry_id].push(group_index)

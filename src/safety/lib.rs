@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 
 // `ThreadLock` and `thread_id` live in `bun_core` (tier-0) so `bun_ptr` /

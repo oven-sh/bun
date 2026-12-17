@@ -3,6 +3,23 @@ import { expect } from "bun:test";
 import { isWindows } from "harness";
 import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
+devTest("a bytes import has only a default export", {
+  framework: minimalFramework,
+  files: {
+    "a.bin": "abc",
+    "table.cjs": `module.exports = new Uint8Array(1); module.exports.named = "named";`,
+    "routes/index.ts": `
+      import * as ns from '../a.bin' with { type: "bytes" };
+      import { named } from '../table.cjs';
+      export default function(req, meta) {
+        return new Response(Object.keys(ns) + " " + ns.default[0] + " " + named);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("default 97 named");
+  },
+});
 const liveBindingTest = devTest("live bindings with `var`", {
   framework: minimalFramework,
   files: {
@@ -41,6 +58,19 @@ const liveBindingTest = devTest("live bindings with `var`", {
     );
     await dev.fetch("/").equals("Value: -1");
     await dev.fetch("/").equals("Value: -2");
+  },
+});
+devTest("a tagged template with non-ASCII text works on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      export default function (req, meta) {
+        return new Response(String.raw\`日本 \\n é\`);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("日本 \\n é");
   },
 });
 devTest("live bindings through export clause", {
@@ -113,6 +143,19 @@ devTest("live bindings through export from", {
 //   },
 //   test: liveBindingTest.test,
 // });
+devTest("an export named __proto__", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `export const __proto__ = 1;`,
+    "routes/index.ts": `
+      import { __proto__ as value } from '../module';
+      export default () => new Response('Value: ' + value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Value: 1");
+  },
+});
 devTest("export { x as y }", {
   framework: minimalFramework,
   files: {
@@ -226,6 +269,24 @@ devTest("export * as namespace", {
       export const x = 1;
       export const y = 2;
       export const ns = "FAIL";
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client();
+    await c.expectMessage("PASS");
+  },
+});
+devTest("an import of CommonJS is called on its module", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { get } from './cjs';
+      console.log(get());
+    `,
+    "cjs.js": `
+      module.exports = { value: "PASS", get() { return this.value } };
     `,
   },
   async test(dev) {
@@ -538,6 +599,35 @@ devTest("error report endpoint tolerates a browser url whose normalized origin i
 
     // The dev server is still alive and serving requests.
     await dev.fetch("/").equals("OK");
+  },
+});
+
+devTest("saving a route that forms an import circle with a module of another route", {
+  framework: minimalFramework,
+  files: {
+    "nav.ts": `
+      import { title } from './routes/index';
+      export const nav = () => 'nav ' + title;
+    `,
+    "routes/index.ts": `
+      import { nav } from '../nav';
+      export const title = 'v1';
+      export default () => new Response('one ' + nav());
+    `,
+    "routes/two.ts": `
+      import { nav } from '../nav';
+      export default () => new Response('two ' + nav());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("one nav v1");
+    await dev.fetch("/two").equals("two nav v1");
+    await dev.patch("routes/index.ts", {
+      find: "v1",
+      replace: "v2",
+    });
+    await dev.fetch("/").equals("one nav v2");
+    await dev.fetch("/two").equals("two nav v2");
   },
 });
 

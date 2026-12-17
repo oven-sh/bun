@@ -5,30 +5,37 @@ use crate::types::{SyntaxKind, Type};
 
 /// `ConstraintTypeInfo`
 #[derive(Copy, Clone, Debug)]
-pub struct ConstraintTypeInfo<'a> {
-    /// The type itself if it is no type parameter. `None` for a type parameter without a
-    /// constraint.
-    pub constraint_type: Option<Type<'a>>,
-    pub is_type_parameter: bool,
+pub enum ConstraintTypeInfo<'a> {
+    /// A type parameter without a constraint.
+    Unconstrained,
+    /// The constraint of a type parameter.
+    Constrained(Type<'a>),
+    /// The type itself, which isn't a type parameter.
+    NonGeneric(Type<'a>),
 }
 
-/// `getConstraintInfo(checker, type)`: whether the type is a type parameter, and what its
-/// constraint is.
-pub fn get_constraint_info(ty: Type<'_>) -> ConstraintTypeInfo<'_> {
-    match is_type_parameter(ty) {
-        true => ConstraintTypeInfo {
-            constraint_type: ty.get_base_constraint_of_type(),
-            is_type_parameter: true,
-        },
-        false => ConstraintTypeInfo {
-            constraint_type: Some(ty),
-            is_type_parameter: false,
-        },
+impl<'a> ConstraintTypeInfo<'a> {
+    /// `constraintType`
+    pub fn constraint_type(self) -> Option<Type<'a>> {
+        match self {
+            ConstraintTypeInfo::Unconstrained => None,
+            ConstraintTypeInfo::Constrained(ty) | ConstraintTypeInfo::NonGeneric(ty) => Some(ty),
+        }
     }
 }
 
-/// `checker.getConstraintOfTypeParameter(type)`: the constraint as it is declared, which can be a
-/// type parameter itself.
+/// `getConstraintInfo(checker, type)`: whether the type is a type parameter, and its constraint.
+pub fn get_constraint_info(ty: Type<'_>) -> ConstraintTypeInfo<'_> {
+    if !is_type_parameter(ty) {
+        return ConstraintTypeInfo::NonGeneric(ty);
+    }
+    match ty.get_base_constraint_of_type() {
+        Some(constraint) => ConstraintTypeInfo::Constrained(constraint),
+        None => ConstraintTypeInfo::Unconstrained,
+    }
+}
+
+/// `checker.getConstraintOfTypeParameter(type)`: the constraint as declared, which can itself be a type parameter.
 pub fn get_constraint_of_type_parameter(ty: Type<'_>) -> Option<Type<'_>> {
     if !is_type_parameter(ty) {
         return None;

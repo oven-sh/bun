@@ -6,22 +6,30 @@ use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 
-/// Enforce explicitly comparing the `length` or `size` property of a value.
-pub struct ExplicitLengthCheck {
-    /// `!== 0`, not `> 0`.
-    is_non_zero_not_equal: bool,
+/// The option `non-zero`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonZero {
+    /// `> 0`
+    GreaterThan,
+    /// `!== 0`
+    NotEqual,
 }
 
-const NON_ZERO: Message = Message::new(
+/// Enforce explicitly comparing the `length` or `size` property of a value.
+pub struct ExplicitLengthCheck {
+    non_zero: NonZero,
+}
+
+const NON_ZERO: &Message = &Message::new(
     "",
     "Use `.{{prop_name}} {{op_and_rhs}}` when checking {{prop_name}} is not zero.",
 );
-const ZERO: Message = Message::new(
+const ZERO: &Message = &Message::new(
     "",
     "Use `.{{prop_name}} {{op_and_rhs}}` when checking {{prop_name}} is zero.",
 );
 
-/// Whether `comparison` tells that a length is zero (`true`) or that it is not (`false`): `a.length == 0`,
+/// Returns `true` if `comparison` checks that a length is zero and `false` if it checks that it isn't: `a.length == 0`,
 /// `1 <= a.length`.
 fn is_zero_length_check(comparison: Expr) -> Option<bool> {
     let ExprKind::Binary { op, left, right } = comparison.kind() else {
@@ -43,7 +51,7 @@ fn is_zero_length_check(comparison: Expr) -> Option<bool> {
 }
 
 impl ExplicitLengthCheck {
-    /// `node`: what is replaced by a comparison of `member`.
+    /// `node` is replaced with a comparison of `member`.
     fn report<'a>(
         &self,
         node: Expr<'a>,
@@ -52,10 +60,10 @@ impl ExplicitLengthCheck {
         auto_fix: bool,
         cx: &Cx<'a, Self>,
     ) {
-        let (operator, check_code) = match (is_zero, self.is_non_zero_not_equal) {
+        let (operator, check_code) = match (is_zero, self.non_zero) {
             (true, _) => (BinOp::EqEqEq, "=== 0"),
-            (false, false) => (BinOp::Gt, "> 0"),
-            (false, true) => (BinOp::NotEqEq, "!== 0"),
+            (false, NonZero::GreaterThan) => (BinOp::Gt, "> 0"),
+            (false, NonZero::NotEqual) => (BinOp::NotEqEq, "!== 0"),
         };
         if matches!(node.kind(), ExprKind::Binary { op, right, .. } if op == operator && is_number_value(right, 0.0))
         {
@@ -69,7 +77,7 @@ impl ExplicitLengthCheck {
             .called_with(member)
             .data("prop_name", property)
             .data("op_and_rhs", check_code)
-            // Where there is a fix oxlint says what it says of any.
+            // With a fix, oxlint prints its generic help instead.
             .help_with(|| match (auto_fix, std::str::from_utf8(property.bytes())) {
                 (false, Ok(property)) => format!("Replace `.{property}` with `.{property} {check_code}`."),
                 _ => String::new(),
@@ -98,7 +106,10 @@ impl Rule for ExplicitLengthCheck {
 
     fn new(options: &Options) -> Self {
         ExplicitLengthCheck {
-            is_non_zero_not_equal: options.object(0).str("non-zero") == Some("not-equal"),
+            non_zero: match options.object(0).str("non-zero") {
+                Some("not-equal") => NonZero::NotEqual,
+                _ => NonZero::GreaterThan,
+            },
         }
     }
 
@@ -126,7 +137,7 @@ impl Rule for ExplicitLengthCheck {
         {
             return;
         }
-        // What `member` is directly in, if it is not in parentheses.
+        // `member`'s direct parent, unless `member` is parenthesized.
         let parent = member
             .parent()
             .as_expr()

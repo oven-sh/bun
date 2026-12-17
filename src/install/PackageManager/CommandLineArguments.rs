@@ -18,20 +18,11 @@ use bun_clap as clap;
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_install::npm as Npm;
-use bun_paths as Path;
+use bun_paths::Path;
 
 use std::sync::OnceLock;
 
 use super::package_manager_options as Options;
-
-/// `Output.pretty(text, .{})` — single-pass `<tag>` → ANSI rewrite of a help
-/// template to stdout. Don't wrap in `format_args!`: a second rewrite pass
-/// would delete the already-unescaped `\<name\>` placeholders as unknown tags.
-#[inline]
-#[allow(clippy::disallowed_methods)] // template is a runtime &str parameter
-fn pretty_help(text: &str) {
-    Output::pretty(text);
-}
 
 /// `--cpu` / `--os` / `--libc`. Unlike in a package.json array, an unknown name is fatal.
 fn parse_platform_flag<T: Npm::NegatableEnum>(
@@ -51,7 +42,7 @@ fn parse_platform_flag<T: Npm::NegatableEnum>(
                 let name = value.strip_prefix(b"!").unwrap_or(value);
                 if T::lookup_name(name).is_none() {
                     Output::err_generic(
-                        "Invalid {}: '{}'. Valid values are: *, any, {}. Use !name to negate.",
+                        "invalid {}: '{}'. valid values: *, any, {}. use !name to negate",
                         (what, bstr::BStr::new(value), valid_names),
                     );
                     Global::crash();
@@ -64,7 +55,8 @@ fn parse_platform_flag<T: Npm::NegatableEnum>(
 }
 
 type ParamType = clap::Param<clap::Help>;
-/// Slices, joined on use: a param is 96 bytes and most are shared by 17 commands.
+/// A list of slices that's joined on use, because a param is 96 bytes and most params are shared by
+/// 17 commands.
 type ParamTable = &'static [&'static [ParamType]];
 
 // `bun_clap::concat_params!` is a const-fn slice concat over `Param<Help>`.
@@ -82,9 +74,10 @@ const BACKEND_PARAM: ParamType = clap::param!(
     "--backend <STR>                       Platform-specific optimizations for installing dependencies. Possible values: \"hardlink\" (default), \"symlink\", \"copyfile\""
 );
 
-// The valueless flags of `AUTO_PARAMS` (runtime/cli/Arguments.rs) no table here has; ignored.
+// The flags of `AUTO_PARAMS` (runtime/cli/Arguments.rs) that take no value and that no table here
+// has. They're ignored.
 const RUNTIME_FLAGS_PARAM: ParamType = clap::param!(
-    "-b, --bun/--no-orphans/--workspaces/--parallel/--sequential/--no-exit-on-error/--version/--revision/--watch/--hot/--no-clear-screen/--smol/--cpu-prof/--cpu-prof-md/--heap-prof/--heap-prof-md/--if-present/--no-install/--prefer-latest/--experimental-http2-fetch/--experimental-http3-fetch/--insecure-http-parser/--experimental-stream-iter/--expose-gc/--no-deprecation/--throw-deprecation/--no-warnings/--trace-warnings/--trace-deprecation/--pending-deprecation/--zero-fill-buffers/--use-system-ca/--use-openssl-ca/--use-bundled-ca/--tls-min-v1.0/--tls-min-v1.1/--tls-min-v1.2/--tls-min-v1.3/--tls-max-v1.2/--tls-max-v1.3/--redis-preconnect/--sql-preconnect/--no-addons/--no-ffi-cc/--trace-events-enabled/--trace-env/--trace-env-js-stack/--trace-env-native-stack/--trace-exit/--expose-internals/--preserve-symlinks/--preserve-symlinks-main/--no-macros/--jsx-side-effects/--ignore-dce-annotations"
+    "-b, --bun/--runExternalCode/--no-orphans/--workspaces/--parallel/--sequential/--no-exit-on-error/--version/--revision/--watch/--hot/--no-clear-screen/--smol/--cpu-prof/--cpu-prof-md/--heap-prof/--heap-prof-md/--if-present/--no-install/--prefer-latest/--experimental-http2-fetch/--experimental-http3-fetch/--insecure-http-parser/--experimental-stream-iter/--expose-gc/--no-deprecation/--throw-deprecation/--no-warnings/--trace-warnings/--trace-deprecation/--pending-deprecation/--zero-fill-buffers/--tls-min-v1.0/--tls-min-v1.1/--tls-min-v1.2/--tls-min-v1.3/--tls-max-v1.2/--tls-max-v1.3/--redis-preconnect/--sql-preconnect/--no-addons/--no-ffi-cc/--trace-events-enabled/--trace-env/--trace-env-js-stack/--trace-env-native-stack/--trace-exit/--expose-internals/--preserve-symlinks/--preserve-symlinks-main/--no-macros/--jsx-side-effects/--ignore-dce-annotations/--aot/--aot-allow-code-from-disk/--debug-aot/--aot-huge-heap"
 );
 
 const SHARED_HEAD_PARAMS: &[ParamType] = &[
@@ -179,6 +172,13 @@ const SHARED_TAIL_PARAMS: &[ParamType] = &[
     clap::param!(
         "--libc <STR>...                       Override libc for optional dependencies (e.g., glibc, musl, * for all)"
     ),
+    clap::param!(
+        "--use-system-ca                       Use the system's trusted certificate authorities"
+    ),
+    clap::param!(
+        "--use-openssl-ca                      Use OpenSSL's default CA store instead of the bundled one"
+    ),
+    clap::param!("--use-bundled-ca                      Use bundled CA store"),
     clap::param!("-h, --help                            Print this help menu"),
     RUNTIME_FLAGS_PARAM,
 ];
@@ -287,7 +287,7 @@ pub(crate) static PM_PARAMS: ParamTable = &[
             "--minify                               Also normalise syntax (!0 vs true, quotes, parens…) so equivalent spellings collapse (bun pm diff)"
         ),
         clap::param!(
-            "-w, --ignore-space                     Show files that differ only in whitespace as 'whitespace only' instead of hunks (bun pm diff)"
+            "-w, --ignore-space                     Show files that differ only in spacing and blank lines as 'whitespace only' (bun pm diff)"
         ),
         clap::param!(
             "--name-only                            Only list the files that differ (bun pm diff)"
@@ -379,18 +379,18 @@ enum ForeignFlag {
     AliasOf(&'static [u8]),
     /// Asks for something Bun always does, whatever its configuration, so the flag is ignored.
     Satisfied,
-    /// Similar to this Bun flag but not equivalent. It stays an error that suggests this flag.
-    Near(&'static [u8]),
 }
-use ForeignFlag::{AliasOf, Near, Satisfied};
+use ForeignFlag::{AliasOf, Satisfied};
 
-/// An entry written as `--name=value` also matches `--name value`. A flag that is neither listed
-/// here nor one of Bun's own is an error.
+/// An entry written as `--name=value` also matches `--name value`. A flag that isn't listed here
+/// or in `IGNORED_FOREIGN_FLAGS`, and isn't one of Bun's own, is an error.
 const FOREIGN_FLAGS: &[(&[u8], ForeignFlag)] = &[
     (b"--save-dev", AliasOf(b"--dev")),
     (b"--save-exact", AliasOf(b"--exact")),
     (b"--save-optional", AliasOf(b"--optional")),
     (b"--save-peer", AliasOf(b"--peer")),
+    (b"--save-catalog", AliasOf(b"--catalog")),
+    (b"--location=global", AliasOf(b"--global")),
     (b"--no-optional", AliasOf(b"--omit=optional")),
     (b"--ignore-optional", AliasOf(b"--omit=optional")),
     // Not `--production`, because `--production` also freezes the lockfile.
@@ -423,16 +423,90 @@ const FOREIGN_FLAGS: &[(&[u8], ForeignFlag)] = &[
     (b"--unsafe-perm", Satisfied),
     (b"--non-interactive", Satisfied),
     (b"--prefer-frozen-lockfile", Satisfied),
-    // Not an alias: `--no-save` also leaves package.json unchanged, and it still reads bun.lock.
-    (b"--no-package-lock", Near(b"--no-save")),
-    (b"--no-lockfile", Near(b"--no-save")),
-    (b"--pure-lockfile", Near(b"--no-save")),
-    (b"--cache", Near(b"--cache-dir")),
-    (b"--cache-folder", Near(b"--cache-dir")),
-    (b"--workspace", Near(b"--filter")),
-    (b"--install-strategy", Near(b"--linker")),
-    (b"--node-linker", Near(b"--linker")),
+    (b"--install-strategy=hoisted", AliasOf(b"--linker=hoisted")),
+    (b"--install-strategy=linked", AliasOf(b"--linker=isolated")),
+    (b"--node-linker=hoisted", AliasOf(b"--linker=hoisted")),
+    (b"--node-linker=node-modules", AliasOf(b"--linker=hoisted")),
+    (b"--node-linker=isolated", AliasOf(b"--linker=isolated")),
+    (b"--node-linker=pnpm", AliasOf(b"--linker=isolated")),
 ];
+
+/// Flags of npm, yarn and pnpm that Bun has no equivalent for. `bun install`, `add`, `remove`,
+/// `update` and `bunx` skip them, like Bun 1.4 and earlier did, so scripts written for those tools
+/// keep working.
+const IGNORED_FOREIGN_FLAGS: clap::IgnoredLongFlags = clap::IgnoredLongFlags {
+    #[rustfmt::skip]
+    flags: &[
+    b"aggregate-output", b"all", b"allow-same-version", b"audit", b"auto-dedupe",
+    b"auto-install-peers", b"bin-links", b"cached", b"caret", b"changeset", b"check-cache",
+    b"check-files", b"check-resolutions", b"ci", b"color", b"dangerously-allow-all-builds",
+    b"dangerously-allow-all-scripts", b"dedupe-peer-dependents", b"default-rc", b"disable-pnp",
+    b"emoji", b"enable-pnp", b"engine-strict", b"fail-if-no-match", b"fix-lockfile", b"fixed",
+    b"flat", b"focus", b"foreground-scripts", b"format-package-lock", b"frozen-store", b"fund",
+    b"global-style", b"har", b"hoist", b"ignore-manifest-check", b"ignore-platform",
+    b"ignore-pnpmfile", b"ignore-workspace", b"ignore-workspace-root-check", b"immutable-cache",
+    b"include-github-actions", b"include-workspace-root", b"inline-builds", b"install-links", b"iwr",
+    b"json", b"legacy-bundling", b"link-duplicates", b"link-workspace-packages",
+    b"lockfile", b"long", b"merge-git-branch-lockfiles", b"no-frozen-lockfile", b"no-immutable",
+    b"no-prefer-frozen-lockfile", b"no-production", b"no-proxy", b"node-version-check",
+    b"omit-lockfile-registry-resolved", b"package-lock", b"parseable", b"patches", b"pnp",
+    b"prefer-dedupe", b"prefer-online", b"prefer-workspace-packages", b"progress", b"pure-lockfile",
+    b"rebuild-bundle", b"recursive", b"refresh-lockfile", b"resolution-only",
+    b"resolve-peers-from-workspace-root", b"reverse", b"runtime", b"save-build", b"save-bundle",
+    b"save-types", b"scripts-prepend-node-path", b"shared-workspace-lockfile",
+    b"shrinkwrap", b"side-effects-cache", b"skip-integrity-check", b"sort", b"stream",
+    b"strict-allow-scripts", b"strict-peer-dependencies", b"strict-peer-deps", b"strict-semver",
+    b"strict-ssl", b"symlink", b"tilde", b"timing", b"trust-lockfile", b"unicode",
+    b"update-checksums", b"update-notifier", b"use-running-store-server", b"use-stderr",
+    b"use-store-server", b"verify-store-integrity", b"workspace-root", b"workspaces-update", b"ws",
+    b"yes",
+    // These are in `FOREIGN_FLAGS` too, which doesn't match them if they have a value.
+    b"ignore-engines", b"ignore-optional", b"immutable", b"legacy-peer-deps", b"non-interactive",
+    b"package-lock-only", b"prefer-frozen-lockfile", b"save-catalog", b"save-dev", b"save-exact",
+    b"save-optional", b"save-peer", b"save-prod", b"shamefully-hoist", b"unsafe-perm",
+    ],
+    #[rustfmt::skip]
+    options: &[
+    b"allow-build", b"allow-directory", b"allow-file", b"allow-git", b"allow-remote",
+    b"allow-scripts", b"also", b"before", b"cache", b"cache-folder", b"cache-max",
+    b"cache-min", b"cert", b"changed-files-ignore-pattern", b"child-concurrency", b"dir",
+    b"enjoy-by", b"fetch-min-speed-ki-bps", b"fetch-retries", b"fetch-retry-factor", b"fetch-retry-maxtimeout",
+    b"fetch-retry-mintimeout", b"fetch-timeout", b"fetch-warn-timeout-ms", b"filter-prod",
+    b"global-folder", b"global-pnpmfile", b"globalconfig", b"hoist-pattern", b"http-proxy",
+    b"https-proxy", b"include", b"install-strategy", b"key", b"link-folder", b"local-address",
+    b"location", b"lockfile-dir", b"lockfile-version", b"loglevel", b"logs-dir", b"logs-max",
+    b"maxsockets", b"merge-git-branch-lockfiles-branch-pattern", b"min-release-age", b"mode",
+    b"mutex", b"network-timeout", b"node-gyp", b"node-linker", b"node-options",
+    b"noproxy", b"npmrc-auth-file", b"only", b"otp", b"package-import-method", b"pnpmfile",
+    b"pnpr-server", b"preferred-cache-folder", b"prefix", b"proxy", b"public-hoist-pattern",
+    b"replace-registry-host", b"reporter", b"save-catalog-name", b"save-prefix", b"scope",
+    b"script-shell", b"state-dir", b"store-dir", b"tag", b"test-pattern", b"umask", b"use-yarnrc",
+    b"user-agent", b"userconfig", b"virtual-store-dir", b"workspace", b"workspace-concurrency",
+    b"workspace-packages",
+    ],
+    // pnpm's `--config.<setting>=<value>`.
+    prefixes: &[b"config."],
+};
+
+/// Only `bunx` skips these. They are the flags of `npx` and `pnpm dlx`, and the flags of npm that
+/// `bun add` has too.
+const IGNORED_NPX_FLAGS: clap::IgnoredLongFlags = clap::IgnoredLongFlags {
+    #[rustfmt::skip]
+    flags: &[
+    // The value of `--call` is what to run.
+    b"always-spawn", b"call", b"ignore-existing", b"local", b"shell-auto-fallback", b"shell-mode",
+    b"dry-run", b"force", b"global", b"if-present", b"ignore-scripts", b"prefer-offline",
+    b"production", b"save", b"workspaces",
+    ],
+    #[rustfmt::skip]
+    options: &[b"node-arg", b"npm", b"shell", b"cpu", b"libc", b"omit", b"os"],
+    prefixes: &[],
+};
+
+/// npm's one-letter flags that `bunx` doesn't have.
+const FOREIGN_SHORT_FLAGS: &[u8] = b"acdfglqsyBDEHOPS?";
+/// The ones that take a value. pnpm's `-w` takes none, so `bunx` only skips them as `-w=value`.
+const FOREIGN_SHORT_OPTIONS: &[u8] = b"mwCL";
 
 /// `bun update` accepts these flags too, but there they select which dependencies to update, so no
 /// entry in `FOREIGN_FLAGS` is rewritten to them for `bun update`.
@@ -763,7 +837,8 @@ pub struct CommandLineArguments {
     pub(crate) pack_gzip_level: Option<&'static [u8]>,
 
     pub(crate) dependency_group: Options::DependencyGroup,
-    /// `--dev`, `--optional`, `--peer` or `--save-prod`: an entry another group has moves.
+    /// True if `--dev`, `--optional`, `--peer` or `--save-prod` was passed. An entry that's in
+    /// another group then moves.
     pub(crate) names_group: bool,
 
     pub(crate) omit: Option<Omit>,
@@ -790,7 +865,7 @@ pub struct CommandLineArguments {
     pub(crate) node_linker: Option<Options::NodeLinker>,
 
     pub(crate) minimum_release_age_ms: Option<f64>,
-    /// As typed: each value is a comma-separated list.
+    /// As typed. Each value is a comma-separated list.
     pub(crate) minimum_release_age_excludes: &'static [&'static [u8]],
 
     // `bun pm version` options
@@ -908,15 +983,20 @@ impl CommandLineArguments {
 
         let (intro_text, params, outro_text): (&str, ParamTable, &str) = match subcommand {
             Subcommand::Install => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun install<r> <cyan>[flags]<r> <blue>\<name\><r><d>@\<version\><r>
 <b>Alias<r>: <b><green>bun i<r>
 
   Install the dependencies listed in package.json.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 INSTALL_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Install the dependencies for the current project<r>
@@ -926,18 +1006,24 @@ impl CommandLineArguments {
   <b><green>bun install<r> <cyan>--production<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/install<r>.
-",
+"
+                ),
             ),
             Subcommand::Update => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun update<r> <cyan>[flags]<r> <blue>\<name\><r><d>@\<version\><r>
 <b>Alias<r>: <b><green>bun up<r>
 
   Update dependencies to their most recent versions within the version range in package.json.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 UPDATE_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Update all dependencies:<r>
@@ -966,17 +1052,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/install<r>.
   <b><green>bun update<r> <cyan>--depth 0<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/update<r>.
-",
+"
+                ),
             ),
             Subcommand::Patch => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun patch<r> <cyan>[flags or options]<r> <blue>\<package\><r><d>@\<version\><r>
 
   Prepare a package for patching, or generate and save a patch.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PATCH_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Prepare jquery for patching<r>
@@ -989,17 +1081,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/update<r>.
   <b><green>bun patch --patches-dir 'my-patches' 'node_modules/jquery'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/patch<r>.
-",
+"
+                ),
             ),
             Subcommand::PatchCommit => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun patch-commit<r> <cyan>[flags or options]<r> <blue>\<directory\><r>
 
   Generate a patch out of a directory and save it. This is equivalent to <b><green>bun patch --commit<r>.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PATCH_COMMIT_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>Generate a patch in the default "./patches" directory for changes in "./node_modules/jquery"<r>
@@ -1009,19 +1107,25 @@ Full documentation is available at <magenta>https://bun.com/docs/install/patch<r
   <b><green>bun patch-commit --patches-dir 'my-patches' 'node_modules/jquery'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/patch<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Pm => return PackageManagerCommand::print_help(),
             Subcommand::Add => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun add<r> <cyan>[flags]<r> <blue>\<package\><r><d>\<@version\><r>
 <b>Alias<r>: <b><green>bun a<r>
 
   Add a new dependency to package.json and install it.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 ADD_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Add a dependency from the npm registry<r>
@@ -1042,18 +1146,24 @@ Full documentation is available at <magenta>https://bun.com/docs/install/patch<r
   <b><green>bun add<r> <cyan>--catalog=testing<r> <blue>vitest<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/add<r>.
-",
+"
+                ),
             ),
             Subcommand::Remove => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun remove<r> <cyan>[flags]<r> <blue>[\<packages\>]<r>
 <b>Alias<r>: <b><green>bun r<r>
 
   Remove a package from package.json and uninstall from node_modules.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 REMOVE_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove a dependency<r>
@@ -1063,17 +1173,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/add<r>.
   <b><green>bun remove<r> <blue>zod<r> <cyan>--filter<r> <blue>api<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/remove<r>.
-",
+"
+                ),
             ),
             Subcommand::Link => (
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 <b>Usage<r>: <b><green>bun link<r> <cyan>[flags]<r> <blue>[\<packages\>]<r>
 
   Register a local directory as a "linkable" package, or link a "linkable" package to the current project.
 
-<b>Flags:<r>"#,
+<b>Flags:<r>"#
+                ),
                 LINK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Register the current directory as a linkable package.<r>
@@ -1087,34 +1203,46 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/remove<r>.
   <b><green>bun link<r> <cyan>--save<r> <blue>\<package\><r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/link<r>.
-",
+"
+                ),
             ),
             Subcommand::Unlink => (
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 <b>Usage<r>: <b><green>bun unlink<r> <cyan>[flags]<r>
 
   Unregister the current directory as a "linkable" package.
 
-<b>Flags:<r>"#,
+<b>Flags:<r>"#
+                ),
                 UNLINK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Unregister the current directory as a linkable package.<r>
   <b><green>bun unlink<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/unlink<r>.
-",
+"
+                ),
             ),
             Subcommand::Outdated => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun outdated<r> <cyan>[flags]<r> <blue>[filter]<r>
 
   Display outdated dependencies for each matching workspace.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 OUTDATED_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>Display outdated dependencies in the current workspace.<r>
@@ -1131,33 +1259,45 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/unlink<r>.
   <b><green>bun outdated<r> <blue>"!is-even"<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/outdated<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Pack => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun pm pack<r> <cyan>[flags]<r>
 
   Create a tarball for the current project.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PACK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <b><green>bun pm pack<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/pm#pack<r>.
-",
+"
+                ),
             ),
             Subcommand::Publish => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun publish<r> <cyan>[flags]<r> <blue>[dist]<r>
 
   Publish a package to the npm registry.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PUBLISH_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Display files that would be published, without publishing to the registry.<r>
@@ -1179,18 +1319,24 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/pm#pack<r>.
   <b><green>bun publish<r> <cyan>--filter '@scope/*'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/publish<r>.
-",
+"
+                ),
             ),
             Subcommand::Audit => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun audit<r> <cyan>[flags]<r>
 
   Check installed packages for vulnerabilities.
   <b><green>bun audit fix<r> upgrades vulnerable packages to the lowest safe version that still satisfies every dependent's range.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[AUDIT_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Check the current project's packages for vulnerabilities.<r>
@@ -1209,17 +1355,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/publish<r>.
   <b><green>bun audit fix --latest<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/audit<r>.
-",
+"
+                ),
             ),
             Subcommand::Info => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun info<r> <cyan>[flags]<r> <blue>\<package\><r><d>[@\<version\>]<r> <d>[\<property\>...]<r>
 
   View package metadata from the registry.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 INFO_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Display metadata for the 'react' package<r>
@@ -1236,17 +1388,23 @@ Full documentation is available at <magenta>https://bun.com/docs/install/audit<r
   <b><green>bun info<r> <blue>react<r> version <cyan>--json<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/info<r>.
-",
+"
+                ),
             ),
             Subcommand::Why => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun why<r> <cyan>[flags]<r> <blue>\<package\><r>
 
   Explain why a package is installed.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 WHY_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>$<r> <b><green>bun why<r> <blue>react<r>
@@ -1254,17 +1412,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/info<r>.
   <d>$<r> <b><green>bun why<r> <blue>"*-lodash"<r> <cyan>--top<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/why<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Dedupe => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun dedupe<r> <cyan>[flags]<r>
 
   Remove duplicate versions from bun.lock by re-resolving dependency ranges onto versions that are already in the lockfile, then install.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[DEDUPE_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove duplicate versions and install<r>
@@ -1280,17 +1444,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/why<r>.
   <b><green>bun dedupe<r> <cyan>--lockfile-only<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/pm/cli/dedupe<r>.
-",
+"
+                ),
             ),
             Subcommand::Prune => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun prune<r> <cyan>[flags]<r>
 
   Remove packages from node_modules that are not in bun.lock. With <cyan>--production<r>, also remove packages that are only needed by devDependencies.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[PRUNE_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove packages that are not in bun.lock from node_modules<r>
@@ -1309,13 +1479,62 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/dedupe<r
   <b><green>bun prune<r> <cyan>--production --filter app<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>.
-",
+"
+                ),
             ),
         };
-        pretty_help(intro_text);
+        Output::print(format_args!("{intro_text}"));
         clap::simple_help(&params.concat());
-        pretty_help(outro_text);
+        Output::print(format_args!("{outro_text}"));
         Output::flush();
+    }
+
+    /// `bun run` runs `bun x` where a script says `npx`, so `bunx` skips the flags of the other
+    /// package managers, and Bun's own flags without a value. Returns `None` if `arg` is neither.
+    /// Otherwise returns whether `next`, the argument after `arg`, is its value.
+    pub fn bunx_skips_flag(arg: &[u8], next: &[u8]) -> Option<bool> {
+        let name_end = strings::index_of_char_usize(arg, b'=').unwrap_or(arg.len());
+        let has_value = name_end < arg.len();
+        let value_is_next_arg = if let Some(name) = arg[..name_end].strip_prefix(b"--") {
+            // These choose a registry, its certificates or its credentials.
+            let setting = name.strip_prefix(b"config.").unwrap_or(name);
+            if matches!(
+                setting,
+                b"userconfig"
+                    | b"globalconfig"
+                    | b"npmrc-auth-file"
+                    | b"use-yarnrc"
+                    | b"replace-registry-host"
+                    | b"pnpr-server"
+                    | b"ca"
+                    | b"cafile"
+            ) || setting.starts_with(b"//")
+                || setting.ends_with(b":registry")
+            {
+                return None;
+            }
+            let is_own_flag = |name: &[u8]| {
+                (ADD_PARAMS.iter().copied().flatten()).any(|param| {
+                    param.takes_value == clap::Values::None && param.names.matches_long(name)
+                })
+            };
+            IGNORED_NPX_FLAGS
+                .value_is_next_arg(name, next, is_own_flag)
+                .or_else(|| IGNORED_FOREIGN_FLAGS.value_is_next_arg(name, next, is_own_flag))
+                .or_else(|| (is_own_flag(name) && !has_value).then_some(false))?
+        } else {
+            let is_flag = |letter: &u8| strings::contains_char(FOREIGN_SHORT_FLAGS, *letter);
+            match arg[..name_end].strip_prefix(b"-")? {
+                [letter] if has_value && strings::contains_char(FOREIGN_SHORT_OPTIONS, *letter) => {
+                    false
+                }
+                // `-dd`, `-yq`
+                letters if !letters.is_empty() && letters.iter().all(is_flag) => false,
+                _ => return None,
+            }
+        };
+        // Its value is a flag for node.
+        Some((value_is_next_arg || arg == b"--node-arg") && !has_value)
     }
 
     pub fn parse(subcommand: Subcommand) -> Result<CommandLineArguments, crate::Error> {
@@ -1341,7 +1560,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             Subcommand::Audit => AUDIT_PARAMS,
             Subcommand::Info => INFO_PARAMS,
         };
-        // `clap::parse` interns what it builds from a table under the table's address.
+        // `clap::parse` caches what it builds from a table, keyed by the table's address.
         let params: &'static [ParamType] = table.concat().leak();
         debug_assert!(
             (RUNTIME_FLAGS_PARAM.names.long_aliases.iter())
@@ -1375,7 +1594,6 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     }
                 }
                 Satisfied => Some((flag, b"".as_slice())),
-                Near(_) => None,
             })
             .collect();
 
@@ -1388,7 +1606,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         // are parsed twice by `update`, `link` and `unlink`: the first `Args` stays.
         static PARSED_ARGS: OnceLock<clap::Args<clap::Help>> = OnceLock::new();
         static REWRITES: OnceLock<Vec<(&'static [u8], &'static [u8])>> = OnceLock::new();
-        let first_parse;
+        let mut first_parse = false;
         let args: &'static clap::Args<clap::Help> = match clap::parse::<clap::Help>(
             params,
             clap::ParseOptions {
@@ -1396,33 +1614,30 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 stop_after_positional_at: 0,
                 short_aliases: REWRITES.get_or_init(|| rewrites),
                 unknown_long_flags_are_errors: true,
+                ignored_long_flags: if foreign_flags.is_empty() {
+                    Default::default()
+                } else {
+                    IGNORED_FOREIGN_FLAGS
+                },
                 ..Default::default()
             },
         ) {
-            Ok(a) => {
-                first_parse = PARSED_ARGS.set(a).is_ok();
-                PARSED_ARGS.get().unwrap()
-            }
+            Ok(a) => PARSED_ARGS.get_or_init(|| {
+                first_parse = true;
+                a
+            }),
             Err(err) => {
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
                     let command: &'static str = subcommand.into();
                     Output::err_generic(
-                        "bun {} has no <b>--{}<r> flag.",
+                        bun_core::pretty_str!(stderr, "bun {} has no <b>--{}<r> flag."),
                         (command, bstr::BStr::new(flag)),
                     );
-                    let near = foreign_flags.iter().find_map(|&(name, kind)| match kind {
-                        Near(own) if name[2..] == *flag && has(&own[2..]) => Some(own),
-                        _ => None,
-                    });
-                    if let Some(own) = near {
-                        bun_core::note!("Did you mean <b>{}<r>?", bstr::BStr::new(own));
-                    } else {
-                        bun_core::note!("Run 'bun {} --help' for more information", command);
-                    }
+                    bun_core::note!("Run 'bun {} --help' for more information", command);
                     Global::exit(1);
                 }
                 Self::print_help(subcommand);
-                let _ = diag.report(Output::error_writer(), err);
+                diag.report(Output::error_writer(), err);
                 Global::exit(1);
             }
         };
@@ -1480,6 +1695,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         cli.cache_dir = args.option(b"--cache-dir");
         cli.ca_file_name = args.option(b"--cafile").unwrap_or_default();
+        Global::set_ca_store_from_flags(|flag| args.flag(flag));
 
         if let Some(network_concurrency) = args.option(b"--network-concurrency") {
             cli.network_concurrency =
@@ -1639,7 +1855,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     Some(l) => l,
                     None => {
                         Output::err_generic(
-                            "invalid `--audit-level` value: '{}'. Valid values are: low, moderate, high, critical",
+                            "invalid `--audit-level` value: '{}'. valid values: low, moderate, high, critical",
                             (bstr::BStr::new(level),),
                         );
                         Global::crash();
@@ -1671,16 +1887,16 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if matches!(subcommand, Subcommand::Add | Subcommand::Install) {
             cli.dependency_group = if args.flag(b"--development") || args.flag(b"--dev") {
-                Options::DependencyGroup::DEV
+                Options::DependencyGroup::Dev
             } else if args.flag(b"--optional") {
-                Options::DependencyGroup::OPTIONAL
+                Options::DependencyGroup::Optional
             } else if args.flag(b"--peer") {
-                Options::DependencyGroup::PEER
+                Options::DependencyGroup::Peer
             } else {
-                Options::DependencyGroup::DEPENDENCIES
+                Options::DependencyGroup::Dependencies
             };
             cli.names_group = args.flag(b"--save-prod")
-                || cli.dependency_group.prop != Options::DependencyGroup::DEPENDENCIES.prop;
+                || cli.dependency_group != Options::DependencyGroup::Dependencies;
             cli.exact = args.flag(b"--exact");
             cli.analyze = args.flag(b"--analyze");
             cli.only_missing = args.flag(b"--only-missing");
@@ -1690,7 +1906,8 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         }
 
         if let Some(concurrency) = args.option(b"--concurrent-scripts") {
-            // 0 is the default, as in bunfig.toml: with a limit of 0 no script starts.
+            // 0 means the default, like in bunfig.toml. With a real limit of 0, no script would
+            // ever start.
             cli.concurrent_scripts = strings::parse_int::<usize>(concurrency, 10)
                 .ok()
                 .filter(|&n| n != 0);
@@ -1698,25 +1915,18 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         // A second `chdir` would resolve a relative path from inside the first one's target.
         if let Some(cwd_) = args.option(b"--cwd").filter(|_| first_parse) {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let mut buf2 = bun_paths::path_buffer_pool::get();
-
-            let final_path: Option<&bun_core::ZStr> = if !cwd_.is_empty() && cwd_[0] == b'.' {
-                let cwd_len = bun_sys::getcwd(&mut buf[..])?;
-                let cwd = &buf[..cwd_len];
-                let parts: [&[u8]; 1] = [cwd_];
-                Path::resolve_path::join_abs_string_buf_z_checked::<Path::platform::Auto>(
-                    cwd,
-                    &mut buf2[..],
-                    &parts,
-                )
-            } else if cwd_.len() < buf.len() {
-                buf[..cwd_.len()].copy_from_slice(cwd_);
-                buf[cwd_.len()] = 0;
-                Some(bun_core::ZStr::from_buf(&buf[..], cwd_.len()))
+            let final_path = if cwd_.starts_with(b".") {
+                let mut buf = bun_paths::path_buffer_pool::get();
+                let base = bun_sys::getcwd_z(&mut buf)?;
+                let spelling = bun_sys::typed_spelling(base, cwd_, bun_paths::from_portable);
+                let mut path = Path::resolve(&[base, &spelling]);
+                path.copy_trailing_sep_from(cwd_);
+                path
             } else {
-                None
-            };
+                Path::from(cwd_)
+            }
+            .check_len();
+            let final_path = final_path.as_deref().ok();
             let too_long = bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::chdir);
             if let Err(err) = final_path.map_or(Err(too_long), bun_sys::chdir) {
                 Output::err_generic(
@@ -1738,8 +1948,18 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         // Every `parse` call reads the same `PARSED_ARGS`, so these paths are resolved only once.
         static TYPED_PATHS: OnceLock<[Box<[u8]>; 3]> = OnceLock::new();
         let [config, cache_dir, ca_file_name] = TYPED_PATHS.get_or_init(|| {
-            [cli.config, cli.cache_dir, Some(cli.ca_file_name)]
-                .map(|path| BunInstall::resolve_path(start_dir, path.unwrap_or_default()))
+            let file = |path: &'static [u8]| match bun_paths::is_absolute(path)
+                || path.starts_with(b"~/")
+            {
+                true => path.into(),
+                false => bun_sys::typed_spelling(start_dir, path, bun_paths::from_portable),
+            };
+            [
+                file(cli.config.unwrap_or_default()),
+                bun_paths::from_portable(cli.cache_dir.unwrap_or_default()),
+                file(cli.ca_file_name),
+            ]
+            .map(|path| BunInstall::resolve_path(start_dir, &path))
         });
         cli.config = cli.config.map(|_| &**config);
         cli.cache_dir = cli.cache_dir.map(|_| &**cache_dir);
@@ -1793,12 +2013,18 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         if subcommand == Subcommand::Patch && cli.positionals.len() < 2 {
             if let PatchOpts::Commit { .. } = cli.patch {
                 Output::err_generic(
-                    "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch --commit <cyan>node_modules/\\<package\\><r>",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch --commit <cyan>node_modules/\\<package\\><r>"
+                    ),
                     (),
                 );
             } else {
                 Output::err_generic(
-                    "Missing package name to patch.\n  <d>Usage:<r> bun patch <cyan>\\<package\\><r><d>[@\\<version\\>]<r>",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Missing package name to patch.\n  <d>Usage:<r> bun patch <cyan>\\<package\\><r><d>[@\\<version\\>]<r>"
+                    ),
                     (),
                 );
             }
@@ -1808,7 +2034,10 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if subcommand == Subcommand::PatchCommit && cli.positionals.len() < 2 {
             Output::err_generic(
-                "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch-commit <cyan>node_modules/\\<package\\><r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch-commit <cyan>node_modules/\\<package\\><r>"
+                ),
                 (),
             );
             bun_core::note!("Run 'bun patch-commit --help' for more information");

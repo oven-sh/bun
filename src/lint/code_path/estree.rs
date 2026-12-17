@@ -27,7 +27,7 @@
 //! ESLint visits twice.
 
 use super::analyzer::Builder;
-use super::state::{ChoiceKind, Cx, LoopKind, State};
+use super::state::{ChoiceKind, Cx, Logical, LoopKind, State};
 use super::{Event, Store};
 use crate::ast::{File, Node};
 use crate::estree::{Field, NodeType, VNode, Value};
@@ -85,11 +85,11 @@ fn boolean_value_if_simple_constant(node: VNode) -> Option<bool> {
 }
 
 /// The choice context for `&&`, `||`, `??` and their assignment forms.
-fn choice_kind(node: VNode) -> Option<ChoiceKind> {
+fn choice_kind(node: VNode) -> Option<Logical> {
     match node.field(Field::Operator) {
-        Value::Str(b"&&" | b"&&=") => Some(ChoiceKind::And),
-        Value::Str(b"||" | b"||=") => Some(ChoiceKind::Or),
-        Value::Str(b"??" | b"??=") => Some(ChoiceKind::Nullish),
+        Value::Str(b"&&" | b"&&=") => Some(Logical::And),
+        Value::Str(b"||" | b"||=") => Some(Logical::Or),
+        Value::Str(b"??" | b"??=") => Some(Logical::Nullish),
         _ => None,
     }
 }
@@ -201,7 +201,7 @@ impl<'a> Walker<'_, '_, 'a> {
         });
     }
 
-    /// Whether the rules know about every segment change so far.
+    /// True if every segment change so far has been emitted to the rules.
     #[inline]
     fn is_settled(&self) -> bool {
         self.builder
@@ -236,7 +236,7 @@ impl<'a> Walker<'_, '_, 'a> {
     }
 
     /// `getLabel`
-    fn label_around(&self, id: u32) -> Option<Atom> {
+    fn enclosing_label(&self, id: u32) -> Option<Atom> {
         let parent = self.parent(id)?;
         match self.node_type(parent) {
             NodeType::LabeledStatement => label_of(self.node(parent)),
@@ -387,9 +387,12 @@ impl<'a> Walker<'_, '_, 'a> {
             _ if is_function(node_type) => self.start_code_path(id, Origin::Function),
             NodeType::StaticBlock => self.start_code_path(id, Origin::ClassStaticBlock),
             NodeType::LogicalExpression | NodeType::AssignmentExpression => {
-                if let Some(kind) = choice_kind(node) {
-                    let is_forking = self.is_forking_by_true_or_false(id);
-                    self.with_state(id, |state, _| state.push_choice_context(kind, is_forking));
+                if let Some(operator) = choice_kind(node) {
+                    let kind = ChoiceKind::Logical {
+                        operator,
+                        is_forking_as_result: self.is_forking_by_true_or_false(id),
+                    };
+                    self.with_state(id, |state, _| state.push_choice_context(kind));
                 }
             }
             NodeType::SwitchStatement => {
@@ -397,7 +400,7 @@ impl<'a> Walker<'_, '_, 'a> {
                     Value::Nodes(cases) => cases.flatten().any(|case| has_node(case, Field::Test)),
                     _ => false,
                 };
-                let label = self.label_around(id);
+                let label = self.enclosing_label(id);
                 self.with_state(id, |state, _| state.push_switch_context(has_case, label));
             }
             NodeType::SwitchCase => {
@@ -409,7 +412,7 @@ impl<'a> Walker<'_, '_, 'a> {
                 }
             }
             _ if loop_kind(node_type).is_some() => {
-                let label = self.label_around(id);
+                let label = self.enclosing_label(id);
                 self.with_state(id, |state, _| {
                     if let Some(kind) = loop_kind(node_type) {
                         state.push_loop_context(kind, label);
@@ -424,7 +427,7 @@ impl<'a> Walker<'_, '_, 'a> {
                     }
                 }
                 NodeType::ConditionalExpression | NodeType::IfStatement => {
-                    state.push_choice_context(ChoiceKind::Test, false);
+                    state.push_choice_context(ChoiceKind::Test);
                 }
                 NodeType::TryStatement => state.push_try_context(has_node(node, Field::Finalizer)),
                 NodeType::LabeledStatement => {
@@ -442,7 +445,7 @@ impl<'a> Walker<'_, '_, 'a> {
     fn process_code_path_to_exit(&mut self, id: u32) {
         let (node, node_type) = (self.node(id), self.node_type(id));
         if node_type == NodeType::Identifier {
-            // Most nodes are identifiers outside of `try`, with nothing left to tell the rules.
+            // Most nodes are identifiers outside of `try`, with no pending segment changes.
             let is_in_try = self.builder.states.last().is_some_and(State::is_in_try);
             if !is_in_try && self.is_settled() {
                 return;

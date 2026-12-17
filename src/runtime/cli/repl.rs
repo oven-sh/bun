@@ -14,53 +14,22 @@
 #[cfg(unix)]
 use core::ffi::c_int;
 use core::fmt::Arguments;
+use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
 use bun_core::tty;
 use bun_core::{Environment, Output, env_var, fmt, identifier};
+use bun_jsc::cpp::{Bun__REPL__evaluate, Bun__REPL__getCompletions, Bun__REPL__getProperty};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, ProtectedJSValue};
 use bun_paths as path;
 use bun_sys::{self as sys, Fd};
-
-// ============================================================================
-// C++ Bindings
-// ============================================================================
-
-// NOTE: `globalObject` is `*const` here because `JSGlobalObject` is an opaque
-// FFI handle (zero Rust-visible bytes). All mutation happens on the C++ side;
-// Rust only ever holds `&JSGlobalObject`, so deriving a `*mut` from that shared
-// reference would violate provenance. This matches the convention in
-// `src/jsc/lib.rs`.
-unsafe extern "C" {
-    fn Bun__REPL__evaluate(
-        globalObject: *const JSGlobalObject,
-        sourcePtr: *const u8,
-        sourceLen: usize,
-        filenamePtr: *const u8,
-        filenameLen: usize,
-        exception: *mut JSValue,
-    ) -> JSValue;
-
-    fn Bun__REPL__getCompletions(
-        globalObject: *const JSGlobalObject,
-        targetValue: JSValue,
-        prefixPtr: *const u8,
-        prefixLen: usize,
-    ) -> JSValue;
-
-    fn Bun__REPL__getProperty(
-        globalObject: *const JSGlobalObject,
-        baseValue: JSValue,
-        namePtr: *const u8,
-        nameLen: usize,
-    ) -> JSValue;
-}
 
 // ============================================================================
 // Constants
@@ -190,24 +159,20 @@ impl History {
         }
     }
 
-    fn load(&mut self) -> Result<(), crate::Error> {
+    fn load(&mut self) {
         let Some(home_path) = env_var::HOME.get() else {
-            return Ok(());
+            return;
         };
         if home_path.is_empty() {
-            return Ok(());
+            return;
         }
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let path = path::resolve_path::join_z_buf::<path::platform::Auto>(
-            &mut path_buf,
-            &[home_path, HISTORY_FILENAME],
-        );
+        let path = path::Path::join(&[home_path, HISTORY_FILENAME]);
         self.file_path = Some(Box::<[u8]>::from(path.as_bytes()));
 
-        let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), path) {
+        let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), &path) {
             sys::Result::Ok(bytes) => bytes.into(),
-            sys::Result::Err(_) => return Ok(()),
+            sys::Result::Err(_) => return,
         };
 
         for line in strings::split(&content, b"\n") {
@@ -222,7 +187,6 @@ impl History {
         }
 
         self.position = self.entries.len();
-        Ok(())
     }
 
     fn save(&mut self) {
@@ -260,16 +224,16 @@ impl History {
         self.modified = false;
     }
 
-    fn add(&mut self, line: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn add(&mut self, line: &[u8]) {
         if line.is_empty() {
-            return Ok(());
+            return;
         }
 
         // Don't add duplicates of the last entry
         if let Some(last) = self.entries.last() {
-            if strings::eql_long(last, line, true) {
+            if strings::eql_long(last, line) {
                 self.position = self.entries.len();
-                return Ok(());
+                return;
             }
         }
 
@@ -282,7 +246,6 @@ impl History {
             let _ = self.entries.remove(0);
             self.position = self.position.saturating_sub(1);
         }
-        Ok(())
     }
 
     fn prev(&mut self, current_line: &[u8]) -> Option<&[u8]> {
@@ -349,24 +312,22 @@ impl LineEditor {
         self.cursor = 0;
     }
 
-    fn set(&mut self, text: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn set(&mut self, text: &[u8]) {
         self.buffer.clear();
         self.buffer.extend_from_slice(text);
         self.cursor = text.len();
-        Ok(())
     }
 
-    fn insert(&mut self, ch: u8) -> Result<(), bun_alloc::AllocError> {
+    fn insert(&mut self, ch: u8) {
         if self.cursor == self.buffer.len() {
             self.buffer.push(ch);
         } else {
             self.buffer.insert(self.cursor, ch);
         }
         self.cursor += 1;
-        Ok(())
     }
 
-    fn insert_slice(&mut self, slice: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn insert_slice(&mut self, slice: &[u8]) {
         if self.cursor == self.buffer.len() {
             self.buffer.extend_from_slice(slice);
         } else {
@@ -374,7 +335,6 @@ impl LineEditor {
                 .splice(self.cursor..self.cursor, slice.iter().copied());
         }
         self.cursor += slice.len();
-        Ok(())
     }
 
     /// Byte offset of the start of the codepoint ending just before `pos`.
@@ -575,8 +535,7 @@ impl ReplCommand {
 
     fn find(name: &[u8]) -> Option<&'static ReplCommand> {
         Self::ALL.iter().find(|&cmd| {
-            strings::eql_long(cmd.name, name, true)
-                || (name.len() > 1 && cmd.name.starts_with(name))
+            strings::eql_long(cmd.name, name) || (name.len() > 1 && cmd.name.starts_with(name))
         })
     }
 }
@@ -730,9 +689,7 @@ fn cmd_load(repl: &mut Repl, args: &[u8]) -> ReplResult {
         return ReplResult::SkipEval;
     }
 
-    let mut path_buf = bun_paths::path_buffer_pool::get();
-    let path_z = path::resolve_path::z(filename, &mut path_buf);
-    let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), path_z) {
+    let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), filename) {
         sys::Result::Ok(bytes) => bytes.into(),
         sys::Result::Err(err) => {
             repl.print_error(format_args!("{}\n", err));
@@ -978,7 +935,7 @@ pub(super) struct Repl<'a> {
 
     // Windows: saved console mode for restoration
     #[cfg(windows)]
-    original_windows_mode: Option<bun_sys::windows::DWORD>,
+    stdin_mode_guard: Option<bun_sys::windows::StdinModeGuard>,
 
     // POSIX: the REPL's own stdin raw-mode state
     #[cfg(unix)]
@@ -1003,12 +960,10 @@ impl<'a> Repl<'a> {
             stdin_buf_end: 0,
             vm: None,
             global: None,
-            // `adopt(UNDEFINED)`: no protect taken; drop's unprotect() is a
-            // C++-side no-op for non-cell values.
-            last_result: ProtectedJSValue::adopt(JSValue::UNDEFINED),
-            last_error: ProtectedJSValue::adopt(JSValue::UNDEFINED),
+            last_result: JSValue::UNDEFINED.protected(),
+            last_error: JSValue::UNDEFINED.protected(),
             #[cfg(windows)]
-            original_windows_mode: None,
+            stdin_mode_guard: None,
             #[cfg(unix)]
             tty_state: tty::State::new(),
         }
@@ -1047,16 +1002,14 @@ impl<'a> Repl<'a> {
         }
         #[cfg(windows)]
         {
-            self.original_windows_mode = bun_sys::windows::update_stdio_mode_flags(
-                bun_sys::Stdio::StdIn,
+            self.stdin_mode_guard = Some(bun_sys::windows::StdinModeGuard::set(
                 bun_sys::windows::UpdateStdioModeFlagsOpts {
                     set: bun_sys::windows::ENABLE_VIRTUAL_TERMINAL_INPUT
                         | bun_sys::windows::ENABLE_PROCESSED_INPUT,
                     unset: bun_sys::windows::ENABLE_LINE_INPUT
                         | bun_sys::windows::ENABLE_ECHO_INPUT,
                 },
-            )
-            .ok();
+            ));
         }
     }
 
@@ -1069,18 +1022,12 @@ impl<'a> Repl<'a> {
         }
         #[cfg(windows)]
         {
-            if let Some(mode) = self.original_windows_mode {
-                // SAFETY: stdin handle is valid console handle
-                unsafe {
-                    let _ = bun_sys::windows::SetConsoleMode(Fd::stdin().native(), mode);
-                }
-                self.original_windows_mode = None;
-            }
+            self.stdin_mode_guard = None;
         }
     }
 
     /// Temporarily enable SIGINT delivery during blocking promise waits
-    fn enable_signals_during_wait(&mut self) {
+    fn enable_signals_during_wait(&mut self) -> SignalsEnabled<'_, 'a> {
         SIGINT_ARMED.store(true, core::sync::atomic::Ordering::Release);
 
         #[cfg(unix)]
@@ -1101,65 +1048,43 @@ impl<'a> Repl<'a> {
             }
         }
         // On Windows, ENABLE_PROCESSED_INPUT is already set so Ctrl+C works
+        SignalsEnabled(self)
     }
 
     /// Drive the loop until `promise` settles; `true` if a SIGINT (see `sigint_handler`) cut the wait short.
-    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: *mut jsc::JSPromise) -> bool {
+    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: &jsc::JSPromise) -> bool {
         use core::sync::atomic::Ordering;
         SIGINT_DURING_WAIT.store(false, Ordering::Release);
-        while jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending {
+        while promise.status() == PromiseStatus::Pending {
             if SIGINT_DURING_WAIT.swap(false, Ordering::AcqRel) {
                 return true;
             }
-            vm.as_mut().event_loop_mut().tick();
-            if jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending
+            vm.event_loop().tick();
+            if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
-                vm.as_mut().event_loop_mut().auto_tick();
+                vm.event_loop().auto_tick();
             }
         }
         false
     }
 
-    /// Restore raw terminal mode after promise wait
-    fn disable_signals_during_wait(&mut self) {
-        SIGINT_ARMED.store(false, core::sync::atomic::Ordering::Release);
-
-        #[cfg(unix)]
-        {
-            // Back to raw mode
-            let _ = self
-                .tty_state
-                .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
-
-            // Restore default SIGINT handling
-            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
-            // restores the default disposition. `act` is valid for the duration of the call.
-            unsafe {
-                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
-                act.sa_sigaction = libc::SIG_DFL;
-                act.sa_flags = 0;
-                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
-            }
-        }
-    }
-
     fn write(&self, data: &[u8]) {
-        let _ = Output::writer().write_all(data);
+        Output::writer().write_all(data);
     }
 
     fn print(&self, args: Arguments<'_>) {
-        let _ = Output::writer().write_fmt(args);
+        Output::writer().write_fmt(args);
     }
 
     fn print_error(&self, args: Arguments<'_>) {
         if self.use_colors {
             let w = Output::writer();
-            let _ = w.write_all(Color::RED.as_bytes());
-            let _ = w.write_fmt(args);
-            let _ = w.write_all(Color::RESET.as_bytes());
+            w.write_all(Color::RED.as_bytes());
+            w.write_fmt(args);
+            w.write_all(Color::RESET.as_bytes());
         } else {
-            let _ = Output::writer().write_fmt(args);
+            Output::writer().write_fmt(args);
         }
     }
 
@@ -1169,10 +1094,7 @@ impl<'a> Repl<'a> {
             self.stdin_buf_start += 1;
             return Some(b);
         }
-        // Refill buffer (stdio fd: `File::Drop` is a no-op, so this is safe to
-        // re-create on every call).
-        let stdin = sys::File::stdin();
-        let n = match stdin.read(&mut self.stdin_buf) {
+        let n = match sys::read(Fd::stdin(), &mut self.stdin_buf) {
             sys::Result::Ok(n) => n,
             sys::Result::Err(_) => return None,
         };
@@ -1469,9 +1391,7 @@ impl<'a> Repl<'a> {
             if !identifier::is_identifier(part) || current.is_undefined_or_null() {
                 return JSValue::UNDEFINED;
             }
-            // SAFETY: `global` is a live opaque `JSGlobalObject` handle; `part` borrows
-            // from `expr`, which outlives the call.
-            current = unsafe { Bun__REPL__getProperty(global, current, part.as_ptr(), part.len()) };
+            current = Bun__REPL__getProperty(global, current, part);
         }
         current
     }
@@ -1490,7 +1410,7 @@ impl<'a> Repl<'a> {
         if self.line_editor.cursor != line.len() {
             return;
         }
-        if line.is_empty() || line[0] == b'.' {
+        if matches!(line.first(), None | Some(b'.')) {
             return; // skip REPL dot-commands
         }
 
@@ -1513,11 +1433,7 @@ impl<'a> Repl<'a> {
             }
         }
 
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; the prefix ptr/len
-        // pair is valid for the duration of the call.
-        let completions = unsafe {
-            Bun__REPL__getCompletions(global, target, ctx.prefix.as_ptr(), ctx.prefix.len())
-        };
+        let completions = Bun__REPL__getCompletions(global, target, ctx.prefix);
 
         let mut best_len: usize = usize::MAX;
 
@@ -1583,10 +1499,10 @@ impl<'a> Repl<'a> {
             return false;
         }
         let sugg = core::mem::take(&mut self.suggestion);
-        let ok = self.line_editor.insert_slice(&sugg).is_ok();
+        self.line_editor.insert_slice(&sugg);
         self.suggestion = sugg;
         self.suggestion.clear();
-        ok
+        true
     }
 
     fn write_highlighted(&self, text: &[u8]) {
@@ -1599,9 +1515,7 @@ impl<'a> Repl<'a> {
                 redact_sensitive_information: false,
             },
         };
-        if writer.write_fmt(format_args!("{}", highlighter)).is_err() {
-            let _ = writer.write_all(text);
-        }
+        writer.write_fmt(format_args!("{}", highlighter));
     }
 
     // ========================================================================
@@ -1629,18 +1543,7 @@ impl<'a> Repl<'a> {
 
         // Evaluate the transformed code
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
 
         // Check for exception
         if !exception.is_undefined() && !exception.is_null() {
@@ -1653,45 +1556,39 @@ impl<'a> Repl<'a> {
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
             // Mark as handled BEFORE waiting to prevent unhandled rejection output
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
 
             // Temporarily re-enable signal delivery so Ctrl+C can interrupt
             // the blocking waitForPromise call
-            self.enable_signals_during_wait();
-            // Note: reshaped for borrowck — call disable_signals_during_wait() explicitly on each return path below
+            let mut this = self.enable_signals_during_wait();
 
             // Wait for the promise to settle, or for a SIGINT.
             if Self::wait_for_promise_or_sigint(vm, promise) {
-                self.print(format_args!("\n"));
-                self.disable_signals_during_wait();
+                this.print(format_args!("\n"));
                 return;
             }
 
-            // SAFETY: `vm.jsc_vm` is the live JSC VM handle for this thread.
             let jsc_vm_ref = vm.jsc_vm();
             // Check promise status after waiting
-            match jsc::JSPromise::opaque_mut(promise).status() {
+            match promise.status() {
                 PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    resolved_result = promise.result(jsc_vm_ref);
                 }
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
-                    self.set_last_error(rejection);
+                    let rejection = promise.result(jsc_vm_ref);
+                    this.set_last_error(rejection);
                     // Set _error on the global object
                     let global_this = global.to_js_value();
                     global_this.put(global, b"_error", rejection);
-                    self.print_js_error(rejection);
-                    self.disable_signals_during_wait();
+                    this.print_js_error(rejection);
                     return;
                 }
                 PromiseStatus::Pending => {
                     // Interrupted by signal or timed out
-                    self.print(format_args!("\n"));
-                    self.disable_signals_during_wait();
+                    this.print(format_args!("\n"));
                     return;
                 }
             }
-            self.disable_signals_during_wait();
         }
 
         // Extract the value from the result wrapper { value: expr }
@@ -1707,7 +1604,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.as_mut().tick();
+                        vm.tick();
                         return;
                     }
                 };
@@ -1737,7 +1634,7 @@ impl<'a> Repl<'a> {
         }
 
         // Tick the event loop to handle any pending work
-        vm.as_mut().tick();
+        vm.tick();
     }
 
     /// Evaluate a script from `bun repl -e/--eval` or `-p/--print` non-interactively.
@@ -1773,18 +1670,7 @@ impl<'a> Repl<'a> {
         let Some(transformed_code) = self.transform_for_repl(code) else {
             // Transform failed — fall back to raw evaluation for the error message
             let mut exception: JSValue = JSValue::UNDEFINED;
-            // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-            // are valid for the duration of the call; `exception` is a stack local.
-            unsafe {
-                let _ = Bun__REPL__evaluate(
-                    global,
-                    code.as_ptr(),
-                    code.len(),
-                    b"[eval]".as_ptr(),
-                    b"[eval]".len(),
-                    &raw mut exception,
-                );
-            }
+            let _ = Bun__REPL__evaluate(global, code, b"[eval]", &mut exception);
             if !exception.is_undefined() && !exception.is_null() {
                 self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
             }
@@ -1792,18 +1678,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[eval]".as_ptr(),
-                b"[eval]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[eval]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
@@ -1813,20 +1688,14 @@ impl<'a> Repl<'a> {
         // If the transform wrapped in an async IIFE (top-level await), wait for it
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
             // Interrupted (SIGINT forbids execution) ⇒ handled just below.
-            let _ = vm
-                .as_mut()
-                .wait_for_promise(jsc::AnyPromise::Normal(promise));
+            let _ = vm.wait_for_promise(jsc::AnyPromise(promise));
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    let rejection = promise.result(jsc_vm_ref);
                     self.print_js_error_to(rejection, Output::error_writer(), stderr_colors);
                     return true;
                 }
@@ -1854,10 +1723,10 @@ impl<'a> Repl<'a> {
         let _prot = actual_result.protected();
 
         // Drain the event loop (timers, I/O, etc.) before printing / exiting
-        vm.as_mut().tick();
+        vm.tick();
         while vm.is_event_loop_alive() {
-            vm.as_mut().tick();
-            vm.as_mut().auto_tick_active();
+            vm.tick();
+            vm.auto_tick_active();
         }
 
         if print_result {
@@ -1883,18 +1752,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                code.as_ptr(),
-                code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, code, b"[repl]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.set_last_error(exception);
@@ -1913,7 +1771,7 @@ impl<'a> Repl<'a> {
         }
 
         if let Some(vm) = self.vm {
-            vm.as_mut().tick();
+            vm.tick();
         }
     }
 
@@ -1932,18 +1790,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.set_last_error(exception);
@@ -1953,34 +1800,24 @@ impl<'a> Repl<'a> {
 
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
-            self.enable_signals_during_wait();
+            promise.set_handled();
+            let mut this = self.enable_signals_during_wait();
             // Wait for the promise to settle, or for a SIGINT.
             if Self::wait_for_promise_or_sigint(vm, promise) {
-                self.print(format_args!("\n"));
-                self.disable_signals_during_wait();
+                this.print(format_args!("\n"));
                 return;
             }
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
-                    self.set_last_error(rejection);
-                    self.print_js_error(rejection);
-                    self.disable_signals_during_wait();
+                    let rejection = promise.result(jsc_vm_ref);
+                    this.set_last_error(rejection);
+                    this.print_js_error(rejection);
                     return;
                 }
-                PromiseStatus::Pending => {
-                    self.disable_signals_during_wait();
-                    return;
-                }
+                PromiseStatus::Pending => return,
             }
-            self.disable_signals_during_wait();
         }
 
         let mut actual_result = resolved_result;
@@ -1992,7 +1829,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.as_mut().tick();
+                        vm.tick();
                         return;
                     }
                 };
@@ -2012,7 +1849,7 @@ impl<'a> Repl<'a> {
             self.set_last_error(exc);
             self.print_js_error(exc);
         }
-        vm.as_mut().tick();
+        vm.tick();
     }
 
     /// Format a JS value as a string suitable for clipboard.
@@ -2063,10 +1900,7 @@ impl<'a> Repl<'a> {
             return Ok(());
         };
 
-        if self.copy_to_clipboard_osc52(&text).is_err() {
-            self.print_error(format_args!("Failed to write to clipboard\n"));
-            return Ok(());
-        }
+        self.copy_to_clipboard_osc52(&text);
         if self.use_colors {
             self.print(format_args!(
                 "{}Copied {} characters to clipboard{}\n",
@@ -2084,10 +1918,10 @@ impl<'a> Repl<'a> {
     }
 
     /// Write text to clipboard using OSC 52 escape sequence.
-    fn copy_to_clipboard_osc52(&self, text: &[u8]) -> Result<(), crate::Error> {
+    fn copy_to_clipboard_osc52(&self, text: &[u8]) {
         let mut it = strings::ANSIIterator::init(text);
         let Some(first) = it.next() else {
-            return Ok(());
+            return;
         };
 
         if first.len() == text.len() {
@@ -2108,7 +1942,6 @@ impl<'a> Repl<'a> {
             self.write(&encoded);
             self.write(b"\x07");
         }
-        Ok(())
     }
 
     /// Transform code using the REPL parser (hoists declarations, wraps expressions)
@@ -2123,28 +1956,25 @@ impl<'a> Repl<'a> {
         // Check if code looks like an object literal that would be misinterpreted as a block
         // If code starts with { (after whitespace) and doesn't end with ;
         let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Option<Vec<u8>>;
+        let processed_buf: Vec<u8>;
         let processed_code: &[u8] = if is_object_literal {
-            let mut v = Vec::with_capacity(code.len() + 2);
-            v.push(b'(');
-            v.extend_from_slice(code);
-            v.push(b')');
-            processed_buf = Some(v);
-            processed_buf.as_deref().unwrap()
+            processed_buf = [b"(".as_slice(), code, b")"].concat();
+            &processed_buf
         } else {
-            processed_buf = None;
-            let _ = &processed_buf;
             code
         };
 
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
 
+        // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
+        let transpiler = unsafe { vm.transpiler.get_mut() };
+        let mut host = ParserHost::new(transpiler, None, vm.log, None);
+        let options = host.options;
+
         // Set up parser options with repl_mode enabled
-        let mut opts = bun_js_parser::ParserOptions::init(
-            vm.transpiler.options.jsx.clone(),
-            bun_ast::Loader::Tsx,
-        );
+        let mut opts =
+            bun_js_parser::ParserOptions::init(options.jsx.clone(), bun_ast::Loader::Tsx);
         opts.repl_mode = true;
         opts.features.dead_code_elimination = false; // REPL needs all code
         opts.features.top_level_await = true; // Enable top-level await in REPL
@@ -2156,33 +1986,22 @@ impl<'a> Repl<'a> {
         // until that pass. Lowering wraps the declaration in `try/finally` first,
         // which the REPL transform passes through intact.
 
-        // Initialize macro context from transpiler (required for import processing).
-        if vm.transpiler.macro_context.is_none() {
-            vm.as_mut().transpiler.macro_context = Some(bun_js_parser::Macro::MacroContext::init(
-                &mut vm.as_mut().transpiler,
-            ));
-        }
-        opts.macro_context = vm.as_mut().transpiler.macro_context.as_mut();
+        let define = &options.define;
+        opts.macro_remap = Some(&options.macro_remap);
 
         // Create log for errors
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         // Create source
         let source = bun_ast::Source::init_path_string(b"[repl]", processed_code);
 
         // Parse with REPL transforms
-        let parser = match bun_js_parser::Parser::init(
-            opts,
-            &mut log,
-            &source,
-            &vm.transpiler.options.define,
-            &arena,
-        ) {
+        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, &arena) {
             Ok(p) => p,
             Err(_) => return None,
         };
 
-        let parse_result = match parser.parse() {
+        let parse_result = match parser.parse_with(Some(&mut host), None) {
             Ok(r) => r,
             Err(_) => return None,
         };
@@ -2192,7 +2011,7 @@ impl<'a> Repl<'a> {
         // Don't call ast.deinit() - the arena handles cleanup
 
         // Check for parse errors
-        if log.errors > 0 {
+        if log.has_errors() {
             return None;
         }
         // Print the transformed AST back to JavaScript
@@ -2209,11 +2028,7 @@ impl<'a> Repl<'a> {
                 .collect(),
         );
 
-        if bun_js_printer::print_ast::<
-            _,
-            /* ASCII_ONLY */ true,
-            /* GENERATE_SOURCE_MAP */ false,
-        >(
+        if bun_js_printer::print_ast(
             &mut buffer_printer,
             arena,
             &ast,
@@ -2223,6 +2038,8 @@ impl<'a> Repl<'a> {
                 mangled_props: None,
                 ..Default::default()
             },
+            /* is_bun_platform */ true,
+            /* generate_source_map */ false,
         )
         .is_err()
         {
@@ -2242,12 +2059,10 @@ impl<'a> Repl<'a> {
     fn print_js_error_to(
         &self,
         error_value: JSValue,
-        writer: &mut bun_core::io::Writer,
+        writer: &bun_core::io::Writer,
         enable_colors: bool,
     ) {
-        // Note: the `bun_core::io::Writer` vtable doesn't implement
-        // `bun_io::Write`, so buffer through a `Vec<u8>` (which does) and
-        // flush in one shot — REPL error output is tiny.
+        // Buffered: none of the value is printed if formatting throws.
         let Some(global) = self.global else {
             return;
         };
@@ -2272,10 +2087,10 @@ impl<'a> Repl<'a> {
         {
             // Formatting the error itself threw — clear it to avoid recursion and show a fallback.
             global.clear_exception();
-            let _ = writer.write_all(b"error: [failed to format error]\n");
+            writer.write_all(b"error: [failed to format error]\n");
             return;
         }
-        let _ = writer.write_all(&buf);
+        writer.write_all(&buf);
     }
 
     /// Format and print a JS value using Bun's console formatter (same as console.log)
@@ -2284,8 +2099,7 @@ impl<'a> Repl<'a> {
             return;
         };
         let writer = Output::writer();
-        // Note: see `print_js_error_to` — buffer because
-        // `bun_core::io::Writer` doesn't implement `bun_io::Write`.
+        // Buffered: none of the value is printed if formatting throws.
         let mut buf: Vec<u8> = Vec::new();
         if let Err(err) = jsc::ConsoleObject::format2(
             jsc::ConsoleObject::MessageLevel::Log,
@@ -2308,17 +2122,14 @@ impl<'a> Repl<'a> {
             self.print_js_error(exc);
             return;
         }
-        let _ = writer.write_all(&buf);
+        writer.write_all(&buf);
     }
 
     // ========================================================================
     // Main Loop
     // ========================================================================
 
-    pub(super) fn run_with_vm(
-        &mut self,
-        vm: Option<&'a VirtualMachine>,
-    ) -> Result<(), crate::Error> {
+    pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
         self.vm = vm;
         if let Some(v) = vm {
             self.global = Some(v.global());
@@ -2327,7 +2138,7 @@ impl<'a> Repl<'a> {
         self.setup_terminal();
         // Note: defer self.restoreTerminal() — handled in Drop + explicit call at end
 
-        self.history.load()?;
+        self.history.load();
 
         // Print welcome message
         self.print(format_args!("Welcome to Bun v{}\n", VERSION));
@@ -2355,7 +2166,7 @@ impl<'a> Repl<'a> {
             }
 
             match key {
-                Key::Enter => self.handle_enter()?,
+                Key::Enter => self.handle_enter(),
                 Key::CtrlC => self.handle_ctrl_c(),
                 Key::CtrlD => match self.input_mode {
                     InputMode::Editor => {
@@ -2465,7 +2276,7 @@ impl<'a> Repl<'a> {
                     let cur = self.line_editor.get_line().to_vec();
                     if let Some(prev_line) = self.history.prev(&cur) {
                         let prev_line = prev_line.to_vec();
-                        let _ = self.line_editor.set(&prev_line);
+                        self.line_editor.set(&prev_line);
                         self.suggestion.clear();
                         self.refresh_line();
                     }
@@ -2473,7 +2284,7 @@ impl<'a> Repl<'a> {
                 Key::ArrowDown | Key::CtrlN => {
                     if let Some(next_line) = self.history.next() {
                         let next_line = next_line.to_vec();
-                        let _ = self.line_editor.set(&next_line);
+                        self.line_editor.set(&next_line);
                     } else {
                         self.line_editor.clear();
                     }
@@ -2494,12 +2305,12 @@ impl<'a> Repl<'a> {
                     self.refresh_line();
                 }
                 Key::Char(c) => {
-                    let _ = self.line_editor.insert(c);
+                    self.line_editor.insert(c);
                     self.update_suggestion();
                     self.refresh_line();
                 }
                 Key::Text(bytes, len) => {
-                    let _ = self.line_editor.insert_slice(&bytes[..len]);
+                    self.line_editor.insert_slice(&bytes[..len]);
                     self.update_suggestion();
                     self.refresh_line();
                 }
@@ -2509,10 +2320,9 @@ impl<'a> Repl<'a> {
 
         self.restore_terminal();
         self.history.save();
-        Ok(())
     }
 
-    fn handle_enter(&mut self) -> Result<(), crate::Error> {
+    fn handle_enter(&mut self) {
         self.leave_input(b"");
 
         // Note: reshaped for borrowck — copy line out so we can call &mut self methods
@@ -2527,7 +2337,7 @@ impl<'a> Repl<'a> {
             }
             self.line_editor.clear();
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Check for REPL commands
@@ -2549,13 +2359,13 @@ impl<'a> Repl<'a> {
                 match result {
                     ReplResult::ExitRepl => {
                         self.running = false;
-                        return Ok(());
+                        return;
                     }
                     ReplResult::SkipEval => {
                         self.line_editor.clear();
                         self.history.reset_position();
                         self.refresh_line();
-                        return Ok(());
+                        return;
                     }
                 }
             } else {
@@ -2567,14 +2377,14 @@ impl<'a> Repl<'a> {
                 ));
                 self.line_editor.clear();
                 self.refresh_line();
-                return Ok(());
+                return;
             }
         }
 
         // Handle empty line
         if line.is_empty() && self.input_mode != InputMode::Multiline {
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Check for multi-line input
@@ -2594,7 +2404,7 @@ impl<'a> Repl<'a> {
             }
             self.line_editor.clear();
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Complete code - evaluate it
@@ -2604,7 +2414,7 @@ impl<'a> Repl<'a> {
             Box::<[u8]>::from(line.as_slice())
         };
 
-        self.history.add(strings::trim(&code_to_eval, b"\n"))?;
+        self.history.add(strings::trim(&code_to_eval, b"\n"));
 
         self.evaluate_and_print(&code_to_eval);
 
@@ -2614,7 +2424,6 @@ impl<'a> Repl<'a> {
         self.input_mode = InputMode::Normal;
         self.history.reset_position();
         self.refresh_line();
-        Ok(())
     }
 
     fn handle_ctrl_c(&mut self) {
@@ -2658,7 +2467,7 @@ impl<'a> Repl<'a> {
 
     /// Tab with nothing to complete indents instead.
     fn insert_tab_spaces(&mut self) {
-        let _ = self.line_editor.insert_slice(b"  ");
+        self.line_editor.insert_slice(b"  ");
         self.refresh_line();
     }
 
@@ -2683,9 +2492,9 @@ impl<'a> Repl<'a> {
                 }
             }
 
-            if matches.len() == 1 {
-                let _ = self.line_editor.set(matches[0]);
-                let _ = self.line_editor.insert(b' ');
+            if let [only] = matches[..] {
+                self.line_editor.set(only);
+                self.line_editor.insert(b' ');
                 self.refresh_line();
             } else if matches.len() > 1 {
                 self.leave_input(b"");
@@ -2731,7 +2540,6 @@ impl<'a> Repl<'a> {
             return;
         };
         let word_start = ctx.prefix_start;
-        let prefix = ctx.prefix;
 
         let mut target = JSValue::UNDEFINED;
         if !ctx.object_expr.is_empty() {
@@ -2742,10 +2550,7 @@ impl<'a> Repl<'a> {
             }
         }
 
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; `prefix` ptr/len
-        // are valid for the duration of the call.
-        let completions =
-            unsafe { Bun__REPL__getCompletions(global, target, prefix.as_ptr(), prefix.len()) };
+        let completions = Bun__REPL__getCompletions(global, target, ctx.prefix);
 
         if completions.is_undefined() || !completions.is_array() {
             self.insert_tab_spaces();
@@ -2787,7 +2592,7 @@ impl<'a> Repl<'a> {
                     while self.line_editor.cursor > word_start {
                         self.line_editor.backspace();
                     }
-                    let _ = self.line_editor.insert_slice(completion);
+                    self.line_editor.insert_slice(completion);
                 }
                 self.refresh_line();
             }
@@ -2832,6 +2637,41 @@ impl<'a> Repl<'a> {
                 Color::RESET
             ));
             self.refresh_line();
+        }
+    }
+}
+
+/// Restores raw terminal mode on drop.
+#[must_use]
+struct SignalsEnabled<'r, 'a>(&'r mut Repl<'a>);
+
+impl<'a> Deref for SignalsEnabled<'_, 'a> {
+    type Target = Repl<'a>;
+    fn deref(&self) -> &Repl<'a> {
+        self.0
+    }
+}
+
+impl<'a> DerefMut for SignalsEnabled<'_, 'a> {
+    fn deref_mut(&mut self) -> &mut Repl<'a> {
+        self.0
+    }
+}
+
+impl Drop for SignalsEnabled<'_, '_> {
+    fn drop(&mut self) {
+        SIGINT_ARMED.store(false, core::sync::atomic::Ordering::Release);
+
+        #[cfg(unix)]
+        {
+            // Back to raw mode
+            let _ = self
+                .tty_state
+                .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
+
+            // Restore default SIGINT handling
+            let act = bun_core::signal::DefaultAction::default();
+            bun_core::signal::sigaction(libc::SIGINT, Some(&act), None);
         }
     }
 }

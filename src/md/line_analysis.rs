@@ -2,7 +2,7 @@ use super::compat;
 use super::helpers;
 use super::parser::{self, Parser};
 use super::types;
-use super::types::{Align, Container, OFF};
+use super::types::{Align, Container, HtmlBlockType, OFF};
 
 /// `<![CDATA[` without the `<` the caller already matched. The longest
 /// OFF-typed fixed lookahead the parser performs; `parser::MAX_LOOKAHEAD`
@@ -14,33 +14,13 @@ pub(crate) const CDATA_OPEN: &[u8] = b"![CDATA[";
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone)]
-pub struct SetextResult {
-    pub(crate) is_setext: bool,
-    pub(crate) level: u32,
-}
-
-#[derive(Copy, Clone)]
 pub struct AtxResult {
-    pub(crate) is_atx: bool,
     pub(crate) level: u32,
     pub(crate) content_beg: OFF,
 }
 
-#[derive(Copy, Clone)]
-pub struct FenceResult {
-    pub(crate) is_fence: bool,
-    pub(crate) fence_data: u32,
-}
-
-#[derive(Copy, Clone)]
-pub struct TableUnderlineResult {
-    pub(crate) is_underline: bool,
-    pub(crate) col_count: u32,
-}
-
 #[derive(Clone)]
 pub struct ContainerMarkResult {
-    pub(crate) is_container: bool,
     pub(crate) container: Container,
     pub(crate) off: OFF,
 }
@@ -52,13 +32,11 @@ fn ch(text: &[u8], pos: OFF) -> u8 {
 }
 
 impl Parser<'_> {
-    pub(crate) fn is_setext_underline(&self, off: OFF) -> SetextResult {
+    /// The level of the heading that the line underlines.
+    pub(crate) fn match_setext_underline(&self, off: OFF) -> Option<u32> {
         let c = ch(self.text, off);
         if c != b'=' && c != b'-' {
-            return SetextResult {
-                is_setext: false,
-                level: 0,
-            };
+            return None;
         }
 
         let mut pos = off;
@@ -72,17 +50,10 @@ impl Parser<'_> {
         }
 
         if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
-            let level: u32 = if c == b'=' { 1 } else { 2 };
-            return SetextResult {
-                is_setext: true,
-                level,
-            };
+            return Some(if c == b'=' { 1 } else { 2 });
         }
 
-        SetextResult {
-            is_setext: false,
-            level: 0,
-        }
+        None
     }
 
     pub(crate) fn is_hr_line(&self, off: OFF) -> bool {
@@ -112,7 +83,7 @@ impl Parser<'_> {
         count >= 3
     }
 
-    pub(crate) fn is_atx_header_line(&self, off: OFF) -> AtxResult {
+    pub(crate) fn match_atx_header_line(&self, off: OFF) -> Option<AtxResult> {
         let mut pos = off;
         let mut level: u32 = 0;
 
@@ -122,11 +93,7 @@ impl Parser<'_> {
         }
 
         if level == 0 || level > 6 {
-            return AtxResult {
-                is_atx: false,
-                level: 0,
-                content_beg: 0,
-            };
+            return None;
         }
 
         // Must be followed by space or end of line
@@ -135,11 +102,7 @@ impl Parser<'_> {
             && !helpers::is_newline(ch(self.text, pos))
         {
             if !self.flags.permissive_atx_headers {
-                return AtxResult {
-                    is_atx: false,
-                    level: 0,
-                    content_beg: 0,
-                };
+                return None;
             }
         }
 
@@ -148,19 +111,15 @@ impl Parser<'_> {
             pos += 1;
         }
 
-        AtxResult {
-            is_atx: true,
+        Some(AtxResult {
             level,
             content_beg: pos,
-        }
+        })
     }
 
-    pub(crate) fn is_opening_code_fence(&self, off: OFF) -> FenceResult {
+    pub(crate) fn match_opening_code_fence(&self, off: OFF) -> Option<u32> {
         if off >= self.size {
-            return FenceResult {
-                is_fence: false,
-                fence_data: 0,
-            };
+            return None;
         }
         let fence_char = ch(self.text, off);
         let mut pos = off;
@@ -172,10 +131,7 @@ impl Parser<'_> {
         }
 
         if count < if fence_char == b'$' { 2 } else { 3 } {
-            return FenceResult {
-                is_fence: false,
-                fence_data: 0,
-            };
+            return None;
         }
 
         // Backtick fences can't have backticks in info string
@@ -183,21 +139,14 @@ impl Parser<'_> {
             let mut check = pos;
             while check < self.size && !helpers::is_newline(ch(self.text, check)) {
                 if ch(self.text, check) == fence_char {
-                    return FenceResult {
-                        is_fence: false,
-                        fence_data: 0,
-                    };
+                    return None;
                 }
                 check += 1;
             }
         }
 
         // Encode: fence_char in low byte, count in next bytes
-        let data: u32 = (fence_char as u32) | (count << 8);
-        FenceResult {
-            is_fence: true,
-            fence_data: data,
-        }
+        Some((fence_char as u32) | (count << 8))
     }
 
     pub(crate) fn is_closing_code_fence(&self, off: OFF, fence_data: u32) -> bool {
@@ -223,76 +172,73 @@ impl Parser<'_> {
         pos >= self.size || helpers::is_newline(ch(self.text, pos))
     }
 
-    pub(crate) fn is_html_block_start_condition(&self, off: OFF) -> u8 {
+    // Only lines that start with `<` get here. Inlined, it costs every other line a few instructions.
+    #[inline(never)]
+    pub(crate) fn match_html_block_start(&self, off: OFF) -> Option<HtmlBlockType> {
         if off + 1 >= self.size {
-            return 0;
+            return None;
         }
 
         if compat::every_tag_starts_html(&self.flags)
             && let Some(block_type) = self.jsx_block_type(off)
         {
-            return block_type;
+            return Some(block_type);
         }
 
-        // Type 1: <script, <pre, <style, <textarea (case insensitive)
-        // Only opening tags start type 1 blocks. Closing tags like </pre> are
-        // only END conditions for type 1, not start conditions.
+        let (name, name_end) = self.html_tag_name(off);
+        let is_named = |tag: &[u8]| helpers::ascii_case_eql(name, tag);
         if ch(self.text, off + 1) != b'/'
-            && (self.match_html_tag(off, b"script")
-                || self.match_html_tag(off, b"pre")
-                || self.match_html_tag(off, b"style")
-                || self.match_html_tag(off, b"textarea"))
+            && self.can_end_html_tag_name(name_end)
+            && (is_named(b"script")
+                || is_named(b"pre")
+                || is_named(b"style")
+                || is_named(b"textarea"))
         {
-            return 1;
+            return Some(HtmlBlockType::RawTextTag);
         }
 
-        // Type 2: <!-- (comment)
         if off + 3 < self.size
             && ch(self.text, off + 1) == b'!'
             && ch(self.text, off + 2) == b'-'
             && ch(self.text, off + 3) == b'-'
         {
-            return 2;
+            return Some(HtmlBlockType::Comment);
         }
 
-        // Type 3: <? (processing instruction)
         if ch(self.text, off + 1) == b'?' {
-            return 3;
+            return Some(HtmlBlockType::ProcessingInstruction);
         }
 
-        // Type 4: <! followed by a letter (declaration)
         if ch(self.text, off + 1) == b'!'
             && off + 2 < self.size
             && helpers::is_alpha(ch(self.text, off + 2))
         {
-            return 4;
+            return Some(HtmlBlockType::Declaration);
         }
 
-        // Type 5: <![CDATA[. This is the longest OFF-typed fixed lookahead
-        // in the parser; `parser::MAX_LOOKAHEAD` (which bounds the accepted
-        // input length) is derived from `CDATA_OPEN`, so extending it cannot
-        // silently reintroduce `off + k` overflow.
+        // This is the longest OFF-typed fixed lookahead in the parser;
+        // `parser::MAX_LOOKAHEAD` (which bounds the accepted input length) is
+        // derived from `CDATA_OPEN`, so extending it cannot silently
+        // reintroduce `off + k` overflow.
         if off + parser::MAX_LOOKAHEAD <= self.size
             && &self.text[(off + 1) as usize..(off + 1) as usize + CDATA_OPEN.len()] == CDATA_OPEN
         {
-            return 5;
+            return Some(HtmlBlockType::Cdata);
         }
 
-        // Type 6: block-level tags
-        if self.is_block_level_html_tag(off) {
-            return 6;
+        if (self.can_end_html_tag_name(name_end)
+            || (self.ch(name_end) == b'/' && self.ch(name_end + 1) == b'>'))
+            && Self::is_block_level_html_tag(name)
+        {
+            return Some(HtmlBlockType::BlockLevelTag);
         }
 
-        // Type 7: any complete open or closing tag (not interrupting paragraph)
-        if self.is_complete_html_tag(off) {
-            return 7;
-        }
-
-        0
+        self.is_complete_html_tag(off)
+            .then_some(HtmlBlockType::CompleteTag)
     }
 
     /// See `compat::every_tag_starts_html`.
-    fn jsx_block_type(&self, off: OFF) -> Option<u8> {
+    fn jsx_block_type(&self, off: OFF) -> Option<HtmlBlockType> {
         let is_closing = self.ch(off + 1) == b'/';
         let name_beg = off + if is_closing { 2 } else { 1 };
         let mut pos = name_beg;
@@ -311,26 +257,23 @@ impl Parser<'_> {
             && [&b"pre"[..], b"script", b"style"]
                 .iter()
                 .any(|raw| helpers::ascii_case_eql(name, raw));
+        let block_type = match is_raw {
+            true => HtmlBlockType::RawTextTag,
+            false => HtmlBlockType::BlockLevelTag,
+        };
         match self.ch(pos) {
-            b' ' | b'\t' | b'>' | b'\n' | b'\r' => Some(if is_raw { 1 } else { 6 }),
-            0 if pos >= self.size => Some(if is_raw { 1 } else { 6 }),
-            b'/' if self.ch(pos + 1) == b'>' => Some(6),
+            b' ' | b'\t' | b'>' | b'\n' | b'\r' => Some(block_type),
+            0 if pos >= self.size => Some(block_type),
+            b'/' if self.ch(pos + 1) == b'>' => Some(HtmlBlockType::BlockLevelTag),
             _ => None,
         }
     }
 
-    pub(crate) fn is_html_block_end_condition(&self, off: OFF, block_type: u8) -> bool {
-        // Types 6 and 7: end condition is a blank line
-        if block_type >= 6 {
-            return off >= self.size || helpers::is_newline(ch(self.text, off));
-        }
-
-        // Types 1-5: search from off to end of line for specific end patterns
+    pub(crate) fn is_html_block_end_condition(&self, off: OFF, block_type: HtmlBlockType) -> bool {
         let mut pos = off;
         while pos < self.size && !helpers::is_newline(ch(self.text, pos)) {
             match block_type {
-                1 => {
-                    // Type 1: </script>, </pre>, </style>, </textarea> (case insensitive)
+                HtmlBlockType::RawTextTag => {
                     if ch(self.text, pos) == b'<'
                         && pos + 1 < self.size
                         && ch(self.text, pos + 1) == b'/'
@@ -350,8 +293,7 @@ impl Parser<'_> {
                         }
                     }
                 }
-                2 => {
-                    // Type 2: -->
+                HtmlBlockType::Comment => {
                     if ch(self.text, pos) == b'-'
                         && pos + 2 < self.size
                         && ch(self.text, pos + 1) == b'-'
@@ -360,8 +302,7 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                3 => {
-                    // Type 3: ?>
+                HtmlBlockType::ProcessingInstruction => {
                     if ch(self.text, pos) == b'?'
                         && pos + 1 < self.size
                         && ch(self.text, pos + 1) == b'>'
@@ -369,14 +310,12 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                4 => {
-                    // Type 4: >
+                HtmlBlockType::Declaration => {
                     if ch(self.text, pos) == b'>' {
                         return true;
                     }
                 }
-                5 => {
-                    // Type 5: ]]>
+                HtmlBlockType::Cdata => {
                     if ch(self.text, pos) == b']'
                         && pos + 2 < self.size
                         && ch(self.text, pos + 1) == b']'
@@ -385,38 +324,37 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                _ => return false,
+                // The line is not blank
+                HtmlBlockType::BlockLevelTag | HtmlBlockType::CompleteTag => return false,
             }
             pos += 1;
         }
-        false
+        block_type.ends_at_blank_line()
     }
 
-    pub(crate) fn match_html_tag(&self, off: OFF, tag: &[u8]) -> bool {
-        if (off as usize) + 1 + tag.len() >= self.size as usize {
-            return false;
+    /// The letters and digits that the tag at `off` starts with, and where they end. The tag can be a closing tag.
+    fn html_tag_name(&self, off: OFF) -> (&[u8], OFF) {
+        let mut start = off + 1;
+        if self.ch(start) == b'/' {
+            start += 1;
         }
-        let start = off + 1;
-        // Allow optional / for closing tags
-        let mut pos = start;
-        if pos < self.size && ch(self.text, pos) == b'/' {
-            pos += 1;
+        let mut end = start;
+        while self.ch(end).is_ascii_alphanumeric() {
+            end += 1;
         }
-        if (pos as usize) + tag.len() > self.size as usize {
-            return false;
-        }
-        if !helpers::ascii_case_eql(&self.text[pos as usize..pos as usize + tag.len()], tag) {
-            return false;
-        }
-        pos += u32::try_from(tag.len()).expect("int cast");
+        (&self.text[start as usize..end as usize], end)
+    }
+
+    /// Whether what is at `pos` can follow a tag name: the end of the text, `>`, or white space.
+    fn can_end_html_tag_name(&self, pos: OFF) -> bool {
         if pos >= self.size {
             return true;
         }
         let after = ch(self.text, pos);
-        after == b'>' || after == b'/' || helpers::is_blank(after) || helpers::is_newline(after)
+        after == b'>' || helpers::is_blank(after) || helpers::is_newline(after)
     }
 
-    pub(crate) fn is_block_level_html_tag(&self, off: OFF) -> bool {
+    fn is_block_level_html_tag(name: &[u8]) -> bool {
         const BLOCK_TAGS: &[&[u8]] = &[
             b"address",
             b"article",
@@ -482,12 +420,9 @@ impl Parser<'_> {
             b"ul",
         ];
 
-        for tag in BLOCK_TAGS {
-            if self.match_html_tag(off, tag) {
-                return true;
-            }
-        }
-        false
+        BLOCK_TAGS
+            .iter()
+            .any(|tag| helpers::ascii_case_eql(name, tag))
     }
 
     pub(crate) fn is_complete_html_tag(&self, off: OFF) -> bool {
@@ -614,6 +549,7 @@ impl Parser<'_> {
                     pos += 1;
                 } else {
                     // Unquoted value
+                    let value_start = pos;
                     while pos < self.size
                         && !helpers::is_blank(ch(self.text, pos))
                         && !helpers::is_newline(ch(self.text, pos))
@@ -626,6 +562,9 @@ impl Parser<'_> {
                     {
                         pos += 1;
                     }
+                    if pos == value_start {
+                        return false;
+                    }
                 }
             }
         }
@@ -637,7 +576,8 @@ impl Parser<'_> {
         pos >= self.size || helpers::is_newline(ch(self.text, pos))
     }
 
-    pub(crate) fn is_table_underline(&mut self, off: OFF) -> TableUnderlineResult {
+    /// The number of columns. Fills `table_alignments`.
+    pub(crate) fn match_table_underline(&mut self, off: OFF) -> Option<u32> {
         let mut pos = off;
         let mut col_count: u32 = 0;
         let mut had_pipe = false;
@@ -666,10 +606,7 @@ impl Parser<'_> {
             }
 
             if dash_count == 0 {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
 
             let has_right_colon = pos < self.size && ch(self.text, pos) == b':';
@@ -694,10 +631,7 @@ impl Parser<'_> {
 
             col_count += 1;
             if col_count > types::TABLE_MAXCOLCOUNT {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
 
             // Skip whitespace
@@ -718,24 +652,15 @@ impl Parser<'_> {
             } else if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
                 break;
             } else {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
         }
 
         if col_count == 0 || (!had_pipe && !had_colon && col_count < 2) {
-            return TableUnderlineResult {
-                is_underline: false,
-                col_count: 0,
-            };
+            return None;
         }
 
-        TableUnderlineResult {
-            is_underline: true,
-            col_count,
-        }
+        Some(col_count)
     }
 
     /// Count the number of pipe-delimited columns in a table row.
@@ -810,10 +735,9 @@ impl Parser<'_> {
         if off >= self.size || self.is_hr_line(off) {
             return false;
         }
-        let mark = self.is_container_mark(indentation.indent, off);
-        if !mark.is_container {
+        let Some(mark) = self.match_container_mark(indentation.indent, off) else {
             return false;
-        }
+        };
         if matches!(mark.container.ch, b'>' | b'^') {
             return true;
         }
@@ -840,22 +764,18 @@ impl Parser<'_> {
             && (after >= self.size || helpers::is_newline(ch(self.text, after)))
     }
 
-    pub(crate) fn is_container_mark(&self, indent: u32, off: OFF) -> ContainerMarkResult {
+    pub(crate) fn match_container_mark(
+        &self,
+        indent: u32,
+        off: OFF,
+    ) -> Option<ContainerMarkResult> {
         if off >= self.size {
-            return ContainerMarkResult {
-                is_container: false,
-                container: Container::default(),
-                off,
-            };
+            return None;
         }
 
         // md4c: indent >= code_indent_offset means this is indented code, not a container
         if indent >= self.code_indent_offset {
-            return ContainerMarkResult {
-                is_container: false,
-                container: Container::default(),
-                off,
-            };
+            return None;
         }
 
         let c = ch(self.text, off);
@@ -865,8 +785,7 @@ impl Parser<'_> {
         // indent are handled by the caller via lineIndentation + the
         // whitespace adjustment logic, matching md4c's behavior.
         if c == b'>' {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: b'>',
                     mark_indent: indent,
@@ -874,14 +793,13 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
 
         // The definition of a footnote: [^label]:
         if c == b'[' && self.flags.footnotes {
             if let Some(mark_end) = self.footnote_definition_mark_end(off) {
-                return ContainerMarkResult {
-                    is_container: true,
+                return Some(ContainerMarkResult {
                     container: Container {
                         ch: b'^',
                         mark_indent: indent,
@@ -889,7 +807,7 @@ impl Parser<'_> {
                         ..Container::default()
                     },
                     off: mark_end,
-                };
+                });
             }
         }
 
@@ -906,8 +824,7 @@ impl Parser<'_> {
             if fence_len >= 3 && starts_name && self.directives.len() < 32 {
                 let rest = &self.text[name as usize..];
                 let len = bun_core::strings::index_of_any(rest, b"\r\n").unwrap_or(rest.len());
-                return ContainerMarkResult {
-                    is_container: true,
+                return Some(ContainerMarkResult {
                     container: Container {
                         ch: b':',
                         start: fence_len,
@@ -916,7 +833,7 @@ impl Parser<'_> {
                         ..Container::default()
                     },
                     off: name + len as OFF,
-                };
+                });
             }
         }
 
@@ -927,8 +844,7 @@ impl Parser<'_> {
             && off + 1 < self.size
             && helpers::is_blank(ch(self.text, off + 1))
         {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: c,
                     mark_indent: indent,
@@ -936,14 +852,13 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
         // Empty unordered list item: marker followed by newline or EOF
         if (c == b'-' || c == b'+' || c == b'*')
             && (off + 1 >= self.size || helpers::is_newline(ch(self.text, off + 1)))
         {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: c,
                     mark_indent: indent,
@@ -951,7 +866,7 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
 
         // Ordered list: digits followed by . or )
@@ -968,8 +883,7 @@ impl Parser<'_> {
                 if pos < self.size && helpers::is_blank(ch(self.text, pos)) {
                     // contents_indent = indent + marker_width (digits + delimiter)
                     let mark_width = pos - off;
-                    return ContainerMarkResult {
-                        is_container: true,
+                    return Some(ContainerMarkResult {
                         container: Container {
                             ch: delim,
                             start: num,
@@ -978,13 +892,12 @@ impl Parser<'_> {
                             ..Container::default()
                         },
                         off: pos,
-                    };
+                    });
                 }
                 // Empty list item
                 if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
                     let mark_width = pos - off;
-                    return ContainerMarkResult {
-                        is_container: true,
+                    return Some(ContainerMarkResult {
                         container: Container {
                             ch: delim,
                             start: num,
@@ -993,15 +906,11 @@ impl Parser<'_> {
                             ..Container::default()
                         },
                         off: pos,
-                    };
+                    });
                 }
             }
         }
 
-        ContainerMarkResult {
-            is_container: false,
-            container: Container::default(),
-            off,
-        }
+        None
     }
 }

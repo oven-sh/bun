@@ -1,9 +1,9 @@
 import { spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDir } from "harness";
-import { dirname, join } from "path";
+import { delimiter, dirname, join } from "path";
 
 let cwd: string | undefined;
 
@@ -19,6 +19,30 @@ describe("bun", () => {
     expect(stdout.toString()).toBeEmpty();
     expect(stderr.toString()).toMatch(/Script not found/);
     expect(exitCode).toBe(1);
+  });
+
+  test("$PATH has node_modules/.bin of the cwd and of each parent once", async () => {
+    using dir = tempDir("run-path-entries", {
+      "package.json": JSON.stringify({ scripts: { path: "echo $PATH" } }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "--shell=bun", "path"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    const expected: string[] = [];
+    for (let parent = String(dir); ; parent = dirname(parent)) {
+      expected.push(join(parent, "node_modules", ".bin"));
+      if (parent === dirname(parent)) break;
+    }
+    const bins = stdout.split(delimiter).filter(entry => entry.endsWith(".bin"));
+    expect(bins.slice(0, expected.length)).toEqual(expected);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
   });
 
   test("an empty-string script value is not a runnable script", () => {
@@ -114,6 +138,23 @@ test.if(isWindows)("[windows] A file in drive root runs", async () => {
   }
 });
 
+test.if(isWindows).each([[[]], [["run"]]])(
+  "[windows] reports a missing absolute script path longer than 1024 bytes as not found: bun %j",
+  async args => {
+    const missing = "C:\\" + Buffer.alloc(1100, "a").toString() + ".js";
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args, missing],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Module not found");
+    expect(exitCode).toBe(1);
+  },
+);
+
 // Ctrl+C on a terminal reaches `bun run` and the script together (same pgroup /
 // same console). `bun run` must leave it to the script and report its exit; on
 // Windows it used to die first with STATUS_CONTROL_C_EXIT. The script raises the
@@ -148,6 +189,7 @@ const raiseCtrlC = `
 async function runInTerminal(cmd: string[], cwd: string) {
   let output = "";
   const decoder = new TextDecoder();
+  const eof = Promise.withResolvers<void>();
   await using proc = Bun.spawn({
     cmd,
     cwd,
@@ -159,9 +201,11 @@ async function runInTerminal(cmd: string[], cwd: string) {
       data(_t, chunk: Uint8Array) {
         output += decoder.decode(chunk, { stream: true });
       },
+      exit: () => eof.resolve(),
     },
   });
-  const exitCode = await proc.exited;
+  // The last frame of a pseudoconsole comes after the exit of the process.
+  const [exitCode] = await Promise.all([proc.exited, eof.promise]);
   proc.terminal?.close();
   output += decoder.decode();
   return { text: Bun.stripANSI(output), exitCode, signalCode: proc.signalCode };
@@ -200,12 +244,14 @@ for (const mode of ctrlCModes) {
   // wait-and-cooperative-exit. The child does its cleanup on the first Ctrl+C and
   // dies of the second; `bun run` must still be around for both.
   test.concurrent(`a script killed by Ctrl+C stops bun run (${mode.name})`, async () => {
+    // The shell gets each Ctrl+C from `bun run` too. Without a trap, bash ends at once if that lands between two waits.
+    const trap = !isWindows && mode.name === "--shell=system" ? "trap 'trap - INT; kill -INT $$' INT; " : "";
     using dir = tempDir("run-ctrl-c-dies", {
       "package.json": JSON.stringify({
         name: "t",
         scripts: {
           // cmd.exe sequences with `&`; sh and the bun shell with `;`.
-          go: `bun child.js ${isWindows && mode.name === "--shell=system" ? "&" : ";"} bun -e "console.log(String.fromCharCode(78,79,80,69))"`,
+          go: `${trap}bun child.js ${isWindows && mode.name === "--shell=system" ? "&" : ";"} bun -e "console.log(String.fromCharCode(78,79,80,69))"`,
         },
       }),
       "node_modules/.bin/childbin":
@@ -241,6 +287,67 @@ for (const mode of ctrlCModes) {
   });
 }
 
+// A signal that arrives before `bun run` knows the script's pid is forwarded once the spawn returns.
+// `bun run` blocks every signal during the spawn, which is visible in /proc/<pid>/status.
+test.skipIf(!isLinux)(
+  "forwards a signal that arrives while bun run is spawning the script",
+  async () => {
+    using dir = tempDir("run-signal-in-spawn", {
+      "package.json": JSON.stringify({ name: "t", scripts: { go: "kill -INT $$" } }),
+    });
+
+    async function run() {
+      // Stops the polling loops if `bun run` never reaches the spawn.
+      const deadline = performance.now() + 10_000;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "run", "--shell=system", "go"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const look = () => {
+        const status = readFileSync(`/proc/${proc.pid}/status`, "latin1");
+        // A signal set is 16 hex digits. SIGINT (2) is in the last digit.
+        const sigint = (set: string) => (parseInt(status[status.indexOf(set) + set.length + 15], 16) & 2) !== 0;
+        return {
+          state: status[status.indexOf("State:\t") + 7],
+          // SIGINT is blocked, and the handler that forwards it is installed.
+          inSpawn: sigint("SigBlk:\t") && sigint("SigCgt:\t"),
+        };
+      };
+      let inSpawn = false;
+      try {
+        let now = look();
+        while (!now.inSpawn && now.state !== "Z" && performance.now() < deadline) now = look();
+        if (now.inSpawn) {
+          proc.kill("SIGSTOP");
+          while (now.state !== "T" && now.state !== "Z" && performance.now() < deadline) now = look();
+          inSpawn = now.state === "T" && now.inSpawn;
+          if (inSpawn) proc.kill("SIGINT");
+          proc.kill("SIGCONT");
+        }
+      } catch (e: any) {
+        // `bun run` already exited.
+        if (e.code !== "ENOENT" && e.code !== "ESRCH") throw e;
+      }
+      const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+      return { inSpawn, stderr, signalCode: proc.signalCode };
+    }
+
+    // A run that wasn't stopped during the spawn proves nothing, so retry.
+    let stoppedInSpawn = false;
+    for (let attempt = 0; attempt < 20 && !stoppedInSpawn; attempt++) {
+      const { inSpawn, ...end } = await run();
+      expect(end).toEqual({ stderr: "$ kill -INT $$\n", signalCode: "SIGINT" });
+      stoppedInSpawn = inSpawn;
+    }
+    expect(stoppedInSpawn).toBe(true);
+  },
+  // 20 runs of a debug build need more than the default 5 seconds.
+  30_000,
+);
+
 describe.concurrent.each([
   ["ESC [ 2 K", "\x1b[2K", "\\x1b[2K"],
   ["CR", "\r", "\\r"],
@@ -275,7 +382,7 @@ describe.concurrent.each([
     expect(exitCode).toBe(0);
   });
 
-  test("in the line that says what runs", async () => {
+  test("in the line that prints the command", async () => {
     const { stdout, stderr, exitCode } = await run(`a${raw}b`);
     expect(stderr).toBe(`$ echo 'c${spelled}d'\n`);
     expect(stdout).toBe(`c${raw}d\n`);

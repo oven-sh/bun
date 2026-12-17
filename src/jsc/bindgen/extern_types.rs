@@ -1,9 +1,12 @@
 //! Rust side of `src/jsc/bindings/Bindgen/Extern*.h`. The generated conversion that reads a value takes ownership.
 
 use core::ffi::{c_uint, c_void};
+use core::ptr::NonNull;
 
-use super::JsHeap;
-use crate::{JSGlobalObject, JSValue, MarkedArgumentBuffer};
+use bun_core::ffi::FfiSlice;
+
+use super::{Callable, JsHeap, JsLocal, Maybe};
+use crate::{JSGlobalObject, JSObject, JSValue};
 
 /// `WTF::StringImpl*` carrying one ref, or null.
 pub type ExternString = *mut bun_core::WTFStringImplStruct;
@@ -16,6 +19,30 @@ pub fn adopt_string(ptr: ExternString) -> bun_core::String {
         return bun_core::String::EMPTY;
     }
     string
+}
+
+/// # Safety
+/// As [`ExternString`] says.
+#[inline]
+pub unsafe fn adopt_wtf_string(ptr: ExternString) -> bun_core::WTFString {
+    if ptr.is_null() {
+        return bun_core::WTFString::empty();
+    }
+    // SAFETY: forwarded.
+    unsafe { bun_core::WTFString::adopt(ptr) }
+}
+
+/// The characters of a JS string that the C++ host function's frame keeps alive until it returns.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct ExternStringView(bun_core::EncodedSlice<'static>);
+impl ExternStringView {
+    /// # Safety
+    /// The host function that passed this is the call `heap` belongs to.
+    #[inline(always)]
+    pub unsafe fn get<'a>(self, _: &JsHeap<'a>) -> bun_core::StringView<'a> {
+        bun_core::StringView::from_encoded(self.0)
+    }
 }
 
 /// What `std::optional<T>` lowers to.
@@ -83,7 +110,7 @@ impl<T: Copy> ExternVector<T> {
     }
 }
 
-/// Bytes in the C++ host function's frame, or in a JS value that frame keeps alive, until it returns.
+/// Bytes in the C++ host function's frame, or in a JS value that frame keeps alive, until it returns. Another thread can write those of a shared buffer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExternBytes {
@@ -110,6 +137,23 @@ impl ExternBytes {
     }
 }
 
+/// Arguments in the caller's frame, which holds them until the host function returns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExternVariadicArguments {
+    data: *const JSValue,
+    length: usize,
+}
+impl ExternVariadicArguments {
+    /// # Safety
+    /// The host function that passed this is the call `heap` belongs to.
+    #[inline(always)]
+    pub unsafe fn get<'a>(self, _: &JsHeap<'a>) -> &'a [JsLocal<'a>] {
+        // SAFETY: C++ never passes a null pointer, and the frame holds the values.
+        unsafe { JsLocal::slice_from_raw_parts(self.data, self.length) }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExternWithValue<T: Copy> {
@@ -118,18 +162,36 @@ pub struct ExternWithValue<T: Copy> {
 }
 
 unsafe extern "C" {
-    pub(super) fn Bun__Bindgen__constructArray(
-        global: *mut JSGlobalObject,
-        values: *mut MarkedArgumentBuffer,
-    ) -> JSValue;
+    /// `value` is a `BufferSource`, or holds a `Blob` whose bytes are in memory.
+    pub(super) safe fn Bun__Bindgen__bytesOfBlobOrBuffer(value: JSValue) -> ExternBytes;
+    /// As above. Always sets `is_shared`.
+    pub(super) safe fn Bun__Bindgen__bytesOfBlobOrBufferAndIsShared(
+        value: JSValue,
+        is_shared: &mut bool,
+    ) -> ExternBytes;
     pub(super) fn Bun__Bindgen__constructArrayFromValues(
         global: *mut JSGlobalObject,
         values: *const JSValue,
         count: usize,
     ) -> JSValue;
+    pub(super) fn Bun__Bindgen__createNullPrototypeObject(
+        global: *mut JSGlobalObject,
+        first_member_name_index: u32,
+        values: *const JSValue,
+        count: usize,
+    ) -> JSValue;
+    pub(super) fn Bun__Bindgen__createObjectOfTwo(
+        global: *mut JSGlobalObject,
+        first_member_name_index: u32,
+        dictionary_index: u32,
+        first: JSValue,
+        second: JSValue,
+    ) -> JSValue;
     pub(super) fn Bun__Bindgen__createObject(
         global: *mut JSGlobalObject,
         first_member_name_index: u32,
+        dictionary_index: u32,
+        has_every_member: bool,
         values: *const JSValue,
         count: usize,
     ) -> JSValue;
@@ -137,6 +199,72 @@ unsafe extern "C" {
         global: *mut JSGlobalObject,
         index: u32,
     ) -> JSValue;
+    pub(super) safe fn Bun__Bindgen__exceptionPresenceMatches(
+        global: &JSGlobalObject,
+        should_have_exception: bool,
+    ) -> bool;
+    pub(super) fn Bun__Bindgen__putRecordEntry(
+        global: &JSGlobalObject,
+        record: JSValue,
+        key: *const u8,
+        key_length: usize,
+        value: JSValue,
+    ) -> bool;
+    pub(super) safe fn Bun__Bindgen__tryCopyString(
+        global: &JSGlobalObject,
+        text: &bun_core::EncodedSlice<'_>,
+    ) -> JSValue;
+    pub(super) fn Bun__Bindgen__constructorForClass(
+        global: &JSGlobalObject,
+        class_index: u32,
+    ) -> JSValue;
+    pub(super) safe fn Bun__Bindgen__mayHaveToStop(heap: &JsHeap<'_>) -> bool;
+    pub(super) safe fn Bun__Bindgen__isWithinHeapLimit(heap: &JsHeap<'_>) -> bool;
+    pub(super) safe fn Bun__Bindgen__defaultGlobalObject<'h, 'a>(
+        heap: &'h JsHeap<'a>,
+    ) -> &'h JsHeap<'a>;
+    pub(super) safe fn JSC__JSObject__realmMayBeNull(
+        object: JsLocal<'_, JSObject>,
+    ) -> Option<NonNull<JSGlobalObject>>;
+    pub(super) safe fn JSC__JSObject__call<'a>(
+        function: JsLocal<'a, Callable>,
+        global: &JSGlobalObject,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+    ) -> Maybe<'a>;
+    pub(super) safe fn Bun__Bindgen__throwToCaller(global: &JSGlobalObject, value: JSValue);
+    pub(super) safe fn JSC__JSObject__callOrReport<'a>(
+        function: JsLocal<'a, Callable>,
+        global: &JSGlobalObject,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+        is_stopped: &mut bool,
+    ) -> Maybe<'a>;
+    pub(super) fn JSC__JSObject__forEachWithIteratorMethod(
+        iterable: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+        method: JsLocal<'_, Callable>,
+        context: *mut c_void,
+        callback: *const c_void,
+    );
+    /// Aborts if `error` is none.
+    pub(super) safe fn JSC__ErrorInstance__putUnderAtom<'a>(
+        error: JSValue,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, crate::JSAtomString>,
+        value: JsLocal<'a>,
+    );
+    pub(super) safe fn JSC__createStackOverflowError(heap: &JsHeap<'_>) -> JSValue;
+    pub(super) safe fn WebCore__createNotEnoughArgumentsError(heap: &JsHeap<'_>) -> JSValue;
+    /// `unthrown`, or what is pending if that is empty. False if it took a termination.
+    pub(super) safe fn WebCore__reportException(global: &JSGlobalObject, unthrown: JSValue)
+    -> bool;
+    pub(super) fn Bun__Bindgen__globalObjectOf(wrapper: *mut c_void) -> *mut JSGlobalObject;
+    pub(super) fn Bun__Bindgen__notifyInitialized(
+        global: *mut JSGlobalObject,
+        cell: *mut c_void,
+        extra_memory_size: usize,
+    );
     pub(super) fn Bun__Bindgen__setInternalField(
         global: *mut JSGlobalObject,
         cell: *mut c_void,

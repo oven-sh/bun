@@ -1,17 +1,20 @@
-// Generates `eslint8.rs`: what the last ESLint that reads `.eslintrc.*` has and the ESLint that the rules here are ports of has
-// not, or has in another way.
+// Generates `eslint8.rs`: what the last ESLint that reads `.eslintrc.*` has that today's ESLint, which the built-in
+// rules are ports of, lacks or does differently.
 //
-//   ESLINT_8_DIR=<node_modules/eslint of 8.57.1> ESLINT_DIR=<node_modules/eslint of today> node generate-eslint8.mjs
+//   ESLINT_8_DIR=<node_modules/eslint of 8.57.1> ESLINT_9_DIR=<.. of 9.39.5> ESLINT_DIR=<.. of today> node generate-eslint8.mjs
 
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 
 const requireFrom8 = createRequire(join(resolve(process.env.ESLINT_8_DIR), "package.json"));
+const requireFrom9 = createRequire(join(resolve(process.env.ESLINT_9_DIR), "package.json"));
 const requireFromToday = createRequire(join(resolve(process.env.ESLINT_DIR), "package.json"));
 const rules8 = new Map(requireFrom8("./lib/rules"));
+const rules9 = new Map(requireFrom9("./lib/rules"));
 const rulesToday = new Map(requireFromToday("./lib/rules"));
-const { configs } = requireFrom8("@eslint/js");
+const configs8 = requireFrom8("@eslint/js").configs;
+const configs9 = requireFrom9("@eslint/js").configs;
 const { environments } = requireFrom8("@eslint/eslintrc").Legacy;
 
 const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
@@ -20,26 +23,32 @@ const quoted = text => {
   return `r##"${text}"##`;
 };
 
-const flags = (name, { meta }) =>
-  [
-    name in configs.recommended.rules && "RECOMMENDED",
-    name in configs.all.rules && "ALL",
-    meta.fixable && "FIXABLE",
-    meta.hasSuggestions && "SUGGESTS",
-  ]
-    .filter(Boolean)
-    .join(" | ") || "0";
-for (const [name, severity] of Object.entries({ ...configs.recommended.rules, ...configs.all.rules }))
-  if (severity !== "error" || !rules8.has(name)) throw new Error(`${name}: ${severity}`);
-// Those are in ../deprecated_data.rs. All of them are rules of ESLint 8 too.
+const flags = (name, rule, configs) =>
+  rule === undefined
+    ? "ABSENT"
+    : [
+        name in configs.recommended.rules && "RECOMMENDED",
+        name in configs.all.rules && "ALL",
+        rule.meta.fixable && "FIXABLE",
+        rule.meta.hasSuggestions && "SUGGESTS",
+      ]
+        .filter(Boolean)
+        .join(" | ") || "0";
+for (const [configs, rules] of [
+  [configs8, rules8],
+  [configs9, rules9],
+])
+  for (const [name, severity] of Object.entries({ ...configs.recommended.rules, ...configs.all.rules }))
+    if (severity !== "error" || !rules.has(name)) throw new Error(`${name}: ${severity}`);
+// These are in ../deprecated_data.rs. ESLint 8 has all of them too.
 const isAboutLayout = name => {
   const replacedBy = rulesToday.get(name)?.meta.deprecated?.replacedBy ?? [];
   return replacedBy.length > 0 && replacedBy.every(it => it.plugin?.name === "@stylistic/eslint-plugin");
 };
 for (const name of rulesToday.keys()) if (isAboutLayout(name) && !rules8.has(name)) throw new Error(name);
-const names = [...rules8.keys()].filter(name => !isAboutLayout(name)).sort(byBytes);
+const names = [...new Set([...rules8.keys(), ...rules9.keys()])].filter(name => !isAboutLayout(name)).sort(byBytes);
 
-// As in ../schema/generate-schemas.mjs.
+// Same as in ../schema/generate-schemas.mjs.
 const strip = (schema, isMap = false) => {
   if (Array.isArray(schema)) return schema.map(it => strip(it));
   if (schema === null || typeof schema !== "object") return schema;
@@ -55,52 +64,73 @@ const strip = (schema, isMap = false) => {
   );
 };
 const schemaOf = rule => JSON.stringify(strip(rule?.meta.schema ?? []));
-const schemas = names.filter(name => schemaOf(rules8.get(name)) !== schemaOf(rulesToday.get(name)));
+// `[name, schema, the last major version that has it]`
+const schemas = [];
+for (const name of names) {
+  const [in8, in9] = [rules8, rules9].map(rules => (rules.has(name) ? schemaOf(rules.get(name)) : undefined));
+  const today = schemaOf(rulesToday.get(name));
+  if (in8 === today && in9 !== undefined && in9 !== today) throw new Error(name);
+  if (in8 !== undefined && in8 !== today && in8 !== in9) schemas.push([name, in8, 8]);
+  if (in9 !== undefined && in9 !== today) schemas.push([name, in9, 9]);
+}
 
-// A message that has another id today.
+// Messages whose id has changed since.
 const renamed = { "no-implicit-coercion": { implicitCoercion: "useRecommendation" } };
 const placeholders = text => [...text.matchAll(/\{\{\s*([^}\s]+)\s*\}\}/gu)].map(it => it[1]).sort();
+// Messages that had no placeholders.
+const plain = { "no-useless-assignment": ["unnecessaryAssignment"] };
+// `[id, text]` of today's message `id` in the rule of an earlier version, if it's to be used in its place.
+const messageBefore = (rule, name, id, text) => {
+  const before = rule?.meta.messages ?? {};
+  const idBefore = id in before ? id : (renamed[name]?.[id] ?? id);
+  // Today's message under the old id of a renamed message is only a suggestion.
+  if (!(idBefore in before) || before[idBefore] === text || Object.values(renamed[name] ?? {}).includes(id)) return;
+  // If the placeholders differ, the data for them differs too, so the old text can't be filled in.
+  const isSame = String(placeholders(before[idBefore])) === String(placeholders(text));
+  if (isSame || plain[name]?.includes(id)) return [idBefore, before[idBefore]];
+};
 const messages = [];
 for (const name of names) {
-  const before = rules8.get(name).meta.messages ?? {};
   for (const [id, text] of Object.entries(rulesToday.get(name)?.meta.messages ?? {})) {
-    const idBefore = renamed[name]?.[id] ?? id;
-    // What another message has become is only suggested today.
-    if (!(idBefore in before) || before[idBefore] === text || Object.values(renamed[name] ?? {}).includes(id)) continue;
-    // With other placeholders the values are others, too.
-    if (String(placeholders(before[idBefore])) === String(placeholders(text)))
-      messages.push([name, id, idBefore, before[idBefore]]);
+    const [in8, in9] = [rules8, rules9].map(rules => messageBefore(rules.get(name), name, id, text));
+    // A row for ESLint 9 is used for ESLint 8 too.
+    if (in9 && !in8 && rules8.has(name)) throw new Error(`${name}: ${id}`);
+    if (in8 && String(in8) !== String(in9)) messages.push([name, id, ...in8, 8]);
+    if (in9) messages.push([name, id, ...in9, 9]);
   }
 }
 
-const bytes = schemas.reduce((sum, name) => sum + schemaOf(rules8.get(name)).length, 0);
+const bytes = schemas.reduce((sum, it) => sum + it[1].length, 0);
 writeFileSync(
   join(import.meta.dirname, "eslint8.rs"),
-  `//! Generated by \`generate-eslint8.mjs\` from eslint ${requireFrom8("./package.json").version}, compared with eslint ${requireFromToday("./package.json").version}. Not edited by hand.
+  `//! Generated by \`generate-eslint8.mjs\` from eslint ${requireFrom8("./package.json").version} and ${requireFrom9("./package.json").version}, compared with eslint ${requireFromToday("./package.json").version}. Not edited by hand.
 //!
-//! What the configuration files of ESLint 8 mean by \`eslint:recommended\` and \`eslint:all\`, which rules and environments there are
-//! for them, and what its rules say and accept where that has changed since.
+//! What \`eslint:recommended\` and \`eslint:all\` mean in ESLint 8's config files, which ESLint 9 reads too, which rules
+//! and environments exist for them, and the rules' messages and schemas where they have changed since.
 
 use crate::linter::registry::formatting_rule;
 use crate::options::Json;
 use crate::rule::{Message, Meta, Plugin};
 
-/// It is in \`eslint:recommended\`.
+/// The rule is in \`eslint:recommended\`.
 pub(super) const RECOMMENDED: u8 = 1;
-/// It is in \`eslint:all\`.
+/// The rule is in \`eslint:all\`.
 pub(super) const ALL: u8 = 2;
 /// \`meta.fixable\`
 const FIXABLE: u8 = 4;
 /// \`meta.hasSuggestions\`
 const SUGGESTS: u8 = 8;
+/// That version doesn't have the rule.
+const ABSENT: u8 = 16;
 
-/// All rules but [those about layout that are deprecated today](formatting_rule), sorted by name.
+/// All rules except [the layout rules that are deprecated today](formatting_rule), sorted by name, each with its flags in
+/// ESLint 8 and in ESLint 9.
 #[rustfmt::skip]
-static RULES: [(&str, u8); ${names.length}] = [
-${names.map(name => `    ("${name}", ${flags(name, rules8.get(name))}),`).join("\n")}
+static RULES: [(&str, u8, u8); ${names.length}] = [
+${names.map(name => `    ("${name}", ${flags(name, rules8.get(name), configs8)}, ${flags(name, rules9.get(name), configs9)}),`).join("\n")}
 ];
 
-/// The environments that are built in, sorted by name.
+/// The built-in environments, sorted by name.
 #[rustfmt::skip]
 static ENVIRONMENTS: [&str; ${environments.size}] = [
 ${[...environments.keys()]
@@ -109,60 +139,63 @@ ${[...environments.keys()]
   .join("\n")}
 ];
 
-/// The rule, the id of a message of it here, and that message there.
+/// The rule, a message's id in today's rule, that message in an earlier ESLint, and the last major version that has it.
 #[rustfmt::skip]
-static MESSAGES: [(&str, &str, Message); ${messages.length}] = [
-${messages.map(([name, id, idBefore, text]) => `    ("${name}", "${id}", Message::new("${idBefore}", ${quoted(text)})),`).join("\n")}
+static MESSAGES: [(&str, &str, &Message, u8); ${messages.length}] = [
+${messages.map(([name, id, idBefore, text, last]) => `    ("${name}", "${id}", &Message::new("${idBefore}", ${quoted(text)}), ${last}),`).join("\n")}
 ];
 
-/// \`meta.schema\` as JSON, where it is not what \`schema::data\` has. Sorted by the name of the rule.
+/// \`meta.schema\` as JSON, where it differs from \`schema::data\`, and the last major version that has it. Sorted by rule name.
 #[rustfmt::skip]
-static SCHEMAS: [(&str, &str); ${schemas.length}] = [
-${schemas.map(name => `    ("${name}", ${quoted(schemaOf(rules8.get(name)))}),`).join("\n")}
+static SCHEMAS: [(&str, &str, u8); ${schemas.length}] = [
+${schemas.map(([name, schema, last]) => `    ("${name}", ${quoted(schema)}, ${last}),`).join("\n")}
 ];
 
-fn flags_of(name: &[u8]) -> Option<u8> {
+/// In all of these, \`major\` is 8 or 9.
+fn flags_of(name: &[u8], major: u8) -> Option<u8> {
     let at = RULES.binary_search_by(|it| it.0.as_bytes().cmp(name));
-    Some(RULES.get(at.ok()?)?.1)
+    let rule = RULES.get(at.ok()?)?;
+    Some(if major == 8 { rule.1 } else { rule.2 }).filter(|it| *it != ABSENT)
 }
 
-/// Whether there is a rule called \`name\`.
-pub(super) fn has_rule(name: &[u8]) -> bool {
-    flags_of(name).is_some() || formatting_rule(name).is_some()
+/// True if ESLint \`major\` has a rule named \`name\`.
+pub(super) fn has_rule(name: &[u8], major: u8) -> bool {
+    flags_of(name, major).is_some() || formatting_rule(name).is_some()
 }
 
-/// The names of the rules with \`flag\`: [\`RECOMMENDED\`], [\`ALL\`].
-pub(super) fn rules_with(flag: u8) -> impl Iterator<Item = &'static str> {
+/// The names of the rules with \`flag\`, which is [\`RECOMMENDED\`] or [\`ALL\`].
+pub(super) fn rules_with(flag: u8, major: u8) -> impl Iterator<Item = &'static str> {
     RULES
         .iter()
-        .filter(move |it| it.1 & flag != 0)
+        .filter(move |it| (if major == 8 { it.1 } else { it.2 }) & flag != 0)
         .map(|it| it.0)
 }
 
-/// Whether there is an environment called \`name\`.
+/// True if there's an environment named \`name\`.
 pub(super) fn has_environment(name: &[u8]) -> bool {
     ENVIRONMENTS
         .binary_search_by(|it| it.as_bytes().cmp(name))
         .is_ok()
 }
 
-/// \`meta.schema\` of the rule called \`name\`, if it is another than that of today.
-pub(super) fn schema_of(name: &[u8]) -> Option<Json> {
-    let at = SCHEMAS.binary_search_by(|it| it.0.as_bytes().cmp(name));
-    crate::json::parse(SCHEMAS.get(at.ok()?)?.1.as_bytes())
+/// The \`meta.schema\` of the rule named \`name\`, if it differs from today's.
+pub(super) fn schema_of(name: &[u8], major: u8) -> Option<Json> {
+    let from = SCHEMAS.partition_point(|it| it.0.as_bytes() < name);
+    let mut of_rule = (SCHEMAS.get(from..)?.iter()).take_while(|it| it.0.as_bytes() == name);
+    crate::json::parse(of_rule.find(|it| major <= it.2)?.1.as_bytes())
 }
 
-/// \`message\` of the rule \`meta\`, as it was.
-pub(crate) fn message_of(meta: &Meta, message: Message) -> Message {
+/// The rule \`meta\`'s \`message\` in ESLint \`major\`.
+pub(crate) fn message_of(meta: &Meta, message: Message, major: u8) -> Message {
     let mut all = MESSAGES.iter().filter(|_| meta.plugin == Plugin::Eslint);
-    all.find(|it| it.0 == meta.name && it.1 == message.id)
+    all.find(|it| it.0 == meta.name && it.1 == message.id && major <= it.3)
         .map_or(message, |it| it.2)
 }
 
-/// Whether the rule \`meta\` fixes anything, and whether it suggests anything.
-pub(crate) fn changes_of(meta: &Meta) -> (bool, bool) {
+/// Returns whether the rule \`meta\` has fixes, and whether it has suggestions, in ESLint \`major\`.
+pub(crate) fn changes_of(meta: &Meta, major: u8) -> (bool, bool) {
     let flags = match meta.plugin {
-        Plugin::Eslint => flags_of(meta.name.as_bytes()),
+        Plugin::Eslint => flags_of(meta.name.as_bytes(), major),
         _ => None,
     };
     flags.map_or((true, true), |it| (it & FIXABLE != 0, it & SUGGESTS != 0))

@@ -1,9 +1,9 @@
 use bun_lint::prelude::*;
-use bun_lint::selector::{self, EsNode, Selector};
+use bun_lint::selector::{self, EsNode, Phase, Selector};
 
 /// Disallow specified syntax.
 pub struct NoRestrictedSyntax {
-    /// In the order in which ESLint calls the listeners for a node.
+    /// In the order ESLint calls a node's listeners.
     restrictions: Vec<Restriction>,
 }
 
@@ -12,7 +12,7 @@ struct Restriction {
     message: Box<[u8]>,
 }
 
-const RESTRICTED_SYNTAX: Message = Message::new("restrictedSyntax", "{{message}}");
+const RESTRICTED_SYNTAX: &Message = &Message::new("restrictedSyntax", "{{message}}");
 
 fn selector_of(option: &Json) -> Option<&[u8]> {
     option.as_str().or_else(|| option.get(b"selector")?.as_str())
@@ -21,7 +21,7 @@ fn selector_of(option: &Json) -> Option<&[u8]> {
 impl Rule for NoRestrictedSyntax {
     const META: Meta = Meta::eslint("no-restricted-syntax", Kind::Suggestion);
     const ON: On = On::new().nodes(NodeTags::ALL).finish();
-    /// What matches, with the index of the restriction.
+    /// The matching nodes, each with the index of its restriction.
     type State<'a> = Vec<(EsNode<'a>, usize)>;
 
     fn new(options: &Options) -> Self {
@@ -34,7 +34,7 @@ impl Rule for NoRestrictedSyntax {
                 Some(message) if !message.is_empty() => message.into(),
                 _ => [b"Using '", source, b"' is not allowed."].concat().into(),
             };
-            // The listeners are the properties of an object, named by the selectors.
+            // ESLint's listeners are properties of an object keyed by selector, so a repeated selector overwrites.
             if let Some(same) = restrictions.iter_mut().find(|it| it.selector.source() == source) {
                 same.message = message;
             } else if let Ok(selector) = Selector::parse(source) {
@@ -79,7 +79,8 @@ impl Rule for NoRestrictedSyntax {
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
         let mut found = std::mem::take(&mut cx.state);
         if self.restrictions.len() > 1 {
-            selector::sort_as_called(&mut found, |i| self.restrictions.get(i).is_some_and(|it| it.selector.is_exit()));
+            let phase = |i: usize| self.restrictions.get(i).map_or(Phase::Enter, |it| it.selector.phase());
+            selector::sort_as_called(&mut found, phase);
         }
         for (node, i) in found {
             if let Some(restriction) = self.restrictions.get(i) {

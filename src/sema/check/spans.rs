@@ -1,6 +1,6 @@
-//! End positions. The HIR stores the end of a node. It does not store the end of a name, of a
-//! keyword or of a list of type arguments, nor the parentheses around a type: those are found in
-//! the source text, token by token, and only where an error is reported.
+//! End positions. The HIR stores a node's end, but not the end of a name, a keyword or a type
+//! argument list, or the parentheses around a type. Those are found by scanning the source text
+//! token by token, and only when an error is reported.
 
 use super::Checker;
 use crate::atom::{Atom, known};
@@ -12,78 +12,179 @@ use crate::hir::{
     TypeNodeId, TypeParamId, VarDeclId, is_parenthesized,
 };
 use crate::program::FileId;
+use crate::resolve::ScriptKind;
 use bun_core::lexer;
 use bun_core::strings::wtf8_byte_sequence_length;
 use std::borrow::Cow;
+use std::hint::cold_path;
 
 // ───────────────────────────── the text ─────────────────────────────
 
-/// `IsWhiteSpaceLike` for a non-ASCII character: its length in bytes, 0 if there is none at `at`.
+/// `IsWhiteSpaceLike` for a non-ASCII character. Returns its length in bytes, or 0 if there's none
+/// at `at`.
 fn white_space_len(text: &[u8], at: usize) -> usize {
     match lexer::char_and_size(text, at) {
         (0x2028 | 0x2029, size) => size,
-        (c @ 0x80.., size) if lexer::is_white_space_single_line(c) => size,
+        (c @ 0x80.., size) if lexer::is_white_space_single_line(c) => {
+            cold_path();
+            size
+        }
         _ => 0,
     }
 }
 
-/// `IsLineBreak`: the length in bytes of the line break at `at`, 0 if there is none. `\r\n` is two
-/// line breaks.
-pub(super) fn line_break_len(text: &[u8], at: usize) -> usize {
+/// `IsLineBreak` of the character at `at`.
+pub(super) fn is_line_break_at(text: &[u8], at: usize) -> bool {
     match text.get(at) {
-        Some(b'\n' | b'\r') => 1,
-        Some(0xE2)
-            if text.get(at + 1) == Some(&0x80) && matches!(text.get(at + 2), Some(0xA8 | 0xA9)) =>
-        {
-            3
+        Some(b'\n' | b'\r') => true,
+        Some(0xE2) => {
+            text.get(at + 1) == Some(&0x80) && matches!(text.get(at + 2), Some(0xA8 | 0xA9))
         }
-        _ => 0,
+        _ => false,
     }
+}
+
+#[inline]
+fn line_break_candidates(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x80 * ONES;
+    let low = word & !HIGH_BITS;
+    let from_line_feed = low + (0x80 - 0x0A) * ONES;
+    let past_carriage_return = low + (0x80 - 0x0E) * ONES;
+    ((from_line_feed & !past_carriage_return) | word) & HIGH_BITS
+}
+
+#[inline]
+fn index_of_line_break_byte(text: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(bytes) = text.get(at..at + 8) {
+        let Ok(bytes) = <[u8; 8]>::try_from(bytes) else {
+            break;
+        };
+        let word = u64::from_le_bytes(bytes);
+        let mut candidates = line_break_candidates(word);
+        while candidates != 0 {
+            let shift = candidates.trailing_zeros() & !7;
+            if matches!((word >> shift) as u8, b'\n' | b'\r' | 0xE2) {
+                return Some(at + shift as usize / 8);
+            }
+            candidates &= candidates - 1;
+        }
+        at += 8;
+    }
+    let rest = text.get(at..)?;
+    let found = rest
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r' | 0xE2))?;
+    Some(at + found)
 }
 
 /// `ComputeECMALineStarts`: the start of each line of `text`.
 pub fn compute_ecma_line_starts(text: &[u8]) -> Vec<u32> {
+    if bun_core::strings::index_of_char(text, b'\r').is_none()
+        && (bun_core::strings::index_of_char(text, 0xE2).is_none()
+            || !bun_core::strings::contains(text, "\u{2028}".as_bytes())
+                && !bun_core::strings::contains(text, "\u{2029}".as_bytes()))
+    {
+        return bun_core::strings::line_starts(text);
+    }
     let mut starts = vec![0u32];
-    let mut i = 0;
-    // 0xE2 starts U+2028 and U+2029, which end a line too.
-    while let Some(found) = bun_core::strings::index_of_any(&text[i..], b"\n\r\xE2") {
-        i += found;
-        match text[i] {
-            b'\r' if text.get(i + 1) == Some(&b'\n') => i += 1,
-            0xE2 => {
-                if text.get(i + 1) != Some(&0x80) || !matches!(text.get(i + 2), Some(0xA8 | 0xA9)) {
-                    i += 1;
-                    continue;
-                }
-                i += 2;
-            }
-            _ => {}
+    let (words, rest) = text.as_chunks::<8>();
+    for (index, &bytes) in words.iter().enumerate() {
+        let mut candidates = line_break_candidates(u64::from_le_bytes(bytes));
+        while candidates != 0 {
+            let at = index * 8 + candidates.trailing_zeros() as usize / 8;
+            push_start_behind_line_break(text, at, &mut starts);
+            candidates &= candidates - 1;
         }
-        i += 1;
-        starts.push(i as u32);
+    }
+    for at in text.len() - rest.len()..text.len() {
+        push_start_behind_line_break(text, at, &mut starts);
     }
     starts
 }
 
-/// End of the line that contains `at`, before its line break.
-pub(crate) fn line_end(text: &[u8], mut at: usize) -> usize {
-    while at < text.len() && line_break_len(text, at) == 0 {
-        at += 1;
-    }
-    at.min(text.len())
+#[inline]
+fn push_start_behind_line_break(text: &[u8], at: usize, starts: &mut Vec<u32>) {
+    let len = match text[at] {
+        b'\n' => 1,
+        b'\r' if text.get(at + 1) != Some(&b'\n') => 1,
+        // 0xE2 starts U+2028 and U+2029, which end a line too.
+        0xE2 if is_line_break_at(text, at) => 3,
+        _ => return,
+    };
+    starts.push((at + len) as u32);
 }
 
-/// `SkipTrivia`: from `at`, past whitespace and comments.
+/// `strings.TrimLeftFunc(line, stringutil.IsWhiteSpaceLike)`
+fn trim_white_space_left(mut line: &[u8]) -> &[u8] {
+    loop {
+        let len = match line.first() {
+            Some(b' ' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r') => 1,
+            _ => white_space_len(line, 0),
+        };
+        match len {
+            0 => return line,
+            _ => line = &line[len..],
+        }
+    }
+}
+
+/// `stripLeadingJSDocComment`
+fn strip_leading_jsdoc_comment(line: &[u8]) -> &[u8] {
+    let line = trim_white_space_left(line);
+    trim_white_space_left(line.strip_prefix(b"*").unwrap_or(line))
+}
+
+/// `GetTextOfNode` for the node of `hir` whose text without trivia is `start..end`.
+pub(super) fn text_of_node_at<'h>(hir: &'h File, start: u32, end: u32) -> Cow<'h, [u8]> {
+    let text = hir.text.get(start as usize..end as usize);
+    match hir.is_in_jsdoc(start) {
+        true => normalize_jsdoc_type_source_text(text.unwrap_or_default()),
+        false => Cow::Borrowed(text.unwrap_or_default()),
+    }
+}
+
+/// `normalizeJSDocTypeSourceText`: the text of a node in a JSDoc type. No line keeps its indentation or its `*`.
+pub fn normalize_jsdoc_type_source_text(text: &[u8]) -> Cow<'_, [u8]> {
+    let starts = compute_ecma_line_starts(text);
+    if starts.len() == 1 {
+        return Cow::Borrowed(strip_leading_jsdoc_comment(text));
+    }
+    let mut result = Vec::with_capacity(text.len());
+    for (i, &line_start) in starts.iter().enumerate() {
+        if i > 0 {
+            result.push(b'\n');
+        }
+        let line_end = line_end(text, line_start as usize);
+        result.extend_from_slice(strip_leading_jsdoc_comment(
+            &text[line_start as usize..line_end],
+        ));
+    }
+    Cow::Owned(result)
+}
+
+/// End of the line that contains `at`, before its line break.
+pub(crate) fn line_end(text: &[u8], mut at: usize) -> usize {
+    while let Some(found) = index_of_line_break_byte(text, at) {
+        if is_line_break_at(text, found) {
+            return found;
+        }
+        at = found + 1;
+    }
+    text.len()
+}
+
+/// `SkipTrivia`: skips whitespace and comments starting at `at`.
 pub fn skip_trivia(text: &[u8], at: usize) -> usize {
     skip_trivia_ex(text, at, false)
 }
 
-/// `SkipTriviaEx`. `stop_after_line_break`: `StopAfterLineBreak`.
+/// `SkipTriviaEx`. `stop_after_line_break` is `StopAfterLineBreak`.
 pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: bool) -> usize {
     loop {
         match text.get(at) {
-            Some(b'\n' | b'\r') => {
-                at += if text[at..].starts_with(b"\r\n") {
+            Some(&line_break @ (b'\n' | b'\r')) => {
+                at += if line_break == b'\r' && text.get(at + 1) == Some(&b'\n') {
                     2
                 } else {
                     1
@@ -115,20 +216,26 @@ pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: 
 
 /// `GetLeadingCommentRanges`
 pub(super) fn get_leading_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, false)
+    iterate_comment_ranges(text, pos, CommentSide::Leading)
 }
 
 /// `GetTrailingCommentRanges`
 pub(super) fn get_trailing_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, true)
+    iterate_comment_ranges(text, pos, CommentSide::Trailing)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CommentSide {
+    Leading,
+    Trailing,
 }
 
 /// `iterateCommentRanges`: the spans of the comments that follow `pos`. A `//` comment extends to
-/// its line break. Comments on the line of `pos` are trailing comments of the preceding token: they
-/// are omitted unless `trailing`, which stops at the end of that line.
-fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(usize, usize)> {
+/// its line break. Comments on `pos`'s line are trailing comments of the preceding token. They're
+/// skipped unless `side` is `Trailing`, which also stops the scan at the end of that line.
+fn iterate_comment_ranges(text: &[u8], mut pos: usize, side: CommentSide) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut collecting = trailing;
+    let mut collecting = side == CommentSide::Trailing;
     if pos == 0 {
         collecting = true;
         // `isShebangTrivia`, `scanShebangTrivia`
@@ -144,7 +251,7 @@ fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(u
                 } else {
                     1
                 };
-                if trailing {
+                if side == CommentSide::Trailing {
                     break;
                 }
                 collecting = true;
@@ -197,8 +304,8 @@ fn line_comment_start(line: &[u8]) -> Option<usize> {
     None
 }
 
-/// End of the token before `pos`: scans back over whitespace and comments. A missing node is
-/// positioned there (`createMissingNode`).
+/// Returns the end of the token before `pos` by scanning back over whitespace and comments. A
+/// missing node is positioned there (`createMissingNode`).
 pub fn skip_trivia_back(text: &[u8], pos: usize) -> usize {
     let mut at = pos.min(text.len());
     loop {
@@ -214,6 +321,8 @@ pub fn skip_trivia_back(text: &[u8], pos: usize) -> usize {
                 }
             } else if matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
                 at -= 1;
+            } else if b < 0x80 {
+                break;
             } else if at >= 2 && white_space_len(text, at - 2) == 2 {
                 at -= 2;
             } else if at >= 3 && white_space_len(text, at - 3) == 3 {
@@ -222,14 +331,15 @@ pub fn skip_trivia_back(text: &[u8], pos: usize) -> usize {
                 break;
             }
         }
-        if text[..at].ends_with(b"*/")
+        if matches!(text[..at], [.., b'*', b'/'])
             && let Some(open) = bun_core::strings::last_index_of(&text[..at - 2], b"/*")
         {
+            cold_path();
             at = open;
         }
         if at == before {
             // `isShebangTrivia`: the first line of a file.
-            let is_in_shebang = text.starts_with(b"#!")
+            let is_in_shebang = matches!(text, [b'#', b'!', ..])
                 && bun_core::strings::index_of_any(&text[..at], b"\n\r").is_none();
             return if is_in_shebang { 0 } else { at };
         }
@@ -241,13 +351,13 @@ pub(super) fn trim_trivia_end(text: &[u8]) -> &[u8] {
     &text[..skip_trivia_back(text, text.len())]
 }
 
-/// Start of the token `written` that immediately precedes `at`, ignoring trivia. `None`: a
-/// different token is there.
-pub(crate) fn start_of_token_before(text: &[u8], at: u32, written: &[u8]) -> Option<u32> {
+/// Start of the token `token_text` that immediately precedes `at`, ignoring trivia. `None` if a
+/// different token precedes it.
+pub(crate) fn start_of_token_before(text: &[u8], at: u32, token_text: &[u8]) -> Option<u32> {
     let before = trim_trivia_end(&text[..(at as usize).min(text.len())]);
     before
-        .ends_with(written)
-        .then(|| (before.len() - written.len()) as u32)
+        .ends_with(token_text)
+        .then(|| (before.len() - token_text.len()) as u32)
 }
 
 /// The name or keyword that starts at `at`, possibly empty.
@@ -255,7 +365,7 @@ pub(super) fn word_at(text: &[u8], at: usize) -> &[u8] {
     text.get(at..ident_end(text, at)).unwrap_or_default()
 }
 
-/// Whether `word` occurs at `at` as a whole word.
+/// True if `word` occurs at `at` as a whole word.
 pub(super) fn is_word_at(text: &[u8], at: usize, word: &[u8]) -> bool {
     word_at(text, at) == word
 }
@@ -280,7 +390,8 @@ pub(super) fn ident_end(text: &[u8], at: usize) -> usize {
     lexer::scan_identifier_parts(text, at.min(text.len()))
 }
 
-/// `scanIdentifier`: the same from the start of a name, which must satisfy `IsIdentifierStart`.
+/// `scanIdentifier`: like `ident_end`, but `at` is the start of a name, so the first character must
+/// satisfy `IsIdentifierStart`.
 pub(super) fn identifier_end(text: &[u8], at: usize) -> usize {
     let first = match text.get(at) {
         Some(b'\\') => lexer::peek_unicode_escape(text, at).map(|(ch, _)| ch),
@@ -294,8 +405,8 @@ pub(super) fn identifier_end(text: &[u8], at: usize) -> usize {
 }
 
 /// `GetErrorRangeForNode`: `SkipTrivia(text, errorNode.Pos())` for the error node whose tokens are
-/// `start..end`. One word is taken for an identifier: a caller that reports at another node of one
-/// word (a keyword, a type reference, a parameter) skips the trivia itself.
+/// `start..end`. A single word is assumed to be an identifier. A caller that reports at a different
+/// one-word node (a keyword, a type reference, a parameter) has to skip the trivia itself.
 pub(super) fn start_of_error_range(hir: &File, start: u32, end: u32) -> u32 {
     if hir.jsdoc_asterisks.is_empty() {
         return start;
@@ -308,7 +419,7 @@ pub(super) fn start_of_error_range(hir: &File, start: u32, end: u32) -> u32 {
     hir.skip_trivia_of_node_at(start)
 }
 
-/// The same for a name that may be private.
+/// `ident_end` for a name that may be private.
 pub(super) fn word_end(text: &[u8], at: usize) -> usize {
     if text.get(at) == Some(&b'#') {
         ident_end(text, at + 1)
@@ -317,7 +428,7 @@ pub(super) fn word_end(text: &[u8], at: usize) -> usize {
     }
 }
 
-/// `tokenValue` of the identifier `text`: its escapes are decoded.
+/// `tokenValue` of the identifier `text`, with its escapes decoded.
 pub fn unescaped_identifier(text: &[u8]) -> Cow<'_, [u8]> {
     if !bun_core::strings::contains_char(text, b'\\') {
         return Cow::Borrowed(text);
@@ -359,7 +470,7 @@ fn string_end(text: &[u8], at: usize) -> usize {
                     2
                 };
             }
-            // Not terminated.
+            // Unterminated.
             Some(b'\n' | b'\r') => return end,
             Some(_) => end += 1,
         }
@@ -375,14 +486,24 @@ fn jsx_string_end(text: &[u8], at: usize) -> usize {
         .map_or(text.len(), |end| at + end + 2)
 }
 
-/// `scanTemplateAndSetTokenValue`, from inside the text of a template: the end of the text, past
-/// the `` ` `` or the `${`, and whether it is the latter.
-pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemplateTextEnd {
+    /// `` ` ``, or the end of the file.
+    Tail,
+    /// `${`
+    Substitution,
+}
+
+/// `scanTemplateAndSetTokenValue`, starting inside a template's text. Returns the end of the text,
+/// past the `` ` `` or `${`.
+pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, TemplateTextEnd) {
     loop {
         match text.get(at) {
-            None => return (text.len(), false),
-            Some(b'`') => return (at + 1, false),
-            Some(b'$') if text.get(at + 1) == Some(&b'{') => return (at + 2, true),
+            None => return (text.len(), TemplateTextEnd::Tail),
+            Some(b'`') => return (at + 1, TemplateTextEnd::Tail),
+            Some(b'$') if text.get(at + 1) == Some(&b'{') => {
+                return (at + 2, TemplateTextEnd::Substitution);
+            }
             Some(b'\\') => at += 2,
             Some(_) => at += 1,
         }
@@ -449,7 +570,7 @@ fn number_end(text: &[u8], start: usize) -> usize {
     if has_leading_zero {
         return at;
     }
-    // After a fraction or an exponent the `n` is an error, and is consumed anyway.
+    // An `n` after a fraction or an exponent is an error, but it's consumed anyway.
     if byte(at) == b'n' && (fixed_part_end == at || ident_end(text, at) == at + 1) {
         at += 1;
     }
@@ -528,13 +649,25 @@ pub(crate) fn jsx_identifier_end(text: &[u8], mut at: usize) -> usize {
     }
 }
 
-/// The same, and the `:name` of `parseJsxAttributeName` and `parseJsxTagName`.
+/// The end of what `parseJsxIdentifierName` consumes at `at`: a JSX identifier, or a `#name`, which leaves a missing
+/// identifier where it ends. A `#!` isn't a token of that kind. Returns `at` if it consumes nothing.
+pub(crate) fn jsx_identifier_name_end(text: &[u8], at: usize) -> usize {
+    match (text.get(at), text.get(at + 1)) {
+        (Some(b'#'), Some(b'!')) => at,
+        // No name follows the `#`.
+        (Some(b'#'), Some(b'0'..=b'9')) => at + 1,
+        (Some(b'#'), _) => identifier_end(text, at + 1),
+        _ => jsx_identifier_end(text, at),
+    }
+}
+
+/// `jsx_identifier_name_end`, plus the `:name` of `parseJsxAttributeName` and `parseJsxTagName`.
 fn jsx_name_end(text: &[u8], at: usize) -> usize {
-    let end = jsx_identifier_end(text, at);
+    let end = jsx_identifier_name_end(text, at);
     let colon = skip_trivia(text, end);
     if text.get(colon) == Some(&b':') {
         let name = skip_trivia(text, colon + 1);
-        let name_end = jsx_identifier_end(text, name);
+        let name_end = jsx_identifier_name_end(text, name);
         // The name after the `:` may be missing.
         return if name_end > name { name_end } else { colon + 1 };
     }
@@ -561,16 +694,23 @@ fn jsx_tag_name_end(text: &[u8], at: usize) -> usize {
     }
 }
 
-/// The operators of more than one character, the longer first. `>` is always scanned by itself.
+/// The multi-character operators, longest first. `>` is always scanned by itself.
 const LONG_OPERATORS: [&[u8]; 28] = [
     b"...", b"===", b"!==", b"**=", b"<<=", b"&&=", b"||=", b"??=", b"=>", b"==", b"!=", b"<=",
     b"++", b"--", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b"&&", b"||", b"??",
     b"**", b"<<", b"?.",
 ];
 
+/// `LanguageVariant`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LanguageVariant {
+    Standard,
+    Jsx,
+}
+
 /// `Scan`: the end of the token that starts at `at`. A template ends at its first `${`, and a `/`
 /// is never a regular expression.
-pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
+pub fn token_end(text: &[u8], at: usize, variant: LanguageVariant) -> usize {
     let Some(&first) = text.get(at) else {
         return at.min(text.len());
     };
@@ -581,7 +721,10 @@ pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
         b'0'..=b'9' => return number_end(text, at),
         b'.' if next_is_digit(at + 1) => return number_end(text, at),
         b'#' => return ident_end(text, at + 1),
-        b'<' if is_jsx && text.get(at + 1) == Some(&b'/') && text.get(at + 2) != Some(&b'*') => {
+        b'<' if variant == LanguageVariant::Jsx
+            && text.get(at + 1) == Some(&b'/')
+            && text.get(at + 2) != Some(&b'*') =>
+        {
             return at + 2;
         }
         b'?' if text.get(at + 1) == Some(&b'.') && next_is_digit(at + 2) => return at + 1,
@@ -589,7 +732,7 @@ pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
     }
     if let Some(operator) = LONG_OPERATORS
         .iter()
-        .find(|operator| text[at..].starts_with(operator))
+        .find(|operator| operator[0] == first && text[at..].starts_with(operator))
     {
         return at + operator.len();
     }
@@ -599,7 +742,8 @@ pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
     }
 }
 
-/// Whether an expression can start after the word `word`, so that a `/` there starts a regular expression and a `<` a JSX element.
+/// True if an expression can start after `word`, so a `/` there starts a regular expression and a `<` starts a JSX
+/// element.
 pub(super) fn is_keyword_before_expression(word: &[u8]) -> bool {
     matches!(
         word,
@@ -621,7 +765,7 @@ pub(super) fn is_keyword_before_expression(word: &[u8]) -> bool {
     )
 }
 
-/// `IsIdentifierPart`, of a byte: as `is_identifier_start`, and the digits.
+/// `IsIdentifierPart` for a byte: `is_identifier_start` plus the digits.
 pub(super) fn is_identifier_part(c: u8) -> bool {
     c.is_ascii_digit() || is_identifier_start(c)
 }
@@ -662,9 +806,9 @@ fn type_arguments_end(text: &[u8], open: usize, jsx_depth: u32) -> Option<usize>
     }
 }
 
-/// The position past the JSX element or fragment whose `<` is at `open`. `None` if it is not one,
-/// or is incomplete: then the `<` is an operator, or opens the type parameters of an arrow function
-/// or of a function type.
+/// The position past the JSX element or fragment whose `<` is at `open`. `None` if it isn't one or
+/// is incomplete. The `<` is then an operator, or opens the type parameters of an arrow function or
+/// a function type.
 fn jsx_element_end(text: &[u8], open: usize, jsx_depth: u32) -> Option<usize> {
     let inner_depth = jsx_depth.checked_sub(1)?;
     let mut at = skip_trivia(text, open + 1);
@@ -746,16 +890,16 @@ fn jsx_element_end(text: &[u8], open: usize, jsx_depth: u32) -> Option<usize> {
     }
 }
 
-/// From `start`, which is directly inside brackets, to the position after the matching `closer`.
-/// The content is skipped token by token: brackets are matched, and strings, templates, comments,
-/// regular expressions and JSX text are skipped as a whole. Returns the end of the text if the
-/// brackets are never closed.
+/// Scans from `start`, which is directly inside brackets, and returns the position after the
+/// matching `closer`. The content is skipped token by token: brackets are matched, and strings,
+/// templates, comments, regular expressions and JSX text are skipped as a whole. Returns the end of
+/// the text if the brackets are never closed.
 fn close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> usize {
     try_close_from(text, start, closer, jsx_depth).unwrap_or(text.len())
 }
 
-/// The position past the bracket that matches the one at `open`, ignoring JSX. `None`: no bracket
-/// is at `open`, or it is never closed.
+/// The position past the bracket that matches the one at `open`, ignoring JSX. `None` if there's no
+/// bracket at `open` or it's never closed.
 pub(super) fn end_of_brackets(text: &[u8], open: usize) -> Option<usize> {
     let closer = match text.get(open)? {
         b'(' => b')',
@@ -766,7 +910,7 @@ pub(super) fn end_of_brackets(text: &[u8], open: usize) -> Option<usize> {
     try_close_from(text, open + 1, closer, 0)
 }
 
-/// `close_from`. `None`: they are never closed.
+/// `close_from`, but returns `None` if the brackets are never closed.
 fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Option<usize> {
     let next = skip_trivia(text, start);
     if text.get(next) == Some(&closer) {
@@ -793,12 +937,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = true;
             }
             b'}' if open.last() == Some(&b'`') => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if !is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Tail {
                     open.pop();
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b')' | b']' | b'}' => {
                 at += 1;
@@ -817,12 +961,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = false;
             }
             b'`' => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Substitution {
                     open.push(b'`');
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b'/' if expression_can_start => {
                 at = regex_end(text, at);
@@ -848,7 +992,8 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                     expression_can_start = true;
                 }
             }
-            // Before or after an operand: what can follow stays the same.
+            // `++` and `--` can come before or after an operand, so `expression_can_start` doesn't
+            // change.
             b'+' | b'-' if text.get(at + 1) == Some(&c) => at += 2,
             b'0'..=b'9' => {
                 at = number_end(text, at);
@@ -889,7 +1034,7 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// The byte at `at`, 0 past the end.
+    /// The byte at `at`, or 0 past the end.
     fn byte(self, at: usize) -> u8 {
         self.text.get(at).copied().unwrap_or(0)
     }
@@ -898,7 +1043,7 @@ impl<'a, 's> Spans<'a, 's> {
         skip_trivia(self.text, at)
     }
 
-    /// Past `token` if it is the next token after `at`. Otherwise `at`.
+    /// Returns the position past `token` if it's the next token after `at`, otherwise `at`.
     fn eat(self, at: usize, token: &[u8]) -> usize {
         let start = self.skip_trivia(at);
         match self.text.get(start..) {
@@ -907,18 +1052,26 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// `LanguageVariantJSX`
-    fn is_jsx(self) -> bool {
-        matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js
+    fn language_variant(self) -> LanguageVariant {
+        match self.hir.kind {
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx | ScriptKind::Tsx) | FileKind::Json => {
+                LanguageVariant::Jsx
+            }
+            FileKind::Code(ScriptKind::Ts) | FileKind::Declaration => LanguageVariant::Standard,
+        }
     }
 
-    /// From `at`, which is directly inside brackets, to the position after the matching `closer`.
+    /// `close_from`: `at` is directly inside brackets, and the result is the position after the
+    /// matching `closer`.
     fn close(self, at: usize, closer: u8) -> usize {
-        let jsx_depth = if self.is_jsx() { MAX_JSX_DEPTH } else { 0 };
+        let jsx_depth = match self.language_variant() {
+            LanguageVariant::Jsx => MAX_JSX_DEPTH,
+            LanguageVariant::Standard => 0,
+        };
         close_from(self.text, at, closer, jsx_depth)
     }
 
-    /// Past the bracketed group opened at `open`.
+    /// The position past the bracketed group opened at `open`.
     fn bracket(self, open: usize) -> usize {
         match self.byte(open) {
             b'(' => self.close(open + 1, b')'),
@@ -930,7 +1083,7 @@ impl<'a, 's> Spans<'a, 's> {
 
     /// `GetRangeOfTokenAtPosition`
     fn token(self, at: usize) -> usize {
-        token_end(self.text, at, self.is_jsx())
+        token_end(self.text, at, self.language_variant())
     }
 
     /// `Loc.End()` of a diagnostic stored with `start` and `end` (`hir::Diagnostic::end`).
@@ -944,7 +1097,7 @@ impl<'a, 's> Spans<'a, 's> {
             end if end != 0 && (end >= start || self.hir.kind == FileKind::Json) => end,
             // `jsErrorAtRange`: so does a missing node, which starts after the trivia it precedes.
             end if end != 0
-                && self.hir.is_js
+                && self.hir.is_js()
                 && self.skip_trivia(end as usize) == start as usize =>
             {
                 end
@@ -955,8 +1108,8 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// The name that starts at `at`: an identifier, a private name, a string, a number, `[computed]`, or a binding pattern. Any
-    /// other token by itself.
+    /// The name that starts at `at`: an identifier, a private name, a string, a number, `[computed]`, or a binding
+    /// pattern. Anything else is treated as a single token.
     fn name(self, at: usize) -> usize {
         match self.byte(at) {
             b'[' | b'{' => self.bracket(at),
@@ -972,13 +1125,7 @@ impl<'a, 's> Spans<'a, 's> {
 
     /// `e` in the source, including enclosing parentheses.
     pub(crate) fn expr(self, e: ExprId) -> usize {
-        self.expr_from(e, 0)
-    }
-
-    /// `e` including the enclosing parentheses that open at `start` or later.
-    fn expr_from(self, e: ExprId, start: usize) -> usize {
-        let around = crate::hir::parentheses_around(self.hir, e).iter();
-        match around.take_while(|p| p.1 as usize >= start).last() {
+        match crate::hir::parentheses_around(self.hir, e).last() {
             Some(outermost) => outermost.2 as usize,
             None => self.expr_inside(e),
         }
@@ -989,7 +1136,7 @@ impl<'a, 's> Spans<'a, 's> {
         self.hir.exprs.get(e.idx()).map_or(0, |e| e.end as usize)
     }
 
-    /// A property of an object literal.
+    /// An object literal property.
     pub(crate) fn prop(self, p: PropId) -> usize {
         self.hir
             .props
@@ -997,7 +1144,7 @@ impl<'a, 's> Spans<'a, 's> {
             .map_or(0, |prop| prop.end as usize)
     }
 
-    /// The name of a property of an object literal.
+    /// An object literal property's name.
     pub(crate) fn prop_name(self, p: PropId) -> usize {
         let Some(prop) = self.hir.props.get(p.idx()) else {
             return 0;
@@ -1020,7 +1167,7 @@ impl<'a, 's> Spans<'a, 's> {
                 {
                     next = self.skip_trivia(next + 1);
                 }
-                // The errors of a JSDoc comment are no parse diagnostics.
+                // Errors in a JSDoc comment aren't parse diagnostics.
                 if self.byte(next) != b']'
                     && (self.hir.has_parse_diagnostics || self.hir.is_in_jsdoc(pos as u32))
                 {
@@ -1036,8 +1183,8 @@ impl<'a, 's> Spans<'a, 's> {
 
     // ───────────────────────────── types ─────────────────────────────
 
-    /// The positions of the `(` immediately before `pos`, at `floor` or later, from the innermost.
-    /// Parentheses around a type are not stored.
+    /// The positions of the `(`s immediately before `pos`, at `floor` or later, innermost first.
+    /// Parentheses around a type aren't stored.
     pub(crate) fn parens_before(self, floor: usize, pos: usize) -> impl Iterator<Item = usize> {
         let mut at = pos;
         std::iter::from_fn(move || {
@@ -1059,8 +1206,8 @@ impl<'a, 's> Spans<'a, 's> {
     }
 
     /// `node` in the source, including the enclosing parentheses that open at `floor` or later.
-    /// `floor` is the start of the type whose first part is `node`; the parentheses before that
-    /// enclose that type. 0 for a type that is not part of another.
+    /// `floor` is the start of the type whose first part is `node`. Parentheses before `floor`
+    /// enclose that outer type. Pass 0 for a type that isn't part of another.
     fn ty_in(self, node: TypeNodeId, floor: usize) -> usize {
         let mut end = self.ty(node);
         for _ in self.parens_before(floor, self.type_pos(node)) {
@@ -1077,7 +1224,7 @@ impl<'a, 's> Spans<'a, 's> {
             .map_or(0, |node| node.end as usize)
     }
 
-    /// Past the type arguments `args`, which follow `at`. `at` if there are none.
+    /// The position past the type arguments `args`, which follow `at`, or `at` if there are none.
     fn type_args(self, args: IdList<TypeNodeId>, at: usize) -> usize {
         match self.hir.ids(args).next_back() {
             Some(last) => self.close_angle(self.ty_in(last, at)),
@@ -1092,7 +1239,7 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// Past the `>` of a list whose last element ends at `at`.
+    /// The position past the `>` of a list whose last element ends at `at`.
     fn close_angle(self, at: usize) -> usize {
         self.eat(self.eat(at, b","), b">")
     }
@@ -1143,9 +1290,9 @@ impl<'a, 's> Spans<'a, 's> {
             .map_or(0, |decl| decl.loc.end as usize)
     }
 
-    /// End of the JSDoc tag that starts at `at`: the start of the next tag, or else the position
-    /// before the `*/`.
-    /// `parseTagComments`: an `@` in braces or inside a word does not start a tag.
+    /// End of the JSDoc tag that starts at `at`: the start of the next tag, or the position before
+    /// the `*/` if it's the last tag.
+    /// `parseTagComments`: an `@` in braces or inside a word doesn't start a tag.
     fn jsdoc_tag(self, at: usize) -> usize {
         let comments = &self.hir.jsdoc_comments;
         let Some(&(_, comment_end)) = comments
@@ -1229,7 +1376,7 @@ impl<'s> Checker<'_, 's> {
         let Some(expr) = hir.exprs.get(e.idx()) else {
             return 0;
         };
-        let is_pointed_at_by_a_token = match expr.kind {
+        let reports_at_single_token = match expr.kind {
             ExprKind::Fn(f) => match hir.fns.get(f.idx()).map(|f| f.kind) {
                 Some(FnKind::Arrow) => return spans.arrow_error_end(e, f) as u32,
                 kind => kind == Some(FnKind::Expr),
@@ -1237,7 +1384,7 @@ impl<'s> Checker<'_, 's> {
             ExprKind::Class(_) | ExprKind::Satisfies { .. } | ExprKind::Yield { .. } => true,
             _ => false,
         };
-        if is_pointed_at_by_a_token {
+        if reports_at_single_token {
             // A name, the keyword, or the first token where there is no name.
             spans.name(self.error_start_inside_parentheses(file, e) as usize) as u32
         } else {
@@ -1269,10 +1416,12 @@ impl<'s> Checker<'_, 's> {
 
     // ───────────────────────────── JSX ─────────────────────────────
 
-    /// `node.End()` of the name of the attribute `p` of a JSX element.
+    /// `node.End()` of JSX attribute `p`'s name.
     pub(super) fn end_of_jsx_attr_name(&self, file: FileId, p: PropId) -> u32 {
         let hir = self.hir(file);
         match hir.props.get(p.idx()) {
+            // A missing identifier, whatever follows it.
+            Some(prop) if prop.key == PropKey::Name(known::empty) => prop.pos,
             Some(prop) => jsx_name_end(&hir.text, prop.pos as usize) as u32,
             None => 0,
         }
@@ -1280,19 +1429,20 @@ impl<'s> Checker<'_, 's> {
 
     // ───────────────────────────── types ─────────────────────────────
 
-    /// `node.End()` of the type node `node`. Parentheses around a type are not stored, and those
-    /// around the whole of `node` are not counted: pairs with `hir[node].pos`.
+    /// `node.End()` of the type node `node`. Parentheses around a type aren't stored, and the ones
+    /// around all of `node` aren't counted. Pairs with `hir[node].pos`.
     pub fn end_of_type_node(&self, file: FileId, node: TypeNodeId) -> u32 {
         self.spans(file).ty(node) as u32
     }
 
-    /// `node.End()` of the node for `node` that starts at `start`: closes the parentheses around `node` that open at `start` or later.
+    /// `node.End()` of the node for `node` that starts at `start`. Includes the parentheses around `node` that open at
+    /// `start` or later.
     pub(super) fn end_of_type_node_from(&self, file: FileId, node: TypeNodeId, start: u32) -> u32 {
         self.spans(file).ty_in(node, start as usize) as u32
     }
 
-    /// Where the `ParenthesizedType` nodes around `node` that open at `floor` or later start, from
-    /// the innermost. None where the text is not retained.
+    /// The starts of the `ParenthesizedType` nodes around `node` that open at `floor` or later,
+    /// innermost first. Empty if the file's text isn't retained.
     pub(super) fn parenthesized_types_around(
         &self,
         file: FileId,
@@ -1303,8 +1453,8 @@ impl<'s> Checker<'_, 's> {
         spans.parens_before(floor as usize, spans.type_pos(node))
     }
 
-    /// End of the last of the types `args`, parentheses included: the end of the list, before its
-    /// `>`. 0 for an empty list.
+    /// End of the last type in `args`, parentheses included, which is the end of the list before
+    /// its `>`. 0 for an empty list.
     pub(super) fn end_of_type_args(&self, file: FileId, args: IdList<TypeNodeId>) -> u32 {
         match self.hir(file).ids(args).next_back() {
             Some(last) => self.spans(file).ty_in(last, 0) as u32,
@@ -1368,8 +1518,8 @@ impl<'s> Checker<'_, 's> {
         self.hir(file).stmts.get(s.idx()).map_or(0, |s| s.loc.end)
     }
 
-    /// `GetErrorRangeForNode` of the statement `s`: the name of a declaration or else its first token, the keyword of a `return`,
-    /// the whole of anything else.
+    /// `GetErrorRangeForNode` of the statement `s`: a declaration's name or, if it has none, its first token; the
+    /// keyword of a `return`; all of any other statement.
     pub(super) fn error_range_of_stmt(&self, file: FileId, s: StmtId) -> (u32, u32) {
         let (hir, spans) = (self.hir(file), self.spans(file));
         let Some(&Stmt {
@@ -1379,6 +1529,15 @@ impl<'s> Checker<'_, 's> {
             return (0, 0);
         };
         let name = match kind {
+            // "if it's reparsed, the node itself": an `@overload` tag.
+            StmtKind::Fn(f)
+                if hir
+                    .fns
+                    .get(f.idx())
+                    .is_some_and(|f| f.flags.contains(crate::hir::Flags::REPARSED)) =>
+            {
+                return (start, loc.end);
+            }
             StmtKind::Fn(f) => hir.fns.get(f.idx()).map(|f| (f.name, f.name_pos)),
             StmtKind::Class(c) => hir.classes.get(c.idx()).map(|c| (c.name, c.name_pos)),
             StmtKind::Interface(i) => hir.interfaces.get(i.idx()).map(|i| (i.name, i.name_pos)),
@@ -1399,7 +1558,7 @@ impl<'s> Checker<'_, 's> {
     /// statement, its `VariableDeclarationList`.
     pub(super) fn start_after_modifiers(&self, file: FileId, s: StmtId) -> u32 {
         let hir = self.hir(file);
-        let Some(last) = hir.modifier_list(hir[s].modifiers).last() else {
+        let Some(last) = hir.modifier_list(hir.stmt_modifiers(s)).last() else {
             return hir[s].start;
         };
         let end = match last.kind {
@@ -1471,17 +1630,13 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `GetErrorRangeForNode` of a class: its name, or else its first token.
+    /// `GetErrorRangeForNode` of a class: its name, or its first token if it has none.
     pub(super) fn error_range_of_class(&self, file: FileId, class: ClassId) -> (u32, u32) {
         self.get_error_range_for_node(file, self.hir(file).node(class))
     }
 
-    /// `node.End()` of a class.
-    pub(super) fn end_of_class(&self, file: FileId, class: ClassId) -> u32 {
-        self.bound(file).class_owner[class.idx()].end(self.hir(file))
-    }
-
-    /// `node.End()` of `Base<Args>` in the `extends` clause of a class (`ExpressionWithTypeArguments`). 0 if there is none.
+    /// `node.End()` of `Base<Args>` in the `extends` clause of a class (`ExpressionWithTypeArguments`). 0 if there's
+    /// none.
     pub(super) fn end_of_class_extends(&self, file: FileId, class: ClassId) -> u32 {
         let spans = self.spans(file);
         match self.hir(file).classes.get(class.idx()) {
@@ -1510,8 +1665,8 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `GetErrorRangeForNode` of a member: the name of a property, an accessor or a method of a class; a constructor from its first
-    /// token to the first `constructor` or string literal; the whole of a signature.
+    /// `GetErrorRangeForNode` of a member: the name of a property, an accessor or a method of a class; a constructor
+    /// from its first token to the first `constructor` or string literal; all of a signature.
     pub(super) fn error_range_of_member(&self, file: FileId, m: MemberId) -> (u32, u32) {
         let (hir, spans) = (self.hir(file), self.spans(file));
         let Some(member) = hir.members.get(m.idx()) else {
@@ -1523,7 +1678,8 @@ impl<'s> Checker<'_, 's> {
         );
         match member.kind {
             MemberKind::Property | MemberKind::Getter | MemberKind::Setter => {}
-            MemberKind::Method if is_in_class => {}
+            MemberKind::Method
+                if is_in_class && !member.flags.contains(crate::hir::Flags::REPARSED) => {}
             MemberKind::Constructor if !member.flags.contains(crate::hir::Flags::REPARSED) => {
                 let mut at = member.start as usize;
                 loop {
@@ -1545,7 +1701,7 @@ impl<'s> Checker<'_, 's> {
         )
     }
 
-    /// `GetErrorRangeForNode` of a member of an enum: its name.
+    /// `GetErrorRangeForNode` of an enum member: its name.
     pub(super) fn error_range_of_enum_member(&self, file: FileId, m: EnumMemberId) -> (u32, u32) {
         match self.hir(file).enum_members.get(m.idx()) {
             Some(member) => (member.pos, self.end_of_name_at(file, member.pos)),
@@ -1583,9 +1739,9 @@ impl<'s> Checker<'_, 's> {
         if name == known::empty {
             return pos;
         }
-        let written = self.hir(file).text.get(pos as usize..).unwrap_or_default();
+        let rest_of_text = self.hir(file).text.get(pos as usize..).unwrap_or_default();
         let name = self.atoms().bytes(name);
-        if !name.is_empty() && written.starts_with(name) {
+        if !name.is_empty() && rest_of_text.starts_with(name) {
             pos + name.len() as u32
         } else {
             self.end_of_token_at(file, pos)
@@ -1593,8 +1749,8 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `GetRangeOfTokenAtPosition`: the end of the token that starts at `pos`, operators of any
-    /// length included. Returns `pos` where there is no text: the text of the default library is
-    /// not retained.
+    /// length included. Returns `pos` if there's no text, since the default library's text isn't
+    /// retained.
     pub(super) fn end_of_token_at(&self, file: FileId, pos: u32) -> u32 {
         (self.spans(file).token(pos as usize) as u32).max(pos)
     }
@@ -1604,13 +1760,13 @@ impl<'s> Checker<'_, 's> {
         self.spans(file).bracket(open as usize) as u32
     }
 
-    /// `SkipTrivia`: from `pos`, past whitespace and comments.
+    /// `SkipTrivia`: skips whitespace and comments starting at `pos`.
     pub(super) fn skip_trivia_from(&self, file: FileId, pos: u32) -> u32 {
         self.spans(file).skip_trivia(pos as usize) as u32
     }
 
-    /// End of the token before `pos`: scans back over whitespace and comments. This is the position
-    /// of a missing node, and `node.Pos()` of the node that starts at `pos`.
+    /// Returns the end of the token before `pos` by scanning back over whitespace and comments.
+    /// This is the position of a missing node, and `node.Pos()` of the node that starts at `pos`.
     pub(super) fn end_of_token_before(&self, file: FileId, pos: u32) -> u32 {
         skip_trivia_back(&self.hir(file).text, pos as usize) as u32
     }
@@ -1653,9 +1809,10 @@ impl Checker<'_, '_> {
                 _ => 0,
             },
             NodeData::Paren(p) => hir.parens[p.idx()].2,
-            NodeData::Part(Part::Namespace | Part::LocalName, _) => {
-                jsx_identifier_end(&hir.text, hir.start(node) as usize) as u32
-            }
+            NodeData::Part(Part::Namespace | Part::LocalName, _) => match hir.is_missing(node) {
+                true => hir.start(node),
+                false => jsx_identifier_end(&hir.text, hir.start(node) as usize) as u32,
+            },
             NodeData::Part(Part::ImportClause, row) => match hir.data(row) {
                 NodeData::Stmt(s) => match hir[s].kind {
                     StmtKind::Import(i) => hir[i].clause_end,
@@ -1674,7 +1831,11 @@ impl Checker<'_, '_> {
             },
             NodeData::Part(Part::Body | Part::Literal, row) => self.end_of_node(file, row),
             NodeData::Part(
-                Part::Extends | Part::Implements | Part::DeclarationList | Part::CatchClause,
+                Part::Extends
+                | Part::Implements
+                | Part::DeclarationList
+                | Part::CatchClause
+                | Part::Attributes,
                 _,
             ) => {
                 let mut last = Node::NONE;
@@ -1691,7 +1852,7 @@ impl Checker<'_, '_> {
             NodeData::Part(Part::ExportClause, row) => {
                 self.end_of_node(file, row.with(Part::BindingsName))
             }
-            // The HIR does not store it.
+            // The HIR doesn't store it.
             NodeData::Part(..) => 0,
             NodeData::Expr(e) => self.end_inside_parentheses(file, e),
             NodeData::Stmt(s) => self.end_of_stmt(file, s),
@@ -1724,20 +1885,38 @@ impl Checker<'_, '_> {
     pub(super) fn get_error_range_for_node(&self, file: FileId, node: Node) -> (u32, u32) {
         let hir = self.hir(file);
         match hir.data(node) {
-            // The file uses its first token.
+            // A file's range is its first token.
             NodeData::File => match self.skip_trivia_from(file, 0) {
                 start if start as usize == hir.text.len() => (0, super::explain::NO_LENGTH),
                 start => (start, self.end_of_token_at(file, start)),
             },
-            // `NodeIsMissing(errorNode)`: it is empty, and the trivia that follows is not skipped.
+            // `NodeIsMissing(errorNode)`: the range is empty, and the trivia that follows isn't
+            // skipped.
             NodeData::Expr(e) if hir.is_missing(node) => {
                 let pos = hir[e].end.min(hir[e].pos);
                 (pos, pos)
+            }
+            NodeData::Param(p) if hir[p].loc.pos == hir[p].loc.end => {
+                (hir[p].loc.pos, hir[p].loc.pos)
             }
             NodeData::Expr(e) => (
                 self.error_start_inside_parentheses(file, e),
                 self.error_end_inside_parentheses(file, e),
             ),
+            // `NodeIsMissing(errorNode)`: an element without attributes.
+            NodeData::Part(Part::Attributes, row) if hir.start(node) == 0 => {
+                let spans = self.spans(file);
+                let pos = match hir.data(row) {
+                    NodeData::Expr(e) => match hir[e].kind {
+                        ExprKind::Jsx(j) => {
+                            spans.type_args(hir[j].type_args, spans.expr(hir[j].tag))
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                (pos as u32, pos as u32)
+            }
             NodeData::Stmt(s) => self.error_range_of_stmt(file, s),
             NodeData::Member(m) => self.error_range_of_member(file, m),
             NodeData::Prop(_) if hir.function_of(node).is_some() => {

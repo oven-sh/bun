@@ -1,10 +1,11 @@
-//! The plugin's `_expandNode`: how it prints the patterns of `{#each}`, `{:then}` and `{:catch}`.
+//! The plugin's `_expandNode`, which prints the patterns of `{#each}`, `{:then}` and `{:catch}`.
 
 use crate::html::js::Parse;
+use crate::options::ScriptLanguage;
 use crate::stack::Stack;
 use bun_lint::ast::{Expr, ExprKind, File, Key, KeyKind, Pat, PatKind, PropKind, StmtKind};
 
-/// What it throws for: `unknown node type`.
+/// A node that makes the plugin throw `unknown node type`.
 struct Unknown;
 
 struct Expander<'f, 's> {
@@ -18,7 +19,7 @@ impl<'f> Expander<'f, '_> {
         self.out.extend_from_slice(text);
     }
 
-    /// Calls `write` for each of `items`, with commas in between.
+    /// Calls `write` for each item, with commas in between.
     fn join<T>(
         &mut self,
         items: impl Iterator<Item = T>,
@@ -33,22 +34,22 @@ impl<'f> Expander<'f, '_> {
         Ok(())
     }
 
-    /// Takes out the blank that what has been written from `start` on begins with: `.slice(1)`.
+    /// Removes the leading space of what was written since `start`: `.slice(1)`.
     fn remove_first_from(&mut self, start: usize) {
         if start < self.out.len() {
             self.out.remove(start);
         }
     }
 
-    /// The key of a property, and the `:`. Before a pattern the plugin prints `key.name`, which a literal does not have:
-    /// `undefined:`.
+    /// Writes a property's key and the `:`. Before a pattern the plugin prints `key.name`, which a literal key
+    /// doesn't have, so it prints `undefined:`.
     fn key(&mut self, key: Key<'f>) {
-        let written = self.file.slice(key.inner_span(self.file));
+        let key_text = self.file.slice(key.inner_span(self.file));
         match key.is_computed() {
-            true => [&b" ["[..], written, b"]:"]
+            true => [&b" ["[..], key_text, b"]:"]
                 .iter()
                 .for_each(|it| self.push(it)),
-            false => [&b" "[..], written, b":"]
+            false => [&b" "[..], key_text, b":"]
                 .iter()
                 .for_each(|it| self.push(it)),
         }
@@ -107,8 +108,8 @@ impl<'f> Expander<'f, '_> {
                         it.remove_first_from(start);
                         return Ok(());
                     };
-                    // The plugin leaves the key out wherever there is a default, and where a computed key is the name:
-                    // `b: c = 1` is `c = 1`, `[a]: a` is `a`.
+                    // The plugin also drops the key wherever there's a default, and where a computed key equals the
+                    // name: `b: c = 1` becomes `c = 1` and `[a]: a` becomes `a`.
                     let is_shorthand = matches!(
                         (key.kind(), value.kind()),
                         (KeyKind::Ident(key), PatKind::Ident(name)) if key.bytes() == name.bytes()
@@ -124,8 +125,8 @@ impl<'f> Expander<'f, '_> {
         }
     }
 
-    /// A default value. The plugin knows names, literals, arrays and objects, and throws for `a = -1`. Here that is as it is
-    /// written.
+    /// Writes a default value. The plugin only handles identifiers, literals, arrays and objects, and throws for
+    /// `a = -1`. This port prints anything else verbatim.
     fn expression(&mut self, e: Expr<'f>) {
         let start = self.out.len();
         if self.known_expression(e).is_err() {
@@ -192,14 +193,14 @@ impl<'f> Expander<'f, '_> {
 
 pub(crate) const BEFORE_PATTERN: &[u8] = b"function _(";
 
-pub(crate) fn path_of(is_typescript: bool) -> &'static [u8] {
-    match is_typescript {
-        true => b"dummy.ts",
-        false => b"dummy.js",
+pub(crate) fn path_of(language: ScriptLanguage) -> &'static [u8] {
+    match language {
+        ScriptLanguage::TypeScript => b"dummy.ts",
+        ScriptLanguage::JavaScript => b"dummy.js",
     }
 }
 
-/// Where `key` is behind [`BEFORE_PATTERN`], if it is `name` and before `value_start`.
+/// `key`'s span relative to the end of [`BEFORE_PATTERN`], if the key is `name` and ends before `value_start`.
 #[optimize(size)]
 fn repeated_key<'f>(
     file: &'f File<'f>,
@@ -214,17 +215,18 @@ fn repeated_key<'f>(
         .then(|| (span.start as usize - before, span.end as usize - before))
 }
 
-/// Where the keys are in `pattern` that are the names behind them: the first `a` of `{ a: a }`. `expand` leaves it out of a
-/// pattern, and writes it in an object that is a default: `{ b = { a } }` is `{ b = { a: a } }`.
+/// Spans of the keys in `pattern` that equal the identifier after them, like the first `a` in `{ a: a }`. `expand`
+/// drops such a key from a pattern and adds one to an object in a default: `{ b = { a } }` becomes
+/// `{ b = { a: a } }`.
 #[optimize(size)]
 pub(crate) fn repeated_keys(
     parse: Parse<'_>,
     pattern: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> Vec<(usize, usize)> {
     let mut keys = Vec::new();
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
-    parse.call(path_of(is_typescript), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         let Some(StmtKind::Fn(function)) = file.body().iter().next().map(|it| it.kind()) else {
             return;
         };
@@ -274,17 +276,17 @@ pub(crate) fn repeated_keys(
 pub(crate) fn expand(
     parse: Parse<'_>,
     pattern: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     stack: &Stack,
 ) -> Vec<u8> {
-    let as_written = || [b" ", pattern].concat();
-    // Most are a name.
+    let verbatim = || [b" ", pattern].concat();
+    // Fast path: most patterns are a single identifier.
     if bun_lint::utils::text::is_identifier_name(pattern) {
-        return as_written();
+        return verbatim();
     }
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
     let mut expanded = None;
-    parse.call(path_of(is_typescript), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         if file.has_parse_errors() {
             return;
         }
@@ -294,7 +296,7 @@ pub(crate) fn expand(
         let Some(parameter) = function.params().iter().next() else {
             return;
         };
-        // The plugin loses them.
+        // The plugin drops comments.
         if file.comments().into_iter().next().is_some() {
             return;
         }
@@ -307,5 +309,5 @@ pub(crate) fn expand(
             expanded = Some(expander.out);
         }
     });
-    expanded.unwrap_or_else(as_written)
+    expanded.unwrap_or_else(verbatim)
 }

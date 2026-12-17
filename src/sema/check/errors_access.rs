@@ -1,24 +1,23 @@
-//! Errors about `a.b` and `a[k]`: `a` may be null, `b` does not exist, or `b` is not accessible at
-//! that location. The last two also apply to the properties a binding pattern destructures, and the
-//! second to indexed access types.
+//! Errors about `a.b` and `a[k]`: `a` may be null, `b` doesn't exist, or `b` isn't accessible at that location. The
+//! last two also apply to the properties a binding pattern destructures, and the second to indexed access types.
 //!
-//! Follows `checkPropertyAccessExpressionOrQualifiedName`, `reportNonexistentProperty`,
-//! `checkPropertyAccessibilityAtLocation`, `checkElementAccessExpression`,
-//! `getPropertyTypeForIndexType`, and `checkVariableLikeDeclaration` with
-//! `getBindingElementTypeFromParentType` for binding elements, of TypeScript 7.0.2's checker.go.
+//! Mirrors `checkPropertyAccessExpressionOrQualifiedName`, `reportNonexistentProperty`,
+//! `checkPropertyAccessibilityAtLocation`, `checkElementAccessExpression`, `getPropertyTypeForIndexType`, and
+//! `checkVariableLikeDeclaration` with `getBindingElementTypeFromParentType` for binding elements, in TypeScript
+//! 7.1's checker.go.
 
 use super::enclosing_declaration::Enclosing;
 use super::errors::is_close;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::explain::Line;
-use super::sink::held;
+use super::sink::{Reported, held};
 use super::*;
+use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
 use bun_core::strings;
 use smallvec::SmallVec;
 
-/// The properties each version of the standard library added to one of its types: `(lib,
-/// properties)`.
+/// The properties each standard library version added to one of its types: `(lib, properties)`.
 type Features = &'static [(&'static str, &'static [&'static str])];
 
 #[rustfmt::skip]
@@ -27,7 +26,7 @@ const TYPED_ARRAY_FEATURES: Features = &[
     ("es2023", &["findLastIndex", "findLast", "toReversed", "toSorted", "toSpliced", "with"]),
 ];
 
-/// The standard library properties introduced by each version, keyed by type. `getFeatureMap`
+/// `getFeatureMap`: the standard library properties introduced by each version, keyed by type.
 #[rustfmt::skip]
 const LIBRARY_FEATURES: &[(&str, Features)] = &[
     ("Array", &[
@@ -37,6 +36,8 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
         ("es2022", &["at"]),
         ("es2023", &["findLastIndex", "findLast", "toReversed", "toSorted", "toSpliced", "with"]),
     ]),
+    ("IteratorConstructor", &[("es2026", &["concat"])]),
+    ("JSON", &[("es2026", &["isRawJSON", "rawJSON"])]),
     ("ArrayBuffer", &[
         ("es2024", &["maxByteLength", "resizable", "resize", "detached", "transfer", "transferToFixedLength"]),
     ]),
@@ -64,7 +65,7 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
     ]),
     ("ArrayConstructor", &[
         ("es2015", &["from", "of"]),
-        ("esnext", &["fromAsync"]),
+        ("es2026", &["fromAsync"]),
     ]),
     ("ObjectConstructor", &[
         ("es2015", &["assign", "getOwnPropertySymbols", "keys", "is", "setPrototypeOf"]),
@@ -82,10 +83,11 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
             "trunc", "fround", "cbrt",
         ]),
         ("es2025", &["f16round"]),
+        ("es2026", &["sumPrecise"]),
     ]),
     ("Map", &[
         ("es2015", &["entries", "keys", "values"]),
-        ("esnext", &["getOrInsert", "getOrInsertComputed"]),
+        ("es2026", &["getOrInsert", "getOrInsertComputed"]),
     ]),
     ("MapConstructor", &[("es2024", &["groupBy"])]),
     ("Set", &[
@@ -105,7 +107,7 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
         ("es2015", &["for", "keyFor"]),
         ("es2019", &["description"]),
     ]),
-    ("WeakMap", &[("esnext", &["getOrInsert", "getOrInsertComputed"])]),
+    ("WeakMap", &[("es2026", &["getOrInsert", "getOrInsertComputed"])]),
     ("String", &[
         ("es2015", &[
             "codePointAt", "includes", "endsWith", "normalize", "repeat", "startsWith", "anchor", "big", "blink", "bold", "fixed",
@@ -141,7 +143,11 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
     ]),
     ("RelativeTimeFormat", &[("es2020", &["format", "formatToParts", "resolvedOptions"])]),
     ("Int8Array", TYPED_ARRAY_FEATURES),
-    ("Uint8Array", TYPED_ARRAY_FEATURES),
+    ("Uint8Array", &[
+        ("es2022", &["at"]),
+        ("es2023", &["findLastIndex", "findLast", "toReversed", "toSorted", "toSpliced", "with"]),
+        ("es2026", &["toBase64", "setFromBase64", "toHex", "setFromHex"]),
+    ]),
     ("Uint8ClampedArray", TYPED_ARRAY_FEATURES),
     ("Int16Array", TYPED_ARRAY_FEATURES),
     ("Uint16Array", TYPED_ARRAY_FEATURES),
@@ -152,8 +158,8 @@ const LIBRARY_FEATURES: &[(&str, Features)] = &[
     ("BigInt64Array", TYPED_ARRAY_FEATURES),
     ("BigUint64Array", TYPED_ARRAY_FEATURES),
     ("Error", &[("es2022", &["cause"])]),
-    ("ErrorConstructor", &[("esnext", &["isError"])]),
-    ("Uint8ArrayConstructor", &[("esnext", &["fromBase64", "fromHex"])]),
+    ("ErrorConstructor", &[("es2026", &["isError"])]),
+    ("Uint8ArrayConstructor", &[("es2026", &["fromBase64", "fromHex"])]),
     ("Date", &[("esnext", &["toTemporalInstant"])]),
 ];
 
@@ -167,10 +173,10 @@ pub(super) struct PropertyAccess {
 }
 
 impl<'p> Checker<'p, '_> {
-    /// Private names that are reserved or misplaced. The errors in `a.b` and `a[k]` are reported
-    /// where its type is computed.
+    /// Reports private names that are reserved or misplaced. Errors in `a.b` and `a[k]` are reported where the access's
+    /// type is computed.
     pub(super) fn check_property_accesses(&mut self, file: FileId) {
-        // FOR SPEED: a private name is written with a `#`.
+        // FOR SPEED: every private name contains a `#`.
         if !strings::contains_char(&self.hir(file).text, b'#') {
             return;
         }
@@ -183,12 +189,12 @@ impl<'p> Checker<'p, '_> {
         self.source_text(file, pos, self.end_of_name_at(file, pos))
     }
 
-    /// The name of a property whose declaration cannot be read: a `#x` as in the source,
-    /// `[Symbol.iterator]` for a symbol-named property.
+    /// The name of a property whose declaration can't be read: a `#x` as written in the source, or `[Symbol.iterator]`
+    /// for a symbol-named property.
     fn name_of_unread_property(&self, name: Atom) -> Vec<u8> {
         let bytes = self.atoms().bytes(name);
         let Some(symbol) = bytes.strip_prefix(crate::atom::SYMBOL_NAME_PREFIX) else {
-            return as_written(bytes).to_vec();
+            return written_name(bytes).to_vec();
         };
         match strings::index_of_char_usize(symbol, b'@') {
             Some(at) => cat!(b"[", symbol[..at], b"]"),
@@ -196,12 +202,11 @@ impl<'p> Checker<'p, '_> {
         }
     }
 
-    /// `checkPrivateIdentifier` of binder.go, 18012, for every `PrivateIdentifier` of the file. The
-    /// binder visits every node of the tree, whether or not the checker does.
-    /// `parsePrivateIdentifier`: it is an expression, the name in `a.#x`, or the name of a member,
-    /// of a property of an object literal, of the property a binding element reads or of a member
-    /// of an enum.
-    fn check_private_identifiers(&mut self, file: FileId) {
+    /// `checkPrivateIdentifier` of binder.go, 18012, for every `PrivateIdentifier` in the file. The binder visits every
+    /// node of the tree, whether or not the checker does. `parsePrivateIdentifier`: it's an expression, the name in
+    /// `a.#x`, or the name of a member, an object literal property, the property a binding element reads, or an enum
+    /// member.
+    pub(super) fn check_private_identifiers(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         // "Report error only if there are no parse errors in file"
         if has_parse_diagnostics(hir) {
@@ -211,22 +216,25 @@ impl<'p> Checker<'p, '_> {
         let expressions = (index.of(ExprTag::PrivateIdentifier).iter())
             .chain(index.of(ExprTag::Dot))
             .map(|&e| {
-                let pos = match hir[e].kind {
-                    ExprKind::Dot { name_pos, .. } => name_pos,
+                let pos = match hir.checked_kind(e) {
+                    ExprKind::Dot { .. } => hir.name_pos(e),
                     _ => hir[e].pos,
                 };
-                (pos, !matches!(bound.expr_parent[e.idx()], Parent::None))
+                (pos, !matches!(bound.parent_of_expr(e), Parent::None))
             });
         let members = (hir.members.iter().zip(bound.member_owner.iter()))
             .map(|(member, owner)| (member.name_pos, !matches!(owner, MemberOwner::None)));
-        // The name of `{ a }` is an expression, and `{ ...a }` has none. `parseIdentifierName` makes
-        // an `Identifier` of any token that names a `JsxAttribute` or an `ImportAttribute`.
+        // The name of `{ a }` is an expression, and `{ ...a }` has no name. `parseIdentifierName` makes an `Identifier`
+        // out of any token that names a `JsxAttribute` or an `ImportAttribute`.
         let properties =
             (hir.props.iter().zip(bound.prop_owner.iter())).map(|(property, &owner)| {
                 let has_name = !matches!(property.kind, PropKind::Shorthand | PropKind::Spread);
                 let is_in_object_literal = owner.is_some()
                     && matches!(hir[owner].kind, ExprKind::Object(_))
-                    && !hir.import_attributes.iter().any(|kept| kept.1 == owner);
+                    && !hir
+                        .import_attributes
+                        .iter()
+                        .any(|attribute_list| attribute_list.1 == owner);
                 (property.pos, has_name && is_in_object_literal)
             });
         let elements = hir.pat_props.iter().map(|element| {
@@ -242,14 +250,14 @@ impl<'p> Checker<'p, '_> {
             .chain(enum_members);
         for (pos, is_bound) in names {
             if is_bound && is_private_constructor_name(&hir.text, pos) {
-                self.error_at((file, pos, 0), 18012, &[]);
+                self.early_error_at((file, pos, 0), 18012, &[]);
             }
         }
     }
 
-    /// Misplaced private names: 18016 1451 (`checkGrammarPrivateIdentifierExpression`), 18024
+    /// Reports misplaced private names: 18016 1451 (`checkGrammarPrivateIdentifierExpression`), 18024
     /// (`checkEnumMember`).
-    fn check_private_names(&mut self, file: FileId) {
+    pub(super) fn check_private_names(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         // `checkEnumMember`: a plain error.
         for (i, member) in hir.enum_members.iter().enumerate() {
@@ -263,12 +271,12 @@ impl<'p> Checker<'p, '_> {
         }
         let index = self.exprs_by_kind(file);
         for &e in index.of(ExprTag::PrivateIdentifier) {
-            let (parent, pos) = (bound.expr_parent[e.idx()], hir[e].pos);
+            let (parent, pos) = (bound.parent_of_expr(e), hir[e].pos);
             if bound.is_unchecked(e.idx()) {
                 continue;
             }
-            if self.enclosing_classes(file, e).is_empty() {
-                self.error_at((file, pos, 0), 18016, &[]);
+            if self.enclosing_classes(file, e).next().is_none() {
+                self.early_error_at((file, pos, 0), 18016, &[]);
                 continue;
             }
             // Parentheses count as a separate parent node.
@@ -282,7 +290,7 @@ impl<'p> Checker<'p, '_> {
                     Parent::Stmt(s) if s.is_some() => match hir[s].kind {
                         StmtKind::ForIn { .. } => true,
                         StmtKind::Expr(_) => {
-                            matches!(bound.stmt_parent[s.idx()], Parent::Stmt(outer)
+                            matches!(bound.parent_of_stmt(s), Parent::Stmt(outer)
                                     if outer.is_some() && matches!(hir[outer].kind, StmtKind::ForIn { left, .. } if left == s))
                         }
                         _ => false,
@@ -290,18 +298,13 @@ impl<'p> Checker<'p, '_> {
                     _ => false,
                 };
             if !is_allowed {
-                self.error_at((file, pos, 0), 1451, &[]);
+                self.early_error_at((file, pos, 0), 1451, &[]);
             }
         }
     }
 
-    /// `place_of_expr`
-    pub(super) fn place_inside_parentheses(&self, file: FileId, e: ExprId) -> (FileId, u32, u32) {
-        self.place_of_expr(file, e)
-    }
-
-    /// `getPropertyTypeForIndexType`: the `noImplicitAny` errors for `a[k]` at `e` when the lookup
-    /// finds nothing: 2576 7015 2551 7052 7053. `keys`: `indexType` and `fullIndexType`.
+    /// `getPropertyTypeForIndexType`: the `noImplicitAny` errors for `a[k]` at `e` when the lookup finds nothing: 2576
+    /// 7015 2551 7052 7053. `keys` are `indexType` and `fullIndexType`.
     pub(super) fn report_implicit_any_element(
         &mut self,
         (file, e): (FileId, ExprId),
@@ -309,10 +312,13 @@ impl<'p> Checker<'p, '_> {
         (key, keys): (TypeId, TypeId),
         name: Option<Atom>,
     ) {
-        let ExprKind::Index { obj, index, .. } = self.hir(file)[e].kind else {
+        let ExprKind::Index { obj, index, .. } = self.hir(file).checked_kind(e) else {
             return;
         };
-        let at_access = self.place_inside_parentheses(file, e);
+        if self.may_have_symbol_index_signature(object, key) {
+            return;
+        }
+        let at_access = self.span_of_expr(file, e);
         let at_index = self.span_of_parenthesized_expr(file, index);
         let is_target = self.is_assignment_target(file, e);
         if let Some(name) = name
@@ -330,12 +336,12 @@ impl<'p> Checker<'p, '_> {
         } else if self.index_type_of_type(object, TypeId::NUMBER).is_some() {
             self.error_at(at_index, 7015, &[]);
         } else if let Some(name) = name
-            && let Some(suggestion) =
-                self.spelling_suggestion_for_property(object, name, None, true)
+            && let Some(suggestion) = self.spelling_suggestion_for_property(object, name, None)
         {
             let suggestion = self.name_of_unread_property(suggestion);
             let args = [Arg::Atom(name), Arg::Type(object), Arg::Bytes(&suggestion)];
-            self.error_at(at_index, 2551, &args);
+            let subject = self.member_container_of_type(object);
+            self.error_at(at_index, 2551, &args).subject = subject;
         } else if self.has_accessor_method_for(object, key, is_target) {
             let method: &[u8] = if is_target { b"set" } else { b"get" };
             let call = match self.access_to_string(file, self.hir(file).child(obj)) {
@@ -397,20 +403,20 @@ impl<'p> Checker<'p, '_> {
         }]
     }
 
-    /// `tryGetPropertyAccessOrIdentifierToString`. `None`: the empty string. No receiver of an
-    /// element access is a `JsxNamespacedName`.
+    /// `tryGetPropertyAccessOrIdentifierToString`. `None` is the empty string. An element access's receiver is never a
+    /// `JsxNamespacedName`.
     fn access_to_string(&self, file: FileId, expr: Node) -> Option<Vec<u8>> {
         let hir = self.hir(file);
         match (hir.kind(expr), hir.data(expr)) {
             (Kind::PropertyAccessExpression, _) => {
                 let base = self.access_to_string(file, hir.expression(expr))?;
-                // `entityNameToString`: the name as it is written.
+                // `entityNameToString`: the name as written.
                 let name = self.declaration_name_at(file, hir.start(hir.name(expr)));
                 Some(cat!(base, b".", name))
             }
             (Kind::ElementAccessExpression, NodeData::Expr(access)) => {
                 let base = self.access_to_string(file, hir.expression(expr))?;
-                let ExprKind::Index { index, .. } = hir[access].kind else {
+                let ExprKind::Index { index, .. } = hir.checked_kind(access) else {
                     return None;
                 };
                 // `IsPropertyName`, `GetPropertyNameForPropertyNameNode`
@@ -436,7 +442,15 @@ impl<'p> Checker<'p, '_> {
     }
 
     /// `getReducedApparentType`
+    #[inline]
     pub(super) fn reduced_apparent_type(&mut self, ty: TypeId) -> TypeId {
+        if self.is_plain_object_type(ty) {
+            return ty;
+        }
+        self.reduced_apparent_type_of_other(ty)
+    }
+
+    pub(super) fn reduced_apparent_type_of_other(&mut self, ty: TypeId) -> TypeId {
         let ty = self.reduced(ty);
         let apparent = self.apparent_type(ty);
         if !self.never_in_progress.is_empty() {
@@ -445,8 +459,8 @@ impl<'p> Checker<'p, '_> {
         self.reduced(apparent)
     }
 
-    /// Whether `name` is a global `let`, `const`, class or enum (`SymbolFlagsBlockScoped`): those
-    /// are not properties of `globalThis`.
+    /// True if `name` is a global `let`, `const`, class or enum (`SymbolFlagsBlockScoped`). Those aren't properties of
+    /// `globalThis`.
     pub(super) fn is_block_scoped_global(&self, name: Atom) -> bool {
         self.files().globals.get(name).is_some_and(|&global| {
             self.files()
@@ -455,8 +469,8 @@ impl<'p> Checker<'p, '_> {
         })
     }
 
-    /// `getIndexInfosOfType`: the key type of each index signature of `ty`, which is an apparent
-    /// type, and whether it is readonly.
+    /// `getIndexInfosOfType`: the key type of each index signature of `ty`, which is an apparent type, and whether it's
+    /// readonly.
     pub(super) fn index_signatures_of(&mut self, ty: TypeId) -> SmallVec<[(TypeId, bool); 4]> {
         let parts = self.parts(ty);
         (self.union_index_infos(parts).iter())
@@ -464,11 +478,10 @@ impl<'p> Checker<'p, '_> {
             .collect()
     }
 
-    /// `getApplicableIndexInfo` among `infos`, or else the string index signature, which is the
-    /// fallback where none applies: its key type, and whether it is readonly.
-    /// `findApplicableIndexInfo`: the string index signature counts only where no other applies,
-    /// and several applicable signatures are combined into one with the key type `unknown`,
-    /// readonly if all of them are.
+    /// `getApplicableIndexInfo` among `infos`, falling back to the string index signature if none applies. Returns its
+    /// key type and whether it's readonly. `findApplicableIndexInfo`: the string index signature counts only if no
+    /// other applies, and several applicable signatures are combined into one with the key type `unknown`, readonly if
+    /// all of them are.
     fn index_signature_for_key(
         &mut self,
         infos: &[(TypeId, bool)],
@@ -508,7 +521,9 @@ impl<'p> Checker<'p, '_> {
         let Some(symbol) = self.symbol_of_identifier(file, index, name) else {
             return false;
         };
-        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE) {
+        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE)
+            || !self.may_be_in_for_in_statement(file, index)
+        {
             return false;
         }
         let (mut child, mut node) = (hir.child(index), hir.parent(hir.child(index)));
@@ -528,6 +543,25 @@ impl<'p> Checker<'p, '_> {
         false
     }
 
+    /// Reads the binder's tables, so that a file doesn't allocate `File::parents` for an ordinary `a[i]`.
+    fn may_be_in_for_in_statement(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut node = Parent::Expr(e);
+        loop {
+            node = match self.parent_of_node(file, node) {
+                // The tables leave out the statements around an import's attributes and an invalid heritage clause.
+                Parent::File => {
+                    return !matches!(node, Parent::Stmt(_)) || bound.is_unchecked(e.idx());
+                }
+                Parent::None => return true,
+                Parent::Stmt(s) if s.is_some() && matches!(hir[s].kind, StmtKind::ForIn { .. }) => {
+                    return true;
+                }
+                parent => parent,
+            };
+        }
+    }
+
     /// `getForInVariableSymbol`
     fn get_for_in_variable_symbol(&mut self, file: FileId, statement: StmtId) -> Option<Sym> {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -544,7 +578,7 @@ impl<'p> Checker<'p, '_> {
                 let declared = bound.pat_symbol[name.idx()].some()?;
                 Some(self.files().sym(file, declared))
             }
-            // `(i)` is not an `Identifier`.
+            // `(i)` isn't an `Identifier`.
             StmtKind::Expr(e) if !is_parenthesized(hir, e) => {
                 let ExprKind::Ident(name) = hir[e].kind else {
                     return None;
@@ -570,42 +604,45 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let statics = self.type_of_symbol(target);
-        // `prototype`, and what a namespace merged with the class exports, are not declared `static`.
+        // `IsStatic(prop.ValueDeclaration)`. `prototype`, the exports of a namespace merged with the class, and the
+        // members of an interface that the class inherits from, aren't declared `static`.
         self.prop_ref(statics, name).is_some_and(|(prop, _)| {
             matches!(
                 self.value_declaration_of_prop(prop),
-                Some((_, Decl::Member(_)))
+                Some((file, Decl::Member(m))) if self.hir(file)[m].flags.contains(Flags::STATIC)
             )
         })
     }
 
-    /// The suggested property. `closest`: the one `GetSpellingSuggestion` selects, rather than the
-    /// first acceptable candidate.
+    /// The suggested property: the one `GetSpellingSuggestion` selects.
     fn spelling_suggestion_for_property(
         &mut self,
         object: TypeId,
         name: Atom,
         access: Option<(FileId, ExprId)>,
-        closest: bool,
     ) -> Option<Atom> {
-        let text = as_written(self.atoms().bytes(name));
-        let access = access.and_then(|(file, e)| match self.hir(file)[e].kind {
+        let text = written_name(self.atoms().bytes(name));
+        let access = access.and_then(|(file, e)| match self.hir(file).checked_kind(e) {
             ExprKind::Dot { obj, chain, .. } => Some((file, e, obj, chain)),
             _ => None,
         });
         let mut candidates: Vec<(((u8, (bool, u32, u32)), &[u8]), Atom)> = Vec::new();
-        // `getPropertiesOfUnionOrIntersectionType`: for a union, the properties all its members
-        // have, which are a subset of those of the first member. A member with index signatures may
-        // cover through them a property that only the next member declares.
-        for &member in self.parts(object) {
+        // `getPropertiesOfUnionOrIntersectionType`: for a union, the properties that all its members have, which are
+        // among those of the member that stands for them.
+        for &member in self.constituents_naming_properties(object) {
             let member = self.apparent_type(member);
             let Some(members) = self.members(member) else {
-                break;
+                continue;
             };
             for prop in &members.shape().props {
-                let candidate = as_written(self.atoms().bytes(prop.name));
-                if candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
-                    || !is_close(text, candidate)
+                let candidate = written_name(self.atoms().bytes(prop.name));
+                let is_candidate = !candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
+                    && is_close(text, candidate);
+                // `isValidPropertyAccessForCompletions` comes before the names are compared. For a protected property it
+                // requests the base types of the classes around the access.
+                let requests_base_types =
+                    access.is_some() && prop.flags.contains(PropFlags::PROTECTED);
+                if !is_candidate && !requests_base_types
                     || self.is_union(object)
                         && !self.get_property_of_type(object, prop.name).is_some()
                 {
@@ -614,15 +651,14 @@ impl<'p> Checker<'p, '_> {
                 let is_within_reach = match access {
                     None => true,
                     Some((file, e, obj, chain)) => {
-                        // `isPropertyAccessible`: a `#x` is accessible inside the class that
-                        // declares it, and not in an optional chain.
+                        // `isPropertyAccessible`: a `#x` is accessible inside the class that declares it, but not in an
+                        // optional chain.
                         let is_private_name = matches!(self.value_declaration_of_prop(prop), Some((f, Decl::Member(m)))
                             if matches!(self.hir(f)[m].key, PropKey::Private(_)));
                         if is_private_name {
                             chain == Chain::No
                                 && self.declaring_class(prop).is_some_and(|class| {
                                     self.enclosing_classes(file, e)
-                                        .into_iter()
                                         .any(|c| self.class_sym(file, c) == class)
                                 })
                         } else {
@@ -642,17 +678,11 @@ impl<'p> Checker<'p, '_> {
                         }
                     }
                 };
-                if !is_within_reach {
+                if !is_candidate || !is_within_reach {
                     continue;
-                }
-                if !closest {
-                    return Some(prop.name);
                 }
                 // `compareSymbols` breaks ties between equally close candidates.
                 candidates.push(((self.order_of_property(prop), candidate), prop.name));
-            }
-            if self.structured(members).index_infos().is_empty() {
-                break;
             }
         }
         get_spelling_suggestion(text, candidates.iter(), |c| c.0.1, |a, b| a.0.cmp(&b.0))
@@ -660,8 +690,8 @@ impl<'p> Checker<'p, '_> {
     }
 
     /// `GetErrorRangeForNode(suggestion.ValueDeclaration)` for the property `suggestion` of `object`.
-    /// `createUnionOrIntersectionProperty`: a property with different declarations in the members
-    /// of a union has no such declaration.
+    /// `createUnionOrIntersectionProperty`: a property with different declarations in a union's members has no such
+    /// declaration.
     fn span_of_suggested_property(
         &mut self,
         object: TypeId,
@@ -685,7 +715,7 @@ impl<'p> Checker<'p, '_> {
         Some((file, start, end))
     }
 
-    /// `GetErrorRangeForNode(symbol.ValueDeclaration)`. `None`: `sym` has no value declaration.
+    /// `GetErrorRangeForNode(symbol.ValueDeclaration)`, or `None` if `sym` has no value declaration.
     pub(super) fn span_of_value_declaration(&self, sym: Sym) -> Option<(FileId, u32, u32)> {
         let (file, decl) = self
             .files()
@@ -694,63 +724,84 @@ impl<'p> Checker<'p, '_> {
         Some((file, start, end))
     }
 
-    /// `getSymbolOfDeclaration(memberDecl).Declarations[0]` for the member `written` of an object
-    /// literal. `combineSymbolTables`: the declarations of the early bound symbol come first, so
-    /// only a late bound member has to ask for the merged symbol.
+    /// `getSymbolOfDeclaration(memberDecl).Declarations[0]` for the member `literal_member` of an object literal.
+    /// `combineSymbolTables`: the early bound symbol's declarations come first, so only a late bound member has to look
+    /// up the merged symbol.
     pub(super) fn first_declaration_of_literal_member(
         &mut self,
         file: FileId,
-        written: PropId,
+        literal_member: PropId,
     ) -> PropId {
-        if !matches!(self.hir(file)[written].key, PropKey::Computed(_)) {
-            return self.bound(file).declarations_of_literal_member(written)[0];
+        if !matches!(self.hir(file)[literal_member].key, PropKey::Computed(_)) {
+            return self
+                .bound(file)
+                .first_declaration_of_literal_member(literal_member);
         }
-        let declarations = self.declarations_of_member(file, Decl::Property(written));
-        match declarations.first() {
-            Some(&(_, Decl::Property(first))) => first,
-            _ => written,
+        match self.first_declaration_of_member(file, Decl::Property(literal_member)) {
+            Some((_, Decl::Property(first))) => first,
+            _ => literal_member,
         }
     }
 
-    /// The position of `Declarations[0]` of the symbol of the member `written` of an object literal.
+    /// The position of `Declarations[0]` of the symbol of `literal_member`, a member of an object literal.
     pub(super) fn first_declaration_pos_of_literal_property(
         &mut self,
         file: FileId,
-        written: PropId,
+        literal_member: PropId,
     ) -> u32 {
         let hir = self.hir(file);
-        // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its members.
-        if hir.is_js
+        // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its
+        // members.
+        if hir.is_js()
             && let Some(&(_, Decl::ThisProperty(first))) = self
-                .declarations_of_member(file, Decl::Property(written))
+                .declarations_of_member(file, Decl::Property(literal_member))
                 .first()
         {
             return hir[first].pos;
         }
-        let first = self.first_declaration_of_literal_member(file, written);
+        let first = self.first_declaration_of_literal_member(file, literal_member);
         hir[first].pos
     }
 
-    /// `declareSymbol`: the type parameters of a class or an interface are among its `members`, so
-    /// a member of an instance that has the name of one is a later declaration of the same symbol.
+    /// `declareSymbol`: the type parameters of a class or an interface are among its `members`, so an instance member
+    /// with the same name as one is a later declaration of the same symbol.
+    #[inline]
     pub(super) fn type_parameter_merged_with_member(
         &self,
         file: FileId,
         member: MemberId,
         name: Atom,
     ) -> Option<(FileId, u32)> {
-        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
-        let (type_params, symbol) = match bound.member_owner[member.idx()] {
-            MemberOwner::Class(c) => (hir[c].type_params, bound.class_symbol[c.idx()]),
-            MemberOwner::Interface(i) => (hir[i].type_params, bound.interface_symbol[i.idx()]),
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
+        let type_params = match bound.member_owner[member.idx()] {
+            MemberOwner::Class(c) => hir[c].type_params,
+            MemberOwner::Interface(i) => hir[i].type_params,
             MemberOwner::None | MemberOwner::TypeLiteral(_) => return None,
         };
         let own = type_params.iter().find(|&it| hir[it].name == name)?;
+        self.first_type_parameter_merged_with_member(file, member, name, hir[own].pos)
+    }
+
+    #[inline(never)]
+    fn first_type_parameter_merged_with_member(
+        &self,
+        file: FileId,
+        member: MemberId,
+        name: Atom,
+        own_pos: u32,
+    ) -> Option<(FileId, u32)> {
+        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let symbol = match bound.member_owner[member.idx()] {
+            MemberOwner::Class(c) => bound.class_symbol[c.idx()],
+            MemberOwner::Interface(i) => bound.interface_symbol[i.idx()],
+            MemberOwner::None | MemberOwner::TypeLiteral(_) => return None,
+        };
         if hir[member].flags.contains(Flags::STATIC) {
             return None;
         }
         let first = symbol.is_some().then(|| {
-            let declarations = files.decls(files.canonical(files.sym(file, symbol)));
+            let declarations = files.decls_of(files.canonical(files.sym(file, symbol)));
             declarations.into_iter().find_map(|(file, declaration)| {
                 let hir = self.hir(file);
                 let type_params = declaration.type_params_of_class_or_interface(hir)?;
@@ -758,11 +809,11 @@ impl<'p> Checker<'p, '_> {
                 Some((file, hir[found].pos))
             })
         });
-        Some(first.flatten().unwrap_or((file, hir[own].pos)))
+        Some(first.flatten().unwrap_or((file, own_pos)))
     }
 
-    /// The position of the first declaration of `prop`, in `compareSymbols` order: a property
-    /// without a declaration sorts last.
+    /// The position of `prop`'s first declaration, in `compareSymbols` order. A property without a declaration sorts
+    /// last.
     pub(super) fn order_of_property(&mut self, prop: &Prop) -> (u8, (bool, u32, u32)) {
         let declared = match &prop.source {
             PropSource::Literal(file, literal) => Some((
@@ -771,8 +822,10 @@ impl<'p> Checker<'p, '_> {
             )),
             PropSource::Symbol(symbol) => match self.files().value_declaration(*symbol) {
                 Some((file, Decl::Member(first))) => Some(
-                    self.type_parameter_merged_with_member(file, first, prop.name)
-                        .unwrap_or_else(|| (file, self.hir(file)[first].name_pos)),
+                    match self.type_parameter_merged_with_member(file, first, prop.name) {
+                        Some(merged) => merged,
+                        None => (file, self.hir(file)[first].name_pos),
+                    },
                 ),
                 Some((file, Decl::ParameterProperty(first))) => {
                     Some((file, self.hir(file)[first].pos))
@@ -780,8 +833,7 @@ impl<'p> Checker<'p, '_> {
                 Some((file, Decl::Expando(first) | Decl::ThisProperty(first))) => {
                     Some((file, self.hir(file)[first].pos))
                 }
-                // Not by symbol id: the binder declares the functions of a block before the rest of
-                // it.
+                // Not by symbol id, because the binder declares a block's functions before the rest of it.
                 _ => (self.files().decls_of(*symbol).first().copied())
                     .map(|(file, decl)| (file, self.files().start_of_declaration(file, decl))),
             },
@@ -801,12 +853,12 @@ impl<'p> Checker<'p, '_> {
             _ => None,
         };
         declared.map_or((1, (false, 0, 0)), |(file, pos)| {
-            (0, self.place_in_program_order(file, pos))
+            (0, self.position_in_program_order(file, pos))
         })
     }
 
-    /// `getSuggestionForNonexistentIndexSignature`: it has a `get` or a `set` method that accepts
-    /// the key.
+    /// `getSuggestionForNonexistentIndexSignature`: true if `object` has a `get` or a `set` method that accepts the
+    /// key.
     fn has_accessor_method_for(&mut self, object: TypeId, key: TypeId, is_written: bool) -> bool {
         let Some(name) = self
             .atoms()
@@ -828,8 +880,8 @@ impl<'p> Checker<'p, '_> {
                 .is_some_and(|p| self.is_assignable(key, p))
     }
 
-    /// `checkVariableLikeDeclaration` for the binding element whose name is `element`, in
-    /// `pattern`: "check private/protected variable access".
+    /// `checkVariableLikeDeclaration` for the binding element whose name is `element`, in `pattern`: "check
+    /// private/protected variable access".
     pub(super) fn check_binding_element_accessibility(
         &mut self,
         file: FileId,
@@ -842,8 +894,7 @@ impl<'p> Checker<'p, '_> {
             return;
         }
         let parent_type = self.type_for_binding_element_parent(file, element, pattern);
-        // `PropertyNameOrName`, if that is not a pattern, and `getLiteralTypeFromPropertyName` of
-        // it.
+        // `PropertyNameOrName`, if that isn't a pattern, and its `getLiteralTypeFromPropertyName`.
         let own_name = match hir[element].kind {
             PatKind::Ident(name) => Some((self.string_literal(name, false), hir[element].pos)),
             _ => None,
@@ -860,9 +911,9 @@ impl<'p> Checker<'p, '_> {
         let Some(name_text) = self.property_name_of_type(expr_type) else {
             return;
         };
-        if self.get_property_of_type(parent_type, name_text).is_none() {
+        let Some((property, _)) = self.get_property_of_type(parent_type, name_text) else {
             return;
-        }
+        };
         let initializer = bound.pat_parent[pattern.idx()].initializer(hir);
         let is_super = initializer.is_some() && matches!(hir[initializer].kind, ExprKind::Super);
         // `GetRootDeclaration`: the location the access is checked from.
@@ -871,10 +922,18 @@ impl<'p> Checker<'p, '_> {
             PatParent::Param(param) => Parent::ParamDefault(param),
             _ => return,
         };
+        if property.flags.contains(PropFlags::PRIVATE) && self.may_mark_property(property) {
+            self.mark_property_as_referenced(file, parent_type, name_text, None, None);
+        }
         let error_node = |c: &Self| (file, at_name, c.end_of_name_at(file, at_name));
+        let binding_element = match bound.pat_parent[element.idx()] {
+            PatParent::Prop(_, p) => hir.node(p),
+            PatParent::Elem(_, e) => hir.node(e),
+            _ => hir.parent(hir.node(element)),
+        };
         self.check_property_accessibility_at_location(
             file,
-            hir.parent(hir.node(element)),
+            binding_element,
             at,
             PropertyAccess {
                 is_super,
@@ -886,47 +945,60 @@ impl<'p> Checker<'p, '_> {
         );
     }
 
-    /// `reportNonexistentProperty`. `e`: the `a.b` whose name is at `start`, or the `#b` at
-    /// `start`.
-    pub(super) fn report_nonexistent_property(
+    /// The `addDeferredDiagnostic` call in `checkPropertyAccessExpressionOrQualifiedName`: printing the containing type
+    /// resolves all of it, which could report a circularity that isn't one. `at` is the start of the name.
+    pub(super) fn report_nonexistent_property_later(
         &mut self,
-        file: FileId,
-        e: ExprId,
-        name: Atom,
-        start: u32,
-        containing: TypeId,
-        is_unchecked_js: bool,
+        at: (FileId, u32),
+        missing: NonexistentProperty,
     ) {
-        // `NodeCheckFlagsTypeChecked`: the error is already being built.
-        if self
-            .reporting_nonexistent
-            .iter()
-            .any(|r| r.0 == file && r.1 == e)
+        let node = (at.0, missing.access);
+        if self.non_existent_properties.contains_key(&node) {
+            return;
+        }
+        self.note_error_in(at.0);
+        if self.is_reported_too_late(None, (at.0, at.1)) {
+            return self.store_nothing_in_progress();
+        }
+        let reported = self.reported.len();
+        let mut callback = Reported::bare(self.span_of_token(at.0, at.1), 2339);
+        callback.deferred = Some(Deferred::NonexistentProperty(missing));
+        self.add_deferred_diagnostic(callback);
+        // The first callback for a node reports. If it was added while analyzing a loop, it has the types collected so
+        // far, and the walk's callback with the final type reports nothing. Likewise if it was added while the type
+        // arguments of a call were inferred. A callback that wasn't kept reports nothing, so the next one does.
+        if self.reported.len() > reported
+            && (self.is_in_flow_loop()
+                || self.is_rechecking() && self.inference_contexts.len() != self.context_free_level)
         {
-            return;
+            self.log_reported_in_flow_loop(reported, at.0, missing.access);
+            self.non_existent_properties.insert(node, false);
         }
-        // `typeToStringEx` returns "?" and `addDiagnostic` discards the diagnostic.
-        let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
-        let created = self.non_existent_properties.insert((file, e), is_discarded);
-        if created.unwrap_or(is_discarded) {
-            self.non_existent_properties.insert((file, e), true);
-            return;
+    }
+
+    /// `reportNonexistentProperty` for the `#b` at `at`, or for the name at `at`. Returns `None` if the node's error
+    /// exists already, or if it's a suggestion that nobody reads.
+    pub(super) fn nonexistent_property_error(
+        &mut self,
+        at: (FileId, u32),
+        missing: NonexistentProperty,
+    ) -> Option<Reported> {
+        let (file, start) = at;
+        let NonexistentProperty {
+            access: e,
+            name,
+            containing,
+            is_unchecked_js,
+        } = missing;
+        // `NodeCheckFlagsTypeChecked`
+        if self.non_existent_properties.insert((file, e), true) == Some(true) {
+            return None;
         }
-        self.reporting_nonexistent.push((file, e, self.stack.len()));
-        let dropped: Vec<bool> = self
-            .frames
-            .iter()
-            .map(|frame| frame.drops_reported)
-            .collect();
-        // Printing runs behind a boundary that no cycle crosses (`with_printer`). In tsgo printing
-        // closes cycles, and so does this call the first time. The error is rebuilt where it was
-        // dropped along with a result that was not cached, which tsgo does not need.
-        let reprinting = std::mem::replace(&mut self.reprinting, created.is_some());
-        let at = self.place_of_token(file, start);
+        let at = self.span_of_token(file, start);
         let missing = self.declaration_name_at(file, start);
-        // The static side and the promised type are queried for a `#x` by its source text, which is
-        // not the name of any property.
-        let is_private = self.is_private_name(name);
+        // The static side and the promised type are queried for a `#x` by its source text, which isn't any property's
+        // name.
+        let is_private = self.atoms().is_private_name(name);
         // `TypeFlagsPrimitive`: `boolean`, and an enum, which is the union of its members.
         let is_enum = match self
             .parts(containing)
@@ -939,12 +1011,17 @@ impl<'p> Checker<'p, '_> {
             _ => false,
         };
         let mut chain = None;
+        let mut subject = self.member_container_of_type(containing);
         if !is_private && !self.is_boolean(containing) && !is_enum && self.is_union(containing) {
             for &subtype in self.parts(containing) {
-                let apparent = self.apparent_type(subtype);
-                if self.type_of_property(apparent, name).is_none() {
+                if self.get_property_of_type(subtype, name).is_none()
+                    && (self.members_for_index_infos(subtype))
+                        .and_then(|members| self.applicable_index_info_for_name(&members, name))
+                        .is_none()
+                {
                     let args = [Arg::Bytes(&missing), Arg::Type(subtype)];
                     chain = Some(self.new_diagnostic_chain(None, at, 2339, &args));
+                    subject = self.member_container_of_type(subtype);
                     break;
                 }
             }
@@ -953,7 +1030,7 @@ impl<'p> Checker<'p, '_> {
         let container = self.type_to_string(container);
         let args = [Arg::Bytes(&missing), Arg::Bytes(&container)];
         let apparent = self.apparent_type(containing);
-        let diagnostic = if !is_private && self.static_side_has(containing, name) {
+        let mut diagnostic = if !is_private && self.static_side_has(containing, name) {
             let member = cat!(container, b".", missing);
             let args = [args[0], args[1], Arg::Bytes(&member)];
             self.new_diagnostic_chain(chain, at, 2576, &args)
@@ -985,26 +1062,15 @@ impl<'p> Checker<'p, '_> {
             };
             self.new_diagnostic_chain(chain, at, code, &args)
         };
-        self.reporting_nonexistent.pop();
-        self.reprinting = reprinting;
-        // A query re-entered while building the message is no reason to roll the message back.
-        for (frame, dropped) in self.frames.iter_mut().zip(dropped) {
-            frame.drops_reported = dropped;
-        }
-        let reported = self.reported.len();
-        self.add_error_or_suggestion(!is_unchecked_js || diagnostic.code != 2568, diagnostic);
-        // `NodeCheckFlagsTypeChecked`: tsgo reports for a node once. What it reports while a loop is analysed, with the
-        // types collected so far, is the report: the walk does not make another with the final type.
-        if self.is_in_flow_loop() {
-            self.log_reported_in_flow_loop(reported, file, e);
-            self.non_existent_properties.insert((file, e), true);
-        }
+        diagnostic.subject = subject;
+        // `addErrorOrSuggestion`
+        diagnostic.is_suggestion = is_unchecked_js && diagnostic.code == 2568;
+        (!diagnostic.is_suggestion || self.captures_suggestions()).then_some(diagnostic)
     }
 
-    /// `getSuggestedSymbolForNonexistentProperty` for the name in `e` and the apparent type that
-    /// lacks it: the suggested property, and `GetErrorRangeForNode` of its `ValueDeclaration`.
-    /// Inaccessible properties are omitted only for a property access expression, which the `a.b`
-    /// of `typeof a.b` in a type is not.
+    /// `getSuggestedSymbolForNonexistentProperty` for the name in `e` and the apparent type that lacks it. Returns the
+    /// suggested property and `GetErrorRangeForNode` of its `ValueDeclaration`. Inaccessible properties are skipped
+    /// only for a property access expression, which the `a.b` of `typeof a.b` in a type isn't.
     fn suggested_symbol_for_nonexistent_property(
         &mut self,
         file: FileId,
@@ -1012,15 +1078,11 @@ impl<'p> Checker<'p, '_> {
         name: Atom,
         apparent: TypeId,
     ) -> Option<(Atom, Option<(FileId, u32, u32)>)> {
-        let is_access = matches!(self.hir(file)[e].kind, ExprKind::Dot { .. })
+        let is_access = matches!(self.hir(file).checked_kind(e), ExprKind::Dot { .. })
             && !self.bound(file).is_in_type_query(e);
         let inspected = self.reduced(apparent);
-        let suggestion = self.spelling_suggestion_for_property(
-            inspected,
-            name,
-            is_access.then_some((file, e)),
-            true,
-        )?;
+        let suggestion =
+            self.spelling_suggestion_for_property(inspected, name, is_access.then_some((file, e)))?;
         Some((
             suggestion,
             self.span_of_suggested_property(inspected, suggestion),
@@ -1029,14 +1091,14 @@ impl<'p> Checker<'p, '_> {
 
     /// `containerSeemsToBeEmptyDomElement`
     fn container_seems_to_be_empty_dom_element(&mut self, containing: TypeId) -> bool {
-        // `everyContainedType`: the members of a union, or of an intersection.
+        // `everyContainedType`: the members of a union or an intersection.
         let contained: &[TypeId] = match self.data(containing) {
             TypeData::Union(parts) | TypeData::Intersection(parts) => &parts[..],
             _ => std::slice::from_ref(&containing),
         };
         !self.p.files.options.has_dom_lib()
             && contained.iter().all(|&m| match self.data(m) {
-                // A class expression need not have a name.
+                // A class expression may be unnamed.
                 TypeData::Ref { target, .. } if self.files().symbol(*target).name.is_some() => {
                     let name = self.atoms().bytes(self.files().symbol(*target).name);
                     matches!(name, b"EventTarget" | b"Node" | b"Element")
@@ -1047,11 +1109,10 @@ impl<'p> Checker<'p, '_> {
             && self.is_empty_object_type(containing)
     }
 
-    /// Whether the promised type of `containing` has `name`: an `await` is missing.
-    /// `GetPromisedTypeOfPromise`
+    /// `GetPromisedTypeOfPromise`: true if the promised type of `containing` has `name`, so an `await` is missing.
     fn is_property_of_promised_type(&mut self, containing: TypeId, name: Atom) -> bool {
-        // It is queried for a `#x` by its source text, which is not the name of any property.
-        if self.is_private_name(name) {
+        // It's queried for a `#x` by its source text, which isn't any property's name.
+        if self.atoms().is_private_name(name) {
             return false;
         }
         let promised = match self.is_global_ref(containing, known::Promise, 1) {
@@ -1067,8 +1128,8 @@ impl<'p> Checker<'p, '_> {
         }
     }
 
-    /// `getSuggestedLibForNonExistentProperty`: the library version that added `name` to
-    /// `apparent`. It is keyed by the symbol of the type, whatever kind of type that is.
+    /// `getSuggestedLibForNonExistentProperty`: the library version that added `name` to `apparent`. It's keyed by the
+    /// type's symbol, whatever kind of type that is.
     fn library_with_property(&self, apparent: TypeId, name: Atom) -> Option<&'static str> {
         let container = match *self.data(apparent) {
             TypeData::Ref { target, .. } => target,
@@ -1109,30 +1170,53 @@ impl<'p> Checker<'p, '_> {
         let Some((code, prop)) = self.why_never_intersection(ty) else {
             return chain;
         };
-        let written = self.type_to_string_without_reduction(ty);
-        let args = [Arg::Bytes(&written), Arg::Prop(prop)];
+        let type_text = self.type_to_string_without_reduction(ty);
+        let args = [Arg::Bytes(&type_text), Arg::Prop(prop)];
         Some(self.new_diagnostic_chain(chain, at, code, &args))
     }
 
     /// The classes enclosing `e`, innermost first.
-    pub(super) fn enclosing_classes(&self, file: FileId, e: ExprId) -> Vec<ClassId> {
+    pub(super) fn enclosing_classes(
+        &self,
+        file: FileId,
+        e: ExprId,
+    ) -> impl Iterator<Item = ClassId> {
         let hir = self.hir(file);
         Self::classes_from(hir, hir.get_containing_class(hir.node(e)))
     }
 
     /// `class`, then `GetContainingClass` applied repeatedly.
-    fn classes_from(hir: &File, mut class: Node) -> Vec<ClassId> {
-        let mut classes = Vec::new();
-        while class.is_some() {
-            classes.push(hir.class_of(class));
-            class = hir.get_containing_class(class);
-        }
-        classes
+    fn classes_from(hir: &File, class: Node) -> impl Iterator<Item = ClassId> {
+        let next = |&class: &Node| Some(hir.get_containing_class(class)).filter(|it| it.is_some());
+        std::iter::successors(Some(class).filter(|it| it.is_some()), next)
+            .map(|class| hir.class_of(class))
     }
 
-    /// The same for a direct child of `parent`. `Parent::Expr(e)` represents `e` itself: only what
-    /// encloses it counts.
-    pub(super) fn classes_around(&self, file: FileId, parent: Parent) -> Vec<ClassId> {
+    /// FOR SPEED. The first of `enclosing_classes_of_parent`, if `parent` is an expression in the
+    /// body of one of its methods, or in function expressions there.
+    fn class_of_method_around(&self, file: FileId, parent: Parent) -> Option<Sym> {
+        let Parent::Expr(mut inside) = parent else {
+            return None;
+        };
+        loop {
+            let function = self.function_directly_around(file, inside)?;
+            match self.bound(file).fns[function.idx()].owner {
+                FnOwner::Expr(owner) => inside = owner,
+                _ => {
+                    let class = self.class_of_member_fn(file, function)?;
+                    return Some(self.class_sym(file, class));
+                }
+            }
+        }
+    }
+
+    /// Same as `enclosing_classes`, for a direct child of `parent`. `Parent::Expr(e)` represents `e` itself, so only
+    /// what encloses it counts.
+    pub(super) fn enclosing_classes_of_parent(
+        &self,
+        file: FileId,
+        parent: Parent,
+    ) -> impl Iterator<Item = ClassId> {
         let hir = self.hir(file);
         let innermost = match parent {
             Parent::Expr(e) => hir.get_containing_class(hir.node(e)),
@@ -1141,8 +1225,8 @@ impl<'p> Checker<'p, '_> {
         Self::classes_from(hir, innermost)
     }
 
-    /// `lookupSymbolForPrivateIdentifierDeclaration`: the class enclosing the `a.#b` at `e` that
-    /// declares `#b`, and the declaration. Instance members take precedence.
+    /// `lookupSymbolForPrivateIdentifierDeclaration`: the class enclosing the `a.#b` at `e` that declares `#b`, and the
+    /// declaration. Instance members take precedence.
     pub(super) fn lookup_symbol_for_private_identifier_declaration(
         &self,
         file: FileId,
@@ -1151,17 +1235,42 @@ impl<'p> Checker<'p, '_> {
     ) -> Option<(ClassId, MemberId)> {
         let hir = self.hir(file);
         let &class = self.bound(file).private_class.get(&e)?;
-        let declared = |is_static: bool| {
+        const FEW_MEMBERS: usize = 32;
+        if hir[class].members.len() > FEW_MEMBERS {
+            return Some((class, self.private_member(file, class, name)?));
+        }
+        let declared = |side: ClassSide| {
             hir[class].members.iter().find(|&m| {
-                hir[m].key == PropKey::Private(name)
-                    && hir[m].flags.contains(Flags::STATIC) == is_static
+                hir[m].key == PropKey::Private(name) && ClassSide::of(hir[m].flags) == side
             })
         };
-        Some((class, declared(false).or_else(|| declared(true))?))
+        Some((
+            class,
+            declared(ClassSide::Instance).or_else(|| declared(ClassSide::Static))?,
+        ))
     }
 
-    /// The class that declares the first property of `ty` whose private name has the same source
-    /// text as `name`.
+    /// The member of `class` that `this.#name` refers to.
+    fn private_member(&self, file: FileId, class: ClassId, name: Atom) -> Option<MemberId> {
+        let mut known = self.private_members.borrow_mut();
+        if known.0 != Some((file, class)) {
+            let hir = self.hir(file);
+            known.0 = Some((file, class));
+            known.1.clear();
+            for side in [ClassSide::Static, ClassSide::Instance] {
+                for m in hir[class].members.iter().rev() {
+                    if let PropKey::Private(name) = hir[m].key
+                        && ClassSide::of(hir[m].flags) == side
+                    {
+                        known.1.insert(name, m);
+                    }
+                }
+            }
+        }
+        known.1.get(&name).copied()
+    }
+
+    /// The class that declares the first property of `ty` whose private name has the same source text as `name`.
     fn class_of_private_property(&mut self, ty: TypeId, name: Atom) -> Option<(FileId, ClassId)> {
         let ty = self.apparent_type(ty);
         if let TypeData::Union(parts) = self.data(ty) {
@@ -1173,10 +1282,10 @@ impl<'p> Checker<'p, '_> {
                 .then_some(first);
         }
         let atoms = &self.atoms();
-        let written = as_written(atoms.bytes(name));
+        let source_name = written_name(atoms.bytes(name));
         let members = self.members(ty)?;
         for prop in &members.shape().props {
-            if as_written(atoms.bytes(prop.name)) != written {
+            if written_name(atoms.bytes(prop.name)) != source_name {
                 continue;
             }
             let Some((file, Decl::Member(m))) = self.value_declaration_of_prop(prop) else {
@@ -1186,18 +1295,18 @@ impl<'p> Checker<'p, '_> {
                 continue;
             };
             let member = &self.hir(file)[m];
-            // Static private members are not inherited.
-            let is_of_a_base = member.flags.contains(Flags::STATIC)
+            // Static private members aren't inherited.
+            let is_inherited_static = member.flags.contains(Flags::STATIC)
                 && !matches!(self.data(ty), TypeData::Anon { origin: Origin::ClassStatic(sym), .. } if *sym == self.class_sym(file, c));
-            if matches!(member.key, PropKey::Private(_)) && !is_of_a_base {
+            if matches!(member.key, PropKey::Private(_)) && !is_inherited_static {
                 return Some((file, c));
             }
         }
         None
     }
 
-    /// `checkPrivateIdentifierPropertyAccess` for the `a.#b` at `e`, whose name is at `start`.
-    /// `lexical`: the result of `lookup_symbol_for_private_identifier_declaration`.
+    /// `checkPrivateIdentifierPropertyAccess` for the `a.#b` at `e`, whose name is at `start`. `lexical` is the result
+    /// of `lookup_symbol_for_private_identifier_declaration`.
     pub(super) fn check_private_identifier_property_access(
         &mut self,
         file: FileId,
@@ -1211,28 +1320,28 @@ impl<'p> Checker<'p, '_> {
             return false;
         };
         let hir = self.hir(file);
-        let at = self.place_of_token(file, start);
+        let at = self.span_of_token(file, start);
         let diag_name = self.declaration_name_at(file, start);
         // `FindAncestor(lexicalClass, n == typeClass)`
         if let Some((lexical_class, shadowing)) = lexical
             && declared_in == file
             && self
-                .classes_around_private_name(file, e)
-                .iter()
-                .skip_while(|&&class| class != lexical_class)
-                .any(|&class| class == type_class)
+                .classes_enclosing_private_name(file, e)
+                .skip_while(|&class| class != lexical_class)
+                .any(|class| class == type_class)
         {
-            // Private names with the same source text have a distinct name per class.
+            // Private names with the same source text get a distinct name per class.
             let atoms = &self.atoms();
-            let written = as_written(atoms.bytes(name));
+            let source_name = written_name(atoms.bytes(name));
             let suggestion = hir[type_class].members.iter().find(|&m| {
-                matches!(hir[m].key, PropKey::Private(key) if as_written(atoms.bytes(key)) == written)
+                matches!(hir[m].key, PropKey::Private(key) if written_name(atoms.bytes(key)) == source_name)
             });
             let args = [Arg::Bytes(&diag_name)];
-            let shadowing = self.place_of_token(file, hir[shadowing].name_pos);
+            let shadowing = self.span_of_token(file, hir[shadowing].name_pos);
             let shadowing = self.new_diagnostic(shadowing, 18017, &args);
-            let suggestion = suggestion.map(|m| self.place_of_token(file, hir[m].name_pos));
-            let suggestion = suggestion.map(|place| self.new_diagnostic(place, 18018, &args));
+            let suggestion = suggestion.map(|m| self.span_of_token(file, hir[m].name_pos));
+            let suggestion = suggestion
+                .map(|declaration_span| self.new_diagnostic(declaration_span, 18018, &args));
             let diagnostic = self.error_at(at, 18014, &[args[0], Arg::Type(left)]);
             diagnostic.add_related_info(shadowing);
             if let Some(suggestion) = suggestion {
@@ -1241,12 +1350,21 @@ impl<'p> Checker<'p, '_> {
             return true;
         }
         let class = self.class_sym(declared_in, type_class);
-        self.error_at(at, 18013, &[Arg::Bytes(&diag_name), Arg::Sym(class)]);
+        let args = [Arg::Bytes(&diag_name), Arg::Sym(class)];
+        if lexical.is_none() {
+            self.early_error_at(at, 18013, &args);
+        } else {
+            self.error_at(at, 18013, &args);
+        }
         true
     }
-    /// `getContainingClassExcludingClassDecorators`, then `GetContainingClass` applied repeatedly:
-    /// the classes in which the private name of `e`, an `a.#b`, is resolved.
-    pub(super) fn classes_around_private_name(&self, file: FileId, e: ExprId) -> Vec<ClassId> {
+    /// `getContainingClassExcludingClassDecorators`, then `GetContainingClass` applied repeatedly: the classes in which
+    /// the private name of `e`, an `a.#b`, is resolved.
+    pub(super) fn classes_enclosing_private_name(
+        &self,
+        file: FileId,
+        e: ExprId,
+    ) -> impl Iterator<Item = ClassId> {
         let hir = self.hir(file);
         Self::classes_from(
             hir,
@@ -1259,31 +1377,48 @@ impl<'p> Checker<'p, '_> {
         self.bound(file).is_write_access(self.hir(file), e)
     }
 
-    /// `getDeclarationModifierFlagsFromSymbolEx`: the setter's modifiers for a write access,
-    /// otherwise the getter's, otherwise those of the value declaration.
+    /// `getDeclarationModifierFlagsFromSymbolEx`: the setter's modifiers for a write access, otherwise the getter's,
+    /// otherwise the value declaration's.
     pub(super) fn get_declaration_modifier_flags_from_symbol_ex(
         &mut self,
         prop: &Prop,
         writing: bool,
     ) -> Flags {
         match (Self::value_declaration(prop), &prop.source) {
+            (_, &PropSource::Intersected(of, ref parts)) => {
+                // `propSet`, without the types of index signatures.
+                let is_property = |part: &&Prop| !part.flags.contains(PropFlags::WRITE_PARTIAL);
+                let parts: SmallVec<[&Prop; 4]> = parts.iter().filter(is_property).collect();
+                self.modifier_flags_of_synthetic_property(of, &parts, writing)
+            }
             (Some(&PropSource::Symbol(sym)), _) => {
-                let flags = match self.files().value_declaration(sym) {
-                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
-                    // Only accessors need the declaration list: the accessor in use determines the flags.
-                    Some((f, Decl::Member(m)))
-                        if self.files().flags(sym).intersects(SymFlags::ACCESSOR) =>
+                let files = self.files();
+                let (symbol_flags, value_declaration) = if files.symbol(sym).name == known::computed
+                {
+                    let (flags, declaration, _) = self.merged_symbol_of_property(sym);
+                    (flags, declaration)
+                } else {
+                    (files.flags(sym), files.value_declaration(sym))
+                };
+                let flags = match value_declaration {
+                    // Only accessors need the declaration list, because the accessor in use determines the flags.
+                    Some((f, declaration @ (Decl::Member(_) | Decl::ParameterProperty(_))))
+                        if symbol_flags.intersects(SymFlags::ACCESSOR) =>
                     {
                         let declared = self.members_of_symbol(sym);
-                        let of_kind = |kind: MemberKind| {
+                        let accessor_of_kind = |kind: MemberKind| {
                             (declared.iter().copied()).find(|&(f, m)| self.hir(f)[m].kind == kind)
                         };
-                        let setter = of_kind(MemberKind::Setter).filter(|_| writing);
-                        let (f, m) = setter
-                            .or_else(|| of_kind(MemberKind::Getter))
-                            .unwrap_or((f, m));
-                        self.hir(f)[m].flags
+                        let setter = accessor_of_kind(MemberKind::Setter).filter(|_| writing);
+                        let accessor = setter.or_else(|| accessor_of_kind(MemberKind::Getter));
+                        match (accessor, declaration) {
+                            (Some((f, m)), _) => self.hir(f)[m].flags,
+                            (None, Decl::ParameterProperty(p)) => self.hir(f)[p].flags,
+                            (None, Decl::Member(m)) => self.hir(f)[m].flags,
+                            _ => Flags::empty(),
+                        }
                     }
+                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
                     Some((f, Decl::Member(m))) => self.hir(f)[m].flags,
                     // JSDoc modifiers of the first assignment.
                     Some((f, Decl::ThisProperty(first) | Decl::Expando(first))) => {
@@ -1300,31 +1435,39 @@ impl<'p> Checker<'p, '_> {
                     flags
                 }
             }
-            (None, PropSource::Intersected(_, parts)) => {
-                let parts: SmallVec<[&Prop; 4]> = parts.iter().collect();
-                self.modifier_flags_of_synthetic_property(&parts)
-            }
             _ => Flags::empty(),
         }
     }
 
-    /// `getDeclarationModifierFlagsFromSymbolEx` where `CheckFlagsSynthetic`: private if one of
-    /// `parts` is, else public if one is, else protected, and static if one is.
-    fn modifier_flags_of_synthetic_property(&mut self, parts: &[&Prop]) -> Flags {
+    /// `getDeclarationModifierFlagsFromSymbolEx` under `CheckFlagsSynthetic`, for the property that
+    /// `createUnionOrIntersectionProperty` combines from `parts`. It's as accessible as the most accessible of them,
+    /// except that a union's property is only as writable as the least writable of them, unless they have a declaration
+    /// in common. Static if one is.
+    fn modifier_flags_of_synthetic_property(
+        &mut self,
+        containing: TypeId,
+        parts: &[&Prop],
+        writing: bool,
+    ) -> Flags {
         let (mut some, mut is_public) = (Flags::empty(), false);
         for part in parts {
-            let modifiers = self.get_declaration_modifier_flags_from_symbol_ex(part, false);
+            let modifiers = self.get_declaration_modifier_flags_from_symbol_ex(part, writing);
             some |= modifiers;
             is_public |= !modifiers.intersects(Flags::PRIVATE | Flags::PROTECTED);
         }
-        let access = if some.contains(Flags::PRIVATE) {
-            Flags::PRIVATE
+        let by_reach = [Flags::PROTECTED, Flags::PRIVATE];
+        let access = if writing
+            && self.is_union(containing)
+            && some.intersects(Flags::PRIVATE | Flags::PROTECTED)
+            && !(parts.len() > 1 && Self::has_common_declaration(parts, self.arena))
+        {
+            by_reach.into_iter().rfind(|&access| some.contains(access))
         } else if is_public {
-            Flags::empty()
+            None
         } else {
-            Flags::PROTECTED
+            by_reach.into_iter().find(|&access| some.contains(access))
         };
-        access | (some & Flags::STATIC)
+        access.unwrap_or_default() | (some & Flags::STATIC)
     }
 
     /// `getPropertyOfObjectType`
@@ -1350,7 +1493,7 @@ impl<'p> Checker<'p, '_> {
         name_pos: u32,
     ) {
         let (at, writing) = (Parent::Expr(e), self.is_write_access(file, e));
-        let error_node = |c: &Self| c.place_of_right(file, name, name_pos);
+        let error_node = |c: &Self| c.span_of_right(file, name, name_pos);
         self.check_property_accessibility_at_location(
             file,
             self.hir(file).node(e),
@@ -1362,9 +1505,31 @@ impl<'p> Checker<'p, '_> {
         );
     }
 
-    /// `checkPropertyAccessibilityAtLocation` for the property `name` of `containing`, accessed at
-    /// `location`, inside the node `at` represents (`Parent::Expr(e)`: by `e` itself).
-    /// `error_node`: evaluated for its position only if there is an error.
+    /// True if the property `name` of the union `containing` has been made of a property of each member, none of which
+    /// `MAY_BE_OUT_OF_REACH`. Each `x.m()` behind n assignments of n classes to `x` would look `m` up in all of them again.
+    fn has_union_property_within_reach(&self, containing: TypeId, name: Atom) -> bool {
+        let key = (containing, name);
+        let Some(Some(holder)) = self.p.union_properties.get(&self.task, &key) else {
+            return false;
+        };
+        let TypeData::Synth(shape) = self.data(holder) else {
+            return false;
+        };
+        let Some(PropSource::Intersected(whole, parts)) = shape.props.first().map(|it| &it.source)
+        else {
+            return false;
+        };
+        *whole == containing
+            && parts.len() == self.parts(containing).len()
+            && parts.iter().all(|part| {
+                !matches!(part.source, PropSource::Intersected(..))
+                    && !part.flags.intersects(PropFlags::MAY_BE_OUT_OF_REACH)
+            })
+    }
+
+    /// `checkPropertyAccessibilityAtLocation` for the property `name` of `containing`, accessed at `location`, inside
+    /// the node that `at` represents (`Parent::Expr(e)` means by `e` itself). `error_node` returns the error position
+    /// and is only called if there's an error.
     pub(super) fn check_property_accessibility_at_location(
         &mut self,
         file: FileId,
@@ -1376,14 +1541,23 @@ impl<'p> Checker<'p, '_> {
         error_node: Option<&dyn Fn(&Self) -> (FileId, u32, u32)>,
     ) -> bool {
         let PropertyAccess { is_super, writing } = access;
-        // `forEachProperty`: a property of a union or of an intersection is composed of the
-        // properties of the members.
+        if !is_super && self.has_union_property_within_reach(containing, name) {
+            return true;
+        }
+        // `forEachProperty`: a property of a union or an intersection is composed of the members' properties.
         let mut parts: SmallVec<[&Prop; 4]> = SmallVec::new();
-        // Those of the members themselves: that of an intersection in a union is one of them.
+        // The properties of the members themselves. An intersection inside a union contributes a single property.
         let mut constituents: SmallVec<[&Prop; 4]> = SmallVec::new();
-        for &member in self.parts(containing) {
+        // `getPropertyOfType`, where the caller has the property from, looks in the reduced apparent type. For a
+        // pattern, `containing` is the destructured type as it is.
+        let reduced = self.reduced_apparent_type(containing);
+        for &member in self.parts(reduced) {
             let member = self.apparent_type(member);
             let Some((prop, _)) = self.prop_ref(member, name) else {
+                // `propSet` has the properties of the other members.
+                if self.has_index_signature_for_missing(member, name) {
+                    continue;
+                }
                 return true;
             };
             constituents.push(prop);
@@ -1392,33 +1566,21 @@ impl<'p> Checker<'p, '_> {
         let Some(&first) = parts.first() else {
             return true;
         };
-        // Every `a.b` reaches this point. `PropFlags` has the modifiers of the declaration that
-        // represents a property.
+        // Every `a.b` reaches this point. `PropFlags` has the modifiers of the declaration that represents a property.
         if !is_super && !(parts.iter()).any(|p| p.flags.intersects(PropFlags::MAY_BE_OUT_OF_REACH))
         {
             return true;
         }
-        // `markPropertyAsReferenced` comes before every `checkPropertyAccessibility`. Only an `a.b`
-        // can be a write-only access.
-        if error_node.is_some()
-            && first.flags.contains(PropFlags::PRIVATE)
-            && matches!(first.source, PropSource::Symbol(symbol) if symbol.file != file)
-        {
-            let node_for_check_write_only = match self.hir(file).data(location) {
-                NodeData::Expr(e) => Some(e),
-                _ => None,
-            };
-            self.mark_property_as_referenced(file, containing, name, node_for_check_write_only);
-        }
         let hidden = Flags::PRIVATE | Flags::PROTECTED;
-        // With one declaration for all of them, its modifiers and its parent are used.
-        let declared = Self::with_value_declaration_of_all(constituents.iter().copied());
+        // If those that have a declaration share it, its parent is used. If they all do, so are its modifiers.
+        let declared = Self::prop_with_shared_value_declaration(constituents.iter().copied());
         let is_declared_once = parts.len() == 1 || declared.is_some();
         let first = declared.unwrap_or(first);
-        let flags = if is_declared_once {
+        let is_declared = |prop: &&Prop| Self::value_declaration(prop).is_some();
+        let flags = if is_declared_once && constituents.iter().all(is_declared) {
             self.get_declaration_modifier_flags_from_symbol_ex(first, writing)
         } else {
-            self.modifier_flags_of_synthetic_property(&constituents)
+            self.modifier_flags_of_synthetic_property(reduced, &constituents, writing)
         };
         let is_static = flags.contains(Flags::STATIC);
         if is_super {
@@ -1428,15 +1590,15 @@ impl<'p> Checker<'p, '_> {
                     .map(|class| self.declared_type(class));
                 return self.report_inaccessible(error_node, 2513, first, class.as_slice());
             }
-            // `isClassInstanceProperty`: a field is set on the instance and does not exist on the
-            // parent's prototype. An `accessor` does.
+            // `isClassInstanceProperty`: a field is set on the instance and doesn't exist on the parent's prototype. An
+            // `accessor` does.
             let is_field = |&(f, m): &(FileId, MemberId)| {
                 let member = &self.hir(f)[m];
                 member.kind == MemberKind::Property
                     && !member.flags.contains(Flags::ACCESSOR)
                     && matches!(self.bound(f).member_owner[m.idx()], MemberOwner::Class(_))
             };
-            // In JavaScript so is a property declared by `this.name = value`.
+            // In JavaScript, so is a property declared by `this.name = value`.
             let is_assigned_field = |f: FileId, e: ExprId| {
                 crate::bind::assignment_declaration_kind(self.hir(f), e)
                     == crate::bind::JsDeclarationKind::ThisProperty
@@ -1476,29 +1638,40 @@ impl<'p> Checker<'p, '_> {
         if !flags.intersects(hidden) {
             return true;
         }
-        let classes = match at {
-            Parent::Expr(e) if e.is_some() => self.enclosing_classes(file, e),
-            _ => self.classes_around(file, at),
+        // For `a.b` the caller passes `getApparentType`. For a pattern it passes the destructured
+        // type. If an intersection has members with a `this` type, its apparent type is a new
+        // intersection without an alias, but `apparent_type` returns the original intersection.
+        let is_apparent_type =
+            matches!(at, Parent::Expr(e) if e.is_some() && hir.node(e) == location);
+        // `getDeclaringClass`: a property synthesized from several declarations has no parent.
+        let declaring_class = self.declaring_class(first).filter(|_| is_declared_once);
+        let declaring_class_or_containing_type = |c: &mut Self| match declaring_class {
+            Some(class) => c.declared_type(class),
+            None if is_apparent_type => c.apparent_type_of_intersection(containing),
+            None => containing,
         };
-        let enclosing: Vec<Sym> = classes
-            .into_iter()
-            .map(|c| self.class_sym(file, c))
-            .collect();
         if flags.contains(Flags::PRIVATE) {
-            // With several declarations, it reduces an intersection to `never` and is not a
-            // property of a union.
-            let declaring = self.declaring_class(first).filter(|_| is_declared_once);
-            let Some(declaring) = declaring.filter(|declaring| !enclosing.contains(declaring))
-            else {
+            if declaring_class.is_some() && declaring_class == self.class_of_method_around(file, at)
+            {
                 return true;
-            };
-            let class = self.declared_type(declaring);
+            }
+            let mut enclosing = self.enclosing_classes_of_parent(file, at);
+            if declaring_class
+                .is_some_and(|declaring| enclosing.any(|c| self.class_sym(file, c) == declaring))
+            {
+                return true;
+            }
+            drop(enclosing);
+            let class = declaring_class_or_containing_type(self);
             return self.report_inaccessible(error_node, 2341, first, &[class]);
         }
         if is_super {
             return true;
         }
-        // `isClassDerivedFromDeclaringClasses`: the classes that declare those of them that are protected.
+        let enclosing: SmallVec<[Sym; 4]> = (self.enclosing_classes_of_parent(file, at))
+            .map(|c| self.class_sym(file, c))
+            .collect();
+        // `isClassDerivedFromDeclaringClasses`: the classes that declare the protected ones among `parts`.
         let mut declaring: Vec<Sym> = Vec::new();
         for part in &parts {
             if self
@@ -1511,7 +1684,7 @@ impl<'p> Checker<'p, '_> {
                 declaring.push(class);
             }
         }
-        // The innermost enclosing class that is, or derives from, each of them.
+        // The innermost enclosing class that is, or derives from, each of `declaring`.
         let mut enclosing_class = None;
         for class in enclosing {
             let declared_type = self.declared_type(class);
@@ -1520,8 +1693,8 @@ impl<'p> Checker<'p, '_> {
                 break;
             }
         }
-        // `getEnclosingClassFromThisParameter`: or the function's `this` type, declared or
-        // contextual, is an instance of such a class.
+        // `getEnclosingClassFromThisParameter`: it's also enough if the function's `this` type, declared or contextual,
+        // is an instance of such a class.
         if enclosing_class.is_none()
             && !is_static
             && let Some(Ok(func)) = self.this_container_from(file, at)
@@ -1529,10 +1702,12 @@ impl<'p> Checker<'p, '_> {
             let sig = self.sig_of_fn(file, func);
             let this = match self.sig_this_type(sig) {
                 // The constraint, if the declared type is a type parameter.
-                Some(written) if matches!(self.data(written), TypeData::TypeParam(..)) => {
-                    self.constraint_of_type_param(written)
+                Some(declared_this)
+                    if matches!(self.data(declared_this), TypeData::TypeParam(..)) =>
+                {
+                    self.constraint_of_type_param(declared_this)
                 }
-                Some(written) => Some(written),
+                Some(declared_this) => Some(declared_this),
                 // `getContextualThisParameterType`
                 None => match self.bound(file).fns[func.idx()].owner {
                     FnOwner::Expr(owner) => self.contextual_this_parameter_type(file, func, owner),
@@ -1547,21 +1722,21 @@ impl<'p> Checker<'p, '_> {
             }
         }
         let Some(enclosing_class) = enclosing_class else {
-            // `getDeclaringClass`: a property synthesized from several declarations has no parent.
-            let class = self.declaring_class(first).filter(|_| is_declared_once);
-            let class = class.map_or(containing, |class| self.declared_type(class));
+            let class = declaring_class_or_containing_type(self);
             return self.report_inaccessible(error_node, 2445, first, &[class]);
         };
         if is_static {
             return true;
         }
-        // And only through an instance of that class, which a union is not (`hasBaseType`). The
-        // caller passes `getApparentType`: of `this & X`, which `this is X` narrows `this` to, it
-        // is the intersection of the class and `X`.
+        // Access is also allowed only through an instance of that class, and a union isn't one
+        // (`hasBaseType`). `this is X` narrows `this` to `this & X`, whose apparent type is the
+        // intersection of the class and `X`.
         let through = if self.is_deferred(containing) {
             self.base_constraint(containing)
-        } else {
+        } else if is_apparent_type {
             self.apparent_type_of_intersection(containing)
+        } else {
+            containing
         };
         if self.has_base(through, enclosing_class) {
             return true;
@@ -1620,14 +1795,8 @@ fn is_node_used_during_class_initialization(hir: &File, node: Node) -> bool {
     found.is_some()
 }
 
-/// Whether a `PrivateIdentifier` starts at `pos` and its `node.Text()` is `#constructor`.
+/// True if a `PrivateIdentifier` starts at `pos` and its `node.Text()` is `#constructor`.
 fn is_private_constructor_name(text: &[u8], pos: u32) -> bool {
     text.get(pos as usize) == Some(&b'#')
         && *super::spans::unescaped_identifier(word_at(text, pos as usize + 1)) == *b"constructor"
-}
-
-/// `SymbolName`: a `#x` as in the source, without the part that distinguishes it from the `#x` of
-/// another class.
-fn as_written(name: &[u8]) -> &[u8] {
-    crate::atom::written_name(name)
 }

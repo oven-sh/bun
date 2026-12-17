@@ -3,17 +3,24 @@ use bun_lint::utils::ancestor_memo::AncestorMemo;
 
 /// Disallow variable or `function` declarations in nested blocks.
 pub struct NoInnerDeclarations {
-    is_both: bool,
+    mode: Mode,
     allows_block_scoped_functions: bool,
-    has_options: bool,
-    /// An option of oxlint.
+    /// An oxlint option.
     allows_namespaces: bool,
 }
 
-const MOVE_DECL_TO_ROOT: Message =
-    Message::new("moveDeclToRoot", "Move {{type}} declaration to {{body}} root.");
+#[derive(PartialEq)]
+enum Mode {
+    /// The rule has no options.
+    Unset,
+    Functions,
+    Both,
+}
 
-/// It is directly in the file, in the body of a function or in a static block, or it is exported.
+const MOVE_DECL_TO_ROOT: &Message =
+    &Message::new("moveDeclToRoot", "Move {{type}} declaration to {{body}} root.");
+
+/// True if it's directly in the file, a function body or a static block, or it's exported.
 fn is_at_root(statement: Stmt) -> bool {
     matches!(statement.parent(), Node::File(_) | Node::Func(_)) || statement.is_exported()
 }
@@ -29,22 +36,22 @@ fn get_allowed_body_description<'a>(statement: Stmt<'a>, cx: &mut Cx<'a, NoInner
 }
 
 impl NoInnerDeclarations {
-    /// The rule of oxlint 1.87. Without options it allows no function in a block. What is in a namespace is not at the
-    /// root, exported or not. It points at the keyword.
+    /// oxlint 1.87's rule. Without options it allows no function in a block. Anything in a namespace isn't at the root,
+    /// exported or not. It reports at the keyword.
     fn check_as_oxlint<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let (kind, keyword) = match statement.kind() {
             StmtKind::Fn(func) if func.has_body() => {
                 let is_strict = || {
-                    let around = func.scope().and_then(Scope::parent);
-                    around.is_some_and(|it| utils::oxlint::is_strict_mode(it, cx.file()))
+                    let outer_scope = func.scope().and_then(Scope::parent);
+                    outer_scope.is_some_and(|it| utils::oxlint::is_strict_mode(it, cx.file()))
                 };
-                if !self.is_both && self.has_options && self.allows_block_scoped_functions && is_strict() {
+                if self.mode == Mode::Functions && self.allows_block_scoped_functions && is_strict() {
                     return;
                 }
                 ("function", "function")
             }
             StmtKind::Var(declarations)
-                if self.is_both && declarations.first().is_some_and(|it| it.var_kind() == VarKind::Var) =>
+                if self.mode == Mode::Both && declarations.first().is_some_and(|it| it.var_kind() == VarKind::Var) =>
             {
                 ("variable", "var")
             }
@@ -87,16 +94,19 @@ impl Rule for NoInnerDeclarations {
 
     fn new(options: &Options) -> Self {
         NoInnerDeclarations {
-            is_both: options.str(0) == Some("both"),
+            mode: match options.str(0) {
+                Some("both") => Mode::Both,
+                _ if options.is_empty() => Mode::Unset,
+                _ => Mode::Functions,
+            },
             allows_block_scoped_functions: options.object(1).str("blockScopedFunctions") != Some("disallow"),
-            has_options: !options.is_empty(),
             allows_namespaces: options.object(1).str("namespaces") == Some("allow"),
         }
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&[StmtTag::Fn]);
-        if self.is_both {
+        if self.mode == Mode::Both {
             on = on.stmts(&[StmtTag::Var]);
         }
         on
@@ -107,7 +117,7 @@ impl Rule for NoInnerDeclarations {
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.check_as_oxlint(statement, cx);
             return;
         }

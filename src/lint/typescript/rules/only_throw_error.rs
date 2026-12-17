@@ -12,10 +12,12 @@ pub struct OnlyThrowError {
     allow_rethrowing: bool,
     allow_throwing_any: bool,
     allow_throwing_unknown: bool,
+    /// It runs as `no-throw-literal`, which typescript-eslint had up to version 7.
+    has_old_name: bool,
 }
 
-const OBJECT: Message = Message::new("object", "Expected an error object to be thrown.");
-const UNDEF: Message = Message::new("undef", "Do not throw undefined.");
+const OBJECT: &Message = &Message::new("object", "Expected an error object to be thrown.");
+const UNDEF: &Message = &Message::new("undef", "Do not throw undefined.");
 
 fn is_rethrown_error(node: Expr) -> bool {
     if node.as_ident().is_none() {
@@ -66,8 +68,7 @@ fn is_rethrown_error(node: Expr) -> bool {
     on_rejected == Some(arrow) && is_thenable(node.file(), object)
 }
 
-/// tsgolint's `isRethrownError`. Its tree has parentheses as nodes, and it takes the first
-/// declaration of the symbol.
+/// tsgolint's `isRethrownError`. Its tree has nodes for parentheses, and it uses the symbol's first declaration.
 fn is_rethrown_error_tsgolint(node: Expr) -> bool {
     if node.as_ident().is_none() || node.is_parenthesized() {
         return false;
@@ -79,7 +80,7 @@ fn is_rethrown_error_tsgolint(node: Expr) -> bool {
         return false;
     };
     match (def, def.node()) {
-        // A name of `catch ({ a })` is declared by a `BindingElement`, not by the `CatchClause`.
+        // A name in `catch ({ a })` is declared by a `BindingElement`, not by the `CatchClause`.
         (Declaration::Var(name), Some(Node::VarDecl(decl))) => {
             def.is_catch_parameter() && decl.pat() == name
         }
@@ -133,8 +134,11 @@ impl OnlyThrowError {
         let StmtKind::Throw(node) = statement.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !is_oxlint && self.allow_rethrowing && is_rethrown_error(node) {
+            return;
+        }
+        if self.has_old_name && matches!(node.tag(), ExprTag::Await | ExprTag::Yield) {
             return;
         }
         let ty = node.ty();
@@ -143,8 +147,8 @@ impl OnlyThrowError {
         }
         if ty.has_flags(TypeFlags::UNDEFINED) {
             // tsgolint points at the statement.
-            let place = if is_oxlint { statement.span() } else { node.span() };
-            cx.report(place, UNDEF).claims(node);
+            let report_span = if is_oxlint { statement.span() } else { node.span() };
+            cx.report(report_span, UNDEF).claims(node);
             return;
         }
         if self.allow_throwing_any && is_type_any_type(ty) {
@@ -153,11 +157,12 @@ impl OnlyThrowError {
         if self.allow_throwing_unknown && is_type_unknown_type(ty) {
             return;
         }
-        // tsgolint asks this after the type, so a rethrown `undefined` is reported.
+        // tsgolint checks this after the type, so a rethrown `undefined` is reported.
         if is_oxlint && self.allow_rethrowing && is_rethrown_error_tsgolint(node) {
             return;
         }
-        if is_error_like(ty) {
+        // The old rule doesn't look at a type parameter's constraint.
+        if is_error_like(ty) && !(self.has_old_name && ty.is_type_parameter()) {
             return;
         }
         if is_oxlint {
@@ -178,10 +183,12 @@ impl Rule for OnlyThrowError {
     no_state!();
 
     fn new(options: &Options) -> Self {
+        let has_old_name = options.object(1).bool_or("hasOldName", false);
         let options = options.object(0);
         OnlyThrowError {
+            has_old_name,
             allow: parse_type_or_value_specifiers(options.array("allow")),
-            allow_rethrowing: options.bool_or("allowRethrowing", true),
+            allow_rethrowing: !has_old_name && options.bool_or("allowRethrowing", true),
             allow_throwing_any: options.bool_or("allowThrowingAny", true),
             allow_throwing_unknown: options.bool_or("allowThrowingUnknown", true),
         }

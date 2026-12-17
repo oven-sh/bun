@@ -1,8 +1,7 @@
-//! Type-independent errors of a file: uses of syntax that the options or strict mode do not allow.
+//! A file's type-independent errors: uses of syntax that the options or strict mode don't allow.
 //!
-//! From TypeScript 7.0.2's grammarchecks.go, the `checkStrictMode*` functions of its binder.go, and
-//! the checks of this kind in checker.go. As there, none of this is reported for a file with parse
-//! errors.
+//! From TypeScript 7.1's grammarchecks.go, the `checkStrictMode*` functions in its binder.go, and the checks of this
+//! kind in checker.go. As in tsgo, none of this is reported for a file with parse errors.
 
 use super::sink::held;
 use super::*;
@@ -37,12 +36,10 @@ impl Checker<'_, '_> {
 
     pub(super) fn check_grammar(&mut self, file: FileId) {
         self.check_strict_mode(file, !has_parse_diagnostics(self.hir(file)));
-        self.check_grammar_augments_tags(file);
     }
 
-    /// `getSourceFileFromReference`, `processingDiagnostic.toDiagnostic`: the error for the `///
-    /// <reference>` whose value is at `start`: 2727 replaces 2726 where a library has a similar
-    /// name.
+    /// `getSourceFileFromReference`, `processingDiagnostic.toDiagnostic`: the error for the `/// <reference>` whose
+    /// value is at `start`. 2727 replaces 2726 if a library has a similar name.
     fn report_missing_reference(&mut self, file: FileId, start: u32, mut code: u32) {
         let references = &self.hir(file).references;
         let Some(&(_, value, ..)) = references.iter().find(|r| r.2 == start) else {
@@ -51,17 +48,11 @@ impl Checker<'_, '_> {
         };
         let name = self.atom_text(value);
         let end = start + self.atoms().bytes(value).len() as u32;
-        // `supportedExtensions`
-        let extensions = if self.p.files.options.allow_js {
-            &b"'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'"[..]
-        } else {
-            b"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'"
-        };
         let args = match code {
             1006 => Vec::new(),
             2688 => vec![name],
             2726 => {
-                let lib = name.to_ascii_lowercase();
+                let lib = crate::resolve::to_file_name_lower_case(&name);
                 let unqualified = lib.strip_prefix(b"lib.").unwrap_or(&lib);
                 let unqualified = unqualified.strip_suffix(b".d.ts").unwrap_or(unqualified);
                 let suggestion = spelling_suggestion(unqualified, crate::resolve::LIBS.iter());
@@ -75,7 +66,7 @@ impl Checker<'_, '_> {
             }
             6054 | 6231 => vec![
                 strings::replace_owned(&name, b"\\", b"/"),
-                extensions.to_vec(),
+                crate::program::quoted_supported_extensions(self.p.files.options),
             ],
             _ => vec![strings::replace_owned(&name, b"\\", b"/")],
         };
@@ -84,7 +75,7 @@ impl Checker<'_, '_> {
 
     /// From `checkExportAssignment`, for an `export =` in a valid position: 1203 1218.
     pub(super) fn check_grammar_export_equals(&mut self, file: FileId, s: StmtId) {
-        let (hir, kind) = (self.hir(file), self.p.files.options.module);
+        let (hir, kind) = (self.hir(file), self.module_options(file).module);
         let is_ambient = hir.is_ambient(hir.node(s));
         let format = self.files().module(file).implied_format;
         if kind >= ModuleKind::Es2015
@@ -100,22 +91,31 @@ impl Checker<'_, '_> {
 
     /// `checkGrammarImportCallExpression`
     pub(super) fn check_grammar_import_call_expression(&mut self, file: FileId, e: ExprId) -> bool {
-        let (hir, kind) = (self.hir(file), self.p.files.options.module);
-        let ExprKind::ImportCall { args, .. } = hir[e].kind else {
+        let (hir, kind) = (self.hir(file), self.module_options(file).module);
+        let ExprKind::ImportCall { args, phase } = hir[e].kind else {
             return false;
         };
-        if self.p.files.options.verbatim_module_syntax && kind == ModuleKind::CommonJs {
+        if self.module_options(file).verbatim_module_syntax && kind == ModuleKind::CommonJs {
             let message = self.verbatim_module_syntax_error_message(file);
             return self.grammar_error_on_node(file, e, message, &[]);
         }
         let (specifier, options) = (hir.id_at(args, 0), hir.ids(args).nth(1));
-        let mut deferred = hir.deferred_import_calls.iter();
-        if deferred.any(|call| call.0 == specifier) {
-            if !matches!(kind, ModuleKind::EsNext | ModuleKind::Preserve) {
-                return self.grammar_error_on_node(file, e, 18060, &[]);
+        let unsupported = match phase {
+            ImportPhase::Source | ImportPhase::Defer if self.is_in_compile_build(file) => None,
+            ImportPhase::Source => (!kind.supports_source_phase_imports()).then_some(18113),
+            ImportPhase::Defer => (!kind.supports_deferred_imports()).then_some(18060),
+            ImportPhase::Evaluation => (kind == ModuleKind::Es2015).then_some(1323),
+        };
+        if let Some(code) = unsupported {
+            return self.grammar_error_on_node(file, e, code, &[]);
+        }
+        if phase == ImportPhase::Source {
+            let name = hir.start(hir.node(e).with(Part::Name));
+            let after_name = skip_trivia(&hir.text, self.end_of_token_at(file, name) as usize);
+            if hir.text[after_name..].starts_with(b"?.") {
+                let question_dot = (file, after_name as u32, after_name as u32 + 2);
+                return self.grammar_error_at(question_dot, 18114, &[]);
             }
-        } else if kind == ModuleKind::Es2015 {
-            return self.grammar_error_on_node(file, e, 1323, &[]);
         }
         let mut with_type_arguments = hir.import_call_type_args.iter();
         if with_type_arguments.any(|call| call.0 == specifier) {
@@ -133,7 +133,7 @@ impl Checker<'_, '_> {
             }
         }
         if args.len() > 2 || matches!(hir[specifier].kind, ExprKind::Missing) {
-            return self.grammar_error_on_node(file, e, 1450, &[]);
+            return self.early_grammar_error_on_node(file, e, 1450, &[]);
         }
         let is_spread = |a: &ExprId| matches!(hir[*a].kind, ExprKind::Spread(_));
         match [Some(specifier), options]
@@ -143,7 +143,7 @@ impl Checker<'_, '_> {
         {
             Some(spread) => {
                 let at = (file, hir[spread].pos, self.end_of_expr(file, spread));
-                self.grammar_error_at(at, 1325, &[])
+                self.early_grammar_error_at(at, 1325, &[])
             }
             None => false,
         }
@@ -154,10 +154,10 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         if !hir.yield_context(hir.node(e)) {
             // `grammarErrorOnFirstToken`
-            self.grammar_error_at((file, hir[e].pos, 0), 1163, &[]);
+            self.early_grammar_error_at((file, hir[e].pos, 0), 1163, &[]);
         }
         if hir.is_in_parameter_initializer_before_containing_function(hir.node(e)) {
-            self.error(file, e, 2523, &[]);
+            self.early_error_on_node(file, e, 2523, &[]);
         }
     }
 
@@ -169,7 +169,7 @@ impl Checker<'_, '_> {
         left: ExprId,
         right: ExprId,
     ) {
-        if self.p.files.options.allow_unreachable_code == Some(true)
+        if self.module_options(file).allow_unreachable_code == Some(true)
             || !self.is_side_effect_free(file, left)
             || self.is_indirect_call(file, id, left, right)
         {
@@ -202,8 +202,9 @@ impl Checker<'_, '_> {
                 || hir.kind(right) == Kind::Identifier && hir.text(right) == known::eval)
     }
 
-    /// `isInDiag2657` of `checkBinaryLikeExpression`: whether `start`, where the left operand of `comma` starts, is in the span of a
-    /// 2657. The span covers the adjacent elements, which the parser joins into a comma expression that starts where the error does.
+    /// `isInDiag2657` of `checkBinaryLikeExpression`: true if `start`, where the left operand of `comma` starts, is in
+    /// the span of a 2657. The span covers the adjacent elements, which the parser joins into a comma expression that
+    /// starts where the error does.
     fn is_in_adjacent_jsx_elements(&self, file: FileId, comma: ExprId, start: u32) -> bool {
         let hir = self.hir(file);
         if !hir.diagnostics.iter().any(|d| d.code == 2657) {
@@ -229,7 +230,7 @@ impl Checker<'_, '_> {
             ExprKind::Ident(_)
             | ExprKind::Missing
             | ExprKind::String(_)
-            | ExprKind::Regex
+            | ExprKind::Regex { .. }
             | ExprKind::TaggedTemplate(_)
             | ExprKind::Template { .. }
             | ExprKind::Number(_)
@@ -248,11 +249,12 @@ impl Checker<'_, '_> {
             } => true,
             // An element, not a fragment.
             ExprKind::Jsx(j) => hir[j].tag.is_some(),
-            ExprKind::Cond { yes, no, .. } => {
+            ExprKind::Cond { branches, .. } => {
+                let Branches { yes, no } = hir.branches(branches);
                 self.is_side_effect_free(file, yes) && self.is_side_effect_free(file, no)
             }
-            // Iterates over the left spine, so that a long chain does not recurse. Each `,` of a chain asks about all that
-            // is on its left, so what is found for a long one is kept for each part of it.
+            // Iterates over the left spine, so that a long chain doesn't recurse. Each `,` of a chain asks about
+            // everything to its left, so for a long chain the result is cached for each part of it.
             ExprKind::Binary { .. } => {
                 const LONG: usize = 32;
                 let mut spine: Vec<ExprId> = Vec::new();
@@ -290,10 +292,9 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── strict mode ─────────────────────────────
 
-    /// The errors binder.go reports for an `Identifier` based on its text, and for the operand of
-    /// `delete`: all code is strict mode code.
-    /// `checkContextualIdentifier` reports nothing for a file unless it `parses`.
-    fn check_strict_mode(&mut self, file: FileId, parses: bool) {
+    /// The errors binder.go reports for an `Identifier` based on its text, and for the operand of `delete`. All code is
+    /// strict mode code. `checkContextualIdentifier` only reports for a file that `parses`.
+    pub(super) fn check_strict_mode(&mut self, file: FileId, parses: bool) {
         let hir = self.hir(file);
         for &node in hir.keyword_identifiers() {
             match hir.text(node) {
@@ -307,11 +308,11 @@ impl Checker<'_, '_> {
         self.check_strict_mode_delete_expression(file);
     }
 
-    /// `getStrictModeIdentifierMessage`, `getStrictModeEvalOrArgumentsMessage`: the message depends
-    /// on why the code is strict: `[in a class, in a module, otherwise]`.
-    fn strict_mode_message(&self, file: FileId, node: Node, codes: [u32; 3]) -> u32 {
+    /// `getStrictModeIdentifierMessage`, `getStrictModeEvalOrArgumentsMessage`: the message depends on why the code is
+    /// strict: `[in a class, in a module, otherwise]`. The second passes a class for the class's own name.
+    pub(super) fn strict_mode_message(&self, file: FileId, node: Node, codes: [u32; 3]) -> u32 {
         let hir = self.hir(file);
-        if hir.get_containing_class(node).is_some() {
+        if hir.kind(node).is_class_like() || hir.get_containing_class(node).is_some() {
             codes[0]
         } else if hir.has_module_syntax {
             codes[1]
@@ -327,23 +328,31 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        let code = if hir.text(node) != known::r#await {
-            self.strict_mode_message(file, node, [1213, 1214, 1212])
+        let (code, class) = if hir.text(node) != known::r#await {
+            let code = self.strict_mode_message(file, node, [1213, 1214, 1212]);
+            (code, self.strict_mode_error_class(file, node))
         } else if hir.has_module_syntax && hir.is_in_top_level_context(node) {
-            1262
+            // A compile build sets `has_module_syntax` in a CommonJS file too.
+            if self.is_compiled_as_commonjs(file) {
+                (1262, DiagnosticClass::TypeScriptGrammar)
+            } else {
+                (1262, self.early_error_class(file, node))
+            }
         } else if hir.await_context(node) == Ok(true) {
-            1359
+            (
+                1359,
+                self.operator_as_name_error_class(file, node, Flags::ASYNC),
+            )
         } else {
             return;
         };
         // `DeclarationNameToString`: the source text, including escapes.
         let start = hir.start(node);
-        let written = &hir.text[start as usize..self.end_of_name_at(file, start) as usize];
-        self.error(file, node, code, &[Arg::Bytes(written)]);
+        let raw_name = &hir.text[start as usize..self.end_of_name_at(file, start) as usize];
+        self.error(file, node, code, &[Arg::Bytes(raw_name)]).class = class;
     }
 
-    /// `checkStrictModeEvalOrArguments` for `name`, which is `eval` or `arguments`, where binder.go
-    /// calls it.
+    /// `checkStrictModeEvalOrArguments` for `name`, which is `eval` or `arguments`, wherever binder.go calls it.
     fn check_strict_mode_eval_or_arguments(&mut self, file: FileId, name: Node) {
         let hir = self.hir(file);
         let context = hir.parent(name);
@@ -354,10 +363,12 @@ impl Checker<'_, '_> {
         let is_visited = match hir.kind(context) {
             // `bindVariableDeclarationOrBindingElement`
             Kind::VariableDeclaration | Kind::BindingElement => hir.name(context) == name,
-            // `bindParameter`, `checkStrictModeFunctionName`
-            Kind::Parameter | Kind::FunctionDeclaration | Kind::FunctionExpression => {
-                hir.name(context) == name && !hir.is_ambient(context)
-            }
+            // `bindParameter`, `checkStrictModeFunctionName`, `bindClassLikeDeclaration`
+            Kind::Parameter
+            | Kind::FunctionDeclaration
+            | Kind::FunctionExpression
+            | Kind::ClassDeclaration
+            | Kind::ClassExpression => hir.name(context) == name && !hir.is_ambient(context),
             // `checkStrictModeBinaryExpression`
             Kind::BinaryExpression => {
                 matches!(expression, Some(ExprKind::Assign { target, .. }) if hir.node(target) == name)
@@ -376,7 +387,9 @@ impl Checker<'_, '_> {
         };
         if is_visited {
             let code = self.strict_mode_message(file, context, [1210, 1215, 1100]);
-            self.error(file, name, code, &[Arg::Atom(hir.text(name))]);
+            let class = self.strict_mode_error_class(file, name);
+            let text = Arg::Atom(hir.text(name));
+            self.error(file, name, code, &[text]).class = class;
         }
     }
 
@@ -392,22 +405,27 @@ impl Checker<'_, '_> {
                 continue;
             };
             // The binder visits every node of the tree, whether or not the checker does.
-            if matches!(bound.expr_parent[id.idx()], Parent::None) {
+            if matches!(bound.parent_of_expr(id), Parent::None) {
                 continue;
             }
-            match hir[operand].kind {
-                // A parenthesized expression is not an identifier, whatever it contains.
+            let at = match hir[operand].kind {
+                // A parenthesized expression isn't an identifier, whatever it contains.
                 ExprKind::Ident(_) if !is_parenthesized(hir, operand) => {
-                    self.error_at((file, hir[operand].pos, 0), 1102, &[]);
+                    (file, hir[operand].pos, 0)
                 }
-                // A missing operand is a missing identifier, which starts at the end of the keyword
-                // (`createMissingNode`).
-                ExprKind::Missing => {
-                    let start = hir[id].pos + b"delete".len() as u32;
-                    self.error_at((file, start, start), 1102, &[]);
+                // `createMissingIdentifier`: a missing operand is an identifier without text, at the end of the
+                // token before it. That isn't the keyword in `delete @dec`.
+                ExprKind::Missing if !is_parenthesized(hir, operand) => {
+                    let start = hir[operand].end;
+                    (file, start, start)
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let class = match self.names_member_of_container(file, operand) {
+                true => DiagnosticClass::TypeScriptGrammar,
+                false => self.strict_mode_error_class(file, hir.node(id)),
+            };
+            self.error_at(at, 1102, &[]).class = class;
         }
     }
 }

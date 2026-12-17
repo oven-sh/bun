@@ -13,7 +13,7 @@ pub struct NoRelativePackages {
     visitor: Visitor,
 }
 
-const RELATIVE_PACKAGE: Message = Message::new(
+const RELATIVE_PACKAGE: &Message = &Message::new(
     "",
     "Relative import from another package is not allowed. Use `{{properImport}}` instead of `{{importPath}}`",
 );
@@ -38,15 +38,15 @@ impl Rule for NoRelativePackages {
         let (Some(modules), Some(types)) = (file.modules(), ImportTypes::of(file)) else {
             return;
         };
-        // The `package.json` that is closest to the file, and `contextPkg`.
+        // The path of the `package.json` closest to the file, and `contextPkg`.
         let context = OnceCell::new();
         for visited in self.visitor.visit(file) {
             let import_path = visited.specifier;
-            let import_type = types.of_name(import_path, visited.is_require);
+            let import_type = types.of_name(import_path, visited.module_system);
             if !matches!(import_type, ImportType::Parent | ImportType::Index | ImportType::Sibling) {
                 continue;
             }
-            let resolved = types.resolvers().resolve(file, import_path, visited.is_require);
+            let resolved = types.resolvers().resolve(file, import_path, visited.module_system);
             let Some(resolved_import) = resolved.file() else {
                 continue;
             };
@@ -55,14 +55,14 @@ impl Rule for NoRelativePackages {
             let Some(context_pkg) = context_pkg else {
                 return;
             };
-            // Both are in one package: nothing has to be read.
+            // Both files are in the same package, so there's nothing to read.
             if pkg_up(modules, resolved_import) == *closest {
                 continue;
             }
             let Some(import_pkg) = find_named_package(modules, resolved_import) else {
                 continue;
             };
-            // At a name that is no string `path.join` throws.
+            // `path.join` throws if the name isn't a string.
             let Some(name) = import_pkg.name.filter(|it| context_pkg.name.as_ref() != Some(it)) else {
                 continue;
             };

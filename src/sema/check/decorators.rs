@@ -1,25 +1,54 @@
-//! Decorators: the arguments a decorator is called with, and whether that call is valid: 1497,
-//! 1329, 1238 1239 1240 1241, 1270 1271.
+//! Decorators: builds the signature a decorator is called with and checks that call. Reports 1497, 1329, 1238, 1239,
+//! 1240, 1241, 1270, 1271.
 //!
-//! Follows `getLegacyDecoratorCallSignature`, `getESDecoratorCallSignature`, `resolveDecorator`,
-//! `checkDecorator` and `checkGrammarDecorator`, of TypeScript 7.0.2's checker.go and
-//! grammarchecks.go.
+//! Mirrors `getLegacyDecoratorCallSignature`, `getESDecoratorCallSignature`, `resolveDecorator`, `checkDecorator` and
+//! `checkGrammarDecorator` in TypeScript 7.1's checker.go and grammarchecks.go.
 
-use super::call::{CallLike, ExpectsReturn};
+use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The source span of a decorator.
 #[derive(Copy, Clone)]
-pub(super) struct Written {
+pub(super) struct DecoratorSpan {
     /// Its `@`.
     pub(super) at_sign: u32,
-    /// Start of its expression, including the opening parenthesis if it is parenthesized.
+    /// Start of its expression, including the opening parenthesis if it's parenthesized.
     pub(super) start: u32,
     /// End of the expression, which is also the end of the decorator.
     pub(super) end: u32,
     is_parenthesized: bool,
+}
+
+/// The source span of the part of a decorator that the grammar of decorators doesn't allow.
+#[derive(Copy, Clone)]
+pub(super) struct InvalidDecoratorSyntax {
+    pub(super) from: u32,
+    pub(super) to: u32,
+}
+
+/// A decorator whose call is being resolved, or whose return type is being checked.
+pub(super) struct DecoratorInProgress {
+    file: FileId,
+    decorator: ExprId,
+    /// The height of `stack` where it began.
+    height: usize,
+    /// `links.resolvedSignature`. `None` for `resolvingSignature`.
+    resolved: Option<ResolvedCall>,
+    /// What the resolutions of it behind its own have reported. `None` if there was none.
+    reported_by_nested: Option<Vec<Reported>>,
+}
+
+/// `getDiagnosticHeadMessageForDecoratorResolution`
+pub(super) fn head_message_for_decorator_resolution(hir: &File, owner: DecoratorOwner) -> u32 {
+    match owner {
+        DecoratorOwner::Class(_) => 1238,
+        DecoratorOwner::Param(_) => 1239,
+        DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
+        DecoratorOwner::Member(_) => 1241,
+    }
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -29,15 +58,15 @@ impl<'p, 's> Checker<'p, 's> {
         owner: DecoratorOwner,
     ) -> Option<(ClassId, Option<MemberId>)> {
         let bound = self.bound(file);
-        let of_member = |m: MemberId| match bound.member_owner[m.idx()] {
+        let class_of_member = |m: MemberId| match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => Some((c, Some(m))),
             _ => None,
         };
         match owner {
             DecoratorOwner::Class(c) => Some((c, None)),
-            DecoratorOwner::Member(m) => of_member(m),
+            DecoratorOwner::Member(m) => class_of_member(m),
             DecoratorOwner::Param(p) => match bound.fns[bound.param_fn[p.idx()].idx()].owner {
-                crate::bind::FnOwner::Member(m) => of_member(m),
+                crate::bind::FnOwner::Member(m) => class_of_member(m),
                 _ => None,
             },
         }
@@ -54,17 +83,16 @@ impl<'p, 's> Checker<'p, 's> {
             name: self.atoms().intern(name),
             ty,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         });
-        self.types().intern_sig(SigData::Synth {
+        self.types().intern_synth_sig(SynthSig {
             type_params: ArenaBox::empty(),
             params: self.list_of(params),
             ret,
             this,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -76,13 +104,13 @@ impl<'p, 's> Checker<'p, 's> {
         ret: TypeId,
     ) -> TypeId {
         let signature = self.synthetic_signature(this, params, ret);
-        self.type_of_signature(signature, false)
+        self.type_of_signature(signature, SignatureKind::Call)
     }
 
     /// `tryCreateTypeReference` for the global type `name`, whose resolver has `reportErrors`.
     fn try_create_type_reference(&mut self, name: &[u8], type_arguments: &[TypeId]) -> TypeId {
         let name = self.atoms().intern(name);
-        match self.get_global_type(name, type_arguments.len(), true) {
+        match self.get_global_type(name, type_arguments.len()) {
             Some(target) => self.intern_key(TypeKey::Ref {
                 target,
                 args: type_arguments,
@@ -112,13 +140,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getTypeOfNode(node)`, which is `getTypeOfSymbol(getSymbolOfDeclaration(node))`: the function
-    /// type of a method, the value type of a property or an accessor. Nothing substitutes for
-    /// `this`.
+    /// `getTypeOfNode(node)`, i.e. `getTypeOfSymbol(getSymbolOfDeclaration(node))`. Returns a method's function type,
+    /// or a property's or accessor's value type. `this` isn't substituted.
     fn type_of_decorated_member(&mut self, file: FileId, class: ClassId, m: MemberId) -> TypeId {
         let holder = self.get_parent_type_of_class_element(file, class, m);
-        // `declareSymbolEx`: a declaration that the symbol of its name refused has its own symbol.
-        let name = if self.bound(file).is_member_in_no_table(m) {
+        // `declareSymbolEx`: a declaration rejected by the symbol that already has its name gets its own symbol.
+        let name = if self.bound(file).is_member_not_in_table(m) {
             None
         } else {
             let key = self.hir(file)[m].key;
@@ -130,30 +157,50 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The function type of this single declaration of a method, ignoring its other declarations:
+    /// The function type of just this method declaration, ignoring the method's other declarations:
     /// `getOrCreateTypeFromSignature(getSignatureFromDeclaration(node))`.
     fn type_of_method_declaration(&mut self, file: FileId, m: MemberId) -> TypeId {
         let bound = self.bound(file);
         let func = self.hir(file)[m].func;
-        let around = bound.scopes[bound.fns[func.idx()].scope.idx()].parent;
-        let mapper = self.identity_mapper_for_fns(file, around, &[(file, func)]);
+        let symbol = bound.symbol_of_function(self.hir(file), func);
+        // The type of the symbol also has its exports.
+        if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
+            // Nothing substitutes the outer type parameters of what is decorated, so an instantiation is the same type.
+            let mut shape = Shape::new_in(self.arena);
+            shape.call.push(self.sig_of_declaration(file, func));
+            shape.has_no_instantiable_symbol = true;
+            return self.synth(shape);
+        }
+        let parent_scope = bound.scopes[bound.fns[func.idx()].scope.idx()].parent;
+        let mapper = self.identity_mapper_for_fns(file, parent_scope, &[(file, func)]);
         self.intern_key(TypeKey::Fns {
             decls: &[(file, func)],
             mapper,
         })
     }
 
-    /// `getDecoratorCallSignature`. `None`: the target cannot be decorated.
+    /// `getDecoratorCallSignature`. Returns `None` if the target can't be decorated, and where `links.decoratorSignature` still is
+    /// `anySignature`, because what is asked for needs the type of the class.
     pub(super) fn decorator_call_signature(
         &mut self,
         file: FileId,
         owner: DecoratorOwner,
     ) -> Option<SigId> {
-        if self.hir(file).legacy_decorators {
+        if self
+            .decorator_signatures_in_progress
+            .contains(&(file, owner))
+        {
+            cold_path();
+            return None;
+        }
+        self.decorator_signatures_in_progress.push((file, owner));
+        let signature = if self.hir(file).legacy_decorators {
             self.get_legacy_decorator_call_signature(file, owner)
         } else {
             self.get_es_decorator_call_signature(file, owner)
-        }
+        };
+        self.decorator_signatures_in_progress.pop();
+        signature
     }
 
     /// `getLegacyDecoratorCallSignature`
@@ -177,7 +224,7 @@ impl<'p, 's> Checker<'p, 's> {
                     MemberKind::Constructor | MemberKind::Method | MemberKind::Setter
                 ) =>
             {
-                // A `this` parameter is not among `params`.
+                // `params` doesn't include a `this` parameter.
                 let index = p.0 - hir[hir[parent].func].params.start;
                 let (target_type, key_type) = if hir[parent].kind == MemberKind::Constructor {
                     let class_symbol = self.class_sym(file, class);
@@ -345,13 +392,13 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         name_type: TypeId,
         is_private: bool,
-        is_static: bool,
+        side: ClassSide,
     ) -> TypeId {
         let boolean = |b: bool| if b { TypeId::TRUE } else { TypeId::FALSE };
         let members = [
             (&b"name"[..], name_type),
             (b"private", boolean(is_private)),
-            (b"static", boolean(is_static)),
+            (b"static", boolean(side == ClassSide::Static)),
         ]
         .into_iter()
         .map(|(name, ty)| Prop {
@@ -363,6 +410,7 @@ impl<'p, 's> Checker<'p, 's> {
         });
         self.synth(Shape {
             props: vec_from_iter_in(members, self.arena),
+            has_no_instantiable_symbol: true,
             ..Shape::new_in(self.arena)
         })
     }
@@ -377,12 +425,11 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let hir = self.hir(file);
         let member = hir[node];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = ClassSide::of(member.flags);
         let (key, name_kind) = hir.key_of(hir.node(node));
         let is_private = matches!(key, PropKey::Private(_));
         let name_type = match key {
-            // `#x` as in the source, without the part that distinguishes it from the `#x` of other
-            // classes.
+            // `#x` as written in the source, without the part that distinguishes it from other classes' `#x`.
             PropKey::Private(name) => {
                 let text = self.atoms().intern(self.written_name(name));
                 self.string_literal(text, false)
@@ -400,7 +447,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let context_type = self.try_create_type_reference(context, &[this_type, value_type]);
         let override_type =
-            self.get_class_member_decorator_context_override_type(name_type, is_private, is_static);
+            self.get_class_member_decorator_context_override_type(name_type, is_private, side);
         self.intersection(&[context_type, override_type])
     }
 
@@ -441,7 +488,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             DecoratorOwner::Member(_) => {
-                if params.len() <= 2 {
+                if self.parameter_count(params) <= 2 {
                     2
                 } else {
                     3
@@ -450,11 +497,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The span of the decorator with the expression `e`.
-    pub(super) fn decorator_position(&self, file: FileId, e: ExprId) -> Written {
+    /// The span of the decorator whose expression is `e`.
+    pub(super) fn decorator_position(&self, file: FileId, e: ExprId) -> DecoratorSpan {
         let start = self.start_of(file, e);
         let at_sign = start_of_token_before(&self.hir(file).text, start, b"@");
-        Written {
+        DecoratorSpan {
             at_sign: at_sign.unwrap_or(start),
             start,
             end: self.end_of_expr(file, e),
@@ -464,24 +511,25 @@ impl<'p, 's> Checker<'p, 's> {
 
     pub(super) fn report_decorators(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        // Decorators of a missing declaration or of a `this` parameter: `checkDecorators` never
-        // visits them.
+        // `checkDecorators` never visits decorators on a missing declaration or on a `this` parameter.
         for &(start, end) in &hir.stray_decorators {
             self.never_checked.borrow_mut().push((start, end));
-            self.reported.retain(|d| {
-                d.start < start || d.start >= end || d.by_emit || is_binder_diagnostic(d.code)
-            });
+            self.reported
+                .retain(|d| d.start < start || d.start >= end || is_binder_diagnostic(d.code));
         }
         for i in 0..hir.decorators.len() {
             let (owner, e) = hir.decorators[i];
-            if bound.is_unchecked(e.idx()) {
+            // `checkWithStatement` doesn't check the body.
+            if bound.is_unchecked(e.idx())
+                || hir.is_in_with(hir[e].pos) && self.is_never_checked(hir[e].pos)
+            {
                 continue;
             }
-            let written = self.decorator_position(file, e);
-            let at_sign = written.at_sign;
-            // A decorator in an invalid position, which `checkGrammarModifiers` reports: no other
-            // diagnostic is reported between it and the declaration.
-            if bound.refused_decorators.contains(&e) {
+            let decorator_span = self.decorator_position(file, e);
+            let at_sign = decorator_span.at_sign;
+            // `checkGrammarModifiers` reports a decorator in an invalid position, and then nothing else is reported
+            // between it and the declaration.
+            if bound.rejected_decorators.contains(&e) {
                 let end = match owner {
                     DecoratorOwner::Class(c) => hir[c].name_pos,
                     DecoratorOwner::Member(m) => hir[m].name_pos,
@@ -489,10 +537,7 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 self.never_checked.borrow_mut().push((at_sign + 1, end));
                 self.reported.retain(|d| {
-                    d.start <= at_sign
-                        || d.start >= end
-                        || d.by_emit
-                        || is_binder_diagnostic(d.code)
+                    d.start <= at_sign || d.start >= end || is_binder_diagnostic(d.code)
                 });
                 continue;
             }
@@ -510,35 +555,62 @@ impl<'p, 's> Checker<'p, 's> {
                         && matches!(hir[m].key, PropKey::Private(_))
                 })
             {
-                self.error_at((file, at_sign, written.end), 18036, &[]);
+                self.error_at((file, at_sign, decorator_span.end), 18036, &[])
+                    .class = DiagnosticClass::TypeScriptGrammar;
             }
             if !hir.has_parse_diagnostics
-                && !written.is_parenthesized
-                && let Some((from, to)) = self.invalid_syntax_in_decorator(file, e)
+                && !decorator_span.is_parenthesized
+                && let Some(invalid) = self.invalid_syntax_in_decorator(file, e)
             {
-                self.error_at((file, written.start, written.end), 1497, &[])
-                    .add_related_info(Reported::bare((file, from, to), 1498));
+                let diagnostic =
+                    self.error_at((file, decorator_span.start, decorator_span.end), 1497, &[]);
+                diagnostic.class = DiagnosticClass::early_error_if(
+                    !hir.legacy_decorators,
+                    DiagnosticClass::TypeScriptGrammar,
+                );
+                diagnostic.add_related_info(Reported::bare((file, invalid.from, invalid.to), 1498));
             }
-            self.check_decorator(file, owner, e, written);
+            // The errors of a visit that isn't kept are lost, and the class isn't visited again if a nested visit was kept.
+            let since = self.reported.len();
+            self.check_decorator(file, owner, e);
+            if self.reported.len() > since {
+                cold_path();
+                let again = self.reported.split_off(since);
+                let is_reported = |again: &Reported| {
+                    let is_same = |d: &Reported| {
+                        (d.file, d.start, d.code) == (again.file, again.start, again.code)
+                    };
+                    self.reported.iter().any(is_same)
+                };
+                let new: Vec<Reported> = again.into_iter().filter(|d| !is_reported(d)).collect();
+                self.reported.extend(new);
+            }
         }
     }
 
-    /// `checkGrammarDecorator`: the span of its `errorNode`. The first part of `e` that is not a
-    /// name, `a.b.c`, or a call of either, and a `?.` token rather than the node that contains it.
-    fn invalid_syntax_in_decorator(&self, file: FileId, e: ExprId) -> Option<(u32, u32)> {
+    /// Returns the span of `checkGrammarDecorator`'s `errorNode`: the first part of `e` that isn't a name, `a.b.c`, or
+    /// a call of either. For a `?.` it's the token, not the node containing it.
+    pub(super) fn invalid_syntax_in_decorator(
+        &self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<InvalidDecoratorSyntax> {
         let hir = self.hir(file);
         let question_dot_after = |before: ExprId| {
-            let at = self.skip_trivia_from(file, self.end_of_expr(file, before));
-            (at, at + 2)
+            let from = self.skip_trivia_from(file, self.end_of_expr(file, before));
+            InvalidDecoratorSyntax { from, to: from + 2 }
         };
-        // Computed only for the reported node: it reads the source text.
-        let whole = |node: ExprId| (self.start_of(file, node), self.end_of_expr(file, node));
+        // Reads the source text, so it's only computed for the reported node.
+        let whole = |node: ExprId| InvalidDecoratorSyntax {
+            from: self.start_of(file, node),
+            to: self.end_of_expr(file, node),
+        };
         let (mut node, mut can_have_call, mut found) = (e, true, None);
         loop {
             if node != e && is_parenthesized(hir, node) {
                 return Some(whole(node));
             }
-            match hir[node].kind {
+            match hir.checked_kind(node) {
                 ExprKind::Instantiation { expr: inner, .. } | ExprKind::NonNull(inner) => {
                     node = inner
                 }
@@ -563,47 +635,180 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveDecorator`, `checkDecorator`
-    fn check_decorator(
+    /// `checkDecorator`
+    pub(super) fn check_decorator(&mut self, file: FileId, owner: DecoratorOwner, e: ExprId) {
+        if let Some(reported) = (self.p.decorator_diagnostics).get_ref(&self.task, &(file, e)) {
+            cold_path();
+            return self.report_decorator_again(reported.clone());
+        }
+        let is_this = |it: &DecoratorInProgress| it.file == file && it.decorator == e;
+        let outer = self.decorators_in_progress.iter().rposition(is_this);
+        if outer.is_none() {
+            self.decorators_in_progress.push(DecoratorInProgress {
+                file,
+                decorator: e,
+                height: self.stack.len(),
+                resolved: None,
+                reported_by_nested: None,
+            });
+        }
+        let at = outer.unwrap_or(self.decorators_in_progress.len() - 1);
+        let (serial, since) = (self.work, self.reported.len());
+        let DecoratorInProgress {
+            height,
+            resolved: known,
+            ..
+        } = self.decorators_in_progress[at];
+        if outer.is_some() && known.is_none() && self.reject_decorator_behind_barrier(height) {
+            return;
+        }
+        let mut resolved = known;
+        if known.is_none() {
+            // `getResolvedSignature` resets the resolution stack only the first time.
+            let resolution_start = self.resolution_start;
+            if outer.is_none() {
+                self.resolution_start = self.stack.len();
+            }
+            let outer_errors = self.call_resolution_errors.take();
+            self.last_call_outcome = CallOutcome::Chosen;
+            let own = self.resolve_decorator(file, owner, e);
+            let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+            self.call_resolution_errors = outer_errors;
+            self.resolution_start = resolution_start;
+            // "this inner resolution sets the resolvedSignature first". For a decorator that no candidate accepts,
+            // `resolveCall` has assigned its own result since ("Preemptively cache the result").
+            let assigned = match outcome {
+                CallOutcome::Chosen => self.decorators_in_progress[at].resolved,
+                _ => None,
+            };
+            resolved = assigned.or(own);
+            if assigned.is_none() && self.assigns_links_since(serial) {
+                self.decorators_in_progress[at].resolved = resolved;
+            }
+        }
+        if let Some(resolved) = resolved {
+            self.check_return_type_of_decorator(file, owner, e, resolved);
+        }
+        if outer.is_some() {
+            if known.is_none() && self.assigns_links_since(serial) {
+                let reported = self.reported[since..].to_vec();
+                let all = &mut self.decorators_in_progress[at].reported_by_nested;
+                all.get_or_insert_default().extend(reported);
+            }
+            return;
+        }
+        let nested = self
+            .decorators_in_progress
+            .pop()
+            .and_then(|it| it.reported_by_nested);
+        let is_in_cycle = nested.is_some()
+            || !self.decorators_in_progress.is_empty()
+            || (self.frames.last()).is_some_and(|frame| frame.marks.tainted());
+        if !is_in_cycle || !self.assigns_links_since(serial) {
+            return;
+        }
+        self.store_decorator(file, e, since, nested.unwrap_or_default());
+    }
+
+    /// False if a loop, a limit, a rejected query or a request that TypeScript doesn't make has changed the result.
+    pub(super) fn assigns_links_since(&self, serial: u64) -> bool {
+        self.rejected_at < serial
+            && self.limit_at < serial
+            && !self.is_in_flow_loop()
+            && self.eager.len() <= self.loop_values.len()
+    }
+
+    /// `links.resolvedSignature` of a decorator is assigned in a cycle as well, and its errors aren't reported again.
+    #[cold]
+    fn store_decorator(&mut self, file: FileId, e: ExprId, since: usize, nested: Vec<Reported>) {
+        self.task.stop_writing_immediately();
+        for diagnostic in nested {
+            if !self.reported[since..].contains(&diagnostic) {
+                self.reported.push(diagnostic);
+            }
+        }
+        let reported = self.reported[since..].to_vec();
+        if !reported.is_empty() {
+            self.note_reported();
+        }
+        (self.p.decorator_diagnostics).insert_ref(&self.task, (file, e), reported, Stored::new());
+    }
+
+    #[cold]
+    fn report_decorator_again(&mut self, reported: Vec<Reported>) {
+        if !reported.is_empty() {
+            self.note_reported();
+            self.reported.extend(reported);
+        }
+    }
+
+    /// Replaces `links.resolvedSignature` of a decorator that's being resolved. Returns what it was.
+    pub(super) fn replace_resolved_decorator(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        resolved: Option<ResolvedCall>,
+    ) -> Option<ResolvedCall> {
+        let is_this = |it: &&mut DecoratorInProgress| it.file == file && it.decorator == e;
+        let known = self.decorators_in_progress.iter_mut().rfind(is_this)?;
+        std::mem::replace(&mut known.resolved, resolved)
+    }
+
+    /// `resolveDecorator`. Returns `None` if `getEffectiveDecoratorArguments` gets no signature.
+    fn resolve_decorator(
         &mut self,
         file: FileId,
         owner: DecoratorOwner,
         e: ExprId,
-        written: Written,
-    ) {
+    ) -> Option<ResolvedCall> {
+        let any_signature = Some(ResolvedCall {
+            sig: None,
+            ret: TypeId::ANY,
+        });
+        self.check_expression(file, e);
         let hir = self.hir(file);
-        let Written {
+        let decorator_span = self.decorator_position(file, e);
+        let DecoratorSpan {
             at_sign,
             start,
             end,
             is_parenthesized,
-        } = written;
+        } = decorator_span;
         let function = self.type_of_expr(file, e);
         let apparent = self.apparent_type(function);
         // `resolveErrorCall`
         if self.is_error_type(apparent) {
-            return;
+            return any_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
-            return;
+            return any_signature;
         }
-        let head = match owner {
-            DecoratorOwner::Class(_) => 1238,
-            DecoratorOwner::Param(_) => 1239,
-            DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
-            DecoratorOwner::Member(_) => 1241,
-        };
-        let lists: Vec<List<'p, SigParam>> = sigs.iter().map(|&s| self.sig_params(s)).collect();
-        // `isPotentiallyUncalledDecorator`, which uses the declared parameters: a parameter of type
-        // `void` counts as required.
+        if self
+            .decorator_signatures_in_progress
+            .contains(&(file, owner))
+        {
+            return None;
+        }
+        // `isPotentiallyUncalledDecorator` uses the declared parameters, so a parameter of type `void` counts as
+        // required.
         if !sigs.is_empty()
             && !is_parenthesized
-            && lists.iter().all(|params| {
-                Self::min_args(params) == 0
-                    && !params.last().is_some_and(|p| p.rest)
-                    && params.len() < self.decorator_argument_count(file, owner, params)
+            && sigs.iter().all(|&sig| {
+                // The type of a rest parameter isn't requested.
+                let has_rest_parameter = self.sig_decl(sig).is_some_and(|(file, func, _)| {
+                    let hir = self.hir(file);
+                    let mut params = hir[func].params.iter();
+                    params.any(|p| hir[p].flags.contains(Flags::REST))
+                });
+                let params = match has_rest_parameter {
+                    true => return false,
+                    false => self.sig_params_with_first(sig, 0),
+                };
+                Self::min_args(&params) == 0
+                    && !params.last().is_some_and(|p| p.is_rest())
+                    && params.len() < self.decorator_argument_count(file, owner, &params)
             })
         {
             self.error_at(
@@ -611,7 +816,7 @@ impl<'p, 's> Checker<'p, 's> {
                 1329,
                 &[Arg::Bytes(&self.source_text(file, start, end))],
             );
-            return;
+            return any_signature;
         }
         if sigs.is_empty() {
             self.invocation_error(
@@ -619,14 +824,14 @@ impl<'p, 's> Checker<'p, 's> {
                 2349,
                 e,
                 apparent,
-                (false, false),
-                Some(head),
+                (SignatureKind::Call, false),
+                Some(head_message_for_decorator_resolution(hir, owner)),
             );
-            return;
+            return any_signature;
         }
-        let Some(expected) = self.decorator_call_signature(file, owner) else {
-            return;
-        };
+        if self.decorator_call_signature(file, owner).is_none() {
+            return any_signature;
+        }
         let node = CallLike::Decorator(owner);
         let args = self.effective_call_arguments(file, e, node);
         let this_arg = self.this_argument_of_call(file, e, node);
@@ -639,17 +844,32 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             ExpectsReturn::Yes,
-            Some(head),
         );
         // A decorator has no entry in `calls`.
         if let Some(reported) = self.call_resolution_errors.take() {
             self.reported.extend(reported);
         }
+        Some(resolved)
+    }
+
+    /// The part of `checkDecorator` behind `getResolvedSignature`.
+    fn check_return_type_of_decorator(
+        &mut self,
+        file: FileId,
+        owner: DecoratorOwner,
+        e: ExprId,
+        resolved: ResolvedCall,
+    ) {
+        let hir = self.hir(file);
         let returned = self.with_return_type(resolved).ret;
-        let expected_type = self.sig_return(expected);
         if self.is_any(returned) {
             return;
         }
+        let Some(expected) = self.decorator_call_signature(file, owner) else {
+            return;
+        };
+        let expected_type = self.sig_return(expected);
+        let DecoratorSpan { start, end, .. } = self.decorator_position(file, e);
         let code = match owner {
             DecoratorOwner::Param(_) => 1271,
             DecoratorOwner::Member(m)

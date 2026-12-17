@@ -1,223 +1,121 @@
-//! `checkSourceFile`: checks the statements of a file from top to bottom, each with everything
-//! nested in it, then the nodes deferred on the way (`checkDeferredNodes`).
+//! `checkSourceFile`: checks a file's statements from top to bottom, each with everything nested in
+//! it, then the nodes deferred along the way (`checkDeferredNodes`).
 //!
-//! A function here has the name of the checker.go function it ports. It visits what that one
-//! visits, in that order, and returns where that one returns. So every query is first made at the
-//! point where TypeScript makes it, and where the result depends on what is in progress, it is the
-//! same result.
+//! Each function here is named after the checker.go function it ports. It visits the same nodes in
+//! the same order and returns at the same points. So every query is first made at the point where
+//! TypeScript makes it, and a result that depends on what's in progress comes out the same.
 
 use super::errors_operators::{
     check_grammar_rest_element, check_instance_of_expression, check_satisfies,
     check_tagged_template, check_template_spans, check_yield_result,
 };
-use super::errors_statements::is_with_statement;
+use super::errors_type_nodes::rest_element_type_node;
+use super::shape::ThisAssignmentDeclaration;
 use super::sink::MAX_SERIALIZATION_LEVEL;
-use super::task::{Finished, Published};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
-use crate::types::LinkCounts;
-use crate::util::InParallel;
+use crate::check::errors_signatures::TypeParameterOwner;
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 
-/// How much native stack a checker may use, measured from `Checker::begin_stack_budget`. One
-/// constant, on every thread, on every platform, in the product and in the harness: the point where
-/// a task runs out of stack has to be a function of the program. The smallest stack of a pool
-/// thread is 4 MB (`DEFAULT_THREAD_STACK_SIZE`: Linux with glibc or musl, macOS). `StackCheck`
-/// reserves up to 512 KB of it (under a sanitizer), and the frames of the pool and of the driver
-/// are subtracted too.
+/// How much native stack a checker may use, measured from `Checker::begin_stack_budget`. It's the
+/// same constant on every thread and platform, in the product and in the test harness, because the
+/// point where a task runs out of stack has to be a function of the program. The smallest pool
+/// thread stack is 4 MB (`DEFAULT_THREAD_STACK_SIZE`: Linux with glibc or musl, macOS).
+/// `StackCheck` reserves up to 512 KB of that (under a sanitizer), and the pool's and the driver's
+/// frames come out of it too.
 const TASK_STACK: usize = 3 << 20;
 
-/// The barrier after a step. `finished`: the tasks of that step, in task order. No task is running.
-impl<'s> Program<'s> {
-    /// Optimistic concurrency control: validation, before link and publish. `getVariancesWorker`
-    /// returns an empty list for a symbol whose variances are being computed and caches whatever
-    /// results from that, so the variances of mutually recursive types depend on which type of the
-    /// cycle is queried first. The serial order is step order, then program order within a step,
-    /// which is task order. (Not quite program order: the warm-up steps are a sample of the
-    /// program. Deferring what their tasks publish until all earlier files are checked makes a
-    /// check 17% slower.) A task is invalid if it computed a different value than an earlier task
-    /// or step did and a result of the task depends on the difference (`OrderDependent`). The
-    /// caller aborts an invalid task: it discards the task's output and retries its files, which
-    /// then read `serial_variances`. The first task to compute the variances of a symbol is valid
-    /// with respect to that symbol. Returns whether each task is invalid.
-    ///
-    /// Likewise for `markNodeAssignments`: what it has found about a variable depends on which of
-    /// the functions around the assignments was walked first
-    /// (`has_order_dependent_assignment_marks`). A task is invalid if it walked a function of a
-    /// file it was visiting that is inside or around one that an earlier task of the step walked,
-    /// on demand. Retried, it finds those walks published, with what was evaluated along with them.
-    ///
-    /// Likewise for the list of properties that an intersection keeps (`Finished::listings`). A
-    /// retried task finds the list in the tables that the valid tasks published.
-    /// `is_published`: whether the tasks of this round publish their tables. If not, a retried
-    /// task could not find the list of a valid one: the tasks that noted a list of an
-    /// intersection that an invalid task noted are invalid too, and what the round noted is
-    /// forgotten. A round of retries publishes.
-    pub fn validate(&self, finished: &[Finished<'s>], is_published: bool) -> Vec<bool> {
-        let mut serial = self.serial_variances.lock();
-        let mut listings = self.serial_listings.lock();
-        let compares_listings = !*self.listings_are_not_compared.lock();
-        let mut walked: Vec<(FileId, Node)> = Vec::new();
-        let mut invalid: Vec<bool> = (finished.iter())
-            .map(|finished| {
-                let is_invalid = (finished.order_dependent_variances.iter()).any(|it| {
-                    serial
-                        .get(&it.sym)
-                        .is_some_and(|first| it.conflicts_with(first))
-                });
-                // A task before it in the serial order assigned the other list: this one would
-                // have found that.
-                let has_another_list = compares_listings
-                    && (finished.listings.iter())
-                        .any(|it| listings.get(&it.0).is_some_and(|first| first.0 != it.1));
-                if is_invalid
-                    || has_another_list
-                    || self.has_walked_across_earlier_walk(finished, &walked)
-                {
-                    return true;
-                }
-                for it in &finished.listings {
-                    listings.entry(it.0).or_insert((it.1, is_published));
-                }
-                for it in &finished.order_dependent_variances {
-                    serial.entry(it.sym).or_insert(it.variances);
-                }
-                walked.extend(finished.assignments_walked.iter().map(|it| (it.0, it.1)));
-                false
-            })
-            .collect();
-        if !is_published {
-            // Of the intersections that an invalid task noted, and so on from the tasks that this
-            // makes invalid.
-            let mut noted_by_invalid: Vec<Sym> = Vec::new();
-            let mut has_grown = compares_listings;
-            while has_grown {
-                has_grown = false;
-                for (finished, is_invalid) in finished.iter().zip(&mut invalid) {
-                    let of = |it: &(Sym, bool)| noted_by_invalid.contains(&it.0);
-                    if !*is_invalid && finished.listings.iter().any(of) {
-                        (*is_invalid, has_grown) = (true, true);
-                    }
-                    if *is_invalid {
-                        for it in &finished.listings {
-                            if !noted_by_invalid.contains(&it.0) {
-                                noted_by_invalid.push(it.0);
-                                has_grown = true;
-                            }
-                        }
-                    }
-                }
-            }
-            listings.retain(|_, first| first.1);
-        }
-        invalid
-    }
+/// The same on a thread with `bun_sema_driver::WORKER_STACK_SIZE`, which the product checks on. What recurses between two
+/// looks at the stack has the rest.
+const TASK_STACK_OF_WORKER: usize = 24 << 20;
 
-    /// The guarantee that the retries of a step end: called when a round of retries left every
-    /// invalid task invalid.
-    pub fn stop_comparing_listings(&self) {
-        *self.listings_are_not_compared.lock() = true;
-    }
+/// The same on a thread with one of `bun_sema_driver::LAST_ROUND_STACK_SIZES`, for the files that need more.
+const TASK_STACK_OF_LAST_ROUND: usize = 252 << 20;
+/// `stack_limit_of_rings` there. In a ring of calls with functions as arguments, TypeScript goes around many times.
+const RING_STACK_OF_LAST_ROUND: usize = 1020 << 20;
+const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
 
-    /// At the start of a step.
-    pub fn compare_listings(&self) {
-        *self.listings_are_not_compared.lock() = false;
-    }
-
-    /// `earlier`: `Finished::assignments_walked` of the valid tasks before it.
-    fn has_walked_across_earlier_walk(
-        &self,
-        finished: &Finished<'s>,
-        earlier: &[(FileId, Node)],
-    ) -> bool {
-        (finished.assignments_walked.iter()).any(|&(file, node, is_visiting)| {
-            let hir = self.files.hir(file);
-            let is_in =
-                |inner: Node, outer: Node| hir.find_ancestor(inner, |n| n == outer).is_some();
-            is_visiting
-                && (earlier.iter()).any(|&(of, other)| {
-                    of == file && other != node && (is_in(node, other) || is_in(other, node))
-                })
-        })
-    }
-
-    /// The first half. Of the types, signatures, mappers and component lists that several tasks
-    /// have created, the copy of the lowest task is kept. Each task gets its `Link`, through which
-    /// `publish` rewrites its keys and values.
-    pub fn link(&self, finished: &mut [Finished<'s>], in_parallel: InParallel<'_>) -> LinkCounts {
-        let own = finished.iter_mut().map(|it| std::mem::take(&mut it.own));
-        // For a union whose member order depended on task-local ids. Few steps have one.
-        let checker = std::cell::OnceCell::new();
-        let (links, counts) =
-            (self.types).link(&self.files.atoms, own.collect(), in_parallel, &|types| {
-                checker.get_or_init(|| self.checker()).sort_types(types)
-            });
-        for (finished, link) in finished.iter_mut().zip(links) {
-            finished.link = link;
-        }
-        counts
-    }
-
-    /// The second half. The buffered entries are moved to the published state, and the first entry
-    /// for a key wins. Then the diagnostics: the first task to report under a query is the one that
-    /// reports, so this is called for the steps in plan order, on one thread.
-    /// `with_digest`: `Published::digest` is computed.
-    pub fn publish(
-        &self,
-        finished: &mut [Finished<'s>],
-        in_parallel: InParallel<'_>,
-        with_digest: bool,
-    ) -> Published {
-        let published = task::publish(self, finished, in_parallel, with_digest);
-        if finished.iter().any(|finished| finished.closed_a_cycle) {
-            (self.closed_a_cycle).store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        for finished in finished {
-            self.publish_diagnostics(finished);
-        }
-        published
-    }
+/// One of the two entries of a class expression in `Checker::deferred_nodes`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ClassEntry {
+    TypeParameters,
+    Members,
 }
 
 impl<'s> Checker<'_, 's> {
-    /// Called at the start of a task, or of a checker outside the plan. See `TASK_STACK`.
+    /// Call this before `begin_stack_budget`. A ring that starts over holds more memory than one that's given up.
+    pub fn set_has_little_memory(&mut self, has_little_memory: bool) {
+        self.has_little_memory = has_little_memory;
+    }
+
+    /// Call this before the checker is used. See `TASK_STACK`.
     pub fn begin_stack_budget(&mut self) {
         let left = bun_core::StackCheck::init().remaining();
         assert!(
             left >= TASK_STACK,
             "the thread has too little stack for a task"
         );
-        self.set_stack_limit(TASK_STACK);
+        self.stack_base = stack_pointer();
+        let has = |limit: &usize| left >= limit + WORKER_STACK_LEFT_OVER;
+        let mut limits = [TASK_STACK_OF_LAST_ROUND, TASK_STACK_OF_WORKER].into_iter();
+        self.stack_limit = limits.find(has).unwrap_or(TASK_STACK);
+        let has_stack_of_rings = self.has_stack_of_last_round() && has(&RING_STACK_OF_LAST_ROUND);
+        self.most_stack_of_rings = match has_stack_of_rings {
+            true => RING_STACK_OF_LAST_ROUND,
+            false => self.stack_limit,
+        };
+        self.begin_stack_of_file();
+        self.has_stack_for_questions =
+            self.stack_limit != TASK_STACK && has(&(2 * self.most_stack_of_rings));
     }
 
-    /// Called before `check_file`. `step` counts from 0. `index`: the position of the task in its
-    /// step, in task order.
-    /// `is_read_later`: whether anything will read what this task publishes. If not, only its
-    /// diagnostics go to the barrier.
-    /// A checker for which this is not called is outside the plan: its writes are dropped with it.
-    pub fn begin_task(&mut self, step: u32, index: u32, is_read_later: bool) {
-        self.task.begin(step, index, is_read_later);
+    pub(super) fn has_stack_of_last_round(&self) -> bool {
+        self.stack_limit == TASK_STACK_OF_LAST_ROUND
+    }
+
+    /// Call this before `check_file`. `round` counts from 0, and no other task of the round has `index`. Without this
+    /// call the checker shares nothing, and its writes are dropped with it.
+    pub fn begin_task(&mut self, round: u32, index: u32) {
+        self.task.begin(round, index);
+        self.task.own.set_sharing(Sharing::Publishes);
+        self.file_with_known_order =
+            (self.p.only_checked_file).filter(|_| !self.p.types.has_numbered_bound_types());
+
         self.order_dependent.clear();
-        self.order_dependent_filter = 0;
+        self.unions_awaited.clear();
+        self.encounters.clear();
+        self.clones_created.clear();
+        self.exporting_modules_built = None;
+        self.nodes_deferred_in_earlier_files.clear();
+        self.has_uncommitted_measurement_cycle = false;
+        self.variances_awaiting_commit.get_mut().clear();
+        self.fixed_length_asked_last = None;
+        self.refused_instantiations_tried.clear();
+        self.return_types_assigned_within.clear();
+        self.literal_members_assigned_within.clear();
+        self.cached_in_cycles.clear();
+        self.checked_for_predicates.clear();
+        self.provisional_aliases.clear();
+        self.signature_return_types_assigned_within.clear();
     }
 
-    /// Called on the thread of the task, after everything else this checker does.
-    pub fn end_task(&mut self) -> Finished<'s> {
-        let diagnostics = self.take_diagnostics();
-        self.task.finish(self.p, diagnostics)
+    /// The types made from `PrivateBodies` are freed with the task. Call this after `begin_task`, and only if nothing but
+    /// `check_file` asks about the nodes of any file, in any task. A second copy of such a type would be a different type.
+    pub fn keep_bodies_private(&mut self) {
+        self.keeps_bodies_private = true;
     }
 
-    /// After `check_file`: whether the native stack ran out in that file. A task checks several files.
+    /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets
+    /// the flag, because a task checks several files.
     pub fn take_ran_out_of_stack(&mut self) -> bool {
         self.ran_out_of_stack.replace(false)
     }
 
-    /// How many entries of `relations` this checker has stored under a generic key whose hash
-    /// included a task-local id. Such an entry is bound to its task: after the link the same two
-    /// references hash differently. A function of the program.
-    pub fn generic_relation_entries_not_published(&self) -> u64 {
-        self.generic_relation_entries_not_published
+    /// Call after `check_file`. Returns true if a query in that file is so deep that the task was discarded, and resets the
+    /// flag.
+    pub fn take_needs_stack_of_last_round(&mut self) -> bool {
+        self.needs_stack_of_last_round.replace(false)
     }
 
     /// `checkSourceFile`
@@ -227,15 +125,18 @@ impl<'s> Checker<'_, 's> {
         self.is_deferred_node.clear();
         self.renamed_binding_elements_in_types.clear();
         self.unvisited_exprs.clear();
+        self.import_types_with_arguments.clear();
+        self.names_resolved_on_demand.clear();
+        self.unvisited_type_nodes.clear();
         let hir = self.hir(file);
         // `parseDeclaration`, `parseClassElement`: outside a declaration file only a `declare`
         // sets `NodeFlagsAmbient`.
         let mut modifiers = hir.modifiers.iter();
         self.has_ambient_context = hir.kind == FileKind::Declaration
             || modifiers.any(|modifier| modifier.kind.flag() == Flags::AMBIENT);
-        self.parsed_again_for_await = None;
-        // The kinds that `type_of_expr_uncached` defers. Sorted by position: a single evaluation
-        // reaches them in that order.
+        self.reparsed_for_await = None;
+        // The kinds that `type_of_expr_uncached` defers. Sorted by position, because a single
+        // evaluation reaches them in that order.
         let index = self.exprs_by_kind(file);
         let tags = [
             ExprTag::Fn,
@@ -248,7 +149,20 @@ impl<'s> Checker<'_, 's> {
             .flat_map(|&tag| index.of(tag).iter().copied())
             .filter(|&e| (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some())
             .collect();
+        let found = self.nodes_of_later_visits_found_earlier(file);
+        if !found.is_empty() {
+            let known: crate::util::FxHashSet<ExprId> = earlier.iter().copied().collect();
+            earlier.extend(found.into_iter().filter(|e| !known.contains(e)));
+        }
         earlier.shared_sort_unstable_by_key(|&e| hir[e].pos);
+        #[cfg(feature = "baselines")]
+        earlier.splice(
+            ..0,
+            self.questions
+                .deferred_nodes
+                .remove(&file)
+                .unwrap_or_default(),
+        );
         for e in earlier {
             self.check_node_deferred(file, e);
         }
@@ -256,15 +170,36 @@ impl<'s> Checker<'_, 's> {
         self.check_deferred_nodes(file);
         self.check_merged_symbols(file);
         self.check_exprs_visited_by_queries(file);
-        self.note_assignments_marked_by_check(file);
         self.reported_unreachable_nodes.clear();
     }
 
-    /// Settles `unvisited_exprs`. A query that computes a type from one checks the whole of it
-    /// (`checkDeclarationInitializer`, `checkComputedPropertyName`,
-    /// `checkAndAggregateYieldOperandTypes`). What no query has reached by the end of
-    /// `checkSourceFile` is never checked.
+    /// Runs `checkSourceFile` on the task's file and discards its diagnostics. For a file that `check_file` skips
+    /// because it reports no semantic errors (`// @ts-nocheck`, JavaScript without `checkJs`), when lint rules are
+    /// about to request its types out of source order. A diagnostic that belongs to a query stays with that query's
+    /// entry.
+    pub(super) fn check_source_file_silently(&mut self, file: FileId) {
+        let (reported, logged) = (self.reported.len(), self.task.diagnostics.len());
+        self.is_type_checked = false;
+        self.save_deferred_diagnostics = true;
+        self.check_source_file(file);
+        self.call_deferred_diagnostics(logged);
+        self.is_type_checked = true;
+        self.reported.truncate(reported);
+        let since = self.task.diagnostics.split_off(logged).into_iter();
+        (self.task.diagnostics).extend(since.filter(|(owner, _)| owner.is_some()));
+        self.never_checked.get_mut().clear();
+    }
+
+    /// Processes `unvisited_exprs`. A query that computes a type from one of them checks all of it
+    /// (`checkDeclarationInitializer`, `checkComputedPropertyName`). Any that no query has reached
+    /// by the end of `checkSourceFile` is never checked.
     fn check_exprs_visited_by_queries(&mut self, file: FileId) {
+        if !self.unvisited_exprs.is_empty() || !self.hir(file).with_bodies.is_empty() {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+            if self.task.was_discarded() {
+                return;
+            }
+        }
         let mut unvisited = Vec::new();
         loop {
             // `onFailedToResolveSymbol` is part of the walk: `getSpellingSuggestionForName` resolves
@@ -274,6 +209,7 @@ impl<'s> Checker<'_, 's> {
             let (visited, rest): (Vec<_>, Vec<_>) = unvisited.into_iter().partition(|&(_, e)| {
                 self.cached_type_of_expr(file, e).is_some()
                     || self.checked_with_contextual_type.contains(&(file, e))
+                    || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
             });
             unvisited = rest;
             if visited.is_empty() {
@@ -290,18 +226,31 @@ impl<'s> Checker<'_, 's> {
         }
         self.never_check_with_bodies(file);
         self.never_check_specifier_expressions(file);
-        self.never_check_options_of_import_types(file);
+        let never_checked = self.never_checked.borrow().len();
+        // The check of the type arguments of a type query adds to the list.
+        while let Some(node) = self.import_types_with_arguments.pop() {
+            self.never_check_deferred_types(file, self.hir(file).node(node));
+        }
+        self.check_deferred_nodes(file);
+        self.never_check_unvisited_arguments_of_import_types(file);
+        self.check_names_resolved_on_demand(never_checked);
+        if self.never_checked.borrow().len() != never_checked {
+            // The check of an earlier file that refers to this one may still resolve what's left.
+            (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
+        }
     }
 
-    /// Whether `pos` is in a range given to `never_check`.
+    /// True if `pos` is in a range given to `never_check`.
     pub(super) fn is_never_checked(&self, pos: u32) -> bool {
         let never_checked = self.never_checked.borrow();
         never_checked
             .iter()
             .any(|&(from, to)| (from..to).contains(&pos))
+            || self.is_in_left_out_function(pos)
+            || self.is_in_dead_code(pos)
     }
 
-    /// `getTypeFromBindingElement` has checked `initializer`, in the parameter `root`.
+    /// Records that `getTypeFromBindingElement` has checked `initializer`, in the parameter `root`.
     pub(super) fn note_checked_with_contextual_type(
         &mut self,
         file: FileId,
@@ -314,66 +263,13 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `checkSourceElement` for the statements of `file`, a declaration file, that begin in the
-    /// range `from..to` of its text (`PlanOptions::split_files`). The only work of its task.
-    ///
-    /// The task does not visit `file`. So every query is evaluated on demand, as a task evaluates
-    /// what it needs of any other file, and what goes to the barrier is what any task may publish
-    /// about `file`: an entry whose evaluation has a side effect that `check_file` reads is not
-    /// stored. The task of `file` runs in the next step and finds the entries.
-    ///
-    /// A diagnostic that belongs to a query goes to the barrier with the entry. One that belongs to
-    /// the task is dropped: `check_file` reports it.
-    ///
-    /// `publishes_everything`: otherwise `Task::withhold_tables_of_records`.
-    ///
-    /// Returns the obstacles to publishing, as a bit set. Each is an event after which a stored
-    /// result can depend on what was evaluated before, so the task of `file`, which begins at the
-    /// first statement, might have stored another one.
-    /// - 1: a query has re-entered itself.
-    /// - 2: an instantiation limit was reached, or the native stack ran low.
-    /// - 4: a comparison was cut short because both types were deeply nested.
-    /// - 8: `check_file` does not check the statements of `file`. Or the range assigned a list of
-    ///   properties to an intersection (`Finished::listings`): its tables of records are
-    ///   withheld, so the task of `file` could not find the list.
-    pub fn check_statements_ahead(
-        &mut self,
-        file: FileId,
-        (from, to): (u32, u32),
-        publishes_everything: bool,
-    ) -> u8 {
-        if self.expected != Requested::All || !self.reports_semantic_errors(file) {
-            return 8;
-        }
-        self.task.store_densely(file);
-        if !publishes_everything {
-            self.task.withhold_tables_of_records();
-        }
-        self.has_ambient_context = true;
-        self.save_deferred_diagnostics = true;
-        let hir = self.hir(file);
-        for s in hir.ids(hir.body) {
-            if (from..to).contains(&hir[s].start) {
-                self.check_source_element(file, s);
-            }
-        }
-        self.produce_type_not_iterable_errors(0);
-        self.reported.clear();
-        self.task.diagnostics.retain(|(owner, _)| owner.is_some());
-        let is_cut_short = self.ran_out_of_stack.replace(false)
-            || self.cuts() != 0
-            || self.instantiation_limit_hits != 0;
-        let has_listed = !self.task.listings.is_empty();
-        self.task.listings.clear();
-        u8::from(self.task.closed_a_cycle)
-            | u8::from(is_cut_short) << 1
-            | u8::from(self.comparisons_of_deeply_nested_types != 0) << 2
-            | u8::from(has_listed) << 3
-    }
-
     /// `checkSourceElements`
     fn check_source_elements(&mut self, file: FileId, statements: IdList<StmtId>) {
         for s in self.hir(file).ids(statements) {
+            self.idle_between_statements();
+            if self.task.was_discarded() {
+                return;
+            }
             self.check_source_element(file, s);
         }
     }
@@ -387,21 +283,64 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `checkNodeDeferred`. `links.deferredNodes` belongs to the file of the node and is in call
-    /// order, whichever file was being checked at the time. So nodes evaluated on demand before
-    /// `checkSourceFile` of their file come first: `Program::deferred_nodes` holds them until then.
+    /// `checkNodeDeferred`. `links.deferredNodes` belongs to the node's file and is in call order,
+    /// no matter which file was being checked at the time. So nodes evaluated on demand before
+    /// their file's `checkSourceFile` come first. `Program::deferred_nodes` stores them until then.
     pub(super) fn check_node_deferred(&mut self, file: FileId, e: ExprId) {
+        #[cfg(feature = "baselines")]
+        if self.is_asked_before_check() {
+            return self
+                .questions
+                .deferred_nodes
+                .entry(file)
+                .or_default()
+                .push(e);
+        }
         if self.task.file != Some(file) {
-            (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
+            self.check_node_of_another_file_deferred(file, e);
         } else if !self.is_type_checked && self.is_deferred_node.insert(e) {
             self.deferred_nodes.push_back(e);
         }
     }
 
+    /// True if the function `e` is an argument of a call that fails. `inferTypeArguments` calls `checkNodeDeferred` for it
+    /// under `CheckModeSkipContextSensitive`, before `getCandidateForOverloadFailure` does for the call, whose deferred
+    /// check is the one that assigns types to the function's parameters.
+    fn is_checked_before_failed_call(&mut self, file: FileId, e: ExprId, func: FnId) -> bool {
+        let hir = self.hir(file);
+        let Parent::Expr(call) = self.bound(file).parent_of_expr(e) else {
+            return false;
+        };
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return false;
+        };
+        // With another number of arguments or type arguments, `resolveCall` doesn't check any of them.
+        let is_of_arity = |code: u32| matches!(code, 2554..=2558 | 2575 | 2743);
+        hir[c].callee != e
+            && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
+                .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
+            && self.is_context_sensitive(file, e)
+            && self.context_checked_under_taint(file, func).is_none()
+            && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
+    }
+
+    /// In tsc, the check of a later file gets there after the check of `file`. The order of the deferred nodes decides where
+    /// a cycle is entered.
+    #[inline(never)]
+    fn check_node_of_another_file_deferred(&mut self, file: FileId, e: ExprId) {
+        let files = self.files();
+        let rank = files.rank_of_file(file);
+        if (self.task.file).is_none_or(|visited| files.rank_of_file(visited) < rank) {
+            (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
+        } else if !self.is_checked_for_good(file) {
+            self.nodes_deferred_in_earlier_files.insert((file, e));
+        }
+    }
+
     /// `checkNodeDeferred(node)` at the end of `checkTypeParameter`, for the type parameters
-    /// `params` of the class expression `e`: before what the heritage clauses defer, and before the
-    /// class. Only `in` and `out` have a deferred check. A class that another file's check has
-    /// deferred has one entry.
+    /// `params` of the class expression `e`. It comes before whatever the heritage clauses defer,
+    /// and before the class. Only `in` and `out` have a deferred check. A class that another file's
+    /// check has deferred has one entry.
     fn check_type_parameters_node_deferred(
         &mut self,
         file: FileId,
@@ -415,7 +354,8 @@ impl<'s> Checker<'_, 's> {
             && !self.deferred_type_parameters.iter().any(|it| it.0 == e)
             && (params.iter()).any(|tp| hir[tp].flags.intersects(Flags::IN | Flags::OUT))
         {
-            self.deferred_type_parameters.push((e, false));
+            self.deferred_type_parameters
+                .push((e, ClassEntry::TypeParameters));
             self.deferred_nodes.push_back(e);
         }
     }
@@ -423,6 +363,10 @@ impl<'s> Checker<'_, 's> {
     /// `checkDeferredNodes`: nodes deferred in the meantime are appended to the queue.
     fn check_deferred_nodes(&mut self, file: FileId) {
         while let Some(e) = self.deferred_nodes.pop_front() {
+            self.idle_between_statements();
+            if self.task.was_discarded() {
+                return;
+            }
             let saved = self.enter_source_element(CurrentNode::Expr(file, e));
             self.check_deferred_node(file, e);
             self.current_source_element = saved;
@@ -433,7 +377,7 @@ impl<'s> Checker<'_, 's> {
     /// `saveCurrentNode`.
     #[inline]
     pub(super) fn enter_source_element(&mut self, node: CurrentNode) -> Option<CurrentNode> {
-        self.instantiation_count = 0;
+        self.reset_instantiation_count();
         self.current_source_element.replace(node)
     }
 
@@ -441,17 +385,22 @@ impl<'s> Checker<'_, 's> {
     fn check_deferred_node(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
         match hir[e].kind {
+            ExprKind::Fn(func) if self.is_left_out(file, func) => {}
             // `checkFunctionExpressionOrObjectLiteralMethodDeferred`, `checkAccessorDeclaration`
             ExprKind::Fn(func) => {
+                let outer = self.function_without_parameter_types;
+                if self.is_checked_before_failed_call(file, e, func) {
+                    self.function_without_parameter_types = Some((file, func));
+                }
                 if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
                     if !self.check_grammar_function_like_declaration(file, func)
                         && !self.check_grammar_accessor(file, func)
-                        && let Parent::Prop(p) = self.bound(file).expr_parent[e.idx()]
+                        && let Parent::Prop(p) = self.bound(file).parent_of_expr(e)
                     {
                         self.check_grammar_computed_property_name(file, hir[p].key);
                     }
                     self.check_signature_declaration(file, func);
-                    if let Parent::Prop(p) = self.bound(file).expr_parent[e.idx()]
+                    if let Parent::Prop(p) = self.bound(file).parent_of_expr(e)
                         && !hir.prop_modifiers(p).is_empty()
                     {
                         self.check_accessor_pair(file, Decl::Property(p));
@@ -460,7 +409,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_getter_returns_a_value(file, func);
                 if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
                     // `checkAccessorDeclaration`: `getTypeOfAccessors` of the symbol, whose getter comes first.
-                    if let Parent::Prop(p) = self.bound(file).expr_parent[e.idx()] {
+                    if let Parent::Prop(p) = self.bound(file).parent_of_expr(e) {
                         let getter = match hir[p].kind {
                             PropKind::Setter => self.accessor_of_literal(file, p, PropKind::Getter),
                             _ => None,
@@ -468,32 +417,37 @@ impl<'s> Checker<'_, 's> {
                         self.type_of_literal_prop(file, getter.unwrap_or(p));
                     }
                 } else if hir[func].ret.is_none() {
+                    if matches!(hir[func].body, FnBody::Block(_)) {
+                        self.check_calls_in_comma_expressions(file, func);
+                    }
                     self.return_type_of_fn(file, func);
                 }
                 self.check_all_code_paths_in_non_void_function_return_or_throw(file, func);
                 self.check_function_body(file, func);
+                self.function_without_parameter_types = outer;
             }
             // `checkTypeParameterDeferred`, `checkClassExpressionDeferred`
             ExprKind::Class(class) => {
-                // `None`: the class has one entry, for both.
+                // `None` means the class has a single entry that covers both.
                 let mut entries = self.deferred_type_parameters.iter_mut();
-                let is_second =
-                    (entries.find(|it| it.0 == e)).map(|it| std::mem::replace(&mut it.1, true));
-                if is_second != Some(true) {
+                let entry = (entries.find(|it| it.0 == e))
+                    .map(|it| std::mem::replace(&mut it.1, ClassEntry::Members));
+                if entry != Some(ClassEntry::Members) {
                     let symbol = self.bound(file).class_symbol[class.idx()];
                     self.check_type_parameters_deferred(
                         file,
                         symbol,
                         hir[class].type_params,
-                        false,
+                        TypeParameterOwner::ClassOrInterface,
                     );
                 }
-                if is_second != Some(false) {
+                if entry != Some(ClassEntry::TypeParameters) {
                     // `checkClassLikeDeclaration` begins with it. Here no query is in progress.
                     if !hir[class].modifiers.is_empty() {
                         self.check_grammar_class_like_declaration(file, class);
                     }
-                    self.check_members(file, hir[class].members)
+                    self.check_members(file, hir[class].members);
+                    self.check_constructor_declared_properties(file, class);
                 }
             }
             ExprKind::Jsx(jsx) => self.check_jsx_element_deferred(file, jsx),
@@ -524,47 +478,78 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkSourceElement(node.Body())`, `checkExpressionCached(node.Body())`
     fn check_function_body(&mut self, file: FileId, func: FnId) {
+        if self.is_left_out(file, func) {
+            return;
+        }
         let function = &self.hir(file)[func];
         // `checkBlock`
         if matches!(function.body, FnBody::Block(_)) {
             self.check_grammar_function_body_in_ambient_context(file, func);
         }
         match function.body {
-            // A static block is not function-like.
+            // A static block isn't function-like.
             FnBody::Block(list) if function.kind == FnKind::StaticBlock => {
                 self.check_source_elements(file, list);
             }
             FnBody::Block(list) => self.check_function_or_module_block(file, list),
             FnBody::Expr(e) => {
-                self.check_expression(file, e);
+                self.check_expression_after_cached(file, e);
                 self.check_returned_body(file, func, e);
             }
             FnBody::None => {}
         }
     }
 
-    /// `checkDecorators`
-    fn check_decorators(&mut self, file: FileId, modifiers: Span<ModifierId>) {
-        for modifier in self.hir(file).modifier_list(modifiers) {
-            if let ModifierKind::Decorator(e) = modifier.kind {
-                self.check_decorator_expression(file, e);
+    /// `checkConstructorDeclaredProperties`
+    fn check_constructor_declared_properties(&mut self, file: FileId, class: ClassId) {
+        if !self.hir(file).is_js() {
+            return;
+        }
+        let class_type = self.declared_type(self.class_sym(file, class));
+        for property in self.properties_of_type(class_type) {
+            let PropSource::Symbol(symbol) = property.source else {
+                continue;
+            };
+            if symbol.file != file || !self.is_declared_by_assignment(symbol) {
+                continue;
+            }
+            let declarations = self.declarations_of_property(symbol);
+            if let ThisAssignmentDeclaration::Constructor(constructor) =
+                self.is_constructor_declared_this_property(file, &declarations)
+                && self.class_of_member_fn(file, constructor) == Some(class)
+            {
+                self.type_of_prop(property, MapperId::IDENTITY);
             }
         }
     }
 
-    /// `checkDecorators` returns before it checks the decorators of a node that cannot be
-    /// decorated.
-    fn check_decorator_expression(&mut self, file: FileId, e: ExprId) {
-        if self.bound(file).refused_decorators.contains(&e) {
-            self.never_check(self.start_of(file, e), self.end_of_expr(file, e));
+    /// `checkDecorators`
+    fn check_decorators(
+        &mut self,
+        file: FileId,
+        owner: DecoratorOwner,
+        modifiers: Span<ModifierId>,
+    ) {
+        for modifier in self.hir(file).modifier_list(modifiers) {
+            if let ModifierKind::Decorator(e) = modifier.kind {
+                self.check_decorator_if_allowed(file, owner, e);
+            }
+        }
+    }
+
+    /// `checkDecorators` returns before it checks the decorators of a node that can't be decorated.
+    fn check_decorator_if_allowed(&mut self, file: FileId, owner: DecoratorOwner, e: ExprId) {
+        if self.bound(file).rejected_decorators.contains(&e) {
+            self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
         } else {
-            self.check_expression(file, e);
+            self.check_decorator(file, owner, e);
         }
     }
 
     /// `checkTypeParameters`: 2300 2706.
     fn check_type_parameters(&mut self, file: FileId, type_params: Span<TypeParamId>) {
-        let (hir, symbols) = (self.hir(file), &self.bound(file).type_param_symbol);
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbols = &bound.type_param_symbol;
         let mut seen_default = false;
         for (index, tp) in type_params.iter().enumerate() {
             self.check_type_parameter(file, tp);
@@ -582,7 +567,10 @@ impl<'s> Checker<'_, 's> {
             }
             let symbol = symbols[tp.idx()];
             let mut earlier = type_params.iter().take(index);
-            if symbol.is_some() && earlier.any(|it| symbols[it.idx()] == symbol) {
+            if symbol.is_some()
+                && bound.symbol(symbol).decls.len() > 1
+                && earlier.any(|it| symbols[it.idx()] == symbol)
+            {
                 self.report_on_declaration_name(file, Decl::TypeParam(tp), 2300);
             }
         }
@@ -618,7 +606,18 @@ impl<'s> Checker<'_, 's> {
                 TypeData::Substitution { base, .. } => base,
                 _ => t,
             };
-            if (type_params.iter().skip(index)).any(|p| self.type_param(file, p) == t) {
+            // A distributed type parameter has the symbol of the type parameter.
+            let t = self.types().non_distributed(t);
+            let Some(referenced) = type_params.iter().find(|&p| self.type_param(file, p) == t)
+            else {
+                continue;
+            };
+            // Type parameters with the same name share a symbol.
+            let symbols = &self.bound(file).type_param_symbol;
+            let symbol = symbols[referenced.idx()];
+            if (type_params.iter().skip(index))
+                .any(|p| p == referenced || symbol.is_some() && symbols[p.idx()] == symbol)
+            {
                 self.error(file, node, 2744, &[]);
             }
         }
@@ -640,6 +639,9 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkSignatureDeclaration`
     fn check_signature_declaration(&mut self, file: FileId, func: FnId) {
+        if self.is_left_out(file, func) {
+            return;
+        }
         let hir = self.hir(file);
         if matches!(
             hir[func].kind,
@@ -679,9 +681,9 @@ impl<'s> Checker<'_, 's> {
         if !hir.param_modifiers(p).is_empty() {
             self.check_grammar_modifiers(file, p);
         }
-        for &(owner, decorator) in hir.decorators.iter() {
-            if owner == DecoratorOwner::Param(p) {
-                self.check_decorator_expression(file, decorator);
+        for modifier in hir.modifier_list(hir.param_modifiers(p)) {
+            if let ModifierKind::Decorator(decorator) = modifier.kind {
+                self.check_decorator_if_allowed(file, DecoratorOwner::Param(p), decorator);
             }
         }
         self.check_type_node(file, node.ty);
@@ -693,9 +695,10 @@ impl<'s> Checker<'_, 's> {
         let has_body = has_body(&hir[func]);
         let is_pattern = matches!(hir[node.pat].kind, PatKind::Object(_) | PatKind::Array(_));
         if p != hir[func].this_param {
-            // `checkExpressionCached(initializer)`: a loop that is being analysed is hidden from it.
+            // `checkExpressionCached(initializer)`: a loop that's being analyzed is hidden from it.
             let check = |c: &mut Self| {
-                let exits = c.check_name_and_initializer(file, node.pat, node.default, !has_body);
+                let (exits, _) =
+                    c.check_name_and_initializer(file, node.pat, node.default, !has_body);
                 if !exits {
                     c.check_parameter_initializer(file, p);
                 }
@@ -750,8 +753,8 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// Whether `assignParameterType` adds `undefined` for the `?` of the parameter `p` of `func`:
-    /// it assigns only the parameters of a context sensitive function expression or method.
+    /// True if `assignParameterType` adds `undefined` for the `?` of `func`'s parameter `p`. It
+    /// only assigns the parameters of a context sensitive function expression or method.
     pub(super) fn is_optional_in_assign_parameter_type(
         &self,
         file: FileId,
@@ -771,8 +774,8 @@ impl<'s> Checker<'_, 's> {
     /// The end of `checkParameter`: 2370.
     pub(super) fn check_rest_parameter_type(&mut self, file: FileId, func: FnId, p: ParamId) {
         let mut ty = self.type_of_param(file, p);
-        // `assignParameterType`: by the time it is checked, a parameter of a context sensitive function expression has had its `?`
-        // added.
+        // `assignParameterType`: by the time it's checked, a parameter of a context sensitive
+        // function expression already has the `undefined` for its `?`.
         if self.is_optional_in_assign_parameter_type(file, func, p) {
             ty = self.optional(ty);
         }
@@ -785,23 +788,32 @@ impl<'s> Checker<'_, 's> {
 
     /// `shouldCheckErasableSyntax`
     fn should_check_erasable_syntax(&self, file: FileId) -> bool {
-        self.p.files.options.erasable_syntax_only && !self.hir(file).is_js
+        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js()
     }
 
-    /// From `checkAssertion`: 1294, of `<T>operand`, from the `<` up to `node.Expression().Pos()`.
-    fn check_erasable_type_assertion(&mut self, file: FileId, e: ExprId, operand: ExprId) {
+    /// From `checkAssertion`, for `<T>operand`: reports 7059 in a `.mts` or `.cts` file, and 1294 from the `<` up to
+    /// `node.Expression().Pos()`.
+    fn check_type_assertion_syntax(&mut self, file: FileId, e: ExprId, operand: ExprId) {
         let hir = self.hir(file);
         let start = self.start_inside_parentheses(file, e);
-        let written = self.start_of(file, operand);
-        if start < written && self.should_check_erasable_syntax(file) {
-            let end = skip_trivia_back(&hir.text, written as usize) as u32;
+        let operand_start = self.start_of(file, operand);
+        if start >= operand_start {
+            return;
+        }
+        let path = self.files().module(file).file_name();
+        if path.ends_with(b".mts") || path.ends_with(b".cts") {
+            let end = self.end_inside_parentheses(file, e);
+            self.grammar_error_at((file, start, end), 7059, &[]);
+        }
+        if self.should_check_erasable_syntax(file) {
+            let end = skip_trivia_back(&hir.text, operand_start as usize) as u32;
             self.error_at((file, start, end), 1294, &[]);
         }
     }
 
-    /// `checkFunctionOrMethodDeclaration`: the body is not deferred.
+    /// `checkFunctionOrMethodDeclaration`: the body isn't deferred.
     fn check_function_or_method_declaration(&mut self, file: FileId, func: FnId) {
-        if func.is_none() {
+        if func.is_none() || self.is_left_out(file, func) {
             return;
         }
         let hir = self.hir(file);
@@ -817,31 +829,34 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// The part of `checkVariableLikeDeclaration` from `node.Name()` to the initializer, for a parameter or a binding element.
-    /// `is_bodiless`: the declaration belongs to a parameter of a function without a body. Returns true where tsgo reports TS2371 and
-    /// returns early; the caller reports it on its own node.
+    /// The part of `checkVariableLikeDeclaration` from `node.Name()` to the initializer, for a
+    /// parameter or a binding element. `is_bodiless` means the declaration belongs to a parameter
+    /// of a function without a body. Returns true where tsgo reports TS2371 and returns early. The
+    /// caller reports it on its own node. Also returns the result of `check_binding_name`.
     fn check_name_and_initializer(
         &mut self,
         file: FileId,
         name: PatId,
         initializer: ExprId,
         is_bodiless: bool,
-    ) -> bool {
+    ) -> (bool, Option<TypeId>) {
         let exits = is_bodiless && initializer.is_some();
-        // Binding pattern elements are checked before the early return; the type of an identifier is resolved after it.
+        // Binding pattern elements are checked before the early return. An identifier's type is
+        // resolved after it.
+        let mut type_of_name = None;
         if !exits || !matches!(self.hir(file)[name].kind, PatKind::Ident(_)) {
-            self.check_binding_name(file, name, is_bodiless);
+            type_of_name = self.check_binding_name(file, name, is_bodiless);
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
         } else {
             self.check_expression(file, initializer);
         }
-        exits
+        (exits, type_of_name)
     }
 
-    /// `IsBindingPattern(name) && isInAmbientOrTypeNode(node)`, for the declaration `node` of
-    /// `name`: `checkVariableLikeDeclaration` returns before it validates the initializer.
+    /// `IsBindingPattern(name) && isInAmbientOrTypeNode(node)`, for `name`'s declaration `node`. If
+    /// true, `checkVariableLikeDeclaration` returns before it validates the initializer.
     pub(super) fn is_binding_pattern_in_ambient_or_type_node(
         &self,
         file: FileId,
@@ -853,7 +868,7 @@ impl<'s> Checker<'_, 's> {
             && hir.is_in_ambient_or_type_node(hir.node(name))
     }
 
-    /// The check of the parent of `e` returns before it checks `e`.
+    /// Records that the check of `e`'s parent returns before it checks `e`.
     pub(super) fn leave_unvisited(&mut self, file: FileId, e: ExprId) {
         if e.is_some() && !self.is_checking_in_flow_loop {
             let start = self.start_of(file, e);
@@ -862,18 +877,26 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkVariableLikeDeclaration`, the part for `node.Name()`: a name, or the elements of a
-    /// pattern (`checkBindingElement`).
-    fn check_binding_name(&mut self, file: FileId, pat: PatId, is_bodiless: bool) {
+    /// pattern (`checkBindingElement`). For a name, returns what `getTypeOfSymbol` returned.
+    fn check_binding_name(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+        is_bodiless: bool,
+    ) -> Option<TypeId> {
         if pat.is_none() || self.is_stack_low() {
-            return;
+            return None;
         }
         let hir = self.hir(file);
         match hir[pat].kind {
             PatKind::Missing => {}
             PatKind::Ident(name) => {
-                self.type_of_pat(file, pat);
+                let cuts = self.interruptions();
+                let ty = self.type_of_pat(file, pat);
+                let is_complete = cuts == self.interruptions();
                 self.report_on_circular_pat(file, pat);
                 self.check_collisions_for_declaration_name(file, pat, name);
+                return is_complete.then_some(ty);
             }
             PatKind::Object(props) => {
                 self.check_empty_binding_pattern(file, pat);
@@ -893,6 +916,10 @@ impl<'s> Checker<'_, 's> {
                         );
                     }
                     let (name, prop) = (hir[p].value, &hir[p]);
+                    if let PropKey::Private(_) = prop.key {
+                        let end = self.end_of_token_at(file, prop.key_pos);
+                        self.grammar_error_at((file, prop.key_pos, end), 18064, &[]);
+                    }
                     if is_bodiless && self.is_renamed_binding_element(file, p) {
                         if !self.is_checking_in_flow_loop {
                             self.renamed_binding_elements_in_types.push(p);
@@ -901,10 +928,14 @@ impl<'s> Checker<'_, 's> {
                             }
                         }
                         self.leave_unvisited(file, prop.default);
+                        // `getTypeOfSymbol` comes before the early return, so the check itself
+                        // reports what the type of the name finds, such as its implicit `any` (7031).
+                        self.type_of_pat(file, name);
+                        self.report_on_circular_pat(file, name);
                         continue;
                     }
                     if let PropKey::Computed(key) = prop.key {
-                        self.check_expression(file, key);
+                        self.check_computed_name(file, key);
                     }
                     self.check_binding_element_accessibility(file, pat, name);
                     // "For a commonjs `const x = require`, validate the alias and exit"
@@ -913,10 +944,12 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(file, name, prop.default, is_bodiless) {
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, prop.default, is_bodiless);
+                    if exits {
                         self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[p].value, hir[p].default);
+                    self.check_binding_element_initializer(file, name, prop.default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
@@ -943,31 +976,31 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(
-                        file,
-                        hir[e].pat,
-                        hir[e].default,
-                        is_bodiless,
-                    ) {
-                        self.error(file, hir[e].pat, 2371, &[]);
+                    let (name, default) = (hir[e].pat, hir[e].default);
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, default, is_bodiless);
+                    if exits {
+                        self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[e].pat, hir[e].default);
+                    self.check_binding_element_initializer(file, name, default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
         }
+        None
     }
 
-    /// Whether the element `p` of a pattern has a `PropertyName` and a name: `{ a: b }`, not `{ a }`.
+    /// True if the pattern element `p` has a `PropertyName` and a name: `{ a: b }`, not `{ a }`.
     pub(super) fn is_renamed_binding_element(&self, file: FileId, p: PatPropId) -> bool {
         let hir = self.hir(file);
         matches!(hir[hir[p].value].kind, PatKind::Ident(_))
             && hir[hir[p].value].pos != hir[p].key_pos
     }
 
-    /// Whether `checkVariableLikeDeclaration` returns before `getTypeOfSymbol` for the parameter or
-    /// the binding element whose name is the identifier `name`: it is part of a parameter of a
-    /// function without a body, and it is renamed or has an initializer.
+    /// True if `checkVariableLikeDeclaration` returns before `getTypeOfSymbol` for the parameter or
+    /// the binding element whose name is the identifier `name`. That happens if it's part of a
+    /// parameter of a function without a body and has an initializer. A renamed element is the
+    /// exception: its type is requested before the early return.
     pub(super) fn returns_before_type_of_symbol(&self, file: FileId, name: PatId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let PatParent::Param(root) = root_declaration(bound, name) else {
@@ -977,12 +1010,12 @@ impl<'s> Checker<'_, 's> {
         func.is_some()
             && !has_body(&hir[func])
             && match bound.pat_parent[name.idx()] {
-                PatParent::Prop(_, p) if self.is_renamed_binding_element(file, p) => true,
+                PatParent::Prop(_, p) if self.is_renamed_binding_element(file, p) => false,
                 declaration => declaration.initializer(hir).is_some(),
             }
     }
 
-    /// `checkVariableDeclarationList`, `checkVariableDeclaration`. `parent`: `node.Parent.Kind`.
+    /// `checkVariableDeclarationList`, `checkVariableDeclaration`. `parent` is `node.Parent.Kind`.
     fn check_variable_declaration_list(
         &mut self,
         file: FileId,
@@ -998,7 +1031,7 @@ impl<'s> Checker<'_, 's> {
         self.current_source_element = saved;
     }
 
-    /// The initializer of a loop: a `VariableDeclarationList`, or an expression.
+    /// Checks a loop's initializer, which is a `VariableDeclarationList` or an expression.
     fn check_for_initializer(&mut self, file: FileId, initializer: StmtId, parent: Kind) {
         match initializer.some().map(|s| self.hir(file)[s].kind) {
             Some(StmtKind::Var(decls)) => self.check_variable_declaration_list(file, decls, parent),
@@ -1010,7 +1043,7 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `checkVariableLikeDeclaration` for a variable. `is_in_for_in`:
+    /// `checkVariableLikeDeclaration` for a variable. `is_in_for_in` is
     /// `IsForInStatement(node.Parent.Parent)`.
     fn check_variable_declaration(&mut self, file: FileId, d: VarDeclId, is_in_for_in: bool) {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -1028,9 +1061,12 @@ impl<'s> Checker<'_, 's> {
             }
             return;
         }
-        self.check_binding_name(file, decl.pat, false);
-        // "Don't validate for-in initializer as it is already an error"
-        if is_in_for_in {
+        let type_of_name = self.check_binding_name(file, decl.pat, false);
+        // "Don't validate for-in initializer as it is already an error". A later declaration of a name is validated.
+        if is_in_for_in
+            && (!matches!(hir[decl.pat].kind, PatKind::Ident(_))
+                || self.value_declaration_of_variable_name(file, decl.pat) == (file, decl.pat))
+        {
             self.leave_unvisited(file, decl.init);
             return;
         }
@@ -1039,7 +1075,7 @@ impl<'s> Checker<'_, 's> {
         } else {
             self.check_expression(file, decl.init);
         }
-        self.check_variable_initializer(file, d);
+        self.check_variable_initializer(file, d, type_of_name);
         if matches!(decl.kind, VarKind::Using | VarKind::AwaitUsing) {
             self.check_initializer_of_using_declaration(file, d);
         }
@@ -1048,15 +1084,18 @@ impl<'s> Checker<'_, 's> {
     /// `checkClassLikeDeclaration`
     pub(super) fn check_class_like_declaration(&mut self, file: FileId, class: ClassId) {
         let decl = &self.hir(file)[class];
-        self.check_decorators(file, decl.modifiers);
+        self.check_decorators(file, DecoratorOwner::Class(class), decl.modifiers);
         self.check_collisions_for_declaration_name(file, class, decl.name);
         self.check_type_parameters(file, decl.type_params);
         let symbol = self.bound(file).class_symbol[class.idx()];
         // A class expression is checked while its holder is being resolved.
         match self.bound(file).class_owner[class.idx()] {
-            crate::bind::ClassOwner::Stmt(_) => {
-                self.check_type_parameters_deferred(file, symbol, decl.type_params, false)
-            }
+            crate::bind::ClassOwner::Stmt(_) => self.check_type_parameters_deferred(
+                file,
+                symbol,
+                decl.type_params,
+                TypeParameterOwner::ClassOrInterface,
+            ),
             crate::bind::ClassOwner::Expr(e) => {
                 self.check_type_parameters_node_deferred(file, e, decl.type_params)
             }
@@ -1065,12 +1104,17 @@ impl<'s> Checker<'_, 's> {
             let sym = self.files().sym(file, symbol);
             self.declared_type(sym);
             self.type_of_symbol(sym);
-            // `getSymbolOfDeclaration(member)` is the first to ask for a computed name, before
-            // anything asks for the members of the class.
+            // `getSymbolOfDeclaration(member)` is the first to request a computed name, before
+            // anything requests the class's members.
             let node = self.hir(file).node(class);
             self.check_object_type_for_duplicate_declarations(file, node, decl.members, true);
             self.check_type_nodes(file, decl.extends_args);
-            self.check_expression(file, decl.extends);
+            // `getBaseConstructorTypeOfClass` checks it, if this is the first of the classes that share the symbol.
+            if self.extending_declaration(sym) != Some((file, class)) {
+                self.leave_unvisited(file, decl.extends);
+            } else if !self.is_in_flight(Query::BaseConstructor(sym)) {
+                self.check_expression(file, decl.extends);
+            }
             self.check_type_arguments_of_base(file, class, sym);
             self.report_class_like_declaration(file, class, sym);
         } else {
@@ -1093,29 +1137,18 @@ impl<'s> Checker<'_, 's> {
         self.check_type_parameters(file, decl.type_params);
         self.check_type_name_is_reserved(file, interface, decl.name, 2427);
         let symbol = self.bound(file).interface_symbol[interface.idx()];
-        self.check_type_parameters_deferred(file, symbol, decl.type_params, false);
+        self.check_type_parameters_deferred(
+            file,
+            symbol,
+            decl.type_params,
+            TypeParameterOwner::ClassOrInterface,
+        );
         if symbol.is_some() {
             self.check_grammar_interface_declaration(file, interface);
-            let sym = self.files().sym(file, symbol);
-            let declared = self.declared_type(sym);
-            let bases = self.base_types(sym);
-            // `typeWithThis`, and `getTypeWithThisArgument(baseType, t.thisType)`: created before
-            // the members are checked, and `isDeeplyNestedType` depends on the type creation order.
-            // An interface without type parameters may be thisless, which is expensive to
-            // determine.
-            if !decl.type_params.is_empty() {
-                let this = self.intern(TypeData::ThisParam(sym));
-                self.type_with_this_argument(declared, this);
-                for &base in bases.iter() {
-                    self.type_with_this_argument(base, this);
-                }
-            }
-        }
-        if symbol.is_some() {
             self.check_interface_heritage(file, interface);
             // `getMembersOfSymbol`: `checkInheritedPropertiesAreIdentical` or
-            // `checkIndexConstraints` has asked for the members.
-            self.late_bound_members(self.files().sym(file, symbol), false);
+            // `checkIndexConstraints` has requested the members.
+            self.late_bound_members(self.files().sym(file, symbol), ClassSide::Instance);
         }
         let node = self.hir(file).node(interface);
         self.check_object_type_for_duplicate_declarations(file, node, decl.members, false);
@@ -1124,6 +1157,15 @@ impl<'s> Checker<'_, 's> {
         self.leave_heritage_expressions_unvisited(file, decl.extends);
         self.leave_heritage_expressions_unvisited(file, decl.other_heritage);
         self.check_members(file, decl.members);
+        // Its accessors may pair with those of a class it merges with.
+        if symbol.is_some() {
+            let files = self.files();
+            if (files.flags(files.sym(file, symbol))).contains(SymFlags::CLASS) {
+                for m in decl.members.iter() {
+                    self.check_abstract_member_or_accessor_pair(file, m);
+                }
+            }
+        }
     }
 
     /// `checkTypeAliasDeclaration`
@@ -1132,7 +1174,12 @@ impl<'s> Checker<'_, 's> {
         self.check_type_name_is_reserved(file, alias, decl.name, 2457);
         let symbol = self.bound(file).alias_symbol[alias.idx()];
         self.check_type_parameters(file, decl.type_params);
-        self.check_type_parameters_deferred(file, symbol, decl.type_params, true);
+        self.check_type_parameters_deferred(
+            file,
+            symbol,
+            decl.type_params,
+            TypeParameterOwner::TypeAlias,
+        );
         self.check_intrinsic_alias(file, alias);
         self.check_type_node(file, decl.ty);
     }
@@ -1155,7 +1202,7 @@ impl<'s> Checker<'_, 's> {
             self.check_private_name_in_signature(file, m);
             match member.kind {
                 MemberKind::Property => {
-                    if !self.check_grammar_modifiers(file, m)
+                    if (member.modifiers.is_empty() || !self.check_grammar_modifiers(file, m))
                         && !self.check_grammar_property(file, m)
                     {
                         self.check_grammar_computed_property_name(file, member.key);
@@ -1168,7 +1215,8 @@ impl<'s> Checker<'_, 's> {
                         if hir[member.func].flags.contains(Flags::GENERATOR)
                             && self.is_identifier_named_constructor(file, m)
                         {
-                            self.error(file, hir.name(hir.node(m)), 1368, &[]);
+                            let class = self.special_constructor_error_class(file, m);
+                            self.error(file, hir.name(hir.node(m)), 1368, &[]).class = class;
                         }
                     }
                 }
@@ -1181,12 +1229,13 @@ impl<'s> Checker<'_, 's> {
                     if self.is_identifier_named_constructor(file, m)
                         && hir.kind(hir.parent(hir.node(m))).is_class_like()
                     {
-                        self.error(file, hir.name(hir.node(m)), 1341, &[]);
+                        let class = self.special_constructor_error_class(file, m);
+                        self.error(file, hir.name(hir.node(m)), 1341, &[]).class = class;
                     }
                 }
                 _ => {}
             }
-            self.check_decorators(file, member.modifiers);
+            self.check_decorators(file, DecoratorOwner::Member(m), member.modifiers);
             // `checkVariableLikeDeclaration`. The type of an index signature is the return type of
             // its signature, the same node.
             if member.kind != MemberKind::IndexSignature {
@@ -1206,16 +1255,17 @@ impl<'s> Checker<'_, 's> {
                 if self.is_computed_name_never_checked(file, key) {
                     self.leave_unvisited(file, key);
                 } else {
-                    self.check_expression(file, key);
+                    self.check_computed_name(file, key);
                 }
             }
             if member.kind == MemberKind::Method {
                 self.check_function_or_constructor_symbols_of(file, Decl::Member(m));
             }
-            // `checkAccessorDeclaration`: `getTypeOfAccessors` comes before the body, whose `return`
-            // asks for the return type of the signature, which is another resolution.
+            // `checkAccessorDeclaration`: `getTypeOfAccessors` comes before the body, whose
+            // `return` requests the signature's return type, which is a separate resolution.
             if matches!(member.kind, MemberKind::Getter | MemberKind::Setter)
                 && self.bound(file).member_symbol[m.idx()].is_some()
+                && !self.is_left_out(file, member.func)
             {
                 let symbol = self.symbol_of_member(file, m);
                 self.type_of_symbol(symbol);
@@ -1265,24 +1315,44 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// The first test of `checkComputedPropertyName`: `e` is `a in b`, and `[e]` is the name of a
-    /// member of a type literal, a class or an interface that is no accessor. Its type is the error
-    /// type, and it is not checked.
+    /// member of a type literal, a class or an interface that isn't an accessor. Its type is the
+    /// error type, and it isn't checked.
     pub(super) fn is_computed_name_never_checked(&self, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
         matches!(hir[e].kind, ExprKind::Binary { op: BinOp::In, .. })
             && !is_parenthesized(hir, e)
-            && matches!(self.bound(file).expr_parent[e.idx()], Parent::MemberKey(m)
+            && matches!(self.bound(file).parent_of_expr(e), Parent::MemberKey(m)
                 if !matches!(hir[m].kind, MemberKind::Getter | MemberKind::Setter))
     }
 
-    /// `checkComputedPropertyName` of the name `[e]`. `check_computed_names` reports 2464.
-    /// `checkExpression(e)` has no such test: `checkIndexConstraints` and `getTypeOfNode` check
-    /// `a in b`.
+    /// `checkComputedPropertyName` of the name `[e]`: the regular type of `e`. `check_computed_names` reports 2464.
     pub(super) fn check_computed_property_name(&mut self, file: FileId, e: ExprId) -> TypeId {
+        let ty = self.type_of_name_expression(file, e);
+        self.regular(ty)
+    }
+
+    /// The type of `e` as it is, for the name `[e]` or for the key of `f[e] = v`, which `lateBindMember` reads with
+    /// `checkExpressionCached`. `checkExpression(e)` has no test for `a in b`: `checkIndexConstraints` and
+    /// `getTypeOfNode` check it.
+    pub(super) fn type_of_name_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         if self.is_computed_name_never_checked(file, e) {
             return TypeId::ERROR;
         }
-        self.type_of_expr(file, e)
+        // `links.resolvedType = c.circularConstraintType`, which no member can be named by.
+        if self.computed_names_in_progress.contains(&(file, e)) {
+            return TypeId::EMPTY_OBJECT;
+        }
+        self.computed_names_in_progress.push((file, e));
+        let ty = self.type_of_expr(file, e);
+        self.computed_names_in_progress.pop();
+        ty
+    }
+
+    /// The same, where `checkSourceFile` gets to the name.
+    fn check_computed_name(&mut self, file: FileId, e: ExprId) {
+        self.computed_names_in_progress.push((file, e));
+        self.check_expression(file, e);
+        self.computed_names_in_progress.pop();
     }
 
     /// `checkPropertyDeclaration`: 1267. `checkMethodDeclaration`: 1245.
@@ -1315,31 +1385,38 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkAccessorDeclaration`, "Accessors for the same member name must specify the same
-    /// accessibility": 2676, 2808. `accessor`: of a class or of an object literal.
+    /// accessibility": 2676, 2808. `accessor` belongs to a class or an object literal.
     fn check_accessor_pair(&mut self, file: FileId, accessor: Decl) {
-        let hir = self.hir(file);
         // `GetDeclarationOfKind(symbol, KindGetAccessor)`, `KindSetAccessor`
         let declarations = self.declarations_of_member(file, accessor);
-        let of_kind = |kind: Kind| {
-            let mut here = declarations.iter().filter(|it| it.0 == file);
-            here.find(|it| hir.kind(hir.node(it.1)) == kind)
+        let declaration_of_kind = |kind: Kind| {
+            (declarations.iter()).find(|&&(declared_in, declaration)| {
+                let hir = self.hir(declared_in);
+                hir.kind(hir.node(declaration)) == kind
+            })
         };
-        let (Some(&(_, getter)), Some(&(_, setter))) =
-            (of_kind(Kind::GetAccessor), of_kind(Kind::SetAccessor))
-        else {
+        let (Some(&getter), Some(&setter)) = (
+            declaration_of_kind(Kind::GetAccessor),
+            declaration_of_kind(Kind::SetAccessor),
+        ) else {
             return;
         };
         // `ModifierFlags()`
-        let modifier_flags = |declaration: Decl| match declaration {
-            Decl::Member(m) => hir[m].flags,
-            Decl::Property(p) => hir.modifiers_to_flags(hir.prop_modifiers(p)),
-            _ => Flags::empty(),
+        let modifier_flags = |(declared_in, declaration): (FileId, Decl)| {
+            let hir = self.hir(declared_in);
+            match declaration {
+                Decl::Member(m) => hir[m].flags,
+                Decl::Property(p) => hir.modifiers_to_flags(hir.prop_modifiers(p)),
+                _ => Flags::empty(),
+            }
         };
         let (get, set) = (modifier_flags(getter), modifier_flags(setter));
         let is_less_accessible = get.contains(Flags::PROTECTED)
             && !set.intersects(Flags::PROTECTED | Flags::PRIVATE)
             || get.contains(Flags::PRIVATE) && !set.contains(Flags::PRIVATE);
-        for accessor in [getter, setter] {
+        // Each file reports its own.
+        let hir = self.hir(file);
+        for (_, accessor) in [getter, setter].into_iter().filter(|it| it.0 == file) {
             let name = hir.name(hir.node(accessor));
             if get.contains(Flags::ABSTRACT) != set.contains(Flags::ABSTRACT) {
                 self.error(file, name, 2676, &[]);
@@ -1351,14 +1428,14 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkSourceElements` for type nodes.
-    fn check_type_nodes(&mut self, file: FileId, nodes: IdList<TypeNodeId>) {
+    pub(super) fn check_type_nodes(&mut self, file: FileId, nodes: IdList<TypeNodeId>) {
         for node in self.hir(file).ids(nodes) {
             self.check_type_node(file, node);
         }
     }
 
-    /// `checkTypeReferenceNode` for the elements of a heritage clause. `checkSourceElement` does
-    /// not visit them: `c.currentNode` stays the declaration.
+    /// `checkTypeReferenceNode` for the elements of a heritage clause. `checkSourceElement` doesn't
+    /// visit them, so `c.currentNode` stays the declaration.
     fn check_heritage_clause_elements(&mut self, file: FileId, elements: IdList<TypeNodeId>) {
         for element in self.hir(file).ids(elements) {
             if element.is_some() {
@@ -1367,8 +1444,8 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `checkTypeReferenceNode` never visits the expression of an element that is no entity name.
-    /// The keyword `import`, a missing expression, has nothing below it.
+    /// `checkTypeReferenceNode` never visits the expression of an element that isn't an entity
+    /// name. The keyword `import` is stored as a missing expression and has nothing below it.
     fn leave_heritage_expressions_unvisited(&mut self, file: FileId, elements: IdList<TypeNodeId>) {
         let hir = self.hir(file);
         for element in hir.ids(elements) {
@@ -1382,6 +1459,39 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkSourceElement` for a type node.
+    /// `checkJSDocTypeIsInJsFile` for `?T`, `!T`, `T?` and `T!`: 17019 17020.
+    pub(super) fn report_jsdoc_type(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        class: DiagnosticClass,
+    ) {
+        let hir = self.hir(file);
+        let TypeNodeKind::JSDoc { ty, kind, fixity } = hir[node].kind else {
+            return;
+        };
+        if has_parse_diagnostics(hir) {
+            return;
+        }
+        let is_nullable = kind == JSDocTypeKind::Nullable;
+        let mut suggestion = self.type_from_node(file, ty);
+        // `getNullableType`
+        if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
+            let null: &[TypeId] = match fixity {
+                Fixity::Postfix => &[],
+                Fixity::Prefix => &[TypeId::NULL],
+            };
+            suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
+        }
+        let token = Arg::Text(if is_nullable { "?" } else { "!" });
+        let code = match fixity {
+            Fixity::Postfix => 17019,
+            Fixity::Prefix => 17020,
+        };
+        let arguments = [token, Arg::Type(suggestion)];
+        self.error(file, node, code, &arguments).class = class;
+    }
+
     pub(super) fn check_type_node(&mut self, file: FileId, node: TypeNodeId) {
         if node.is_none() || self.is_stack_low() {
             return;
@@ -1406,8 +1516,13 @@ impl<'s> Checker<'_, 's> {
             TypeNodeKind::Import { spec, args, .. } => {
                 if spec.is_none() {
                     self.check_type_nodes(file, args);
+                } else if !args.is_empty() && self.task.file == Some(file) {
+                    self.import_types_with_arguments.push(node);
                 }
-                self.check_type_reference_or_import(file, node)
+                self.check_type_reference_or_import(file, node);
+                if !spec.is_none() && !args.is_empty() {
+                    self.never_check_unresolved_arguments_of_import_types(file, node);
+                }
             }
             // `checkThisType`
             TypeNodeKind::Keyword(Keyword::This) => {
@@ -1417,14 +1532,26 @@ impl<'s> Checker<'_, 's> {
             TypeNodeKind::Typeof { args, expr, .. } => {
                 self.check_type_nodes(file, args);
                 self.type_from_node(file, node);
-                self.check_expression(file, expr);
+                // `getTypeFromTypeQueryNode` checks the operand only if it doesn't know the type. A name of the enclosing
+                // pattern is `any` if the type is first requested to find out what the pattern implies for its initializer,
+                // and it can be circular in a later check.
+                let is_any_at_first = self.refers_to_enclosing_pattern(file, expr);
+                if !is_any_at_first {
+                    self.check_expression(file, expr);
+                }
             }
             // `checkTypeLiteral`
             TypeNodeKind::Object(members) => {
                 self.check_members(file, members);
                 let ty = self.type_from_node(file, node);
                 if (members.iter()).any(|m| hir[m].kind == MemberKind::IndexSignature) {
-                    self.check_index_constraints(file, ty, &[(file, members)], false, None);
+                    self.check_index_constraints(
+                        file,
+                        ty,
+                        Ok(&[(file, members)]),
+                        ClassSide::Instance,
+                        None,
+                    );
                 }
                 // Another task may have stored `ty`.
                 self.get_members_of_type_literal(file, members);
@@ -1438,36 +1565,32 @@ impl<'s> Checker<'_, 's> {
                 self.check_type_node(file, of);
             }
             TypeNodeKind::UniqueSymbol => self.check_grammar_type_operator_node(file, node),
-            // `checkSourceElementWorker` has no case for these two: nothing below them is checked.
+            // `checkSourceElementWorker` has no case for these two, so nothing below them is
+            // checked.
             TypeNodeKind::JSDoc {
                 kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
                 ..
             } => {}
             // `checkJSDocType`: `checkJSDocTypeIsInJsFile`
-            TypeNodeKind::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => {
-                let is_nullable = kind == JSDocTypeKind::Nullable;
-                if !hir.is_js {
-                    let mut suggestion = self.type_from_node(file, ty);
-                    // `getNullableType`
-                    if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
-                        let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
-                        suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
-                    }
-                    let token = Arg::Text(if is_nullable { "?" } else { "!" });
-                    let code = if is_postfix { 17019 } else { 17020 };
-                    self.grammar_error_on_node(file, node, code, &[token, Arg::Type(suggestion)]);
+            TypeNodeKind::JSDoc { ty, .. } => {
+                if !hir.is_js() {
+                    self.report_jsdoc_type(file, node, DiagnosticClass::TypeScriptGrammar);
                 }
                 self.check_type_node(file, ty);
             }
             // `checkTupleType`, `checkNamedTupleMember`
             TypeNodeKind::Tuple(elems) => {
                 self.check_tuple_type(file, elems);
-                for elem in elems.iter() {
-                    self.check_type_node(file, hir[elem].ty);
+                for elem in elems.iter().map(|elem| &hir[elem]) {
+                    self.check_type_node(file, elem.ty);
+                    // `getTypeFromNamedTupleTypeNode`
+                    if !elem.name.is_none() {
+                        let element = match elem.has_dots() {
+                            true => rest_element_type_node(hir, elem),
+                            false => None,
+                        };
+                        self.type_from_node(file, element.unwrap_or(elem.ty));
+                    }
                 }
                 self.type_from_node(file, node);
             }
@@ -1519,23 +1642,23 @@ impl<'s> Checker<'_, 's> {
                 self.current_source_element = saved;
                 self.check_type_node(file, hir[mapped].name_ty);
                 self.check_type_node(file, hir[mapped].ty);
-                if hir[mapped].ty.is_none() && self.p.files.options.no_implicit_any {
+                if hir[mapped].ty.is_none() && self.module_options(file).no_implicit_any {
                     self.error(file, node, 7039, &[]);
                 }
                 self.type_from_node(file, node);
                 self.check_mapped_type_keys(file, mapped);
             }
             TypeNodeKind::Predicate { .. } => self.check_type_predicate(file, node),
-            // The rest has no `check` function.
+            // The rest have no `check` function.
             _ => {}
         }
     }
 
     /// `checkSourceElement` for a statement. The last call of `checkIfStatement`,
-    /// `checkSourceElement(node.ElseStatement)`, is the next turn of the loop: a chain of `else if`
-    /// takes no stack.
+    /// `checkSourceElement(node.ElseStatement)`, is the next loop iteration here, so a chain of
+    /// `else if` doesn't use any stack.
     fn check_source_element(&mut self, file: FileId, s: StmtId) {
-        if s.is_none() || self.is_stack_low() {
+        if s.is_none() || self.is_stack_low() || self.is_dead_statement(file, s) {
             return;
         }
         let hir = self.hir(file);
@@ -1545,14 +1668,16 @@ impl<'s> Checker<'_, 's> {
         loop {
             self.enter_source_element(CurrentNode::Node(file, hir.node(node)));
             if !self.within_unreachable_code
-                && self.p.files.options.allow_unreachable_code != Some(true)
+                && self.module_options(file).allow_unreachable_code != Some(true)
                 && self.check_source_element_unreachable(file, node)
             {
                 self.within_unreachable_code = true;
             }
             self.check_source_element_worker(file, node);
             match hir[node].kind {
-                StmtKind::If { no, .. } if no.is_some() => node = no,
+                StmtKind::If { no, .. } if no.is_some() && !self.is_dead_statement(file, no) => {
+                    node = no
+                }
                 _ => break,
             }
         }
@@ -1560,8 +1685,7 @@ impl<'s> Checker<'_, 's> {
         self.within_unreachable_code = save_within_unreachable_code;
     }
 
-    /// `checkSourceElementWorker`. The head of a `for` and the object of a `with` are stored as
-    /// statements but are not statements.
+    /// `checkSourceElementWorker`.
     fn check_source_element_worker(&mut self, file: FileId, s: StmtId) {
         if s.is_none() {
             return;
@@ -1570,63 +1694,75 @@ impl<'s> Checker<'_, 's> {
         // `checkGrammarStatementInAmbientContext`, for the statements that continue regardless of
         // its result.
         if self.has_ambient_context
-            && match hir[s].kind {
+            && matches!(
+                hir[s].kind,
                 StmtKind::Empty
-                | StmtKind::Debugger
-                | StmtKind::Expr(_)
-                | StmtKind::If { .. }
-                | StmtKind::While { .. }
-                | StmtKind::DoWhile { .. }
-                | StmtKind::Switch { .. }
-                | StmtKind::Try { .. } => true,
-                StmtKind::Block(_) => !is_with_statement(hir, s),
-                _ => false,
-            }
+                    | StmtKind::Debugger
+                    | StmtKind::Expr(_)
+                    | StmtKind::Directive { .. }
+                    | StmtKind::Block(_)
+                    | StmtKind::If { .. }
+                    | StmtKind::While { .. }
+                    | StmtKind::DoWhile { .. }
+                    | StmtKind::Switch { .. }
+                    | StmtKind::Try { .. }
+            )
         {
             self.check_grammar_statement_in_ambient_context(file, s);
         }
-        if !hir[s].modifiers.is_empty() {
+        if !hir.stmt_modifiers(s).is_empty() {
             self.check_grammar_modifiers_of_statement(file, s);
+            // `checkDecorators`: a class is the only statement that can be decorated.
+            for modifier in hir.modifier_list(hir.stmt_modifiers(s)) {
+                if let ModifierKind::Decorator(e) = modifier.kind
+                    && !matches!(hir[s].kind, StmtKind::Class(_))
+                {
+                    self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
+                }
+            }
         }
         match hir[s].kind {
-            StmtKind::Expr(e) => self.check_expression(file, e),
+            StmtKind::Expr(e) | StmtKind::Directive { expr: e, .. } => {
+                self.check_expression(file, e)
+            }
             // `checkThrowStatement`: after a line break the thrown expression is missing.
             StmtKind::Throw(e) => {
                 if !self.check_grammar_statement_in_ambient_context(file, s)
                     && matches!(hir[e].kind, ExprKind::Missing)
                 {
                     let at = (file, hir[e].pos, super::explain::NO_LENGTH);
-                    self.grammar_error_at(at, 1142, &[]);
+                    self.early_grammar_error_at(at, 1142, &[]);
                 }
                 self.check_expression(file, e);
             }
-            // `checkExportAssignment`: misplaced, or in a namespace, it is not checked.
+            // `checkExportAssignment`
             StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e) => {
-                let is_visited = match bound.stmt_parent[s.idx()] {
-                    Parent::File => true,
-                    Parent::Module(m) => !matches!(hir[m].name, ModuleName::Ident(_)),
-                    _ => false,
-                };
-                if is_visited {
-                    self.check_expression(file, e);
-                    if matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
-                        self.check_grammar_export_equals(file, s);
-                    }
-                } else if e.is_some() {
-                    self.never_check(self.start_of(file, e), hir[s].loc.end);
+                self.check_expression(file, e);
+                let is_well_placed = bound.parent_of_stmt(s).allows_export_assignment(hir);
+                if is_well_placed && matches!(hir[s].kind, StmtKind::ExportAssign(_)) {
+                    self.check_grammar_export_equals(file, s);
                 }
                 if matches!(hir[s].kind, StmtKind::ExportAssign(_))
-                    && matches!(bound.stmt_parent[s.idx()], Parent::File | Parent::Module(_))
+                    && matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && self.should_check_erasable_syntax(file)
                     && !hir.is_ambient(hir.node(s))
                 {
                     self.error(file, s, 1294, &[]);
                 }
+                // `checkExternalModuleExports(container)`
+                let container = match bound.parent_of_stmt(s) {
+                    Parent::File => Some(bound.file_symbol),
+                    Parent::Module(m) if is_well_placed => Some(bound.module_symbol[m.idx()]),
+                    _ => None,
+                };
+                if let Some(container) = container.filter(|container| container.is_some()) {
+                    self.resolve_exports_of_checked_module(self.files().sym(file, container));
+                }
             }
-            // `checkImportBinding` of the default name, of `* as ns` and of each name in braces:
-            // `checkAliasSymbol` begins with `resolveAlias`. What a later statement asks of the alias
-            // finds it resolved, or being resolved. The first use of a module decides whether it has
-            // a synthetic `default`.
+            // `checkImportBinding` for the default name, `* as ns` and each name in braces:
+            // `checkAliasSymbol` begins with `resolveAlias`. A later statement that uses the alias
+            // finds it resolved, or being resolved. The first use of a module decides whether it
+            // has a synthetic `default`.
             StmtKind::Import(x) => {
                 let scope = bound.import_scope[x.idx()];
                 if scope.is_some() {
@@ -1642,10 +1778,10 @@ impl<'s> Checker<'_, 's> {
                 }
             }
             // `checkGrammarTypeOnlyNamedImportsOrExports`: `type` on the statement and again on a
-            // name in it. Reported on the first. After `checkGrammarModuleElementContext`. For an
-            // import: `check_grammar_import_clause`.
+            // name in it. Reported on the first such name, after
+            // `checkGrammarModuleElementContext`. For an import, see `check_grammar_import_clause`.
             StmtKind::ExportNamed(x) if hir[x].type_only => {
-                if matches!(bound.stmt_parent[s.idx()], Parent::File | Parent::Module(_))
+                if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && let Some(item) = hir[x].items.iter().find(|&item| hir[item].type_only)
                 {
                     self.grammar_error_at((file, hir[item].start, 0), 2207, &[]);
@@ -1653,20 +1789,22 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkImportEqualsDeclaration`, past `checkGrammarModuleElementContext`
             StmtKind::ImportEquals(_) => {
-                if matches!(bound.stmt_parent[s.idx()], Parent::File | Parent::Module(_))
+                if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
                     && self.should_check_erasable_syntax(file)
                     && !hir.is_ambient(hir.node(s))
                 {
                     self.error(file, s, 1294, &[]);
                 }
             }
-            // `checkReturnStatement`: outside a function, or in a static block, the returned
-            // expression is not checked. Elsewhere the return type of the function is resolved
-            // first.
+            // `checkReturnStatement`
             StmtKind::Return(e) => {
+                if e.is_some() && is_parenthesized(hir, e) {
+                    self.check_returned_expression_in_parentheses(file, e);
+                } else {
+                    self.check_expression(file, e);
+                }
                 if let Some(func) = self.check_grammar_return_statement(file, s) {
                     self.return_type_of_fn(file, func);
-                    self.check_expression(file, e);
                     self.check_return_statement(file, s, func, e);
                 }
             }
@@ -1682,8 +1820,12 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkClassDeclaration`
             StmtKind::Class(class) => {
+                if !self.container_allows_block_scoped_variable(file, s) {
+                    self.early_grammar_error_on_node(file, s, 1156, &[Arg::Text("class")]);
+                }
                 self.check_class_like_declaration(file, class);
                 self.check_members(file, hir[class].members);
+                self.check_constructor_declared_properties(file, class);
             }
             StmtKind::Interface(interface) => {
                 self.check_grammar_type_declaration(file, s, hir[interface].name_pos, "interface");
@@ -1693,7 +1835,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_grammar_type_declaration(file, s, hir[alias].name_pos, "type");
                 self.check_type_alias_declaration(file, alias)
             }
-            // `checkIfStatement`, up to `node.ElseStatement`: see `check_source_element`.
+            // `checkIfStatement`, up to `node.ElseStatement`. See `check_source_element`.
             StmtKind::If { test, yes, .. } => {
                 self.check_truthiness_expression(file, test);
                 let body = Parent::Stmt(yes);
@@ -1727,7 +1869,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, expr);
                 self.check_for_initializer(file, left, Kind::ForInStatement);
                 self.check_for_in_statement(file, left, expr);
-                // The keys of an object are strings: there is nothing to destructure.
+                // An object's keys are strings, so there's nothing to destructure.
                 match hir[left].kind {
                     StmtKind::Var(decls) => {
                         if let Some(d) = decls.iter().next()
@@ -1767,7 +1909,7 @@ impl<'s> Checker<'_, 's> {
                     // `parseVariableDeclarationList` leaves the list empty only before `of Identifier )`.
                     StmtKind::Var(decls) if decls.is_empty() => {
                         let start = self.start_of(file, expr);
-                        self.never_check(start, start + 1);
+                        self.never_check(file, start, start + 1);
                     }
                     StmtKind::Var(_) => {
                         self.check_for_initializer(file, left, Kind::ForOfStatement);
@@ -1792,9 +1934,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_truthiness_expression(file, test);
             }
             // `checkWithStatement`: checks the object, not the body.
-            StmtKind::Block(list) if is_with_statement(hir, s) => {
-                self.check_with_statement(file, s, list)
-            }
+            StmtKind::With { object, body } => self.check_with_statement(file, s, object, body),
             StmtKind::Block(list) => self.check_source_elements(file, list),
             StmtKind::Switch { expr, cases } => {
                 self.check_expression(file, expr);
@@ -1806,7 +1946,7 @@ impl<'s> Checker<'_, 's> {
                     }
                     self.check_source_elements(file, hir[c].body);
                     let fallthrough = bound.case_fallthrough[c.idx()];
-                    if self.p.files.options.no_fallthrough_cases_in_switch
+                    if self.module_options(file).no_fallthrough_cases_in_switch
                         && fallthrough.is_some()
                         && self.is_reachable(file, fallthrough)
                     {
@@ -1839,21 +1979,23 @@ impl<'s> Checker<'_, 's> {
                 if !self.check_grammar_statement_in_ambient_context(file, s) {
                     self.check_grammar_duplicate_label(file, s, label);
                 }
-                if self.p.files.options.allow_unused_labels == Some(false)
+                if self.module_options(file).allow_unused_labels == Some(false)
                     && bound.unused_labels.contains(&s)
                 {
-                    self.error_at(self.place_of_token(file, hir[s].start), 7028, &[]);
+                    self.error_at(self.span_of_token(file, hir[s].start), 7028, &[]);
                 }
                 self.check_source_element(file, body);
             }
             StmtKind::Module(module) => {
                 self.check_function_or_module_block(file, hir[module].body);
+                // `checkImportAttributesType`
+                self.check_type_node(file, hir[module].attributes);
                 // `checkGrammarModuleElementContext`
-                if matches!(bound.stmt_parent[s.idx()], Parent::File | Parent::Module(_)) {
+                if matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)) {
                     if let ModuleName::Ident(name) = hir[module].name {
                         self.check_collisions_for_declaration_name(file, s, name);
                     }
-                    let options = &self.p.files.options;
+                    let options = self.module_options(file);
                     // `ShouldPreserveConstEnums`
                     let preserves_const_enums =
                         options.preserve_const_enums || options.isolated_modules;
@@ -1871,6 +2013,7 @@ impl<'s> Checker<'_, 's> {
                 }
                 self.check_collisions_for_declaration_name(file, s, hir[e].name);
                 for m in hir[e].members.iter() {
+                    self.check_expression(file, hir[m].computed_name);
                     self.check_expression(file, hir[m].init);
                 }
                 // `computeEnumMemberValues`
@@ -1883,25 +2026,169 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// `checkExpression`: `e`, then the subexpressions that checking `e` did not need to visit.
-    pub(super) fn check_expression(&mut self, file: FileId, e: ExprId) {
-        if e.is_none() || self.is_stack_low() {
-            return;
-        }
+    /// `checkExpression`: checks `e`, then the subexpressions that checking `e` didn't need to
+    /// visit.
+    pub(super) fn check_expression(&mut self, file: FileId, mut e: ExprId) {
         let hir = self.hir(file);
-        let ty = self.type_of_expr(file, e);
-        if ty == TypeId::ERROR {
-            self.reach_flow_depth_limit_again(file, e);
+        loop {
+            if e.is_none() || self.is_stack_low() {
+                return;
+            }
+            let ty = self.type_of_expr(file, e);
+            if ty == TypeId::ERROR {
+                cold_path();
+                self.reach_flow_depth_limit_again(file, e);
+            }
+            // `checkExpressionEx`
+            let ty = match hir[e].kind {
+                ExprKind::Spread(_) => {
+                    cold_path();
+                    self.type_of_spread_expression(file, e, ty)
+                }
+                _ => ty,
+            };
+            if self.is_const_enum_object(ty) {
+                cold_path();
+                self.check_const_enum_access(file, e, ty);
+            }
+            // FOR SPEED: half of all expressions are one of these.
+            match hir.checked_kind(e) {
+                ExprKind::Ident(_)
+                | ExprKind::This
+                | ExprKind::Null
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Number(_)
+                | ExprKind::String(_) => return,
+                ExprKind::Dot { obj: x, .. } | ExprKind::Spread(x) | ExprKind::NonNull(x) => e = x,
+                _ => return self.check_subexpressions(file, e, ty),
+            }
         }
-        // `checkExpressionEx`
-        let ty = match hir[e].kind {
-            ExprKind::Spread(_) => self.type_of_spread_expression(file, e, ty),
-            _ => ty,
+    }
+
+    /// `checkExpression(e)` after `getReturnTypeFromBody` has checked `e` with `checkExpressionCached`. It doesn't look
+    /// at the stored type.
+    fn check_expression_after_cached(&mut self, file: FileId, e: ExprId) {
+        if self.is_checked_with_incomplete_walk(file, e) {
+            self.check_expression_again(file, e);
+        }
+        self.check_expression(file, e);
+    }
+
+    /// `checkExpressionCached` of `(e)` in `return (e)`. `getReturnTypeFromBody` has stored the type of `e`, not that of
+    /// the parenthesized expression, so `e` is checked again. FOR SPEED only where the second check can find something
+    /// else: after an incomplete walk, or if the type of `e` is stored and `this` has a contextual type in `e`, which is
+    /// in a function expression or in a member of an object literal. That type can be another one by now, like a
+    /// `ThisType` whose type arguments were being inferred when `e` was checked.
+    fn check_returned_expression_in_parentheses(&mut self, file: FileId, e: ExprId) {
+        let has_contextual_this = matches!(self.this_container(file, e), Some(Ok(function))
+            if matches!(self.bound(file).fns[function.idx()].owner, FnOwner::Expr(_)));
+        if has_contextual_this && self.cached_type_of_expr(file, e).is_some() {
+            self.check_expression_anew(file, e);
+        }
+        self.check_expression_after_cached(file, e);
+    }
+
+    /// `check_expression` for the callee or an argument of a call. `getResolvedSignature` returns
+    /// `links.resolvedSignature`, so a second check of a call checks neither of them again.
+    #[inline]
+    fn check_operand_of_call(&mut self, file: FileId, e: ExprId, is_resolved_before: bool) {
+        let outer = match is_resolved_before && !self.rechecked_exprs.contains_key(&(file, e)) {
+            true => Some(self.suspend_recheck()),
+            false => None,
         };
-        if self.is_const_enum_object(ty) {
-            self.check_const_enum_access(file, e, ty);
+        let has_any = &self.p.has_accesses_of_any_in_cycles;
+        let e = match has_any.load(std::sync::atomic::Ordering::Relaxed) {
+            true => self.check_access_of_any_in_cycle(file, e),
+            false => e,
+        };
+        self.check_expression(file, e);
+        if let Some(outer) = outer {
+            self.end_recheck(outer);
         }
-        match hir[e].kind {
+    }
+
+    /// `note_signatures_resolved` for the arguments of `call`, which the walk has just checked. If the signature that
+    /// `resolveCall` chose has type parameters, it infers from every argument, which resolves the signatures of the
+    /// argument's type (`instantiateTypeWithSingleGenericCallSignature`). Otherwise it only compares the argument with
+    /// the parameter's type.
+    fn note_signatures_resolved_by_arguments(&mut self, file: FileId, call: ExprId) {
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c)) = hir[call].kind
+        else {
+            return;
+        };
+        // The signature whose parameters the arguments are only compared with, once an argument asks for it.
+        let mut compared = None;
+        for (index, argument) in hir.ids(hir[c].args).enumerate() {
+            // The arguments after it have no known position.
+            if matches!(hir[argument].kind, ExprKind::Spread(_)) {
+                compared = Some(None);
+                continue;
+            }
+            // FOR SPEED: few arguments are functions of an instantiated type.
+            let Some(ty) = (self.cached_type_of_expr(file, argument))
+                .filter(|&ty| self.has_function_type_of_instantiation(ty))
+            else {
+                continue;
+            };
+            let signature =
+                *compared.get_or_insert_with(|| self.signature_without_inference(file, call));
+            let is_compared_by_signatures = signature.is_none_or(|signature| {
+                let parameters = self.sig_params(signature);
+                let parameter = self.param_type_at(&parameters, index);
+                self.compares_signatures_with(ty, parameter.unwrap_or(TypeId::ANY))
+            });
+            if is_compared_by_signatures {
+                self.note_signatures_resolved(file, ty);
+            }
+        }
+    }
+
+    /// The signature that `resolveCall` chose for `call`, if it's a call of a signature that is declared without type
+    /// parameters.
+    fn signature_without_inference(&self, file: FileId, call: ExprId) -> Option<SigId> {
+        if !matches!(self.hir(file)[call].kind, ExprKind::Call(_)) {
+            return None;
+        }
+        let signature = self.cached_resolved_signature(file, call)?.sig?;
+        let (of, function, _) = self.sig_decl(signature)?;
+        let type_parameters = self.trees_of_any_file(of).hir[function].type_params;
+        type_parameters.is_empty().then_some(signature)
+    }
+
+    /// Returns what is accessed if `e` is among `Program::accesses_of_any_in_cycles`, otherwise `e`. Checks the indexes in
+    /// between.
+    #[cold]
+    #[inline(never)]
+    fn check_access_of_any_in_cycle(&mut self, file: FileId, e: ExprId) -> ExprId {
+        let hir = self.hir(file);
+        let mut accessed = e;
+        if e.is_some()
+            && matches!(hir[e].kind, ExprKind::Dot { .. } | ExprKind::Index { .. })
+            && (self.p.accesses_of_any_in_cycles)
+                .get(&self.task, &(file, e))
+                .is_some()
+        {
+            loop {
+                accessed = match hir[accessed].kind {
+                    ExprKind::Dot { obj, .. } => obj,
+                    ExprKind::Index { obj, index, .. } => {
+                        self.check_expression(file, index);
+                        obj
+                    }
+                    _ => break,
+                };
+            }
+        }
+        accessed
+    }
+
+    /// The part of `check_expression` after `checkExpressionEx`. `ty` is the type of `e`.
+    #[inline(never)]
+    fn check_subexpressions(&mut self, file: FileId, e: ExprId, ty: TypeId) {
+        let hir = self.hir(file);
+        match hir.checked_kind(e) {
             ExprKind::Template { exprs, .. } | ExprKind::Array(exprs) => {
                 for x in hir.ids(exprs) {
                     self.check_expression(file, x);
@@ -1914,35 +2201,58 @@ impl<'s> Checker<'_, 's> {
             // `resolveCall`: the type arguments of `super<T>()` are those of the `extends` clause.
             ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) => {
                 let serialization_level = self.serialization_level;
-                if self.task.file == Some(file) && self.signatures_resolved_discarding.contains(&e)
+                if self.task.file == Some(file)
+                    && self.signatures_resolved_with_errors_discarded.contains(&e)
                 {
                     self.serialization_level = serialization_level.max(MAX_SERIALIZATION_LEVEL);
                 }
                 let callee = hir[c].callee;
-                self.check_expression(file, callee);
+                let is_resolved_before =
+                    self.is_rechecking() && self.cached_resolved_signature(file, e).is_some();
+                self.check_operand_of_call(file, callee, is_resolved_before);
+                let orders_clones = self.orders_clones_as_created();
+                // `resolveCall` resolves the signatures of the callee's type.
+                if orders_clones
+                    && callee.is_some()
+                    && let Some(callee_type) = self.cached_type_of_expr(file, callee)
+                {
+                    self.note_signatures_resolved(file, callee_type);
+                }
                 if callee.is_none() || !matches!(hir[callee].kind, ExprKind::Super) {
-                    self.check_type_nodes(file, hir[c].type_args);
+                    self.check_type_nodes(file, hir.list_at(hir[c].type_args));
+                }
+                // The first check of an expression that `checkExpressionCached` hides a loop from hasn't hidden it. Whether
+                // the call fails is needed below.
+                if self.is_checking_in_flow_loop && !self.is_in_flow_loop() {
+                    self.resolved_signature(file, e);
                 }
                 // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
                 if (self.p.call_diagnostics)
                     .get_ref(&self.task, &(file, e))
                     .is_some()
+                    || self.is_checking_in_flow_loop
+                        && (self.checked_in_flow_loop).contains_key(&Query::ExprInFlowLoop(file, e))
                 {
                     self.check_node_deferred(file, e);
-                } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e) {
+                } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e)
+                    || self.is_super_call_without_candidates(file, e, callee)
+                {
                     for x in hir.ids(hir[c].args) {
                         self.leave_unvisited(file, x);
                     }
                 } else {
                     for x in hir.ids(hir[c].args) {
-                        self.check_expression(file, x);
+                        self.check_operand_of_call(file, x, is_resolved_before);
+                    }
+                    if orders_clones {
+                        self.note_signatures_resolved_by_arguments(file, e);
                     }
                 }
                 self.serialization_level = serialization_level;
                 if matches!(hir[e].kind, ExprKind::TaggedTemplate(_)) {
                     check_tagged_template(self, file, c);
                 }
-                // Otherwise `check_calls`, after the walk.
+                // Otherwise `check_calls` does this after the walk.
                 if self.is_checking_in_flow_loop {
                     self.check_call_like(file, e);
                 }
@@ -1954,7 +2264,7 @@ impl<'s> Checker<'_, 's> {
                         self.check_spread(file, e, p);
                     }
                     if let PropKey::Computed(key) = hir[p].key {
-                        self.check_expression(file, key);
+                        self.check_computed_name(file, key);
                     }
                     if matches!(hir[p].kind, PropKind::Getter | PropKind::Setter) {
                         self.check_node_deferred(file, hir[p].value);
@@ -1966,7 +2276,7 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkFunctionExpressionOrObjectLiteralMethod`: `type_of_expr` has run
             // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod`, with the contextual
-            // signature there was at the first look.
+            // signature that existed the first time it was evaluated.
             ExprKind::Fn(func) => {
                 if hir[func].kind == FnKind::Expr {
                     self.check_collisions_for_declaration_name(file, e, hir[func].name);
@@ -1979,21 +2289,19 @@ impl<'s> Checker<'_, 's> {
                 {
                     self.check_grammar_for_generator(file, func);
                 }
-                self.check_signature_declaration(file, func);
+                // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` checks the signature the first time, and that
+                // check is in progress.
+                if !self.is_checking_in_flow_loop || !self.context_checking.contains(file, func) {
+                    self.check_signature_declaration(file, func);
+                }
                 self.check_node_deferred(file, e);
             }
             // `checkClassExpression`: `type_of_expr` has run `checkClassLikeDeclaration`.
             ExprKind::Class(_) => self.check_node_deferred(file, e),
-            // `checkYieldExpression`: outside a generator the yielded expression is not checked.
-            // `forEachYieldExpression` hands one in the computed name of a method or an accessor to
-            // the generator around that, and `checkAndAggregateYieldOperandTypes` checks it.
+            // `checkYieldExpression`
             ExprKind::Yield { value, .. } => {
                 self.check_grammar_yield_expression(file, e);
-                if self.containing_generator(file, e).is_some() {
-                    self.check_expression(file, value);
-                } else {
-                    self.leave_unvisited(file, value);
-                }
+                self.check_expression_after_cached(file, value);
                 if matches!(hir[e].kind, ExprKind::Yield { star: false, .. }) {
                     check_yield_result(self, file, e);
                 }
@@ -2004,15 +2312,12 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, x);
             }
             ExprKind::Super => self.mark_super_property_in_static_initializer(file, e),
-            ExprKind::Regex => self.check_grammar_regular_expression_literal(file, e),
+            ExprKind::Regex { .. } => self.check_grammar_regular_expression_literal(file, e),
             ExprKind::Unary { op: UnOp::Void, .. } => self.check_node_deferred(file, e),
-            ExprKind::Dot { obj: x, .. }
-            | ExprKind::Unary { operand: x, .. }
-            | ExprKind::Spread(x)
-            | ExprKind::NonNull(x) => self.check_expression(file, x),
+            ExprKind::Unary { operand: x, .. } => self.check_expression(file, x),
             // `checkAssertion`
             ExprKind::AsConst(x) => {
-                self.check_erasable_type_assertion(file, e, x);
+                self.check_type_assertion_syntax(file, e, x);
                 self.check_expression(file, x);
                 self.check_const_assertion(file, x);
             }
@@ -2025,7 +2330,7 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkAssertion`
             ExprKind::As { expr, ty } => {
-                self.check_erasable_type_assertion(file, e, expr);
+                self.check_type_assertion_syntax(file, e, expr);
                 self.check_expression(file, expr);
                 self.check_type_node(file, ty);
                 self.check_node_deferred(file, e);
@@ -2035,10 +2340,11 @@ impl<'s> Checker<'_, 's> {
                 self.check_type_node(file, ty);
                 self.check_expression(file, expr);
                 let source = self.type_of_expr(file, expr);
-                check_satisfies(self, file, e, expr, source, ty);
+                check_satisfies(self, file, e, expr, source, ty, None);
             }
             // `checkExpressionWithTypeArguments`
             ExprKind::Instantiation { expr, type_args } => {
+                let type_args = hir.list_at(type_args);
                 self.check_type_nodes(file, type_args);
                 self.check_expression(file, expr);
             }
@@ -2061,10 +2367,11 @@ impl<'s> Checker<'_, 's> {
                     self.current_source_element = saved;
                 }
             }
-            // `checkBinaryLikeExpression`. It iterates over the left spine, as TypeScript's trampoline does, so that a long chain
-            // (`a + b + c + ..`) does not recurse. The order of the checks is that of the recursion.
+            // `checkBinaryLikeExpression`. It iterates over the left spine, like TypeScript's
+            // trampoline, so that a long chain (`a + b + c + ..`) doesn't recurse. The checks run
+            // in the same order as with recursion.
             ExprKind::Binary { .. } => {
-                // Down: the start of this function for each operator on the spine.
+                // On the way down, run the start of this function for each operator on the spine.
                 let mut spine: SmallVec<[ExprId; 8]> = SmallVec::new();
                 spine.push(e);
                 while let ExprKind::Binary { left, .. } = hir[spine[spine.len() - 1]].kind
@@ -2077,7 +2384,8 @@ impl<'s> Checker<'_, 's> {
                     }
                     spine.push(left);
                 }
-                // Up: the leftmost operand, then the right operand and the checks of each operator.
+                // On the way up, check the leftmost operand, then each operator's right operand and
+                // its own checks.
                 let mut is_innermost = true;
                 while let Some(e) = spine.pop() {
                     let ExprKind::Binary { op, left, right } = hir[e].kind else {
@@ -2089,8 +2397,7 @@ impl<'s> Checker<'_, 's> {
                     self.check_expression(file, right);
                     match op {
                         BinOp::And | BinOp::Or | BinOp::Nullish => {
-                            let is_and = op == BinOp::And;
-                            self.check_testing_known_truthy_left_operand(file, e, is_and, left)
+                            self.check_testing_known_truthy_left_operand(file, e, op, left)
                         }
                         BinOp::Comma => self.check_comma_operator(file, e, left, right),
                         BinOp::Instanceof => {
@@ -2104,8 +2411,8 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, obj);
                 self.check_expression(file, index);
             }
-            // `checkBinaryLikeExpression`: `checkAssignmentOperator`. `type_of_expr` has that of a
-            // compound assignment.
+            // `checkBinaryLikeExpression`: `checkAssignmentOperator`. `type_of_expr` handles it for
+            // a compound assignment.
             ExprKind::Assign { target, value, .. } => {
                 self.check_expression(file, target);
                 self.check_expression(file, value);
@@ -2114,7 +2421,8 @@ impl<'s> Checker<'_, 's> {
                 self.check_plain_assignment_operator(file, e, None);
                 self.current_source_element = saved;
             }
-            ExprKind::Cond { test, yes, no } => {
+            ExprKind::Cond { test, branches } => {
+                let Branches { yes, no } = hir.branches(branches);
                 self.check_expression(file, test);
                 let body = Parent::Expr(yes);
                 self.check_testing_known_truthy_callable_or_awaitable_or_enum_member_type(
@@ -2134,19 +2442,19 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `getTypeAtFlowNode`, `c.flowAnalysisDisabled = true`, for a reference `e` whose stored type
-    /// is `errorType`. No type of a reference is stored there: one that a query has checked before,
-    /// and whose walk reached the depth limit, reaches it again.
+    /// is `errorType`. TypeScript doesn't store a reference's type, so a reference that a query
+    /// checked earlier, and whose walk reached the depth limit, reaches the limit again.
     #[cold]
     fn reach_flow_depth_limit_again(&mut self, file: FileId, e: ExprId) {
-        if self.bound(file).flow_places > super::flow::MAX_FLOW_DEPTH
+        if self.bound(file).can_reach_flow_depth_limit()
             && (self.p.flows_too_deep.get(&self.task, &(file, e))).is_some()
         {
             self.disable_flow_analysis(file);
         }
     }
 
-    /// Whether `e` is the name of `{ e = 1 }` outside a destructuring pattern, where
-    /// `checkShorthandPropertyAssignment` checks the `ObjectAssignmentInitializer` in its place:
+    /// True if `e` is the name of `{ e = 1 }` outside a destructuring pattern. There
+    /// `checkShorthandPropertyAssignment` checks the `ObjectAssignmentInitializer` instead, so
     /// nothing resolves the name.
     pub(super) fn is_name_with_object_assignment_initializer(
         &self,
@@ -2154,18 +2462,18 @@ impl<'s> Checker<'_, 's> {
         e: ExprId,
     ) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let Some(&Parent::Expr(assignment)) = bound.expr_parent.get(e.idx()) else {
+        let Parent::Expr(assignment) = bound.parent_of_expr(e) else {
             return false;
         };
         matches!(hir[assignment].kind, ExprKind::Assign { op: None, target, .. } if target == e)
-            && matches!(bound.expr_parent[assignment.idx()], Parent::Prop(p)
+            && matches!(bound.parent_of_expr(assignment), Parent::Prop(p)
                 if hir[p].kind == PropKind::Shorthand
                     && bound.get_assignment_target(hir, bound.prop_owner[p.idx()]).is_none())
     }
 
-    /// `checkDestructuringAssignment`, restricted to what it visits: a literal is destructured, and
+    /// `checkDestructuringAssignment`, restricted to what it visits. A literal is destructured, and
     /// anything else, including a parenthesized literal, is an expression
-    /// (`checkReferenceAssignment`). A target with a default is an assignment of its own.
+    /// (`checkReferenceAssignment`). A target with a default is its own assignment.
     fn check_destructuring_assignment_target(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
         if e.is_none() {
@@ -2174,15 +2482,15 @@ impl<'s> Checker<'_, 's> {
         match hir[e].kind {
             ExprKind::Object(properties) if !is_parenthesized(hir, e) => {
                 for (i, p) in properties.iter().enumerate() {
-                    // A rest element that is not last is rejected and not visited. Neither is a
-                    // member that is not a property assignment, nor its name.
+                    // A rest element that isn't last is rejected and not visited. Neither is a
+                    // member that isn't a property assignment, nor its name.
                     let continues = match hir[p].kind {
                         PropKind::Init | PropKind::Shorthand => true,
                         PropKind::Spread => i + 1 == properties.len(),
                         _ => false,
                     };
                     match hir[p].key {
-                        PropKey::Computed(key) if continues => self.check_expression(file, key),
+                        PropKey::Computed(key) if continues => self.check_computed_name(file, key),
                         PropKey::Computed(key) => self.leave_unvisited(file, key),
                         _ => {}
                     }
@@ -2227,7 +2535,8 @@ impl<'s> Checker<'_, 's> {
             let value = hir[p].value;
             if is_never_checked {
                 if value.is_some() {
-                    self.never_check(self.start_of(file, value), self.end_of_expr(file, value));
+                    let start = self.start_of(file, value);
+                    self.never_check(file, start, self.end_of_expr(file, value));
                 }
                 continue;
             }
@@ -2243,10 +2552,10 @@ impl<'s> Checker<'_, 's> {
     }
 }
 
-/// FOR SPEED: whether `checkSourceElement(node)` leaves nothing for `getTypeFromTypeNode(node)` to
-/// resolve, so that `getTypeOfSymbol` of the property that `node` annotates cannot close a cycle.
+/// FOR SPEED: true if `checkSourceElement(node)` leaves nothing for `getTypeFromTypeNode(node)` to
+/// resolve, so `getTypeOfSymbol` of the property that `node` annotates can't close a cycle.
 /// `checkTypeOperator`, `checkConditionalType`, `checkArrayType` and `checkJSDocType` visit the
-/// children and do not ask for the type of `node`.
+/// children and don't request the type of `node`.
 fn is_resolved_by_check_source_element(hir: &File, mut node: TypeNodeId) -> bool {
     // The parser builds `T[][][]..` in a loop, so nothing bounds its depth.
     while node.is_some()

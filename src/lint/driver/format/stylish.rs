@@ -1,12 +1,11 @@
-//! ESLint's `stylish` formatter, byte for byte, and what oxlint calls `stylish`.
+//! ESLint's `stylish` formatter, byte for byte, and oxlint's `stylish`.
 
-use super::info::Source;
+use super::info::{Level, Source};
 use super::oxlint::is_error;
 use super::{Meta, link, linked};
 use crate::results::{Counts, FileResult};
 use crate::{fs, paths};
 use bun_core::strings;
-use bun_lint::context::Severity;
 use bun_lint::linter::LintMessage;
 use bun_lint::regex::Regex;
 use std::io::Write;
@@ -53,7 +52,7 @@ fn styled(out: &mut Vec<u8>, color: bool, style: &Style, text: &[u8]) {
     }
 }
 
-/// What `util.stripVTControlCharacters` removes.
+/// Matches what `util.stripVTControlCharacters` removes.
 static CONTROL_SEQUENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::literal(concat!(
         r"/[\u001B\u009B][[\]()#;?]*",
@@ -115,7 +114,7 @@ fn write_line_with_position(out: &mut Vec<u8>, color: bool, line: &[u8]) {
 struct Row {
     line: Vec<u8>,
     column: Vec<u8>,
-    is_error: bool,
+    level: Level,
     message: Vec<u8>,
     message_len: usize,
     rule: Vec<u8>,
@@ -123,9 +122,10 @@ struct Row {
     link: Option<Vec<u8>>,
 }
 
+/// Formats a line or column of a [`LintMessage`](bun_lint::linter::LintMessage).
 fn number(n: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(4);
-    let _ = write!(out, "{n}");
+    let _ = write!(out, "{}", n as i32);
     out
 }
 
@@ -137,18 +137,23 @@ pub(super) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+#[inline(never)]
 pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let color = meta.color;
+    let with_messages = || results.iter().filter(|it| !it.messages.is_empty());
     let mut counts = Counts::default();
+    with_messages().for_each(|it| counts.add(it.counts));
+    let total = counts.errors + counts.warnings;
+    if total == 0 {
+        return;
+    }
     let mut has_errors = false;
     let mut padded = 0usize;
-    let start = out.len();
     if color {
         out.extend_from_slice(RESET.open);
     }
     out.push(b'\n');
-    for result in results.iter().filter(|it| !it.messages.is_empty()) {
-        counts.add(result.counts);
+    for result in with_messages() {
         styled(out, color, &UNDERLINE, &result.path);
         out.push(b'\n');
         let rows: Vec<Row> = (result.messages.iter())
@@ -164,7 +169,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
                 Row {
                     line: number(message.line),
                     column: number(message.column),
-                    is_error: message.is_fatal || message.severity == Severity::Error,
+                    level: Level::of(message),
                     message: text.to_vec(),
                     message_len: visible_len(text),
                     link: link(&rule, message, meta),
@@ -173,19 +178,21 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             })
             .collect();
         let widest = |len: &dyn Fn(&Row) -> usize| rows.iter().map(len).max().unwrap_or(0);
-        let kind_len = |row: &Row| if row.is_error { 5 } else { 7 };
+        let kind_len = |row: &Row| if row.level == Level::Error { 5 } else { 7 };
         let (lines, columns) = (
             widest(&|row| row.line.len()),
             widest(&|row| row.column.len()),
         );
         let (kinds, messages) = (widest(&kind_len), widest(&|row| row.message_len));
         let rules = widest(&|row| visible_len(&row.rule));
-        // Every row is as wide as the widest. Where that is more than ESLint can print ("Invalid string length"), none is.
+        // Every row is padded to the widest one. If that would exceed what ESLint can print ("Invalid string length"),
+        // no row is padded.
         padded = padded.saturating_add(rows.len().saturating_mul(messages));
         let is_padded = padded as u64 <= bun_lint::fix::MAX_STRING_LENGTH;
         let mut text = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            has_errors |= row.is_error;
+            meta.make_room(out);
+            has_errors |= row.level == Level::Error;
             text.clear();
             text.extend_from_slice(b"  ");
             pad(&mut text, lines - row.line.len());
@@ -193,9 +200,9 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             text.extend_from_slice(b"  ");
             text.extend_from_slice(&row.column);
             pad(&mut text, columns - row.column.len() + 2);
-            match row.is_error {
-                true => styled(&mut text, color, &RED, b"error"),
-                false => styled(&mut text, color, &YELLOW, b"warning"),
+            match row.level {
+                Level::Error => styled(&mut text, color, &RED, b"error"),
+                Level::Warning => styled(&mut text, color, &YELLOW, b"warning"),
             }
             pad(&mut text, kinds - kind_len(row) + 2);
             text.extend_from_slice(&row.message);
@@ -226,11 +233,6 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             }
         }
         out.extend_from_slice(b"\n\n");
-    }
-    let total = counts.errors + counts.warnings;
-    if total == 0 {
-        out.truncate(start);
-        return;
     }
     let summary = if has_errors { &RED } else { &YELLOW };
     let mut line = |text: &[u8]| {
@@ -267,7 +269,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     }
 }
 
-/// As oxlint styles a text: whatever it starts with, it ends with a reset.
+/// Styles text like oxlint: whatever the style opens with, it closes with a reset.
 fn styled_until_reset(out: &mut Vec<u8>, color: bool, style: &Style, text: &[u8]) {
     let style = Style {
         open: style.open,
@@ -276,8 +278,8 @@ fn styled_until_reset(out: &mut Vec<u8>, color: bool, style: &Style, text: &[u8]
     styled(out, color, &style, text);
 }
 
-/// A row of oxlint's.
-struct Placed<'r> {
+/// One row of oxlint's output.
+struct OxlintRow<'r> {
     line: usize,
     /// `line:column`
     position: Vec<u8>,
@@ -285,12 +287,13 @@ struct Placed<'r> {
     code: Vec<u8>,
 }
 
-/// `filename`: what oxlint calls the file. Empty for the problems without a place, which it puts under the working directory.
+/// `filename` is oxlint's name for the file. It's empty for problems without a location, which oxlint lists under the
+/// working directory.
 fn write_file_as_oxlint(
     out: &mut Vec<u8>,
     (color, meta): (bool, &Meta),
     filename: &[u8],
-    rows: &mut [Placed],
+    rows: &mut [OxlintRow],
 ) {
     let cwd = meta.cwd;
     if rows.is_empty() {
@@ -304,6 +307,7 @@ fn write_file_as_oxlint(
     out.push(b'\n');
     let width = rows.iter().map(|it| it.position.len()).max().unwrap_or(0);
     for row in rows {
+        meta.make_room(out);
         row.position.resize(width, b' ');
         out.extend_from_slice(b"  ");
         styled_until_reset(out, color, &DIM, &row.position);
@@ -320,13 +324,13 @@ fn write_file_as_oxlint(
     }
 }
 
-/// With the end of the last line.
+/// Includes the final newline.
 pub(super) fn write_as_oxlint(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
-    // oxlint asks for nothing else: not whether it writes to a terminal, not for `FORCE_COLOR`.
+    // oxlint checks nothing else: not whether it writes to a terminal, and not `FORCE_COLOR`.
     let has_no_color = bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"NO_COLOR")).is_some();
     let color = meta.color_option.unwrap_or(!has_no_color);
     let (mut total, mut errors) = (0, 0);
-    let mut without_place = Vec::new();
+    let mut without_location = Vec::new();
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
         let source = Source::new(result, meta);
         let mut rows = Vec::new();
@@ -335,11 +339,11 @@ pub(super) fn write_as_oxlint(out: &mut Vec<u8>, results: &[FileResult], meta: &
             errors += usize::from(is_error(message));
             let info = source.info(message);
             let group = if info.filename.is_empty() {
-                &mut without_place
+                &mut without_location
             } else {
                 &mut rows
             };
-            group.push(Placed {
+            group.push(OxlintRow {
                 line: info.start.line,
                 position: format!("{}:{}", info.start.line, info.start.column).into_bytes(),
                 message,
@@ -348,7 +352,7 @@ pub(super) fn write_as_oxlint(out: &mut Vec<u8>, results: &[FileResult], meta: &
         }
         write_file_as_oxlint(out, (color, meta), &source.name, &mut rows);
     }
-    write_file_as_oxlint(out, (color, meta), b"", &mut without_place);
+    write_file_as_oxlint(out, (color, meta), b"", &mut without_location);
     if total == 0 {
         return;
     }

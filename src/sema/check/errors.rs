@@ -1,47 +1,83 @@
-//! The diagnostics of a file. The resolver answers queries and never reports. This pass visits
-//! every node of the file once, queries the resolver, and reports the inconsistencies.
+//! A file's diagnostics. The resolver answers queries and never reports. This pass visits every node of the file once,
+//! queries the resolver, and reports the inconsistencies.
 //!
-//! The codes are the TypeScript compiler's. An error that depends on something the resolver could
-//! not resolve is not reported: a false negative is preferred to a false positive.
+//! The codes are the TypeScript compiler's. An error that depends on something the resolver couldn't resolve isn't
+//! reported. A false negative is better than a false positive.
 
-use super::enclosing_declaration::Enclosing;
+use super::aot::{DiagnosticClass, DiagnosticSubject};
+use super::enclosing_declaration::{Enclosing, EnclosingModuleSpecifier};
 use super::errors_aliases::Directives;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::errors_operators::has_empty_object_intersection;
 use super::explain::{Explained, NOWHERE};
 use super::sink::{MAX_SERIALIZATION_LEVEL, NO_DIRECTIVE, held};
 use super::*;
-use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind};
+use crate::bind::{
+    ClassOwner, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
+    ScopeKind,
+};
+use crate::content_mapper::Fidelity;
 use crate::program::SymbolTable;
-use crate::util::SharedSort;
+use crate::util::{PositionSet, SharedSort};
+use bun_core::current_work;
 use bun_core::strings;
 
-/// The diagnostics `check_file` passes to `Program::finish_file`, finalized. Diagnostics reported
-/// inside a query are in the buffer of their file.
+/// The finalized diagnostics that `check_file` passes to `Program::finish_file`. Diagnostics reported inside a query
+/// are in their file's buffer instead.
 pub struct Checked {
     /// `GetSyntacticDiagnostics`
     syntactic: Vec<Reported>,
-    /// The part of `getBindAndCheckDiagnostics` that was reported with no query in flight, and
-    /// `JSDocDiagnostics`. `None`: the file is not checked.
+    /// The part of `getBindAndCheckDiagnostics` that was reported with no query in flight, plus `JSDocDiagnostics`.
+    /// `None` if the file isn't checked.
     semantic: Option<Vec<Reported>>,
     /// `GetDeclarationDiagnostics`
     declaration: Vec<Reported>,
-    /// `GetIncludeProcessorDiagnostics`, without those that a directive suppresses.
+    /// `GetIncludeProcessorDiagnostics`, minus those that a directive suppresses.
     include: Vec<Reported>,
     /// `Checker::expected_errors`
     expected_errors: Vec<Reported>,
     never_checked: Vec<(u32, u32)>,
-    /// The private members that `checkUnusedClassMembers` has reported, and where. See
+    /// The private members that `checkUnusedClassMembers` reported, and where. See
     /// `Program::properties_referenced_before`.
     unused_private_members: Vec<(Sym, u32)>,
-    /// `Options::writes_declaration_files`: the emitted text of the file's declaration file, if it
-    /// has one.
+    /// The imports that `reportUnusedImports` reported, by position. See `Program::imports_referenced_before`.
+    unused_imports: Vec<UnusedImport>,
+    /// `Options::writes_declaration_files`: the emitted text of the file's declaration file, if it has one.
     pub declaration_file: Option<Vec<u8>>,
 }
 
+pub(super) struct UnusedImport {
+    pub(super) symbol: Sym,
+    /// Of its own error.
+    pub(super) start: u32,
+    /// Of the import declaration, if every import of it is unused.
+    pub(super) declaration: Option<u32>,
+}
+
 impl Checked {
-    /// Moves the declaration diagnostics (`GetDeclarationDiagnostics`) into a `Checked` of their own, so that `finish_file` converts them
-    /// separately. `None` if there are none.
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.syntactic.is_empty()
+    }
+
+    /// True if `finish_file` only returns what is in the file's buffer (`Program::has_buffered_diagnostics`).
+    pub fn has_no_diagnostics(&self) -> bool {
+        let Checked {
+            syntactic,
+            semantic,
+            declaration,
+            include,
+            expected_errors,
+            never_checked: _,
+            unused_private_members: _,
+            unused_imports: _,
+            declaration_file: _,
+        } = self;
+        let lists = [syntactic, declaration, include, expected_errors];
+        lists.into_iter().chain(semantic).all(Vec::is_empty)
+    }
+
+    /// Moves the declaration diagnostics (`GetDeclarationDiagnostics`) into their own `Checked`, so that `finish_file`
+    /// converts them separately. Returns `None` if there are none.
     pub fn take_declaration_diagnostics(&mut self) -> Option<Checked> {
         (!self.declaration.is_empty()).then(|| Checked {
             syntactic: Vec::new(),
@@ -51,37 +87,135 @@ impl Checked {
             expected_errors: Vec::new(),
             never_checked: Vec::new(),
             unused_private_members: Vec::new(),
+            unused_imports: Vec::new(),
             declaration_file: None,
         })
     }
 }
 
+/// `ReportsUnnecessary`
+fn reports_unnecessary(code: u32) -> bool {
+    matches!(
+        code,
+        2695 | 6133 | 6138 | 6192 | 6196 | 6198 | 6199 | 7027 | 7028
+    )
+}
+
 impl Program<'_> {
-    /// The errors of `file`, after the last barrier. It runs no query and reads no HIR.
+    /// The files that `Requested::All` left without `GetDeclarationDiagnostics`, in program order.
+    pub fn take_declarations_left(&self) -> Vec<FileId> {
+        let mut left = std::mem::take(&mut *self.declarations_left.lock());
+        left.shared_sort_unstable_by_key(|&file| self.files.index_in_program(file));
+        left
+    }
+
+    /// See `Checker::note_search_of_program`.
+    pub fn has_searched_program(&self, file: FileId) -> bool {
+        self.files_that_search_program.lock().contains(&file)
+    }
+
+    /// See `Checker::note_effect_on_errors_of`. In no order.
+    pub fn take_files_that_share_errors(&self) -> Vec<FileId> {
+        self.files_that_share_errors.lock().drain().collect()
+    }
+
+    /// See `Checker::note_reported_once`. In no order.
+    pub fn take_files_reporting_once(&self) -> Vec<FileId> {
+        self.files_reporting_once.lock().drain().collect()
+    }
+
+    /// For each of `variances_of_cycles`: its file, and hashes of its name and of its variances. In no order.
+    pub fn take_variances_of_cycles(&self) -> Vec<(FileId, [u64; 2])> {
+        let all = std::mem::take(&mut *self.variances_of_cycles.lock());
+        let serial = self.serial_variances.lock();
+        let hashes = |(sym, name): (Sym, u64)| {
+            Some((sym.file, [name, crate::util::fx_hash(serial.get(&sym)?)]))
+        };
+        all.into_iter().filter_map(hashes).collect()
+    }
+
+    /// Those of the tasks that have committed. Sorted, and distinct.
+    pub fn take_encounters(&self) -> Vec<Encounter> {
+        let mut all = std::mem::take(&mut *self.encounters.lock());
+        all.shared_sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Call when a task commits. The first file in program order that got to a name decides.
+    pub(super) fn note_errors_met_in_later_files(
+        &self,
+        names: &mut FxHashMap<(FileId, u32), (u32, bool)>,
+    ) {
+        let mut met = self.errors_met_by_earlier_files.lock();
+        for (name, by) in names.drain() {
+            let first = met.entry(name).or_insert(by);
+            if by.0 < first.0 {
+                *first = by;
+            }
+        }
+    }
+
+    /// Adds the unions with a member that can't be awaited that a task has awaited, when it commits.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_unions_awaited(&self, unions: &mut FxHashMap<TypeId, u32>) {
+        let mut awaited = self.unions_awaited.lock();
+        for (union, rank) in unions.drain() {
+            let first = awaited.entry(union).or_insert(rank);
+            *first = rank.min(*first);
+        }
+    }
+
+    /// Call before the first task. `orders`: every file is checked in full. Then its messages order the clones of a type
+    /// parameter as tsgo does, see `Checker::members_as_met`.
+    pub fn order_clones_as_created(&self, orders: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.orders_clones_as_created.store(orders, ordering);
+    }
+
+    /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
+    /// leaves one error per declaration of which every import is unused.
+    fn retract_unused_imports(&self, mut unused: Vec<UnusedImport>, out: &mut Vec<Reported>) {
+        let referenced = self.imports_referenced_before.lock();
+        let is_referenced = |it: &UnusedImport| referenced.contains(&it.symbol);
+        let used = unused.iter().filter(|it| is_referenced(it));
+        let mut used: Vec<u32> = used.filter_map(|it| it.declaration).collect();
+        used.shared_sort_unstable();
+        unused.shared_sort_unstable_by_key(|it| it.start);
+        out.retain(|d| match d.code {
+            6192 => used.binary_search(&d.start).is_err(),
+            6133 | 6196 => match unused.binary_search_by_key(&d.start, |it| it.start) {
+                Ok(at) => {
+                    let it = &unused[at];
+                    let is_alone = |declaration| used.binary_search(&declaration).is_ok();
+                    !is_referenced(it) && it.declaration.is_none_or(is_alone)
+                }
+                Err(_) => true,
+            },
+            _ => true,
+        });
+    }
+
+    /// Returns the errors of `file`. Call it after the last task has ended. It doesn't run queries or read the HIR.
     pub fn finish_file(&self, file: FileId, checked: Checked) -> Vec<Explained> {
         let mut out = Vec::new();
         if let Some(semantic) = checked.semantic {
             out = semantic;
-            // Diagnostics for nodes `checkSourceFile` never reaches are not reported, whichever
-            // task evaluated them.
+            // Diagnostics for nodes `checkSourceFile` never reaches aren't reported, whichever task evaluated them.
             let is_checked = |d: &Reported| {
                 let mut never_checked = checked.never_checked.iter();
-                d.by_emit
-                    || d.by_another_node
-                    || !never_checked.any(|&(from, to)| (from..to).contains(&d.start))
+                d.by_another_node || !never_checked.any(|&(from, to)| (from..to).contains(&d.start))
             };
             out.extend(self.take_buffer(file).into_iter().filter(is_checked));
-            // `requestedExternalEmitHelpers`: first come, whichever file was being checked.
-            if self.files.options.import_helpers {
-                let earlier = self.emit_helper_errors_of_earlier_files.lock();
+            // The check of a file in between may have reported it before the first one committed.
+            let met = self.errors_met_by_earlier_files.lock();
+            if !met.is_empty() {
                 out.retain(|d| {
-                    let same = earlier
-                        .iter()
-                        .filter(|it| (it.file, it.code) == (file, d.code) && it.args == d.args);
-                    let first = same.min_by_key(|it| it.rank);
-                    first.is_none_or(|first| first.start == d.start)
+                    !d.is_dropped_by_first || !met.get(&(file, d.start)).is_some_and(|it| it.1)
                 });
             }
+            drop(met);
             if !checked.unused_private_members.is_empty() {
                 let referenced = self.properties_referenced_before.lock();
                 let mut unused = checked.unused_private_members;
@@ -91,23 +225,60 @@ impl Program<'_> {
                 };
                 out.retain(|d| !is_referenced(d));
             }
+            if !checked.unused_imports.is_empty() {
+                self.retract_unused_imports(checked.unused_imports, &mut out);
+            }
             // `getDiagnosticsWithPrecedingDirectives`
             let used = out.iter().map(|d| d.directive);
             let mut used: Vec<u32> = used.filter(|&start| start != NO_DIRECTIVE).collect();
             used.shared_sort_unstable();
             // `FilterNoEmitSemanticDiagnostics` comes after the directives.
-            let no_emit = self.files.options.no_emit;
-            out.retain(|d| d.directive == NO_DIRECTIVE && !(no_emit && d.skipped_on_no_emit));
+            let no_emit = self.files.options.no_emit || self.files.options.is_only_checked;
+            let keeps_early_errors = self.is_in_compile_build(file);
+            out.retain(|d| {
+                (d.directive == NO_DIRECTIVE
+                    || keeps_early_errors && d.class == DiagnosticClass::EarlyError)
+                    && !(no_emit && d.skipped_on_no_emit)
+            });
             let expected = checked.expected_errors.into_iter();
             out.extend(expected.filter(|unused| used.binary_search(&unused.start).is_err()));
+            if let Some(mapped) = self.files.module(file).content_mapped {
+                // `applyContentMapperDiagnosticDirectives`
+                let mut is_used = vec![false; mapped.directives.len()];
+                out.retain(|d| {
+                    let mut directives = mapped.directives.iter();
+                    let suppressing = directives
+                        .position(|it| (it.virtual_start..it.virtual_end).contains(&d.start));
+                    if let Some(at) = suppressing {
+                        is_used[at] = true;
+                    }
+                    suppressing.is_none()
+                });
+                let unused = mapped.directives.iter().zip(is_used);
+                let unused = unused
+                    .filter(|it| !it.1)
+                    .filter_map(|it| it.0.if_unused.as_ref());
+                out.extend(unused.map(|d| Reported {
+                    end: d.end,
+                    ..Reported::external(file, d)
+                }));
+                // `filterAndSortDiagnostics`: generated code that nobody wrote isn't reported as unused.
+                if let Some(span_map) = mapped.transform.span_map() {
+                    out.retain(|d| {
+                        d.is_external
+                            || !reports_unnecessary(d.code)
+                            || span_map.virtual_to_original_span(d.start, d.end).fidelity
+                                != Fidelity::None
+                    });
+                }
+            }
             out.extend(checked.include);
         }
-        // `GetSyntacticDiagnostics`, `GetDeclarationDiagnostics`: no comment directive suppresses
-        // these.
+        // No comment directive suppresses `GetSyntacticDiagnostics` or `GetDeclarationDiagnostics`.
         out.extend(checked.declaration);
         out.extend(checked.syntactic);
-        // A diagnostic without an end and arguments duplicates a complete one with the same start and code. It is dropped unless it
-        // has related info, which `compactAndMergeRelatedInfos` merges into the complete one.
+        // A diagnostic without an end and arguments duplicates a complete one with the same start and code. It's
+        // dropped unless it has related info, which `compactAndMergeRelatedInfos` merges into the complete one.
         let complete: Vec<(u32, u32)> = out
             .iter()
             .filter(|d| !d.was_bare)
@@ -122,7 +293,25 @@ impl Program<'_> {
     }
 }
 
-/// What `getControlFlowContainer` finds.
+/// An expression or a statement that a walk outwards has passed. Loops nested in one another are as deep as a sum is long.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Passed {
+    Expr(ExprId),
+    Stmt(StmtId),
+}
+
+impl Passed {
+    #[inline]
+    pub(super) fn of(parent: Parent) -> Option<Passed> {
+        match parent {
+            Parent::Expr(at) => Some(Passed::Expr(at)),
+            Parent::Stmt(at) => Some(Passed::Stmt(at)),
+            _ => None,
+        }
+    }
+}
+
+/// The result of `getControlFlowContainer`.
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Container {
     File,
@@ -132,8 +321,8 @@ pub(super) enum Container {
     Module(ModuleId),
     /// `IsPropertyDeclaration`
     Member(MemberId),
-    /// In a type literal, whose parent is not stored. It compares equal to nothing: no variable is
-    /// declared there.
+    /// In a type literal, whose parent isn't stored. It compares unequal to everything, itself included, because no
+    /// variable is declared there.
     Other,
 }
 
@@ -149,125 +338,283 @@ impl PartialEq for Container {
     }
 }
 
+/// See `Checker::module_member_of_alias_declaration`.
+#[derive(Copy, Clone)]
+pub(super) struct ModuleMember {
+    module: Sym,
+    name: Atom,
+    /// Where the name starts in the file of the declaration: `node.PropertyNameOrName()`.
+    start: u32,
+    /// The importing file, and the syntax its specifier is emitted as (`getEmitSyntaxForModuleSpecifierExpression`).
+    usage: (FileId, ResolutionMode),
+    /// The importing file and `GetModeForUsageLocation` of its specifier, for `error_no_module_member_symbol`.
+    node: (FileId, Option<ResolutionMode>),
+}
+
+/// See `Checker::forget_nodes_of_leaf`.
+#[derive(Default)]
+pub(super) struct CheckedLeaves {
+    /// Checked leaf files whose nodes are still in the memos, indexed by `FileId`.
+    files: PositionSet,
+    has_files: bool,
+    /// Number of entries left in the memos after the last sweep.
+    entries_after_sweep: usize,
+}
+
 impl Checker<'_, '_> {
-    /// Drops the memos of this checker that are keyed by a node of `file`, which `is_leaf` and has
-    /// been checked: no other file refers to it, so nothing evaluates one of its nodes again. A
-    /// task of the last step checks dozens of such files. The capacity stays for the next one.
+    /// Drops this checker's memos that are keyed by a node of `file`, a leaf (`is_leaf`) that has been checked. No
+    /// other file refers to it, so none of its nodes is evaluated again. A task checks dozens of such files. The
+    /// capacity is kept for the next one.
+    ///
+    /// A sweep takes time proportional to the memo's size, however few entries it drops, and the number of entries kept
+    /// for other files only grows. So one sweep drops the nodes of several files, once the memos have doubled in size.
+    /// Until then nothing reads the stale entries, and they use no more memory than the entries that are kept.
     fn forget_nodes_of_leaf(&mut self, file: FileId) {
-        self.literals_checked_under.retain(|key, _| key.0 != file);
-        self.discriminated.retain(|key, _| key.0 != file);
-        self.non_existent_properties.retain(|key, _| key.0 != file);
-        self.rechecked_exprs.retain(|key, _| key.0 != file);
-        self.rechecked_members.retain(|key, _| key.0 != file);
-        self.late_bound_members.retain(|key, _| key.0.file != file);
-        self.early_bound_for_good.retain(|key| key.0.file != file);
-        self.resolved_signatures.retain(|key| key.0 != file);
-        self.context_checked_here.retain(|key| key.0 != file);
-        self.prepared.retain(|key| key.0 != file);
+        if !self.checked_leaves.has_files {
+            let files = self.files().modules.len();
+            self.checked_leaves.files.reset(files);
+            self.checked_leaves.has_files = true;
+        }
+        self.checked_leaves.files.insert(file.idx());
+        if self.entries_by_node() < 2 * self.checked_leaves.entries_after_sweep + 1024 {
+            return;
+        }
+        let leaves = std::mem::take(&mut self.checked_leaves.files);
+        let is_kept = |file: FileId| !leaves.contains(file.idx());
+        self.discriminated.retain(|key, _| is_kept(key.0));
+        self.conditional_roots.retain(|key, _| is_kept(key.0));
+        self.rechecked_exprs.retain(|key, _| is_kept(key.0));
+        self.rechecked_members.retain(|key, _| is_kept(key.0));
+        self.late_bound_members.retain(|key, _| is_kept(key.0.file));
+        self.thisless_members.retain(|key, _| is_kept(key.file));
+        self.flow_type_skips.retain(|key, _| is_kept(key.0));
+        self.permanently_early_bound
+            .retain(|key| is_kept(key.0.file));
+        self.context_checked_here.retain(|key| is_kept(key.0));
+        self.prepared.retain(|key| is_kept(key.0));
         self.circular_before_parameter_symbol
-            .retain(|key| key.0 != file);
+            .retain(|key| is_kept(key.0));
+        self.checked_leaves = CheckedLeaves {
+            files: leaves,
+            has_files: false,
+            entries_after_sweep: self.entries_by_node(),
+        };
     }
 
-    /// Runs every check that queries `file`. Diagnostics it causes in other files, or other files
-    /// cause in this one, are in the sink.
-    pub fn check_file(&mut self, file: FileId) -> Checked {
+    /// Total number of entries in the memos that `forget_nodes_of_leaf` sweeps.
+    fn entries_by_node(&self) -> usize {
+        self.discriminated.len()
+            + self.conditional_roots.len()
+            + self.rechecked_exprs.len()
+            + self.rechecked_members.len()
+            + self.late_bound_members.len()
+            + self.thisless_members.len()
+            + self.flow_type_skips.len()
+            + self.permanently_early_bound.len()
+            + self.context_checked_here.len()
+            + self.prepared.len()
+            + self.circular_before_parameter_symbol.len()
+    }
+
+    /// Begins a visit for questions about a file that another task checks.
+    pub fn begin_questions(&mut self, file: FileId) {
+        self.begin_visit(file);
+        self.is_type_checked = true;
+    }
+
+    /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
+    pub fn begin_ahead_of(&mut self, file: FileId) {
+        self.begin_stack_of_file();
+        self.is_ahead = true;
+        self.begin_visit(file);
+        self.set_precedence(Precedence::Behind);
+        self.set_first_in_round(false);
+        self.wait_for_evaluations(true);
+    }
+
+    fn begin_visit(&mut self, file: FileId) {
+        self.references_of_declared_aliases.clear();
+        self.member_types_asked.clear();
+        self.iterations_asked.clear();
+        self.generators_compared.clear();
+        self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
-            && self.files().module(previous).is_leaf
+            && self.files().module(previous).is_leaf()
         {
             self.forget_nodes_of_leaf(previous);
         }
+        if self.task.file != Some(file) {
+            self.flow_memo.let_kept_walks_go();
+        }
+        self.recent_symbol_types.begin_visit();
         self.task
-            .begin_file(file, !self.files().module(file).is_leaf);
+            .begin_file(file, !self.files().module(file).is_leaf());
+        self.note_visited_trees(file);
+        let is_leaf = self.files().module(file).is_leaf();
+        let is_private =
+            !self.is_ahead && !self.is_asked_in_any_order() && self.files().exposes_nothing(file);
+        self.visited_file_without_exports = is_private.then_some(file);
+        self.task.own.notes_every_creation = is_private && !is_leaf;
+        // `is_created_after_in_file` can't order a bound type and a published one.
+        if self.keeps_bodies_private && !is_leaf && !is_private {
+            let trees = self.module_trees(file);
+            self.task.own.add_private_bodies(file, trees);
+        }
         self.provisional.clear();
-        self.refused_expressions.clear();
+        self.forget_rejected();
+        self.forget_unwound();
         self.side_effect_free.get_mut().clear();
-        self.context_sensitive_functions.get_mut().clear();
-        self.work_trap = WORK_TRAP_DISARMED;
+        self.task.work_trap.set(WORK_TRAP_DISARMED);
+        self.limits_in_earlier_files += self.limits;
         self.limits = 0;
-        // tsgo never resets it, so each of its checkers reports nothing that needs the type of a
-        // reference in the files after one whose module body got 2563.
+        // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
+        // a reference's type in all later files.
         self.flow_analysis_disabled.clear();
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
-        self.instantiation_limit_hits = 0;
-        self.instantiations_up_to_a_limit.clear();
+        // What tsgo has stored at a limit stays, so a later file doesn't get to that limit again.
+        if self.instantiation_limit_hits == 0 {
+            self.skipped_instantiations.clear();
+        }
+        (self.instantiations_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        (self.mapped_constraints_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        // These point into `provisional_shapes`.
+        self.members_up_to_a_limit.clear();
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
+        self.signatures_resolved_by_walk = 0;
+        self.clones_created.clear();
+        self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
-        self.unknown_symbols.clear();
+        self.aliases_of_properties.0 = FileId(u32::MAX);
+        self.find_left_out_ranges(file);
+        self.clear_dead_code_ranges();
+        self.aliases_looked_up.clear();
         self.alias_targets_reported.clear();
-        self.signatures_resolved_discarding.clear();
-        self.expressions_cached_discarding.clear();
-        self.emit_helpers_checked_elsewhere.clear();
+        self.signatures_resolved_with_errors_discarded.clear();
+        self.expressions_cached_with_errors_discarded.clear();
+        self.starts_of_discarded_errors.clear();
         self.reported.clear();
         self.release_provisional_shapes();
         self.is_type_checked = false;
-        let hir = self.hir(file);
-        if hir.ran_out_of_stack {
+        self.reads_types_alone = self.expected == Requested::All && self.files().is_compile_build();
+        if self.hir(file).ran_out_of_stack {
             self.ran_out_of_stack.set(true);
         }
-        // `GetSyntacticDiagnostics` and `getBindAndCheckDiagnosticsWithChecker` are separate: only the second depends on whether the
-        // file is checked.
+    }
+
+    /// Runs every check that queries `file`. Diagnostics it causes in other files, or that other files cause in this
+    /// one, go to the sink.
+    pub fn check_file(&mut self, file: FileId) -> Checked {
+        let path = self.files().module(file).file_name();
+        current_work::working_on(current_work::Step::Check, path, || self.run_checks(file))
+    }
+
+    fn run_checks(&mut self, file: FileId) -> Checked {
+        self.begin_stack_of_file();
+        self.begin_visit(file);
+        if self.expected == Requested::Declaration {
+            self.emit_resolver_links = Default::default();
+            let declaration = self.get_declaration_diagnostics(file);
+            self.is_type_checked = true;
+            return self.checked(Vec::new(), declaration);
+        }
+        let hir = self.hir(file);
+        // `GetSyntacticDiagnostics` and `getBindAndCheckDiagnosticsWithChecker` are separate. Only the second depends
+        // on whether the file is checked.
         self.report_hir_diagnostics(file, &[DiagnosticKind::Parse, DiagnosticKind::Js]);
+        // `ParseResult` and `parseContentMappedFile` add these to the file's parse errors.
+        if let Some(mapped) = self.files().module(file).content_mapped {
+            let external = mapped.diagnostics.iter();
+            let external = external.map(|d| Reported::external(file, d));
+            let failure = mapped.transform.error().into_iter();
+            let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
+            self.reported.extend(external.chain(failure));
+        }
+        // `getContentMapperModuleFormatDiagnostic`. It isn't one of the file's parse errors, so grammar errors are
+        // still reported.
+        if let Some(problem) = self.files().module_format_problem(file) {
+            let problem = Reported::at_start_of_file(file, problem);
+            self.reported.push(problem);
+        }
         self.get_additional_js_syntactic_diagnostics(file);
-        // `getBindAndCheckDiagnostics` reports nothing for a JSON file.
+        // `getBindAndCheckDiagnostics` doesn't report anything for a JSON file.
         let is_json = hir.kind == FileKind::Json;
         let is_checked = match self.expected {
+            #[cfg(feature = "baselines")]
+            _ if matches!(
+                self.files().options.visits,
+                crate::resolve::Visits::WithoutCheck(_)
+            ) =>
+            {
+                self.leave_unchecked();
+                false
+            }
             Requested::All => true,
-            // A walk of the control flow nests at most once per flow node.
-            Requested::Types => self.bound(file).flow_places > super::flow::MAX_FLOW_DEPTH,
-            Requested::Syntactic | Requested::Declaration => false,
+            // In such a file the types depend on what was checked earlier, and the lint rules don't query in file
+            // order.
+            Requested::Types => self.bound(file).has_types_that_depend_on_order(),
+            Requested::Syntactic | Requested::EarlyErrors | Requested::Declaration => false,
         };
         if !is_checked || is_json || !self.reports_semantic_errors(file) {
             let syntactic = std::mem::take(&mut self.reported);
+            let early_errors = self.early_errors_of_unchecked_file(file);
             let mut declaration = Vec::new();
-            if matches!(self.expected, Requested::Declaration | Requested::All) {
+            if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
-                declaration = self.get_declaration_diagnostics(file);
+                if !self.files().is_earlier_output(file) {
+                    // `emitJSFile` comes before `emitDeclarationFile`, also for a file that isn't checked.
+                    if self.emits_first() {
+                        // Any other unchecked file is only visited first if no file is checked.
+                        if !is_json {
+                            self.ask_before_check();
+                        }
+                        self.run_script_transformers(file);
+                        self.reported.clear();
+                    }
+                    declaration = self.get_declaration_diagnostics(file);
+                }
             }
             self.is_type_checked = true;
-            return self.checked(syntactic, declaration);
+            let mut checked = self.checked(syntactic, declaration);
+            checked.syntactic.extend(early_errors);
+            return checked;
         }
+        self.compute_dead_code_ranges(file);
         let syntactic = std::mem::take(&mut self.reported);
-        // `hasParseDiagnostics`: parse errors suppress `grammarErrorOnNode` and similar, and the binder's `checkContextualIdentifier`
-        // and `checkPrivateIdentifier`. They do not suppress errors reported through a plain `c.error`.
+        // `hasParseDiagnostics`: parse errors suppress `grammarErrorOnNode` and similar, and the binder's
+        // `checkContextualIdentifier` and `checkPrivateIdentifier`. They don't suppress errors reported through a plain
+        // `c.error`.
         let has_parse_diagnostics = hir.has_parse_diagnostics;
         if !has_parse_diagnostics {
             self.report_hir_diagnostics(file, &[DiagnosticKind::Grammar]);
         }
         self.report_hir_diagnostics(file, &[DiagnosticKind::Checker]);
-        // `checkUnmatchedJSDocParameters`
-        for &index in self.bound(file).jsdoc_param_errors.iter() {
-            let diagnostic = &hir.jsdoc_param_errors[index as usize].1;
-            self.add_diagnostic(Reported::from_hir(file, diagnostic));
-        }
         self.emit_resolver_links = Default::default();
-        if self.emits_first() {
-            let from = self.reported.len();
-            self.is_emitting = true;
-            self.mark_linked_references_recursively(file);
-            self.mark_jsx_aliases_referenced(file);
-            self.mark_property_aliases_referenced(file);
-            self.inline_const_enums(file);
-            self.is_emitting = false;
-            for d in self.reported.iter_mut().skip(from) {
-                d.by_emit = true;
-            }
-        }
-        self.check_required_global_types(Some(file));
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
+        self.ask_before_check();
+        if self.emits_first() {
+            self.run_script_transformers(file);
+        }
+        self.check_required_global_types(Some(file));
         self.check_source_file(file);
+        // The file will be rechecked, so skip the remaining passes.
+        if self.task.was_discarded() {
+            self.reported.clear();
+            self.is_type_checked = true;
+            return self.checked(syntactic, Vec::new());
+        }
+        self.check_unmatched_jsdoc_parameters(file);
         self.check_declare_modifiers(file);
         self.check_modules(file);
         self.report_unresolved_identifiers();
         self.check_property_accesses(file);
         self.check_calls(file);
-        self.check_unused(file);
         self.check_grammar(file);
         self.check_duplicates(file);
         self.check_jsx(file);
@@ -279,76 +626,218 @@ impl Checker<'_, '_> {
         self.check_misc(file);
         self.check_circularities(file);
         self.check_assignments(file);
-        self.check_x_aliases(file);
-        // It removes the diagnostics reported for specifiers that are never resolved.
-        self.check_x_modules(file);
+        self.check_alias_errors(file);
+        // Removes the diagnostics reported for specifiers that are never resolved.
+        self.check_module_statements(file);
         self.produce_deferred_diagnostics(file);
-        self.check_x_typenodes(file);
-        // They replace messages that were already reported: for assignments, for unresolved names.
-        self.check_x_operators(file);
-        self.check_x_enums_names(file);
+        self.check_all_instantiation_expressions(file);
+        // These replace messages that were already reported, for assignments and for unresolved names.
+        self.check_plain_assignments(file);
+        self.check_enums_and_names(file);
         self.report_unresolved_identifiers();
         self.check_external_emit_helpers(file);
-        // It removes the diagnostics reported for misplaced decorators.
+        self.resolve_names_in_dead_code(file);
+        // `checkUnusedIdentifiers` comes last in `checkSourceFile`: every pass above resolves nodes, which marks symbols.
+        self.check_unused(file);
+        // Removes the diagnostics reported for misplaced decorators.
         self.report_decorators(file);
         self.check_strict_mode_statements(file);
-        // `checkWithStatement`, `checkReturnStatement`, `checkExportAssignment`: diagnostics in the
-        // nodes they never check are removed, whichever check reported them.
+        let dead_code = self.never_check_dead_code(file);
+        // `checkWithStatement`, `checkDecorators`, `checkForOfStatement`: removes diagnostics in the nodes they
+        // never check, whichever check reported them.
         self.remove_diagnostics_in_unchecked_ranges(file);
-        // `MarkLinkedReferencesRecursively` visits those nodes too.
-        if self.p.files.options.emits_first && self.elides_imports(file) {
-            self.mark_identifier_aliases_referenced(file, true);
-        }
-        self.produce_type_not_iterable_errors(logged);
-        self.resolve_marked_assignment_targets(file);
+        self.report_assigned_names_never_checked(file);
+        self.call_deferred_diagnostics(logged);
         self.report_unresolved_identifiers();
-        // `GetDeclarationDiagnostics`: no comment directive suppresses these, and plain JavaScript
-        // gets them too.
-        // A diagnostic located in another file goes to the buffer of that file at the barrier.
+        self.remove_diagnostics_in_dead_code(file, &dead_code);
+        self.report_early_errors(file);
+        // `GetDeclarationDiagnostics`: no comment directive suppresses these, and plain JavaScript gets them too. A
+        // diagnostic located in another file goes to that file's buffer at the next commit.
         let reported = std::mem::take(&mut self.reported).into_iter();
-        let (semantic, elsewhere): (Vec<_>, Vec<_>) = reported.partition(|d| d.file == file);
-        self.reported = elsewhere;
+        let (semantic, in_other_files): (Vec<_>, Vec<_>) = reported.partition(|d| d.file == file);
+        self.reported = in_other_files;
         self.log_reported_from(0);
-        let emits_later = !self.emits_first();
-        let was_emitting = self.set_symbol_ids_emitting(emits_later);
-        self.is_type_checked = emits_later;
-        let declaration = self.get_declaration_diagnostics(file);
-        self.set_symbol_ids_emitting(was_emitting);
         self.is_type_checked = true;
+        let declaration = if self.is_declaration_left(file) {
+            Vec::new()
+        } else {
+            self.is_printing_declarations = true;
+            let declaration = self.get_declaration_diagnostics(file);
+            self.is_printing_declarations = false;
+            declaration
+        };
         let mut directives = Directives::default();
         let semantic = semantic.into_iter();
         let mut semantic: Vec<Reported> =
             (semantic.filter_map(|d| self.settled(d, &mut directives))).collect();
-        let expected_errors = self.expected_errors(file);
-        // The diagnostics of the file have been collected: diagnostics from queries first evaluated
-        // while processing the directives are dropped.
+        let mut expected_errors = self.expected_errors(file);
+        self.remove_expected_errors_in_dead_code(
+            file,
+            &dead_code,
+            &mut directives,
+            &mut expected_errors,
+        );
+        // The file's diagnostics have been collected, so diagnostics from queries first evaluated while processing the
+        // directives are dropped.
         self.reported.clear();
         let mut checked = self.checked(syntactic, declaration);
         checked.expected_errors = expected_errors;
         if hir.check_directive != Some(false) {
-            // `JSDocDiagnostics`: after the filters of `settled`, and a directive suppresses them.
+            // `JSDocDiagnostics` skip the filters of `settled`, but a directive still suppresses them.
             if !self.is_plain_js(file) {
                 self.report_hir_diagnostics(file, &[DiagnosticKind::JsDoc]);
                 for mut d in std::mem::take(&mut self.reported) {
-                    self.settle_place(&mut d);
+                    self.resolve_span_end(&mut d);
                     d.directive = directives.preceding(file, hir, d.start);
                     semantic.push(d);
                 }
             }
-            // `GetIncludeProcessorDiagnostics`: skipped under `SkipTypeChecking`. Its directive filter is a separate pass that does not
-            // mark directives as used.
-            self.include_processor_diagnostics(file);
-            checked.include = std::mem::take(&mut self.reported);
-            (checked.include).retain(|d| directives.preceding(file, hir, d.start) == NO_DIRECTIVE);
+            // `GetIncludeProcessorDiagnostics`: skipped under `SkipTypeChecking`. Its directive filter is a separate
+            // pass that doesn't mark directives as used.
+            checked.include = self.unsuppressed_include_diagnostics(file, &mut directives);
             for d in &mut checked.include {
-                self.settle_place(d);
+                self.resolve_span_end(d);
             }
         }
         checked.semantic = Some(semantic);
         checked
     }
 
-    /// `GetDeclarationDiagnostics`. It also runs for files that are not type-checked. `self.reported` must be empty on entry.
+    /// `checkUnmatchedJSDocParameters`
+    fn check_unmatched_jsdoc_parameters(&mut self, file: FileId) {
+        let hir = self.hir(file);
+        for &index in self.bound(file).jsdoc_param_errors.iter() {
+            let (func, ref diagnostic) = hir.jsdoc_param_errors[index as usize];
+            if diagnostic.code == 8029 {
+                let node = hir.jsdoc_type(JsDocTypeOwner::Arguments(func));
+                if node.is_some() {
+                    let ty = self.type_from_node(file, node);
+                    if self.is_array(ty) {
+                        continue;
+                    }
+                }
+            }
+            self.add_diagnostic(Reported::from_hir(file, diagnostic));
+        }
+    }
+
+    /// What is printed for `file` depends on files that its imports don't lead to. An incremental check has to know.
+    #[cold]
+    pub(super) fn note_search_of_program(&self, file: FileId) {
+        if !self.discard_if_ahead() {
+            self.p.files_that_search_program.lock().insert(file);
+        }
+    }
+
+    /// The check in progress adds an error to `file`, or takes one away. If that's a later file, its own check may not, so an
+    /// incremental check has to check the two together.
+    pub(super) fn note_effect_on_errors_of(&self, file: FileId) {
+        if let Some(current) = self.task.file
+            && current != file
+            && file.idx() < self.files().modules.len()
+            && self.is_checked_no_later_than(current, file)
+            && self.reports_semantic_errors(file)
+            && !self.discard_if_ahead()
+        {
+            self.p
+                .files_that_share_errors
+                .lock()
+                .extend([current, file]);
+        }
+    }
+
+    /// The first file that asks whether a disputed module has a default decides for the rest. An incremental check has to check
+    /// them together.
+    pub(super) fn note_disputed_synthetic_default(&self) {
+        if let Some(file) = self.task.file
+            && !self.discard_if_ahead()
+        {
+            let mut sharing = self.p.files_that_share_errors.lock();
+            sharing.insert(file);
+            sharing.extend(self.files().files_disputing_synthetic_defaults());
+        }
+    }
+
+    /// An error that `is_reported_once` was reported in `file`, whether a directive suppresses it or not. An incremental check has
+    /// to know where such errors go.
+    pub(super) fn note_reported_once(&self, code: u32, file: FileId) {
+        if crate::check::is_reported_once(code)
+            && file.idx() < self.files().modules.len()
+            && !self.discard_if_ahead()
+        {
+            self.p.files_reporting_once.lock().insert(file);
+        }
+    }
+
+    /// True if `file`'s declaration transformer waits until every file is checked.
+    fn is_declaration_left(&self, file: FileId) -> bool {
+        let files = self.files();
+        // In another order than that of the program, a file is checked before what it imports.
+        let imports_later_file =
+            !files.is_checked_in_program_order() || files.components.imports_later_file(file);
+        if !files.options.emits_declarations || !imports_later_file {
+            return false;
+        }
+        let mut left = self.p.declarations_left.lock();
+        let is_left = left.contains(&file);
+        // Nothing rechecks what the last round checks.
+        if !is_left && self.task.is_trusted() {
+            left.push(file);
+            return true;
+        }
+        is_left
+    }
+
+    /// Call when the declaration transformer has come around a cycle, whose queries are `stack[from..]`. It runs after every
+    /// file is checked in tsgo. A later file that's in the cycle enters it elsewhere, so the visit of the current file is
+    /// discarded, and the recheck leaves its transformer to the end.
+    #[cold]
+    pub(super) fn leave_declaration(&self, from: usize) {
+        let (files, Some(file)) = (self.files(), self.task.file) else {
+            return;
+        };
+        let component_of = |it: FileId| files.components.of_file.get(it.idx());
+        let is_later = |it: FileId| {
+            files.rank_of_file(it) > files.rank_of_file(file)
+                && component_of(it) == component_of(file)
+        };
+        let mut cycle = self.stack[from..].iter();
+        if self.task.was_discarded() || !cycle.any(|q| q.syntax().is_some_and(is_later)) {
+            return;
+        }
+        let mut left = self.p.declarations_left.lock();
+        if !left.contains(&file) {
+            left.push(file);
+        }
+        self.task.discard_until_recheck();
+    }
+
+    fn unsuppressed_include_diagnostics(
+        &mut self,
+        file: FileId,
+        directives: &mut Directives,
+    ) -> Vec<Reported> {
+        let hir = self.hir(file);
+        self.include_processor_diagnostics(file);
+        let mut include = std::mem::take(&mut self.reported);
+        include.retain(|d| directives.preceding(file, hir, d.start) == NO_DIRECTIVE);
+        include
+    }
+
+    /// `GetIncludeProcessorDiagnostics` alone: what `check_file` reports about the files that `file` brings into the
+    /// program. It computes no type.
+    pub fn check_included_files(&mut self, file: FileId) -> Checked {
+        self.begin_visit(file);
+        let mut include = Vec::new();
+        if self.hir(file).kind != FileKind::Json && self.reports_semantic_errors(file) {
+            include = self.unsuppressed_include_diagnostics(file, &mut Directives::default());
+        }
+        self.is_type_checked = true;
+        self.checked(include, Vec::new())
+    }
+
+    /// `GetDeclarationDiagnostics`. It also runs for files that aren't type-checked. `self.reported` must be empty on
+    /// entry.
     fn get_declaration_diagnostics(&mut self, file: FileId) -> Vec<Reported> {
         let options = &self.files().options;
         if options.emits_declarations && options.writes_declaration_files {
@@ -356,12 +845,20 @@ impl Checker<'_, '_> {
         } else if options.emits_declarations {
             self.check_declaration_emit(file);
         }
-        std::mem::take(&mut self.reported)
+        let mut reported = std::mem::take(&mut self.reported);
+        for d in &mut reported {
+            d.class = DiagnosticClass::DeclarationFile;
+        }
+        reported
     }
 
     fn checked(&mut self, mut syntactic: Vec<Reported>, mut declaration: Vec<Reported>) -> Checked {
         for d in syntactic.iter_mut().chain(&mut declaration) {
-            self.settle_place(d);
+            self.resolve_span_end(d);
+        }
+        let never_checked = self.never_checked.take();
+        if self.files.is_compile_build() {
+            self.never_checked_in_last_file.clone_from(&never_checked);
         }
         Checked {
             syntactic,
@@ -369,22 +866,28 @@ impl Checker<'_, '_> {
             declaration,
             include: Vec::new(),
             expected_errors: Vec::new(),
-            never_checked: self.never_checked.take(),
+            never_checked,
             unused_private_members: std::mem::take(&mut self.unused_private_members),
+            unused_imports: std::mem::take(&mut self.unused_imports),
             declaration_file: self.declaration_file.take(),
         }
     }
 
-    /// `d`, a diagnostic of `getBindAndCheckDiagnostics`, with the fields that need the HIR of its
-    /// file filled in: its end, and the comment directive that suppresses it. `None`: its file does
-    /// not report it. Runs on the task's thread, before `d` leaves it.
+    /// Fills in the fields of `d`, a diagnostic of `getBindAndCheckDiagnostics`, that need its file's HIR: its end, and
+    /// the comment directive that suppresses it. Returns `None` if its file doesn't report it. Runs on the task's
+    /// thread, before `d` leaves it.
     pub(super) fn settled(&self, mut d: Reported, directives: &mut Directives) -> Option<Reported> {
         if d.file == NOWHERE.0 {
             return Some(d);
         }
         let hir = self.hir(d.file);
+        // What a string holds is the run's. The tree may be gone before the build sorts what it reports.
+        if hir.is_in_known_evaluation(d.start) || hir.is_in_copied_factory(d.start) {
+            return None;
+        }
+        let is_unconditional = self.is_unconditional_error(&d);
         // `SkipTypeChecking`
-        if hir.check_directive == Some(false) {
+        if hir.check_directive == Some(false) && !is_unconditional {
             return None;
         }
         // `bindNamespaceExportDeclaration` reports 1184 whether or not the file parses.
@@ -396,16 +899,19 @@ impl Checker<'_, '_> {
         }
         if !self.is_plain_js(d.file) {
             d.directive = directives.preceding(d.file, hir, d.start);
-        } else if errors_js::PLAIN_JS_ERRORS.binary_search(&d.code).is_err() {
+        } else if !is_unconditional && errors_js::PLAIN_JS_ERRORS.binary_search(&d.code).is_err() {
             return None;
         }
-        self.settle_place(&mut d);
+        if hir.kind == FileKind::Declaration {
+            d.class = DiagnosticClass::DeclarationFile;
+        }
+        self.resolve_span_end(&mut d);
         d.start = super::spans::start_of_error_range(hir, d.start, d.end);
         Some(d)
     }
 
     /// Reports the HIR diagnostics of `file` whose kind is in `kinds`.
-    fn report_hir_diagnostics(&mut self, file: FileId, kinds: &[DiagnosticKind]) {
+    pub(super) fn report_hir_diagnostics(&mut self, file: FileId, kinds: &[DiagnosticKind]) {
         let diagnostics = self.hir(file).diagnostics.iter();
         let diagnostics = diagnostics.filter(|d| kinds.contains(&d.kind));
         self.reported
@@ -414,9 +920,8 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── modules ─────────────────────────────
 
-    /// `CreateModuleNotFoundChain`: the hint for `spec`, which resolves into `package`, which has
-    /// no type declarations.
-    /// `alternate`: `AlternateResult`.
+    /// `CreateModuleNotFoundChain`: the hint for `spec`, which resolves into `package`, which has no type declarations.
+    /// `alternate` is `AlternateResult`.
     fn module_not_found_hint(
         &self,
         spec: &[u8],
@@ -462,53 +967,91 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The callers of `resolveExternalModule` other than the import and export declarations. 2322
-    /// 2880 for the options of `import()`.
+    /// The callers of `resolveExternalModule` other than import and export declarations. Also reports 2322 and 2880 for
+    /// the options of `import()`.
     fn check_modules(&mut self, file: FileId) {
         let hir = self.hir(file);
         let is_ambient = hir.kind == FileKind::Declaration;
-        // `getTypeFromImportTypeNode`
-        for &written in &hir.specifier_uses {
-            if written.kind == SpecifierKind::ImportType {
+        // `getTypeFromImportTypeNode`. `resolve_import_type` does it for a type that's only resolved on request.
+        let unchecked = self.unchecked_jsdoc_types(file);
+        for &specifier_use in &hir.specifier_uses {
+            if specifier_use.kind == SpecifierKind::ImportType
+                && !unchecked.contain(specifier_use.pos)
+            {
                 let site = SpecifierSite {
                     is_ambient,
                     ..Default::default()
                 };
-                self.resolve_external_module(file, written, site);
+                self.resolve_external_module(file, specifier_use, site);
             }
         }
         let index = self.exprs_by_kind(file);
+        // `checkDynamicImportExtensionRewriting`: a specifier that's computed when the program runs can't be rewritten
+        // if which mapper reads a file depends on an `include`.
+        let options = &self.files().options;
+        let reports_computed_specifiers = options.rewrite_relative_import_extensions
+            && !options.disable_dynamic_import_extension_rewriting
+            && crate::content_mapper::has_filtered_extension_rewrite(
+                &options.content_mapper_extension_rewrites,
+            );
+        let is_computed = |specifier: ExprId| {
+            !matches!(hir[specifier].kind, ExprKind::Missing)
+                && !is_string_literal_like(hir, specifier)
+        };
         // `checkImportCallExpression`
         for &e in index.of(ExprTag::ImportCall) {
-            let ExprKind::ImportCall { args, .. } = hir[e].kind else {
+            let ExprKind::ImportCall { args, phase } = hir[e].kind else {
                 continue;
             };
             if self.bound(file).is_unchecked(e.idx()) || self.is_never_checked(hir[e].pos) {
                 continue;
             }
+            let argument = hir.id_at(args, 0);
+            if reports_computed_specifiers && is_computed(argument) {
+                let start = self.start_inside_parentheses(file, e);
+                self.error_at(
+                    (file, start, self.end_inside_parentheses(file, e)),
+                    18133,
+                    &[],
+                );
+            }
             if let Some(options) = hir.ids(args).nth(1) {
                 self.check_import_call_options(file, options);
             }
-            let argument = hir.id_at(args, 0);
             // `resolveExternalModuleNameWorker`
-            if is_string_literal_like(hir, argument) {
-                let written = SpecifierUse {
+            if phase != ImportPhase::Source && is_string_literal_like(hir, argument) {
+                let specifier_use = SpecifierUse {
                     spec: crate::bind::string_literal_text(hir, argument),
                     pos: hir[argument].pos,
                     kind: SpecifierKind::ImportCall,
                     mode: ResolutionMode::None,
                 };
                 let site = SpecifierSite {
-                    is_emittable: true,
+                    usage: SpecifierUsage::Emittable,
                     is_ambient,
-                    ..Default::default()
+                    import_call_options: hir.ids(args).nth(1),
                 };
-                self.resolve_external_module(file, written, site);
+                self.resolve_external_module(file, specifier_use, site);
             }
         }
-        // `checkAliasSymbol` for the names that `const a = require("m")` declares, `resolveExternalModuleTypeByLiteral` for every other
-        // `require("m")`. JavaScript only. Both report at the string.
-        if hir.is_js {
+        // `checkCallExpression`: the same for `require(path)` in JavaScript.
+        if hir.is_js() && reports_computed_specifiers {
+            for &call in index.of(ExprTag::Call) {
+                let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
+                if is_computed
+                    && !self.bound(file).is_unchecked(call.idx())
+                    && !self.is_never_checked(hir[call].pos)
+                {
+                    let start = self.start_inside_parentheses(file, call);
+                    let end = self.end_inside_parentheses(file, call);
+                    self.error_at((file, start, end), 18133, &[]);
+                }
+            }
+        }
+        // `checkAliasSymbol` for the names that `const a = require("m")` declares, and
+        // `resolveExternalModuleTypeByLiteral` for every other `require("m")`. JavaScript only. Both report at the
+        // string.
+        if hir.is_js() {
             let bound = self.bound(file);
             let is_identifier = |pat: PatId| matches!(hir[pat].kind, PatKind::Ident(_));
             for &call in index.of(ExprTag::Call) {
@@ -519,9 +1062,9 @@ impl Checker<'_, '_> {
                 if !bound.specifiers.contains(&spec) {
                     continue;
                 }
-                // `bindVariableDeclarationOrBindingElement`: the name, or each identifier directly in the binding pattern, is an alias,
-                // whatever `require` resolves to.
-                let declares_alias = match bound.expr_parent[call.idx()] {
+                // `bindVariableDeclarationOrBindingElement`: the name, or each identifier directly in the binding
+                // pattern, is an alias, whatever `require` resolves to.
+                let declares_alias = match bound.parent_of_expr(call) {
                     Parent::None => continue,
                     Parent::VarInit(decl)
                         if self.external_module_require_argument(file, decl).is_some() =>
@@ -547,20 +1090,25 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`: whether the
-    /// module is found.
-    fn resolve_required_module(&mut self, file: FileId, argument: ExprId, spec: Atom) -> bool {
-        let written = SpecifierUse {
+    /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`. Returns true if the module is
+    /// found.
+    pub(super) fn resolve_required_module(
+        &mut self,
+        file: FileId,
+        argument: ExprId,
+        spec: Atom,
+    ) -> bool {
+        let specifier_use = SpecifierUse {
             spec,
             pos: self.hir(file)[argument].pos,
             kind: SpecifierKind::RequireCall,
             mode: self.require_resolution_mode(file, spec),
         };
-        self.resolve_external_module(file, written, SpecifierSite::default())
+        self.resolve_external_module(file, specifier_use, SpecifierSite::default())
     }
 
-    /// The same for the module that the variable declaration or the binding element with the name
-    /// `name` is initialized to (`getTargetOfImportEqualsDeclaration`, `getExternalModuleMember`).
+    /// Same as `resolve_required_module`, for the module that initializes the variable declaration or binding element
+    /// named `name` (`getTargetOfImportEqualsDeclaration`, `getExternalModuleMember`).
     pub(super) fn resolve_module_required_by(&mut self, file: FileId, name: PatId) -> bool {
         let PatParent::Var(decl) = root_declaration(self.bound(file), name) else {
             return false;
@@ -573,7 +1121,7 @@ impl Checker<'_, '_> {
             && self.resolve_required_module(file, argument, spec)
     }
 
-    /// What `checkImportCallExpression` does with `options`, the second argument.
+    /// The part of `checkImportCallExpression` that handles `options`, the second argument.
     fn check_import_call_options(&mut self, file: FileId, options: ExprId) {
         let hir = self.hir(file);
         let operand_type = self.type_of_expr(file, options);
@@ -583,7 +1131,7 @@ impl Checker<'_, '_> {
         };
         // `getGlobalImportCallOptionsTypeChecked`
         let name = self.atoms().intern(b"ImportCallOptions");
-        if let Some(sym) = self.get_global_type(name, 0, true) {
+        if let Some(sym) = self.get_global_type(name, 0) {
             let expected = self.declared_type(sym);
             let expected = self.optional(expected);
             let error_node = self.span_of_parenthesized_expr(file, options);
@@ -602,13 +1150,50 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The errors `getTargetOfAliasDeclaration` reports for the declaration `decl` in `file` of the
-    /// alias `sym`, if its module resolves: `getTargetOfModuleDefault`, `getExternalModuleMember`.
+    /// The errors `getTargetOfAliasDeclaration` reports for `decl`, the declaration in `file` of the alias `sym`, if
+    /// its module resolves: `getTargetOfModuleDefault`, `getExternalModuleMember`.
     pub(super) fn check_target_of_alias_declaration(&mut self, file: FileId, sym: Sym, decl: Decl) {
-        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let files = self.files();
         if files.declaration_of_alias_symbol(sym) != Some((file, decl)) {
             return;
         }
+        let Some(member) = self.module_member_of_alias_declaration(file, decl) else {
+            return;
+        };
+        let ModuleMember {
+            module,
+            name,
+            start,
+            usage,
+            ..
+        } = member;
+        let target = files.module_value(module);
+        // This applies in a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
+        if name == known::default {
+            if self.module_has_default(usage, module) {
+                return;
+            }
+            match decl {
+                Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
+                _ => self.error_no_module_member_symbol(module, target, member.node, name, start),
+            }
+        } else if !matches!(decl, Decl::Require(_))
+            && files.is_only_importable_as_default(usage, module)
+        {
+            let at = self.span_of_token(file, start);
+            let module_kind = self.module_options(file).module;
+            self.error_at(at, 1544, &[Arg::Bytes(module_kind.name())]);
+        } else if files.alias_links(sym).immediate_target.is_none()
+            && self.symbol_from_variable(sym).is_none()
+        {
+            self.error_no_module_member_symbol(module, target, member.node, name, start);
+        }
+    }
+
+    /// What `getTargetOfModuleDefault` or `getExternalModuleMember` looks up for `decl`, an alias declaration of
+    /// `file`, if its module resolves.
+    fn module_member_of_alias_declaration(&self, file: FileId, decl: Decl) -> Option<ModuleMember> {
+        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
         let member = match decl {
             Decl::ImportDefault(i) => {
                 let mode = files.mode_of_import(file, hir[i].mode);
@@ -616,45 +1201,66 @@ impl Checker<'_, '_> {
             }
             _ => files.external_module_member_of(file, decl),
         };
-        let Some((spec, mode, name)) = member.filter(|it| it.2.is_some()) else {
-            return;
-        };
-        let Some(module) = files.module_of_specifier_as(file, spec, mode) else {
-            return;
-        };
-        // `node.PropertyNameOrName()`, and `getEmitSyntaxForModuleSpecifierExpression` of the specifier.
+        let (_, mode, name) = member.filter(|it| it.2.is_some())?;
+        let module = files.module_of_alias_declaration(file, decl)?;
+        // `node.PropertyNameOrName()`, and the specifier's `getEmitSyntaxForModuleSpecifierExpression`.
         let (start, usage) = match decl {
             Decl::ImportSpec(s) => (hir[s].imported_pos, files.emit_syntax_of_import(file)),
             Decl::ExportSpec(s) => (hir[s].local_pos, files.emit_syntax_of_import(file)),
             Decl::Require(pat) => match bound.pat_parent[pat.idx()] {
                 PatParent::Prop(_, p) => (hir[p].key_pos, ResolutionMode::Require),
                 PatParent::Elem(..) => (hir[pat].pos, ResolutionMode::Require),
-                _ => return,
+                _ => return None,
             },
             _ => (0, files.emit_syntax_of_import(file)),
         };
-        let target = files.module_value(module);
-        // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
-        let node = (file, (!matches!(decl, Decl::Require(_))).then_some(mode));
-        // In a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
-        if name == known::default {
-            if self.module_has_default(usage, module) {
-                return;
-            }
-            match decl {
-                Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
-                _ => self.error_no_module_member_symbol(module, target, node, name, start),
-            }
-        } else if !matches!(decl, Decl::Require(_))
-            && files.is_only_importable_as_default(usage, module)
+        Some(ModuleMember {
+            module,
+            name,
+            start,
+            usage: (file, usage),
+            // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
+            node: (file, (!matches!(decl, Decl::Require(_))).then_some(mode)),
+        })
+    }
+
+    /// What `getExternalModuleMember` looks up for `alias`, which the tables have no target for, if it calls
+    /// `errorNoModuleMemberSymbol` and `resolve_exports_for_missing_member` hasn't run for `alias` yet. With the file
+    /// of the declaration.
+    pub(super) fn missing_module_member_of(&self, alias: Sym) -> Option<(FileId, ModuleMember)> {
+        let files = self.files();
+        let (file, decl) = files.declaration_of_alias_symbol(alias)?;
+        // A leaf's HIR is freed after its task.
+        if files.options.no_check
+            || matches!(decl, Decl::ImportDefault(_))
+            || self.task.file != Some(file) && files.module(file).is_leaf()
+            || self.aliases_without_module_member.contains(&alias)
         {
-            let at = self.place_of_token(file, start);
-            self.error_at(at, 1544, &[Arg::Bytes(files.options.module.name())]);
-        } else if files.alias_links(sym).immediate_target.is_none()
-            && self.symbol_from_variable(sym).is_none()
-        {
-            self.error_no_module_member_symbol(module, target, node, name, start);
+            return None;
         }
+        let member = self.module_member_of_alias_declaration(file, decl)?;
+        let is_binding_element = matches!(decl, Decl::Require(_));
+        // `getTargetOfModuleDefault` looks up a `default` that isn't in a binding pattern, and a module that has only
+        // a default gets 1544.
+        let is_looked_up = is_binding_element
+            || member.name != known::default
+                && !files.is_only_importable_as_default(member.usage, member.module);
+        is_looked_up.then_some((file, member))
+    }
+
+    /// `errorNoModuleMemberSymbol` for `alias`, where `getExternalModuleMember` finds nothing for `member`: the
+    /// aliases that it resolves, which is when `resolveAlias(alias)` runs first. `check_target_of_alias_declaration`
+    /// reports the error.
+    pub(super) fn resolve_exports_for_missing_member(
+        &mut self,
+        alias: Sym,
+        file: FileId,
+        member: ModuleMember,
+    ) {
+        self.aliases_without_module_member.insert(alias);
+        let target = self.files().module_value(member.module);
+        let (module, name, start) = (member.module, member.name, member.start);
+        let _ = self.missing_module_member_error(file, module, target, name, start);
     }
 
     /// `reportNonDefaultExport`
@@ -666,7 +1272,7 @@ impl Checker<'_, '_> {
             self.error_at((file, import.clause_start, end), 2613, &args);
             return;
         }
-        let export_star = self.export_star_past_a_default(module);
+        let export_star = self.export_star_of_module_with_default(module);
         let related = export_star.map(|at| self.new_diagnostic(at, 1195, &[]));
         let end = self.end_of_identifier_at(file, import.default, import.default_pos);
         self.error_at((file, import.default_pos, end), 1192, &[Arg::Sym(module)])
@@ -674,9 +1280,9 @@ impl Checker<'_, '_> {
             .extend(related);
     }
 
-    /// `errorNoModuleMemberSymbol`: `name`, at `start` in `from`, is imported from `module`, which
-    /// has no such export. `target`: the value `module` exports with `export =`, or else `module`.
-    /// `specifier_mode`: `GetModeForUsageLocation` of the module specifier of `node`.
+    /// `errorNoModuleMemberSymbol`: `name`, at `start` in `from`, is imported from `module`, which has no such export.
+    /// `target` is the value `module` exports with `export =`, or else `module`. `specifier_mode` is
+    /// `GetModeForUsageLocation` of `node`'s module specifier.
     fn error_no_module_member_symbol(
         &mut self,
         module: Sym,
@@ -688,22 +1294,29 @@ impl Checker<'_, '_> {
         if self.files().options.no_check {
             return;
         }
-        let (code, other) = self.why_no_module_member(from, module, target, name, start);
-        self.enclosing_module_specifier_mode = specifier_mode;
+        let (code, other) = self.missing_module_member_error(from, module, target, name, start);
+        self.enclosing_module_specifier = specifier_mode.map(|mode| EnclosingModuleSpecifier {
+            mode,
+            attributes: None,
+        });
         let containing_location = Some(Enclosing::at_scope(from, ScopeId(0)));
         let module_name = fully_qualified_name(self, module, containing_location);
-        self.enclosing_module_specifier_mode = None;
+        self.enclosing_module_specifier = None;
         // `DeclarationNameToString`: a string literal name keeps its quotes.
-        let written = match self.hir(from).text.get(start as usize) {
+        let name_text = match self.hir(from).text.get(start as usize) {
             Some(b'"' | b'\'') => word_at(self, from, start),
             _ => self.atom_text(name),
         };
-        let (module_name, written) = (Arg::Bytes(&module_name), Arg::Bytes(&written));
+        let (module_name, name_text) = (Arg::Bytes(&module_name), Arg::Bytes(&name_text));
         let mut related = Vec::new();
         match (code, other) {
             (2724, Some(suggestion)) => {
-                if let Some(place) = self.span_of_value_declaration(suggestion) {
-                    related.push(self.new_diagnostic(place, 2728, &[Arg::Sym(suggestion)]));
+                if let Some(declaration_span) = self.span_of_value_declaration(suggestion) {
+                    related.push(self.new_diagnostic(
+                        declaration_span,
+                        2728,
+                        &[Arg::Sym(suggestion)],
+                    ));
                 }
             }
             // `reportNonExportedMember`
@@ -711,10 +1324,10 @@ impl Checker<'_, '_> {
                 let local = self.files().local_of_module(module, name);
                 let declarations = local.map(|local| self.files().decls_of(local));
                 for (i, &(of, decl)) in declarations.iter().flat_map(|it| it.iter()).enumerate() {
-                    if let Some(place) = self.error_place_of_declaration(of, decl) {
+                    if let Some(declaration_span) = self.error_span_of_declaration(of, decl) {
                         related.push(match i {
-                            0 => self.new_diagnostic(place, 2728, &[written]),
-                            _ => self.new_diagnostic(place, 6204, &[]),
+                            0 => self.new_diagnostic(declaration_span, 2728, &[name_text]),
+                            _ => self.new_diagnostic(declaration_span, 6204, &[]),
                         });
                     }
                 }
@@ -724,33 +1337,36 @@ impl Checker<'_, '_> {
         let args: &[Arg<'_>] = match code {
             2460 | 2724 => &[
                 module_name,
-                written,
+                name_text,
                 other.map_or(Arg::Bytes(b""), Arg::Sym),
             ],
-            2595 | 2597 => &[written],
-            2616 => &[written, written, module_name],
-            _ => &[module_name, written],
+            2595 | 2597 => &[name_text],
+            2616 => &[name_text, name_text, module_name],
+            _ => &[module_name, name_text],
         };
-        let at = self.place_of_token(from, start);
-        self.error_at(at, code, args).related_information = related;
+        let at = self.span_of_token(from, start);
+        let subject = self.member_container(module);
+        let reported = self.error_at(at, code, args);
+        reported.related_information = related;
+        reported.subject = subject;
     }
 
-    /// `reportNonDefaultExport`: the first `export *` of `module` that targets a module with a
-    /// default export, which is not re-exported.
-    fn export_star_past_a_default(&self, module: Sym) -> Option<(FileId, u32, u32)> {
+    /// `reportNonDefaultExport`: the first `export *` of `module` that targets a module with a default export, which
+    /// `export *` doesn't re-export.
+    fn export_star_of_module_with_default(&self, module: Sym) -> Option<(FileId, u32, u32)> {
         let files = self.files();
         for part in files.parts(module) {
             let hir = self.hir(part.file);
-            for &decl in &files.symbol(part).decls {
+            for &decl in files.symbol(part).decls {
                 let body = match decl {
                     Decl::File => hir.body,
                     Decl::Module(m) => hir[m].body,
                     _ => continue,
                 };
                 for s in hir.ids(body) {
-                    if let StmtKind::ExportStar { spec, alias, .. } = hir[s].kind
+                    if let StmtKind::ExportStar { alias, .. } = hir[s].kind
                         && alias.is_none()
-                        && let Some(target) = files.module_of_specifier(part.file, spec)
+                        && let Some(target) = files.module_of_export(part.file, s)
                         && files.export(target, known::default).is_some()
                     {
                         return Some((part.file, hir[s].start, self.end_of_stmt(part.file, s)));
@@ -761,11 +1377,10 @@ impl Checker<'_, '_> {
         None
     }
 
-    /// `getTargetOfModuleDefault`: whether `module` has a default export: its export
-    /// `"module.exports"`, its own default or a synthetic one. `usage`: the syntax the specifier is
-    /// emitted as (`getEmitSyntaxForModuleSpecifierExpression`), regardless of the resolution mode
-    /// it specifies.
-    fn module_has_default(&mut self, usage: ResolutionMode, module: Sym) -> bool {
+    /// `getTargetOfModuleDefault`: true if `module` has a default export, which is its export `"module.exports"`, its
+    /// own default or a synthetic one. `usage` is the importing file, and the syntax the specifier is emitted as
+    /// (`getEmitSyntaxForModuleSpecifierExpression`), regardless of the resolution mode it specifies.
+    fn module_has_default(&mut self, usage: (FileId, ResolutionMode), module: Sym) -> bool {
         let files = self.files();
         if files.is_commonjs_import_of_esm_file(usage, module)
             && let Some(module_exports) = files.module_exports_name()
@@ -778,8 +1393,8 @@ impl Checker<'_, '_> {
             || self.has_export_by_name(module, known::default)
     }
 
-    /// `resolveExportByName(module, name, ..) != nil`: for a module with `export =`, a property of
-    /// the exported value.
+    /// `resolveExportByName(module, name, ..) != nil`. For a module with `export =`, it looks for a property of the
+    /// exported value.
     fn has_export_by_name(&mut self, module: Sym, name: Atom) -> bool {
         let files = self.files();
         match files.export(module, known::export_equals) {
@@ -788,11 +1403,10 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `errorNoModuleMemberSymbol`, `reportNonExportedMember`,
-    /// `reportInvalidImportEqualsExportMember`. The arguments are those of
-    /// `error_no_module_member_symbol`. 2724 comes with the suggested name, 2460 with the name it
-    /// is exported as.
-    fn why_no_module_member(
+    /// `errorNoModuleMemberSymbol`, `reportNonExportedMember`, `reportInvalidImportEqualsExportMember`. Takes the same
+    /// arguments as `error_no_module_member_symbol`. 2724 comes with the suggested name, 2460 with the name it's
+    /// exported as.
+    fn missing_module_member_error(
         &mut self,
         from: FileId,
         module: Sym,
@@ -802,8 +1416,8 @@ impl Checker<'_, '_> {
     ) -> (u32, Option<Sym>) {
         let files = self.files();
         let text = self.atoms().bytes(name);
-        // `getSuggestedSymbolForNonexistentModule`: for an identifier, not for a string literal,
-        // and only among module members (`SymbolFlagsModuleMember`).
+        // `getSuggestedSymbolForNonexistentModule`: only for an identifier, not a string literal, and only among module
+        // members (`SymbolFlagsModuleMember`).
         let is_identifier = !matches!(self.hir(from).text.get(start as usize), Some(b'"' | b'\''));
         let module_member = SymFlags::VARIABLE
             | SymFlags::FUNCTION
@@ -853,9 +1467,9 @@ impl Checker<'_, '_> {
         };
         let code = if !is_local(self, equals) {
             2305
-        } else if files.options.module >= crate::resolve::ModuleKind::Es2015 {
+        } else if self.module_options(from).module >= crate::resolve::ModuleKind::Es2015 {
             2595
-        } else if self.hir(from).is_js {
+        } else if self.hir(from).is_js() {
             2597
         } else {
             2616
@@ -873,8 +1487,8 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `errorOnImplicitAnyModule` with `isError`: 7016 at `at` for `spec`, which is one of the
-    /// `untyped_imports` of `file` in `mode`.
+    /// `errorOnImplicitAnyModule` with `isError`: reports 7016 at `at` for `spec`, which is one of `file`'s
+    /// `untyped_imports` in `mode`.
     pub(super) fn error_on_implicit_any_module(
         &mut self,
         file: FileId,
@@ -896,16 +1510,18 @@ impl Checker<'_, '_> {
                 let mut alternates = module.untyped_import_alternates.iter();
                 let alternate = alternates.find(|a| (a.0, a.1) == (spec, mode));
                 let alternate = alternate.map(|a| atoms.bytes(a.2));
+                self.note_search_of_program(at.0);
                 let hint = self.module_not_found_hint(text, atoms.bytes(package), alternate);
                 Reported::new(at, hint.code, hint.args)
             });
         let args = [Arg::Atom(spec), Arg::Path(atoms.bytes(path))];
-        let diagnostic = self.new_diagnostic_chain(error_info, at, 7016, &args);
+        let mut diagnostic = self.new_diagnostic_chain(error_info, at, 7016, &args);
+        diagnostic.subject = DiagnosticSubject::ModuleSpecifier(spec);
         self.add_diagnostic(diagnostic);
     }
 
-    /// `getModeForUsageLocation` for the argument of `require(spec)`: CommonJS. Falls back to the first mode the loader resolved `spec`
-    /// in, in the order of `Files::module_of_specifier`, if it did not resolve it as CommonJS.
+    /// `getModeForUsageLocation` for the argument of `require(spec)`: CommonJS. If the loader didn't resolve `spec` as
+    /// CommonJS, falls back to the first mode it did resolve it in, in the order of `Files::module_of_specifier`.
     fn require_resolution_mode(&self, file: FileId, spec: Atom) -> ResolutionMode {
         let module = self.files().module(file);
         [
@@ -922,8 +1538,9 @@ impl Checker<'_, '_> {
         .unwrap_or(ResolutionMode::Require)
     }
 
-    /// `getExternalModuleRequireArgument`: the argument of `require("m")` and its text, if `IsVariableDeclarationInitializedToRequire`
-    /// holds for `decl`: JavaScript, no `export`, no type annotation, and the initializer is the call itself.
+    /// `getExternalModuleRequireArgument`: the argument of `require("m")` and its text, if
+    /// `IsVariableDeclarationInitializedToRequire` is true for `decl`: JavaScript, no `export`, no type annotation, and
+    /// the initializer is the call itself.
     pub(super) fn external_module_require_argument(
         &self,
         file: FileId,
@@ -936,53 +1553,48 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── uninitialized variables ─────────────────────────────
 
-    /// `symbol.ValueDeclaration` of the symbol the identifier `e` resolves to, if that is a `var`,
-    /// `let` or `const` of this file: the binding name, and the declaration that contains it.
-    fn value_declaration_of_variable(&self, file: FileId, e: ExprId) -> Option<(PatId, VarDeclId)> {
+    /// `symbol.ValueDeclaration` of the symbol the identifier `e` resolves to, if that's a `var`, `let` or `const` of
+    /// this file. Returns the binding name and the declaration that contains it.
+    pub(super) fn value_declaration_of_variable(
+        &self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<(PatId, VarDeclId)> {
         let bound = self.bound(file);
-        let s = bound.symbols.get(bound.expr_symbol[e.idx()].idx())?;
+        let s = bound.symbols.get(bound.symbol_of_expr(e).idx())?;
         // `isParameter`, `isAlias`
         if !s.flags.intersects(SymFlags::VARIABLE)
             || s.flags.intersects(SymFlags::PARAMETER | SymFlags::ALIAS)
         {
             return None;
         }
-        let sym = self.files().sym(file, bound.expr_symbol[e.idx()]);
-        // In another file it is ambient, or an outer variable: initialized either way.
+        let sym = self.files().sym(file, bound.symbol_of_expr(e));
         let Some((of, Decl::Var(pat))) = self.files().value_declaration(sym) else {
             return None;
         };
-        if of != file {
+        // In an augmentation or another file it's ambient or an outer variable, so it's initialized either way.
+        if of != file || self.value_of_other_declaration(file, e).is_some() {
             return None;
         }
-        // `GetRootDeclaration`
-        let mut root = pat;
-        loop {
-            match bound.pat_parent[root.idx()] {
-                PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => root = outer,
-                PatParent::Var(d) => return Some((pat, d)),
-                _ => return None,
-            }
+        match root_declaration(bound, pat) {
+            PatParent::Var(d) => Some((pat, d)),
+            _ => None,
         }
     }
 
-    /// Whether `stmt` declares the variable of a `for`-`in` or a `for`-`of`.
+    /// True if `stmt` declares the variable of a `for`-`in` or a `for`-`of`.
     pub(super) fn declares_loop_variable(&self, file: FileId, stmt: StmtId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        matches!(bound.stmt_parent[stmt.idx()], Parent::Stmt(owner)
+        matches!(bound.parent_of_stmt(stmt), Parent::Stmt(owner)
             if matches!(hir[owner].kind, StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. } if left == stmt))
     }
 
-    /// `checkIdentifier`: whether the variable the identifier `e` reads, whose type is `declared`,
-    /// is assumed to be initialized at the start of its control flow container
-    /// (`assumeInitialized`).
+    /// `checkIdentifier`: true if the variable that the identifier `e` reads, whose type is `declared`, is assumed to
+    /// be initialized at the start of its control flow container (`assumeInitialized`).
     pub(super) fn assumes_initialized(&self, file: FileId, e: ExprId, declared: TypeId) -> bool {
-        // FOR SPEED: it is evaluated last, unless the answer depends on what has been asked before.
-        let is_never_initialized = (self.has_order_dependent_assignment_marks(file))
-            .then(|| self.is_never_initialized(file, e));
         let is_automatic = self.is_automatic_type(declared);
         if !is_automatic
-            && (!self.p.files.options.strict_null_checks
+            && (!self.reports_null_checks(file)
                 || declared == TypeId::UNKNOWN
                 || declared == TypeId::VOID
                 || self.is_any(declared))
@@ -990,7 +1602,7 @@ impl Checker<'_, '_> {
             return true;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let parent = bound.expr_parent[e.idx()];
+        let parent = bound.parent_of_expr(e);
         if hir.kind == FileKind::Declaration || matches!(parent, Parent::None) {
             return true;
         }
@@ -1005,20 +1617,18 @@ impl Checker<'_, '_> {
         {
             return true;
         }
-        // `x!`. Not `(x)!`: only the immediate syntactic parent counts.
+        // `x!`, but not `(x)!`: only the immediate syntactic parent counts.
         if let Parent::Expr(x) = parent
             && matches!(hir[x].kind, ExprKind::NonNull(_))
             && !is_parenthesized(hir, e)
         {
             return true;
         }
-        if !is_automatic
-            && (bound.is_in_type_query(e) || hir.is_in_ambient_or_type_node(hir.node(e)))
-        {
-            return true;
-        }
-        // `isSameScopedBindingElement`. FOR SPEED: nodes in the pattern are numbered before the
-        // initializer.
+        let is_in_type_query_or_ambient = || {
+            !is_automatic
+                && (bound.is_in_type_query(e) || hir.is_in_ambient_or_type_node(hir.node(e)))
+        };
+        // `isSameScopedBindingElement`. FOR SPEED: nodes in the pattern are numbered before the initializer.
         if decl.pat != pat && e.0 < decl.init.0 {
             let binding_element = hir.find_ancestor_kind(hir.node(e), Kind::BindingElement);
             if binding_element.is_some() && hir.get_root_declaration(binding_element) == hir.node(d)
@@ -1026,20 +1636,26 @@ impl Checker<'_, '_> {
                 return true;
             }
         }
-        // `isOuterVariable`, which uses the flow container before it is moved out of function
-        // expressions.
-        let declared_in = bound.stmt_parent[stmt.idx()];
+        // `isOuterVariable`, which uses the flow container before it's moved out of function expressions.
+        let declared_in = bound.parent_of_stmt(stmt);
         if self.get_control_flow_container(file, parent)
             == self.get_control_flow_container(file, declared_in)
         {
-            return false;
+            return is_in_type_query_or_ambient();
         }
-        // Its assignments by the time this code runs are unknown, unless it is never assigned.
-        !is_never_initialized.unwrap_or_else(|| self.is_never_initialized(file, e))
+        // It's an outer variable, so what's been assigned by the time this code runs is unknown, unless it's never
+        // assigned.
+        !self.is_never_initialized(file, e) || is_in_type_query_or_ambient()
     }
 
     /// `isNeverInitialized` of `checkIdentifier`, for the identifier `e`.
     fn is_never_initialized(&self, file: FileId, e: ExprId) -> bool {
+        self.is_declared_without_initializer(file, e)
+            && !self.is_symbol_assigned_definitely(file, self.bound(file).symbol_of_expr(e))
+    }
+
+    /// The part of `isNeverInitialized` that comes before `isSymbolAssignedDefinitely`.
+    fn is_declared_without_initializer(&self, file: FileId, e: ExprId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let Some((pat, d)) = self.value_declaration_of_variable(file, e) else {
             return false;
@@ -1052,7 +1668,6 @@ impl Checker<'_, '_> {
             && decl.init.is_none()
             && !decl.flags.contains(Flags::DEFINITE)
             && self.is_mutable_local_variable_declaration(file, d)
-            && !self.is_symbol_assigned_definitely(file, bound.expr_symbol[e.idx()])
     }
 
     /// `isMutableLocalVariableDeclaration`
@@ -1064,18 +1679,17 @@ impl Checker<'_, '_> {
             // `IsGlobalSourceFile`
             && !(stmt.is_some()
                 && matches!(hir[stmt].kind, StmtKind::Var(_))
-                && matches!(bound.stmt_parent[stmt.idx()], Parent::File)
+                && matches!(bound.parent_of_stmt(stmt), Parent::File)
                 && !self.files().module(file).is_module())
     }
 
-    /// 2564: a property that requires a value has no initializer and is not definitely assigned in
-    /// the constructor.
-    /// `checkPropertyInitialization`
+    /// `checkPropertyInitialization`. Reports 2564: a property that requires a value has no initializer and isn't
+    /// definitely assigned in the constructor.
     pub(super) fn check_property_initialization(&mut self, file: FileId, c: ClassId) {
-        let (options, hir) = (&self.p.files.options, self.hir(file));
+        let hir = self.hir(file);
         let class = &hir[c];
-        if !options.strict_null_checks
-            || !options.strict_property_initialization
+        if !self.reports_null_checks(file)
+            || !self.module_options(file).strict_property_initialization
             || hir.kind == FileKind::Declaration
             || class.flags.contains(Flags::AMBIENT)
         {
@@ -1103,8 +1717,8 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            // The name of the symbol, and `getTypeOfSymbol` of the declaration: the declared type,
-            // with `this` uninstantiated.
+            // The symbol's name, and `getTypeOfSymbol` of the declaration: the declared type, with `this`
+            // uninstantiated.
             let (name, ty) = match self.declared_member_name(file, member.key) {
                 Some(name) => {
                     let sym = self.class_sym(file, c);
@@ -1112,8 +1726,8 @@ impl Checker<'_, '_> {
                     let Some((prop, _)) = self.prop_ref(instance, name) else {
                         continue;
                     };
-                    // The declarations of one symbol have one type: that of `m: string = ""; m?: number`
-                    // is `string`. A declaration that `declareSymbolEx` refused has a symbol of its own.
+                    // A symbol's declarations share one type: `m: string = ""; m?: number` has type `string`. A
+                    // declaration that `declareSymbolEx` rejected has its own symbol.
                     let own = (self.bound(file).member_symbol[m.idx()].is_some())
                         .then(|| self.symbol_of_member(file, m));
                     let ty = match prop.source {
@@ -1124,13 +1738,13 @@ impl Checker<'_, '_> {
                     };
                     (Some(name), ty)
                 }
-                // `[k]: T` is subject to the check whatever `k` is.
+                // `[k]: T` is checked whatever `k` is.
                 None if matches!(member.key, PropKey::Computed(_)) => (None, None),
                 None => continue,
             };
             let ty = match ty {
                 Some(ty) => ty,
-                // The type includes `undefined`, except that of an `accessor` field.
+                // The type includes `undefined`, except for an `accessor` field.
                 None if member.flags.contains(Flags::OPTIONAL)
                     && !member.flags.contains(Flags::ACCESSOR) =>
                 {
@@ -1145,8 +1759,8 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            // `isPropertyInitializedInConstructor`: the reference is `this.name`, or `this[k]` for
-            // the name `[k]`, whatever symbol that declares.
+            // `isPropertyInitializedInConstructor`: the reference is `this.name`, or `this[k]` for the name `[k]`,
+            // whatever symbol that declares.
             let is_assigned = constructor.is_some_and(|func| {
                 let key = match member.key {
                     PropKey::Computed(k) => self.access_key(file, k),
@@ -1165,92 +1779,110 @@ impl Checker<'_, '_> {
 
     /// `getControlFlowContainer` for a direct child of `parent`.
     pub(super) fn get_control_flow_container(&self, file: FileId, mut parent: Parent) -> Container {
+        // As in `enclosing_scope_of_expr`.
+        const UNCACHED_STEPS: usize = 32;
         let bound = self.bound(file);
-        loop {
+        let mut steps = 0;
+        let mut passed = Vec::new();
+        let container = loop {
             let func = match parent {
                 Parent::FnBody(f) => f,
                 Parent::ParamDefault(p) => bound.param_fn[p.idx()],
                 Parent::MemberInit(m)
                     if matches!(bound.member_owner[m.idx()], MemberOwner::Class(_)) =>
                 {
-                    return Container::Member(m);
+                    break Container::Member(m);
                 }
-                Parent::Module(m) => return Container::Module(m),
-                Parent::File => return Container::File,
-                Parent::None => return Container::Other,
+                Parent::Module(m) => break Container::Module(m),
+                Parent::File => break Container::File,
+                Parent::None => break Container::Other,
                 _ => {
-                    parent = self.parent_of_node(file, parent);
+                    if steps >= UNCACHED_STEPS
+                        && let Some(at) = Passed::of(parent)
+                    {
+                        if let Some(&known) = self.containers_inside.borrow().get(&(file, at)) {
+                            break known;
+                        }
+                        passed.push(at);
+                    }
+                    steps += 1;
+                    parent = match parent {
+                        Parent::Expr(x) if x.is_some() => bound.parent_of_expr(x),
+                        Parent::Stmt(s) if s.is_some() => bound.parent_of_stmt(s),
+                        _ => self.parent_of_node(file, parent),
+                    };
                     continue;
                 }
             };
             match self.immediately_invoked_container(file, func) {
                 Some(it) => parent = it,
-                None => return Container::Fn(func),
+                None => break Container::Fn(func),
             }
+        };
+        if !passed.is_empty() {
+            let mut known = self.containers_inside.borrow_mut();
+            known.extend(passed.into_iter().map(|it| ((file, it), container)));
         }
+        container
     }
 
-    /// `node.Parent` of the node `parent` represents, as far as `Parent` can express it: a pattern
-    /// is skipped. `None`: for a member of a type literal and for a function type, whose parents
-    /// are not stored.
+    /// `node.Parent` of the node that `parent` represents, as far as `Parent` can express it. Patterns are skipped.
+    /// Returns `Parent::None` for a member of a type literal and for a function type, whose parents aren't stored.
     pub(super) fn parent_of_node(&self, file: FileId, parent: Parent) -> Parent {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let of_class = |c: ClassId| bound.class_owner[c.idx()].to_parent();
-        let of_member = |m: MemberId| match bound.member_owner[m.idx()] {
-            MemberOwner::Class(c) => of_class(c),
+        let parent_of_class = |c: ClassId| bound.class_owner[c.idx()].to_parent();
+        let parent_of_member = |m: MemberId| match bound.member_owner[m.idx()] {
+            MemberOwner::Class(c) => parent_of_class(c),
             MemberOwner::Interface(i) => Parent::Stmt(hir[i].stmt),
             _ => Parent::None,
         };
-        let of_fn = |f: FnId| match bound.fns[f.idx()].owner {
+        let parent_of_fn = |f: FnId| match bound.fns[f.idx()].owner {
             FnOwner::Expr(x) => Parent::Expr(x),
             FnOwner::Stmt(s) => Parent::Stmt(s),
-            FnOwner::Member(m) => of_member(m),
+            FnOwner::Member(m) => parent_of_member(m),
             _ => Parent::None,
         };
-        let of_pattern = |mut pat: PatId| loop {
-            match bound.pat_parent[pat.idx()] {
-                PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => pat = outer,
-                PatParent::Var(d) => return Parent::VarInit(d),
-                PatParent::Param(p) => return Parent::ParamDefault(p),
-                PatParent::None => return Parent::None,
-            }
+        let parent_of_pattern = |pat: PatId| match root_declaration(bound, pat) {
+            PatParent::Var(d) => Parent::VarInit(d),
+            PatParent::Param(p) => Parent::ParamDefault(p),
+            _ => Parent::None,
         };
         match parent {
             Parent::None | Parent::File => Parent::None,
             Parent::Expr(x) if x.is_none() => Parent::None,
-            Parent::Expr(x) => bound.expr_parent[x.idx()],
+            Parent::Expr(x) => bound.parent_of_expr(x),
             Parent::Stmt(s) if s.is_none() => Parent::None,
-            Parent::Stmt(s) => bound.stmt_parent[s.idx()],
+            Parent::Stmt(s) => bound.parent_of_stmt(s),
             Parent::VarInit(d) => Parent::Stmt(bound.var_stmt[d.idx()]),
-            Parent::Prop(p) | Parent::PropKey(_, p) => Parent::Expr(bound.prop_owner[p.idx()]),
+            Parent::Prop(p) | Parent::PropKey(p) => Parent::Expr(bound.prop_owner[p.idx()]),
             Parent::Case(c) => Parent::Stmt(bound.case_stmt[c.idx()]),
-            Parent::FnBody(f) => of_fn(f),
-            Parent::ParamDefault(p) => of_fn(bound.param_fn[p.idx()]),
-            Parent::MemberInit(m) => of_member(m),
-            Parent::PatPropDefault(p) | Parent::PatKey(p) => of_pattern(hir[p].value),
-            Parent::PatElemDefault(p) => of_pattern(hir[p].pat),
-            // The name and the decorators of a member or a parameter are its children.
+            Parent::FnBody(f) => parent_of_fn(f),
+            Parent::ParamDefault(p) => parent_of_fn(bound.param_fn[p.idx()]),
+            Parent::MemberInit(m) => parent_of_member(m),
+            Parent::PatPropDefault(p) | Parent::PatKey(p) => parent_of_pattern(hir[p].value),
+            Parent::PatElemDefault(p) => parent_of_pattern(hir[p].pat),
+            // A member's or parameter's name and decorators are its children.
             Parent::MethodKey(p) => match hir[hir[p].value].kind {
                 ExprKind::Fn(f) => Parent::FnBody(f),
                 _ => Parent::None,
             },
-            Parent::MemberKey(m) | Parent::Decorator(_, DecoratorOwner::Member(m)) => {
+            Parent::MemberKey(m) | Parent::MemberDecorator(m) => {
                 if hir[m].func.is_some() {
                     Parent::FnBody(hir[m].func)
                 } else {
                     Parent::MemberInit(m)
                 }
             }
-            Parent::Decorator(_, DecoratorOwner::Param(p)) => Parent::ParamDefault(p),
-            Parent::ClassExtends(c) | Parent::Decorator(c, DecoratorOwner::Class(_)) => of_class(c),
+            Parent::ParamDecorator(p) => Parent::ParamDefault(p),
+            Parent::ClassExtends(c) | Parent::ClassDecorator(c) => parent_of_class(c),
             Parent::EnumInit(m) => Parent::Stmt(hir[bound.enum_member_owner[m.idx()]].stmt),
             Parent::Module(m) => Parent::Stmt(hir[m].stmt),
         }
     }
 
-    /// `getControlFlowContainer`: a static block is not function-like, and an immediately invoked
-    /// function expression (`GetImmediatelyInvokedFunctionExpression`), `async` or not, belongs to
-    /// the enclosing container. Returns the class or the call, if `f` is one of these.
+    /// `getControlFlowContainer`: a static block isn't function-like, and an immediately invoked function expression
+    /// (`GetImmediatelyInvokedFunctionExpression`), `async` or not, belongs to the enclosing container. Returns the
+    /// class or the call if `f` is one of these.
     fn immediately_invoked_container(&self, file: FileId, f: FnId) -> Option<Parent> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         match (hir[f].kind, bound.fns[f.idx()].owner) {
@@ -1261,7 +1893,7 @@ impl Checker<'_, '_> {
             (FnKind::Expr | FnKind::Arrow, FnOwner::Expr(e))
                 if self.is_immediately_invoked(file, f) =>
             {
-                Some(bound.expr_parent[e.idx()])
+                Some(bound.parent_of_expr(e))
             }
             _ => None,
         }
@@ -1269,28 +1901,632 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── unresolved names ─────────────────────────────
 
-    /// `getResolvedSymbol`, where `resolveName` finds nothing for the identifier `e`. The error is
-    /// created on the first call, so `addDiagnostic` discards it or not by the state of that call.
-    /// In another file that depends on the order of the files: `check_file` of that file decides.
+    /// `getResolvedSymbol`, where `resolveName` finds nothing for the identifier `e`. The check of the file that `e` is in
+    /// always reports it. TypeScript 7.0 reports it on the first call, and loses it if that's while a type is printed two
+    /// messages deep.
     pub(super) fn note_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
-        if self.task.file == Some(file) {
-            let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
-            if *self.unknown_symbols.entry(e).or_insert(is_discarded) {
-                return;
+        let hir = self.hir(file);
+        self.keep_unreached_jsdoc_until_checked(file, hir[e].pos);
+        if self.task.file != Some(file) {
+            self.note_error_in(file);
+            // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
+            if hir.is_in_with(hir[e].pos) {
+                self.note_effect_on_errors_of(file);
+                self.note_encounter((file, hir[e].pos, hir[e].end), 0);
+                (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
             }
+        } else if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
+            self.note_encounter((file, hir[e].pos, hir[e].end), 0);
         }
         self.unresolved_identifiers.push((file, e, name));
+        // Inside two messages, the errors of the aliases would be discarded.
+        if self.serialization_level < MAX_SERIALIZATION_LEVEL {
+            self.resolve_aliases_in_reach(file, e, name);
+            self.resolve_global_aliases_in_reach(file, e, name);
+        }
     }
 
-    /// `addLazyDiagnostic`, which `onFailedToResolveSymbol` is wrapped in in checker.ts. Choosing the message queries the members of
-    /// classes, which would close a cycle with a query in flight. So it is reported when no query is in flight.
+    /// The scope of the identifier `e` of `file`, which `resolveName` finds nothing for, if `onFailedToResolveSymbol`
+    /// gets to `getSuggestedSymbolForNonexistentSymbol`, as far as the symbol tables tell.
+    fn scope_searched_for_suggestion(
+        &self,
+        file: FileId,
+        e: ExprId,
+        name: Atom,
+    ) -> Option<ScopeId> {
+        let (files, bound) = (self.files(), self.bound(file));
+        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
+        if !files.failed_lookups_of(file, e).is_empty()
+            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
+        {
+            return None;
+        }
+        let i = bound.free_idents.binary_search_by_key(&e, |ident| ident.0);
+        let scope = bound.free_idents[i.ok()?].1;
+        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
+        // suggestion for a name that has another meaning.
+        let is_searched = !super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
+            && files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_none()
+            // `checkAndReportErrorForInvalidInitializer`
+            && files
+                .resolve(file, scope, name, SymFlags::VALUE, true)
+                .is_ok();
+        is_searched.then_some(scope)
+    }
+
+    /// `getSuggestionForSymbolNameLookup(globals, ..)` for the identifier `e`: `tryResolveAlias` on each alias among
+    /// the globals that hasn't the meaning by itself. It gets there if no table before `globals` has a suggestion.
+    /// The tables have the targets of all but `Files::global_aliases_resolved_by_types`. The suggestion itself is
+    /// for `report_unresolved_identifiers` to find.
+    fn resolve_global_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let files = self.files();
+        let aliases = files.global_aliases_resolved_by_types;
+        if aliases.is_empty() {
+            return;
+        }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
+        if self.is_prefix_known_to_be_missing(file, e, name) {
+            return;
+        }
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let suggested = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            meaning,
+            &mut &mut *self,
+            SuggestionGlobals::Skipped(None),
+        );
+        if !matches!(suggested, Ok(None)) {
+            return;
+        }
+        for &alias in aliases {
+            if !files.flags(alias).intersects(meaning) {
+                let _ = self.try_resolve_alias_ex(alias, false);
+            }
+        }
+    }
+
+    /// `getSuggestedSymbolForNonexistentSymbol` resolves the aliases in reach of the identifier `e`, while the query
+    /// that checks `e` is in progress. If the target of one of them depends on that query, it's circular.
+    fn resolve_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let (files, bound) = (self.files(), self.bound(file));
+        if self.stack.is_empty() {
+            return;
+        }
+        if self.aliases_of_properties.0 != file {
+            let until = self.unresolved_until(file);
+            let first_marks = match until {
+                0 => Vec::new(),
+                _ => self.first_marks_of_missing(file),
+            };
+            self.aliases_of_properties = (file, until, first_marks);
+        }
+        let pos = self.hir(file)[e].pos;
+        if pos >= self.aliases_of_properties.1 {
+            return;
+        }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
+        // The check of an earlier file resolves the aliases. The file's own check doesn't resolve the ones in reach of a
+        // name that it has marked.
+        let mut marked = Vec::new();
+        match self.task.file {
+            Some(visited) if visited == file => {
+                let first_marks = self.aliases_of_properties.2.iter();
+                marked =
+                    (first_marks.filter(|it| pos >= it.1).map(|it| it.0)).collect::<Vec<Sym>>();
+                if !marked.is_empty() {
+                    self.keep_until_checked();
+                    let mut in_reach = self.aliases_of_properties_in_reach(file, scope);
+                    if in_reach.all(|(alias, _)| marked.contains(&alias)) {
+                        return;
+                    }
+                }
+            }
+            Some(visited)
+                if !bound.import_equals_scope.is_empty()
+                    && !self.is_checked_no_later_than(visited, file) =>
+            {
+                self.keep_until_checked();
+            }
+            _ => {}
+        }
+        let is_in_type_query = bound.is_in_type_query(e);
+        // FOR SPEED: the aliases in reach are resolved one after the other, not each from the one before.
+        if is_in_type_query
+            && (self.reporting_nonexistent.iter())
+                .any(|&(file, e, _)| self.bound(file).is_in_type_query(e))
+        {
+            return;
+        }
+        if self.is_prefix_known_to_be_missing(file, e, name) {
+            return;
+        }
+        // `links.resolvedSymbol` isn't set yet, so a query that gets to `e` again looks it up again, without the aliases
+        // in progress.
+        // An access of the identifier has the error type then, too.
+        let outer = self.reporting_nonexistent.len();
+        let (hir, depth) = (self.hir(file), self.stack.len());
+        self.resolving_aliases_in_reach.push(depth);
+        self.reporting_nonexistent.push((file, e, depth));
+        let mut accessed = e;
+        while let Parent::Expr(access) = bound.parent_of_expr(accessed)
+            && let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = hir[access].kind
+            && obj == accessed
+        {
+            self.reporting_nonexistent.push((file, access, depth));
+            accessed = access;
+        }
+        // `checkVariableLikeDeclaration` and `checkTypeParameter` check a type node before they ask for the type, so none of
+        // the queries in progress are.
+        let resolution_start = self.resolution_start;
+        if is_in_type_query {
+            self.resolution_start = depth;
+        }
+        // The target of a global alias is a module. `try_resolve_alias` returns `None` for an alias in progress.
+        let before = (self.cycles, self.taints);
+        let is_cacheable = marked.is_empty()
+            && self.alias_targets_in_progress.is_empty()
+            && !self.is_any_alias_target_in_progress();
+        let known = std::mem::take(&mut self.suggestions_among_globals);
+        let found = SuggestionsAmongGlobals::default();
+        let _ = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+            &mut AliasesInReach(self, marked),
+            SuggestionGlobals::Skipped(is_cacheable.then_some((&known, &found))),
+        );
+        // `report_unresolved_identifiers` finds the same, unless something in progress was asked for.
+        if (self.cycles, self.taints) == before {
+            let found = found.into_inner().among_locals;
+            known.borrow_mut().among_locals.extend(found);
+        }
+        self.suggestions_among_globals = known;
+        self.resolution_start = resolution_start;
+        self.reporting_nonexistent.truncate(outer);
+        self.resolving_aliases_in_reach.pop();
+    }
+
+    /// The end of the part of `file` where a name that isn't found can be the first to resolve an alias whose target
+    /// isn't in the symbol tables: the first import or export at the top of the file of a name that isn't found, or the
+    /// first import from the file itself that resolves such an export. Its check, and whatever asks for the type of the
+    /// module, resolves the aliases in reach before anything depends on them.
+    fn unresolved_until(&self, file: FileId) -> u32 {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        let aliases = || {
+            let symbols = (0..bound.symbols.len()).map(|i| crate::bind::SymbolId(i as u32));
+            let symbols = symbols.map(|symbol| files.sym(file, symbol));
+            symbols.filter(|&symbol| files.flags(symbol).contains(SymFlags::ALIAS))
+        };
+        let has_alias_of_property = aliases().any(|alias| {
+            !files.flags(alias).intersects(SymFlags::VALUE)
+                && (files.resolve_alias(alias).is_none() || files.has_symbol_to_combine(alias))
+        });
+        if !has_alias_of_property {
+            return 0;
+        }
+        let module = files.sym(file, bound.file_symbol);
+        let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
+        // Each one's name as an export of the file, and its start if it's an identifier at the top of the file.
+        let missing: Vec<(Option<Atom>, Option<u32>)> = aliases()
+            .flat_map(|alias| {
+                files
+                    .decls_of(alias)
+                    .to_vec()
+                    .into_iter()
+                    .map(move |it| (alias, it))
+            })
+            .filter_map(|(alias, (of, decl))| {
+                let mut is_access = false;
+                let (s, scope, name, exported) = match decl {
+                    _ if of != file => return None,
+                    Decl::ExportSpec(x) if !hir[hir[x].export].has_module_specifier => {
+                        let export = hir[x].export;
+                        (
+                            hir[export].stmt,
+                            bound.export_scope[export.idx()],
+                            hir[x].local,
+                            hir[x].exported,
+                        )
+                    }
+                    Decl::ExportExpr(s) => {
+                        let (mut e, exported) = match hir[s].kind {
+                            StmtKind::ExportDefault(e) => (e, known::default),
+                            StmtKind::ExportAssign(e) => (e, known::export_equals),
+                            _ => return None,
+                        };
+                        while let ExprKind::Dot { obj, .. } = hir[e].kind {
+                            (e, is_access) = (obj, true);
+                        }
+                        let ExprKind::Ident(name) = hir[e].kind else {
+                            return None;
+                        };
+                        let i = bound.free_idents.binary_search_by_key(&e, |it| it.0);
+                        (s, bound.free_idents[i.ok()?].1, name, exported)
+                    }
+                    Decl::ImportEquals(x) => {
+                        let ImportEqualsTarget::Entity(names) = hir[x].target else {
+                            return None;
+                        };
+                        let name = (!names.is_empty()).then(|| hir[names.at(0)].text)?;
+                        let scope = bound.import_equals_scope[x.idx()];
+                        (hir[x].stmt, scope, name, hir[x].name)
+                    }
+                    _ => return None,
+                };
+                if scope.is_none() || files.resolve_name(file, scope, name, all).is_some() {
+                    return None;
+                }
+                let is_export = files.export(module, exported) == Some(alias);
+                let is_at_top = !is_access && matches!(bound.parent_of_stmt(s), Parent::File);
+                Some((
+                    is_export.then_some(exported),
+                    is_at_top.then(|| hir[s].start),
+                ))
+            })
+            .collect();
+        // The target of each of two aliases can depend on the other one.
+        let may_depend_on_alias = |&(of, decl): &(FileId, Decl)| match decl {
+            Decl::ImportEquals(x) if of == file => match hir[x].target {
+                ImportEqualsTarget::Entity(names) if !names.is_empty() => {
+                    let (scope, name) = (bound.import_equals_scope[x.idx()], names.at(0));
+                    scope.is_none()
+                        || files
+                            .resolve_name(file, scope, hir[name].text, all)
+                            .is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let is_only_alias = || {
+            aliases()
+                .filter(|&alias| files.decls_of(alias).iter().any(may_depend_on_alias))
+                .nth(1)
+                .is_none()
+        };
+        let first = missing.iter().filter_map(|it| it.1).min();
+        if first.is_some() {
+            let until = files.rank_of_file(file) as usize;
+            let mut checked = files.visit_order().iter().take(until.saturating_add(1));
+            let is_imported = checked.any(|&other| {
+                let importer = files.module(other);
+                let may_resolve = match other == file {
+                    true => !is_only_alias(),
+                    false => !importer.is_leaf(),
+                };
+                may_resolve
+                    && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
+                        target == file
+                            && files.module_of_specifier_as(other, spec, mode) == Some(module)
+                    })
+            });
+            if is_imported {
+                return 0;
+            }
+        }
+        let first = first.unwrap_or(u32::MAX);
+        match missing.iter().any(|it| it.0.is_some()) && is_only_alias() {
+            true => first.min(self.first_import_of_missing(file, module, &missing)),
+            false => first,
+        }
+    }
+
+    /// Each `import a = b.c` in reach of an assigned name that isn't found, and the first identifier of `file` whose check
+    /// calls `markNodeAssignments` where that looks up the name.
+    fn first_marks_of_missing(&self, file: FileId) -> Vec<(Sym, u32)> {
+        let mut first_marks: Vec<(Sym, u32)> = Vec::new();
+        // The check of an earlier file gets to the names of `file` before that file's check marks anything.
+        if self.task.file != Some(file) {
+            return first_marks;
+        }
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        if bound.import_equals_scope.is_empty() {
+            return first_marks;
+        }
+        let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        // `true`: the name's lookup asks for the type of a class that the alias depends on, before it resolves the alias.
+        let mut missing: Vec<(ExprId, Vec<(Sym, bool)>)> = (bound.free_idents.iter())
+            .filter(|&&(e, scope)| {
+                let target = || bound.get_assignment_target_kind(hir, e);
+                matches!(hir[e].kind, ExprKind::Ident(name)
+                    if target() != AssignmentKind::None
+                        && files.resolve_name(file, scope, name, value).is_none())
+            })
+            .map(|&(e, scope)| {
+                // `checkAndReportErrorForMissingPrefix` gets the types of the classes around the name first.
+                let classes = self.classes_around_this(file, e);
+                let depends_on_class = |i: ImportEqualsId| {
+                    let ImportEqualsTarget::Entity(names) = hir[i].target else {
+                        return false;
+                    };
+                    let scope = bound.import_equals_scope[i.idx()];
+                    !names.is_empty()
+                        && scope.is_some()
+                        && files
+                            .resolve_name(file, scope, hir[names.at(0)].text, SymFlags::all())
+                            .is_some_and(|class| classes.contains(&class))
+                };
+                let aliases = self.aliases_of_properties_in_reach(file, scope);
+                let aliases = aliases.map(|(alias, i)| (alias, depends_on_class(i)));
+                (e, aliases.collect())
+            })
+            .filter(|it: &(ExprId, Vec<_>)| !it.1.is_empty())
+            .collect();
+        if missing.is_empty() {
+            return first_marks;
+        }
+        missing.shared_sort_by_key(|it| hir[it.0].pos);
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
+                || !(self.is_declared_without_initializer(file, e)
+                    || self.is_captured_with_outer_flow(file, symbol, e))
+            {
+                continue;
+            }
+            let Some(function) = self.function_that_declares(file, symbol) else {
+                continue;
+            };
+            let (marked, pos) = (std::iter::once(function).collect(), hir[e].pos);
+            let mut aliases: Vec<(Sym, bool)> = Vec::new();
+            for (_, reached) in missing
+                .iter()
+                .filter(|it| super::flow::is_marked(hir, &marked, hir.node(it.0)))
+            {
+                for &alias in reached {
+                    if !aliases.iter().any(|it| it.0 == alias.0) {
+                        aliases.push(alias);
+                    }
+                }
+            }
+            aliases.retain(|&(alias, depends_on_class)| {
+                !depends_on_class && !first_marks.iter().any(|it| it.0 == alias && it.1 <= pos)
+            });
+            if aliases.is_empty()
+                || bound.is_unchecked(e.idx())
+                || self.is_left_out_of_walk(file, e)
+                || self.deferral_depth(file, e) != 0
+            {
+                continue;
+            }
+            for (alias, _) in aliases {
+                match first_marks.iter_mut().find(|it| it.0 == alias) {
+                    Some((_, first)) => *first = pos.min(*first),
+                    None => first_marks.push((alias, pos)),
+                }
+            }
+        }
+        first_marks
+    }
+
+    /// The classes whose types `checkAndReportErrorForMissingPrefix` gets for the identifier `e`.
+    fn classes_around_this(&self, file: FileId, e: ExprId) -> Vec<Sym> {
+        let hir = self.hir(file);
+        let mut at = hir.get_this_container(hir.node(e));
+        let mut classes = Vec::new();
+        while hir.parent(at).is_some() {
+            at = hir.parent(at);
+            if let Some(class) = hir.class_of(at).some() {
+                classes.push(self.class_sym(file, class));
+            }
+        }
+        classes
+    }
+
+    /// Each `import a = b.c` among the locals of `scope` and the ones around it whose target isn't in the symbol tables.
+    fn aliases_of_properties_in_reach(
+        &self,
+        file: FileId,
+        scope: ScopeId,
+    ) -> impl Iterator<Item = (Sym, ImportEqualsId)> {
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        std::iter::successors(scope.some(), |at| bound.scopes[at.idx()].parent.some())
+            .flat_map(|at| bound.table(bound.scopes[at.idx()].locals).iter())
+            .filter_map(move |&(_, id)| match bound.symbol(id).decls.first() {
+                Some(&Decl::ImportEquals(i)) => Some((files.sym(file, id), i)),
+                _ => None,
+            })
+            .filter(move |&(alias, i)| {
+                matches!(hir[i].target, ImportEqualsTarget::Entity(_))
+                    && files.resolve_alias(alias).is_none()
+            })
+    }
+
+    /// True if `checkSourceFile` doesn't get to the identifier `e`, whatever has been checked so far: it's in the body of
+    /// a `with`, a decorator where none is allowed, or a module specifier.
+    fn is_left_out_of_walk(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound, pos) = (self.hir(file), self.bound(file), self.hir(file)[e].pos);
+        let is_in = |it: ExprId| {
+            it.is_some() && (self.start_of(file, it)..self.end_of_expr(file, it)).contains(&pos)
+        };
+        let required = hir.import_equals.iter().map(|import| import.expression);
+        let mut specifiers = hir.specifier_expressions.iter().copied().chain(required);
+        hir.is_in_with(pos)
+            || bound.rejected_decorators.iter().any(|&it| is_in(it))
+            || (hir.stray_decorators.iter()).any(|&(start, end)| (start..end).contains(&pos))
+            || specifiers.any(is_in)
+            || self.is_in_left_out_function(pos)
+    }
+
+    /// The first import of `file` from itself that resolves one of the exports `missing`.
+    fn first_import_of_missing(
+        &self,
+        file: FileId,
+        module: Sym,
+        missing: &[(Option<Atom>, Option<u32>)],
+    ) -> u32 {
+        let (files, hir) = (self.files(), self.hir(file));
+        let is_own = |spec: Atom, mode: ResolutionMode| {
+            spec.is_some() && files.module_of_specifier_as(file, spec, mode) == Some(module)
+        };
+        let resolves = |name: Atom| missing.iter().any(|it| it.0 == Some(name));
+        let is_name = |name: Atom| name != known::default && name != known::export_equals;
+        let resolves_names = || (missing.iter()).any(|it| it.0.is_some_and(is_name));
+        let mut first = u32::MAX;
+        for import in &hir.imports {
+            if !is_own(import.spec, files.mode_of_import(file, import.mode)) {
+                continue;
+            }
+            let is_missing = match (import.default.is_some(), import.namespace.is_some()) {
+                (false, true) => true,
+                (true, true) => resolves_names() || resolves(known::default),
+                (has_default, false) => {
+                    let has_names = !import.named.is_empty();
+                    (has_default || has_names) && resolves(known::export_equals)
+                        || has_default && resolves(known::default)
+                        || import.named.iter().any(|it| {
+                            let name = hir[it].imported;
+                            match files.export(module, name) {
+                                Some(_) => resolves(name),
+                                // `reportNonExportedMember`
+                                None => {
+                                    name != known::default
+                                        && resolves_names()
+                                        && files.export(module, known::default).is_none()
+                                }
+                            }
+                        })
+                }
+            };
+            if is_missing {
+                first = first.min(hir[import.stmt].start);
+            }
+        }
+        for export in &hir.exports {
+            if is_own(export.spec, files.mode_of_import(file, export.mode))
+                && (export.items.iter())
+                    .any(|it| resolves(hir[it].local) || resolves(known::export_equals))
+            {
+                first = first.min(hir[export.stmt].start);
+            }
+        }
+        for import in &hir.import_equals {
+            if resolves(known::export_equals)
+                && is_own(import.target.spec(), files.mode_of_require(file))
+            {
+                first = first.min(hir[import.stmt].start);
+            }
+        }
+        for it in &hir.specifier_uses {
+            let mode = match it.kind {
+                SpecifierKind::ImportType | SpecifierKind::ImportCall => {
+                    files.mode_of_import(file, it.mode)
+                }
+                SpecifierKind::RequireCall => files.mode_of_require(file),
+                _ => continue,
+            };
+            let is_resolved =
+                it.kind != SpecifierKind::ImportType || resolves(known::export_equals);
+            if is_resolved && is_own(it.spec, mode) {
+                first = first.min(it.pos);
+            }
+        }
+        first
+    }
+
+    #[cold]
+    fn reports_identifier_of_later_file(&self, visited: FileId, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        hir.is_js()
+            && self.is_checked_no_later_than(visited, file)
+            && self.unchecked_jsdoc_types(file).contain(hir[e].pos)
+            && !self.was_discarded_by_earlier_file((file, hir[e].pos))
+    }
+
+    /// True if the check of an earlier file got to the error at this position first, and discarded it.
+    #[cold]
+    pub(super) fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
+        let met = self
+            .p
+            .errors_met_by_earlier_files
+            .lock()
+            .get(&name)
+            .copied();
+        met.or_else(|| self.errors_met_in_later_files.get(&name).copied())
+            .is_some_and(|it| it.1)
+    }
+
+    /// Records that the check of an earlier file gets to an error at `pos` in `file`. If the first one to get there
+    /// discards it, the check of `file` doesn't report it either. See `Program::errors_met_by_earlier_files`.
+    #[cold]
+    pub(super) fn note_error_met_in_later_file(
+        &mut self,
+        file: FileId,
+        pos: u32,
+        is_discarded: bool,
+    ) {
+        let ranks = |f: FileId| self.p.files.rank_of_file(f);
+        let Some(rank) = self.task.file.map(ranks).filter(|&rank| rank < ranks(file)) else {
+            return;
+        };
+        self.note_effect_on_errors_of(file);
+        if self.errors_met_in_later_files.contains_key(&(file, pos)) {
+            return;
+        }
+        if is_discarded {
+            self.discard_task_unless_first();
+        }
+        (self.errors_met_in_later_files).insert((file, pos), (rank, is_discarded));
+    }
+
+    /// True if `checkAndReportErrorForMissingPrefix` reports an error for the identifier `e`, as far as it can be known
+    /// without the types of the classes around it, which may be in progress.
+    fn is_prefix_known_to_be_missing(&mut self, file: FileId, e: ExprId, name: Atom) -> bool {
+        let (files, hir) = (self.files(), self.hir(file));
+        let location = hir.node(e);
+        if hir.is_in_type_query(location) {
+            return false;
+        }
+        let container = hir.get_this_container(location);
+        let mut is_in_class = false;
+        let mut at = container;
+        while hir.parent(at).is_some() {
+            if let Some(class) = hir.class_of(hir.parent(at)).some() {
+                is_in_class = true;
+                let class = self.class_sym(file, class);
+                let is_instance = at == container && !hir.is_static(at);
+                if name == known::prototype
+                    || files.export(class, name).is_some()
+                    || is_instance && files.member(class, name).is_some()
+                {
+                    return true;
+                }
+            }
+            at = hir.parent(at);
+        }
+        // A class has the members of `Function` and `Object`.
+        is_in_class
+            && [known::Function, known::Object].iter().any(|&global| {
+                files
+                    .global(global, SymFlags::TYPE)
+                    .is_some_and(|global| files.member(global, name).is_some())
+            })
+    }
+
+    /// `addLazyDiagnostic`, which wraps `onFailedToResolveSymbol` in checker.ts. Choosing the message queries class
+    /// members, which would close a cycle with a query in flight. So it's reported when no query is in flight.
     ///
-    /// Only for the file being checked. No other task stores the entry of an unresolved identifier (`is_noted_for_check_file`), so
-    /// `check_file` of another file evaluates its own identifiers itself, before its last call of this function.
+    /// Only for the file being checked. No other task stores an unresolved identifier's entry
+    /// (`has_side_effect_for_check_file`), so another file's `check_file` evaluates its own identifiers itself, before
+    /// its last call of this function. The exception is an operand of `typeof` in a JSDoc type that `checkSourceFile`
+    /// doesn't reach. The type has an entry.
     pub(super) fn report_unresolved_identifiers(&mut self) {
         while !self.unresolved_identifiers.is_empty() {
             let mut unresolved = std::mem::take(&mut self.unresolved_identifiers);
-            unresolved.retain(|u| Some(u.0) == self.task.file);
+            unresolved.retain(|&(file, e, _)| {
+                self.task.file.is_some_and(|visited| {
+                    visited == file || self.reports_identifier_of_later_file(visited, file, e)
+                })
+            });
             unresolved.shared_sort_unstable_by_key(|u| (u.0, u.1));
             unresolved.dedup_by_key(|u| (u.0, u.1));
             for (file, e, name) in unresolved {
@@ -1299,15 +2535,22 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `getResolvedSymbol`, where `resolveName` finds nothing: `name`, the identifier `e`, resolves
-    /// to no value.
+    /// `getResolvedSymbol`, where `resolveName` finds nothing: `name`, the identifier `e`, doesn't resolve to a value.
     fn report_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
+        if self.task.file == Some(file) && self.is_never_checked(self.hir(file)[e].pos) {
+            return;
+        }
+        let from = self.reported.len();
         self.report_unresolved_identifier_if(file, e, name, true);
+        let at = (file, self.hir(file)[e].pos);
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.is_dropped_by_first = (diagnostic.file, diagnostic.start) == at;
+        }
     }
 
-    /// `is_checked`: whether it is reported for an identifier that `checkSourceFile` resolves, or
-    /// for one that it does not.
-    fn report_unresolved_identifier_if(
+    /// `is_checked` selects which identifiers are reported: those that `checkSourceFile` resolves if true, those that
+    /// it doesn't if false.
+    pub(super) fn report_unresolved_identifier_if(
         &mut self,
         file: FileId,
         e: ExprId,
@@ -1324,32 +2567,13 @@ impl Checker<'_, '_> {
         else {
             return;
         };
-        // `await x` where it is not allowed: the parser treated the keyword as an identifier, and
-        // has reported the error.
-        if hir.has_diagnostic(hir[e].pos, 1308) {
+        // `await x` where it isn't allowed: the parser treated the keyword as an identifier and already reported the
+        // error.
+        if name == known::r#await && hir.has_diagnostic(hir[e].pos, 1308) {
             return;
         }
-        let other = SymFlags::TYPE | SymFlags::NAMESPACE;
         let is_resolved_by_check = !bound.is_unchecked(e.idx())
-            && match bound.expr_parent[e.idx()] {
-                // `checkExportAssignment`: `export = A` and `export default A` resolve `A` with any
-                // meaning, `(A)` is checked as an expression. In a namespace they are invalid, and
-                // neither is checked.
-                Parent::Stmt(s)
-                    if matches!(
-                        hir[s].kind,
-                        StmtKind::ExportAssign(_) | StmtKind::ExportDefault(_)
-                    ) && (matches!(bound.stmt_parent[s.idx()], Parent::Module(m) if matches!(hir[m].name, ModuleName::Ident(_)))
-                        || !is_parenthesized(hir, e)
-                            && self
-                                .files()
-                                .resolve_name(file, scope, name, other)
-                                .is_some()) =>
-                {
-                    false
-                }
-                _ => !self.is_name_with_object_assignment_initializer(file, e),
-            };
+            && !self.is_name_with_object_assignment_initializer(file, e);
         if is_resolved_by_check != is_checked {
             return;
         }
@@ -1369,24 +2593,25 @@ impl Checker<'_, '_> {
             Ok(_) => {
                 let message = self.get_cannot_find_name_diagnostic_for_name(file, location, name);
                 let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-                // `getTargetOfAliasLikeExpression` has `checkExpressionCached` run while aliases
-                // are in progress, and a second time if that interrupts the first.
+                // `getTargetOfAliasLikeExpression` runs `checkExpressionCached` while aliases are in progress, and a
+                // second time if that interrupts the first.
                 let lookups = self.files().failed_lookups_of(file, e);
                 let runs = lookups.iter().map(|it| it.aliases_in_progress);
                 for in_progress in runs.chain(lookups.is_empty().then_some(&[][..])) {
                     let outer = self.alias_targets_in_progress.len();
-                    self.alias_targets_in_progress
-                        .extend_from_slice(in_progress);
-                    self.on_failed_to_resolve_symbol(
-                        file, location, None, scope, name, meaning, message,
-                    );
+                    for &alias in in_progress {
+                        if !self.is_misplaced_import_alias_unresolved(file, alias) {
+                            self.alias_targets_in_progress.push(alias);
+                        }
+                    }
+                    self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
                     self.alias_targets_in_progress.truncate(outer);
                 }
             }
         }
     }
 
-    /// `getResolvedSymbol` for the identifiers named `arguments` that are not expressions. Only
+    /// `getResolvedSymbol` for the identifiers named `arguments` that aren't expressions. Only
     /// `containsArgumentsReference` resolves them.
     fn resolve_names_for_arguments(&mut self, file: FileId) {
         let name = known::arguments;
@@ -1414,141 +2639,246 @@ impl Checker<'_, '_> {
                     let message =
                         self.get_cannot_find_name_diagnostic_for_name(file, location, name);
                     let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-                    self.on_failed_to_resolve_symbol(
-                        file, location, None, scope, name, meaning, message,
-                    );
+                    self.on_failed_to_resolve_symbol(file, location, scope, name, meaning, message);
                 }
             }
         }
     }
 
-    /// Whether `ImportElisionTransformer` runs on `file`: `emitJSFile`, `sourceFileMayBeEmitted`,
-    /// `importElisionEnabled`, `canCollectSymbolAliasAccessibilityData`.
-    fn elides_imports(&self, file: FileId) -> bool {
-        let (files, hir) = (self.files(), self.hir(file));
-        let (options, module) = (&files.options, files.module(file));
-        !(options.no_emit
-            || options.emit_declaration_only
-            || options.verbatim_module_syntax
-            || !matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            || hir.is_js
-            || module.is_from_external_library)
-    }
-
-    /// `markIdentifierAliasReferenced`, `markPropertyAliasReferenced`: `getResolvedSymbol` for the
-    /// identifiers that are emitted as expressions. `is_checked`: as for
-    /// `report_unresolved_identifier_if`. If set, only for those in a range of `never_checked`,
-    /// once what the passes have reported there is removed.
-    fn mark_identifier_aliases_referenced(&mut self, file: FileId, is_checked: bool) {
-        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
-        let never_checked = self.never_checked.borrow().clone();
-        // `MarkLinkedReferencesRecursively` does not descend into these.
-        let is_import = |n: Node| {
-            matches!(hir.data(n), NodeData::Stmt(s) if match hir[s].kind {
-                StmtKind::Import(_) => true,
-                StmtKind::ImportEquals(i) => !hir[i].flags.contains(Flags::EXPORT),
-                _ => false,
-            })
-        };
-        let is_namespace =
-            |n: Node| matches!(hir.kind(n), Kind::ModuleBlock | Kind::ModuleDeclaration);
-        let idents = bound.free_idents.iter().chain(bound.alias_idents.iter());
-        let idents: Vec<(ExprId, ScopeId)> = idents.copied().collect();
-        for (e, scope) in idents {
-            let ExprKind::Ident(name) = hir[e].kind else {
-                continue;
-            };
-            let pos = hir[e].pos;
-            if is_checked && !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&pos)) {
-                continue;
-            }
-            let location = hir.node(e);
-            let parent = hir.parent(location);
-            // `IsValueAliasDeclaration`, which `ImportElisionTransformer` calls for `export = A` and
-            // `export default A` in a file or a namespace.
-            let is_exported = hir.kind(parent) == Kind::ExportAssignment
-                && hir.find_ancestor(hir.parent(parent), |n| !is_namespace(n)) == Node::FILE;
-            if matches!(bound.expr_parent[e.idx()], Parent::None)
-                || hir.is_ambient(location)
-                || !(hir.is_expression_node(location)
-                    || hir.kind(parent) == Kind::ShorthandPropertyAssignment
-                    || is_exported)
-            {
-                continue;
-            }
-            // `getTargetOfAliasLikeExpression` checks an `A` that has no meaning at all.
-            let other = SymFlags::TYPE | SymFlags::NAMESPACE;
-            if is_exported && files.resolve_name(file, scope, name, other).is_some() {
-                continue;
-            }
-            // As in `type_of_identifier`.
-            let is_unresolved = match self.resolve_identifier(file, e, name, true) {
-                Err(_) => true,
-                Ok(None) => !(name == known::arguments && bound.is_arguments_object(e)),
-                Ok(Some(sym)) => self
-                    .value_symbol_of_identifier(file, e, name, sym)
-                    .is_none(),
-            };
-            if is_unresolved && hir.find_ancestor(parent, is_import).is_none() {
-                self.report_unresolved_identifier_if(file, e, name, is_checked);
+    /// True if no query of another type checks the identifier `e`: what it's part of is a statement that's an expression.
+    fn is_only_checked_in_its_turn(&self, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        let mut node = hir.node(e);
+        loop {
+            let parent = hir.parent(node);
+            match hir.kind(parent) {
+                Kind::ExpressionStatement => return true,
+                Kind::ParenthesizedExpression
+                | Kind::PropertyAccessExpression
+                | Kind::ElementAccessExpression
+                | Kind::NonNullExpression
+                | Kind::VoidExpression
+                | Kind::TypeOfExpression => node = parent,
+                _ => return false,
             }
         }
     }
 
-    /// `MarkLinkedReferencesRecursively`, which `ImportElisionTransformer` runs before a file is
-    /// emitted. `markIdentifierAliasReferenced` and `markPropertyAliasReferenced` call
-    /// `getResolvedSymbol` on every identifier that is emitted as an expression. The check resolves
-    /// nearly all of them too. What is reported for the others shows only in tsgo's test harness,
-    /// which counts the errors with and without `Emit` (TS-1).
-    fn mark_linked_references_recursively(&mut self, file: FileId) {
-        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
-        if !self.elides_imports(file) {
+    /// `markNodeAssignmentsWorker`: `getResolvedSymbol` for every name that's assigned in a function that declares a
+    /// variable whose assignments `checkIdentifier` asks for, also in the nodes that are never checked.
+    fn report_assigned_names_never_checked(&mut self, file: FileId) {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_never_checked =
+            |c: &Self, e: ExprId| bound.is_unchecked(e.idx()) || c.is_never_checked(hir[e].pos);
+        let mut names = Vec::new();
+        for &(e, _) in bound.free_idents.iter() {
+            if let ExprKind::Ident(name) = hir[e].kind
+                && is_never_checked(self, e)
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
+                && !(name == known::arguments && bound.is_arguments_object(e))
+            {
+                names.push((e, name));
+            }
+        }
+        let mut aliases = Vec::new();
+        for &(e, _) in bound.alias_idents.iter() {
+            if is_never_checked(self, e)
+                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
+                && !self.modules_is_identifier_checked(file, e)
+            {
+                aliases.push((e, self.files().sym(file, bound.symbol_of_expr(e))));
+            }
+        }
+        if names.is_empty() && aliases.is_empty() {
             return;
         }
-        // The `q` of `export import r = q`, which the check resolves as a namespace.
-        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-        for (i, import) in hir.import_equals.iter().enumerate() {
-            let ImportEqualsTarget::Entity(names) = import.target else {
-                continue;
-            };
-            // `NodeFlagsAmbient`
-            let is_ambient = import.flags.contains(Flags::AMBIENT)
-                || matches!(bound.stmt_parent[import.stmt.idx()], Parent::Module(m) if hir[m].flags.contains(Flags::AMBIENT));
-            if !import.flags.contains(Flags::EXPORT) || names.len() != 1 || is_ambient {
-                continue;
-            }
-            let (scope, first) = (bound.import_equals_scope[i], names.at(0));
-            let (location, name) = (hir.node(first), hir[first].text);
-            if files.resolve_name(file, scope, name, meaning).is_none() {
-                let message = self.get_cannot_find_name_diagnostic_for_name(file, location, name);
-                self.on_failed_to_resolve_symbol(
-                    file, location, None, scope, name, meaning, message,
-                );
+        let (marked, mut may_be_marked) = self.functions_with_marked_assignments(file);
+        for (e, name) in names {
+            if super::flow::is_marked(hir, &marked, hir.node(e)) {
+                self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
             }
         }
-        self.mark_identifier_aliases_referenced(file, false);
-        // The `this` of `typeof this.a` is an identifier, which `checkTypeQuery` does not resolve.
-        // It resolves to a `this` parameter, which `bindParameter` declares like any other.
-        for (i, node) in hir.types.iter().enumerate() {
-            let TypeNodeKind::Typeof { expr, .. } = node.kind else {
-                continue;
-            };
-            if expr.is_none() {
-                continue;
-            }
-            let first = first_identifier(hir, expr);
-            if matches!(hir[first].kind, ExprKind::This)
-                && !hir.is_ambient(hir.node(first))
-                && (files.resolve_name(file, bound.type_scope[i], known::this, meaning)).is_none()
-            {
-                let at = self.place_of_token(file, hir[first].pos);
-                self.add_diagnostic(Reported::new(at, 2304, held(vec![b"this".to_vec()])));
+        if aliases.is_empty() {
+            return;
+        }
+        let in_flow = self.assignments_in_flow_of_references(file, &mut may_be_marked);
+        for (e, alias) in aliases {
+            if super::flow::is_marked(hir, &may_be_marked, hir.node(e)) || in_flow.contains(&e) {
+                self.check_target_of_alias_symbol(alias);
             }
         }
     }
 
-    /// The error `resolveEntityName` reports for `names`, which do not resolve. `meaning`: the
-    /// meaning required of the last name.
+    /// The targets of the assignments that the control flow analysis of the checked references to variables passes:
+    /// `isMatchingReference` calls `getResolvedSymbol` for each. Adds to `marked` the functions that declare a variable for which a
+    /// condition on the way calls `isConstantReference`.
+    ///
+    /// Follows `getTypeAtFlowNode` in this: a walk ends at an assignment to its variable or at the start of a function, which only
+    /// that of a constant leaves, and a constant with an initializer and no type annotation is taken as an aliased condition.
+    /// Leaves out the types: a loop's back edges are only walked if the variable may be unassigned there, only the first antecedent
+    /// of a join is walked if it's assumed to be initialized, and narrowing never matters. References to properties aren't walked.
+    fn assignments_in_flow_of_references(
+        &mut self,
+        file: FileId,
+        marked: &mut crate::util::FxHashSet<Node>,
+    ) -> crate::util::FxHashSet<ExprId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut references = crate::util::FxHashMap::<_, Vec<FlowId>>::default();
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || bound.is_unchecked(e.idx())
+                || self.is_never_checked(hir[e].pos)
+                || self.name_of_value_declaration(file, symbol).is_none()
+            {
+                continue;
+            }
+            let is_constant = bound.symbol(symbol).flags.contains(SymFlags::CONST);
+            match bound.get_assignment_target_kind(hir, e) {
+                AssignmentKind::None => {}
+                AssignmentKind::Compound if !is_constant => {}
+                _ => continue,
+            }
+            let declared = self.type_of_symbol(self.files().sym(file, symbol));
+            let assumes_initialized = self.assumes_initialized(file, e, declared);
+            let leaves_functions = is_constant && declared != self.auto_array_type;
+            references
+                .entry((symbol, leaves_functions, assumes_initialized))
+                .or_default()
+                .push(bound.flow_of_expr(e));
+        }
+        let mut passed = crate::util::FxHashSet::default();
+        for ((symbol, leaves_functions, assumes_initialized), mut open) in references {
+            let mut seen = crate::util::FxHashSet::default();
+            let mut back_edges = Vec::new();
+            let mut may_be_unassigned = false;
+            while let Some(flow) = open.pop().or_else(|| {
+                let back_edge = back_edges.pop();
+                back_edge.filter(|_| may_be_unassigned)
+            }) {
+                if flow.is_none() || !seen.insert(flow) {
+                    continue;
+                }
+                let node = bound.flow[flow.idx()];
+                let antecedents = node.antecedents(&bound.flow_edges);
+                let assigned = match node {
+                    Flow::Start { .. } if !leaves_functions => {
+                        may_be_unassigned |= !assumes_initialized;
+                        continue;
+                    }
+                    // Once an antecedent gives the declared type, the others aren't asked.
+                    Flow::Loop { .. } => {
+                        open.extend(antecedents.first());
+                        back_edges.extend(antecedents.iter().skip(1));
+                        continue;
+                    }
+                    Flow::Label { .. } if assumes_initialized => {
+                        open.extend(antecedents.first());
+                        continue;
+                    }
+                    Flow::Cond { expr, .. } => {
+                        let condition = bound.symbol_of_expr(expr);
+                        if matches!(hir[expr].kind, ExprKind::Ident(_))
+                            && condition != symbol
+                            && condition.is_some()
+                            && bound.symbol(condition).flags.contains(SymFlags::CONST)
+                            && let Some(pat) = self.name_of_value_declaration(file, condition)
+                            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
+                            && hir[d].ty.is_none()
+                            && hir[d].init.is_some()
+                            && self.is_parameter_or_mutable_local_variable(file, symbol)
+                        {
+                            marked.extend(self.function_that_declares(file, symbol));
+                        }
+                        Default::default()
+                    }
+                    Flow::Assign { target, .. } => match target {
+                        FlowTarget::Var(d) => bound.pat_symbol[hir[d].pat.idx()],
+                        FlowTarget::Pat(pat) => bound.pat_symbol[pat.idx()],
+                        FlowTarget::Expr(e) => {
+                            passed.insert(e);
+                            match bound.get_assignment_target_kind(hir, e) {
+                                AssignmentKind::Definite => bound.symbol_of_expr(e),
+                                _ => Default::default(),
+                            }
+                        }
+                    },
+                    _ => Default::default(),
+                };
+                if assigned != symbol {
+                    open.extend(antecedents);
+                }
+            }
+        }
+        passed
+    }
+
+    /// The functions, and the file, that `markNodeAssignments` is called for because they declare a variable whose
+    /// assignments `checkIdentifier` asks for, and those that it may be called for.
+    fn functions_with_marked_assignments(
+        &self,
+        file: FileId,
+    ) -> (crate::util::FxHashSet<Node>, crate::util::FxHashSet<Node>) {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_never_checked =
+            |c: &Self, e: ExprId| bound.is_unchecked(e.idx()) || c.is_never_checked(hir[e].pos);
+        let mut markers = Vec::new();
+        for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
+            let symbol = bound.symbol_of_expr(e);
+            if !matches!(hir[e].kind, ExprKind::Ident(_))
+                || symbol.is_none()
+                || is_never_checked(self, e)
+                || bound.get_assignment_target_kind(hir, e) == AssignmentKind::Definite
+            {
+                continue;
+            }
+            if self.is_declared_without_initializer(file, e)
+                || self.is_captured_with_outer_flow(file, symbol, e)
+            {
+                let may_come_early = !self.is_only_checked_in_its_turn(file, e);
+                let depth = self.deferral_depth(file, e);
+                markers.push((depth, hir[e].pos, symbol, may_come_early));
+            }
+        }
+        // In the order of `checkSourceElements` and `checkDeferredNodes`. The query of a type can reach some of them earlier, and
+        // can defer a node earlier.
+        markers.shared_sort_unstable_by_key(|&(depth, pos, ..)| (depth, pos));
+        let mut marked = crate::util::FxHashSet::default();
+        let mut may_be_marked: crate::util::FxHashSet<_> = (markers.iter())
+            .filter(|it| it.3)
+            .filter_map(|it| self.function_that_declares(file, it.2))
+            .collect();
+        let first_deferred = markers.partition_point(|it| it.0 == 0);
+        for (i, &(_, _, symbol, may_come_early)) in markers.iter().enumerate() {
+            if i == first_deferred {
+                let deferred = markers[i..].iter();
+                may_be_marked
+                    .extend(deferred.filter_map(|it| self.function_that_declares(file, it.2)));
+            }
+            let Some(function) = self.function_that_declares(file, symbol) else {
+                continue;
+            };
+            // `lastAssignmentPos` may have been set by the walk of another function.
+            let is_assigned_in = |functions: &_| {
+                let mut assignments = bound.assignments_to(symbol).iter();
+                assignments.any(|&(_, e)| super::flow::is_marked(hir, functions, hir.node(e)))
+            };
+            if !may_come_early && is_assigned_in(&marked) {
+                continue;
+            }
+            may_be_marked.remove(&function);
+            if !is_assigned_in(&may_be_marked) {
+                marked.insert(function);
+            }
+            may_be_marked.insert(function);
+        }
+        (marked, may_be_marked)
+    }
+
+    /// The error `resolveEntityName` reports for `names`, which don't resolve. `meaning` is the meaning required of the
+    /// last name.
     pub(super) fn report_unresolved_entity_name(
         &mut self,
         file: FileId,
@@ -1593,7 +2923,6 @@ impl Checker<'_, '_> {
                 self.on_failed_to_resolve_symbol(
                     file,
                     location,
-                    None,
                     scope,
                     name,
                     meaning_of_first,
@@ -1603,8 +2932,8 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `checkAndReportErrorForInvalidInitializer`: 2301 2844, with the property. Without one: the
-    /// errors `Resolve` reports itself, 2302 2467 2562.
+    /// `checkAndReportErrorForInvalidInitializer`: reports 2301 or 2844 if there's a `property`. Without one, reports
+    /// `code`, one of the errors `Resolve` reports itself: 2302, 2467, 2562.
     fn check_and_report_error_for_invalid_initializer(
         &mut self,
         file: FileId,
@@ -1633,10 +2962,10 @@ impl Checker<'_, '_> {
         }
         // `DeclarationNameToString`
         let hir = self.hir(file);
-        let written =
+        let name_range =
             hir[property].name_pos as usize..self.end_of_member_name(file, property) as usize;
         let args = [
-            Arg::Bytes(hir.text.get(written).unwrap_or_default()),
+            Arg::Bytes(hir.text.get(name_range).unwrap_or_default()),
             Arg::Atom(name),
         ];
         self.error(file, location, code, &args);
@@ -1657,7 +2986,7 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut at = container;
         while hir.parent(at).is_some() {
             if let Some(class) = hir.class_of(hir.parent(at)).some() {
@@ -1697,7 +3026,7 @@ impl Checker<'_, '_> {
     ) -> u32 {
         let (hir, text) = (self.hir(file), self.atoms().bytes(name));
         if let Some(&(with_all_types, otherwise)) = CANNOT_FIND_NAME_DIAGNOSTICS.get(text) {
-            // `UsesWildcardTypes`: there is nothing to add to `types` then.
+            // `UsesWildcardTypes`: in that case there's nothing to add to `types`.
             let types = self.p.files.options.types.as_ref();
             return if types.is_some_and(|t| t.iter().any(|t| t == b"*")) {
                 with_all_types
@@ -1712,13 +3041,11 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `onFailedToResolveSymbol`. `scope`: the scope of `location`. `at`: the error position, if
-    /// not `location`: a tag, for a node synthesized from it.
+    /// `onFailedToResolveSymbol`. `scope` is the scope of `location`.
     pub(super) fn on_failed_to_resolve_symbol(
         &mut self,
         file: FileId,
         location: Node,
-        at: Option<super::related::Place>,
         scope: ScopeId,
         name: Atom,
         meaning: SymFlags,
@@ -1728,21 +3055,23 @@ impl Checker<'_, '_> {
         if self.check_and_report_error_for_missing_prefix(file, location, name) {
             return;
         }
-        let at = at.unwrap_or_else(|| {
-            let (start, end) = self.get_error_range_for_node(file, location);
-            (file, start, end)
-        });
+        let (start, end) = self.get_error_range_for_node(file, location);
+        let at = (file, start, end);
         let (text, reported) = (self.atoms().bytes(name), Arg::Atom(name));
         if let NodeData::Expr(e) = hir.data(location)
             && self.check_and_report_error_for_extending_interface(file, e)
         {
             return;
         }
-        let resolve_name = |meaning: SymFlags| files.resolve_name(file, scope, name, meaning);
+        let resolve_name = |c: &mut Self, meaning: SymFlags| {
+            let found = c.resolve(file, scope, name, meaning, false);
+            found.unwrap_or(None)
+        };
         // `checkAndReportErrorForUsingTypeAsNamespace`
         if meaning == SymFlags::NAMESPACE
-            && let Some(symbol) = resolve_name(SymFlags::TYPE.difference(SymFlags::NAMESPACE))
-                .and_then(|s| files.resolve_alias_as(s, SymFlags::TYPE))
+            && let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::NAMESPACE))
+            && let Some(symbol) =
+                files.resolve_alias_as_with(symbol, SymFlags::TYPE, &mut &mut *self)
             && files.flags(symbol).intersects(SymFlags::TYPE)
         {
             let parent = hir.parent(location);
@@ -1771,9 +3100,12 @@ impl Checker<'_, '_> {
             (SymFlags::MODULE, 2709)
         };
         if (code == 2708 || meaning.intersects(SymFlags::TYPE.difference(SymFlags::VALUE)))
-            && resolve_name(namespace).is_some_and(|s| self.resolved_flags(s).intersects(namespace))
+            && let Some(symbol) = resolve_name(self, namespace)
+            && self.resolved_flags(symbol).intersects(namespace)
         {
-            self.error_at(at, code, &[reported]);
+            if code == 2709 || !is_export_assignment_expression_name(hir, location) {
+                self.error_at(at, code, &[reported]);
+            }
             return;
         }
         // `checkAndReportErrorForUsingTypeAsValue`
@@ -1796,9 +3128,12 @@ impl Checker<'_, '_> {
                 self.error_at(at, code, &[reported]);
                 return;
             }
-            if let Some(symbol) = resolve_name(SymFlags::TYPE.difference(SymFlags::VALUE)) {
+            if let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::VALUE)) {
                 let flags = self.resolved_flags(symbol);
                 if flags.intersects(SymFlags::TYPE) && !flags.intersects(SymFlags::VALUE) {
+                    if is_export_assignment_expression_name(hir, location) {
+                        return;
+                    }
                     // `isES2015OrLaterConstructorName`
                     if matches!(
                         text,
@@ -1817,14 +3152,19 @@ impl Checker<'_, '_> {
         }
         // `checkAndReportErrorForUsingValueAsType`
         if meaning.intersects(SymFlags::TYPE.difference(SymFlags::NAMESPACE)) {
-            // `argumentsSymbol`, which is in no table, is a property.
+            // `argumentsSymbol`, which isn't in any table, is a property.
             let flags = if name == known::arguments
                 && (self.bound(file)).is_in_function_with_arguments(hir, scope)
             {
                 Some(SymFlags::PROPERTY)
             } else {
-                resolve_name(SymFlags::VALUE.difference(SymFlags::TYPE))
-                    .map(|symbol| self.get_symbol_flags(symbol))
+                resolve_name(self, SymFlags::VALUE.difference(SymFlags::TYPE)).and_then(|symbol| {
+                    if self.files().flags(symbol).contains(SymFlags::ALIAS) {
+                        self.flags_of_alias_target(symbol)
+                    } else {
+                        Some(self.files().flags(symbol))
+                    }
+                })
             };
             if flags.is_some_and(|it| it != SymFlags::all() && !it.intersects(SymFlags::NAMESPACE))
             {
@@ -1832,16 +3172,16 @@ impl Checker<'_, '_> {
                 return;
             }
         }
-        // `DeclarationNameToString`: with its escapes as in the source text.
-        let written = hir
+        // `DeclarationNameToString`: keeps the escapes as written in the source text.
+        let raw_name = hir
             .text
             .get(at.1 as usize..at.2 as usize)
-            .filter(|written| {
-                bun_core::strings::contains_char(written, b'\\')
+            .filter(|raw_name| {
+                bun_core::strings::contains_char(raw_name, b'\\')
                     && hir.kind(location) == Kind::Identifier
                     && hir.text(location) == name
             });
-        let declaration_name = written.map_or(reported, Arg::Bytes);
+        let declaration_name = raw_name.map_or(reported, Arg::Bytes);
         let diagnostic = self.name_not_found_diagnostic(
             Some((file, scope)),
             at,
@@ -1853,13 +3193,13 @@ impl Checker<'_, '_> {
         self.add_diagnostic(diagnostic);
     }
 
-    /// The end of `onFailedToResolveSymbol`, which is all of it without an `errorLocation`: the
-    /// missing library, a spelling suggestion, or `name_not_found_message`. `location`: the file
-    /// and the scope of `errorLocation`. `at`: its error range.
+    /// The end of `onFailedToResolveSymbol`, which is all that runs without an `errorLocation`. Reports the missing
+    /// library, a spelling suggestion, or `name_not_found_message`. `location` is the file and the scope of
+    /// `errorLocation`, and `at` is its error range.
     pub(super) fn name_not_found_diagnostic(
         &mut self,
         location: Option<(FileId, ScopeId)>,
-        at: super::related::Place,
+        at: super::related::FileSpan,
         declaration_name: Arg<'_>,
         name: Atom,
         meaning: SymFlags,
@@ -1871,14 +3211,14 @@ impl Checker<'_, '_> {
             return self.new_diagnostic(at, name_not_found_message, &args);
         }
         // `getSuggestedSymbolForNonexistentSymbol`
-        let Some((suggestion, leads_to_export)) =
-            similar_in_scope_and_where(self, location, name, meaning)
-        else {
+        self.resolving_aliases_in_reach.push(self.stack.len());
+        let suggested = spelling_suggestion_in_scope(self, location, name, meaning);
+        self.resolving_aliases_in_reach.pop();
+        let Some((suggestion, leads_to_export)) = suggested else {
             return self.new_diagnostic(at, name_not_found_message, &[declaration_name]);
         };
         let (suggestion, declared) = match suggestion {
-            // `suggestion.ValueDeclaration`, which a symbol that only refers to an export symbol
-            // does not have.
+            // `suggestion.ValueDeclaration`, which a symbol that only refers to an export symbol doesn't have.
             SpellingSuggestion::Symbol(sym) if leads_to_export => (Arg::Sym(sym), None),
             SpellingSuggestion::Symbol(sym) => (Arg::Sym(sym), self.span_of_value_declaration(sym)),
             SpellingSuggestion::Word(word) => (Arg::Text(word), None),
@@ -1908,7 +3248,7 @@ impl Checker<'_, '_> {
         };
         // `resolveEntityName(expression, SymbolFlagsInterface, ignoreErrors)`
         let (mut names, mut first) = (Vec::new(), expression);
-        while let ExprKind::Dot { obj, name, .. } = hir[first].kind {
+        while let ExprKind::Dot { obj, name, .. } = hir.checked_kind(first) {
             names.push(name);
             first = obj;
         }
@@ -1933,20 +3273,22 @@ impl Checker<'_, '_> {
 
     /// `getEntityNameForExtendingInterface`. An `ExpressionWithTypeArguments` is what a class
     /// extends, or an instantiation expression.
-    fn get_entity_name_for_extending_interface(
+    pub(super) fn get_entity_name_for_extending_interface(
         &self,
         file: FileId,
         mut node: ExprId,
     ) -> Option<ExprId> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         loop {
-            if !matches!(hir[node].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
-                || is_parenthesized(hir, node)
+            if !matches!(
+                hir.checked_kind(node),
+                ExprKind::Ident(_) | ExprKind::Dot { .. }
+            ) || is_parenthesized(hir, node)
             {
                 return None;
             }
-            match bound.expr_parent[node.idx()] {
-                Parent::Expr(parent) if parent.is_some() => match hir[parent].kind {
+            match bound.parent_of_expr(node) {
+                Parent::Expr(parent) if parent.is_some() => match hir.checked_kind(parent) {
                     ExprKind::Dot { .. } => node = parent,
                     ExprKind::Instantiation { .. } => break,
                     _ => return None,
@@ -1958,9 +3300,9 @@ impl Checker<'_, '_> {
         is_entity_name_expression(hir, node).then_some(node)
     }
 
-    /// `getSymbolFlags`. Empty for an alias that does not resolve.
-    fn resolved_flags(&self, sym: Sym) -> SymFlags {
-        let flags = self.files().symbol_flags(sym);
+    /// `getSymbolFlags`. Empty for an alias that doesn't resolve.
+    fn resolved_flags(&mut self, sym: Sym) -> SymFlags {
+        let flags = self.get_symbol_flags(sym);
         if flags == SymFlags::all() {
             SymFlags::empty()
         } else {
@@ -1969,7 +3311,19 @@ impl Checker<'_, '_> {
     }
 }
 
-/// Codes that are not reported in a file with parse diagnostics (`hasParseDiagnostics`). Only for diagnostics that are not the parser's own.
+/// `isExportAssignmentExpressionName`: true if `node` is the first name of the entity name that `export =` or
+/// `export default` exports.
+fn is_export_assignment_expression_name(hir: &hir::File, mut node: Node) -> bool {
+    let is_bare = |node| !matches!(hir.data(node), NodeData::Expr(e) if is_parenthesized(hir, e));
+    while is_bare(node) && hir.kind(hir.parent(node)) == Kind::PropertyAccessExpression {
+        node = hir.parent(node);
+    }
+    let parent = hir.parent(node);
+    is_bare(node) && hir.kind(parent) == Kind::ExportAssignment && hir.expression(parent) == node
+}
+
+/// Codes that aren't reported in a file with parse diagnostics (`hasParseDiagnostics`). Only for diagnostics that
+/// aren't the parser's own.
 fn is_grammar_error(code: u32) -> bool {
     errors_js::GRAMMAR_ERRORS.binary_search(&code).is_ok()
         || matches!(
@@ -1987,21 +3341,22 @@ fn is_grammar_error(code: u32) -> bool {
         )
 }
 
-/// Whether an `export as namespace` statement that has modifiers starts at `start`.
+/// True if an `export as namespace` statement that has modifiers starts at `start`.
 fn is_before_namespace_export(hir: &hir::File, start: u32) -> bool {
-    hir.stmts.iter().any(|s| {
-        matches!(s.kind, StmtKind::ExportAsNamespace(_))
-            && s.start == start
-            && !s.modifiers.is_empty()
+    hir.modifiers_of_stmts.iter().any(|of| {
+        matches!(hir[of.0].kind, StmtKind::ExportAsNamespace(_)) && hir[of.0].start == start
     })
 }
 
 bun_core::comptime_string_map! {
-    /// `getFeatureMap`: the names introduced by a version of the standard library, and the library
-    /// of the first entry of each.
+    /// `getFeatureMap`: the names that each standard library version introduced, mapped to the library of the name's
+    /// first entry.
     static SUGGESTED_LIBS: &'static [u8] = {
         b"Array" => b"es2015",
         b"Iterator" => b"es2015",
+        b"IteratorConstructor" => b"es2026",
+        b"RawJSON" => b"es2026",
+        b"JSON" => b"es2026",
         b"AsyncIterator" => b"es2015",
         b"ArrayBuffer" => b"es2024",
         b"Atomics" => b"es2017",
@@ -2049,8 +3404,8 @@ bun_core::comptime_string_map! {
         b"BigInt64Array" => b"es2020",
         b"BigUint64Array" => b"es2020",
         b"Error" => b"es2022",
-        b"ErrorConstructor" => b"esnext",
-        b"Uint8ArrayConstructor" => b"esnext",
+        b"ErrorConstructor" => b"es2026",
+        b"Uint8ArrayConstructor" => b"es2026",
         b"DisposableStack" => b"esnext",
         b"AsyncDisposableStack" => b"esnext",
         b"Date" => b"esnext",
@@ -2058,7 +3413,7 @@ bun_core::comptime_string_map! {
 }
 
 bun_core::comptime_string_map! {
-    /// `getCannotFindNameDiagnosticForName`: with `UsesWildcardTypes`, and without.
+    /// `getCannotFindNameDiagnosticForName`: the code with `UsesWildcardTypes`, and the code without.
     static CANNOT_FIND_NAME_DIAGNOSTICS: (u32, u32) = {
         b"document" => (2584, 2584),
         b"console" => (2584, 2584),
@@ -2077,6 +3432,7 @@ bun_core::comptime_string_map! {
         b"Map" => (2583, 2583),
         b"Set" => (2583, 2583),
         b"Promise" => (2583, 2583),
+        b"Symbol" => (2583, 2583),
         b"WeakMap" => (2583, 2583),
         b"WeakSet" => (2583, 2583),
         b"Iterator" => (2583, 2583),
@@ -2094,14 +3450,21 @@ bun_core::comptime_string_map! {
     };
 }
 
-/// Whether `GetSpellingSuggestion` would suggest `candidate` for `name` if it were the only
-/// candidate.
+/// True if `GetSpellingSuggestion` would suggest `candidate` for `name` if it were the only candidate.
 pub(crate) fn is_close(name: &[u8], candidate: &[u8]) -> bool {
+    // FOR SPEED: this is its first test, and most candidates fail it. Every name in scope is tested for every name that
+    // isn't found.
+    if name.is_ascii() {
+        let maximum_length_difference = 2.max((name.len() as f64 * 0.34) as usize);
+        if candidate.len().abs_diff(name.len()) > maximum_length_difference {
+            return false;
+        }
+    }
     let only = std::iter::once(candidate);
     get_spelling_suggestion(name, only, get_candidate_name, |a, b| a.cmp(b)).is_some()
 }
 
-/// `getCandidateName`: neither the name of a module nor `InternalSymbolNamePrefix`.
+/// `getCandidateName`: empty for a module's name and for a name that starts with `InternalSymbolNamePrefix`.
 fn get_candidate_name(name: &[u8]) -> &[u8] {
     match name {
         [b'"' | 0xFE, ..] => &[],
@@ -2124,27 +3487,31 @@ pub(crate) enum SpellingSuggestion {
     Word(&'static str),
 }
 
-/// `compareSymbols`, `compareNodes`: the sort key of the first declaration of `sym`, as
-/// `place_in_program_order` makes it.
-fn place_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, u32)> {
+/// `compareSymbols`, `compareNodes`: the sort key of `sym`'s first declaration, in the form that
+/// `position_in_program_order` returns.
+fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, u32)> {
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
-    Some((!files.module(file).is_lib, files.rank_of_file(file), pos))
+    Some((
+        !files.module(file).is_lib(),
+        files.index_in_program(file),
+        pos,
+    ))
 }
 
 /// `getSpellingSuggestionForName`
-fn get_spelling_suggestion_for_name<'a>(
+pub(super) fn get_spelling_suggestion_for_name<'a>(
     files: &Files,
     name: &[u8],
     candidates: impl Iterator<Item = (&'a [u8], SpellingSuggestion)>,
 ) -> Option<SpellingSuggestion> {
-    let place = |suggestion: SpellingSuggestion| match suggestion {
-        SpellingSuggestion::Symbol(sym) => place_of_first_declaration(files, sym),
+    let sort_key = |suggestion: SpellingSuggestion| match suggestion {
+        SpellingSuggestion::Symbol(sym) => sort_key_of_first_declaration(files, sym),
         SpellingSuggestion::Word(_) => None,
     };
     // `compareSymbols`
     let compare = |a: (&'a [u8], SpellingSuggestion), b: (&'a [u8], SpellingSuggestion)| {
-        match (place(a.1), place(b.1)) {
+        match (sort_key(a.1), sort_key(b.1)) {
             (Some(a), Some(b)) => a.cmp(&b),
             (a, b) => b.is_some().cmp(&a.is_some()),
         }
@@ -2153,10 +3520,10 @@ fn get_spelling_suggestion_for_name<'a>(
     get_spelling_suggestion(name, candidates, |c| get_candidate_name(c.0), compare).map(|c| c.1)
 }
 
-/// The same, and whether it was found among the locals of the module or namespace block that
-/// exports it. `declareModuleMember`: the local there is a symbol that only refers to the export
-/// symbol.
-fn similar_in_scope_and_where(
+/// `getSuggestedSymbolForNonexistentSymbol`, plus a flag that's true if the suggestion was found among the locals of
+/// the module or namespace block that exports it. `declareModuleMember`: the local there is a symbol that only refers
+/// to the export symbol.
+fn spelling_suggestion_in_scope(
     c: &mut Checker<'_, '_>,
     location: Option<(FileId, ScopeId)>,
     name: Atom,
@@ -2165,41 +3532,52 @@ fn similar_in_scope_and_where(
     let files = c.files();
     let name = (name, c.atoms().bytes(name));
     let among_globals = std::mem::take(&mut c.suggestions_among_globals);
-    // `try_resolve_alias` finds nothing for an alias in progress.
-    let is_function_of_candidate = c.alias_targets_in_progress.is_empty();
+    // `try_resolve_alias` returns `None` for an alias in progress.
+    let is_cacheable =
+        c.alias_targets_in_progress.is_empty() && !c.is_any_alias_target_in_progress();
     let suggested = files.suggested_symbol_for_nonexistent_symbol(
         location,
         name,
         meaning,
-        c,
-        is_function_of_candidate.then_some(&among_globals),
+        &mut &mut *c,
+        match is_cacheable {
+            true => SuggestionGlobals::Cached(&among_globals),
+            false => SuggestionGlobals::Searched,
+        },
     );
     c.suggestions_among_globals = among_globals;
-    // `Resolve` returns nil where the name may not be used.
+    // `Resolve` returns nil where the name can't be used.
     suggested.ok().flatten()
 }
 
-/// What `getSuggestionForSymbolNameLookup` asks about the symbols of a table.
-pub(crate) trait SuggestionLookup {
-    /// `getSymbol`, given the entry of the table.
-    fn get_symbol(&mut self, held: Option<Sym>, meaning: SymFlags) -> Option<Sym>;
-
-    /// `tryResolveAlias(candidate).Flags`. `None`: nil.
+/// The queries `getSuggestionForSymbolNameLookup` makes about a table's symbols.
+pub(crate) trait SuggestionLookup: crate::program::EntityNameLookup {
+    /// `tryResolveAlias(candidate).Flags`, or `None` for nil.
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags>;
 }
 
-impl SuggestionLookup for Checker<'_, '_> {
-    fn get_symbol(&mut self, held: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
-        Checker::get_symbol(self, held, meaning)
-    }
-
+impl SuggestionLookup for &mut Checker<'_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        self.try_resolve_alias_ex(candidate, false)
+    }
+}
+
+impl Checker<'_, '_> {
+    /// `try_resolve_alias`. `asks_for_type`: request the type of an `import a = b.c` that resolves to nothing, so that a
+    /// target that depends on the alias itself is found to be circular.
+    fn try_resolve_alias_ex(&mut self, candidate: Sym, asks_for_type: bool) -> Option<SymFlags> {
         let files = self.files();
         // `findResolutionCycleStartIndex(symbol, TypeSystemPropertyNameAliasTarget) >= 0`
         if self.alias_targets_in_progress.contains(&candidate) {
             return None;
         }
-        // As for `get_symbol_flags`: the symbol tables have the target, unless types are needed.
+        if let Some(i) = self.alias_target_in_progress(candidate) {
+            // What's in progress above it would depend on `candidate` if it had been entered from elsewhere.
+            self.close_cycle(i);
+            return None;
+        }
+        self.note_name_in_export(candidate);
+        // Same as in `get_symbol_flags`: the symbol tables have the target, unless types are needed.
         if let Some(target) = files.resolve_alias(candidate)
             && !files.has_symbol_to_combine(candidate)
         {
@@ -2215,6 +3593,50 @@ impl SuggestionLookup for Checker<'_, '_> {
                 _ => SymFlags::PROPERTY,
             },
             AliasTarget::Unknown => {
+                let is_import_equals = || match files.decls_of(candidate)[..] {
+                    [(_, decl)] => matches!(decl, Decl::ImportEquals(_)),
+                    _ => matches!(
+                        files.declaration_of_alias_symbol(candidate),
+                        Some((_, Decl::ImportEquals(_)))
+                    ),
+                };
+                // The tree of another file may have been freed.
+                let is_in_task = self.task.file == Some(candidate.file);
+                if is_in_task && self.has_import_equals.0 != candidate.file {
+                    let has_any = !self.bound(candidate.file).import_equals_scope.is_empty();
+                    self.has_import_equals = (candidate.file, has_any);
+                }
+                // `tryGetQualifiedNameAsValue` evaluates the members of an enum that doesn't export the name.
+                let is_of_enum = || {
+                    let (file, bound) = (candidate.file, self.bound(candidate.file));
+                    match files.decls_of(candidate)[..] {
+                        [(of, Decl::ImportEquals(i))] if of == file => {
+                            match self.hir(file)[i].target {
+                                ImportEqualsTarget::Entity(names) if !names.is_empty() => {
+                                    let scope = bound.import_equals_scope[i.idx()];
+                                    let name = self.hir(file)[names.at(0)].text;
+                                    let found = (files.resolve_name(
+                                        file,
+                                        scope,
+                                        name,
+                                        SymFlags::NAMESPACE,
+                                    ))
+                                    .filter(|_| scope.is_some());
+                                    found.is_some_and(|it| {
+                                        files.flags(it).intersects(SymFlags::ENUM)
+                                    })
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if asks_for_type && is_import_equals()
+                    || is_in_task && self.has_import_equals.1 && is_of_enum()
+                {
+                    let _ = self.type_of_symbol(candidate);
+                }
                 self.check_target_of_alias_symbol(candidate);
                 files.flags(files.unknown_symbol)
             }
@@ -2222,56 +3644,101 @@ impl SuggestionLookup for Checker<'_, '_> {
     }
 }
 
-/// By `meaning` and by the text of the name: what `getSuggestionForSymbolNameLookup` finds in
-/// `globals`. A program without the types of its test framework asks for the same few names
-/// thousands of times.
-pub(crate) type SuggestionsAmongGlobals =
-    std::cell::RefCell<FxHashMap<u32, FxHashMap<Vec<u8>, Option<SpellingSuggestion>>>>;
+/// The lookup of `resolve_aliases_in_reach`.
+/// - `.1`: the aliases that have been resolved.
+struct AliasesInReach<'a, 'p, 's>(&'a mut Checker<'p, 's>, Vec<Sym>);
+
+impl crate::program::EntityNameLookup for AliasesInReach<'_, '_, '_> {
+    fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
+        self.0.get_symbol(table_symbol, meaning)
+    }
+
+    fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
+        crate::program::EntityNameLookup::resolve_alias(&mut self.0, alias)
+    }
+}
+
+impl SuggestionLookup for AliasesInReach<'_, '_, '_> {
+    fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
+        if self.1.contains(&candidate) {
+            return None;
+        }
+        self.0.try_resolve_alias_ex(candidate, true)
+    }
+}
+
+/// Caches the results of `getSuggestionForSymbolNameLookup`. A program that lacks its test framework's types looks up
+/// the same few names thousands of times, from everywhere in a file.
+#[derive(Default)]
+pub(crate) struct SuggestionCache {
+    /// In `globals`, by `meaning` and by the name's text.
+    among_globals: FxHashMap<u32, FxHashMap<Vec<u8>, Option<SpellingSuggestion>>>,
+    /// In a scope's locals, by the scope, `meaning` and the name.
+    among_locals: FxHashMap<(FileId, ScopeId, u32, Atom), Option<SpellingSuggestion>>,
+}
+
+pub(crate) type SuggestionsAmongGlobals = std::cell::RefCell<SuggestionCache>;
+
+/// How `suggested_symbol_for_nonexistent_symbol` looks in `globals`.
+#[derive(Copy, Clone)]
+pub(crate) enum SuggestionGlobals<'a> {
+    /// And caches what it finds, there and in every other table. Only if `try_resolve_alias` is a pure function of its
+    /// argument.
+    Cached(&'a SuggestionsAmongGlobals),
+    Searched,
+    /// With what is known of the other tables, and where to add what is found in them.
+    Skipped(Option<(&'a SuggestionsAmongGlobals, &'a SuggestionsAmongGlobals)>),
+}
 
 impl Files<'_> {
-    /// `getSuggestedSymbolForNonexistentSymbol`, and whether the result is among the locals of a
-    /// block that exports it.
-    /// `location`: the file and the scope of the node. `None`: nil, so only `globals` is searched.
-    /// `text`: the text of `name`, which may be a task-local atom.
-    /// `among_globals`: only with a `try_resolve_alias` that is a function of its argument.
-    /// `Err`: see `resolve_with`.
+    /// `getSuggestedSymbolForNonexistentSymbol`, plus a flag that's true if the result is among the locals of a block
+    /// that exports it.
+    /// - `location`: the node's file and scope. `None` is nil, so only `globals` is searched.
+    /// - `text`: the text of `name`, which may be a task-local atom.
+    /// - `Err`: see `resolve_with`.
     pub(crate) fn suggested_symbol_for_nonexistent_symbol(
         &self,
         location: Option<(FileId, ScopeId)>,
         (name, text): (Atom, &[u8]),
         meaning: SymFlags,
         symbols: &mut dyn SuggestionLookup,
-        among_globals: Option<&SuggestionsAmongGlobals>,
+        in_globals: SuggestionGlobals<'_>,
     ) -> Result<Option<(SpellingSuggestion, bool)>, (u32, MemberId)> {
         let files = self;
+        let among_globals = match in_globals {
+            SuggestionGlobals::Cached(among_globals) => Some(among_globals),
+            SuggestionGlobals::Searched | SuggestionGlobals::Skipped(_) => None,
+        };
+        let among_locals = match in_globals {
+            SuggestionGlobals::Cached(among_globals) => Some((among_globals, among_globals)),
+            SuggestionGlobals::Searched => None,
+            SuggestionGlobals::Skipped(among_locals) => among_locals,
+        };
         let (mut word, mut is_among_locals) = (None, false);
         // `getSuggestionForSymbolNameLookup`
-        let lookup = &mut |table: SymbolTable, held: Option<Sym>, meaning: SymFlags| {
+        let lookup = &mut |table: SymbolTable, table_entry: Option<Sym>, meaning: SymFlags| {
             is_among_locals = matches!(table, SymbolTable::Locals(..));
-            if let Some(found) = symbols.get_symbol(held, meaning) {
+            if let Some(found) = symbols.get_symbol(table_entry, meaning) {
                 return Some(found);
             }
-            // `GetSpellingSuggestion` first gets the name of each candidate, then computes its edit
-            // distance.
-            let fits = |&(candidate, sym): &(Atom, Sym)| {
-                files.is_spelling_candidate(sym, meaning, &mut *symbols)
-                    && is_close(text, files.atoms.bytes(candidate))
-            };
+            // `GetSpellingSuggestion` first gets each candidate's name, then computes its edit distance.
+            let is_candidate =
+                |&(_, sym): &(Atom, Sym)| files.is_spelling_candidate(sym, meaning, &mut *symbols);
             let named = |(candidate, sym): (Atom, Sym)| {
                 (
-                    files.atoms.bytes(candidate),
+                    files.atoms.bytes_inline(candidate),
                     SpellingSuggestion::Symbol(sym),
                 )
             };
             let suggestion = match table {
                 SymbolTable::Locals(file, scope) => {
                     let (hir, bound) = (files.hir(file), files.bound(file));
-                    // tsgo does not put the name of a function or class expression in any symbol
-                    // table: `Resolve` compares it directly.
+                    // tsgo doesn't put the name of a function or class expression in any symbol table. `Resolve`
+                    // compares it directly.
                     let is_in_table = |&&(_, id): &&(Atom, crate::bind::SymbolId)| match bound
-                        .symbols[id.idx()]
-                    .decls
-                    .first()
+                        .symbol(id)
+                        .decls
+                        .first()
                     {
                         Some(&Decl::Fn(f)) => hir[f].kind != FnKind::Expr,
                         Some(&Decl::Class(c)) => {
@@ -2280,26 +3747,43 @@ impl Files<'_> {
                         _ => true,
                     };
                     let s = &bound.scopes[scope.idx()];
-                    // `IsGlobalSourceFile`: the declarations of a script are globals.
+                    // `IsGlobalSourceFile`: a script's declarations are globals.
                     if s.kind == ScopeKind::File && s.symbol.is_none() {
                         return None;
                     }
-                    // `KindInferType`: no table either, `Resolve` compares the name directly.
+                    // `KindInferType`: it has no table either. `Resolve` compares the name directly.
                     if s.kind == ScopeKind::InferConstraint {
                         return None;
                     }
-                    let locals = bound.table(s.locals).iter().filter(is_in_table);
-                    let locals = locals.map(|&(candidate, id)| (candidate, files.sym(file, id)));
-                    get_spelling_suggestion_for_name(files, text, locals.filter(fits).map(named))
+                    let key = (file, scope, meaning.bits(), name);
+                    let known = among_locals
+                        .and_then(|(known, _)| known.borrow().among_locals.get(&key).copied());
+                    known.unwrap_or_else(|| {
+                        let locals = bound.table(s.locals).iter().filter(is_in_table);
+                        let locals =
+                            locals.map(|&(candidate, id)| (candidate, files.sym(file, id)));
+                        let locals = locals.filter(is_candidate).map(named);
+                        let suggestion = get_spelling_suggestion_for_name(files, text, locals);
+                        if let Some((_, found)) = among_locals {
+                            found.borrow_mut().among_locals.insert(key, suggestion);
+                        }
+                        suggestion
+                    })
                 }
                 SymbolTable::Exports(container) => get_spelling_suggestion_for_name(
                     files,
                     text,
-                    files.each_export(container).filter(fits).map(named),
+                    files
+                        .each_export_in_table(container)
+                        .filter(is_candidate)
+                        .map(named),
                 ),
+                SymbolTable::Globals if let SuggestionGlobals::Skipped(_) = in_globals => None,
                 SymbolTable::Globals
-                    if let Some(known) = among_globals
-                        .and_then(|it| it.borrow().get(&meaning.bits())?.get(text).copied()) =>
+                    if let Some(known) = among_globals.and_then(|it| {
+                        let known = it.borrow();
+                        known.among_globals.get(&meaning.bits())?.get(text).copied()
+                    }) =>
                 {
                     known
                 }
@@ -2330,12 +3814,13 @@ impl Files<'_> {
                     let suggestion = get_spelling_suggestion_for_name(
                         files,
                         text,
-                        globals.filter(fits).map(named).chain(words),
+                        globals.filter(is_candidate).map(named).chain(words),
                     );
                     if let Some(among_globals) = among_globals {
-                        let mut among_globals = among_globals.borrow_mut();
-                        let of_meaning = among_globals.entry(meaning.bits()).or_default();
-                        of_meaning.insert(text.to_vec(), suggestion);
+                        let mut known = among_globals.borrow_mut();
+                        let suggestions_for_meaning =
+                            known.among_globals.entry(meaning.bits()).or_default();
+                        suggestions_for_meaning.insert(text.to_vec(), suggestion);
                     }
                     suggestion
                 }
@@ -2385,7 +3870,7 @@ impl Files<'_> {
     }
 }
 
-/// `node.End()` of the `ExpressionWithTypeArguments` that `class` extends. 0: unknown.
+/// `node.End()` of the `ExpressionWithTypeArguments` that `class` extends, or 0 if unknown.
 pub(super) fn end_of_extends(c: &Checker<'_, '_>, file: FileId, class: &Class) -> u32 {
     if class.extends_args.is_empty() {
         return c.end_of_expr(file, class.extends);
@@ -2404,7 +3889,7 @@ pub(super) fn end_of_extends(c: &Checker<'_, '_>, file: FileId, class: &Class) -
 
 /// `entityNameToString`
 fn entity_name_text(c: &Checker<'_, '_>, file: FileId, e: ExprId) -> Vec<u8> {
-    match c.hir(file)[e].kind {
+    match c.hir(file).checked_kind(e) {
         ExprKind::Dot { obj, name, .. } => {
             cat!(entity_name_text(c, file, obj), b".", c.atoms().bytes(name))
         }
@@ -2459,7 +3944,7 @@ pub(super) fn both_are_bigint_like(c: &mut Checker<'_, '_>, left: TypeId, right:
     c.is_assignable(left, TypeId::BIGINT) && c.is_assignable(right, TypeId::BIGINT)
 }
 
-/// `closeEnoughKind`: whether `+` plausibly accepts the two operand types.
+/// `closeEnoughKind`: true if `+` plausibly accepts the two operand types.
 pub(super) fn may_be_added(c: &mut Checker<'_, '_>, left: TypeId, right: TypeId) -> bool {
     [left, right].into_iter().all(|t| {
         c.is_any(t)
@@ -2470,7 +3955,7 @@ pub(super) fn may_be_added(c: &mut Checker<'_, '_>, left: TypeId, right: TypeId)
     })
 }
 
-/// Whether `<`, `<=`, `>` and `>=` accept the two operand types.
+/// True if `<`, `<=`, `>` and `>=` accept the two operand types.
 pub(super) fn can_be_ordered(c: &mut Checker<'_, '_>, left: TypeId, right: TypeId) -> bool {
     if c.is_any(left) || c.is_any(right) {
         return true;
@@ -2503,8 +3988,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The types of the two operands of an operator whose result type does not depend on them,
-    /// checked left to right.
+    /// The types of the two operands of an operator whose result type doesn't depend on them, checked left to right.
     pub(super) fn check_operands(
         &mut self,
         file: FileId,
@@ -2529,25 +4013,27 @@ impl Checker<'_, '_> {
     ) {
         let hir = self.hir(file);
         match hir[left].kind {
-            // `#x in v`: the left operand is a name, resolved in the enclosing classes, not a
-            // value. A name that none of them declares is reported as missing on the type of the
-            // right operand as it is.
+            // `#x in v`: the left operand is a name, resolved in the enclosing classes, not a value. A name that none
+            // of them declares is reported as missing on the right operand's type, unmodified.
             ExprKind::PrivateIdentifier(name) if !is_parenthesized(hir, left) => {
-                self.note_external_emit_helpers_check(file, left);
                 if !self.bound(file).private_class.contains_key(&left)
-                    && !self.enclosing_classes(file, left).is_empty()
+                    && self.enclosing_classes(file, left).next().is_some()
                 {
                     let start = hir[left].pos;
-                    let is_unchecked_js =
-                        self.is_unchecked_js_suggestion(file, left, right_type, true);
-                    self.report_nonexistent_property(
-                        file,
-                        left,
+                    let is_unchecked_js = self.is_unchecked_js_suggestion(file, left, right_type);
+                    let missing = NonexistentProperty {
+                        access: left,
                         name,
-                        start,
-                        right_type,
+                        containing: right_type,
                         is_unchecked_js,
-                    );
+                    };
+                    if let Some(diagnostic) =
+                        self.nonexistent_property_error((file, start), missing)
+                    {
+                        self.add_diagnostic(diagnostic);
+                    }
+                    // A frame may drop the diagnostic.
+                    self.non_existent_properties.remove(&(file, left));
                 }
             }
             _ => {
@@ -2567,7 +4053,7 @@ impl Checker<'_, '_> {
     }
 
     /// `getErrorRangeForNode` of `e`, excluding enclosing parentheses.
-    pub(super) fn place_of_expr(&self, file: FileId, e: ExprId) -> (FileId, u32, u32) {
+    pub(super) fn span_of_expr(&self, file: FileId, e: ExprId) -> (FileId, u32, u32) {
         (
             file,
             self.error_start_inside_parentheses(file, e),
@@ -2614,9 +4100,8 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `reportOperatorError` for `e`, which is `a op b` or `a op= b`: 2365, 2367. `left` and
-    /// `right`: the types of the operands.
-    /// `is_related`: the relation they fail.
+    /// `reportOperatorError` for `e`, which is `a op b` or `a op= b`: 2365, 2367. `left` and `right` are the operand
+    /// types, and `is_related` is the relation they fail.
     pub(super) fn report_operator_error(
         &mut self,
         file: FileId,
@@ -2644,13 +4129,14 @@ impl Checker<'_, '_> {
             }
         }
         let (left, right) = self.type_names_for_error_display(effective_left, effective_right);
-        let at = self.place_of_expr(file, e);
+        let at = self.span_of_expr(file, e);
         if matches!(
             op,
             BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
         ) {
             let args = [Arg::Bytes(&left), Arg::Bytes(&right)];
-            return self.error_and_maybe_suggest_await(at, would_work_with_await, 2367, &args);
+            self.error_and_maybe_suggest_await(at, would_work_with_await, 2367, &args);
+            return;
         }
         let is_assignment = matches!(self.hir(file)[e].kind, ExprKind::Assign { .. });
         let operator = operator_text(op, is_assignment);
@@ -2689,15 +4175,14 @@ impl Checker<'_, '_> {
         let at = self.span_of_parenthesized_expr(file, location);
         let did_you_mean = self.new_diagnostic(at, 1369, &[Arg::Bytes(&suggestion)]);
         let always = if is_equality { "false" } else { "true" };
-        let diagnostic = self.error_at(self.place_of_expr(file, e), 2845, &[Arg::Text(always)]);
+        let diagnostic = self.error_at(self.span_of_expr(file, e), 2845, &[Arg::Text(always)]);
         if !(is_left_nan && is_right_nan) {
             diagnostic.add_related_info(did_you_mean);
         }
     }
 
-    /// 2447 for `&`, `|` or `^` between two booleans: `getSuggestedBooleanOperator`. It is reported
-    /// on the operator, which is the token before the right operand: the HIR does not store its
-    /// position.
+    /// `getSuggestedBooleanOperator`: 2447 for `&`, `|` or `^` between two booleans. It's reported on the operator. The
+    /// HIR doesn't store the operator's position, so it's found as the token before the right operand.
     pub(super) fn report_boolean_operands(
         &mut self,
         file: FileId,
@@ -2715,12 +4200,12 @@ impl Checker<'_, '_> {
         let found = start_of_token_before(&hir.text, self.start_of(file, right), &operator);
         let at = match found {
             Some(start) => (file, start, start + operator.len() as u32),
-            None => self.place_of_token(file, self.start_inside_parentheses(file, e)),
+            None => self.span_of_token(file, self.start_inside_parentheses(file, e)),
         };
         self.error_at(at, 2447, &[Arg::Bytes(&operator), Arg::Text(suggested)]);
     }
 
-    /// 6807: `errorOrSuggestion`, an error in the initializer of a member of an enum and a suggestion anywhere else.
+    /// 6807 through `errorOrSuggestion`: an error in an enum member's initializer, a suggestion anywhere else.
     pub(super) fn check_shift_count(
         &mut self,
         file: FileId,
@@ -2729,15 +4214,15 @@ impl Checker<'_, '_> {
         left: ExprId,
         right: ExprId,
     ) {
-        // `evaluateEnumMember` reports errors of its own.
+        // `evaluateEnumMember` reports its own errors.
         let rhs_eval = self.constant_value(file, right);
-        let is_error = matches!(self.bound(file).expr_parent[e.idx()], Parent::EnumInit(_));
+        let is_error = matches!(self.bound(file).parent_of_expr(e), Parent::EnumInit(m) if self.hir(file)[m].init == e);
         if (is_error || self.captures_suggestions())
             && let Some(EnumValue::Number(bits)) = rhs_eval
             && f64::from_bits(bits).abs() >= 32.0
         {
             let is_assignment = matches!(self.hir(file)[e].kind, ExprKind::Assign { .. });
-            let written = self.source_text(
+            let left_text = self.source_text(
                 file,
                 self.start_of(file, left),
                 self.end_of_expr(file, left),
@@ -2745,16 +4230,16 @@ impl Checker<'_, '_> {
             let operator = operator_text(op, is_assignment);
             let count = crate::atom::number_to_string(f64::from_bits(bits) % 32.0);
             let args = [
-                Arg::Bytes(&written),
+                Arg::Bytes(&left_text),
                 Arg::Bytes(&operator),
                 Arg::Bytes(&count),
             ];
-            let diagnostic = self.new_diagnostic(self.place_of_expr(file, e), 6807, &args);
+            let diagnostic = self.new_diagnostic(self.span_of_expr(file, e), 6807, &args);
             self.add_error_or_suggestion(is_error, diagnostic);
         }
     }
 
-    /// `checkForDisallowedESSymbolOperand`: 2469. `e`: `left op right` or `left op= right`.
+    /// `checkForDisallowedESSymbolOperand`: 2469. `e` is `left op right` or `left op= right`.
     pub(super) fn check_for_disallowed_es_symbol_operand(
         &mut self,
         file: FileId,
@@ -2766,7 +4251,7 @@ impl Checker<'_, '_> {
         r: TypeId,
     ) -> bool {
         let may_be_symbol = |c: &mut Self, t| {
-            c.maybe_type_of_kind_considering_base_constraint(t, Self::is_symbol_like)
+            c.maybe_type_of_kind_considering_base_constraint(t, tf::ES_SYMBOL_LIKE)
         };
         let offending = if may_be_symbol(self, l) {
             left
@@ -2781,7 +4266,7 @@ impl Checker<'_, '_> {
         false
     }
 
-    /// `checkArithmeticOperandType`: whether the operand type is valid.
+    /// `checkArithmeticOperandType`. Returns true if the operand type is valid.
     pub(super) fn check_arithmetic_operand_type(
         &mut self,
         file: FileId,
@@ -2821,7 +4306,7 @@ impl Checker<'_, '_> {
         invalid_optional_chain: u32,
     ) -> bool {
         let hir = self.hir(file);
-        let Some(code) = super::errors_operators::why_no_reference(
+        let Some(code) = super::errors_operators::invalid_reference_code(
             hir,
             e,
             invalid_reference,
@@ -2829,13 +4314,13 @@ impl Checker<'_, '_> {
         ) else {
             return true;
         };
-        self.error(file, hir.child(e), code, &[]);
+        self.early_error_on_node(file, hir.child(e), code, &[]);
         false
     }
 
-    /// `headMessage` of `checkAssignmentOperator`. The property is looked up in the type of the
-    /// object itself: one that is possibly `undefined` or `null` has no such property. It is looked
-    /// up by `left.Name().Text()`, which is not the name a private member is stored under.
+    /// `headMessage` of `checkAssignmentOperator`. The property is looked up in the type of the object itself, so an
+    /// object that's possibly `undefined` or `null` has no such property. It's looked up by `left.Name().Text()`, which
+    /// isn't the name a private member is stored under.
     pub(super) fn exact_optional_head_message(
         &mut self,
         file: FileId,
@@ -2843,18 +4328,13 @@ impl Checker<'_, '_> {
         right_type: TypeId,
     ) -> Option<u32> {
         let hir = self.hir(file);
-        let ExprKind::Dot {
-            obj,
-            name,
-            name_pos,
-            ..
-        } = hir[left].kind
-        else {
+        let ExprKind::Dot { obj, name, .. } = hir.checked_kind(left) else {
             return None;
         };
         if !self.p.files.options.exact_optional_property_types
             || is_parenthesized(hir, left)
-            || is_private_name_at(hir, name_pos)
+            || is_private_name_at(hir, hir.name_pos(left))
+            || !self.maybe_type_of_kind(right_type, tf::UNDEFINED)
         {
             return None;
         }
@@ -2864,10 +4344,9 @@ impl Checker<'_, '_> {
             .then_some(2412)
     }
 
-    /// `checkAssignmentOperator` for `left op= right`: 2364 2779, or 2322 2412 if `right_type` is
-    /// not assignable to the target.
-    /// `left_type`: `checkExpression(left)`, for an arithmetic operator with `null` and `undefined`
-    /// removed. `right_type`: the assigned type, which for such an operator is its result type.
+    /// `checkAssignmentOperator` for `left op= right`: 2364 2779, or 2322 2412 if `right_type` isn't assignable to the
+    /// target. `left_type` is `checkExpression(left)`, with `null` and `undefined` removed for an arithmetic operator.
+    /// `right_type` is the assigned type, which for such an operator is its result type.
     pub(super) fn check_assignment_operator(
         &mut self,
         file: FileId,
@@ -2878,9 +4357,16 @@ impl Checker<'_, '_> {
         right_type: TypeId,
     ) {
         let hir = self.hir(file);
-        // A setter may accept a wider type than the getter returns: `checkPropertyAccessExpression`
-        // with `writeOnly`, which `(a.b) += c` does not reach, and `AccessFlagsWriting`.
-        let property = match hir[left].kind {
+        // `checkPropertyAccessExpression(left, CheckModeNormal, true /*writeOnly*/)` checks `left` a second time.
+        let left_type = match hir.checked_kind(left) {
+            ExprKind::Dot { .. } if !is_parenthesized(hir, left) => {
+                self.check_expression_again(file, left)
+            }
+            _ => left_type,
+        };
+        // A setter may accept a wider type than the getter returns: `checkPropertyAccessExpression` with `writeOnly`,
+        // which `(a.b) += c` doesn't reach, and `AccessFlagsWriting`.
+        let property = match hir.checked_kind(left) {
             ExprKind::Dot { obj, name, .. } if !is_parenthesized(hir, left) => Some((obj, name)),
             ExprKind::Index { obj, index, .. } => match hir[index].kind {
                 ExprKind::String(name) => Some((obj, name)),
@@ -2894,21 +4380,21 @@ impl Checker<'_, '_> {
         {
             let object = self.type_of_expr(file, obj);
             let object = self.non_null_type(object);
-            let (read, written) = (
+            let (read, write_type) = (
                 self.type_of_property(object, name),
                 self.write_type_of_property(object, name),
             );
-            if let Some(written) = written
-                && read != Some(written)
+            if let Some(write_type) = write_type
+                && read != Some(write_type)
             {
-                expected = written;
+                expected = write_type;
                 // `checkPropertyAccessExpression` ends with `getFlowTypeOfAccessExpression`.
-                if let ExprKind::Dot { name_pos, .. } = hir[left].kind {
+                if let ExprKind::Dot { .. } = hir.checked_kind(left) {
                     let prop = self.get_property_of_type(object, name).map(|found| found.0);
-                    let right = (file, name_pos, hir[left].end);
+                    let right = (file, hir.name_pos(left), hir[left].end);
                     let target = self.target_kind(file, left);
                     expected = self.get_flow_type_of_access_expression(
-                        file, left, prop, written, right, target,
+                        file, left, prop, write_type, right, target,
                     );
                 }
             }
@@ -2917,9 +4403,8 @@ impl Checker<'_, '_> {
             return;
         }
         let head_message = self.exact_optional_head_message(file, left, right_type);
-        // `AssignmentKindDefinite` uses the declared type of the target. For a target that is read
-        // first, a literal type is replaced by its base type: `checkIdentifier`,
-        // `getFlowTypeOfAccessExpression`.
+        // `AssignmentKindDefinite` uses the target's declared type. For a target that's read first, a literal type is
+        // replaced by its base type: `checkIdentifier`, `getFlowTypeOfAccessExpression`.
         if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
             expected = self.base_of_literal(expected);
         }
@@ -2935,8 +4420,8 @@ impl Checker<'_, '_> {
         );
     }
 
-    /// `getBaseTypeOfLiteralTypeForComparison`: `1` and `2` are compared as numbers, and an enum
-    /// member as the string or the number it is, regardless of the other members of the enum.
+    /// `getBaseTypeOfLiteralTypeForComparison`: `1` and `2` are compared as numbers, and an enum member as the string
+    /// or number it is, regardless of the enum's other members.
     pub(super) fn base_for_comparison(&mut self, ty: TypeId) -> TypeId {
         self.map_type(ty, |c, m| match c.data(m) {
             TypeData::StringLit { .. }
@@ -2958,19 +4443,21 @@ impl Checker<'_, '_> {
         })
     }
 
-    /// `checkNonNullType`: the type of `node` with `null` and `undefined` removed, which are not
-    /// allowed here.
+    /// `checkNonNullType`: the type of `node` with `null` and `undefined` removed, which aren't allowed here.
     pub(super) fn check_non_null_type(&mut self, file: FileId, node: ExprId, ty: TypeId) -> TypeId {
         self.check_non_null_type_with_reporter(ty, |c, error| {
+            // Without `strictNullChecks` TypeScript still refuses `null` and `undefined` themselves.
+            if c.files.options.strict_null_checks && !c.reports_null_checks(file) {
+                return;
+            }
             let (at, code, name) = c.object_possibly_null_error(file, node, error);
             let args: Vec<Arg> = name.iter().map(|name| Arg::Bytes(name)).collect();
             c.error_at(at, code, &args);
         })
     }
 
-    /// `reportObjectPossiblyNullOrUndefinedError`, and the error `checkNonNullTypeWithReporter`
-    /// reports for `unknown`: the span, the code (18050, 18046 to 18049, 2531 to 2533 or 2571), and
-    /// the name argument.
+    /// `reportObjectPossiblyNullOrUndefinedError`, and the error `checkNonNullTypeWithReporter` reports for `unknown`.
+    /// Returns the span, the code (18050, 18046 to 18049, 2531 to 2533 or 2571), and the name argument.
     fn object_possibly_null_error(
         &self,
         file: FileId,
@@ -3002,17 +4489,12 @@ impl Checker<'_, '_> {
             18046..=18050 => Some(entity_name_text(self, file, node)),
             _ => None,
         };
-        let at = (
-            file,
-            self.error_start_of(file, node),
-            self.error_end_of(file, node),
-        );
-        (at, code, name)
+        (self.span_of_parenthesized_expr(file, node), code, name)
     }
 
-    /// A name short enough to be quoted in the message: `IsEntityNameExpression(node)`,
-    /// `len(entityNameToString(node)) < 100`. In a type query `a.b` is a qualified name, which is
-    /// not one, and `this` is an Identifier.
+    /// True for a name short enough to be quoted in the message: `IsEntityNameExpression(node)`,
+    /// `len(entityNameToString(node)) < 100`. In a type query `a.b` is a qualified name, which doesn't count, and
+    /// `this` is an Identifier.
     fn is_entity_name(&self, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
         let is_name = if self.bound(file).is_in_type_query(e) {
@@ -3028,7 +4510,7 @@ impl Checker<'_, '_> {
         start_of(self.hir(file), e)
     }
 
-    /// Start of `e`, excluding parentheses that enclose the whole of it.
+    /// Start of `e`, excluding parentheses that enclose all of it.
     pub(super) fn start_inside_parentheses(&self, file: FileId, e: ExprId) -> u32 {
         start_inside_parentheses(self.hir(file), e)
     }
@@ -3040,8 +4522,7 @@ impl Checker<'_, '_> {
         decl: Decl,
     ) -> Option<(u32, u32)> {
         let hir = self.hir(file);
-        // The source text of the default library and of JSON is not stored, so an end cannot be
-        // computed.
+        // The source text of the default library and of JSON isn't stored, so an end can't be computed.
         if hir.text.is_empty() {
             let start = self.declaration_name_start(file, decl)?;
             return Some((start, start));
@@ -3052,7 +4533,7 @@ impl Checker<'_, '_> {
 }
 
 impl Files<'_> {
-    /// `declaration.Loc`. `None`: the HIR does not store it.
+    /// `declaration.Loc`, or `None` if the HIR doesn't store it.
     pub(crate) fn loc_of_declaration(&self, file: FileId, decl: Decl) -> Option<hir::TextRange> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         match decl {
@@ -3079,8 +4560,7 @@ impl Files<'_> {
         }
     }
 
-    /// `GetTokenPosOfNode` for a declaration: the position of its first token, including decorators
-    /// and modifiers.
+    /// `GetTokenPosOfNode` for a declaration: the position of its first token, including decorators and modifiers.
     pub(crate) fn start_of_declaration(&self, file: FileId, decl: Decl) -> u32 {
         let (hir, bound) = (self.hir(file), self.bound(file));
         match decl {
@@ -3128,8 +4608,8 @@ impl Files<'_> {
 // ───────────────────────────── assignment targets ─────────────────────────────
 
 impl Checker<'_, '_> {
-    /// `isAssignmentToReadonlyEntity(expr, symbol, getAssignmentTargetKind(expr))`. `expr`: the
-    /// access `obj.name` or `obj[name]`.
+    /// `isAssignmentToReadonlyEntity(expr, symbol, getAssignmentTargetKind(expr))`. `expr` is the access `obj.name` or
+    /// `obj[name]`.
     pub(super) fn is_assignment_to_readonly_entity(
         &mut self,
         file: FileId,
@@ -3159,7 +4639,7 @@ impl Checker<'_, '_> {
                 && matches!(hir[obj].kind, ExprKind::This)
                 && !is_parenthesized(hir, obj)
                 && let Container::Fn(ctor) =
-                    self.get_control_flow_container(file, bound.expr_parent[expr.idx()])
+                    self.get_control_flow_container(file, bound.parent_of_expr(expr))
                 && hir[ctor].kind == FnKind::Constructor
                 && let FnOwner::Member(constructor) = bound.fns[ctor.idx()].owner
                 && let Some((declared_in, value_declaration)) = files.value_declaration(property)
@@ -3174,9 +4654,9 @@ impl Checker<'_, '_> {
                     Decl::ParameterProperty(parameter) => {
                         declared_in == file && bound.param_fn[parameter.idx()] == ctor
                     }
-                    // `isLocalThisPropertyAssignment`. No symbol has a constructor as the
-                    // declaration of its parent (`getThisClassAndSymbolTable`), which
-                    // `isLocalThisPropertyAssignmentConstructorFunction` asks for.
+                    // `isLocalThisPropertyAssignment`. `isLocalThisPropertyAssignmentConstructorFunction` looks for a
+                    // symbol whose parent's declaration is a constructor, and there's no such symbol
+                    // (`getThisClassAndSymbolTable`).
                     Decl::ThisProperty(_) => {
                         let parent = files.symbol_parent(property);
                         let parent = parent.and_then(|parent| files.value_declaration(parent));
@@ -3189,8 +4669,23 @@ impl Checker<'_, '_> {
             }
             return true;
         }
-        // "references through namespace import should be readonly"
-        expression_symbol.is_some_and(|it| {
+        // "references through namespace import should be readonly". `resolvedSymbol` is the local symbol, which a
+        // namespace import shares with an exported declaration of the same name.
+        let local = match hir[obj].kind {
+            ExprKind::Ident(name)
+                if !hir.imports.is_empty()
+                    && expression_symbol.is_some_and(|it| files.parent_of_symbol(it).is_some()) =>
+            {
+                files.resolve_name(
+                    file,
+                    self.enclosing_scope_of_expr(file, obj),
+                    name,
+                    SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+                )
+            }
+            _ => None,
+        };
+        local.or(expression_symbol).is_some_and(|it| {
             files.flags(it).contains(SymFlags::ALIAS)
                 && matches!(
                     files.declaration_of_alias_symbol(it),

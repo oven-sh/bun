@@ -7,11 +7,11 @@ pub struct ConsistentGenericConstructors {
     prefers_type_annotation: bool,
 }
 
-const PREFER_CONSTRUCTOR: Message = Message::new(
+const PREFER_CONSTRUCTOR: &Message = &Message::new(
     "preferConstructor",
     "The generic type arguments should be specified as part of the constructor type arguments.",
 );
-const PREFER_TYPE_ANNOTATION: Message = Message::new(
+const PREFER_TYPE_ANNOTATION: &Message = &Message::new(
     "preferTypeAnnotation",
     "The generic type arguments should be specified as part of the type annotation.",
 );
@@ -28,7 +28,7 @@ const BUILT_IN_ARRAYS: [&str; 9] = [
     "Uint8ClampedArray",
 ];
 
-/// What a `new` expression initializes.
+/// The thing a `new` expression initializes.
 #[derive(Copy, Clone)]
 enum Owner<'a> {
     /// `VariableDeclarator`
@@ -41,7 +41,7 @@ enum Owner<'a> {
 
 impl<'a> Owner<'a> {
     fn of(mut rhs: Expr<'a>) -> Option<Owner<'a>> {
-        let is_oxlint = rhs.file().language().is_oxlint;
+        let is_oxlint = rhs.file().language().is_oxlint();
         // oxlint looks through `as`, `satisfies` and `!`.
         while is_oxlint
             && let Node::Expr(parent) = rhs.parent()
@@ -87,7 +87,7 @@ impl<'a> Owner<'a> {
         }
     }
 
-    /// Where a type annotation goes.
+    /// Returns where a type annotation goes.
     fn end_of_name(self, file: &File<'a>) -> u32 {
         match self {
             Owner::Var(decl) => decl.pat().span().end,
@@ -129,8 +129,8 @@ impl Rule for ConsistentGenericConstructors {
         let Some(callee_name) = callee.as_ident() else {
             return;
         };
-        // For oxlint `(A)` is no name.
-        if callee.is_parenthesized() && cx.language().is_oxlint {
+        // For oxlint `(A)` isn't a name.
+        if callee.is_parenthesized() && cx.language().is_oxlint() {
             return;
         }
         if call.type_args().is_empty() == self.prefers_type_annotation {
@@ -145,8 +145,8 @@ impl Rule for ConsistentGenericConstructors {
                 return;
             }
             // oxlint points at the type arguments.
-            let place = if cx.language().is_oxlint { type_args } else { owner.span(rhs) };
-            cx.report(place, PREFER_TYPE_ANNOTATION).fix(|fixer| {
+            let report_span = if cx.language().is_oxlint() { type_args } else { owner.span(rhs) };
+            cx.report(report_span, PREFER_TYPE_ANNOTATION).fix(|fixer| {
                 let file = fixer.file();
                 let mut annotation = b": ".to_vec();
                 annotation.extend_from_slice(callee.text());
@@ -165,8 +165,8 @@ impl Rule for ConsistentGenericConstructors {
         let TypeKind::Ref { name, args } = lhs.kind() else {
             return;
         };
-        // For oxlint `(A<B>)` is no reference.
-        if lhs.is_parenthesized() && cx.language().is_oxlint {
+        // For oxlint `(A<B>)` isn't a reference.
+        if lhs.is_parenthesized() && cx.language().is_oxlint() {
             return;
         }
         let Some(type_name) = name.as_ident().map(Ident::name) else {
@@ -175,7 +175,7 @@ impl Rule for ConsistentGenericConstructors {
         if type_name != callee_name
             || args.is_empty()
             || type_name.is_any(&BUILT_IN_ARRAYS) && is_reference_to_global(type_name, lhs, &mut cx.state)
-            || Object::of(Some(&cx.language().parser_options)).bool_or("isolatedDeclarations", false)
+            || cx.language().isolated_declarations
         {
             return;
         }
@@ -183,8 +183,8 @@ impl Rule for ConsistentGenericConstructors {
             return;
         };
         // oxlint points at the annotation.
-        let place = if cx.language().is_oxlint { lhs.annotation_span() } else { owner.span(rhs) };
-        cx.report(place, PREFER_CONSTRUCTOR).fix(|fixer| {
+        let report_span = if cx.language().is_oxlint() { lhs.annotation_span() } else { owner.span(rhs) };
+        cx.report(report_span, PREFER_CONSTRUCTOR).fix(|fixer| {
             let file = fixer.file();
             let annotation = lhs.annotation_span();
             let mut text = Vec::new();

@@ -417,6 +417,19 @@ diff --git a/package.json b/package.json
     expect(await bunOk(dir, env, "run", "index.ts")).toBe("PATCHED!\n");
   });
 
+  test.if(isWindows)("a path that is relative to a drive names nothing in the project", async () => {
+    await using project = createProject("patch-drive-relative", {
+      "is-even.patch": isEvenPatch("patched"),
+    });
+    const { dir, env } = project;
+    const path = dir.slice(0, "C:".length) + "is-even.patch";
+    await Bun.write(join(dir, "package.json"), packageJson({ "is-even": "1.0.0" }, { "is-even@1.0.0": path }));
+
+    const { stderr, exitCode } = await runBun(dir, env, "install");
+    expect(stderr).toContain(path);
+    expect(exitCode).toBe(1);
+  });
+
   test("shouldn't infinite loop on failure to apply patch", async () => {
     // The patch targets a path that does not exist inside the package.
     const badPatch = /* patch */ `diff --git a/index.js b/node_modules/is-even/index.js
@@ -458,7 +471,7 @@ diff --git a/package.json b/package.json
       const { stdout, stderr, exitCode } = await runBun(dir, env, "install", "--linker=hoisted");
       expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
         "Resolving dependencies
-        error: failed applying patch file: ENOENT: node_modules/is-even/index.js: No such file or directory (open())
+        error: failed to apply the patch file: ENOENT: node_modules/is-even/index.js: No such file or directory (open())
         error: failed to apply patchfile (patches/is-even@1.0.0.patch)"
       `);
       expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`"bun install <version> (<revision>)"`);
@@ -520,7 +533,7 @@ new file mode 100644
     const { stderr, exitCode } = await runBun(dir, env, "install");
     expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
       "Resolving dependencies
-      error: failed applying patch file: hunk #1 does not apply to index.js (expected at line 1)
+      error: failed to apply the patch file: hunk #1 does not apply to index.js (expected at line 1)
       error: failed to apply patchfile (patches/is-even@1.0.0.patch)"
     `);
     const index = file(dir, "node_modules", "is-even", "index.js");
@@ -548,7 +561,7 @@ new file mode 100644
       const before = await written();
 
       const { stderr, exitCode } = await runBun(dir, env, "add", "no-deps@1.0.0");
-      expect(stderr).toContain("error: failed applying patch file: hunk #1 does not apply to index.js");
+      expect(stderr).toContain("error: failed to apply the patch file: hunk #1 does not apply to index.js");
       expect(await written()).toEqual(before);
       expect(exitCode).toBe(1);
     },
@@ -557,8 +570,8 @@ new file mode 100644
   // Older versions of bun, and other tools, wrote these into patch files that install: a binary
   // change without its content, a copy or colors because of the user's git config. They did
   // nothing then, without a word. isEvenPatch() has 8 lines.
-  const binary = "was left out: the file is binary, and the patch does not have it";
-  const nothing = "was left out: it has no change that bun can apply";
+  const binary = "binary file, content not in patch";
+  const nothing = "no applicable changes";
 
   /** What is printed about line `line` of `patch`: the line, a caret, the message and the place. */
   const diagnostic = (kind: "warn" | "error", patch: string, line: number, message: string) =>
@@ -568,7 +581,7 @@ new file mode 100644
     `${Buffer.alloc(kind.length - 1, " ")}at patches/is-even@1.0.0.patch:${line}:1`;
 
   describe.each(["hoisted", "isolated"])(
-    "what the install cannot apply is left out with a warning (%s linker)",
+    "a patch that the install can't apply is skipped with a warning (%s linker)",
     linker => {
       test.each([
         [
@@ -576,39 +589,39 @@ new file mode 100644
           isEvenPatch("is-even patched") +
             "diff --git a/img.bin b/img.bin\nindex 1111111..2222222 100644\nBinary files a/img.bin and b/img.bin differ\n",
           9,
-          `the content of img.bin ${binary}`,
+          `skipping img.bin: ${binary}`,
         ],
         [
           "a new binary file",
           isEvenPatch("is-even patched") +
             "diff --git a/img.bin b/img.bin\nnew file mode 100644\nindex 0000000..2222222\nBinary files /dev/null and b/img.bin differ\n",
           9,
-          `the content of img.bin ${binary}`,
+          `skipping img.bin: ${binary}`,
         ],
         [
           "a copy",
           isEvenPatch("is-even patched") +
             "diff --git a/index.js b/copy.js\nsimilarity index 100%\ncopy from index.js\ncopy to copy.js\n",
           9,
-          `the section for copy.js ${nothing}`,
+          `skipping copy.js: ${nothing}`,
         ],
         [
           "a header alone",
           isEvenPatch("is-even patched") + "diff --git a/other.js b/other.js\nindex 1111111..2222222 100644\n",
           9,
-          `the section for other.js ${nothing}`,
+          `skipping other.js: ${nothing}`,
         ],
         [
           "text after the last hunk",
           isEvenPatch("is-even patched") + "Only in b: new.js\n",
           9,
-          `text that is not a patch ${nothing}`,
+          `skipping non-patch text: ${nothing}`,
         ],
         [
           "a patch with colors",
           isEvenPatch("is-even in colors").replace(/^.+$/gm, line => `\x1b[1m${line}\x1b[m`),
           1,
-          `text that is not a patch ${nothing}`,
+          `skipping non-patch text: ${nothing}`,
         ],
       ])("%s", async (_name, patch, line, message) => {
         await using project = createProject("patch-left-out", {
@@ -620,7 +633,7 @@ new file mode 100644
         const { stderr, exitCode } = await runBun(dir, env, "install", `--linker=${linker}`);
         expect(stderr).toContain(
           diagnostic("warn", patch, line, message) +
-            "\n\nnote: make the patch again with bun patch, or delete these lines\n",
+            "\n\nnote: recreate the patch with bun patch, or delete these lines\n",
         );
         expect(stderr.match(/^(warn|error): /gm)).toEqual(["warn: "]);
         // The rest of the patch is applied.
@@ -640,16 +653,21 @@ new file mode 100644
       isEvenPatch("is-even patched") +
         "diff --git a/img.bin b/img.bin\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 3\nKcmZQzWC8#H2LJ>B\n\nliteral 3\nKcmZQzWCj2L2ml2D\n\n",
       11,
-      "git_binary_patch_not_supported",
+      'binary patches ("GIT binary patch") are not supported',
     ],
-    ["a hunk of no file", "some text\n@@ -1 +1 @@\n-a\n+b\n", 2, "no_path_given_for_hunk"],
+    ["a hunk of no file", "some text\n@@ -1 +1 @@\n-a\n+b\n", 2, "a hunk follows no file path"],
     [
       "a hunk with fewer lines than its header says",
       "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1,3 +1,3 @@\n-a\n+b\n",
       4,
-      "hunk_header_integrity_check_failed",
+      'a hunk has a different number of lines than its "@@" header says',
     ],
-    ["a quoted path", isEvenPatch("is-even patched") + 'diff --git "a/a b.js" "b/a b.js"\n', 9, "bad_diff_line"],
+    [
+      "a quoted path",
+      isEvenPatch("is-even patched") + 'diff --git "a/a b.js" "b/a b.js"\n',
+      9,
+      'a "diff --git" line does not have the form "diff --git a/<path> b/<path>"',
+    ],
   ])("%s fails the install, and the error shows the line", async (_name, patch, line, error) => {
     await using project = createProject("patch-parse-error", {
       "package.json": packageJson({ "is-even": "1.0.0" }, { "is-even@1.0.0": "patches/is-even@1.0.0.patch" }),
@@ -783,7 +801,7 @@ new file mode 100644
       await bunOk(dir, env, "patch", "--commit", folder);
       await expectPatchedDependencies(dir, { "is-odd@0.1.2": "patches/is-odd@0.1.2.patch" });
 
-      // `bun patch` ran without `--linker`. It kept the layout, and left nothing for the root to resolve.
+      // `bun patch` ran without `--linker`. It kept the layout, and didn't leave anything for the root to resolve.
       expect((await readdir(join(dir, "node_modules"))).sort()).toEqual([".bun", "is-even"]);
       expect(await bunOk(dir, env, "install", "--linker", "isolated")).toContain("(no changes)");
       expect(await file(dir, folder, "index.js").text()).toContain('console.log("Transitive patch with isolated!");');
@@ -1141,11 +1159,11 @@ index 0000000000000000000000000000000000000000..3b18e512dba79e4c8300dd08aeb37f8e
     patches: { "no-deps@1.0.0.patch": noDepsPatch },
   };
 
-  // Where each "patchedDependencies is ignored" warning points, relative to the workspace root.
+  // Returns where each "patchedDependencies is ignored" warning points, relative to the workspace root.
   const ignoredWarnings = (err: string) =>
     [
       ...err.matchAll(
-        /^warn: "patchedDependencies" is ignored in a workspace package\. Move it to the root package\.json\r?\n\s+at .*?[\\/](packages[\\/][^\r\n]*)/gm,
+        /^warn: ignoring "patchedDependencies" in workspace package, move it to the root package\.json\r?\n\s+at .*?[\\/](packages[\\/][^\r\n]*)/gm,
       ),
     ].map(match => match[1].replaceAll("\\", "/"));
 
@@ -1274,7 +1292,7 @@ index 0000000000000000000000000000000000000000..3b18e512dba79e4c8300dd08aeb37f8e
       // Fresh install: the member is parsed when the workspace dependency resolves.
       expect(ignoredWarnings(await installUnpatched(packageDir, bunEnv, { allowWarnings: true }))).toEqual(warned);
 
-      // Nothing changed: the member is parsed again by the lockfile differ.
+      // Nothing changed, but the lockfile differ parses the workspace again.
       expect(
         ignoredWarnings(await installUnpatched(packageDir, bunEnv, { allowWarnings: true, savesLockfile: false })),
       ).toEqual(warned);

@@ -1,10 +1,10 @@
 //! `@ianvs/prettier-plugin-sort-imports` 4.7: its `preprocessor`.
 
 use super::babel::{
-    Attached, CommentId, Declaration, Lines, List, Model, Node, SpecifierKind, Which,
+    Attached, CommentId, Declaration, ImportKind, Lines, List, Model, Node, SpecifierKind, Which,
 };
 use super::compare::natural_sort_case_sensitive;
-use super::generator::{Piece, PieceKind, Printer, Prologue};
+use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
 use bun_lint::regex::Regex;
@@ -22,20 +22,18 @@ pub(super) enum Matcher {
     Separator,
     ThirdParty,
     Builtin,
-    /// `<TYPES>` and nothing else.
+    /// Exactly `<TYPES>`.
     Types,
-    /// `is_for_types`: it has `<TYPES>` in it.
-    Regex {
-        regex: Box<Regex>,
-        is_for_types: bool,
-    },
+    Regex(Box<Regex>),
+    /// It contains `<TYPES>`.
+    TypesRegex(Box<Regex>),
 }
 
 /// An element of `importOrder`.
 #[derive(Debug)]
 pub(super) struct Group {
     pub(super) matcher: Matcher,
-    /// The first element with the same text: they are one group.
+    /// The first element with the same text. They form one group.
     pub(super) same_as: usize,
 }
 
@@ -56,16 +54,9 @@ impl Options {
     }
 
     fn has_types(&self) -> bool {
-        self.order.iter().any(|group| {
-            matches!(
-                group.matcher,
-                Matcher::Types
-                    | Matcher::Regex {
-                        is_for_types: true,
-                        ..
-                    }
-            )
-        })
+        self.order
+            .iter()
+            .any(|group| matches!(group.matcher, Matcher::Types | Matcher::TypesRegex(_)))
     }
 
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
@@ -75,21 +66,15 @@ impl Options {
         }
     }
 
-    /// `getImportNodesMatchedGroup`. `None`: there is no such group, which is an error.
-    fn group_of(&self, source: &[u8], is_type: bool) -> Option<usize> {
-        let has_types = self.has_types();
+    /// `getImportNodesMatchedGroup`. Returns `None` if no group matches, which is an error.
+    fn group_of(&self, source: &[u8], import_kind: ImportKind) -> Option<usize> {
+        let (has_types, is_type) = (self.has_types(), import_kind == ImportKind::Type);
         for group in &self.order {
             let is_matched = match &group.matcher {
                 Matcher::Separator | Matcher::ThirdParty | Matcher::Types => false,
                 Matcher::Builtin => !(has_types && is_type) && is_builtin_module(source),
-                Matcher::Regex {
-                    regex,
-                    is_for_types: true,
-                } => is_type && regex.test(source),
-                Matcher::Regex {
-                    regex,
-                    is_for_types: false,
-                } => !(has_types && is_type) && regex.test(source),
+                Matcher::TypesRegex(regex) => is_type && regex.test(source),
+                Matcher::Regex(regex) => !(has_types && is_type) && regex.test(source),
             };
             if is_matched {
                 return Some(group.same_as);
@@ -118,7 +103,7 @@ fn has_kind(model: &Model, declaration: &Declaration, kind: SpecifierKind) -> bo
         .any(|it| model.specifiers[*it as usize].kind == kind)
 }
 
-/// `mergeNodes`: whether `forget` has been merged into `keep`.
+/// `mergeNodes`. Returns true if `forget` was merged into `keep`.
 fn merge_nodes(model: &mut Model, keep: u32, forget: u32) -> bool {
     let (kept, forgotten) = (
         model.declarations[keep as usize],
@@ -132,20 +117,25 @@ fn merge_nodes(model: &mut Model, keep: u32, forget: u32) -> bool {
         || both
             .iter()
             .all(|it| has_kind(model, it, SpecifierKind::Default))
-        || both
-            .iter()
-            .any(|it| it.is_type && has_kind(model, it, SpecifierKind::Default))
+        || both.iter().any(|it| {
+            it.import_kind == ImportKind::Type && has_kind(model, it, SpecifierKind::Default)
+        })
     {
         return false;
     }
     // `convertTypeImportToValueImport`
-    if kept.is_type != forgotten.is_type {
-        let converted = if kept.is_type { keep } else { forget };
-        model.declarations[converted as usize].is_type = false;
+    if kept.import_kind != forgotten.import_kind {
+        let converted = match kept.import_kind {
+            ImportKind::Type => keep,
+            ImportKind::Value => forget,
+        };
+        model.declarations[converted as usize].import_kind = ImportKind::Value;
         let (start, len) = model.declarations[converted as usize].specifiers;
         for at in start..start + len {
             let specifier = &mut model.specifiers[model.orders[at as usize] as usize];
-            specifier.is_type |= specifier.kind == SpecifierKind::Named;
+            if let SpecifierKind::Named(kind) = &mut specifier.kind {
+                *kind = ImportKind::Type;
+            }
         }
     }
     let all: Vec<u32> = [&kept, &forgotten]
@@ -171,18 +161,19 @@ fn merge_nodes_with_matching_import_flavors(
 ) {
     let text_start = model.text_start();
     let mut deleted: Vec<u32> = Vec::new();
-    // By source, the node that others are merged into.
+    // For each source, the node that others are merged into.
     let mut context: Vec<u32> = Vec::new();
-    for is_type in [false, true] {
+    for import_kind in [ImportKind::Value, ImportKind::Type] {
         if !options.combine_type_and_value_imports {
             context.clear();
         }
         for &node in nodes.iter() {
             let declaration = model.declarations[node as usize];
-            // `getImportFlavorOfNode`
+            // `getImportFlavorOfNode`. `import source a from "a"` can't be merged with another import.
             if has_ignore_next_node(model, model.list(declaration.comments.leading))
                 || declaration.specifiers.1 == 0
-                || declaration.is_type != is_type
+                || declaration.import_kind != import_kind
+                || declaration.import.is_source_phase()
                 || deleted.contains(&node)
             {
                 continue;
@@ -221,11 +212,10 @@ fn explode_type_and_value_specifiers(model: &mut Model, nodes: &mut Vec<u32>) {
         let declaration = model.declarations[node as usize];
         let specifiers = model.specifiers_of(&declaration);
         let is_type = |it: &&u32| {
-            model.specifiers[**it as usize].kind == SpecifierKind::Named
-                && model.specifiers[**it as usize].is_type
+            model.specifiers[**it as usize].kind == SpecifierKind::Named(ImportKind::Type)
         };
         let types: Vec<u32> = specifiers.iter().filter(is_type).copied().collect();
-        if declaration.is_type
+        if declaration.import_kind == ImportKind::Type
             || specifiers.len() <= 1
             || types.is_empty()
             || types.len() == specifiers.len()
@@ -238,16 +228,18 @@ fn explode_type_and_value_specifiers(model: &mut Model, nodes: &mut Vec<u32>) {
             .filter(|it| !is_type(it))
             .copied()
             .collect();
-        for (is_type, specifiers) in [(false, values), (true, types)] {
+        for (import_kind, specifiers) in [(ImportKind::Value, values), (ImportKind::Type, types)] {
             for &specifier in &specifiers {
-                model.specifiers[specifier as usize].is_type = false;
+                if let SpecifierKind::Named(kind) = &mut model.specifiers[specifier as usize].kind {
+                    *kind = ImportKind::Value;
+                }
             }
             exploded.push(model.declarations.len() as u32);
             let specifiers = model.new_specifiers(specifiers);
             model.declarations.push(Declaration {
                 span: None,
                 lines: None,
-                is_type,
+                import_kind,
                 specifiers,
                 has_attributes: false,
                 comments: Attached::default(),
@@ -260,6 +252,8 @@ fn explode_type_and_value_specifiers(model: &mut Model, nodes: &mut Vec<u32>) {
 
 /// `getSortedImportSpecifiers`
 fn sort_specifiers(model: &mut Model, index: u32, options: &Options) {
+    use ImportKind::{Type, Value};
+    use SpecifierKind::{Default, Named, Namespace};
     let (start, len) = model.declarations[index as usize].specifiers;
     let mut orders = std::mem::take(&mut model.orders);
     if let Some(specifiers) = orders.get_mut(start as usize..(start + len) as usize) {
@@ -268,24 +262,17 @@ fn sort_specifiers(model: &mut Model, index: u32, options: &Options) {
                 &model.specifiers[*a as usize],
                 &model.specifiers[*b as usize],
             );
-            if a.kind != b.kind {
-                return if a.kind == SpecifierKind::Default {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            match a.is_type == b.is_type {
-                true => options.compare(a.local.bytes(), b.local.bytes()),
-                false if a.is_type => Ordering::Greater,
-                false => Ordering::Less,
+            match (a.kind, b.kind) {
+                _ if a.kind == b.kind => options.compare(a.local.bytes(), b.local.bytes()),
+                (Default, _) | (Named(Value), Named(Type)) => Ordering::Less,
+                (Namespace | Named(_), _) => Ordering::Greater,
             }
         });
     }
     model.orders = orders;
 }
 
-/// `getSortedNodesByImportOrder`. `None`: an import belongs to no group.
+/// `getSortedNodesByImportOrder`. Returns `None` if an import doesn't belong to any group.
 fn sorted_by_import_order(
     model: &mut Model,
     nodes: &[u32],
@@ -296,7 +283,7 @@ fn sorted_by_import_order(
     for &index in nodes {
         let declaration = &model.declarations[index as usize];
         grouped.push((
-            options.group_of(model.source_of(declaration), declaration.is_type)?,
+            options.group_of(model.source_of(declaration), declaration.import_kind)?,
             index,
         ));
     }
@@ -567,7 +554,7 @@ fn patch_new_first_import_location(model: &mut Model, new_first_import: Node) {
     }
 }
 
-/// `getSortedNodes`. `None`: an import belongs to no group.
+/// `getSortedNodes`. Returns `None` if an import doesn't belong to any group.
 fn sorted_nodes(model: &mut Model, options: &Options) -> Option<Vec<Node>> {
     // `getChunkTypeOfNode`
     let is_unsortable = |model: &Model, index: u32| {
@@ -646,8 +633,8 @@ fn sorted_nodes(model: &mut Model, options: &Options) -> Option<Vec<Node>> {
     Some(nodes)
 }
 
-/// The text that the plugin hands to Prettier in place of the file of `model`. `None`: it is
-/// formatted the same.
+/// The text that the plugin hands to Prettier in place of `model`'s file. Returns `None` if that wouldn't change the
+/// formatted output.
 pub(super) fn preprocess(
     model: &mut Model,
     options: &Options,
@@ -698,7 +685,8 @@ pub(super) fn preprocess(
     removed.extend(model.interpreter.iter().map(|it| it.0));
     crate::sort::sort_by_key(&mut removed[..], |span| span.start);
 
-    let printer = Printer::new(model, b"with", end_of_line).generate(Prologue::Included, &nodes);
+    let printer = Printer::new(model, AttributesKeyword::With, end_of_line)
+        .generate(Prologue::Included, &nodes);
     if printer.has_failed {
         return None;
     }
@@ -719,11 +707,12 @@ pub(super) fn preprocess(
     let header_end = out.len();
     let mut comments = model.comments.iter().enumerate().peekable();
     let mut keep = |out: &mut Vec<u8>, at: u32, to: u32| {
-        let mut kept = &text[at as usize..to as usize];
+        let mut retained = &text[at as usize..to as usize];
         let mut at = at;
         if out.len() == header_end {
-            let trimmed = kept.len() - bun_core::strings::trim_js_whitespace_start(kept).len();
-            (kept, at) = (&kept[trimmed..], at + trimmed as u32);
+            let trimmed =
+                retained.len() - bun_core::strings::trim_js_whitespace_start(retained).len();
+            (retained, at) = (&retained[trimmed..], at + trimmed as u32);
         }
         while let Some((id, comment)) = comments.next_if(|it| it.1.span.start < to) {
             if comment.span.start >= at {
@@ -735,7 +724,7 @@ pub(super) fn preprocess(
                 });
             }
         }
-        out.extend_from_slice(kept);
+        out.extend_from_slice(retained);
     };
     let mut at = from;
     for span in removed {

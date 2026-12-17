@@ -6,7 +6,7 @@ use crate::import_type::ImportTypes;
 use crate::module_visitor::{self, Systems};
 use crate::oxlint;
 use bun_lint::modules::{
-    Declaration, Flavor, ModuleId, Modules, Request, RequestKind, ResolveBy, requests_of, set_lines,
+    Declaration, Flavor, ModuleId, ModuleSystem, Modules, Request, RequestKind, ResolveBy, requests_of, set_lines,
 };
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -21,7 +21,7 @@ pub struct NoCycle {
     ignore_external: bool,
     allow_unsafe_dynamic_cyclic_dependency: bool,
     disable_scc: bool,
-    /// An option of oxlint, where it can be turned off. eslint-plugin-import always ignores the imports of types.
+    /// oxlint's option, which can be turned off there. eslint-plugin-import always ignores type imports.
     ignore_types: bool,
     commonjs: bool,
     amd: bool,
@@ -29,21 +29,35 @@ pub struct NoCycle {
     ignore: Vec<Regex>,
 }
 
-const DETECTED: Message = Message::new("", "Dependency cycle detected.");
-const VIA: Message = Message::new("", "Dependency cycle via {{route}}");
-/// The message of oxlint.
-const DETECTED_BY_OXLINT: Message = Message::new("", "Dependency cycle detected");
+const DETECTED: &Message = &Message::new("", "Dependency cycle detected.");
+const VIA: &Message = &Message::new("", "Dependency cycle via {{route}}");
+const DETECTED_BY_OXLINT: &Message = &Message::new("", "Dependency cycle detected");
 
 const OXLINT_HELP: &str = "Refactor to remove the cycle. Consider extracting shared code into a separate module that both files can import.";
 
-/// What `moduleVisitor` calls its visitor with.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Via {
+    Declaration,
+    ImportCall,
+    /// `require()`, or a string in AMD's list.
+    Require,
+}
+
+impl Via {
+    fn module_system(self) -> ModuleSystem {
+        match self {
+            Via::Declaration | Via::ImportCall => ModuleSystem::Import,
+            Via::Require => ModuleSystem::Require,
+        }
+    }
+}
+
+/// The arguments that `moduleVisitor` passes to its visitor.
 struct Check<'a> {
     specifier: &'a [u8],
-    /// What is reported.
+    /// The span to report.
     importer: Span,
-    is_require: bool,
-    /// `import()`. The only other call that is an importer is one of `require`: of AMD it is the string.
-    is_dynamic: bool,
+    via: Via,
 }
 
 impl Rule for NoCycle {
@@ -68,26 +82,27 @@ impl Rule for NoCycle {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let modules = file.modules().filter(|_| file.path() != b"<text>")?;
-        let flavor = oxlint::flavor_of_modules(file);
+        let flavor = oxlint::module_flavor(file);
         if modules.is_complete() {
             return Some(());
         }
         let mut requests = requests_of(file, flavor);
         if flavor == Flavor::Oxlint {
             if !self.ignore_types {
-                requests.iter_mut().for_each(|it| it.is_only_importing_types = false);
+                let types = requests.iter_mut().filter(|it| it.kind == RequestKind::StaticTypes);
+                types.for_each(|it| it.kind = RequestKind::Static);
             }
             modules.record(file.path(), &requests, false, flavor);
             return None;
         }
-        // What a name means is a matter of the settings, in every file that the graph comes to.
+        // How a specifier resolves depends on the settings, in every file the graph reaches.
         Resolvers::of(file.settings())?;
         modules.resolve_by(&|| {
             let settings = Arc::new(file.settings().clone());
             let same = Arc::clone(&settings);
             ResolveBy {
-                resolve: Box::new(move |modules, from, specifier, is_require| {
-                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier, is_require);
+                resolve: Box::new(move |modules, from, specifier, module_system| {
+                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier, module_system);
                     found.file().map(<[u8]>::to_vec)
                 }),
                 is_known: Box::new(move |path, text| has_export_map(&Settings::new(&same), path, text)),
@@ -97,21 +112,20 @@ impl Rule for NoCycle {
         if !has_export_map {
             requests.clear();
         }
-        // A way back can lead through a package.
+        // A cycle can go through a package.
         modules.follow_packages();
         let checks = if self.commonjs || self.amd || !has_export_map { self.checks(file) } else { Vec::new() };
         let known = requests.len();
-        requests.extend(checks.iter().filter(|it| it.is_require).map(|it| Request {
+        requests.extend(checks.iter().filter(|it| it.via == Via::Require).map(|it| Request {
             specifier: it.specifier,
             span: it.importer,
             line: it.importer.start,
             kind: RequestKind::Other,
-            is_only_importing_types: false,
-            may_be_itself: false,
+            may_reexport_itself: false,
         }));
         set_lines(file.text(), &mut requests[known..]);
-        // Where the components do not tell: they are made of the imports of values.
-        let imports_no_value = known > 0 && requests[..known].iter().all(|it| it.is_only_importing_types);
+        // Cases the strongly connected components can't answer, because they're built from value imports only.
+        let imports_no_value = known > 0 && requests[..known].iter().all(|it| it.kind == RequestKind::StaticTypes);
         let is_always_checked = requests.len() > known
             || self.disable_scc
             || !self.ignore_types
@@ -122,16 +136,16 @@ impl Rule for NoCycle {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if oxlint::flavor_of_modules(cx.file()) == Flavor::Oxlint { self.check_as_oxlint(cx) } else { self.check(cx) }
+        if oxlint::module_flavor(cx.file()) == Flavor::Oxlint { self.check_as_oxlint(cx) } else { self.check(cx) }
     }
 }
 
-/// Whether `ExportMapBuilder.for` has something for the file at `path`, which has this text.
+/// True if `ExportMapBuilder.for` returns a map for the file at `path` with this text.
 fn has_export_map(settings: &Settings, path: &[u8], text: &[u8]) -> bool {
     !settings.is_ignored(path) && may_be_module(text)
 }
 
-/// What is the same for all the imports of a file.
+/// State shared by all of a file's imports.
 struct Search<'s, 'a> {
     rule: &'s NoCycle,
     modules: &'a dyn Modules,
@@ -142,22 +156,22 @@ struct Search<'s, 'a> {
 }
 
 impl Search<'_, '_> {
-    /// `ignoreModule`. As upstream, the name is resolved in the file that is linted, also where another file has it.
-    fn ignores(&self, name: &[u8], is_require: bool) -> bool {
+    /// `ignoreModule`. Like upstream, it resolves the name from the linted file even if another file imports it.
+    fn ignores(&self, name: &[u8], module_system: ModuleSystem) -> bool {
         self.rule.ignore_external
-            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, is_require))
+            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, module_system))
     }
 
     fn is_in_my_component(&self, module: ModuleId, uses_components: bool) -> bool {
         !uses_components || self.modules.component(module) == self.modules.component(self.me)
     }
 
-    /// The way back from `imported` to the file, breadth first: the declarations that lead there. `None` if there is none.
-    /// `traversed`: the modules that have been looked at, for this import of the file or for an earlier one.
+    /// Breadth-first search for a path from `imported` back to the file. Returns the declarations along it, or `None`
+    /// if there's no path. `traversed`: the modules already visited, for this import or an earlier one in the file.
     fn find_cycle<'m>(&'m self, imported: ModuleId, uses_components: bool, traversed: &mut FxHashSet<ModuleId>) -> Option<Vec<&'m Declaration>> {
-        // A module, and the index of what led to it.
+        // (module, index in `routes` of the declaration that led to it, depth)
         let mut untraversed: VecDeque<(ModuleId, Option<usize>, usize)> = VecDeque::from([(imported, None, 0)]);
-        // A declaration, and the index of what led to the module that has it.
+        // (declaration, index of the declaration that led to the module it's in)
         let mut routes: Vec<(&Declaration, Option<usize>)> = Vec::new();
         while let Some((module, route, depth)) = untraversed.pop_front() {
             if self.settings.is_ignored(self.modules.path(module)) || !traversed.insert(module) {
@@ -168,10 +182,13 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let is_traversed = |it: &&Declaration| {
-                    !self.ignores(&it.specifier, false) && !(self.rule.ignore_types && it.is_only_importing_types)
+                    !self.ignores(&it.specifier, ModuleSystem::Import)
+                        && !(self.rule.ignore_types && it.kind == RequestKind::StaticTypes)
                 };
                 let mut to_traverse = import.declarations.iter().filter(is_traversed).peekable();
-                if self.rule.allow_unsafe_dynamic_cyclic_dependency && to_traverse.clone().any(|it| it.is_dynamic) {
+                if self.rule.allow_unsafe_dynamic_cyclic_dependency
+                    && to_traverse.clone().any(|it| it.kind == RequestKind::Dynamic)
+                {
                     break;
                 }
                 if import.module == self.me && to_traverse.peek().is_some() {
@@ -200,32 +217,33 @@ fn is_in_node_modules(path: &[u8]) -> bool {
     strings::contains(path, b"/node_modules/")
 }
 
-/// oxlint's `ModuleGraphVisitor` with a `max_depth`: whether it gets from `start` to `needle`. It goes depth first, by the order of
-/// the specifiers, to no module twice, and gives up altogether the first time that it is too deep.
-/// The way: each specifier, and the module that it leads to.
-fn oxlint_finds_within(
+/// oxlint's `ModuleGraphVisitor` with a `max_depth`. Returns the path from `start` to `needle` if it finds one, as
+/// (specifier, module it resolves to) pairs. It searches depth first in specifier order, visits each module once, and
+/// gives up entirely the first time it gets too deep.
+fn oxlint_find_path_within(
     modules: &dyn Modules,
     start: ModuleId,
     needle: ModuleId,
     max_depth: usize,
 ) -> Option<Vec<(&[u8], ModuleId)>> {
-    // The specifier, the module, and whether it is followed.
+    // (specifier, module, whether it's followed)
     let entries_of = |module: ModuleId| {
         let mut entries: Vec<(&[u8], ModuleId, bool)> = Vec::new();
         for import in modules.imports(module) {
             let is_followed = !is_in_node_modules(modules.path(import.module));
-            entries.extend(import.declarations.iter().map(|it| (&it.specifier[..], import.module, is_followed && !it.is_only_importing_types)));
+            let follows = |it: &Declaration| is_followed && it.kind != RequestKind::StaticTypes;
+            entries.extend(import.declarations.iter().map(|it| (&it.specifier[..], import.module, follows(it))));
         }
         utils::sort::sort_unstable(&mut entries);
         entries.dedup();
         entries.into_iter()
     };
     let mut traversed = FxHashSet::default();
-    let (mut stack, mut way) = (vec![entries_of(start)], Vec::new());
+    let (mut stack, mut cycle_path) = (vec![entries_of(start)], Vec::new());
     while let Some(entries) = stack.last_mut() {
         let Some((specifier, module, is_followed)) = entries.next() else {
             stack.pop();
-            way.pop();
+            cycle_path.pop();
             continue;
         };
         if stack.len() - 1 > max_depth {
@@ -234,9 +252,9 @@ fn oxlint_finds_within(
         if !is_followed || !traversed.insert(module) {
             continue;
         }
-        way.push((specifier, module));
+        cycle_path.push((specifier, module));
         if module == needle {
-            return Some(way);
+            return Some(cycle_path);
         }
         stack.push(entries_of(module));
     }
@@ -244,9 +262,9 @@ fn oxlint_finds_within(
 }
 
 /// oxlint's note.
-fn oxlint_format_cycle(modules: &dyn Modules, way: &[(&[u8], ModuleId)]) -> String {
+fn oxlint_format_cycle(modules: &dyn Modules, cycle_path: &[(&[u8], ModuleId)]) -> String {
     let mut text = String::from("These paths form a cycle:\n");
-    for (i, (specifier, module)) in way.iter().enumerate() {
+    for (i, (specifier, module)) in cycle_path.iter().enumerate() {
         let path = modules.path(*module);
         let in_cwd = path.strip_prefix(modules.cwd()).and_then(|it| it.strip_prefix(b"/"));
         let (start, specifier, path) = (
@@ -260,7 +278,7 @@ fn oxlint_format_cycle(modules: &dyn Modules, way: &[(&[u8], ModuleId)]) -> Stri
 }
 
 impl NoCycle {
-    /// oxlint's rule: one report for each specifier that leads back to the file, at the first place that has it.
+    /// oxlint's rule: one report per specifier that leads back to the file, at its first occurrence.
     fn check_as_oxlint<'a>(&self, cx: &mut Cx<'a, Self>) {
         let file = cx.file();
         let Some(modules) = file.modules() else {
@@ -269,29 +287,31 @@ impl NoCycle {
         let Some(me) = modules.find(file.path()) else {
             return;
         };
-        // The modules are known by their real paths. Nothing leads back to the name of a link.
+        // Modules are keyed by real path, so nothing leads back to a symlink's path.
         if !modules.is_path_of(me, file.path()) {
             return;
         }
         let requests = requests_of(file, Flavor::Oxlint);
         let mut seen = FxHashSet::default();
         for request in &requests {
-            if !seen.insert(request.specifier) || self.ignore_types && request.is_only_importing_types {
+            if !seen.insert(request.specifier) || self.ignore_types && request.kind == RequestKind::StaticTypes {
                 continue;
             }
-            let Some(imported) = modules.resolve(file.path(), request.specifier, false).map(|it| it.module) else {
+            let Some(imported) =
+                modules.resolve(file.path(), request.specifier, ModuleSystem::Import).map(|it| it.module)
+            else {
                 continue;
             };
-            let leads_back = if is_in_node_modules(modules.path(imported)) {
+            let is_cyclic = if is_in_node_modules(modules.path(imported)) {
                 false
             } else if imported == me {
-                !request.may_be_itself
+                !request.may_reexport_itself
             } else if self.max_depth == usize::MAX {
                 modules.component(imported) == modules.component(me)
             } else {
-                oxlint_finds_within(modules, imported, me, self.max_depth.saturating_sub(1)).is_some()
+                oxlint_find_path_within(modules, imported, me, self.max_depth.saturating_sub(1)).is_some()
             };
-            if leads_back {
+            if is_cyclic {
                 let report = cx.report(request.span, DETECTED_BY_OXLINT);
                 if imported == me {
                     let mut imports = file.stmts_of_kind(StmtTag::Import);
@@ -305,9 +325,9 @@ impl NoCycle {
                 }
                 let mut note = String::new();
                 let report = report.help_with(|| {
-                    let rest = oxlint_finds_within(modules, imported, me, self.max_depth.saturating_sub(1));
-                    let way = [vec![(request.specifier, imported)], rest.unwrap_or_default()].concat();
-                    note = oxlint_format_cycle(modules, &way);
+                    let rest = oxlint_find_path_within(modules, imported, me, self.max_depth.saturating_sub(1));
+                    let cycle_path = [vec![(request.specifier, imported)], rest.unwrap_or_default()].concat();
+                    note = oxlint_format_cycle(modules, &cycle_path);
                     OXLINT_HELP.to_owned()
                 });
                 report.note(note);
@@ -315,10 +335,10 @@ impl NoCycle {
         }
     }
 
-    /// What `moduleVisitor` visits, in the order of the source, without what the rule passes over.
+    /// Returns what `moduleVisitor` visits, in source order, minus what the rule skips.
     fn checks<'a>(&self, file: &'a File<'a>) -> Vec<Check<'a>> {
         let systems = Systems { esmodule: self.esmodule, commonjs: self.commonjs, amd: self.amd };
-        // Also an `import` that imports nothing: upstream asks whether every specifier is a type.
+        // False for an `import` without specifiers too, because upstream checks whether every specifier is a type.
         let has_values = |importer: Node<'a>| match importer {
             Node::Stmt(stmt) => match stmt.kind() {
                 StmtKind::Import(import) if self.ignore_types => {
@@ -335,8 +355,11 @@ impl NoCycle {
         let checks = visited.filter(|it| !self.ignore.iter().any(|ignored| ignored.test(it.specifier))).map(|it| Check {
             specifier: it.specifier,
             importer: it.importer.span(),
-            is_require: it.is_require,
-            is_dynamic: matches!(it.importer, Node::Expr(e) if e.tag() == ExprTag::ImportCall),
+            via: match (it.module_system, it.importer) {
+                (ModuleSystem::Require, _) => Via::Require,
+                (ModuleSystem::Import, Node::Expr(e)) if e.tag() == ExprTag::ImportCall => Via::ImportCall,
+                (ModuleSystem::Import, _) => Via::Declaration,
+            },
         });
         checks.collect()
     }
@@ -353,21 +376,23 @@ impl NoCycle {
             return;
         };
         let search = Search { rule: self, modules, settings: Settings::new(file.settings()), types, file, me };
-        // `scc` has the modules that imports of values lead to from here. Without any it is empty: all are alike in it.
+        // `scc` covers the modules that value imports lead to from here. Without any it's empty, and all modules
+        // compare equal in it.
         let imports_value = |it: &Request| {
-            !it.is_only_importing_types && modules.resolve(file.path(), it.specifier, false).is_some()
+            it.kind != RequestKind::StaticTypes
+                && modules.resolve(file.path(), it.specifier, ModuleSystem::Import).is_some()
         };
         let has_components = has_export_map(&search.settings, file.path(), file.text())
             && requests_of(file, Flavor::EslintPluginImport).iter().any(imports_value);
         let uses_components = !self.disable_scc && self.ignore_types && has_components;
         let mut traversed = FxHashSet::default();
         for check in self.checks(file) {
-            if search.ignores(check.specifier, check.is_require)
-                || self.allow_unsafe_dynamic_cyclic_dependency && check.is_dynamic
+            if search.ignores(check.specifier, check.via.module_system())
+                || self.allow_unsafe_dynamic_cyclic_dependency && check.via == Via::ImportCall
             {
                 continue;
             }
-            let Some(imported) = modules.resolve(file.path(), check.specifier, check.is_require) else {
+            let Some(imported) = modules.resolve(file.path(), check.specifier, check.via.module_system()) else {
                 continue;
             };
             let imported = imported.module;

@@ -2,31 +2,18 @@ use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_jsc::{
-    self as jsc, CallFrame, JSGlobalObject, JSValue, JsError, JsResult, TemporalType, wtf,
-};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, TemporalType, wtf};
 use bun_parsers::toml::TOML;
 
-pub(crate) fn create(global: &JSGlobalObject) -> JSValue {
-    bun_jsc::create_host_function_object(
-        global,
-        &[
-            ("parse", __jsc_host_parse, 1),
-            ("stringify", __jsc_host_stringify, 3),
-        ],
-    )
-}
-
-#[bun_jsc::host_fn]
-pub(crate) fn parse(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    super::with_text_format_source(
-        global,
-        frame,
-        b"input.toml",
-        super::BlobOrBufferInput::Bytes,
-        super::NullishInput::Throw,
-        |arena, log, source| {
-            let root = match TOML::parse(source, log, arena, false) {
+pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are strings, its properties are defined
+    // and not set, and a date or a time is `Temporal.*.from` of a primitive string, which looks nothing up. What throws
+    // returns without reading `input` again.
+    let global = unsafe { heap.global() };
+    super::with_text_format_source(global, input, b"input.toml", |arena, log, source| {
+        let root =
+            match TOML::parse(source, log, arena, false) {
                 Ok(v) => v,
                 Err(bun_parsers::Error::StackOverflow) => {
                     return Err(global.throw_stack_overflow());
@@ -35,7 +22,7 @@ pub(crate) fn parse(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSVa
                     return Err(JsError::OutOfMemory);
                 }
                 Err(_) => {
-                    if let Some(first_msg) = log.msgs.first() {
+                    if let Some(first_msg) = log.msgs.get_mut().first() {
                         return Err(global.throw_value(global.create_syntax_error_instance(
                             format_args!(
                                 "TOML Parse error: {}",
@@ -49,18 +36,17 @@ pub(crate) fn parse(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSVa
                 }
             };
 
-            super::expr_to_js(root, global)
-        },
-    )
+        super::expr_to_js(root, global)
+    })
 }
 
-#[bun_jsc::host_fn]
-fn stringify(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    // `space` is accepted for signature parity with YAML/JSON5 but ignored:
-    // TOML output is line-oriented and has no nesting indentation.
-    let [value, replacer, _space] = frame.arguments_as_array::<3>();
-
-    value.ensure_still_alive();
+pub(crate) fn stringify<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    replacer: JsLocal<'a>,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    let (value, replacer) = (value.to_js(), replacer.to_js());
 
     if value.is_undefined() || value.is_symbol() || value.is_function() {
         return Ok(JSValue::UNDEFINED);
@@ -159,12 +145,7 @@ impl Stringifier {
     }
 
     fn mark_visiting(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
-        let was_present = self
-            .visiting
-            .get_or_put(value)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(value, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to TOML"))
                 .into());
@@ -318,12 +299,9 @@ impl Stringifier {
             return Err(StringifyError::StackOverflow);
         }
 
-        if value.is_boolean() {
-            self.builder.append_latin1(if value.as_boolean() {
-                b"true"
-            } else {
-                b"false"
-            });
+        if let Some(boolean) = value.get_boolean() {
+            self.builder
+                .append_latin1(if boolean { b"true" } else { b"false" });
             return Ok(());
         }
 
@@ -454,8 +432,8 @@ impl Stringifier {
     }
 
     fn append_number(&mut self, value: JSValue) {
-        if value.is_int32() {
-            self.builder.append_int(value.as_int32());
+        if let Some(int) = value.get_int32() {
+            self.builder.append_int(int);
             return;
         }
         let num = value.as_number();

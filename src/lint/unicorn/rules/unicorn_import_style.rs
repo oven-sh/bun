@@ -1,4 +1,5 @@
 use bun_lint_oxlint::ast_util::{get_inner_expression, plain, static_name};
+use bun_lint::modules::ModuleSystem;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use smallvec::{SmallVec, smallvec};
@@ -13,14 +14,14 @@ const UNASSIGNED: StyleSet = 8;
 
 struct ModuleStylesOverride {
     module_name: Box<[u8]>,
-    /// The styles that it says something about, and those of them that it allows. `None`: `false`, the module is not
-    /// looked at.
+    /// The styles the override mentions, and the ones among them that it allows. `None` is `false`: the module isn't
+    /// checked.
     styles: Option<(StyleSet, StyleSet)>,
 }
 
 /// Enforce specific import styles per module.
 pub struct ImportStyle {
-    /// The last for a module counts.
+    /// The last entry for a module wins.
     styles: Vec<ModuleStylesOverride>,
     extend_default_styles: bool,
     check_import: bool,
@@ -29,7 +30,7 @@ pub struct ImportStyle {
     check_require: bool,
 }
 
-const IMPORT_STYLE: Message = Message::new("", "Use {{allowed_styles}} import for module `{{module_name}}`.");
+const IMPORT_STYLE: &Message = &Message::new("", "Use {{allowed_styles}} import for module `{{module_name}}`.");
 
 impl Rule for ImportStyle {
     const META: Meta = Meta::oxlint(Plugin::Unicorn, "import-style", Kind::Suggestion);
@@ -52,9 +53,9 @@ impl Rule for ImportStyle {
                         ("default", DEFAULT_STYLE),
                         ("unassigned", UNASSIGNED),
                     ];
-                    Some(all.into_iter().fold((0, 0), |(said, allowed), (key, style)| match value.bool(key) {
-                        Some(is_allowed) => (said | style, if is_allowed { allowed | style } else { allowed }),
-                        None => (said, allowed),
+                    Some(all.into_iter().fold((0, 0), |(mentioned, allowed), (key, style)| match value.bool(key) {
+                        Some(is_allowed) => (mentioned | style, if is_allowed { allowed | style } else { allowed }),
+                        None => (mentioned, allowed),
                     }))
                 }
                 _ => return None,
@@ -106,7 +107,7 @@ impl Rule for ImportStyle {
             && !is_assigned_dynamic_import(e)
             && let Some(source) = args.first().and_then(get_module_name)
         {
-            self.report_if_needed(e.span(), &source, || UNASSIGNED, false, cx);
+            self.report_if_needed(e.span(), &source, || UNASSIGNED, ModuleSystem::Import, cx);
         }
     }
 
@@ -114,17 +115,19 @@ impl Rule for ImportStyle {
         let Some(init) = declarator.init().and_then(plain) else {
             return;
         };
-        let (source, is_require) = match init.kind() {
+        let (source, module_system) = match init.kind() {
             ExprKind::Await(argument) if self.check_dynamic_import => match plain(argument).map(Expr::kind) {
-                Some(ExprKind::ImportCall { args }) => (args.first().and_then(get_module_name), false),
+                Some(ExprKind::ImportCall { args }) => (args.first().and_then(get_module_name), ModuleSystem::Import),
                 _ => return,
             },
-            ExprKind::Call(call_expr) if self.check_require => (get_require_module_name(call_expr), true),
+            ExprKind::Call(call_expr) if self.check_require => {
+                (get_require_module_name(call_expr), ModuleSystem::Require)
+            }
             _ => return,
         };
         if let Some(source) = source {
             let actual_styles = || get_actual_assignment_target_styles(declarator.pat());
-            self.report_if_needed(declarator.span(), &source, actual_styles, is_require, cx);
+            self.report_if_needed(declarator.span(), &source, actual_styles, module_system, cx);
         }
     }
 }
@@ -133,14 +136,14 @@ impl ImportStyle {
     fn import<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         if let StmtKind::Import(import_decl) = stmt.kind() {
             let actual_styles = || get_actual_import_declaration_styles(import_decl);
-            self.report_if_needed(stmt.span(), import_decl.spec().bytes(), actual_styles, false, cx);
+            self.report_if_needed(stmt.span(), import_decl.spec().bytes(), actual_styles, ModuleSystem::Import, cx);
         }
     }
 
     fn export_from<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         match stmt.kind() {
             StmtKind::ExportStar { spec: Some(source), .. } => {
-                self.report_if_needed(stmt.span(), source.bytes(), || NAMESPACE, false, cx);
+                self.report_if_needed(stmt.span(), source.bytes(), || NAMESPACE, ModuleSystem::Import, cx);
             }
             StmtKind::ExportNamed(export_decl) if export_decl.has_from() => {
                 let is_default = |it: ExportSpec| !it.exported().is_string() && it.exported().name().is("default");
@@ -150,7 +153,7 @@ impl ImportStyle {
                     false => export_decl.items().iter().fold(0, |styles, it| styles | style(it)),
                 };
                 if let Some(source) = export_decl.spec() {
-                    self.report_if_needed(stmt.span(), source.bytes(), actual_styles, false, cx);
+                    self.report_if_needed(stmt.span(), source.bytes(), actual_styles, ModuleSystem::Import, cx);
                 }
             }
             _ => {}
@@ -161,7 +164,7 @@ impl ImportStyle {
         if let StmtKind::Expr(e) = statement.kind()
             && let Some(source) = plain(e).and_then(Expr::as_call).and_then(get_require_module_name)
         {
-            self.report_if_needed(e.span(), &source, || UNASSIGNED, true, cx);
+            self.report_if_needed(e.span(), &source, || UNASSIGNED, ModuleSystem::Require, cx);
         }
     }
 
@@ -170,14 +173,14 @@ impl ImportStyle {
         span: Span,
         module_name: &[u8],
         actual_styles: impl FnOnce() -> StyleSet,
-        is_require: bool,
+        module_system: ModuleSystem,
         cx: &Cx<Self>,
     ) {
         let Some(mut allowed_styles) = self.allowed_styles(module_name) else {
             return;
         };
-        // `const path = require("path")` is what a default import is in CommonJS.
-        if is_require && allowed_styles & DEFAULT_STYLE != 0 {
+        // `const path = require("path")` is CommonJS's equivalent of a default import.
+        if module_system == ModuleSystem::Require && allowed_styles & DEFAULT_STYLE != 0 {
             allowed_styles |= NAMESPACE;
         }
         if actual_styles() & !allowed_styles != 0 {
@@ -196,8 +199,8 @@ impl ImportStyle {
         };
         let allowed_styles = match self.styles.iter().rev().find(|it| *it.module_name == *module_name) {
             Some(style_override) => {
-                let (said, allowed) = style_override.styles?;
-                (base.unwrap_or(0) & !said) | allowed
+                let (mentioned, allowed) = style_override.styles?;
+                (base.unwrap_or(0) & !mentioned) | allowed
             }
             None => base?,
         };
@@ -277,13 +280,13 @@ fn to_js_string(expr: Expr, out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// The `"a"` of `require("a")`.
+/// The `"a"` in `require("a")`.
 fn get_require_module_name(call_expr: Call<'_>) -> Option<Cow<'_, [u8]>> {
     let argument = call_expr.args().first().filter(|it| call_expr.args().len() == 1 && it.tag() != ExprTag::Spread)?;
     get_inner_expression(call_expr.callee()).is_ident("require").then(|| get_module_name(argument))?
 }
 
-/// `const a = await import("b")`, which is looked at as a declaration.
+/// `const a = await import("b")`, which is checked as a declaration.
 fn is_assigned_dynamic_import(e: Expr) -> bool {
     matches!(plain(e).map(Expr::parent), Some(Node::Expr(await_expr)) if await_expr.tag() == ExprTag::Await
         && matches!(plain(await_expr).map(Expr::parent), Some(Node::VarDecl(_))))

@@ -9,17 +9,17 @@ pub struct UnboundMethod {
     ignore_static: bool,
 }
 
-const UNBOUND: Message = Message::new(
+const UNBOUND: &Message = &Message::new(
     "unbound",
     "A method that is not declared with `this: void` may cause unintentional scoping of `this` when separated from its object.\nConsider using an arrow function or explicitly `.bind()`ing the method to avoid calling the method with an unintended `this` value. ",
 );
-const UNBOUND_WITHOUT_THIS_ANNOTATION: Message = Message::new(
+const UNBOUND_WITHOUT_THIS_ANNOTATION: &Message = &Message::new(
     "unboundWithoutThisAnnotation",
     "A method that is not declared with `this: void` may cause unintentional scoping of `this` when separated from its object.\nConsider using an arrow function or explicitly `.bind()`ing the method to avoid calling the method with an unintended `this` value. \nIf a function does not access `this`, it can be annotated with `this: void`.",
 );
 
-/// `nativelyBoundMembers.has(`${object}.${property}`)`. Upstream computes the set from the globals
-/// of the Node.js it runs in: the own properties of each that are functions.
+/// `nativelyBoundMembers.has(`${object}.${property}`)`. Upstream computes the set from the globals of the Node.js it
+/// runs in: each global's own properties that are functions.
 fn is_natively_bound_member(object: &[u8], property: &[u8]) -> bool {
     let members: &[&str] = match object {
         b"Number" => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
@@ -158,19 +158,20 @@ fn is_not_imported(symbol: TsSymbol) -> bool {
         .is_some_and(|value_declaration| !value_declaration.get_source_file().is_linted_file())
 }
 
-/// Whether `property_name` is a member of an instance of a built-in class that the specification
-/// defines as bound to that instance, which TypeScript's library declares as a plain method:
-/// upstream's `nativelyBoundInstanceMethods` is `Collator.compare`.
-fn is_spec_bound_builtin_method(object_type: Type, property_name: &[u8], is_oxlint: bool) -> bool {
+/// True if `property_name` is a member of a built-in class instance that the specification defines as bound to that
+/// instance, but that TypeScript's library declares as a plain method. Upstream's `nativelyBoundInstanceMethods` is
+/// `Collator.compare`.
+fn is_spec_bound_builtin_method(object_type: Type, property_name: &[u8], tool: Tool) -> bool {
     if property_name != b"compare" {
         return false;
     }
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         return object_type
             .get_symbol()
             .is_some_and(|symbol| symbol.name() == b"Collator" && is_symbol_from_default_library(symbol));
     }
-    // tsgolint's `isSpecBoundBuiltinMethod` asks where the property is declared: only in the library's `Collator`.
+    // tsgolint's `isSpecBoundBuiltinMethod` checks where the property is declared, which must be the library's
+    // `Collator`.
     let Some(symbol) = object_type.get_property(property_name) else {
         return false;
     };
@@ -193,10 +194,10 @@ fn is_any_builtin_symbol_like(ty: Type) -> bool {
     })
 }
 
-/// The `object` of a `MemberExpression`, or what is destructured.
+/// The `object` of a `MemberExpression`, or the destructured value.
 #[derive(Copy, Clone)]
 struct ObjectNode<'a> {
-    /// Its name, if it is an `Identifier`.
+    /// Its name, if it's an `Identifier`.
     identifier: Option<&'a [u8]>,
     node: TsNode<'a>,
 }
@@ -213,14 +214,14 @@ impl<'a> From<Expr<'a>> for ObjectNode<'a> {
 /// The `property` of a `MemberExpression`, or the `key` of a `Property`.
 #[derive(Copy, Clone)]
 struct PropertyNode<'a> {
-    /// Its name, if it is an `Identifier`.
+    /// Its name, if it's an `Identifier`.
     identifier: Option<&'a [u8]>,
     node: TsNode<'a>,
 }
 
-fn is_natively_bound<'a>(object: ObjectNode<'a>, property: PropertyNode<'a>, is_oxlint: bool) -> bool {
-    // The types alone do not tell: some declarations are not from the default library but from
-    // `@types/node`, and the signature in an interface does not say whether a method is bound.
+fn is_natively_bound<'a>(object: ObjectNode<'a>, property: PropertyNode<'a>, tool: Tool) -> bool {
+    // The types aren't enough. Some declarations come from `@types/node` instead of the default library, and an
+    // interface's signature doesn't tell whether a method is bound.
     if let (Some(object_name), Some(property_name)) = (object.identifier, property.identifier)
         && is_natively_bound_member(object_name, property_name)
         && object.node.get_symbol_at_location().is_some_and(is_not_imported)
@@ -230,7 +231,7 @@ fn is_natively_bound<'a>(object: ObjectNode<'a>, property: PropertyNode<'a>, is_
     let object_type = object.node.get_type_at_location();
     if property
         .identifier
-        .is_some_and(|property_name| is_spec_bound_builtin_method(object_type, property_name, is_oxlint))
+        .is_some_and(|property_name| is_spec_bound_builtin_method(object_type, property_name, tool))
     {
         return true;
     }
@@ -238,13 +239,13 @@ fn is_natively_bound<'a>(object: ObjectNode<'a>, property: PropertyNode<'a>, is_
         return false;
     }
     let property_type = property.node.get_type_at_location();
-    match is_oxlint {
-        true => is_any_builtin_symbol_like(property_type),
-        false => is_symbol_from_default_library(property_type.get_symbol()),
+    match tool {
+        Tool::Oxlint => is_any_builtin_symbol_like(property_type),
+        Tool::Eslint => is_symbol_from_default_library(property_type.get_symbol()),
     }
 }
 
-fn is_node_inside_type_declaration<'a>(node: Node<'a>, known: &mut AncestorMemo<'a, ()>, is_oxlint: bool) -> bool {
+fn is_node_inside_type_declaration<'a>(node: Node<'a>, known: &mut AncestorMemo<'a, ()>, tool: Tool) -> bool {
     let is_type_declaration = |parent: Node| match parent {
         Node::Class(class) => {
             matches!(class.owner(), Node::Stmt(_)) && class.modifiers().iter().any(|it| it.flag() == Flags::AMBIENT)
@@ -253,8 +254,8 @@ fn is_node_inside_type_declaration<'a>(node: Node<'a>, known: &mut AncestorMemo<
             member.flags().contains(Flags::ABSTRACT)
                 && match member.kind() {
                     MemberKind::Method => true,
-                    // tsgolint knows the abstract `MethodDeclaration` only.
-                    MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => !is_oxlint,
+                    // tsgolint only handles the abstract `MethodDeclaration`.
+                    MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => tool == Tool::Eslint,
                     _ => false,
                 }
         }
@@ -274,7 +275,7 @@ fn is_node_inside_type_declaration<'a>(node: Node<'a>, known: &mut AncestorMemo<
 }
 
 /// The message to report, if the method is dangerous.
-fn check_method(value_declaration: TsNode, ignore_static: bool) -> Option<Message> {
+fn check_method(value_declaration: TsNode, ignore_static: bool) -> Option<&'static Message> {
     let first_param = value_declaration.children().find(|child| child.kind() == SyntaxKind::Parameter);
     let first_param_is_this = first_param
         .and_then(|it| it.name())
@@ -290,7 +291,7 @@ fn check_method(value_declaration: TsNode, ignore_static: bool) -> Option<Messag
     })
 }
 
-fn check_if_method(symbol: TsSymbol, ignore_static: bool) -> Option<Message> {
+fn check_if_method(symbol: TsSymbol, ignore_static: bool) -> Option<&'static Message> {
     let value_declaration = symbol.value_declaration()?;
     match value_declaration.kind() {
         SyntaxKind::PropertyAssignment | SyntaxKind::PropertyDeclaration => {
@@ -305,11 +306,10 @@ fn check_if_method(symbol: TsSymbol, ignore_static: bool) -> Option<Message> {
     }
 }
 
-/// [`check_if_method`]. tsgolint takes the first parameter of a function that is the value of a property of a class
-/// for `this`.
-fn message_of(symbol: TsSymbol, ignore_static: bool, is_oxlint: bool) -> Option<Message> {
+/// [`check_if_method`]. tsgolint mistakes the first parameter of a function that's a class property's value for `this`.
+fn message_of(symbol: TsSymbol, ignore_static: bool, tool: Tool) -> Option<&'static Message> {
     let message = check_if_method(symbol, ignore_static)?;
-    let declaration = symbol.value_declaration().filter(|_| is_oxlint);
+    let declaration = symbol.value_declaration().filter(|_| tool == Tool::Oxlint);
     Some(match declaration.is_some_and(|it| it.kind() == SyntaxKind::PropertyDeclaration) {
         true => UNBOUND,
         false => message,
@@ -323,9 +323,8 @@ fn is_member_of(node: Expr, is_object: fn(ExprKind) -> bool) -> bool {
     }
 }
 
-/// A `ChainExpression` has the answer of what is in it, so it makes no difference that it is not a
-/// node here.
-fn is_safe_use<'a>(node: Expr<'a>, known: &mut AncestorMemo<'a, bool>, is_oxlint: bool) -> bool {
+/// A `ChainExpression` has the same answer as the expression inside it, so it doesn't matter that it isn't a node here.
+fn is_safe_use<'a>(node: Expr<'a>, known: &mut AncestorMemo<'a, bool>, tool: Tool) -> bool {
     let decide = |node: Node<'a>, parent: Node<'a>| {
         let (node, parent) = match (node, parent) {
             (_, Node::Stmt(parent)) => {
@@ -341,19 +340,19 @@ fn is_safe_use<'a>(node: Expr<'a>, known: &mut AncestorMemo<'a, bool>, is_oxlint
             ExprKind::Unary { op, .. } => Some(!matches!(op, UnOp::Plus | UnOp::Minus | UnOp::BitNot)),
             ExprKind::Binary { op, left, .. } => match op {
                 BinOp::NotEq | BinOp::NotEqEq | BinOp::EqEq | BinOp::EqEqEq | BinOp::Instanceof => Some(true),
-                // `&&` returns its left operand only if that is falsy.
+                // `&&` only returns its left operand if that's falsy.
                 BinOp::And if left == node => Some(true),
-                // tsgolint's `IsLogicalBinaryOperator` knows no `??`.
-                BinOp::Nullish if is_oxlint => Some(false),
-                // It is likely to return the method, so it is as safe as its own use.
+                // tsgolint's `IsLogicalBinaryOperator` doesn't include `??`.
+                BinOp::Nullish if tool == Tool::Oxlint => Some(false),
+                // It's likely to return the method, so it's as safe as its own use.
                 BinOp::And | BinOp::Or | BinOp::Nullish => None,
                 _ => Some(false),
             },
             ExprKind::Assign { op, target, .. } => {
-                // A default in a pattern is an `AssignmentPattern`, and for tsgolint an assignment like any other.
-                let is_assignment = op.is_none() && (is_oxlint || !parent.is_assignment_target());
-                // For tsgolint a `ParenthesizedExpression` is no access.
-                let is_access = |it: Expr<'a>| !(is_oxlint && it.is_parenthesized());
+                // A default in a pattern is an `AssignmentPattern`. tsgolint treats it like any other assignment.
+                let is_assignment = op.is_none() && (tool == Tool::Oxlint || !parent.is_assignment_target());
+                // tsgolint doesn't treat a `ParenthesizedExpression` as an access.
+                let is_access = |it: Expr<'a>| !(tool == Tool::Oxlint && it.is_parenthesized());
                 Some(
                     is_assignment
                         && (target == node
@@ -370,18 +369,25 @@ fn is_safe_use<'a>(node: Expr<'a>, known: &mut AncestorMemo<'a, bool>, is_oxlint
     known.find(Node::Expr(node), decide).unwrap_or(false)
 }
 
-/// The name of the property that a key names, and the key. typescript-eslint checks an `Identifier`, which a key also
-/// is in `[key]`. tsgolint checks no key in brackets, and the string or the number of a `PropertyAssignment`.
+/// What an object pattern belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternKind {
+    Binding,
+    Assignment,
+}
+
+/// Returns the property name a key refers to, and the key. typescript-eslint checks an `Identifier`, which includes the
+/// `key` in `[key]`. tsgolint skips keys in brackets, and checks the string or number key of a `PropertyAssignment`.
 fn property_of_key<'a>(
     key: Key<'a>,
     name_node: impl FnOnce() -> Option<TsNode<'a>>,
-    is_oxlint: bool,
-    is_property_assignment: bool,
+    tool: Tool,
+    pattern: PatternKind,
 ) -> Option<(&'a [u8], PropertyNode<'a>)> {
     let (name, is_identifier, node) = match key.kind() {
         KeyKind::Ident(name) => (name, true, name_node()?),
-        KeyKind::Computed(expression) if !is_oxlint => (expression.as_ident()?, true, expression.ts_node()),
-        KeyKind::String(name) | KeyKind::Number(name) if is_oxlint && is_property_assignment => {
+        KeyKind::Computed(expression) if tool == Tool::Eslint => (expression.as_ident()?, true, expression.ts_node()),
+        KeyKind::String(name) | KeyKind::Number(name) if tool == Tool::Oxlint && pattern == PatternKind::Assignment => {
             (name, false, name_node()?)
         }
         _ => return None,
@@ -402,35 +408,43 @@ pub struct State<'a> {
     type_declarations: AncestorMemo<'a, ()>,
 }
 
+/// What a pattern destructures.
+#[derive(Copy, Clone)]
+enum Source<'a> {
+    Unknown,
+    Value(Expr<'a>),
+    /// The right side of an `AssignmentPattern`.
+    Default(Expr<'a>),
+}
+
 /// An `ObjectPattern`.
 #[derive(Copy, Clone)]
 struct ObjectPattern<'a> {
     node: TsNode<'a>,
-    /// What is destructured, or the default for that.
-    init_node: Option<Expr<'a>>,
-    is_in_assignment_pattern: bool,
+    source: Source<'a>,
 }
 
 impl UnboundMethod {
     fn check_if_method_and_report<'a>(&self, cx: &Cx<'a, Self>, node: Span, symbol: Option<TsSymbol<'a>>) -> bool {
-        let is_oxlint = cx.language().is_oxlint;
-        let Some(message) = symbol.and_then(|symbol| message_of(symbol, self.ignore_static, is_oxlint)) else {
+        let tool = cx.language().tool();
+        let Some(message) = symbol.and_then(|symbol| message_of(symbol, self.ignore_static, tool)) else {
             return false;
         };
         cx.report(node, message);
         true
     }
 
-    /// tsgolint's diagnostic is for the whole `reference`. oxlint prints where its first label is, the name.
-    fn report_reference(cx: &Cx<'_, Self>, name: Span, reference: Span, message: Message) {
+    /// tsgolint's diagnostic covers the whole `reference`. oxlint prints the location of its first label, which is the
+    /// name.
+    fn report_reference(cx: &Cx<'_, Self>, name: Span, reference: Span, message: &'static Message) {
         cx.report(name, message).comments_apply_at(reference).labels_with(|labels| {
             labels.first("This reference may be unbound and lose `this` context");
             labels.push(reference, "");
         });
     }
 
-    /// `skips_spec_bound`: tsgolint's `TypeRecurser` over the type of a pattern passes over a constituent whose
-    /// `compare` is bound.
+    /// `skips_spec_bound`: tsgolint's `TypeRecurser` over a pattern's type skips a constituent whose `compare` is
+    /// bound.
     fn check_union_constituents_and_report<'a>(
         &self,
         cx: &mut Cx<'a, Self>,
@@ -439,13 +453,13 @@ impl UnboundMethod {
         ty: Type<'a>,
         skips_spec_bound: bool,
     ) -> bool {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let message = union_constituents(ty)
             .iter()
             .flat_map(intersection_constituents)
-            .filter(|part| !(skips_spec_bound && is_spec_bound_builtin_method(*part, property_name, is_oxlint)))
+            .filter(|part| !(skips_spec_bound && is_spec_bound_builtin_method(*part, property_name, tool)))
             .find_map(|intersection_part| {
-                message_of(intersection_part.get_property(property_name)?, self.ignore_static, is_oxlint)
+                message_of(intersection_part.get_property(property_name)?, self.ignore_static, tool)
             });
         if let Some(message) = message {
             cx.report(report_node, message);
@@ -454,10 +468,10 @@ impl UnboundMethod {
     }
 
     fn check_member_expression<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        // For tsgolint the name in a JSX tag is a `PropertyAccessExpression` like any other.
-        if is_safe_use(node, &mut cx.state.safe_uses, is_oxlint)
-            || (!is_oxlint && node.is_jsx_tag_name())
+        let tool = cx.language().tool();
+        // In tsgolint the name in a JSX tag is a `PropertyAccessExpression` like any other.
+        if is_safe_use(node, &mut cx.state.safe_uses, tool)
+            || (tool == Tool::Eslint && node.is_jsx_tag_name())
             || node.is_in_type_query()
         {
             return;
@@ -465,35 +479,35 @@ impl UnboundMethod {
         match node.kind() {
             ExprKind::Dot { obj: object, name, .. } => {
                 // A `PrivateIdentifier`, which tsgolint checks.
-                if !is_oxlint && name.bytes().starts_with(b"#") {
+                if tool == Tool::Eslint && name.bytes().starts_with(b"#") {
                     return;
                 }
                 let property = PropertyNode {
                     identifier: Some(name.bytes()),
                     node: NameOf(node).ts_node(),
                 };
-                if is_natively_bound(object.into(), property, is_oxlint) {
+                if is_natively_bound(object.into(), property, tool) {
                     return;
                 }
-                // tsgolint 7.0 asks for the symbol of the member, which has no declaration if the parts of a union or
-                // of an intersection declare it in different places, as in `window.print`. It points at the name.
-                if is_oxlint {
+                // tsgolint 7.0 uses the member's symbol, which has no declaration if the parts of a union or an
+                // intersection declare it in different places, as in `window.print`. It reports the name.
+                if tool == Tool::Oxlint {
                     let symbol = node.ts_symbol();
-                    if let Some(message) = symbol.and_then(|it| message_of(it, self.ignore_static, is_oxlint)) {
+                    if let Some(message) = symbol.and_then(|it| message_of(it, self.ignore_static, tool)) {
                         Self::report_reference(cx, name.span(), node.span(), message);
                     }
                     return;
                 }
                 self.check_union_constituents_and_report(cx, node.span(), name.bytes(), object.ty(), false);
             }
-            // tsgolint 7.0 does not look at `a[b]`.
-            ExprKind::Index { .. } if is_oxlint => {}
+            // tsgolint 7.0 skips `a[b]`.
+            ExprKind::Index { .. } if tool == Tool::Oxlint => {}
             ExprKind::Index { obj: object, index, .. } => {
                 let property = PropertyNode {
                     identifier: index.as_ident().map(Name::bytes),
                     node: index.ts_node(),
                 };
-                if is_natively_bound(object.into(), property, is_oxlint) {
+                if is_natively_bound(object.into(), property, tool) {
                     return;
                 }
                 for part in union_constituents(index.ty()) {
@@ -514,7 +528,7 @@ impl UnboundMethod {
         }
     }
 
-    /// `implements a.b`, and `extends a.b` of an interface: a `MemberExpression` for ESLint, a type here.
+    /// `implements a.b`, and an interface's `extends a.b`. That's a `MemberExpression` in ESLint and a type here.
     fn check_heritage<'a>(&self, heritage: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
         let TypeKind::Ref { name, .. } = heritage.kind() else {
             return;
@@ -539,14 +553,14 @@ impl UnboundMethod {
             identifier: Some(property_name.bytes()),
             node: property,
         };
-        let is_oxlint = cx.language().is_oxlint;
-        if is_natively_bound(object, property, is_oxlint) {
+        let tool = cx.language().tool();
+        if is_natively_bound(object, property, tool) {
             return;
         }
-        // tsgolint asks for the symbol of the `PropertyAccessExpression`, which names a type here.
-        if is_oxlint {
+        // tsgolint uses the symbol of the `PropertyAccessExpression`, which refers to a type here.
+        if tool == Tool::Oxlint {
             let symbol = access.and_then(TsNode::get_symbol_at_location);
-            if let Some(message) = symbol.and_then(|it| message_of(it, self.ignore_static, is_oxlint)) {
+            if let Some(message) = symbol.and_then(|it| message_of(it, self.ignore_static, tool)) {
                 Self::report_reference(cx, property_name.span(), name.span(), message);
             }
             return;
@@ -563,20 +577,20 @@ impl UnboundMethod {
         property_name: &[u8],
         property: PropertyNode<'a>,
     ) {
-        let is_oxlint = cx.language().is_oxlint;
-        if let Some(init_node) = pattern.init_node {
-            if !is_natively_bound(init_node.into(), property, is_oxlint) {
+        let tool = cx.language().tool();
+        if let Source::Value(init_node) | Source::Default(init_node) = pattern.source {
+            if !is_natively_bound(init_node.into(), property, tool) {
                 if self.check_if_method_and_report(cx, key, init_node.ty().get_property(property_name)) {
                     return;
                 }
-            // A default is not all that can be destructured:
+            // A default isn't the only value that can be destructured:
             // `function ({ nativelyBound }: Foo = NativeObject) {}`
-            } else if !pattern.is_in_assignment_pattern {
+            } else if let Source::Value(_) = pattern.source {
                 return;
             }
         }
         let pattern_type = pattern.node.get_type_at_location();
-        let skips_spec_bound = is_oxlint && property.identifier.is_some();
+        let skips_spec_bound = tool == Tool::Oxlint && property.identifier.is_some();
         self.check_union_constituents_and_report(cx, key, property_name, pattern_type, skips_spec_bound);
     }
 
@@ -584,23 +598,22 @@ impl UnboundMethod {
         let PatKind::Object(properties) = node.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         if properties.is_empty()
-            || is_node_inside_type_declaration(Node::Pat(node), &mut cx.state.type_declarations, is_oxlint)
+            || is_node_inside_type_declaration(Node::Pat(node), &mut cx.state.type_declarations, tool)
         {
             return;
         }
-        let (init_node, is_in_assignment_pattern) = match node.parent() {
-            Node::VarDecl(declarator) => (declarator.init(), false),
-            Node::Param(it) => (it.default(), it.default().is_some()),
-            Node::PatProp(it) => (it.default(), it.default().is_some()),
-            Node::PatElem(it) => (it.default(), it.default().is_some()),
-            _ => (None, false),
+        let source = match node.parent() {
+            Node::VarDecl(declarator) => declarator.init().map_or(Source::Unknown, Source::Value),
+            Node::Param(it) => it.default().map_or(Source::Unknown, Source::Default),
+            Node::PatProp(it) => it.default().map_or(Source::Unknown, Source::Default),
+            Node::PatElem(it) => it.default().map_or(Source::Unknown, Source::Default),
+            _ => Source::Unknown,
         };
         let pattern = ObjectPattern {
             node: node.ts_node(),
-            init_node,
-            is_in_assignment_pattern,
+            source,
         };
         for property in properties {
             let name_node = || {
@@ -608,7 +621,8 @@ impl UnboundMethod {
                 element.property_name().or_else(|| element.name())
             };
             if let Some(key) = property.key()
-                && let Some((property_name, property_node)) = property_of_key(key, name_node, is_oxlint, false)
+                && let Some((property_name, property_node)) =
+                    property_of_key(key, name_node, tool, PatternKind::Binding)
             {
                 let key = key.inner_span(cx.file());
                 self.check_property(cx, pattern, key, property_name, property_node);
@@ -620,35 +634,37 @@ impl UnboundMethod {
         let ExprKind::Object(properties) = node.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         if properties.is_empty()
             || !node.is_assignment_target()
-            || is_node_inside_type_declaration(Node::Expr(node), &mut cx.state.type_declarations, is_oxlint)
+            || is_node_inside_type_declaration(Node::Expr(node), &mut cx.state.type_declarations, tool)
         {
             return;
         }
-        let (init_node, is_in_assignment_pattern) = match node.parent() {
+        let source = match node.parent() {
             Node::Expr(parent) => match parent.kind() {
-                ExprKind::Assign { target, value, .. } if target == node => {
-                    (Some(value), parent.is_assignment_target())
-                }
-                _ => (None, false),
+                ExprKind::Assign { target, value, .. } if target == node => match parent.is_assignment_target() {
+                    true => Source::Default(value),
+                    false => Source::Value(value),
+                },
+                _ => Source::Unknown,
             },
-            _ => (None, false),
+            _ => Source::Unknown,
         };
-        // tsgolint checks the pattern that is the left of an assignment, and not where that is a default in a pattern.
-        if is_oxlint && (init_node.is_none() || is_in_assignment_pattern) {
+        // tsgolint checks a pattern on the left of an assignment, but not where that assignment is a default in a
+        // pattern.
+        if tool == Tool::Oxlint && matches!(source, Source::Unknown | Source::Default(_)) {
             return;
         }
         let pattern = ObjectPattern {
             node: node.ts_node(),
-            init_node,
-            is_in_assignment_pattern,
+            source,
         };
         for property in properties {
             let name_node = || Some(NameOf(property).ts_node());
             if let Some(key) = property.key()
-                && let Some((property_name, property_node)) = property_of_key(key, name_node, is_oxlint, true)
+                && let Some((property_name, property_node)) =
+                    property_of_key(key, name_node, tool, PatternKind::Assignment)
             {
                 let key = key.inner_span(cx.file());
                 self.check_property(cx, pattern, key, property_name, property_node);

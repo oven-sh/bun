@@ -1,18 +1,21 @@
 import { spawn, spawnSync } from "bun";
-import { existsSync, renameSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync, symlinkSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { bunExe, bunEnv, isCI, isMusl } from "../../harness";
+import { dirname, join } from "node:path";
+import { bunExe, bunEnv, isCI, isMusl, isWindows } from "../../harness";
 
 // Tests that intentionally abort and should not generate core dumps when they abort
 // due to a Node-API error
 const abortingJsNativeApiTests = ["test_finalizer/test_fatal_finalize.js"];
 
 // Must match the npm_config_target passed to node-gyp below (without the leading "v").
-const NODE_HEADERS_VERSION = "26.3.0";
+const NODE_HEADERS_VERSION = "26.12.1";
 
 const linuxClang = !isMusl ? "/opt/llvm/bin/clang" : "/usr/lib/llvm23/bin/clang";
+
+// node-gyp does not find this by itself: the agent's LOCALAPPDATA is elsewhere.
+const windowsImageCache = "C:\\buildkite-agent\\AppData\\Local\\node-gyp\\Cache";
 
 interface GypTarget {
   target_name: string;
@@ -55,24 +58,26 @@ function parseSimpleBindingGyp(text: string): GypTarget[] | null {
   return parsed.targets;
 }
 
-// Read-only lookup of the header tree node-gyp itself installs. Never downloads or
+// Read-only lookup of the directory node-gyp itself installs. Never downloads or
 // mutates the cache; if it isn't complete we fall back to node-gyp (which fills it).
-function findNodeHeaders(): string | null {
+function findNodeDir(): string | null {
   const candidates: string[] = [];
   if (process.env.npm_config_devdir) candidates.push(process.env.npm_config_devdir);
   if (process.platform === "darwin") {
     candidates.push(join(homedir(), "Library", "Caches", "node-gyp"));
+  } else if (isWindows) {
+    if (isCI) candidates.push(windowsImageCache);
+    if (process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, "node-gyp", "Cache"));
   } else {
     if (process.env.XDG_CACHE_HOME) candidates.push(join(process.env.XDG_CACHE_HOME, "node-gyp"));
     candidates.push(join(homedir(), ".cache", "node-gyp"));
   }
   for (const devDir of candidates) {
     const base = join(devDir, NODE_HEADERS_VERSION);
-    const include = join(base, "include", "node");
-    // node-gyp writes `installVersion` last, only after the headers finish extracting.
-    if (existsSync(join(base, "installVersion")) && existsSync(join(include, "node_api.h"))) {
-      return include;
-    }
+    // node-gyp writes `installVersion` only after the headers finish extracting.
+    const needed = ["installVersion", join("include", "node", "node_api.h")];
+    if (isWindows) needed.push(join(process.arch, "node.lib"));
+    if (needed.every(file => existsSync(join(base, file)))) return base;
   }
   return null;
 }
@@ -83,58 +88,93 @@ function compilerFor(cxx: boolean): string {
   return process.env.CC || "cc";
 }
 
+function compileCommand(target: GypTarget, nodeDir: string, objectDir: string, output: string): string[] {
+  const cxx = target.sources[0].endsWith(".cc");
+  const common = [
+    `-I${join(nodeDir, "include", "node")}`,
+    `-DNODE_GYP_MODULE_NAME=${target.target_name}`,
+    "-DBUILDING_NODE_EXTENSION",
+    "-DDEBUG",
+    "-D_DEBUG",
+    ...(target.defines ?? []).map(define => `-D${define}`),
+    ...target.sources,
+  ];
+  if (!isWindows) {
+    return [
+      compilerFor(cxx),
+      ...(cxx ? ["-std=gnu++20"] : []),
+      "-shared",
+      "-fPIC",
+      "-g",
+      "-O0",
+      ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
+      ...common,
+      "-o",
+      output,
+    ];
+  }
+  return [
+    "cl.exe",
+    // What these sources need of addon.gypi and common.gypi. win_delay_load_hook.cc is not
+    // among it: src/jsc/bindings/NodeExeImportsWindows.cpp leaves it with nothing to do.
+    "/nologo",
+    "/LDd",
+    "/MTd",
+    "/Od",
+    "/RTC1",
+    ...(cxx ? ["/std:c++20", "/Zc:__cplusplus"] : []),
+    "-DWIN32",
+    "-DNOMINMAX",
+    "-D_CRT_SECURE_NO_DEPRECATE",
+    "-D_CRT_NONSTDC_NO_DEPRECATE",
+    "-D_HAS_EXCEPTIONS=0",
+    "-DUSING_UV_SHARED=1",
+    ...common,
+    `/Fo${objectDir}\\`,
+    `/Fe${output}`,
+    "/link",
+    "/DELAYLOAD:node.exe",
+    "/NOIMPLIB",
+    "/NOEXP",
+    "delayimp.lib",
+    join(nodeDir, process.arch, "node.lib"),
+  ];
+}
+
 // node-gyp's fixed per-addon bootstrap (bun x + python gyp configure + make) costs several
 // seconds per directory. When binding.gyp is the trivial shape used by every addon in this
 // suite and the node headers are already cached, one direct compiler invocation produces
-// the same build/Debug/<target>.node in well under a second. Returns false to fall back.
-async function tryBuildFast(dir: string): Promise<boolean> {
-  if (process.platform === "win32") return false;
-  const gypPath = join(dir, "binding.gyp");
-  if (!existsSync(gypPath)) return false;
-  const targets = parseSimpleBindingGyp(await Bun.file(gypPath).text());
+// build/Debug/<target>.node in well under a second. Returns false to fall back.
+export async function tryBuildFast(dir: string): Promise<boolean> {
+  if (isWindows && !(isCI && process.env.VCToolsInstallDir)) return false;
+  const targets = await parseBindingGyp(dir);
   if (targets === null) return false;
-  const nodeInclude = findNodeHeaders();
-  if (nodeInclude === null) return false;
+  const nodeDir = findNodeDir();
+  if (nodeDir === null) return false;
 
   const outDir = join(dir, "build", "Debug");
   await mkdir(outDir, { recursive: true });
 
   const results = await Promise.all(
     targets.map(async target => {
-      const cxx = target.sources[0].endsWith(".cc");
       // Compile to a temporary name and rename so a partial artifact is never loadable.
       const output = join(outDir, `${target.target_name}.node`);
       const tmpOutput = join(outDir, `.${target.target_name}.${process.pid}.tmp.node`);
+      const objectDir = `${output}.obj`;
       try {
+        if (isWindows) await mkdir(objectDir, { recursive: true });
         const child = spawn({
-          cmd: [
-            compilerFor(cxx),
-            ...(cxx ? ["-std=gnu++20"] : []),
-            "-shared",
-            "-fPIC",
-            "-g",
-            "-O0",
-            ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
-            `-I${nodeInclude}`,
-            `-DNODE_GYP_MODULE_NAME=${target.target_name}`,
-            "-DBUILDING_NODE_EXTENSION",
-            "-DDEBUG",
-            "-D_DEBUG",
-            ...(target.defines ?? []).map(define => `-D${define}`),
-            ...target.sources,
-            "-o",
-            tmpOutput,
-          ],
+          cmd: compileCommand(target, nodeDir, objectDir, tmpOutput),
           cwd: dir,
           stderr: "pipe",
-          stdout: "ignore",
+          stdout: "pipe",
           stdin: "ignore",
           env: bunEnv,
         });
-        const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+        const [printed, exitCode] = await Promise.all([outputOf(child), child.exited]);
         if (exitCode !== 0) {
           console.warn(
-            `direct compile of ${target.target_name} in ${dir} failed, falling back to node-gyp:\n${stderr}`,
+            `direct compile of ${target.target_name} in ${dir} failed, falling back to node-gyp:\n${printed}`,
           );
           return false;
         }
@@ -147,6 +187,11 @@ async function tryBuildFast(dir: string): Promise<boolean> {
     }),
   );
   return results.every(Boolean);
+}
+
+// cl.exe, link.exe and MSBuild print their errors to stdout.
+async function outputOf(child: { stdout: ReadableStream; stderr: ReadableStream }) {
+  return (await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])).join("");
 }
 
 // `bun x node-gyp@11` installs node-gyp into the shared bunx cache on first use and
@@ -172,6 +217,7 @@ export async function warmNodeGyp() {
 }
 
 export async function buildWithNodeGyp(dir: string) {
+  const nodeDir = findNodeDir();
   const child = spawn({
     // `configure build` instead of `rebuild`: `clean` is pure waste (CI checkouts are always
     // cold) and skipping it keeps local re-runs incremental. No `--verbose`/`-j max`: every
@@ -179,11 +225,12 @@ export async function buildWithNodeGyp(dir: string) {
     cmd: [bunExe(), "--bun", "x", "node-gyp@11", "configure", "build", "--debug"],
     cwd: dir,
     stderr: "pipe",
-    stdout: "ignore",
+    stdout: "pipe",
     stdin: "inherit",
     env: {
       ...bunEnv,
       npm_config_target: `v${NODE_HEADERS_VERSION}`,
+      ...(nodeDir !== null ? { npm_config_devdir: dirname(nodeDir) } : {}),
       CXXFLAGS: (bunEnv.CXXFLAGS ?? "") + (process.platform == "win32" ? " -std=c++20" : " -std=gnu++20"),
       // on linux CI, node-gyp will default to g++ and the version installed there is very old,
       // so we make it use clang instead
@@ -195,13 +242,24 @@ export async function buildWithNodeGyp(dir: string) {
         : {}),
     },
   });
-  const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+  const [printed, exitCode] = await Promise.all([outputOf(child), child.exited]);
   if (exitCode !== 0) {
-    throw new Error(`node-gyp build in ${dir} failed:\n${stderr}`);
+    throw new Error(`node-gyp build in ${dir} failed:\n${printed}`);
   }
 }
 
-export async function parseBindingGyp(dir: string): Promise<GypTarget[] | null> {
+// For the other tests that run node-gyp, which then download no headers.
+export function linkWindowsImageCache(localAppData: string) {
+  const headers = join(windowsImageCache, NODE_HEADERS_VERSION);
+  const link = join(localAppData, "node-gyp", "Cache", NODE_HEADERS_VERSION);
+  if (existsSync(headers) && !existsSync(link)) {
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(headers, link, "junction");
+  }
+  return link;
+}
+
+async function parseBindingGyp(dir: string): Promise<GypTarget[] | null> {
   const gypPath = join(dir, "binding.gyp");
   if (!existsSync(gypPath)) return null;
   return parseSimpleBindingGyp(await Bun.file(gypPath).text());

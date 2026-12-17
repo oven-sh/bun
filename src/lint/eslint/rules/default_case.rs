@@ -3,13 +3,13 @@ use bun_lint::prelude::*;
 
 /// Require `default` cases in `switch` statements.
 pub struct DefaultCase {
-    /// `None`: `/^no default$/iu`
+    /// `None` means `/^no default$/iu`.
     comment_pattern: Option<Regex>,
-    /// The same for oxlint, which ignores the case.
+    /// Same for oxlint, which ignores case.
     oxlint_comment_pattern: Option<Regex>,
 }
 
-const MISSING_DEFAULT_CASE: Message = Message::new("missingDefaultCase", "Expected a default case.");
+const MISSING_DEFAULT_CASE: &Message = &Message::new("missingDefaultCase", "Expected a default case.");
 
 impl Rule for DefaultCase {
     const META: Meta = Meta::eslint("default-case", Kind::Suggestion);
@@ -40,7 +40,7 @@ impl Rule for DefaultCase {
         }
         let is_excused = cx.file().comments_after(last_case).next_back().is_some_and(|comment| {
             let value = strings::trim_js_whitespace(comment.comment_value());
-            let is_oxlint = cx.language().is_oxlint;
+            let is_oxlint = cx.language().is_oxlint();
             match if is_oxlint { &self.oxlint_comment_pattern } else { &self.comment_pattern } {
                 Some(pattern) => pattern.test(value),
                 None => value.eq_ignore_ascii_case(b"no default"),

@@ -9,9 +9,9 @@ pub struct RequireArraySortCompare {
     ignore_string_arrays: bool,
 }
 
-const REQUIRE_COMPARE: Message = Message::new("requireCompare", "Require 'compare' argument.");
+const REQUIRE_COMPARE: &Message = &Message::new("requireCompare", "Require 'compare' argument.");
 
-/// Whether `node` is an array of which all elements are strings.
+/// True if `node` is an array whose elements are all strings.
 fn is_string_array_node(node: Expr) -> bool {
     let ty = get_constrained_type_at_location(node);
     (ty.is_array_type() || ty.is_tuple_type())
@@ -29,15 +29,18 @@ impl RequireArraySortCompare {
             return;
         }
         let callee = call.callee();
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let Some(obj) = callee.object() else {
             return;
         };
         // `(a?.sort)()` calls a `ChainExpression`.
         let is_sort = !callee.is_chain_root()
-            && match is_oxlint {
-                true => matches!(callee.file().type_checker().get_accessed_property_name(callee), Some(b"sort" | b"toSorted")),
-                false => is_static_member_access_of_value(callee, &["sort", "toSorted"]),
+            && match tool {
+                Tool::Oxlint => matches!(
+                    callee.file().type_checker().get_accessed_property_name(callee),
+                    Some(b"sort" | b"toSorted")
+                ),
+                Tool::Eslint => is_static_member_access_of_value(callee, &["sort", "toSorted"]),
             };
         if !is_sort {
             return;

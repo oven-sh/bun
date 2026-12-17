@@ -6,8 +6,8 @@ use bun_lint::prelude::*;
 /// respectively.
 pub struct PreferCalledOnce<const RUNNER: u8 = { jest::VITEST }>;
 
-const PREFER_CALLED_ONCE: Message =
-    Message::new("", "The use of `toBeCalledTimes(1)` and `toHaveBeenCalledTimes(1)` is discouraged.");
+const PREFER_CALLED_ONCE: &Message =
+    &Message::new("", "The use of `toBeCalledTimes(1)` and `toHaveBeenCalledTimes(1)` is discouraged.");
 
 const MATCHERS: [&str; 2] = ["toBeCalledTimes", "toHaveBeenCalledTimes"];
 
@@ -35,7 +35,7 @@ fn run<'a>(possible_jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
     let Some(parsed_expect) = jest::parse_expect_jest_fn_call(ctx.file, possible_jest_node) else {
         return;
     };
-    if let Some(arguments) = parsed_expect.matcher_arguments
+    if let Some(arguments) = parsed_expect.matcher_arguments()
         && arguments.len() == 1
         && let Some(called_times_value) = arguments.first()
         && called_times_value.tag() == ExprTag::Number
@@ -45,7 +45,7 @@ fn run<'a>(possible_jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
             parsed_expect.members.iter().find(|member| MATCHERS.iter().any(|it| member.is_name_equal(it)))
     {
         let matcher_span = matcher_to_be_fixed.span;
-        // Without `Times`. Bun has no `toBeCalledOnce`.
+        // The matcher name without `Times`. Bun has no `toBeCalledOnce`.
         let without_suffix = match ctx.runner {
             Runner::Bun if matches!(matcher_to_be_fixed.element, MemberExpressionElement::IdentName(_)) => b"toHaveBeenCalled".as_slice(),
             _ => ctx.file.slice(Span::new(matcher_span.start, matcher_span.end.saturating_sub(5))),

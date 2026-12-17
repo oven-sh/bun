@@ -12,22 +12,25 @@ pub struct JsxIndentProps {
 /// `indentSize` and `indentType`
 #[derive(Copy, Clone)]
 enum Indent {
-    /// As the first prop.
+    /// Aligned with the first prop.
     First,
     Tab,
     Spaces(i64),
 }
 
-const WRONG_INDENT: Message = Message::new(
+const WRONG_INDENT: &Message = &Message::new(
     "wrongIndent",
     "Expected indentation of {{needed}} {{type}} {{characters}} but found {{gotten}}.",
 );
 
-/// `line`. Upstream keeps it from one element to the next, whose own `<` resets it.
-#[derive(Copy, Clone, Default)]
-struct Line {
-    is_using_operator: bool,
-    current_operator: bool,
+/// Upstream's `line`. Upstream carries it over from one element to the next, whose own `<` resets it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Line {
+    OutsideTernary,
+    /// Starts with `?` or `:`.
+    WithOperator,
+    /// Follows one that starts with `?` or `:`.
+    AfterOperator,
 }
 
 impl Rule for JsxIndentProps {
@@ -59,14 +62,14 @@ impl Rule for JsxIndentProps {
         else {
             return;
         };
-        // Only a prop that is the first in its line is reported.
+        // Only a prop that's first in its line is reported.
         let file = cx.file();
         if !strings::contains_js_line_break(
             file.slice(Span::before(e.span().start, last_prop_node.span())),
         ) {
             return;
         }
-        let mut line = Line::default();
+        let mut line = Line::OutsideTernary;
         let prop_indent = match self.indent.size() {
             None => i64::from(file.position(first_prop_node.span().start).column),
             Some(size) => self
@@ -106,15 +109,15 @@ impl JsxIndentProps {
         let src = strings::index_of_char_usize(src, b'\n')
             .and_then(|at| src.get(..at))
             .unwrap_or(src);
-        line.current_operator =
-            matches!(strings::trim_left(src, b" \t").first(), Some(b':' | b'?'));
-        if line.current_operator {
-            line.is_using_operator = true;
-        } else if strings::contains_char(src, b'<') {
-            line.is_using_operator = false;
-        }
+        *line = if matches!(strings::trim_left(src, b" \t").first(), Some(b':' | b'?')) {
+            Line::WithOperator
+        } else if strings::contains_char(src, b'<') || *line == Line::OutsideTernary {
+            Line::OutsideTernary
+        } else {
+            Line::AfterOperator
+        };
         strings::index_of_not_char(src, self.indent.character())
-            .map_or_else(|| src.len() as i64, i64::from)
+            .map_or(src.len() as i64, i64::from)
     }
 
     fn check_nodes_indent<'a>(
@@ -127,13 +130,12 @@ impl JsxIndentProps {
         let mut nested_indent = indent;
         for node in nodes {
             let node_indent = self.get_node_indent(node.span(), &mut line, cx.file());
-            if line.is_using_operator
-                && !line.current_operator
+            if line == Line::AfterOperator
                 && !self.ignore_ternary_operator
                 && let Some(size) = self.indent.size()
             {
                 nested_indent = nested_indent.saturating_add(size);
-                line.is_using_operator = false;
+                line = Line::OutsideTernary;
             }
             if node_indent != nested_indent && is_node_first_in_line(cx.file(), node.span()) {
                 self.report(node.span(), nested_indent, node_indent, (opening, cx));
@@ -141,7 +143,7 @@ impl JsxIndentProps {
         }
     }
 
-    /// `opening`: the opening element, which ESLint is at.
+    /// `opening`: the opening element, which is the node ESLint is visiting.
     fn report(&self, node: Span, needed: i64, gotten: i64, (opening, cx): (Span, &Cx<'_, Self>)) {
         let character = self.indent.character();
         let Some(count) = cx.repeat_count(needed as f64, opening) else {

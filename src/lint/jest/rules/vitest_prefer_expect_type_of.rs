@@ -4,9 +4,9 @@ use bun_lint::prelude::*;
 /// Enforce using `toBeTypeOf` instead of `expect(typeof ...).toBe(...)`.
 pub struct PreferExpectTypeOf<const RUNNER: u8 = { jest::VITEST }>;
 
-const PREFER_EXPECT_TYPE_OF: Message = Message::new("", "Type assertions should be done using `toBeTypeOf`.");
-/// Without the page of Vitest about it.
-const PREFER_EXPECT_TYPE_OF_IN_BUN: Message = Message::new("", "Type assertions should be done using `toBeTypeOf()`.");
+const PREFER_EXPECT_TYPE_OF: &Message = &Message::new("", "Type assertions should be done using `toBeTypeOf`.");
+/// Bun's version. Its `help` omits the link to Vitest's docs.
+const PREFER_EXPECT_TYPE_OF_IN_BUN: &Message = &Message::new("", "Type assertions should be done using `toBeTypeOf()`.");
 
 impl<const RUNNER: u8> Rule for PreferExpectTypeOf<RUNNER> {
     const META: Meta = jest::meta(RUNNER, "prefer-expect-type-of", Kind::Suggestion).fixable(Fixable::Code);
@@ -35,11 +35,11 @@ fn run<'a>(possible_jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
         && let ExprKind::Unary { op: UnOp::Typeof, operand } = typeof_expression.kind()
         && !typeof_expression.is_parenthesized()
         && expect_call.matcher().is_some_and(|it| it.is_name_equal("toBe") || it.is_name_equal("toEqual"))
-        && let Some(type_expected) = expect_call.matcher_arguments.and_then(List::first)
+        && let Some(type_expected) = expect_call.matcher_arguments().and_then(List::first)
         && type_expected.tag() != ExprTag::Spread
     {
         let file = ctx.file;
-        let (expect, rest) = expect_call.around_first_argument(ctx.runner);
+        let (expect, rest) = expect_call.expect_prefix_and_suffix(ctx.runner);
         let mut code = [expect, b"(".as_slice(), file.slice(operand.outer_span()), rest].concat();
         for modifier in expect_call.modifiers() {
             let (open, close) = match modifier.element {

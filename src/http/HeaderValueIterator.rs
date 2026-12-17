@@ -43,6 +43,12 @@ pub fn upgrade_header_is_not_h2(value: &[u8]) -> bool {
         .any(|token| !strings::eql_any_case_insensitive_ascii(token, &[b"h2", b"h2c"]))
 }
 
+/// True if a comma-separated header value contains `token` (case-insensitive).
+pub fn header_has_token(value: &[u8], token: &[u8]) -> bool {
+    HeaderValueIterator::init(value)
+        .any(|item| strings::eql_case_insensitive_ascii_check_length(item, token))
+}
+
 /// RFC 9112 §6.1: `chunked`, if present, must be the final coding. Called once per field line.
 pub fn fold_transfer_encoding(value: &[u8], coding: &mut Encoding) -> crate::Result<()> {
     for token in HeaderValueIterator::init(value) {
@@ -58,16 +64,23 @@ pub fn fold_transfer_encoding(value: &[u8], coding: &mut Encoding) -> crate::Res
     Ok(())
 }
 
-/// `Some(false)` if any token is `close` (wins), `Some(true)` if `keep-alive`, else `None`.
-pub fn connection_header_keep_alive(value: &[u8]) -> Option<bool> {
-    let mut keep_alive = None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPersistence {
+    Close,
+    KeepAlive,
+    Unspecified,
+}
+
+/// What the value of a `Connection` header asks for. `close` wins over `keep-alive`.
+pub fn connection_persistence(value: &[u8]) -> ConnectionPersistence {
+    let mut persistence = ConnectionPersistence::Unspecified;
     for token in HeaderValueIterator::init(value) {
         if strings::eql_case_insensitive_ascii_check_length(token, b"close") {
-            return Some(false);
+            return ConnectionPersistence::Close;
         }
         if strings::eql_case_insensitive_ascii_check_length(token, b"keep-alive") {
-            keep_alive = Some(true);
+            persistence = ConnectionPersistence::KeepAlive;
         }
     }
-    keep_alive
+    persistence
 }

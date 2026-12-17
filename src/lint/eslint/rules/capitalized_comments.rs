@@ -4,9 +4,16 @@ use bun_lint::utils::string_utils::is_letter;
 use bun_lint::utils::{ast_utils, text};
 use std::borrow::Cow;
 
+/// The first option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capitalize {
+    Never,
+    Always,
+}
+
 /// Enforce or disallow capitalization of the first letter of a comment.
 pub struct CapitalizedComments {
-    is_always: bool,
+    capitalize: Capitalize,
     line: CommentOptions,
     block: CommentOptions,
 }
@@ -18,7 +25,7 @@ struct CommentOptions {
 }
 
 impl CommentOptions {
-    /// `which`: `"line"` or `"block"`, whose options replace those for both.
+    /// `which` is `"line"` or `"block"`. Its options, if present, replace the shared ones.
     fn new(raw: Object, which: &str) -> CommentOptions {
         let options = match raw.has(which) {
             true => raw.object(which),
@@ -33,11 +40,11 @@ impl CommentOptions {
     }
 }
 
-const UNEXPECTED_LOWERCASE_COMMENT: Message = Message::new(
+const UNEXPECTED_LOWERCASE_COMMENT: &Message = &Message::new(
     "unexpectedLowercaseComment",
     "Comments should not begin with a lowercase character.",
 );
-const UNEXPECTED_UPPERCASE_COMMENT: Message = Message::new(
+const UNEXPECTED_UPPERCASE_COMMENT: &Message = &Message::new(
     "unexpectedUppercaseComment",
     "Comments should not begin with an uppercase character.",
 );
@@ -82,7 +89,7 @@ fn oxlint_is_url(text: &[u8]) -> bool {
     scheme_len > 0 && text.get(scheme_len..).is_some_and(|it| it.starts_with(b"://"))
 }
 
-/// What oxlint passes over: its `is_directive_comment`. In a block the URL can come after the `*` of a line.
+/// oxlint's `is_directive_comment`: the comments it skips. In a block comment the URL can come after a line's `*`.
 fn oxlint_is_directive(comment: Token, value: &[u8]) -> bool {
     const DIRECTIVES: [&[u8]; 11] = [
         b"eslint-",
@@ -98,8 +105,8 @@ fn oxlint_is_directive(comment: Token, value: &[u8]) -> bool {
         b"oxfmt-ignore",
     ];
     let rest = strings::trim_js_whitespace_start(value);
-    let may_be_named = matches!(rest.first(), Some(b'e' | b'o' | b'j' | b'i' | b'g' | b'p'));
-    if may_be_named && DIRECTIVES.iter().any(|it| rest.starts_with(it)) || oxlint_is_url(rest) {
+    let may_be_directive = matches!(rest.first(), Some(b'e' | b'o' | b'j' | b'i' | b'g' | b'p'));
+    if may_be_directive && DIRECTIVES.iter().any(|it| rest.starts_with(it)) || oxlint_is_url(rest) {
         return true;
     }
     let mut lines = strings::split(value, b"\n").map(|line| {
@@ -109,7 +116,7 @@ fn oxlint_is_directive(comment: Token, value: &[u8]) -> bool {
     comment.kind() == TokenKind::Block && lines.find(|it| !it.is_empty()).is_some_and(oxlint_is_url)
 }
 
-/// It has a token or a comment before it and one after it, on the lines where it starts and ends.
+/// True if `comment` has a token or comment before it on its first line and one after it on its last line.
 fn is_inline_comment<'a>(file: &'a File<'a>, comment: Token<'a>) -> bool {
     let previous = file.tokens_before(comment).with_comments().next();
     let next = file.tokens_after(comment).with_comments().next();
@@ -123,20 +130,20 @@ fn is_consecutive_comment<'a>(file: &'a File<'a>, comment: Token<'a>) -> bool {
 }
 
 impl CapitalizedComments {
-    /// Whether `comment` plainly starts with no letter, or with one of ASCII as it is expected.
-    fn is_plainly_right(&self, comment: Token) -> bool {
+    /// Fast path: true if `comment` obviously starts with a non-letter, or with an ASCII letter in the expected case.
+    fn is_obviously_valid(&self, comment: Token) -> bool {
         let [b'/', b'/' | b'*', rest @ ..] = comment.text() else {
             return false;
         };
         match rest.iter().find(|b| !matches!(b, 0x09..=0x0D | b' ' | b'*')) {
-            Some(first) if self.is_always => first.is_ascii() && !first.is_ascii_lowercase(),
+            Some(first) if self.capitalize == Capitalize::Always => first.is_ascii() && !first.is_ascii_lowercase(),
             Some(first) => first.is_ascii() && !first.is_ascii_uppercase(),
             None => true,
         }
     }
 
     fn process_comment<'a>(&self, comment: Token<'a>, cx: &Cx<'a, Self>) {
-        if self.is_plainly_right(comment) {
+        if self.is_obviously_valid(comment) {
             return;
         }
         let options = match comment.kind() {
@@ -156,23 +163,23 @@ impl CapitalizedComments {
         let Some(letter) = value.get(at..at + char::from_u32(first).map_or(1, char::len_utf8)) else {
             return;
         };
-        let expected = || match self.is_always {
-            true => text::to_upper_case(letter),
-            false => text::to_lower_case(letter),
+        let expected = || match self.capitalize {
+            Capitalize::Always => text::to_upper_case(letter),
+            Capitalize::Never => text::to_lower_case(letter),
         };
-        let is_as_expected = match (letter, self.is_always) {
-            ([letter], true) => !letter.is_ascii_lowercase(),
-            ([letter], false) => !letter.is_ascii_uppercase(),
+        let is_as_expected = match (letter, self.capitalize) {
+            ([letter], Capitalize::Always) => !letter.is_ascii_lowercase(),
+            ([letter], Capitalize::Never) => !letter.is_ascii_uppercase(),
             _ => *expected() == *letter,
         };
         if is_as_expected {
             return;
         }
-        let is_directive = match cx.language().is_oxlint {
-            true => oxlint_is_directive(comment, value),
-            // Both tools' comments count there.
-            false if cx.language().stands_alone && oxlint_is_directive(comment, value) => true,
-            false => ast_utils::matches_comments_ignore_pattern(value) || is_maybe_url(value),
+        let is_directive = match cx.language().tool() {
+            Tool::Oxlint => oxlint_is_directive(comment, value),
+            // Without a config, both tools' directive comments count.
+            Tool::Eslint if cx.language().has_no_foreign_config() && oxlint_is_directive(comment, value) => true,
+            Tool::Eslint => ast_utils::matches_comments_ignore_pattern(value) || is_maybe_url(value),
         };
         if is_directive
             || (options.ignore_pattern.as_ref()).is_some_and(|it| it.test(&without_asterisks(value)))
@@ -181,14 +188,14 @@ impl CapitalizedComments {
         {
             return;
         }
-        let message = match self.is_always {
-            true => UNEXPECTED_LOWERCASE_COMMENT,
-            false => UNEXPECTED_UPPERCASE_COMMENT,
+        let message = match self.capitalize {
+            Capitalize::Always => UNEXPECTED_LOWERCASE_COMMENT,
+            Capitalize::Never => UNEXPECTED_UPPERCASE_COMMENT,
         };
-        // The 2 is the `//` or the `/*`, for ESLint of a `<!--` too.
-        let start = match cx.language().is_oxlint {
-            true => comment.comment_value_span().start + at as u32,
-            false => comment.start() + 2 + at as u32,
+        // The 2 skips the `//` or `/*`. ESLint also uses 2 for a `<!--`.
+        let start = match cx.language().tool() {
+            Tool::Oxlint => comment.comment_value_span().start + at as u32,
+            Tool::Eslint => comment.start() + 2 + at as u32,
         };
         cx.report(comment, message)
             .fix(|fixer| fixer.replace(Span::new(start, start + letter.len() as u32), expected()));
@@ -203,7 +210,7 @@ impl Rule for CapitalizedComments {
     fn new(options: &Options) -> Self {
         let raw = options.object(1);
         CapitalizedComments {
-            is_always: options.str(0) != Some("never"),
+            capitalize: if options.str(0) != Some("never") { Capitalize::Always } else { Capitalize::Never },
             line: CommentOptions::new(raw, "line"),
             block: CommentOptions::new(raw, "block"),
         }

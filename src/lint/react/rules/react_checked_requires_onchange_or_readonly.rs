@@ -13,19 +13,19 @@ pub struct CheckedRequiresOnchangeOrReadonly {
     ignore_exclusive_checked_attribute: bool,
 }
 
-const MISSING_PROPERTY: Message =
-    Message::new("missingProperty", "`checked` should be used with either `onChange` or `readOnly`.");
-const EXCLUSIVE_CHECKED_ATTRIBUTE: Message =
-    Message::new("exclusiveCheckedAttribute", "Use either `checked` or `defaultChecked`, but not both.");
-const OXLINT_MISSING_PROPERTY: Message =
-    Message::new("", "`checked` should be used with either `onChange` or `readOnly`.");
-const OXLINT_EXCLUSIVE_CHECKED_ATTRIBUTE: Message =
-    Message::new("", "Use either `checked` or `defaultChecked`, but not both.");
+const MISSING_PROPERTY: &Message =
+    &Message::new("missingProperty", "`checked` should be used with either `onChange` or `readOnly`.");
+const EXCLUSIVE_CHECKED_ATTRIBUTE: &Message =
+    &Message::new("exclusiveCheckedAttribute", "Use either `checked` or `defaultChecked`, but not both.");
+const OXLINT_MISSING_PROPERTY: &Message =
+    &Message::new("", "`checked` should be used with either `onChange` or `readOnly`.");
+const OXLINT_EXCLUSIVE_CHECKED_ATTRIBUTE: &Message =
+    &Message::new("", "Use either `checked` or `defaultChecked`, but not both.");
 
 impl Rule for CheckedRequiresOnchangeOrReadonly {
     const META: Meta = Meta::plugin(Plugin::React, "checked-requires-onchange-or-readonly", Kind::None);
     const ON: On = On::new().exprs(&[ExprTag::Jsx, ExprTag::Call]);
-    /// The pragma. oxlint knows none.
+    /// The pragma. Unused for oxlint, which has no pragma setting.
     type State<'a> = &'a [u8];
 
     fn new(options: &Options) -> Self {
@@ -45,7 +45,7 @@ impl Rule for CheckedRequiresOnchangeOrReadonly {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<&'a [u8]> {
-        let needs_pragma = !file.language().is_oxlint && file.mentions("createElement");
+        let needs_pragma = !file.language().is_oxlint() && file.mentions("createElement");
         file.mentions("checked").then(|| if needs_pragma { get_from_context(file) } else { &b""[..] })
     }
 
@@ -63,10 +63,10 @@ impl CheckedRequiresOnchangeOrReadonly {
         let Some(jsx) = as_jsx_element(e).filter(|jsx| !jsx.attrs().is_empty()) else {
             return;
         };
-        // oxlint asks the settings of jsx-a11y what kind of element it is.
-        let is_input = match cx.language().is_oxlint {
-            true => *get_element_type(cx.file(), jsx) == *b"input",
-            false => jsx.tag().is_some_and(|it| it.is_ident("input")),
+        // oxlint gets the element type from the jsx-a11y settings.
+        let is_input = match cx.language().tool() {
+            Tool::Oxlint => *get_element_type(cx.file(), jsx) == *b"input",
+            Tool::Eslint => jsx.tag().is_some_and(|it| it.is_ident("input")),
         };
         if is_input {
             // For oxlint the last `checked` counts.
@@ -79,30 +79,30 @@ impl CheckedRequiresOnchangeOrReadonly {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        // oxlint has a node for parentheses.
-        let is_seen = |it: &Expr<'a>| !is_oxlint || !it.is_parenthesized();
+        let tool = cx.language().tool();
+        // oxlint's AST has a node for parentheses.
+        let is_plain = |it: &Expr<'a>| tool == Tool::Eslint || !it.is_parenthesized();
         let arguments = call.args();
-        if !arguments.first().filter(is_seen).and_then(Expr::as_string).is_some_and(|it| it.is("input")) {
+        if !arguments.first().filter(is_plain).and_then(Expr::as_string).is_some_and(|it| it.is("input")) {
             return;
         }
-        // oxlint takes the `createElement` of everything but `document`.
-        let is_creation = match is_oxlint {
-            true => is_create_element_call(call),
-            false => is_create_element(e, cx.state),
+        // oxlint accepts any `createElement` except `document.createElement`.
+        let is_creation = match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => is_create_element(e, cx.state),
         };
-        if is_creation && let Some(ExprKind::Object(properties)) = arguments.get(1).filter(is_seen).map(Expr::kind) {
-            // oxlint: also `"checked"`, and not `[checked]`.
-            let name_of = |key: Key<'a>| match is_oxlint {
-                true => static_name(key).map(Name::bytes),
-                false => name_of_key(key),
+        if is_creation && let Some(ExprKind::Object(properties)) = arguments.get(1).filter(is_plain).map(Expr::kind) {
+            // oxlint also accepts `"checked"`, but not `[checked]`.
+            let name_of = |key: Key<'a>| match tool {
+                Tool::Oxlint => static_name(key).map(Name::bytes),
+                Tool::Eslint => name_of_key(key),
             };
             let mut props = properties.iter().filter_map(|it| Some((it, it.key().and_then(name_of)?)));
             self.check_attributes_and_report(e.span(), &mut props, false, cx);
         }
     }
 
-    /// upstream's `checkAttributesAndReport`. `props`: the attributes or the properties, with their names.
+    /// upstream's `checkAttributesAndReport`. `props`: the attributes or properties with their names.
     fn check_attributes_and_report<'a>(
         &self,
         node: Span,
@@ -122,8 +122,8 @@ impl CheckedRequiresOnchangeOrReadonly {
         let Some(checked) = checked else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        // oxlint points at `checked`.
+        let is_oxlint = cx.language().is_oxlint();
+        // oxlint reports `checked`.
         let at = if is_oxlint { checked.span() } else { node };
         if !self.ignore_exclusive_checked_attribute
             && let Some(default_checked) = default_checked

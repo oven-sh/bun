@@ -98,17 +98,6 @@ pub const WINDOWS_BUNX_FAST_PATH: bool = true;
 // TODO: fix Windows-only test failures in fetch-preconnect.test.ts
 pub const IS_FETCH_PRECONNECT_SUPPORTED: bool = env::IS_POSIX;
 
-const LIBDEFLATE_SUPPORTED: bool = env::IS_NATIVE;
-
-// Mostly exists as a way to turn it off later, if necessary.
-pub fn is_libdeflate_enabled() -> bool {
-    if !LIBDEFLATE_SUPPORTED {
-        return false;
-    }
-
-    feature_flag::BUN_FEATURE_FLAG_NO_LIBDEFLATE.get() != Some(true)
-}
-
 /// Enable the "app" option in Bun.serve. This option will likely be removed
 /// in favor of HTML loaders and configuring framework options in bunfig.toml
 pub fn bake() -> bool {

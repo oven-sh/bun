@@ -1,14 +1,14 @@
-//! The configuration of a run: ESLint's flat configuration, an array of objects of which those
-//! that match a file are merged. `@eslint/config-array` and `lib/config` of ESLint.
+//! A run's config: ESLint's flat config, an array of objects where those that match a file are merged. Follows
+//! `@eslint/config-array` and ESLint's `lib/config`.
 //!
-//! - [`Config::from_flat_json`]: an `eslint.config.*` that has been evaluated.
+//! - [`Config::from_flat_json`]: an evaluated `eslint.config.*`.
 //! - [`Config::from_rc_json`]: an `.oxlintrc.json`.
-//! - [`Config::from_legacy`]: the files of ESLint 8, with all that they extend and the files above them.
-//! - [`Config::get`]: the configuration of a file.
+//! - [`Config::from_legacy`]: ESLint 8's files, with everything they extend and the files in parent directories.
+//! - [`Config::get`]: a file's config.
 //!
 //! # An evaluated `eslint.config.*` as JSON
 //!
-//! Whoever evaluates the file writes what it exports, after `await` and flattened, as
+//! The code that evaluates the file writes its export, awaited and flattened, as
 //!
 //! ```jsonc
 //! [
@@ -17,7 +17,7 @@
 //!     "basePath": "packages/a",
 //!     "files": ["**/*.ts", ["src/**", "*.js"]],
 //!     "ignores": ["dist/"],
-//!     // The prefix of the rules, and `plugin.meta.name`, or `null` if it has none.
+//!     // The rule prefix, mapped to `plugin.meta.name`, or to `null` if it has none.
 //!     "plugins": { "@typescript-eslint": "@typescript-eslint/eslint-plugin", "react": "eslint-plugin-react" },
 //!     "language": "js/js",
 //!     "languageOptions": {
@@ -29,15 +29,15 @@
 //!       "parserOptions": { "projectService": true }
 //!     },
 //!     "linterOptions": { "reportUnusedDisableDirectives": "error" },
-//!     // The name of the processor: the string, or `processor.meta.name`.
+//!     // The processor's name: the string, or `processor.meta.name`.
 //!     "processor": "markdown/markdown",
-//!     // With `settings`: the file, and which object this is of what it exports.
+//!     // Present with `settings`: the file, and this object's index in its export.
 //!     "$source": { "config": "/app/eslint.config.js", "index": 3 },
-//!     // With `languageOptions.parser`: see `describeParser` in `evaluate-eslint.js`.
+//!     // Present with `languageOptions.parser`. See `describeParser` in `evaluate-eslint.js`.
 //!     "$parser": { "module": "/app/node_modules/@typescript-eslint/parser/dist/index.js", "export": [], "functions": ["parse", "parseForESLint"], "values": { "version": "8.0.0" } },
-//!     // Alone with `basePath`: the lines that the function is made of that `FlatCompat` puts into `ignores`.
+//!     // Only together with `basePath`: the lines behind the function that `FlatCompat` puts into `ignores`.
 //!     "$ignorePatterns": [".*", "!.eslintrc.*", "/dist"],
-//!     // Where it is: see `js_plugin::Processor::new`.
+//!     // The processor's location. See `js_plugin::Processor::new`.
 //!     "$processor": { "plugin": { "module": "/app/node_modules/@eslint/markdown/dist/index.js", "export": ["default"] }, "prefix": "markdown", "name": "markdown" },
 //!     "rules": { "eqeqeq": ["error", "smart"] },
 //!     "settings": {}
@@ -45,9 +45,9 @@
 //! ]
 //! ```
 //!
-//! What JSON cannot express is written as `{ "$unserializable": "function" }`. In `files` and
-//! `ignores` such a matcher is an error: which files it is for cannot be told. ESLint's own default
-//! objects are not part of the array.
+//! A value that JSON can't represent is written as `{ "$unserializable": "function" }`. In `files` and `ignores` such a
+//! matcher is an error, because there's no way to tell which files it matches. ESLint's own default objects aren't part
+//! of the array.
 
 mod cache;
 pub(crate) mod eslint8;
@@ -57,7 +57,6 @@ mod for_eslint;
 mod ignore_lines;
 mod merge;
 mod number_of_rules;
-mod oxlint_fields;
 mod oxlint_options;
 mod presets;
 mod rc;
@@ -65,6 +64,7 @@ mod rust_regex;
 mod serde_json;
 mod shape;
 
+use super::RuleId;
 use super::globals::Tables;
 use super::registry::{Registry, formatting_rule};
 use super::resolved::{
@@ -74,25 +74,29 @@ use super::resolved::{
 use super::schema;
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::{GlobalsOfOptions, InferGlobals, LanguageOptions};
+use crate::language::{ConfigFlavor, GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
+use crate::languages::{Dialect, Language, Rejection};
 use crate::options::Json;
 use crate::paths;
+use crate::paths::PathKind;
 use crate::rule::{Frameworks, Meta, Plugin};
 use crate::runner::RuleEntry;
 use bun_glob::Candidate;
+use bun_sort::SortByNumber;
 use cache::Cache;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
 pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
+pub(crate) use merge::Written;
 pub use rc::{
-    LoadPlugin, is_plugin_of_oxlint, oxlint_category, oxlint_lacks, oxlint_runs_on, strings_of,
+    LoadPlugin, is_missing_in_oxlint, is_oxlint_plugin, oxlint_category, oxlint_runs_on, strings_of,
 };
 pub(crate) use rc::{OxlintChanges, oxlint_changes};
-pub(crate) use rc::{is_rule_not_built_in, is_rule_of_oxlint};
+pub(crate) use rc::{is_oxlint_rule, is_rule_not_built_in};
 use rustc_hash::FxHashMap;
 pub use serde_json::json_for_oxlint;
-pub use shape::glob_refusal;
+pub use shape::glob_error;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -101,28 +105,42 @@ use std::sync::Arc;
 struct Pattern {
     /// For ESLint, the pattern without its leading `!`s.
     matcher: bun_glob::Pattern,
-    /// The pattern starts with `!`.
-    is_negated: bool,
-    /// The pattern starts with an odd number of `!`, which inverts the result.
-    is_inverted: bool,
-    /// The pattern starts with `#`. minimatch treats it as a comment that matches nothing.
-    is_comment: bool,
+    prefix: Prefix,
     /// Directory paths end with `/`. minimatch lets `a` match `a/`, so ESLint patterns also try the path without the slash.
     matches_without_slash: bool,
-    /// `*`, `!..`, `../*`, `../**`: it does not make ESLint lint a file that nothing else matches.
+    /// `*`, `!..`, `../*`, `../**`: it doesn't make ESLint lint a file that nothing else matches.
     is_universal: bool,
-    /// What it matches ends with `.` and one of these, [packed](packed_extension). Empty: it cannot be told.
+    /// Everything it matches ends with `.` and one of these, [packed](packed_extension). Empty if that can't be
+    /// determined.
     extensions: SmallVec<[u64; 8]>,
-    /// It is `**/*.` and `extensions`, so it says the same about all files of a directory that have the same extension.
-    is_by_extension: bool,
-    /// It ends with `/**`, so it says the same about all files of a directory.
-    is_about_directory: bool,
-    /// Of `**/*{.,_}{test,spec}.{js,ts}`, a pattern that only asks what the name of a file ends with, and gives a choice more
-    /// than once: the parts after `**/*`, the last one first, each with what it can be. Otherwise empty.
+    depends_on: DependsOn,
+    /// For a pattern like `**/*{.,_}{test,spec}.{js,ts}`, which only tests the end of the file name and has more than
+    /// one brace group: the parts after `**/*`, last one first, each with its alternatives. Otherwise empty.
     ending: Vec<SmallVec<[Box<[u8]>; 8]>>,
 }
 
-/// [`Pattern::ending`] of a pattern without a leading `!`.
+/// What a [`Pattern`] starts with.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Prefix {
+    None,
+    /// `#`. minimatch treats the pattern as a comment that matches nothing.
+    Comment,
+    /// An odd number of `!`, which inverts the result.
+    OddBangs,
+    EvenBangs,
+}
+
+/// What a [`Pattern`]'s answer for the files in one directory depends on.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DependsOn {
+    Name,
+    /// It's `**/*.` plus `extensions`, so files with the same extension get the same answer.
+    Extension,
+    /// It ends with `/**`, so all files get the same answer.
+    Directory,
+}
+
+/// [`Pattern::ending`] for a pattern without a leading `!`.
 fn ending_of(pattern: &[u8]) -> Vec<SmallVec<[Box<[u8]>; 8]>> {
     let is_plain = |it: &u8| it.is_ascii_alphanumeric() || matches!(it, b'.' | b'_' | b'-');
     let is_text = |it: &[u8]| !it.is_empty() && it.iter().all(is_plain);
@@ -138,7 +156,7 @@ fn ending_of(pattern: &[u8]) -> Vec<SmallVec<[Box<[u8]>; 8]>> {
             [b'{', texts @ .., b'}'] => bun_core::strings::split(texts, b",").collect(),
             text => smallvec::smallvec![text],
         };
-        // Braces around one text are no choice.
+        // Braces around a single text aren't alternatives.
         if !texts.iter().all(|it| is_text(it)) || (*first == b'{' && texts.len() < 2) {
             return Vec::new();
         }
@@ -153,13 +171,13 @@ fn ending_of(pattern: &[u8]) -> Vec<SmallVec<[Box<[u8]>; 8]>> {
     }
 }
 
-/// Whether `name` ends with one text of each of `parts`, the last one first.
+/// True if `name` ends with one text from each of `parts`, last part first.
 fn ends_with_all(name: &[u8], parts: &[SmallVec<[Box<[u8]>; 8]>]) -> bool {
     let Some((last, before)) = parts.split_first() else {
         return true;
     };
     last.iter().any(|text| {
-        // They are a few bytes, and most differ in the last one.
+        // They're a few bytes long, and most differ in the last byte.
         name.len() >= text.len()
             && name
                 .iter()
@@ -170,19 +188,20 @@ fn ends_with_all(name: &[u8], parts: &[SmallVec<[Box<[u8]>; 8]>]) -> bool {
     })
 }
 
-/// An extension of 8 bytes at most as a number.
+/// An extension of at most 8 bytes, packed into a number.
 fn packed_extension(extension: &[u8]) -> Option<u64> {
     let mut bytes = [0; 8];
     bytes.get_mut(..extension.len())?.copy_from_slice(extension);
     Some(u64::from_le_bytes(bytes))
 }
 
-/// [`Pattern::extensions`] of a pattern without a leading `!`: what follows its last `.`, a word or words in braces.
+/// [`Pattern::extensions`] for a pattern without a leading `!`: what follows its last `.`, which is a word or words in
+/// braces.
 fn extensions_of(pattern: &[u8]) -> SmallVec<[u64; 8]> {
     let is_word = |it: &[u8]| !it.is_empty() && it.iter().all(u8::is_ascii_alphanumeric);
     let dot = bun_core::strings::last_index_of_char(pattern, b'.');
     let words: SmallVec<[&[u8]; 8]> = match dot.and_then(|at| pattern.get(at + 1..)) {
-        // Braces around one word are no choice.
+        // Braces around a single word aren't alternatives.
         Some([b'{', words @ .., b'}']) if bun_core::strings::contains_char(words, b',') => {
             bun_core::strings::split(words, b",").collect()
         }
@@ -196,71 +215,78 @@ fn extensions_of(pattern: &[u8]) -> SmallVec<[u64; 8]> {
 }
 
 impl Pattern {
-    fn new(written: &[u8]) -> Pattern {
+    fn new(raw_pattern: &[u8]) -> Pattern {
         // `normalizePattern`
-        let normalized = match written {
+        let normalized = match raw_pattern {
             [b'.', b'/', rest @ ..] => rest.to_vec(),
             [b'!', b'.', b'/', rest @ ..] => [b"!", rest].concat(),
-            written => written.to_vec(),
+            raw_pattern => raw_pattern.to_vec(),
         };
         let bangs = normalized.iter().take_while(|it| **it == b'!').count();
-        let says_what_it_matches = bangs == 0 && !normalized.starts_with(b"#");
-        let extensions = match says_what_it_matches {
-            true => extensions_of(&normalized),
-            false => SmallVec::new(),
+        let prefix = match bangs {
+            0 if normalized.starts_with(b"#") => Prefix::Comment,
+            0 => Prefix::None,
+            _ if bangs % 2 == 1 => Prefix::OddBangs,
+            _ => Prefix::EvenBangs,
+        };
+        let extensions = match prefix {
+            Prefix::None => extensions_of(&normalized),
+            Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => SmallVec::new(),
         };
         Pattern {
             matcher: bun_glob::Pattern::with_dots(
                 &crate::glob::from_minimatch(&normalized[bangs..]),
                 bun_glob::Dots::SkipTraversal,
             ),
-            is_negated: bangs > 0,
-            is_inverted: bangs % 2 == 1,
-            is_comment: normalized.starts_with(b"#"),
+            prefix,
             matches_without_slash: true,
             is_universal: normalized == b"*"
                 || normalized.starts_with(b"!")
                 || normalized.ends_with(b"/*")
                 || normalized.ends_with(b"/**"),
-            is_by_extension: !extensions.is_empty()
+            depends_on: if !extensions.is_empty()
                 && normalized.starts_with(b"**/*.")
-                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4),
+                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4)
+            {
+                DependsOn::Extension
+            } else if prefix == Prefix::None && normalized.ends_with(b"/**") {
+                DependsOn::Directory
+            } else {
+                DependsOn::Name
+            },
             extensions,
-            is_about_directory: says_what_it_matches && normalized.ends_with(b"/**"),
-            ending: match says_what_it_matches {
-                true => ending_of(&normalized),
-                false => Vec::new(),
+            ending: match prefix {
+                Prefix::None => ending_of(&normalized),
+                Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => Vec::new(),
             },
         }
     }
 
     /// A `files` or `excludeFiles` pattern from an override in an `.oxlintrc.json`.
-    fn of_oxlint(written: &[u8]) -> Pattern {
-        Pattern::of_override(bun_glob::Pattern::of_oxc_glob_set(written))
+    fn of_oxlint(raw_pattern: &[u8]) -> Pattern {
+        Pattern::for_override(bun_glob::Pattern::of_oxlint(raw_pattern))
     }
 
     /// A `files` or `excludeFiles` pattern from `[[lint.overrides]]` in bunfig.toml.
-    fn of_bunfig(written: &[u8]) -> Pattern {
-        Pattern::of_override(bun_glob::Pattern::of_bunfig(written))
+    fn of_bunfig(raw_pattern: &[u8]) -> Pattern {
+        Pattern::for_override(bun_glob::Pattern::of_bunfig(raw_pattern))
     }
 
     /// A leading `!` inverts the pattern. Unlike in ESLint, it never un-ignores a file. An override never makes a file linted.
-    fn of_override(matcher: bun_glob::Pattern) -> Pattern {
+    fn for_override(matcher: bun_glob::Pattern) -> Pattern {
         Pattern {
             matcher,
-            is_negated: false,
-            is_inverted: false,
-            is_comment: false,
+            prefix: Prefix::None,
             matches_without_slash: false,
             is_universal: true,
             extensions: SmallVec::new(),
-            is_by_extension: false,
-            is_about_directory: false,
+            depends_on: DependsOn::Name,
             ending: Vec::new(),
         }
     }
 
-    /// What `matcher` says about a file, where [`Pattern::ending`] tells. `**` doesn't go through a `.` or a `..`.
+    /// `matcher`'s answer for a file, where [`Pattern::ending`] can tell. `**` doesn't match through a `.` or `..`
+    /// segment.
     #[inline]
     fn matches_by_ending(&self, path: &Candidate) -> Option<bool> {
         if self.ending.is_empty() {
@@ -279,7 +305,7 @@ impl Pattern {
         answer
     }
 
-    /// `flip_negate`: a `!` at the start of the pattern is left out of the answer. Only ESLint asks for that.
+    /// With `flip_negate`, a leading `!` doesn't invert the answer. Only ESLint uses that.
     fn matches(&self, path: &Candidate, flip_negate: bool) -> bool {
         let hit = match path.without_slash() {
             Some(directory) => {
@@ -290,7 +316,11 @@ impl Pattern {
                 .matches_by_ending(path)
                 .unwrap_or_else(|| self.matcher.matches_candidate(path)),
         };
-        !self.is_comment && hit != (self.is_inverted && !flip_negate)
+        match self.prefix {
+            Prefix::Comment => false,
+            Prefix::OddBangs if !flip_negate => !hit,
+            Prefix::None | Prefix::OddBangs | Prefix::EvenBangs => hit,
+        }
     }
 }
 
@@ -298,35 +328,32 @@ impl Pattern {
 struct ConfigObject {
     /// Absolute.
     base_path: Option<Vec<u8>>,
-    /// One of these must match: all patterns of it.
+    /// One of these lists has to match, with all of its patterns.
     files: Option<Vec<Vec<Pattern>>>,
     ignores: Option<Vec<Pattern>>,
-    /// `ignorePatterns` of oxlint or of ESLint 8, which it has in place of `ignores`.
-    ignore_lines: Option<IgnoreLines>,
-    /// It has `ignores` and nothing else: what it ignores is ignored altogether.
-    is_global_ignores: bool,
-    /// `ignorePatterns` of oxlint, which say nothing about what is outside of the base path.
-    ignores_inside_only: bool,
+    /// Set if what it ignores is ignored globally.
+    global_ignores: Option<GlobalIgnores>,
     language_options: Json,
     linter_options: Json,
-    /// If it is an object. The files for which no other object has any share it.
+    /// Set if `settings` is an object. Files for which no other object has settings share this `Arc`.
     settings: Option<Arc<Json>>,
     rules: Vec<RuleSetting>,
-    /// The prefixes of the plugins that are implemented here.
+    /// The prefixes of the built-in plugins.
     plugins: Vec<Box<[u8]>>,
-    /// The prefixes of the plugins that are not implemented here.
+    /// The prefixes of the plugins that aren't built in.
     foreign_plugins: Vec<Box<[u8]>>,
-    /// `$jsPlugins`: where each is in [`Config::js_locations`].
+    /// `$jsPlugins`: each one's index in [`Config::js_locations`].
     js_plugins: Vec<u32>,
-    /// All of them as `--print-config` has them: `prefix:name@version`, or the prefix of one that does not say what it is called.
+    /// All plugins as `--print-config` prints them: `prefix:name@version`, or only the prefix for a plugin without a
+    /// name.
     printed_plugins: Vec<Box<[u8]>>,
-    /// The object is invalid: the message of ESLint, which it gives when the object is merged.
+    /// The object is invalid. This is ESLint's message, which it reports when the object is merged.
     error: Option<Vec<u8>>,
     language: Option<Box<[u8]>>,
     processor: Option<Box<[u8]>>,
     /// `$processor`
     processor_location: Option<Arc<js_plugin::Processor>>,
-    /// `$source`: `{ config, index }`, the configuration file, and which object this is of what it exports. One with `settings`
+    /// `$source`: `{ config, index }`, the config file and this object's index in its export. An object with `settings`
     /// has it.
     source: Option<Json>,
     /// `$parser`
@@ -334,49 +361,59 @@ struct ConfigObject {
     /// `$changesLinter`: see [`ResolvedConfig::changes_linter`].
     changes_linter: bool,
     /// `$framework`: skip this object unless the project uses this framework. Empty means it always applies.
-    /// Only Bun's built-in config sets it. See [`Config::get_with_frameworks`].
+    /// `$packageType` does the same with [`Frameworks::TYPE_MODULE`].
+    /// Only Bun's built-in config sets them. See [`Config::get_with_frameworks`].
     required_framework: Frameworks,
-    /// Of an override of oxlint that has `plugins`: those, and those of the files, as sets. The settings at the start of its
-    /// `rules` that yield are what `categories` turn on.
-    plugins_of_override: Option<(u32, u32)>,
-    /// The plugins [none of whose rules is here](Plugin::has_no_rules), of which `categories` of oxlint turn rules on.
+    /// For an oxlint override that has `plugins`: those plugins and the files' plugins, as bit sets. The leading
+    /// settings in its `rules` with `yields` set are the ones that `categories` turns on.
+    override_plugin_sets: Option<(u32, u32)>,
+    /// The plugins [with no built-in rules](Plugin::has_no_rules) for which oxlint's `categories` turns rules on.
     without_rules: Vec<Plugin>,
 }
 
+struct GlobalIgnores {
+    /// oxlint's or ESLint 8's `ignorePatterns`, used in place of `ignores`. `None` if the object only has `ignores`.
+    lines: Option<IgnoreLines>,
+}
+
 impl ConfigObject {
-    /// Whether it is for a file depends on the directory alone.
-    fn is_about_directories(&self) -> bool {
+    /// True if only the file's directory determines whether it applies.
+    fn depends_only_on_directory(&self) -> bool {
         let mut patterns = self.files.iter().flatten().flatten();
-        self.files.is_some() && self.ignores.is_none() && patterns.all(|it| it.is_about_directory)
+        self.files.is_some()
+            && self.ignores.is_none()
+            && patterns.all(|it| it.depends_on == DependsOn::Directory)
     }
 
-    /// What it sees of the entries of `directory`, which is absolute, if it has a base path of its own. `before_name`: of
-    /// [`Config::relative`].
+    /// The [`BeforeName`] of the entries of `directory` (absolute) relative to its own base path, if it has one.
+    /// `before_name` is the one for [`Config::relative`].
     fn see(&self, config: &Config, directory: &[u8], before_name: &[u8]) -> BeforeName {
         let base_path = self.base_path.as_ref()?;
-        match self.is_global_ignores {
-            // As `is_ignored_globally_as` makes it.
-            true => paths::relative_to_base_before_name(
+        match self.global_ignores {
+            // Computed the same way as in `is_ignored_globally_as`.
+            Some(_) => paths::relative_to_base_before_name(
                 base_path,
                 &paths::resolve(&config.base_path, before_name),
             ),
-            false => paths::relative_to_base_before_name(base_path, directory),
+            None => paths::relative_to_base_before_name(base_path, directory),
         }
     }
 
-    /// What it keeps of `settings` as they are written.
-    fn settings_of(written: Json) -> Option<Arc<Json>> {
-        matches!(written, Json::Object(_)).then(|| Arc::new(written))
+    /// Keeps `settings` only if it's an object.
+    fn settings_of(raw_settings: Json) -> Option<Arc<Json>> {
+        matches!(raw_settings, Json::Object(_)).then(|| Arc::new(raw_settings))
     }
 }
 
-/// Whether `settings` merged into none are the same again: `__proto__` is left out, and of a key that is there twice a flat
-/// configuration has one.
-fn stay_as_they_are(settings: &Json, is_legacy: bool) -> bool {
+/// True if merging `settings` into nothing yields the same value. The merge drops `__proto__`, and a flat config keeps
+/// only one entry of a duplicated key.
+fn merge_is_identity(settings: &Json, flavor: ConfigFlavor) -> bool {
     let entries = settings.as_object().unwrap_or_default();
     let is_again = |at: usize, key: &[u8]| entries.iter().take(at).any(|it| it.0 == key);
     let mut entries = entries.iter().enumerate();
-    entries.all(|(at, it)| it.0 != b"__proto__" && (is_legacy || !is_again(at, &it.0)))
+    entries.all(|(at, it)| {
+        it.0 != b"__proto__" && (flavor == ConfigFlavor::EslintRc || !is_again(at, &it.0))
+    })
 }
 
 impl Default for ConfigObject {
@@ -385,9 +422,7 @@ impl Default for ConfigObject {
             base_path: None,
             files: None,
             ignores: None,
-            ignore_lines: None,
-            is_global_ignores: false,
-            ignores_inside_only: false,
+            global_ignores: None,
             language_options: Json::Null,
             linter_options: Json::Null,
             settings: None,
@@ -404,24 +439,24 @@ impl Default for ConfigObject {
             parser_location: None,
             changes_linter: false,
             required_framework: Frameworks::empty(),
-            plugins_of_override: None,
+            override_plugin_sets: None,
             without_rules: Vec::new(),
         }
     }
 }
 
-/// What is found for an argument of ESLint 8 in which a name starts with a dot (`.storybook`, `.*.js`) is not ignored for such a
-/// name: its `dotfiles`.
+/// ESLint 8's `dotfiles`: files found for a command-line argument with a dot-prefixed segment (`.storybook`, `.*.js`)
+/// aren't ignored for having such a name.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Dotfiles {
     AsConfigured,
     Linted,
 }
 
-/// What a configuration says about a file: ESLint's `getConfigWithStatus`.
+/// A config's verdict on a file: ESLint's `getConfigWithStatus`.
 #[derive(Clone)]
 pub enum FileConfig {
-    /// It is outside of the directory of the configuration.
+    /// It's outside the config's directory.
     External,
     Ignored,
     /// No object with `files` matches it.
@@ -429,39 +464,41 @@ pub enum FileConfig {
     Matched(Arc<ResolvedConfig>),
 }
 
-/// Which elements of the `files` of all objects can match a file, by what its path starts with. Most patterns of `overrides` name
-/// a directory first, and most files are in none of these.
+/// An index of which `files` elements, across all objects, can match a file, keyed by the start of its path. Most
+/// `overrides` patterns start with a directory name, and most files aren't in any of those directories.
 #[derive(Default)]
 struct Heads {
-    /// The elements of which a pattern starts with these names, without magic, each with its object.
+    /// The elements that have a pattern starting with these literal path segments, each with its object.
     by_head: FxHashMap<Box<[u8]>, SmallVec<[(u32, u32); 2]>>,
-    /// For each element: all that it can match starts with one of the keys that have it.
+    /// For each element: true if everything it can match starts with one of the keys that list it.
     is_listed: Vec<bool>,
     /// For each object, the number of its first element, and whether all of its elements are listed.
     objects: Vec<(u32, bool)>,
-    /// For each extension that a pattern ends with, [packed](packed_extension): what can match a file that has it.
-    by_extension: Vec<(u64, OfExtension)>,
+    /// For each extension that a pattern ends with, [packed](packed_extension): what can match a file with that
+    /// extension.
+    by_extension: Vec<(u64, ExtensionMatches)>,
     /// The same for a file with any other extension, or without one.
-    without_extension: OfExtension,
-    /// A bit for each object that is [about directories](ConfigObject::is_about_directories).
-    about_directories: Bits,
-    /// The patterns in `files` that look at more of the name of a file than its extension. `None`: the objects that are for a
-    /// file don't follow from what these say about it, its extension and its directory, or there are more than 64.
-    by_name: Option<Vec<Place>>,
+    without_extension: ExtensionMatches,
+    /// A bit for each object that is [about directories](ConfigObject::depends_only_on_directory).
+    directory_only_objects: Bits,
+    /// The patterns in `files` that look at more of a file's name than its extension. `None` if a file's objects can't
+    /// be derived from these patterns' results, its extension and its directory, or if there are more than 64.
+    by_name: Option<Vec<PatternLocation>>,
 }
 
-/// Where a pattern is: in which element of `files` of which object.
+/// A pattern's location: the object, the element of its `files`, and the pattern in that element.
 #[derive(Copy, Clone)]
-struct Place {
+struct PatternLocation {
     object: u32,
     element: u32,
     pattern: u32,
 }
 
-/// What [`Heads::by_name`] say about a file, a bit for each, with its [extension](extension_of).
-type SaidOfName = (Option<u64>, u64);
+/// The results of the [`Heads::by_name`] patterns for a file, one bit each, with the file's [extension](extension_of).
+type NameMatchKey = (Option<u64>, u64);
 
-/// The extension of the file at `path`, [packed](packed_extension). A `/` in it is in no extension that a pattern has.
+/// The extension of the file at `path`, [packed](packed_extension). One that contains a `/` is harmless, because no
+/// pattern's extension does.
 fn extension_of(path: &[u8]) -> Option<u64> {
     let dot = bun_core::strings::last_index_of_char(path, b'.')?;
     packed_extension(path.get(dot + 1..)?)
@@ -469,34 +506,34 @@ fn extension_of(path: &[u8]) -> Option<u64> {
 
 type Bits = SmallVec<[u64; 4]>;
 
-/// Where objects are in [`Config::objects`].
+/// Indices into [`Config::objects`].
 type Indices = SmallVec<[u32; 16]>;
 
 fn has_bit(bits: &Bits, index: usize) -> bool {
     bits[index / 64] & (1 << (index % 64)) != 0
 }
 
-/// What is listed for a path: a bit for each element, and one for each object.
+/// The entries listed for a path: a bit for each element, and one for each object.
 #[derive(Default)]
 struct Listed {
     elements: Bits,
     objects: Bits,
 }
 
-/// What is known of the files with an extension.
+/// Facts about the files with a given extension.
 #[derive(Default)]
-struct OfExtension {
+struct ExtensionMatches {
     can_match: Listed,
     /// One of these elements makes ESLint lint what it matches.
     can_be_linted: bool,
 }
 
-/// What a path starts with that all of `patterns` match. One of them that says so is enough.
+/// The possible starts of a path that all of `patterns` match. One pattern that determines them is enough.
 fn heads_of(patterns: &[Pattern]) -> Option<Vec<&[u8]>> {
-    let says = |it: &&Pattern| !it.is_inverted && !it.is_comment;
+    let is_plain_pattern = |it: &&Pattern| matches!(it.prefix, Prefix::None | Prefix::EvenBangs);
     patterns
         .iter()
-        .filter(says)
+        .filter(is_plain_pattern)
         .find_map(|it| it.matcher.heads())
 }
 
@@ -507,9 +544,9 @@ impl Heads {
             let first = heads.is_listed.len();
             for patterns in object.files.iter().flatten() {
                 let element = heads.is_listed.len() as u32;
-                let of_element = heads_of(patterns).filter(|_| object.base_path.is_none());
-                heads.is_listed.push(of_element.is_some());
-                for head in of_element.into_iter().flatten() {
+                let element_heads = heads_of(patterns).filter(|_| object.base_path.is_none());
+                heads.is_listed.push(element_heads.is_some());
+                for head in element_heads.into_iter().flatten() {
                     let listed = heads.by_head.entry(head.into()).or_default();
                     if listed.last() != Some(&(element, index as u32)) {
                         listed.push((element, index as u32));
@@ -521,7 +558,7 @@ impl Heads {
             heads.objects.push((first as u32, are_all_listed));
         }
         let elements = || objects.iter().flat_map(|it| it.files.iter().flatten());
-        // All of the patterns of an element have to match, so one that says so is enough.
+        // All of an element's patterns have to match, so one pattern with known extensions is enough.
         let extensions_of = |element: &'o Vec<Pattern>| {
             let mut known = element.iter().map(|it| &it.extensions[..]);
             known.find(|it| !it.is_empty()).unwrap_or_default()
@@ -544,34 +581,34 @@ impl Heads {
                 }
             }
             let makes_linted = |it: &'o Vec<Pattern>| !it.iter().all(|it| it.is_universal);
-            OfExtension {
+            ExtensionMatches {
                 can_match: found,
                 can_be_linted: elements().any(|it| can_match(it) && makes_linted(it)),
             }
         };
         let mut extensions: Vec<u64> = elements().flat_map(extensions_of).copied().collect();
-        extensions.sort_unstable();
+        extensions.sort_numbers();
         extensions.dedup();
         let by_extension = extensions.iter().map(|&it| (it, for_extension(Some(it))));
         heads.by_extension = by_extension.collect();
         heads.without_extension = for_extension(None);
-        heads.about_directories = smallvec::smallvec![0; objects.len().div_ceil(64)];
-        for (at, _) in (objects.iter().enumerate()).filter(|it| it.1.is_about_directories()) {
-            heads.about_directories[at / 64] |= 1 << (at % 64);
+        heads.directory_only_objects = smallvec::smallvec![0; objects.len().div_ceil(64)];
+        for (at, _) in (objects.iter().enumerate()).filter(|it| it.1.depends_only_on_directory()) {
+            heads.directory_only_objects[at / 64] |= 1 << (at % 64);
         }
         let (mut by_name, mut follows) = (Vec::new(), true);
         for (at, object) in objects.iter().enumerate() {
-            follows &= object.ignores.is_none() || object.is_global_ignores;
+            follows &= object.ignores.is_none() || object.global_ignores.is_some();
             for (element, patterns) in object.files.iter().flatten().enumerate() {
-                let looks_at_name = |it: &&Pattern| !it.is_by_extension && !it.is_about_directory;
+                let looks_at_name = |it: &&Pattern| it.depends_on == DependsOn::Name;
                 for (pattern, _) in patterns
                     .iter()
                     .enumerate()
                     .filter(|it| looks_at_name(&it.1))
                 {
-                    // It would have to be asked about another path.
+                    // It would have to be matched against a different path.
                     follows &= object.base_path.is_none();
-                    by_name.push(Place {
+                    by_name.push(PatternLocation {
                         object: at as u32,
                         element: element as u32,
                         pattern: pattern as u32,
@@ -583,22 +620,26 @@ impl Heads {
         heads
     }
 
-    /// Two files of a directory for which this is the same have the same objects.
-    fn said_of_name(&self, objects: &[ConfigObject], path: &Candidate) -> Option<SaidOfName> {
+    /// Two files in a directory with the same result have the same objects.
+    fn name_match_key(&self, objects: &[ConfigObject], path: &Candidate) -> Option<NameMatchKey> {
         let extension = extension_of(path.path());
-        let mut said = 0;
-        for (bit, place) in self.by_name.as_ref()?.iter().enumerate() {
-            let files = objects.get(place.object as usize)?.files.as_ref()?;
-            let pattern = (files.get(place.element as usize)?).get(place.pattern as usize)?;
+        let mut match_bits = 0;
+        for (bit, pattern_location) in self.by_name.as_ref()?.iter().enumerate() {
+            let files = objects
+                .get(pattern_location.object as usize)?
+                .files
+                .as_ref()?;
+            let pattern = (files.get(pattern_location.element as usize)?)
+                .get(pattern_location.pattern as usize)?;
             let can_match = pattern.extensions.is_empty()
                 || extension.is_some_and(|it| pattern.extensions.contains(&it));
-            said |= u64::from(can_match && pattern.matches(path, false)) << bit;
+            match_bits |= u64::from(can_match && pattern.matches(path, false)) << bit;
         }
-        Some((extension, said))
+        Some((extension, match_bits))
     }
 
-    /// What can match `path`, going by its extension.
-    fn of_extension(&self, path: &[u8]) -> &OfExtension {
+    /// Returns what can match `path`, judging by its extension.
+    fn extension_matches(&self, path: &[u8]) -> &ExtensionMatches {
         let extension = extension_of(path);
         let mut known = self.by_extension.iter();
         known
@@ -606,7 +647,7 @@ impl Heads {
             .map_or(&self.without_extension, |it| &it.1)
     }
 
-    /// What is listed for what `path` starts with. `None`: it cannot be told.
+    /// Returns what's listed for the prefixes of `path`, or `None` if that can't be determined.
     fn of(&self, path: &[u8]) -> Option<Listed> {
         if self.by_head.is_empty() || bun_core::strings::contains(path, b"//") {
             return None;
@@ -630,7 +671,7 @@ impl Heads {
         Some(found)
     }
 
-    /// Whether `files` of `object` can match the path that `found` is for.
+    /// True if the `files` of `object` can match the path that `found` is for.
     fn allows_object(&self, found: &Listed, object: usize) -> bool {
         !self.objects[object].1 || has_bit(&found.objects, object)
     }
@@ -641,64 +682,57 @@ impl Heads {
         !self.is_listed[element] || has_bit(&found.elements, element)
     }
 
-    /// The number of the `nth` element of `files` of `object`.
+    /// The number of the `nth` element in `object`'s `files`.
     fn element(&self, object: usize, nth: usize) -> usize {
         self.objects[object].0 as usize + nth
     }
 }
 
-/// The configuration of a run. All threads share it.
+/// A run's config, shared by all threads.
 pub struct Config {
     base_path: Vec<u8>,
     objects: Vec<ConfigObject>,
-    /// A rule setting that is only a severity keeps the options of the one it overrides.
-    keeps_options: bool,
-    /// Any plugin that is not implemented here counts as configured.
-    accepts_all_plugins: bool,
-    /// It is made of the files of ESLint 8.
-    is_legacy: bool,
+    flavor: ConfigFlavor,
     /// [`LanguageOptions::eslint_major`]
     eslint_major: u8,
     /// [`LanguageOptions::without_modules`]
     without_modules: bool,
     /// [`LanguageOptions::infers_globals`]
     infers_globals: InferGlobals,
-    /// `--no-ignore` of ESLint 8: a file that is named is linted, whatever ignores it. What is found in a directory is not.
-    lints_all_that_is_named: bool,
-    /// Which object has the patterns with which ESLint 8 ignores what starts with a dot.
+    /// ESLint 8's `--no-ignore`: a file passed by name is linted no matter what ignores it. Files found in a directory
+    /// aren't.
+    lints_all_named_files: bool,
+    /// The index of the object with the patterns that make ESLint 8 ignore dotfiles.
     dot_patterns: Option<usize>,
-    /// A rule of ESLint that typescript-eslint extends stands for the extension, as in oxlint.
-    prefers_typescript_rules: bool,
-    /// [`ResolvedConfig::has_every_rule`]
-    has_every_rule: bool,
-    /// `options` of an `.oxlintrc.json` and of what it extends.
-    options_of_oxlint: Vec<(Vec<u8>, Json)>,
-    /// [`Config::printed_for_oxlint`]
-    printed_for_oxlint: Vec<(Vec<u8>, Json)>,
+    /// The `options` of an `.oxlintrc.json` and of the files it extends.
+    oxlintrc_options: Vec<(Vec<u8>, Json)>,
+    /// [`Config::oxlint_print_config`]
+    oxlint_print_config: Vec<(Vec<u8>, Json)>,
     notes: Vec<Vec<u8>>,
     advice: Vec<Vec<u8>>,
     unknown_rules: Vec<Box<[u8]>>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
-    /// For each, where it is in `js_locations`.
-    js_plugin_places: Vec<u32>,
-    /// `$jsPlugins`: where the plugin with a prefix is.
+    /// Each one's index in `js_locations`.
+    js_plugin_location_indices: Vec<u32>,
+    /// `$jsPlugins`: each prefix with its plugin's location.
     js_locations: Vec<(Box<[u8]>, Json)>,
-    /// Objects, for different files, have different plugins under one name.
+    /// Objects for different files register different plugins under the same name.
     has_twins: bool,
     heads: Heads,
     cache: Cache,
 }
 
-/// What a path that a base path sees has before its last name. `None`: the base path is further down, and it is not the same for
-/// all entries of the directory.
+/// The part before the last segment of a path relative to a base path. `None` if the base path is deeper than the
+/// directory, so this part isn't the same for all of the directory's entries.
 type BeforeName = Option<Vec<u8>>;
 
-/// What a [`Config`] sees of the entries of one directory, as far as it is the same for all of them.
+/// The directory part of the relative paths that a [`Config`] matches against. It's shared by all entries of one
+/// directory.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Seen {
-    /// Of [`Config::relative`].
+    /// For [`Config::relative`].
     before_name: BeforeName,
-    /// For each object with a base path of its own, by its index. Empty without `before_name`.
+    /// For each object with its own base path, sorted by index. Empty without `before_name`.
     by_objects: Vec<(u32, BeforeName)>,
 }
 
@@ -706,49 +740,64 @@ pub struct Seen {
 pub struct Within<'c> {
     config: &'c Config,
     seen: &'c Seen,
-    /// `seen.before_name`
-    before_name: Option<Candidate<'c>>,
-    /// Where the name starts in the path of an entry.
+    /// For `None`, see [`BeforeName`].
+    shared: Option<Shared<'c>>,
+    /// The offset of the name in an entry's path.
     name_at: usize,
-    /// [`Config::relative`] of the entry that was asked about last.
-    relative: Vec<u8>,
-    /// The objects that were merged last, and what they make.
+    /// The last merged objects, and the result.
     merged: Option<(Indices, Arc<ResolvedConfig>)>,
-    said: Said,
-    known: Known,
     /// [`Config::missing_frameworks`] for this directory. Set by [`Within::with_frameworks`].
     missing_frameworks: Frameworks,
 }
 
-/// For objects that are [about directories](ConfigObject::is_about_directories), by their index: whether it is for the files of
-/// the directory, and whether that makes ESLint lint them.
-type Said = std::cell::RefCell<SmallVec<[(u32, bool, bool); 2]>>;
+/// What the entries of a [`Within`]'s directory share.
+struct Shared<'c> {
+    /// `seen.before_name`
+    before_name: Candidate<'c>,
+    /// [`Config::relative`] of the last entry that was looked up.
+    relative: Vec<u8>,
+    directory_verdicts: DirectoryVerdicts,
+    known: Known,
+}
 
-/// [`Config::matching`] for the files of the directory, by [`Heads::said_of_name`].
-type Known = std::cell::RefCell<Vec<(SaidOfName, Option<Indices>)>>;
+/// What an object means for a file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Effect {
+    None,
+    Applies,
+    /// It applies, and that makes ESLint lint the file.
+    MakesLinted,
+}
 
-/// An entry of the directory of a [`Within`].
+/// For objects that are [about directories](ConfigObject::depends_only_on_directory), by index: what the object means
+/// for the directory's files.
+type DirectoryVerdicts = std::cell::RefCell<SmallVec<[(u32, Effect); 2]>>;
+
+/// Cached [`Config::matching`] results for the directory's files, keyed by [`Heads::name_match_key`].
+type Known = std::cell::RefCell<Vec<(NameMatchKey, Option<Indices>)>>;
+
+/// An entry of a [`Within`]'s directory.
 struct Entry<'w> {
     name: &'w [u8],
-    seen_by_objects: &'w [(u32, BeforeName)],
-    said: &'w Said,
+    prefixes_by_object: &'w [(u32, BeforeName)],
+    directory_verdicts: &'w DirectoryVerdicts,
     known: &'w Known,
 }
 
 impl Entry<'_> {
-    /// What the object at `index`, which has a base path of its own, sees of it, if that is known.
-    fn seen_by(&self, index: usize) -> Option<Vec<u8>> {
-        let objects = self.seen_by_objects;
+    /// The entry's path relative to the base path of the object at `index`, if that's known.
+    fn path_relative_to_object(&self, index: usize) -> Option<Vec<u8>> {
+        let objects = self.prefixes_by_object;
         let at = objects
             .binary_search_by_key(&index, |it| it.0 as usize)
             .ok()?;
         Some([objects.get(at)?.1.as_deref()?, self.name].concat())
     }
 
-    fn said_by(&self, index: usize) -> Option<(bool, bool)> {
-        let said = self.said.borrow();
-        let found = said.iter().find(|it| it.0 as usize == index)?;
-        Some((found.1, found.2))
+    fn directory_verdict(&self, index: usize) -> Option<Effect> {
+        let verdicts = self.directory_verdicts.borrow();
+        let found = verdicts.iter().find(|it| it.0 as usize == index)?;
+        Some(found.1)
     }
 }
 
@@ -760,33 +809,29 @@ impl Within<'_> {
         self
     }
 
-    /// The entry at `path`, and what the patterns see of it, which has a slash behind it for a directory. `None`: see
-    /// [`BeforeName`].
-    fn see<'w>(
-        &'w mut self,
-        path: &'w [u8],
-        is_directory: bool,
-    ) -> Option<(Candidate<'w>, Entry<'w>)> {
-        let (name, before_name) = (path.get(self.name_at..)?, self.before_name.as_ref()?);
-        self.relative.truncate(before_name.path().len());
-        self.relative.extend_from_slice(name);
-        debug_assert_eq!(self.relative, self.config.relative(path));
-        if is_directory {
-            self.relative.push(b'/');
+    /// Returns the entry at `path` and the relative path that patterns match against, which ends with a slash for a
+    /// directory. For `None`, see [`BeforeName`].
+    fn see<'w>(&'w mut self, path: &'w [u8], kind: PathKind) -> Option<(Candidate<'w>, Entry<'w>)> {
+        let (name, shared) = (path.get(self.name_at..)?, self.shared.as_mut()?);
+        shared.relative.truncate(shared.before_name.path().len());
+        shared.relative.extend_from_slice(name);
+        debug_assert_eq!(shared.relative, self.config.relative(path));
+        if kind == PathKind::Directory {
+            shared.relative.push(b'/');
         }
         Some((
-            before_name.entry(&self.relative),
+            shared.before_name.entry(&shared.relative),
             Entry {
                 name,
-                seen_by_objects: &self.seen.by_objects,
-                said: &self.said,
-                known: &self.known,
+                prefixes_by_object: &self.seen.by_objects,
+                directory_verdicts: &shared.directory_verdicts,
+                known: &shared.known,
             },
         ))
     }
 
-    /// [`Config::see`] for the directory at `path`, an entry.
-    pub fn see_below(&self, path: &[u8]) -> Seen {
+    /// [`Config::see`] for the directory at `path`, which is an entry of this one.
+    pub fn see_child(&self, path: &[u8]) -> Seen {
         let config = self.config;
         let (Some(name), Some(before_name)) = (path.get(self.name_at..), &self.seen.before_name)
         else {
@@ -809,18 +854,19 @@ impl Within<'_> {
         seen
     }
 
-    /// [`Config::is_directory_ignored`] for the directory at `path`, an entry, if the directory that it is in is not ignored.
+    /// [`Config::is_directory_ignored`] for the directory at `path`, which is an entry. Assumes the containing
+    /// directory isn't ignored.
     pub fn is_directory_ignored(&mut self, path: &[u8], dotfiles: Dotfiles) -> bool {
         let config = self.config;
-        match self.see(path, true) {
+        match self.see(path, PathKind::Directory) {
             Some((parts, _)) if paths::is_external(parts.path()) => true,
             Some((parts, entry)) => config.is_ignored_globally_as(&parts, Some(&entry), dotfiles),
             None => config.is_directory_ignored_in(path, dotfiles),
         }
     }
 
-    /// [`Config::get`] for the file at `path`, an entry, if the directory that it is in is not ignored.
-    /// `is_selected`: a pattern among the arguments matches it. ESLint 8 lints that, whatever it is called.
+    /// [`Config::get`] for the file at `path`, which is an entry. Assumes the containing directory isn't ignored.
+    /// `is_selected` means a pattern among the arguments matches it. ESLint 8 lints such a file whatever its name.
     pub fn get(
         &mut self,
         registry: &Registry,
@@ -829,10 +875,10 @@ impl Within<'_> {
         is_selected: bool,
     ) -> FileConfig {
         let config = self.config;
-        let must_match = !(is_selected && config.is_legacy);
+        let must_match = !(is_selected && config.flavor == ConfigFlavor::EslintRc);
         let missing = self.missing_frameworks;
         let matching = {
-            let Some((parts, entry)) = self.see(path, false) else {
+            let Some((parts, entry)) = self.see(path, PathKind::File) else {
                 return match config.is_file_ignored_in(path, dotfiles) {
                     _ if config.is_outside(path) => FileConfig::External,
                     true => FileConfig::Ignored,
@@ -846,22 +892,25 @@ impl Within<'_> {
                 return FileConfig::Ignored;
             }
             let matching = || config.matching(path, &parts, Some(&entry), must_match);
-            let said = match must_match {
-                true => config.heads.said_of_name(&config.objects, &parts),
+            let name_key = match must_match {
+                true => config.heads.name_match_key(&config.objects, &parts),
                 false => None,
             };
-            let find = |said: SaidOfName| {
+            let find = |name_key: NameMatchKey| {
                 let known = entry.known.borrow();
-                known.iter().find(|it| it.0 == said).map(|it| it.1.clone())
+                known
+                    .iter()
+                    .find(|it| it.0 == name_key)
+                    .map(|it| it.1.clone())
             };
-            match (said, said.and_then(find)) {
+            match (name_key, name_key.and_then(find)) {
                 (_, Some(known)) => {
                     debug_assert_eq!(known, matching());
                     known
                 }
-                (Some(said), None) => {
+                (Some(name_key), None) => {
                     let made = matching();
-                    entry.known.borrow_mut().push((said, made.clone()));
+                    entry.known.borrow_mut().push((name_key, made.clone()));
                     made
                 }
                 (None, None) => matching(),
@@ -871,7 +920,7 @@ impl Within<'_> {
             return FileConfig::Unconfigured;
         };
         config.remove_unmet(&mut matching, missing);
-        // Most files of a directory have the same.
+        // Most files in a directory have the same objects.
         let merged = match self.merged.take().filter(|it| it.0 == matching) {
             Some(merged) => merged,
             None => {
@@ -886,9 +935,11 @@ impl Within<'_> {
 /// `shouldIgnorePath` for the `ignores` of one object.
 fn is_ignored_by(ignores: &[Pattern], path: &Candidate, mut is_ignored: bool) -> bool {
     for pattern in ignores {
-        match (is_ignored, pattern.is_negated) {
-            (false, false) => is_ignored = pattern.matches(path, false),
-            (true, true) => is_ignored = !pattern.matches(path, true),
+        match (is_ignored, pattern.prefix) {
+            (false, Prefix::None | Prefix::Comment) => is_ignored = pattern.matches(path, false),
+            (true, Prefix::OddBangs | Prefix::EvenBangs) => {
+                is_ignored = !pattern.matches(path, true)
+            }
             _ => {}
         }
     }
@@ -907,22 +958,23 @@ fn path_matches<'o>(
         && !ignores.is_some_and(|ignores| is_ignored_by(ignores, path, false))
 }
 
-/// [`Config::in_javascript`]
-pub struct InJavaScript<'c> {
-    /// What the rules of the plugin in JavaScript start with.
+/// [`Config::shadowed_builtin_plugins`]
+pub struct ShadowedBuiltinPlugin<'c> {
+    /// The prefix of the JavaScript plugin's rules.
     pub prefix: &'c [u8],
-    /// The plugin here that is called the same.
+    /// The built-in plugin with the same name.
     pub plugin: Plugin,
     /// How many of its rules that are on somewhere are built in.
     pub built_in: usize,
-    /// How many are not.
+    /// How many aren't.
     pub others: usize,
 }
 
-/// What oxlint says about options that the schema of a JavaScript plugin's rule doesn't allow. `lines`: of [`schema::validate_js`].
-fn js_options_error_of_oxlint(rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
+/// oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
+/// [`schema::validate_js`].
+fn oxlint_js_options_error(rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
     let start: &[u8] = b"Failed to setup JS plugin options:\nError: ";
-    let takes_none = match &rule.schema {
+    let takes_none = match &rule.about().schema {
         js_plugin::Schema::None => true,
         js_plugin::Schema::Json(Json::Array(items)) => items.is_empty(),
         _ => false,
@@ -946,12 +998,12 @@ fn js_options_error_of_oxlint(rule: &js_plugin::Rule, options: &[Json], lines: &
 }
 
 impl Config {
-    /// What could not be taken over from the configuration, for the user to read.
+    /// Notes for the user about parts of the config that couldn't be applied.
     pub fn notes(&self) -> &[Vec<u8>] {
         &self.notes
     }
 
-    /// The files that the parsers and the plugins in JavaScript are from, as far as they are from files of their own.
+    /// The files that the parsers and JavaScript plugins come from, for those that have their own files.
     pub fn modules(&self) -> impl Iterator<Item = &[u8]> {
         let parsers = self
             .objects
@@ -963,7 +1015,7 @@ impl Config {
             .filter_map(|it| it.get(b"module")?.as_str())
     }
 
-    /// Sets [`LanguageOptions::eslint_major`] for all files. To be called before the configuration of a file is asked for.
+    /// Sets [`LanguageOptions::eslint_major`] for all files. Call it before requesting any file's config.
     pub fn follow_eslint(&mut self, major: u8) {
         self.eslint_major = major;
     }
@@ -973,33 +1025,33 @@ impl Config {
         self.infers_globals = how;
     }
 
-    /// What the user may want to know, and nothing is wrong: a line for each.
+    /// Things the user may want to know even though nothing is wrong, one line each.
     pub fn advice(&self) -> &[Vec<u8>] {
         &self.advice
     }
 
-    /// What oxlint's `--print-config` prints, if it is made of an `.oxlintrc.json`.
-    pub fn printed_for_oxlint(&self) -> Json {
-        Json::Object(self.printed_for_oxlint.clone())
+    /// Returns what oxlint's `--print-config` prints, if the config was built from an `.oxlintrc.json`.
+    pub fn oxlint_print_config(&self) -> Json {
+        Json::Object(self.oxlint_print_config.clone())
     }
 
-    /// `options[name]` of an `.oxlintrc.json`, or else of what it extends.
-    pub fn option_of_oxlint(&self, name: &[u8]) -> Option<&Json> {
-        let mut options = self.options_of_oxlint.iter();
+    /// `options[name]` of an `.oxlintrc.json`, or else of a file it extends.
+    pub fn oxlintrc_option(&self, name: &[u8]) -> Option<&Json> {
+        let mut options = self.oxlintrc_options.iter();
         Some(&options.find(|it| it.0 == name)?.1)
     }
 
-    /// The plugins in `jsPlugins` of a configuration of oxlint that have the name of a plugin here, and of which a rule is on that
-    /// is built in. What is written with that name runs in JavaScript, as with oxlint.
-    pub fn in_javascript(&self, registry: &Registry) -> Vec<InJavaScript<'_>> {
-        let mut found: Vec<InJavaScript> = Vec::new();
+    /// The plugins in an oxlint config's `jsPlugins` that share a name with a built-in plugin and have an enabled rule
+    /// that's built in. Rules written with that name run in JavaScript, as in oxlint.
+    pub fn shadowed_builtin_plugins(&self, registry: &Registry) -> Vec<ShadowedBuiltinPlugin<'_>> {
+        let mut found: Vec<ShadowedBuiltinPlugin> = Vec::new();
         let mut seen: Vec<&[u8]> = Vec::new();
         let settings = self.objects.iter().flat_map(|it| &it.rules);
         for setting in
-            settings.filter(|_| self.prefers_typescript_rules && !self.js_plugins.is_empty())
+            settings.filter(|_| self.flavor == ConfigFlavor::Oxlint && !self.js_plugins.is_empty())
         {
             let id = &setting.id[..];
-            let is_on = setting.severity != Severity::Off && setting.written_for.is_none();
+            let is_on = setting.severity != Severity::Off && setting.builtin_plugin.is_none();
             if !is_on
                 || seen.contains(&id)
                 || find_js_rule(&self.js_plugins, id).flatten().is_none()
@@ -1008,12 +1060,12 @@ impl Config {
             }
             seen.push(id);
             let prefix = super::registry::parse_rule_id(id).0;
-            let Some(plugin) = Plugin::of_oxlint_prefix(prefix) else {
+            let Some(plugin) = Plugin::from_oxlint_prefix(prefix) else {
                 continue;
             };
             let at = found.iter().position(|it| it.prefix == prefix);
             let at = at.unwrap_or_else(|| {
-                found.push(InJavaScript {
+                found.push(ShadowedBuiltinPlugin {
                     prefix,
                     plugin,
                     built_in: 0,
@@ -1030,19 +1082,18 @@ impl Config {
         found
     }
 
-    /// The rules that are configured, other than as `"off"`, and do not exist here. They are
-    /// skipped.
+    /// The rules that are configured as something other than `"off"` and that Bun doesn't have. They're skipped.
     pub fn unknown_rules(&self) -> &[Box<[u8]>] {
         &self.unknown_rules
     }
 
-    /// `shouldIgnorePath(this.ignores, ..)`. `relative` is relative to the base path, and ends with
-    /// a slash if it is a directory.
+    /// `shouldIgnorePath(this.ignores, ..)`. `relative` is relative to the base path, and ends with a slash if it's a
+    /// directory.
     fn is_ignored_globally(&self, relative: &[u8], dotfiles: Dotfiles) -> bool {
         self.is_ignored_globally_as(&Candidate::new(relative), None, dotfiles)
     }
 
-    /// The same for a path that has been split.
+    /// The same for a path that's already split.
     fn is_ignored_globally_as(
         &self,
         parts: &Candidate,
@@ -1055,13 +1106,18 @@ impl Config {
         let is_outside = relative.starts_with(b"/");
         let skipped = self.dot_patterns.filter(|_| dotfiles == Dotfiles::Linted);
         let objects = self.objects.iter().enumerate();
-        for (index, object) in objects.filter(|it| it.1.is_global_ignores) {
-            if is_outside && object.ignores_inside_only || skipped == Some(index) {
+        for (index, object) in objects {
+            let Some(GlobalIgnores { lines }) = &object.global_ignores else {
+                continue;
+            };
+            if is_outside && lines.as_ref().is_some_and(IgnoreLines::applies_inside_only)
+                || skipped == Some(index)
+            {
                 continue;
             }
             let ignores = object.ignores.as_deref().unwrap_or_default();
             let Some(base_path) = &object.base_path else {
-                is_ignored = match &object.ignore_lines {
+                is_ignored = match lines {
                     Some(lines) => lines.is_ignored(relative, is_ignored),
                     None => is_ignored_by(ignores, parts, is_ignored),
                 };
@@ -1069,7 +1125,7 @@ impl Config {
             };
             let computed =
                 || paths::relative_to_base(base_path, &paths::resolve(&self.base_path, relative));
-            let known = entry.and_then(|it| it.seen_by(index));
+            let known = entry.and_then(|it| it.path_relative_to_object(index));
             debug_assert!(known.as_ref().is_none_or(|it| *it == computed()));
             let mut own = known.unwrap_or_else(computed);
             if own.is_empty() || paths::is_external(&own) {
@@ -1078,7 +1134,7 @@ impl Config {
             if relative.ends_with(b"/") {
                 own.push(b'/');
             }
-            is_ignored = match &object.ignore_lines {
+            is_ignored = match lines {
                 Some(lines) => lines.is_ignored(&own, is_ignored),
                 None => is_ignored_by(ignores, &Candidate::new(&own), is_ignored),
             };
@@ -1086,17 +1142,17 @@ impl Config {
         is_ignored
     }
 
-    /// What the patterns see of `path`, which is absolute: it is relative to the base path. For oxlint nothing is outside of
-    /// a configuration: what is not in the base path is matched by its absolute path.
+    /// The path that patterns match against for `path`, which is absolute: it's relative to the base path. In oxlint
+    /// nothing is outside a config, so a path outside the base path is matched as an absolute path.
     fn relative(&self, path: &[u8]) -> Vec<u8> {
         let relative = paths::relative_to_base(&self.base_path, path);
-        match self.prefers_typescript_rules && paths::is_external(&relative) {
+        match self.flavor == ConfigFlavor::Oxlint && paths::is_external(&relative) {
             true => paths::rooted(path),
             false => relative,
         }
     }
 
-    /// Whether `path`, which is absolute, is outside of the base path. ESLint ignores what is.
+    /// True if `path`, which is absolute, is outside the base path. ESLint ignores such files.
     pub fn is_outside(&self, path: &[u8]) -> bool {
         paths::is_external(&self.relative(path))
     }
@@ -1105,7 +1161,7 @@ impl Config {
     pub fn see(&self, directory: &[u8]) -> Seen {
         let before_name = paths::relative_to_base_before_name(&self.base_path, directory);
         let before_name = before_name.map(|seen| {
-            if !(self.prefers_typescript_rules && paths::is_external(&seen)) {
+            if !(self.flavor == ConfigFlavor::Oxlint && paths::is_external(&seen)) {
                 return seen;
             }
             let mut rooted = paths::rooted(directory);
@@ -1125,24 +1181,26 @@ impl Config {
         }
     }
 
-    /// For the entries of `directory`, which is absolute. `seen`: what this configuration sees of them.
+    /// For the entries of `directory`, which is absolute. `seen` is [`Config::see`] for it.
     pub fn within<'c>(&'c self, directory: &[u8], seen: &'c Seen) -> Within<'c> {
         debug_assert_eq!(*seen, self.see(directory));
         Within {
             config: self,
             seen,
-            before_name: seen.before_name.as_deref().map(Candidate::new),
+            shared: seen.before_name.as_deref().map(|before_name| Shared {
+                before_name: Candidate::new(before_name),
+                relative: before_name.to_vec(),
+                directory_verdicts: DirectoryVerdicts::default(),
+                known: Known::default(),
+            }),
             name_at: directory.len() + usize::from(!directory.ends_with(b"/")),
-            relative: seen.before_name.clone().unwrap_or_default(),
             merged: None,
-            said: Said::default(),
-            known: Known::default(),
             missing_frameworks: Frameworks::empty(),
         }
     }
 
-    /// [`Config::is_directory_ignored`] for a directory inside the base path of which it is known that
-    /// no directory that it is in is ignored.
+    /// [`Config::is_directory_ignored`] for a directory inside the base path whose ancestors are known not to be
+    /// ignored.
     fn is_directory_ignored_in(&self, directory: &[u8], dotfiles: Dotfiles) -> bool {
         let mut relative = self.relative(directory);
         if relative.is_empty() {
@@ -1155,7 +1213,7 @@ impl Config {
         self.is_ignored_globally(&relative, dotfiles)
     }
 
-    /// Whether a file inside the base path is ignored, if the directory that it is in is not.
+    /// True if a file inside the base path is ignored. Assumes the containing directory isn't.
     fn is_file_ignored_in(&self, file: &[u8], dotfiles: Dotfiles) -> bool {
         self.is_ignored_globally(&self.relative(file), dotfiles)
     }
@@ -1169,7 +1227,7 @@ impl Config {
         if paths::is_external(&relative) {
             return true;
         }
-        // A directory is ignored if one that it is in is.
+        // A directory is ignored if one of its ancestors is.
         let mut end = usize::from(relative.starts_with(b"/"));
         while end < relative.len() {
             end += bun_core::strings::index_of_char_usize(&relative[end..], b'/')
@@ -1203,21 +1261,26 @@ impl Config {
             self.is_directory_ignored(paths::dirname(file), Dotfiles::AsConfigured)
                 || self.is_ignored_globally(&relative, Dotfiles::AsConfigured)
         };
-        if !self.lints_all_that_is_named && is_ignored() {
+        if !self.lints_all_named_files && is_ignored() {
             return FileConfig::Ignored;
         }
-        // ESLint 8 lints what it is told to, whatever it is called.
+        // ESLint 8 lints every file it's given, whatever its name.
         let missing = self.missing_frameworks(detected);
-        self.get_if(registry, file, !self.is_legacy, missing)
+        self.get_if(
+            registry,
+            file,
+            self.flavor != ConfigFlavor::EslintRc,
+            missing,
+        )
     }
 
-    /// The same for a file that is known not to be ignored, and to be inside the base path:
-    /// whoever walks the directories has asked [`Config::is_directory_ignored`] on the way.
+    /// The same for a file that's known to be inside the base path and not ignored: the code that walks the directories
+    /// has already called [`Config::is_directory_ignored`] on the way.
     pub fn get_unless_ignored(&self, registry: &Registry, file: &[u8]) -> FileConfig {
         self.get_if(registry, file, true, Frameworks::empty())
     }
 
-    /// `must_match`: a file that no `files` is for has no configuration. `missing`: [`Config::missing_frameworks`].
+    /// With `must_match`, a file that no `files` matches has no config. `missing` is [`Config::missing_frameworks`].
     fn get_if(
         &self,
         registry: &Registry,
@@ -1252,13 +1315,13 @@ impl Config {
         });
     }
 
-    /// What the objects at `indices` make.
+    /// The merged result of the objects at `indices`.
     fn resolved(&self, registry: &Registry, indices: &[u32]) -> Arc<ResolvedConfig> {
         self.cache
             .resolved(indices, || self.merge(registry, indices))
     }
 
-    /// The objects that are for `file`. `parts`: [`Config::relative`] of it. `None`: it has no configuration.
+    /// The objects that apply to `file`. `parts` is its [`Config::relative`]. `None` means it has no config.
     fn matching(
         &self,
         file: &[u8],
@@ -1269,28 +1332,29 @@ impl Config {
         let mut matching = Indices::new();
         let mut is_matched = false;
         let listed = self.heads.of(parts.path());
-        let of_extension = self.heads.of_extension(parts.path());
-        if must_match && !of_extension.can_be_linted {
+        let extension_matches = self.heads.extension_matches(parts.path());
+        if must_match && !extension_matches.can_be_linted {
             return None;
         }
-        let by_extension = &of_extension.can_match;
+        let by_extension = &extension_matches.can_match;
         for (index, object) in self.objects.iter().enumerate() {
             if !has_bit(&by_extension.objects, index)
                 || (listed.as_ref()).is_some_and(|found| !self.heads.allows_object(found, index))
             {
                 continue;
             }
-            // Said of another file of the directory.
-            let said = entry.filter(|_| has_bit(&self.heads.about_directories, index));
-            if let Some((applies, is_linted)) = said.and_then(|it| it.said_by(index)) {
-                if applies {
+            // Already computed for another file in the directory.
+            let directory_entry =
+                entry.filter(|_| has_bit(&self.heads.directory_only_objects, index));
+            if let Some(effect) = directory_entry.and_then(|it| it.directory_verdict(index)) {
+                if effect != Effect::None {
                     matching.push(index as u32);
                 }
-                is_matched |= is_linted;
+                is_matched |= effect == Effect::MakesLinted;
                 continue;
             }
             let own = object.base_path.as_ref().map(|base_path| {
-                let known = entry.and_then(|it| it.seen_by(index));
+                let known = entry.and_then(|it| it.path_relative_to_object(index));
                 debug_assert!(
                     (known.as_ref())
                         .is_none_or(|it| *it == paths::relative_to_base(base_path, file))
@@ -1301,11 +1365,13 @@ impl Config {
                 continue;
             }
             let ignores = object.ignores.as_deref();
-            // Whether the object applies, and whether that makes ESLint lint the file.
-            let status = |parts: &Candidate| -> (bool, bool) {
+            let status = |parts: &Candidate| -> Effect {
                 let Some(files) = &object.files else {
                     let is_ignored = || ignores.is_some_and(|it| is_ignored_by(it, parts, false));
-                    return (!object.is_global_ignores && !is_ignored(), false);
+                    return match object.global_ignores.is_none() && !is_ignored() {
+                        true => Effect::Applies,
+                        false => Effect::None,
+                    };
                 };
                 let can_match = (files.iter().enumerate())
                     .filter(|it| {
@@ -1315,67 +1381,69 @@ impl Config {
                     })
                     .map(|it| it.1);
                 let is_universal = |all: &&Vec<Pattern>| all.iter().all(|it| it.is_universal);
-                match path_matches(
+                if path_matches(
                     can_match.clone().filter(|it| !is_universal(it)),
                     ignores,
                     parts,
                 ) {
-                    true => (true, true),
-                    false => (
-                        path_matches(can_match.filter(is_universal), ignores, parts),
-                        false,
-                    ),
+                    Effect::MakesLinted
+                } else if path_matches(can_match.filter(is_universal), ignores, parts) {
+                    Effect::Applies
+                } else {
+                    Effect::None
                 }
             };
-            let (applies, is_linted) = match &own {
+            let effect = match &own {
                 Some(own) => status(&Candidate::new(own)),
                 None => status(parts),
             };
-            if let Some(entry) = said {
+            if let Some(entry) = directory_entry {
                 entry
-                    .said
+                    .directory_verdicts
                     .borrow_mut()
-                    .push((index as u32, applies, is_linted));
+                    .push((index as u32, effect));
             }
-            if applies {
+            if effect != Effect::None {
                 matching.push(index as u32);
             }
-            is_matched |= is_linted;
+            is_matched |= effect == Effect::MakesLinted;
         }
         (is_matched || !must_match).then_some(matching)
     }
 
-    /// [`ConfiguredRule::reported_as`]. `written_for`: the plugin that the configuration names the rule with.
+    /// [`ConfiguredRule::reported_as`]. `builtin_plugin` is the plugin that the config writes the rule with.
     fn reported_as(
         &self,
         registry: &Registry,
         entry: &'static RuleEntry,
-        written_for: Option<Plugin>,
+        builtin_plugin: Option<Plugin>,
     ) -> &'static Meta {
         let meta = entry.meta;
         let is_extension =
             meta.plugin == Plugin::TypeScript && meta.extends_base_rule == Some(meta.name);
-        if !self.prefers_typescript_rules || !is_extension {
+        if self.flavor != ConfigFlavor::Oxlint || !is_extension {
             return meta;
         }
         // A few are in both plugins.
         let is_in = |plugin: Plugin| oxlint_category(plugin, meta.name).is_some();
         if !is_in(Plugin::Eslint)
-            || is_in(Plugin::TypeScript) && written_for == Some(Plugin::TypeScript)
+            || is_in(Plugin::TypeScript) && builtin_plugin == Some(Plugin::TypeScript)
         {
             return meta;
         }
         (registry.get(Plugin::Eslint, meta.name.as_bytes())).map_or(meta, |it| it.meta)
     }
 
-    /// ESLint's `throwRuleNotFoundError` for a plugin that is there. `plugins`: the prefixes of those that the file has.
+    /// ESLint's `throwRuleNotFoundError` for a plugin that exists. `plugins` are the prefixes of the file's plugins.
     fn missing_js_rule(&self, registry: &Registry, id: &[u8], plugins: &[&[u8]]) -> Vec<u8> {
         let (prefix, name) = super::registry::parse_rule_id(id);
-        let has_it = |other: &&&[u8]| match **other {
+        let has_rule = |other: &&&[u8]| match **other {
             b"@" => registry.get(Plugin::Eslint, name).is_some() || formatting_rule(name).is_some(),
             other => match find_js_rule(&self.js_plugins, &[other, b"/", name].concat()) {
                 Some(found) => found.is_some(),
-                None => Plugin::of_prefix(other).is_some_and(|it| registry.get(it, name).is_some()),
+                None => {
+                    Plugin::from_prefix(other).is_some_and(|it| registry.get(it, name).is_some())
+                }
             },
         };
         let mut message = [
@@ -1388,22 +1456,56 @@ impl Config {
             b"\".",
         ]
         .concat();
-        if let Some(&other) = plugins.iter().find(has_it) {
+        if let Some(&other) = plugins.iter().find(has_rule) {
             message.extend_from_slice(&[b" Did you mean \"", other, b"/", name, b"\"?"].concat());
         }
         message
     }
 
-    /// What ESLint, or oxlint, says about options that the schema of a rule of a JavaScript plugin does not allow.
-    /// `lines`: of [`schema::validate_js`].
+    /// ESLint's or oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
+    /// [`schema::validate_js`].
     fn js_options_error(&self, rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
-        match self.prefers_typescript_rules {
-            true => js_options_error_of_oxlint(rule, options, lines),
-            false => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
+        match self.flavor.tool() {
+            Tool::Oxlint => oxlint_js_options_error(rule, options, lines),
+            Tool::Eslint => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
         }
     }
 
-    /// What `options` make of `rule`, which is of a JavaScript plugin. `config` keeps the first error.
+    /// Adds what applies to a rule however it's turned on. The config file, `--rule` and bunfig.toml end up in `rules`. A
+    /// comment in a file starts from what the config has for the rule, so a setting that's off takes it there.
+    fn add_implied_settings(&self, rules: &mut Vec<RuleSetting>) {
+        fn setting_of<'r>(
+            rules: &'r mut Vec<RuleSetting>,
+            id: &[u8],
+        ) -> Option<&'r mut RuleSetting> {
+            let at = rules.iter().position(|it| *it.id == *id).or_else(|| {
+                let off = RuleSetting::new(id, &Json::Number(0.0));
+                rules.extend(off.map(|it| RuleSetting {
+                    written: Some(Written::Nothing),
+                    ..it
+                }));
+                rules.len().checked_sub(1)
+            });
+            rules.get_mut(at?)
+        }
+        for id in Registry::RENAMED {
+            setting_of(rules, id.as_bytes());
+        }
+        // An `.eslintrc` has them already.
+        if self.eslint_major == 8 && self.flavor != ConfigFlavor::EslintRc {
+            let all = eslintrc::default_options_of_eslint_8();
+            for (id, defaults) in all.as_object().unwrap_or_default() {
+                if let Some(setting) = setting_of(rules, id) {
+                    let merged = eslintrc::migrate_options(all, id, &setting.options);
+                    let written = std::mem::replace(&mut setting.options, merged);
+                    setting.written.get_or_insert(Written::Options(written));
+                    setting.defaults = defaults.as_array().unwrap_or_default().to_vec();
+                }
+            }
+        }
+    }
+
+    /// Configures `rule`, a JavaScript plugin's rule, with `options`. `config` keeps the first error.
     fn js_rule(
         &self,
         config: &mut ResolvedConfig,
@@ -1411,12 +1513,14 @@ impl Config {
         severity: Severity,
         options: Arc<[Json]>,
     ) -> ConfiguredJsRule {
-        // ESLint 8 has validated them already, and takes any for a rule without a schema.
-        let validated = match self.is_legacy {
+        // ESLint 8 has already validated them, and accepts anything for a rule without a schema.
+        let validated = match self.flavor == ConfigFlavor::EslintRc {
             true => Ok(schema::with_js_defaults(rule, &options)),
             false => schema::validate_js(rule, &options),
         };
+        let is_checked = !(self.flavor == ConfigFlavor::Oxlint && options.is_empty());
         if severity != Severity::Off
+            && is_checked
             && config.error.is_none()
             && let Err(lines) = &validated
         {
@@ -1434,7 +1538,7 @@ impl Config {
         }
     }
 
-    /// Merges the objects at `indices`, and does what the constructor of ESLint's `Config` does.
+    /// Merges the objects at `indices`, then does what the constructor of ESLint's `Config` does.
     fn merge(&self, registry: &Registry, indices: &[u32]) -> ResolvedConfig {
         let mut language_options = Json::Null;
         let mut settings: Option<Arc<Json>> = None;
@@ -1444,24 +1548,22 @@ impl Config {
         };
         let mut rules: Vec<RuleSetting> = Vec::new();
         let mut config = ResolvedConfig {
-            skips_unknown_rules: self.accepts_all_plugins,
-            prefers_typescript_rules: self.prefers_typescript_rules,
-            has_every_rule: self.has_every_rule,
-            understands_oxlint_comments: self.prefers_typescript_rules,
+            flavor: self.flavor,
             ..ResolvedConfig::default()
         };
         let mut plugins: Vec<&[u8]> = Vec::new();
-        // Where the plugins of the file are in `js_locations`, if that is not plain from their names.
-        let mut places: Vec<u32> = Vec::new();
-        let prefix_at = |place: u32| self.js_locations.get(place as usize).map(|it| &it.0);
-        // In oxlint `categories` say something about the plugins that overrides add only if one of the overrides names other
-        // plugins than all that are on for the file.
-        let of_overrides = || {
+        // The indices of the file's plugins in `js_locations`, if their names don't determine that.
+        let mut plugin_indices: Vec<u32> = Vec::new();
+        let prefix_at =
+            |plugin_index: u32| self.js_locations.get(plugin_index as usize).map(|it| &it.0);
+        // In oxlint, `categories` only applies to the plugins that overrides add if one of the overrides lists a
+        // different set of plugins than all the plugins that are on for the file.
+        let override_sets = || {
             let objects = indices.iter();
-            objects.filter_map(|index| self.objects.get(*index as usize)?.plugins_of_override)
+            objects.filter_map(|index| self.objects.get(*index as usize)?.override_plugin_sets)
         };
-        let all_plugins = of_overrides().fold(0, |all, (own, of_files)| all | own | of_files);
-        let have_categories = of_overrides().any(|(own, _)| own != all_plugins);
+        let all_plugins = override_sets().fold(0, |all, (own, files_set)| all | own | files_set);
+        let have_categories = override_sets().any(|(own, _)| own != all_plugins);
         for object in indices
             .iter()
             .filter_map(|index| self.objects.get(*index as usize))
@@ -1470,44 +1572,47 @@ impl Config {
                 config.error.clone_from(&object.error);
                 return config;
             }
-            let of_object = object.plugins.iter().chain(&object.foreign_plugins);
-            plugins.extend(of_object.map(|it| &it[..]));
-            for &place in object.js_plugins.iter().filter(|_| self.has_twins) {
-                let is_twin = |it: &u32| *it != place && prefix_at(*it) == prefix_at(place);
-                if let Some(prefix) = prefix_at(place).filter(|_| places.iter().any(is_twin)) {
+            let object_plugins = object.plugins.iter().chain(&object.foreign_plugins);
+            plugins.extend(object_plugins.map(|it| &it[..]));
+            for &plugin_index in object.js_plugins.iter().filter(|_| self.has_twins) {
+                let is_twin =
+                    |it: &u32| *it != plugin_index && prefix_at(*it) == prefix_at(plugin_index);
+                if let Some(prefix) =
+                    prefix_at(plugin_index).filter(|_| plugin_indices.iter().any(is_twin))
+                {
                     let start = b"Key \"plugins\": Cannot redefine plugin \"";
                     config.error = Some([&start[..], &prefix[..], &b"\"."[..]].concat());
                     return config;
                 }
-                places.push(place);
+                plugin_indices.push(plugin_index);
             }
-            let merge_into = match self.is_legacy {
+            let merge_into = match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_into,
                 false => merge::deep_merge_into,
             };
             merge_into(&mut language_options, &object.language_options);
-            if let Some(of_object) = &object.settings {
-                if settings.is_none() && stay_as_they_are(of_object, self.is_legacy) {
-                    settings = Some(Arc::clone(of_object));
+            if let Some(object_settings) = &object.settings {
+                if settings.is_none() && merge_is_identity(object_settings, self.flavor) {
+                    settings = Some(Arc::clone(object_settings));
                 } else {
                     let merged = settings.get_or_insert_with(|| Arc::new(Json::Null));
-                    merge_into(Arc::make_mut(merged), of_object);
+                    merge_into(Arc::make_mut(merged), object_settings);
                 }
             }
             linter.merge_json(&object.linter_options);
-            match self.is_legacy {
+            match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_rules(&mut rules, &object.rules),
                 false => {
-                    let skipped = match object.plugins_of_override.is_some() && !have_categories {
+                    let skipped = match object.override_plugin_sets.is_some() && !have_categories {
                         true => object.rules.iter().take_while(|it| it.yields).count(),
                         false => {
-                            let of_categories = object.without_rules.iter();
-                            of_categories.for_each(|it| config.skip_rules_of(*it));
+                            let category_plugins = object.without_rules.iter();
+                            category_plugins.for_each(|it| config.skip_rules_of(*it));
                             0
                         }
                     };
                     let settings = object.rules.get(skipped..).unwrap_or_default();
-                    merge::merge_rules(&mut rules, settings, self.keeps_options);
+                    merge::merge_rules(&mut rules, settings, self.flavor.keeps_options());
                 }
             }
             for plugin in &object.foreign_plugins {
@@ -1528,7 +1633,9 @@ impl Config {
                 (config.processor_location).clone_from(&object.processor_location);
             }
         }
-        let eslint_8 = match (self.is_legacy).then(|| eslintrc::resolve(&mut language_options)) {
+        let resolved = (self.flavor == ConfigFlavor::EslintRc)
+            .then(|| eslintrc::resolve(&mut language_options, self.eslint_major));
+        let eslint_8 = match resolved {
             Some(Ok(eslint_8)) => Some(Arc::new(eslint_8)),
             Some(Err(message)) => {
                 config.error = Some(message);
@@ -1536,58 +1643,83 @@ impl Config {
             }
             None => None,
         };
-        // Another language validates its own.
-        if config.is_javascript() {
-            config.validate_language_options(&language_options);
+        // Other languages validate their own options.
+        match config.is_javascript() {
+            true => config.validate_language_options(&language_options),
+            false => config.other_language_options = Some(language_options.clone()),
         }
-        let whose = match (self.is_legacy, self.prefers_typescript_rules) {
-            (true, _) => Tables::Eslint8,
-            (false, true) => Tables::Oxlint,
-            (false, false) => Tables::Today,
+        let language = self.language_of(registry, &config, &plugins);
+        let line_breaks = language.map_or_else(Default::default, |it| it.0.line_breaks());
+        let dialect = match language {
+            Some((language, name)) => match language.configure(name, &language_options) {
+                Ok(configured) => Some(Dialect {
+                    language,
+                    configured,
+                }),
+                Err(Rejection::Invalid(message)) => {
+                    config.error = Some([&b"Key \"languageOptions\": "[..], &message].concat());
+                    None
+                }
+                Err(Rejection::NeedsPackage) => None,
+            },
+            None => None,
+        };
+        config.line_breaks = line_breaks;
+        let env_tables = match self.flavor {
+            ConfigFlavor::EslintRc => Tables::Eslint8,
+            ConfigFlavor::Oxlint => Tables::Oxlint,
+            ConfigFlavor::Eslint | ConfigFlavor::BuiltIn => Tables::Today,
         };
         let settings = settings.unwrap_or_else(|| Arc::new(Json::Null));
         // oxlint has no such setting.
         config.has_unknown_resolver =
-            !self.prefers_typescript_rules && flat::names_unknown_resolver(&settings);
-        let make = || GlobalsOfOptions::new(&language_options, whose);
+            self.flavor != ConfigFlavor::Oxlint && flat::settings_have_unknown_resolver(&settings);
+        let make = || GlobalsFromOptions::new(&language_options, env_tables);
         let globals = self.cache.globals(&language_options, make);
         config.language = LanguageOptions::from_json_with(&language_options, settings, globals);
         // oxlint has no `parser`.
-        config.language.refuses_what_parser_refuses = !self.prefers_typescript_rules;
-        config.language.is_oxlint = self.prefers_typescript_rules;
-        config.language.stands_alone = self.has_every_rule;
-        config.language.has_scopes_of_oxc = self.prefers_typescript_rules;
+        config.language.rejects_what_parser_rejects = self.flavor != ConfigFlavor::Oxlint;
+        config.language.flavor = self.flavor;
+        config.language.has_oxc_scopes = self.flavor == ConfigFlavor::Oxlint;
         config.language.eslint_8 = eslint_8;
         config.language.eslint_major = self.eslint_major;
         config.language.without_modules = self.without_modules;
         config.language.infers_globals = self.infers_globals;
+        let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn
+            && match config.language.resolve_source_type(&language_options) {
+                Ok(decides_by_syntax) => decides_by_syntax,
+                Err(message) => {
+                    config.error.get_or_insert(message);
+                    false
+                }
+            };
         let parser_location = (indices.iter().rev())
             .find_map(|index| self.objects.get(*index as usize)?.parser_location.as_ref());
-        // Without the plugins in whose place the file has another of the same name.
-        let is_of_file = |place: u32| {
-            places.contains(&place) || !places.iter().any(|it| prefix_at(*it) == prefix_at(place))
+        // Excludes the plugins that the file replaces with another plugin of the same name.
+        let belongs_to_file = |plugin_index: u32| {
+            plugin_indices.contains(&plugin_index)
+                || !plugin_indices
+                    .iter()
+                    .any(|it| prefix_at(*it) == prefix_at(plugin_index))
         };
         let js_plugins: Cow<[Arc<js_plugin::Plugin>]> = match self.has_twins {
             false => Cow::Borrowed(&self.js_plugins),
-            true => (self.js_plugins.iter().zip(&self.js_plugin_places))
-                .filter(|it| is_of_file(*it.1))
+            true => (self.js_plugins.iter().zip(&self.js_plugin_location_indices))
+                .filter(|it| belongs_to_file(*it.1))
                 .map(|it| Arc::clone(it.0))
                 .collect(),
         };
         let js_locations: Cow<[(Box<[u8]>, Json)]> = match self.has_twins {
             false => Cow::Borrowed(&self.js_locations),
             true => (self.js_locations.iter().zip(0..))
-                .filter(|it| is_of_file(it.1))
+                .filter(|it| belongs_to_file(it.1))
                 .map(|it| it.0.clone())
                 .collect(),
         };
         config.linter = linter;
-        config.parser_name = (language_options.get(b"parser"))
-            .and_then(Json::as_str)
-            .map(Box::from);
         config.changes_linter = (indices.iter())
             .any(|index| (self.objects.get(*index as usize)).is_some_and(|it| it.changes_linter));
-        if config.is_for_eslint() && !config.changes_linter {
+        if config.may_route_to_eslint() && !config.changes_linter {
             config.for_eslint = for_eslint::build(&for_eslint::Parts {
                 language: config.language_name.as_deref(),
                 language_options: &language_options,
@@ -1601,11 +1733,12 @@ impl Config {
             })
             .map(Arc::new);
         }
-        for setting in rules {
-            // ESLint's `throwRuleNotFoundError`, where it can be known that ESLint has no such rule.
+        self.add_implied_settings(&mut rules);
+        for mut setting in rules {
+            // ESLint's `throwRuleNotFoundError`, where it's certain that ESLint has no such rule.
             if setting.severity != Severity::Off
-                && !self.accepts_all_plugins
-                && !self.has_every_rule
+                && !self.flavor.accepts_all_plugins()
+                && self.flavor != ConfigFlavor::BuiltIn
                 && config.error.is_none()
             {
                 let problem = match &setting.plugin[..] {
@@ -1622,7 +1755,9 @@ impl Config {
                         .concat()
                     }),
                     plugin if plugins.contains(&plugin) => None,
-                    plugin if Plugin::of_prefix(plugin).is_some_and(Plugin::is_always_there) => {
+                    plugin
+                        if Plugin::from_prefix(plugin).is_some_and(Plugin::is_always_available) =>
+                    {
                         None
                     }
                     plugin => Some(
@@ -1635,7 +1770,7 @@ impl Config {
                     );
                 }
             }
-            // For ESLint 8 that is a message in every file.
+            // In ESLint 8 that's a message in every file.
             let eslint_8 = config.language.eslint_8.as_ref();
             if eslint_8.is_some_and(|it| it.lacks_rule(&setting.id, &js_plugins)) {
                 if setting.severity != Severity::Off {
@@ -1644,7 +1779,7 @@ impl Config {
                 continue;
             }
             let foreign = &config.foreign_plugins;
-            if !self.prefers_typescript_rules
+            if self.flavor != ConfigFlavor::Oxlint
                 && let Some(rule) =
                     find_formatting_rule(registry, &setting.id, foreign, &js_plugins)
             {
@@ -1659,28 +1794,65 @@ impl Config {
                 });
                 continue;
             }
-            // What `jsPlugins` names hides a plugin of the same name that is implemented here.
+            // A plugin in `jsPlugins` hides a built-in plugin with the same name.
             let js = find_js_rule(&js_plugins, &setting.id);
             let prefix = super::registry::parse_rule_id(&setting.id).0;
-            // Not what is written with a name that oxlint has for the plugin here, `node/..`, or comes from a category.
+            // Except for a rule written with oxlint's name for the built-in plugin (`node/..`), or one that comes from
+            // a category.
             let is_native_for_oxlint =
-                self.prefers_typescript_rules && setting.written_for.is_some();
+                self.flavor == ConfigFlavor::Oxlint && setting.builtin_plugin.is_some();
             let is_hidden = js.is_some()
-                && self.accepts_all_plugins
+                && self.flavor.accepts_all_plugins()
                 && !is_native_for_oxlint
                 && !config.prefers_native_rules_of(registry, prefix);
             let native = match is_hidden {
                 true => None,
                 false => config.find_rule(registry, &setting.id),
             };
-            // One more instance of a rule, under a name. A plugin of the configuration that has the prefix answers for it.
-            let is_free = native.is_none()
-                && js.is_none()
-                && !config.foreign_plugins.iter().any(|it| **it == *prefix);
+            // An extra instance of a rule, under a name. If one of the config's plugins has the prefix, the name
+            // belongs to that plugin instead.
+            let is_foreign = config.foreign_plugins.iter().any(|it| **it == *prefix);
+            let is_free = native.is_none() && js.is_none() && !is_foreign;
+            // The installed package still has the rule under its old name, which stays its name here.
+            let is_of_package = || {
+                let location = js_locations.iter().find(|it| *it.0 == *prefix);
+                let module = || location?.1.get(b"module")?.as_str().map(paths::package_of);
+                let plugin = js_plugins.iter().find(|it| *it.name == *prefix);
+                plugin
+                    .and_then(|it| it.package())
+                    .or_else(module)
+                    .as_deref()
+                    == Some(b"@typescript-eslint/eslint-plugin")
+            };
+            let renamed = match (native, js) {
+                (None, Some(Some(old))) if !is_foreign && is_of_package() => {
+                    registry.renamed(&setting.id).map(|new| (new, old))
+                }
+                _ => None,
+            };
             let base = match is_free {
                 true => registry.base_of(&setting.id),
-                false => None,
+                false => renamed.map(|it| it.0),
             };
+            if let Some((_, old)) = renamed {
+                // The options are the old rule's. ESLint 8 has already validated them.
+                if self.flavor != ConfigFlavor::EslintRc
+                    && setting.severity != Severity::Off
+                    && config.error.is_none()
+                    && let Err(lines) = schema::validate_js(old, &setting.options)
+                {
+                    config.error = Some(self.js_options_error(old, &setting.options, &lines));
+                }
+                // No schema allows a second option. It tells the rule which name it runs under.
+                let mark = Json::Object(vec![(b"hasOldName".to_vec(), Json::Bool(true))]);
+                setting.defaults = vec![Json::Object(Vec::new()), mark];
+                let marked = schema::deep_merge_arrays(&setting.defaults, &setting.options);
+                let written = std::mem::replace(&mut setting.options, marked);
+                setting.written.get_or_insert(Written::Options(written));
+            } else if native.is_none() && matches!(setting.written, Some(Written::Nothing)) {
+                // The old name isn't this config's to run under.
+                continue;
+            }
             let name: Option<Arc<[u8]>> = base.map(|_| Arc::from(&setting.id[..]));
             let entry = match (native.or(base), js) {
                 (Some(entry), _) => entry,
@@ -1704,11 +1876,17 @@ impl Config {
                 }
             };
             let (options, defaults): (Arc<[Json]>, _) = (setting.options.into(), setting.defaults);
-            // Many configurations have the same options for a rule. One that has an error, or the rule off, validates nothing.
-            let is_validated =
-                !options.is_empty() && config.error.is_none() && setting.severity != Severity::Off;
+            // Many configs have the same options for a rule. A config that has an error, or has the rule off, doesn't
+            // validate anything.
+            let is_validated = !options.is_empty()
+                && config.error.is_none()
+                && setting.severity != Severity::Off
+                && renamed.is_none();
             let index = is_validated.then(|| registry.index_of(entry)).flatten();
-            if !self.is_legacy && !index.is_some_and(|it| self.cache.is_valid(it, &options)) {
+            if self.flavor != ConfigFlavor::EslintRc
+                && renamed.is_none()
+                && !index.is_some_and(|it| self.cache.is_valid(it, &options))
+            {
                 config.validate(entry, name.as_deref(), setting.severity, &options);
                 if let Some(index) = index.filter(|_| config.error.is_none()) {
                     self.cache.set_valid(index, &options);
@@ -1725,49 +1903,53 @@ impl Config {
                 }
                 None => None,
             };
-            let reported_as = self.reported_as(registry, entry, setting.written_for);
+            let reported_as = self.reported_as(registry, entry, setting.builtin_plugin);
             config.has_named_rules |= name.is_some();
             config.may_hand_back |= or_else.is_some() && setting.severity != Severity::Off;
             config.rules.push(
                 ConfiguredRule::new(entry, setting.severity, options)
                     .with_defaults(defaults)
+                    .written(setting.written)
                     .report_as(reported_as)
                     .named(name)
                     .or(or_else),
             );
         }
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let makes_variables = |it: &ConfiguredRule| {
                 it.severity != Severity::Off && it.entry.meta.name == "no-unused-vars"
             };
             config.language.parser_tracks_names = !config.rules.iter().any(makes_variables);
-            let lacking = (config.rules.iter())
-                .filter(|it| it.severity != Severity::Off && oxlint_lacks(it.reported_as()));
-            config.language.rules_that_oxlint_lacks = lacking.map(|it| it.entry.meta).collect();
+            let lacking = (config.rules.iter()).filter(|it| {
+                it.severity != Severity::Off && is_missing_in_oxlint(it.reported_as())
+            });
+            config.language.rules_missing_in_oxlint = lacking.map(|it| it.entry.meta).collect();
         }
         // oxlint looks up the severity of a tsgolint report by the rule's bare name, and finds ESLint's rule first if it's on.
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let is_on = |it: &ConfiguredRule, plugin: Plugin| {
                 it.severity != Severity::Off && it.entry.meta.plugin == plugin
             };
             for at in 0..config.rules.len() {
                 let meta = config.rules[at].entry.meta;
                 if !is_on(&config.rules[at], Plugin::TypeScript)
-                    || !meta.requires_types
+                    || !meta.needs_types()
                     || meta.extends_base_rule != Some(meta.name)
                 {
                     continue;
                 }
-                let mut of_eslint = config.rules.iter().filter(|it| is_on(it, Plugin::Eslint));
-                if let Some(base) = of_eslint.find(|it| it.entry.meta.name == meta.name) {
+                let mut eslint_rules = config.rules.iter().filter(|it| is_on(it, Plugin::Eslint));
+                if let Some(base) = eslint_rules.find(|it| it.entry.meta.name == meta.name) {
                     config.rules[at].severity = base.severity;
                 }
             }
         }
         if !self.js_plugins.is_empty() {
-            // ESLint looks for a rule in the plugins that the objects for the file have.
+            // ESLint looks for a rule in the plugins of the objects that apply to the file.
             let has = |it: &&Arc<js_plugin::Plugin>| {
-                self.accepts_all_plugins || self.has_every_rule || plugins.contains(&&it.name[..])
+                self.flavor.accepts_all_plugins()
+                    || self.flavor == ConfigFlavor::BuiltIn
+                    || plugins.contains(&&it.name[..])
             };
             config.js_plugins = js_plugins.iter().filter(has).cloned().collect();
             let sources: Vec<&Json> = indices
@@ -1780,20 +1962,78 @@ impl Config {
                 parser_location,
             ));
         }
-        // From here on: a rule that is turned off can be configured without its plugin.
-        if !self.accepts_all_plugins && !self.has_every_rule {
+        // Only set from here on, because a rule that's turned off can be configured without its plugin.
+        if !self.flavor.accepts_all_plugins() && self.flavor != ConfigFlavor::BuiltIn {
             let mut implemented: Vec<Plugin> = Vec::new();
             let is_foreign =
                 |it: &&&[u8]| config.foreign_plugins.iter().any(|other| **other == ***it);
             let built_in = plugins.iter().filter(|it| !is_foreign(it));
-            for plugin in built_in.filter_map(|it| Plugin::of_prefix(it)) {
+            for plugin in built_in.filter_map(|it| Plugin::from_prefix(it)) {
                 if !implemented.contains(&plugin) {
                     implemented.push(plugin);
                 }
             }
             config.plugins = Some(implemented);
         }
-        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.requires_types);
+        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.needs_types());
+        if decides_by_syntax {
+            config.language.decide_by_syntax();
+            let commonjs = config.language.without_module_syntax.as_deref();
+            let commonjs = commonjs.filter(|_| config.js_settings.is_some());
+            // There's no config file, so no object has a `$source`.
+            config.js_settings_without_module_syntax =
+                commonjs.map(|it| js_plugin::FileSettings::from_objects(it, &[], parser_location));
+        }
+        let on = || (config.rules.iter()).filter(|it| it.severity != Severity::Off);
+        // ESLint 10 and later reject a rule that doesn't support the file's language.
+        let unsupported = on().filter(|it| !config.supports_language(it.entry.meta));
+        let unsupported: Vec<Vec<u8>> = unsupported
+            .map(|it| {
+                [
+                    b"\n\t- \"",
+                    &RuleId::Known(it.entry.meta).to_vec()[..],
+                    b"\"",
+                ]
+                .concat()
+            })
+            .collect();
+        // A rule that isn't specific to the language belongs to a package, or expects JavaScript that isn't there.
+        let is_fully_native = on().all(|it| !it.entry.meta.languages.is_empty())
+            && unsupported.is_empty()
+            && (config.js_rules.iter()).all(|it| it.severity == Severity::Off)
+            && config.skipped == Skipped::None
+            && config.missing_rules.is_empty();
+        if !unsupported.is_empty() && config.error.is_none() && self.eslint_major >= 10 {
+            config.error = Some(
+                [
+                    b"Key \"rules\": The following rules do not support the language \"",
+                    config.normalized_language_name(),
+                    b"\":",
+                    &unsupported.concat(),
+                ]
+                .concat(),
+            );
+        }
+        config.dialect = dialect.filter(|_| is_fully_native);
         config
+    }
+
+    /// The built-in language that `config`'s `language` refers to, and its name within the plugin. `plugins` has the
+    /// prefixes of the plugins that are configured for the file.
+    fn language_of<'c>(
+        &self,
+        registry: &Registry,
+        config: &'c ResolvedConfig,
+        plugins: &[&[u8]],
+    ) -> Option<(&'static dyn Language, &'c [u8])> {
+        let full_name = config.language_name.as_deref()?;
+        let slash = bun_core::strings::last_index_of_char(full_name, b'/')?;
+        let (prefix, name) = (&full_name[..slash], &full_name[slash + 1..]);
+        let is_built_in = plugins.contains(&prefix)
+            && !config.foreign_plugins.iter().any(|it| **it == *prefix)
+            && self.flavor != ConfigFlavor::EslintRc
+            && self.flavor != ConfigFlavor::Oxlint;
+        let language = registry.language(Plugin::from_prefix(prefix)?, name)?;
+        is_built_in.then_some((language, name))
     }
 }

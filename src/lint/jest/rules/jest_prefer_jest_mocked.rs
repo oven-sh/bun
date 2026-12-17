@@ -2,11 +2,12 @@ use bun_lint_oxlint::ast_util::get_inner_expression;
 use crate::jest;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ast_utils::semicolon_in_place_of_type;
 
 /// Prefer the `jest.mocked()` helper over type assertions for typing mocked functions.
 pub struct PreferJestMocked;
 
-const USE_JEST_MOCKED: Message = Message::new("", "Prefer `jest.mocked()` over `fn as jest.Mock`.");
+const USE_JEST_MOCKED: &Message = &Message::new("", "Prefer `jest.mocked()` over `fn as jest.Mock`.");
 
 const MOCK_TYPES: [&str; 4] = ["Mock", "MockedFunction", "MockedClass", "MockedObject"];
 
@@ -36,14 +37,16 @@ impl Rule for PreferJestMocked {
             let report = cx.report(node, USE_JEST_MOCKED);
             if can_fix(node) {
                 report.fix(|fixer| {
-                    fixer.replace(node, [b"jest.mocked(".as_slice(), get_inner_expression(expr).text(), b")".as_slice()].concat())
+                    let semicolon = semicolon_in_place_of_type(node);
+                    let text = [b"jest.mocked(", get_inner_expression(expr).text(), b")", semicolon.as_bytes()];
+                    fixer.replace(node, text.concat())
                 });
             }
         }
     }
 }
 
-/// `node as T`, without parentheses around `node`.
+/// True for the `node` in `node as T`, if `node` isn't parenthesized.
 fn is_operand_of_as(node: Expr) -> bool {
     !node.is_parenthesized()
         && node.parent().as_expr().is_some_and(|parent| {
@@ -51,7 +54,7 @@ fn is_operand_of_as(node: Expr) -> bool {
         })
 }
 
-/// Not what is assigned to, and not in `a[b]` or `a.#b`.
+/// False if `node` is an assignment target or part of `a[b]` or `a.#b`.
 fn can_fix(node: Expr) -> bool {
     match node.parent().as_expr().map(|parent| (parent, parent.kind())) {
         Some((_, ExprKind::Assign { target, .. })) => target != node,

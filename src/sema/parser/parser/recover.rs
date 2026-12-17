@@ -1,17 +1,17 @@
-//! Going on after a syntax error, as TypeScript's parser does: `parseErrorAt`, `parseList`,
+//! Error recovery that matches TypeScript's parser: `parseErrorAt`, `parseList`,
 //! `parseDelimitedList`, `abortParsingListOrMoveToNextToken`, `isInSomeParsingContext`,
 //! `parsingContextErrors`, `isListElement`, `isListTerminator`.
 //!
-//! Only with `Options::recovers`. Without it the first error ends the file, or the speculative parse
-//! that is going on: a text without errors pays one test of a flag at each list.
+//! Only with `Options::recovers`. Without it the first error ends the file, or the current
+//! speculative parse, so a text without errors only pays for one flag test per list.
 
-use super::{Checkpoint, Parser, ctx};
-use crate::Refusal;
+use super::{Checkpoint, FirstParseStage, Parser, ReparsePlace, ctx};
+use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
 
-/// `GetViableKeywordSuggestions`: TypeScript's keywords of more than two letters.
+/// `GetViableKeywordSuggestions`: TypeScript's keywords longer than two letters.
 const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"abstract",
     b"accessor",
@@ -42,7 +42,6 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"from",
     b"function",
     b"get",
-    b"immediate",
     b"implements",
     b"import",
     b"infer",
@@ -70,6 +69,7 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"return",
     b"satisfies",
     b"set",
+    b"source",
     b"static",
     b"string",
     b"super",
@@ -94,8 +94,8 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"await",
 ];
 
-/// The suggestion of `parseErrorForMissingSemicolonAfter` for `word`
-/// (`GetSpellingSuggestionForStrings`, `getSpaceSuggestion`).
+/// `parseErrorForMissingSemicolonAfter`'s suggestion for `word` (`GetSpellingSuggestionForStrings`,
+/// `getSpaceSuggestion`).
 #[cold]
 #[inline(never)]
 pub fn keyword_suggestion(word: &[u8]) -> Option<Vec<u8>> {
@@ -164,20 +164,20 @@ const ALL_LISTS: [ListKind; 23] = [
     ListKind::JsxChildren,
 ];
 
-/// What the token at the top of the loop of a list is to the list.
+/// How a list's loop treats the token it sees before an element.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ListStep {
     /// It starts an element.
     Element,
-    /// It was reported and skipped. The next one is looked at.
+    /// It was reported and skipped. Look at the next token.
     Skipped,
     /// The list ends before it.
     Over,
 }
 
-/// What oxc calls the token `token`, which is written `text`, in "Expected `,` but found `Identifier`".
+/// oxc's name for `token`, whose source text is `text`, as in "Expected `,` but found `Identifier`".
 #[inline(never)]
-pub(super) fn name_for_oxc(token: T, text: &[u8]) -> Vec<u8> {
+pub(super) fn oxc_token_name(token: T, text: &[u8]) -> Vec<u8> {
     let has_any = |of: &[u8]| bun_core::strings::index_of_any(text, of).is_some();
     let number: &[u8] = match text {
         [b'0', b'x' | b'X', ..] => b"hex",
@@ -195,16 +195,16 @@ pub(super) fn name_for_oxc(token: T, text: &[u8]) -> Vec<u8> {
         T::NoSubstitutionTemplate => b"${}".to_vec(),
         T::TemplateHead => b"${".to_vec(),
         T::PrivateIdentifier => b"#identifier".to_vec(),
-        // Keywords of its lexer alone.
+        // Only oxc's lexer treats these as keywords.
         T::Identifier if matches!(text, b"target" | b"meta" | b"source") => text.to_vec(),
         T::Identifier => b"Identifier".to_vec(),
-        // It splits these.
+        // oxc's lexer splits tokens that start with `>`.
         _ if text.starts_with(b">") => b">".to_vec(),
         _ => text.to_vec(),
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseErrorAtRange`. Without recovery: `fail`.
     #[cold]
     #[inline(never)]
@@ -213,39 +213,49 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if !self.recovers() {
             return self.fail();
         }
-        // A loop that is not written for recovery yet can stay at a token for ever. What is nested
-        // and not closed reports an error at one token for each level.
+        // A loop that doesn't handle recovery yet can get stuck on one token forever. The limit is
+        // high because unclosed nesting reports one error per level at the same token.
         match self.errors_at.0 == self.lx.start {
             true => self.errors_at.1 += 1,
             false => self.errors_at = (self.lx.start, 0),
         }
         if self.errors_at.1 > 1 << 17 {
-            return self.refuse(Refusal::Unsupported);
+            return self.reject(Rejection::Unsupported);
         }
-        self.take_errors_of_scanner();
+        self.take_scanner_errors();
         self.add_error(Diagnostic::new(DiagnosticKind::Parse, at, code, args));
     }
 
-    /// The end of `parseErrorAtRange`.
+    /// The tail of `parseErrorAtRange`.
     fn add_error(&mut self, error: Diagnostic) {
         // "Don't report another error if it would just be at the same location as the last error"
-        let is_of_parser = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
-        let last = self.f.diagnostics.iter().rfind(is_of_parser);
+        let is_parse_error = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
+        let last = self.f.diagnostics.iter().rfind(is_parse_error);
         if last.is_none_or(|last| last.start != error.start) {
             self.f.diagnostics.push(error);
         }
     }
 
-    /// `parseToplevelStatement`. `parsePropertyName` restores `statementHasAwaitIdentifier`, so that no statement is parsed
-    /// again for an `await` in a name: there it is a name. For another `await` `reparseTopLevelAwait` parses all of the
-    /// statement again, in the await context.
+    /// `parseToplevelStatement`. `parsePropertyName` restores `statementHasAwaitIdentifier`, so an `await` in a
+    /// property name stays a name and doesn't trigger a reparse. `parseBindingIdentifier` restores it too, which
+    /// matters for the first parameter of `(await) => {}`. Any other `await` identifier makes `reparseTopLevelAwait`
+    /// reparse the whole statement in the await context.
     #[cold]
     #[inline(never)]
     pub(crate) fn top_level_statement(&mut self) -> StmtId {
+        match self.first_parse.stage {
+            FirstParseStage::Off => {}
+            FirstParseStage::Recorded => return self.statement_of_first_parse(),
+            FirstParseStage::Reparsed(_) => return self.statement_beside_first_parse(),
+        }
         (self.has_await_in_name, self.has_await_identifier) = (false, false);
         let before = self.checkpoint();
         let had_plain_await = self.has_plain_top_level_await;
         let reparsed_rest = self.reparses_rest_of_file;
+        self.used_list_of_file = false;
+        self.not_arrows.clear();
+        // A script isn't reparsed: `file_of` parses it without the await context.
+        self.is_reparse_possible = self.has_context(ctx::AWAIT) && !self.options.dialect.is_oxc();
         let statement = self.statement();
         if self.has_await_identifier
             && self.options.is_module_or_script
@@ -256,32 +266,240 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         {
             return statement;
         }
-        if !(self.has_await_in_name && self.has_await_identifier) || self.has_failed() {
+        let is_different_in_reparse =
+            self.has_await_in_name || self.used_list_of_file && self.is_reparse_possible;
+        if !(is_different_in_reparse && self.has_await_identifier) || self.has_failed() {
             return statement;
         }
         self.rollback(&before);
-        self.names_are_in_await_context = true;
+        self.is_in_reparse = self.is_reparse_possible;
+        self.recovery_hit_await = false;
+        self.names_are_in_await_context = self.has_await_in_name;
         let statement = self.statement();
-        self.names_are_in_await_context = false;
+        (self.is_in_reparse, self.names_are_in_await_context) = (false, false);
+        self.has_top_level_await |= self.is_reparse_possible;
         statement
     }
 
-    /// After `statement`, which starts at `before` and has an `await` that can be a name, in a file that can still be a
-    /// script. That is how oxc reads it first, and what is wrong with that reading is what it says. Only when it is through
-    /// with the file does it try the operator.
+    /// `parseToplevelStatement`
+    fn statement_of_first_parse(&mut self) -> StmtId {
+        (self.has_await_identifier, self.names_are_in_await_context) = (false, true);
+        let start = self.full_start();
+        let statement = self.statement();
+        let index = self.first_parse.statements.len();
+        self.first_parse.statements.push((start, self.prev_end()));
+        if self.has_await_identifier {
+            match self.first_parse.spans.last_mut() {
+                Some(span) if span.1 == index => span.1 = index + 1,
+                _ => self.first_parse.spans.push((index, index + 1)),
+            }
+        }
+        statement
+    }
+
+    /// What `parse` reads doesn't change `statementHasAwaitIdentifier`.
+    #[inline(always)]
+    pub(crate) fn outside_await_names<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.has_await_identifier;
+        let parsed = parse(self);
+        if !self.first_parse_is_off() {
+            self.has_await_identifier = saved;
+        }
+        parsed
+    }
+
+    /// Moves to the next statement of the first parse or of `reparseTopLevelAwait`. Returns false at the end.
+    fn move_beside_first_parse(&mut self) -> bool {
+        if self.first_parse.is_in_span() {
+            return self.token() != T::Eof;
+        }
+        let first = &self.first_parse;
+        let Some(&(start, _)) = first.statements.get(first.after) else {
+            self.skip_to(self.f.source_len);
+            return false;
+        };
+        let span = first.spans.get(first.next);
+        if let Some(&(_, after)) = span.filter(|it| it.0 == first.after) {
+            self.enter_span(start, after);
+        } else if start != self.full_start() {
+            self.skip_to(start);
+            self.f.after_skipped.push(self.pos());
+        }
+        true
+    }
+
+    /// The span starts at `start`, and `after` is the index of the statement behind it.
+    fn enter_span(&mut self, start: u32, after: usize) {
+        let first = &self.first_parse;
+        let copied = first.errors_from(first.statements.get(first.copied).map(|it| it.0));
+        let copied = copied.iter().take_while(|it| it.start < start);
+        self.f.diagnostics.extend(copied.cloned());
+        self.skip_to(start);
+        self.first_parse.after = after;
+        self.first_parse.stage = FirstParseStage::Reparsed(ReparsePlace::InSpan);
+    }
+
+    /// Moves to the token whose full start is `pos`. The first parse skipped the tokens up to it, but not the directives
+    /// in the comments between them.
+    fn skip_to(&mut self, pos: u32) {
+        while self.full_start() < pos && self.token() != T::Eof {
+            self.next();
+        }
+        self.lx.take_errors();
+        self.lx.seek(pos);
+    }
+
+    fn leave_span(&mut self) {
+        let first = &mut self.first_parse;
+        first.stage = FirstParseStage::Reparsed(ReparsePlace::BetweenSpans);
+        first.next += 1;
+        first.copied = first.after;
+        self.take_scanner_errors();
+    }
+
+    /// A statement of the first parse, or one of `reparseTopLevelAwait`
+    fn statement_beside_first_parse(&mut self) -> StmtId {
+        (self.is_reparse_possible, self.names_are_in_await_context) = (false, true);
+        if !self.first_parse.is_in_span() {
+            let errors = self.f.diagnostics.len();
+            let saved = self.enter_context(0, ctx::AWAIT);
+            let statement = self.statement();
+            self.context = saved;
+            self.take_scanner_errors();
+            let others = self
+                .f
+                .diagnostics
+                .split_off(errors.min(self.f.diagnostics.len()));
+            let is_other = |it: &Diagnostic| it.kind != DiagnosticKind::Parse;
+            self.f
+                .diagnostics
+                .extend(others.into_iter().filter(is_other));
+            self.first_parse.after += 1;
+            return statement;
+        }
+        self.reparsed_statement()
+    }
+
+    fn reparsed_statement(&mut self) -> StmtId {
+        let start = self.full_start();
+        (self.is_in_reparse, self.recovery_hit_await) = (true, false);
+        let statement = self.statement();
+        (self.is_in_reparse, self.reparses_rest_of_file) = (false, false);
+        self.has_top_level_await = true;
+        let end = self.prev_end();
+        if end == start {
+            self.next();
+        }
+        let first = &mut self.first_parse;
+        if first.after < first.statements.len() {
+            let last = first.statements.get(first.after - 1).map_or(0, |it| it.1);
+            if end == last {
+                self.leave_span();
+            } else if end > last {
+                // This read a part of the next statement.
+                first.next += 1;
+                let next = first.spans.get(first.next);
+                first.after = next.map_or(first.statements.len(), |it| it.1);
+            }
+        }
+        statement
+    }
+
+    /// The reparse of a span that read all the rest doesn't end `reparseTopLevelAwait`: spans that it read a part of
+    /// are reparsed again. Their statements are in the tree already.
+    fn reparse_spans_behind_end(&mut self) {
+        if !self.first_parse.is_in_span() {
+            return;
+        }
+        self.leave_span();
+        while let Some(&(index, after)) = self.first_parse.spans.get(self.first_parse.next) {
+            let Some(&(start, _)) = self.first_parse.statements.get(index) else {
+                break;
+            };
+            let before = self.checkpoint();
+            self.enter_span(start, after);
+            while self.first_parse.is_in_span() && self.token() != T::Eof && !self.has_failed() {
+                self.reparsed_statement();
+            }
+            if self.first_parse.is_in_span() {
+                self.leave_span();
+            }
+            self.s.truncate(&before.stacks);
+            self.discard_nodes(&before);
+        }
+        self.lx.seek(self.f.source_len);
+    }
+
+    /// `SortAndDeduplicateDiagnostics`, after the sort: an error of the first parse can also be one of the reparse.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drop_errors_of_both_parses(&mut self) {
+        let errors = std::mem::take(&mut self.f.diagnostics);
+        for error in errors {
+            let at = (error.start, error.code);
+            let beside =
+                (self.f.diagnostics.iter().rev()).take_while(|it| (it.start, it.code) == at);
+            let is_same = |it: &Diagnostic| {
+                (it.kind, it.end, &it.args) == (error.kind, error.end, &error.args)
+            };
+            if !beside.into_iter().any(is_same) {
+                self.f.diagnostics.push(error);
+            }
+        }
+    }
+
+    /// Call after the last statement.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn end_parse_of_file(&mut self) {
+        match self.first_parse.stage {
+            FirstParseStage::Off => {}
+            FirstParseStage::Recorded => {
+                self.take_scanner_errors();
+                let is_parse_error = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
+                let errors = self.f.diagnostics.iter().filter(is_parse_error);
+                self.first_parse.errors = errors.cloned().collect();
+                let starts = self.first_parse.errors.iter().map(|it| it.start);
+                let largest = starts.scan(0, |largest, it| {
+                    *largest = it.max(*largest);
+                    Some(*largest)
+                });
+                self.first_parse.largest_starts = largest.collect();
+            }
+            FirstParseStage::Reparsed(_) => {
+                self.take_scanner_errors();
+                self.reparse_spans_behind_end();
+                let first = &self.first_parse;
+                let rest = first.copied;
+                let copied = match first.spans.is_empty() {
+                    true => &first.errors,
+                    false => first.errors_from(first.statements.get(rest).map(|it| it.0)),
+                };
+                self.f.diagnostics.extend_from_slice(copied);
+            }
+        }
+    }
+
+    /// Call after `statement`, which starts at `before` and has an `await` that could be a name, in a file that could
+    /// still be a script. oxc first parses such an `await` as a name and reports the errors of that parse. It only
+    /// tries `await` as an operator once it's through the whole file.
     #[cold]
     #[inline(never)]
     fn first_reading_of_oxc(&mut self, before: &Checkpoint, statement: StmtId) -> Option<StmtId> {
-        self.take_errors_of_scanner();
-        let is_of_parser = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
-        let said_before = before.file.diagnostics as usize;
-        let said = self.f.diagnostics.get(said_before..).unwrap_or_default();
-        let gives_up =
+        self.take_scanner_errors();
+        let is_parse_error = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
+        let diagnostics_before = before.file.diagnostics as usize;
+        let new_diagnostics = self
+            .f
+            .diagnostics
+            .get(diagnostics_before..)
+            .unwrap_or_default();
+        let is_fatal =
             |it: &&Diagnostic| matches!(it.kind, DiagnosticKind::Parse | DiagnosticKind::OxcFatal);
-        let second: Vec<Diagnostic> = said.iter().filter(gives_up).cloned().collect();
+        let second: Vec<Diagnostic> = new_diagnostics.iter().filter(is_fatal).cloned().collect();
         let start = self.f.stmts.get(statement.idx())?.start;
         let is_import_meta = |it: &Expr| it.pos < start && matches!(it.kind, ExprKind::ImportMeta);
-        if !second.iter().any(|it| is_of_parser(&it))
+        if !second.iter().any(|it| is_parse_error(&it))
             || self.has_failed()
             || self.f.exprs.iter().any(is_import_meta)
         {
@@ -289,16 +507,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         self.rollback(before);
         self.has_plain_top_level_await = false;
-        (self.has_await_in_statement, self.was_await_refused) = (false, false);
+        (self.has_await_in_statement, self.recovery_hit_await) = (false, false);
         self.reparses_rest_of_file = false;
         let saved = self.enter_context(0, ctx::AWAIT);
         let statement = self.statement();
         self.context = saved;
-        self.take_errors_of_scanner();
-        // `file_of` tries a script.
+        self.take_scanner_errors();
+        // Makes `file_of` try parsing the file as a script.
         self.has_top_level_await = true;
-        let said = self.f.diagnostics.get(said_before..).unwrap_or_default();
-        if !said.iter().any(|it| is_of_parser(&it)) {
+        let new_diagnostics = self
+            .f
+            .diagnostics
+            .get(diagnostics_before..)
+            .unwrap_or_default();
+        if !new_diagnostics.iter().any(|it| is_parse_error(&it)) {
             let end = self.prev_end();
             let mut found = Diagnostic::new(DiagnosticKind::OxcSecondReading, (start, end), 0, &[]);
             found.related = second;
@@ -307,29 +529,28 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         Some(statement)
     }
 
-    /// `scanError`: what the scanner has reported goes where the errors of the parser go, before
-    /// the next of them.
+    /// `scanError`: moves the scanner's errors into the parser's diagnostics, ahead of the parser's next error.
     #[inline(always)]
-    pub(crate) fn take_errors_of_scanner(&mut self) {
+    pub(crate) fn take_scanner_errors(&mut self) {
         if GENERAL && !self.lx.errors.is_empty() {
-            self.take_errors_of_scanner_slowly();
+            self.take_scanner_errors_slow();
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn take_errors_of_scanner_slowly(&mut self) {
+    fn take_scanner_errors_slow(&mut self) {
         for error in self.lx.take_errors() {
             self.add_error(error);
         }
     }
 
-    /// The token, a word with an escape, is taken as a name: as a keyword it would be an error.
+    /// The token is a word with an escape. It's used as a name, so drop the error it would get as a keyword.
     #[cold]
     #[inline(never)]
-    pub(crate) fn forget_escaped_keyword(&mut self) {
+    pub(crate) fn discard_escaped_keyword_error(&mut self) {
         let at = self.lx.start;
-        if self.recovers() && !self.lx.forget_escaped_keyword() {
+        if self.recovers() && !self.lx.discard_escaped_keyword_error() {
             (self.f.diagnostics).retain(|it| it.code != 1260 || it.start != at);
         }
     }
@@ -350,7 +571,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parseExpected`, at another token.
+    /// `parseExpected`, when the current token isn't `token`.
     #[cold]
     #[inline(never)]
     #[track_caller]
@@ -358,26 +579,26 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.expected_in_list(token, b"");
     }
 
-    /// The same. For oxc the diagnostic also has what it calls the token that is there and, after an element of a list, what
-    /// closes the list: "Expected `,` or `)` but found `Identifier`".
+    /// Like `expected`. For oxc the diagnostic also carries oxc's name for the current token and, after a list element,
+    /// the list's closing token: "Expected `,` or `)` but found `Identifier`".
     fn expected_in_list(&mut self, token: T, closer: &[u8]) {
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             return self.error_at_token(1005, &[token.text()]);
         }
-        let found = name_for_oxc(self.token(), self.lx.text());
+        let found = oxc_token_name(self.token(), self.lx.text());
         match closer {
             b"" => self.error_at_token(1005, &[token.text(), &found]),
             _ => self.error_at_token(1005, &[token.text(), &found, closer]),
         }
     }
 
-    /// `parseExpectedMatchingBrackets`, at another token than `close`.
+    /// `parseExpectedMatchingBrackets`, when the current token isn't `close`.
     #[cold]
     #[inline(never)]
     #[track_caller]
     pub(crate) fn unmatched(&mut self, (open, close): (T, T), open_at: Option<u32>) {
-        // Otherwise one of them counts for the error that is reported here.
-        self.take_errors_of_scanner();
+        // Otherwise a scanner error could be mistaken for the error reported here.
+        self.take_scanner_errors();
         let before = self.f.diagnostics.len();
         self.expected(close);
         if let Some(open_at) = open_at
@@ -392,8 +613,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// Where TypeScript's parser reports nothing and leaves the token to its caller. Without recovery
-    /// the token is an error wherever it is left, and the parse ends here.
+    /// For places where TypeScript's parser reports nothing and leaves the token to its caller.
+    /// Some caller will report the token, so without recovery the parse fails right here.
     #[inline]
     #[track_caller]
     pub(crate) fn fail_unless_recovering(&mut self) {
@@ -402,19 +623,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parseErrorAtRange`, about what is parsed all the same. Without recovery: `report`.
+    /// `parseErrorAtRange`, for text that's parsed normally despite the error. Without recovery: `report`.
     #[cold]
     #[inline(never)]
     #[track_caller]
-    pub(crate) fn error_and_go_on(&mut self, code: u32, at: (u32, u32), args: &[&[u8]]) {
+    pub(crate) fn error_and_continue(&mut self, code: u32, at: (u32, u32)) {
         match self.recovers() {
-            true => self.error(code, at, args),
+            true => self.error(code, at, &[]),
             false => self.report(),
         }
     }
 
-    /// `createIdentifierWithDiagnostic`, at a token that is no identifier for the caller: the name
-    /// that stands for it, and the start of the token. `code`: `diagnosticMessage`, or 0.
+    /// `createIdentifierWithDiagnostic`, at a token the caller doesn't accept as an identifier.
+    /// Returns the placeholder name and the token's start. `code`: `diagnosticMessage`, or 0.
     /// `code_of_private_name`: `privateIdentifierDiagnosticMessage`, or 0.
     #[cold]
     #[inline(never)]
@@ -452,7 +673,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         (known::empty, self.pos())
     }
 
-    /// `parseIdentifier`, at a token that is none: the name, and where the node is.
+    /// `parseIdentifier`, at a token that isn't an identifier. Returns the name and the node's position.
     #[cold]
     #[inline(never)]
     #[track_caller]
@@ -460,16 +681,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let full = self.full_start();
         match self.missing_identifier(0, 0) {
             (name, _) if name == known::empty => (name, full),
-            written => written,
+            other => other,
         }
     }
 
-    /// `parseIdentifierWithDiagnostic(code)` as an expression, at a token that is no identifier.
+    /// `parseIdentifierWithDiagnostic(code)` as an expression, at a token that isn't an identifier.
     #[cold]
     #[inline(never)]
     #[track_caller]
     pub(crate) fn missing_expression(&mut self, code: u32) -> ExprId {
-        if self.token() == T::CloseParen && self.options.dialect.oxc && self.recovers() {
+        if self.token() == T::CloseParen && self.options.dialect.is_oxc() && self.recovers() {
             self.empty_parentheses_like_oxc();
         }
         self.missing_identifier(code, 0);
@@ -479,7 +700,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `TokenValue()`. `previous`: the one of the token before, which a punctuator leaves.
+    /// `TokenValue()`. `previous`: the previous token's value, which a punctuator leaves unchanged.
     fn token_value(&self, previous: &[u8]) -> Vec<u8> {
         match self.token() {
             T::Number => bun_sema::atom::number_to_string(self.lx.number),
@@ -502,7 +723,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let is_parenthesized = self.is_parenthesized(expression);
         match kind {
             ExprKind::TaggedTemplate(call) if !is_parenthesized => {
-                let template = self.f[call].template;
+                let template = self.f.template_of(call);
                 let from = self.f.exprs.get(template.idx()).map_or(pos, |it| it.pos);
                 self.error(1443, (from, end), &[]);
             }
@@ -513,12 +734,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parseErrorForMissingSemicolonAfter`, of the identifier `name` from `pos` to `end`.
+    /// `parseErrorForMissingSemicolonAfter`, for the identifier `name` at `pos..end`.
     fn missing_semicolon_after_identifier(&mut self, name: Atom, (pos, end): (u32, u32)) {
         let word = self.lx.text_of(name).to_vec();
         let (here, token) = (self.range_of_token(), self.token());
-        // To oxc the word is a name like any other.
-        if self.options.dialect.oxc && !word.is_empty() && token != T::Invalid {
+        // oxc treats the word like any other name.
+        if self.options.dialect.is_oxc() && !word.is_empty() && token != T::Invalid {
             return self.error(1434, (pos, end), &[]);
         }
         // `parseErrorForInvalidName`
@@ -530,8 +751,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let (at, code) = match &word[..] {
             b"" => return self.expected(T::Semicolon),
             b"const" | b"let" | b"var" => ((pos, end), 1440),
-            // "If a declared node failed to parse, it would have emitted a diagnostic already."
-            b"declare" => return,
+            b"declare" => return self.missing_semicolon_after_declare(),
             b"interface" => invalid_name(T::OpenBrace, 1438, 2427),
             b"is" => ((pos, self.pos()), 1228),
             b"module" | b"namespace" => invalid_name(T::OpenBrace, 1437, 2819),
@@ -556,7 +776,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parseSemicolonAfterPropertyName`. `name`: the name and its range, if it is an identifier.
+    /// `parseErrorForMissingSemicolonAfter`: "If a declared node failed to parse, it would have emitted a diagnostic
+    /// already." What follows the name may be no declaration at all, and then `bun run` reports it. It takes a decorated
+    /// class for a declaration.
+    pub(crate) fn missing_semicolon_after_declare(&mut self) {
+        if self.options.compiles && !self.is_ecmascript && self.token() != T::At {
+            self.flag_early_error(1005, (self.pos(), 0), &[T::Semicolon.text()]);
+        }
+    }
+
+    /// `parseSemicolonAfterPropertyName`. `name`: the name and its range, if it's an identifier.
     #[cold]
     #[inline(never)]
     pub(crate) fn missing_semicolon_after_property(
@@ -572,7 +801,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return self.error_at_token(1436, &[]);
         }
         if self.token() == T::OpenParen {
-            match self.options.dialect.oxc {
+            match self.options.dialect.is_oxc() {
                 true => self.expected(T::Semicolon),
                 false => self.error_at_token(1441, &[]),
             }
@@ -586,8 +815,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// The condition of the loop of `parseHeritageClauses`, which is a list only from the first
-    /// clause on.
+    /// `parseHeritageClauses`' loop condition. It only calls `parseList` once it has seen a first clause.
     pub(crate) fn is_at_heritage_clause(&mut self, is_first: bool) -> bool {
         if is_first || !self.recovers() {
             return matches!(self.token(), T::Extends | T::Implements);
@@ -595,9 +823,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.skip_to_element(ListKind::HeritageClauses)
     }
 
-    /// The condition of the loops of `parseList` and `parseDelimitedList`, before each element:
-    /// whether the list of `kind` goes on, after the tokens that are reported and skipped. Only
-    /// recovery asks: without it, what is no element is an error where it is parsed.
+    /// Loop condition of `parseList` and `parseDelimitedList`, checked before each element. Reports and skips invalid
+    /// tokens, then returns true if the `kind` list continues. Only recovery needs this. Without it, a token that can't
+    /// start an element fails where the element is parsed.
     #[inline(always)]
     pub(crate) fn is_at_element(&mut self, kind: ListKind) -> bool {
         !self.recovers() || self.skip_to_element(kind)
@@ -607,8 +835,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(never)]
     fn skip_to_element(&mut self, kind: ListKind) -> bool {
         if kind == ListKind::SourceElements {
-            // The loop of `reparseTopLevelAwait` calls `parseStatement` whatever the token is, and
-            // goes to the next token if that has consumed nothing.
+            if let FirstParseStage::Reparsed(_) = self.first_parse.stage {
+                return self.move_beside_first_parse();
+            }
+            // `reparseTopLevelAwait`'s loop calls `parseStatement` at any token, and skips a token
+            // if that consumed nothing.
             if self.reparses_rest_of_file {
                 if self.lx.start == self.reparsed_at {
                     self.next();
@@ -617,7 +848,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 return self.token() != T::Eof;
             }
             self.has_await_in_statement = false;
-            self.was_await_refused = false;
+            self.recovery_hit_await = false;
         }
         loop {
             match self.list_step(kind) {
@@ -628,14 +859,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `recover_missing_comma`, which only recovery needs.
+    /// `recover_missing_comma`, which is only needed with recovery.
     #[inline(always)]
-    pub(crate) fn goes_on_without_comma(&mut self, kind: ListKind, element: u32) -> bool {
+    pub(crate) fn continues_without_comma(&mut self, kind: ListKind, element: u32) -> bool {
         self.recovers() && self.recover_missing_comma(kind, element)
     }
 
-    /// A list of `kind` is open from here on. Returns `lists` as the caller restores it after the
-    /// list.
+    /// Marks a `kind` list as open. Returns the previous `lists`, which the caller passes to
+    /// `leave_list` after the list.
     #[inline(always)]
     pub(crate) fn enter_list(&mut self, kind: ListKind) -> u32 {
         if !GENERAL {
@@ -646,7 +877,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         saved
     }
 
-    /// After the list: `lists` is what `enter_list` has returned.
+    /// Call after the list with the value `enter_list` returned.
     #[inline(always)]
     pub(crate) fn leave_list(&mut self, lists: u32) {
         if GENERAL {
@@ -654,7 +885,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// What the token is to the list of `kind`, which the loop of the list is at the top of.
+    /// Classifies the current token for the `kind` list, before an element.
     fn list_step(&mut self, kind: ListKind) -> ListStep {
         if self.is_list_element(kind, false) {
             return ListStep::Element;
@@ -665,8 +896,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         ListStep::Skipped
     }
 
-    /// The end of the loop of `parseDelimitedList`, after an element that starts at the full start
-    /// `element` and that no comma follows. Whether the list goes on.
+    /// The tail of `parseDelimitedList`'s loop, after an element whose full start is `element` and
+    /// that isn't followed by a comma. Returns true if the list continues.
     #[cold]
     #[inline(never)]
     fn recover_missing_comma(&mut self, kind: ListKind, element: u32) -> bool {
@@ -682,16 +913,18 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             _ => b"}",
         };
         match kind {
-            // oxc ends these lists where no comma follows.
-            ListKind::VariableDeclarations if self.options.dialect.oxc => {
+            // oxc ends these lists at a missing comma.
+            ListKind::VariableDeclarations if self.options.dialect.is_oxc() => {
                 self.expected(T::Semicolon);
                 return false;
             }
-            ListKind::HeritageClauseElement if self.options.dialect.oxc => {
+            ListKind::HeritageClauseElement if self.options.dialect.is_oxc() => {
                 self.expected(T::OpenBrace);
                 return false;
             }
-            ListKind::EnumMembers if !self.options.dialect.oxc => self.error_at_token(1357, &[]),
+            ListKind::EnumMembers if !self.options.dialect.is_oxc() => {
+                self.error_at_token(1357, &[])
+            }
             _ => self.expected_in_list(T::Comma, closer),
         }
         // `{ a; b }`
@@ -711,10 +944,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `abortParsingListOrMoveToNextToken`, at a token that neither starts an element of `kind` nor
-    /// ends the list. Whether the list ends, because a list around it has a use for the token.
+    /// ends the list. Returns true if the list ends because an enclosing list can use the token.
     fn abort_list_or_skip(&mut self, kind: ListKind) -> bool {
         self.parsing_context_error(kind);
-        if self.is_in_some_parsing_context() {
+        if self.is_in_some_parsing_context(kind) {
             return true;
         }
         self.next();
@@ -722,30 +955,51 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         false
     }
 
-    /// `isInSomeParsingContext`
-    fn is_in_some_parsing_context(&mut self) -> bool {
+    /// `isInSomeParsingContext`, at a token that doesn't start an element of the `kind` list.
+    fn is_in_some_parsing_context(&mut self, kind: ListKind) -> bool {
         let mut open = self.lists;
-        // `reparseTopLevelAwait` parses a statement of the file that has an `await` again, and no
-        // list of statements is open then.
+        // `reparseTopLevelAwait` reparses a top-level statement that has an `await` as a name, and
+        // no statement list is open during that reparse. The first parse used this one as a name
+        // if a name starts an element.
         if self.token() == T::Await
+            && self.first_parse.is_off()
             && self.has_context(ctx::TOP_LEVEL)
             && self.has_context(ctx::AWAIT)
         {
-            self.note_await();
-            self.has_await_identifier = true;
-            self.was_await_refused = true;
+            let saved = self.enter_context(0, ctx::AWAIT);
+            let was_element = self.is_list_element(kind, false);
+            self.context = saved;
+            if was_element || self.options.dialect.is_oxc() {
+                self.note_await();
+                self.has_await_identifier = true;
+                self.recovery_hit_await = true;
+            }
         }
-        if self.has_await_in_statement {
+        let is_closed = match self.options.dialect.is_oxc() {
+            true => self.has_await_in_statement,
+            false => self.is_in_reparse,
+        };
+        if is_closed {
             open &= !(1 << ListKind::SourceElements as u32);
+            // Makes `file_of` try parsing the file as a script.
+            self.has_top_level_await |= self.is_reparse_possible;
         }
-        let is_in_some = ALL_LISTS.iter().any(|&kind| {
+        let is_in_some = ALL_LISTS[1..].iter().any(|&kind| {
             open & 1 << kind as u32 != 0
                 && (self.is_list_element(kind, true) || self.is_list_terminator(kind))
         });
-        // The first parse has ended its statement at this token.
+        let file = ListKind::SourceElements;
+        if !is_in_some
+            && open & 1 << file as u32 != 0
+            && (self.is_list_element(file, true) || self.is_list_terminator(file))
+        {
+            self.used_list_of_file = true;
+            return true;
+        }
+        // The first parse ended its statement at this token.
         if !is_in_some
             && open != self.lists
-            && !self.was_await_refused
+            && !self.recovery_hit_await
             && self.is_list_element(ListKind::SourceElements, true)
         {
             self.reparses_rest_of_file = true;
@@ -762,9 +1016,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn parsing_context_error(&mut self, kind: ListKind) {
         let word = self.lx.text();
         let code = match kind {
-            // `import;`, which oxc takes for a declaration.
+            // `import;`, which oxc parses as a declaration.
             ListKind::SourceElements | ListKind::BlockStatements
-                if self.token() == T::Import && self.options.dialect.oxc =>
+                if self.token() == T::Import && self.options.dialect.is_oxc() =>
             {
                 let start = self.pos();
                 return self.look_ahead(|p| {
@@ -779,7 +1033,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             ListKind::SwitchClauses => 1130,
             ListKind::SwitchClauseStatements => 1129,
             ListKind::TypeMembers => 1131,
-            ListKind::ClassMembers if self.options.dialect.oxc => 1109,
+            ListKind::ClassMembers if self.options.dialect.is_oxc() => 1109,
             ListKind::ClassMembers => 1068,
             ListKind::EnumMembers => 1132,
             ListKind::HeritageClauseElement => 1109,
@@ -788,12 +1042,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let word = self.lx.text_of(self.lx.atom).to_vec();
                 return self.error_at_token(1389, &[&word]);
             }
-            // "Expression expected.", which is told in oxc's words.
-            ListKind::VariableDeclarations if self.options.dialect.oxc => 1109,
+            // "Expression expected.", reported with oxc's message.
+            ListKind::VariableDeclarations if self.options.dialect.is_oxc() => 1109,
             ListKind::VariableDeclarations => 1134,
             ListKind::ObjectBindingElements => 1180,
             ListKind::ArrayBindingElements => 1181,
-            ListKind::ArgumentExpressions if self.options.dialect.oxc => 1109,
+            ListKind::ArgumentExpressions if self.options.dialect.is_oxc() => 1109,
             ListKind::ArgumentExpressions => 1135,
             ListKind::ObjectLiteralMembers => 1136,
             ListKind::ArrayLiteralMembers => 1137,
@@ -861,9 +1115,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             | T::Namespace
             | T::Type
             | T::Global
-            | T::Defer => true,
+            | T::Defer
+            | T::Source => true,
             T::Accessor | T::Public | T::Private | T::Protected | T::Static | T::Readonly => {
-                self.options.dialect.oxc
+                self.options.dialect.is_oxc()
                     || self.is_start_of_declaration()
                     || !self.look_ahead(|p| {
                         p.next();
@@ -992,7 +1247,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             ListKind::ArgumentExpressions => token == T::DotDotDot || self.is_start_of_expression(),
             ListKind::Parameters => self.is_start_of_parameter(),
             ListKind::TypeArguments | ListKind::TupleElementTypes => {
-                token == T::Comma || self.is_start_of_type(false) || self.is_name_in_type_for_oxc()
+                token == T::Comma || self.is_start_of_type() || self.is_name_in_type_for_oxc()
             }
             ListKind::HeritageClauses => matches!(token, T::Extends | T::Implements),
             ListKind::ImportOrExportSpecifiers => {
@@ -1027,11 +1282,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             ListKind::HeritageClauseElement => {
                 matches!(token, T::OpenBrace | T::Extends | T::Implements)
             }
-            // "For better error recovery, if we see an '=>' then we just stop immediately." oxc does not.
+            // "For better error recovery, if we see an '=>' then we just stop immediately." oxc doesn't.
             ListKind::VariableDeclarations => {
                 self.can_parse_semicolon()
                     || matches!(token, T::In | T::Of)
-                    || token == T::EqualsGreaterThan && !self.options.dialect.oxc
+                    || token == T::EqualsGreaterThan && !self.options.dialect.is_oxc()
             }
             ListKind::TypeParameters => matches!(
                 token,

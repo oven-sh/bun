@@ -6,8 +6,8 @@ use bun_lint_oxlint::import::has_module_syntax;
 /// Forbid potentially ambiguous parse goal (`script` vs. `module`).
 pub struct Unambiguous;
 
-const AMBIGUOUS: Message = Message::new("", "This module could be parsed as a valid script.");
-const OXLINT: Message = Message::new("", "This module could be mistakenly parsed as script instead of module");
+const AMBIGUOUS: &Message = &Message::new("", "This module could be parsed as a valid script.");
+const OXLINT: &Message = &Message::new("", "This module could be mistakenly parsed as script instead of module");
 
 impl Rule for Unambiguous {
     const META: Meta = Meta::plugin(Plugin::Import, "unambiguous", Kind::Suggestion);
@@ -19,22 +19,24 @@ impl Rule for Unambiguous {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let is_unambiguous = match file.language().is_oxlint {
-            // oxlint asks about a script too. For its parser `import.meta` and `await` make a module as well.
-            true => has_module_syntax(file),
-            false => !file.is_module_program() || is_module(file),
+        let is_unambiguous = match file.language().tool() {
+            // oxlint also checks scripts. For its parser `import.meta` and `await` make a file a module too.
+            Tool::Oxlint => has_module_syntax(file),
+            // Don't use `File::language` here. A file that's CommonJS only because it has no `import` is exactly what
+            // this rule reports.
+            Tool::Eslint => file.configured_language().scope_source_type() != SourceType::Module || is_module(file),
         };
         (!is_unambiguous).then_some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if cx.language().is_oxlint {
-            // oxlint points at the start of the file.
+        if cx.language().is_oxlint() {
+            // oxlint reports the start of the file.
             cx.report(Span::default(), OXLINT);
         } else if cx.uses_typescript_parser() {
             cx.report(cx.program_span(), AMBIGUOUS);
         } else {
-            // espree's `Program` is the whole text.
+            // espree's `Program` spans the whole text.
             cx.report(cx.file().span(), AMBIGUOUS);
         }
     }

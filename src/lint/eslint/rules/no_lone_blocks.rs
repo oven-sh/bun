@@ -3,17 +3,17 @@ use bun_lint::prelude::*;
 /// Disallow unnecessary nested blocks.
 pub struct NoLoneBlocks;
 
-const REDUNDANT_BLOCK: Message = Message::new("redundantBlock", "Block is redundant.");
-const REDUNDANT_NESTED_BLOCK: Message =
-    Message::new("redundantNestedBlock", "Nested block is redundant.");
+const REDUNDANT_BLOCK: &Message = &Message::new("redundantBlock", "Block is redundant.");
+const REDUNDANT_NESTED_BLOCK: &Message =
+    &Message::new("redundantNestedBlock", "Nested block is redundant.");
 
-/// `list.len() == 1`, without counting a long list for each of its elements.
+/// `list.len() == 1`, without counting a long list once per element.
 fn has_one<'a>(list: List<'a, Stmt<'a>>) -> bool {
     let mut rest = list.iter();
     rest.next().is_some() && rest.next().is_none()
 }
 
-/// Whether a statement directly in `body` declares something in the scope of the block.
+/// True if a statement directly in `body` declares something in the block's scope.
 fn has_block_level_binding<'a>(body: List<'a, Stmt<'a>>) -> bool {
     let is_lexical = |statement: Stmt<'a>| match statement.kind() {
         StmtKind::Var(decls) => decls.first().is_some_and(|it| it.var_kind() != VarKind::Var),
@@ -24,13 +24,13 @@ fn has_block_level_binding<'a>(body: List<'a, Stmt<'a>>) -> bool {
         StmtKind::Fn(func) => func.has_body() && Node::Stmt(statement).scope().is_strict(),
         _ => false,
     };
-    // What is exported, which is an error here, is in an `ExportNamedDeclaration`.
+    // An exported declaration, which is an error here, is in an `ExportNamedDeclaration`.
     let declarations = || body.iter().filter(|it| !it.is_exported());
     declarations().any(is_lexical) || declarations().any(is_function_in_strict_mode)
 }
 
-/// The rule of oxlint 1.87. It is about every empty block that is not part of a `try` statement or the body of a loop,
-/// and about a block in the body of a function only if each of the two has one statement.
+/// oxlint 1.87's rule. It reports every empty block that isn't part of a `try` statement or a loop body, and a block in
+/// a function body only if both have exactly one statement.
 fn check_as_oxlint<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a, NoLoneBlocks>) {
     let parent = block.parent();
     let siblings = match parent {
@@ -71,27 +71,40 @@ fn check_as_oxlint<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a
     }
 }
 
+/// Where a block is. A function body counts as a block around it.
+#[derive(PartialEq)]
+enum Placement {
+    Unnested,
+    AmongSiblings,
+    OnlyChild,
+}
+
 /// `block` has the statements `body`.
 #[inline(never)]
 fn check<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a, NoLoneBlocks>) {
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         return check_as_oxlint(block, body, cx);
     }
-    // Whether it is in a block, which the body of a function is too, and alone in it.
-    let (is_nested, is_only_child) = match block.parent() {
+    let placement = match block.parent() {
         Node::Stmt(parent) => match parent.as_block() {
-            Some(siblings) => (true, has_one(siblings)),
+            Some(siblings) if has_one(siblings) => Placement::OnlyChild,
+            Some(_) => Placement::AmongSiblings,
             None => return,
         },
-        Node::Func(func) => (true, func.body_statements().is_some_and(has_one)),
-        Node::File(_) => (false, false),
-        Node::Case(case) if !has_one(case.body()) => (false, false),
+        Node::Func(func) if func.body_statements().is_some_and(has_one) => Placement::OnlyChild,
+        Node::Func(_) => Placement::AmongSiblings,
+        Node::File(_) => Placement::Unnested,
+        Node::Case(case) if !has_one(case.body()) => Placement::Unnested,
         _ => return,
     };
-    if !is_only_child && cx.language().ecma_version >= 2015 && has_block_level_binding(body) {
+    if placement != Placement::OnlyChild && cx.language().ecma_version >= 2015 && has_block_level_binding(body) {
         return;
     }
-    cx.report(block, if is_nested { REDUNDANT_NESTED_BLOCK } else { REDUNDANT_BLOCK });
+    let message = match placement {
+        Placement::Unnested => REDUNDANT_BLOCK,
+        Placement::AmongSiblings | Placement::OnlyChild => REDUNDANT_NESTED_BLOCK,
+    };
+    cx.report(block, message);
 }
 
 impl Rule for NoLoneBlocks {
@@ -108,10 +121,10 @@ impl Rule for NoLoneBlocks {
         let Some(body) = block.as_block() else {
             return;
         };
-        // Most are the body of an `if`, of a loop or of a `try` statement.
+        // Fast path: most blocks are the body of an `if`, a loop or a `try` statement.
         if let Node::Stmt(parent) = block.parent()
             && parent.tag() != StmtTag::Block
-            && !(cx.language().is_oxlint && body.is_empty())
+            && !(cx.language().is_oxlint() && body.is_empty())
         {
             return;
         }

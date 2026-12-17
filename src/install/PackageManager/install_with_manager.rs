@@ -1,7 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use bun_ast::Source;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, IdSet, index_sort};
 use bun_core::UnwrapOrOom as _;
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output};
@@ -9,44 +9,50 @@ use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
 use bun_semver::String as SemverString;
 
+use super::{Command, PackageJSONEditor, PackageUpdateInfo};
 use crate::GetJsonResult as WorkspacePackageJsonCacheResult;
+use crate::PackageManager;
 use crate::Subcommand;
 use crate::dependency::{DependencyExt as _, Tag as DependencyVersionTag};
-use crate::lockfile::{self, Lockfile, reachable};
-use crate::resolution::Tag as ResolutionTag;
-use crate::update_transitive::{
-    DirectDependencies, TransitiveUpdate, enqueue_peer_rows, moved_targets_after_clean,
-    plannable_peer_rows, print_kept_patched, redirect_moved_edges,
-};
-use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, PatchTask, Resolution,
-    invalid_package_id,
-};
-// Bring the typed `items_<field>()` column accessors into scope for
-// `MultiArrayList<Package>` / `Slice<Package>`.
-use super::{Command, PackageJSONEditor};
-use crate::PackageManager;
 use crate::hoisted_install::install_hoisted_packages;
 use crate::isolated_install::install_isolated_packages;
-use crate::lockfile_real::package::Diff;
+use crate::lockfile::{self, Lockfile, reachable};
 use crate::lockfile_real::package::PackageColumns as _;
+use crate::lockfile_real::package::{Diff, PackageKind};
 use crate::lockfile_real::{Printer, printer as LockfilePrinter};
 use crate::package_install::Summary as PackageInstallSummary;
 use crate::package_manager::Options::Enable;
-use crate::package_manager::{Options, WorkspaceFilter};
+use crate::package_manager::{Importer, Options, WorkspaceFilter};
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
+use crate::resolvers::folder_resolver::FolderResolution;
+use crate::update_transitive::{
+    DirectDependencies, TransitiveUpdate, enqueue_peer_rows, moved_targets_after_clean,
+    package_after_clean, plannable_peer_rows, print_kept_patched, redirect_moved_edges,
+    warn_unchecked_sources,
+};
+use crate::{
+    Dependency, DependencyID, Features, OptionalDependencyID, OptionalPackageID, PackageID,
+    PackageNameHash, PatchTask, Resolution, TaskCallbackContext,
+};
 use bun_install_types::NodeLinker::NodeLinker;
 
 // Free-function "methods" on `PackageManager` hosted in sibling modules
 // to avoid one giant `impl PackageManager` block.
-use crate::package_manager_real::enqueue::add_dependency_error;
+use crate::package_manager_real::enqueue::{self, add_dependency_error};
 use crate::package_manager_real::remove_stale_workspace_links::remove_stale_workspace_links;
-use crate::package_manager_real::run_tasks::{RunTasksCallbacks, run_tasks};
+use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::package_manager_real::{
     UpdateRequest, enqueue_dependency_list, enqueue_dependency_with_main, enqueue_patch_task_pre,
     save_lockfile, setup_global_dir, update_lockfile_if_needed, write_yarn_lock,
 };
+use crate::package_manager_task as Task;
 
 use super::security_scanner;
+
+bun_core::declare_linked! {
+    /// Starts a lookup of `hostname` that fills the process-wide DNS cache in `bun_runtime`.
+    fn __bun_dns_prefetch(loop_: &bun_uws::Loop, hostname: &[u8], port: u16);
+}
 
 pub fn install_with_manager(
     manager: &mut PackageManager,
@@ -56,7 +62,7 @@ pub fn install_with_manager(
 ) -> crate::Result<()> {
     let log_level = manager.options.log_level;
 
-    // Under `--no-verify` the name of a tarball's cache entry depends on what the cache holds.
+    // With `--no-verify`, the name of a tarball's cache entry depends on what's in the cache.
     if manager.skips_verify(ResolutionTag::RemoteTarball) {
         let _ = manager.get_cache_directory();
     }
@@ -69,7 +75,7 @@ pub fn install_with_manager(
         // And don't try to resolve DNS if it's an IP address.
         let scope_url = manager.options.scope.url.url();
         if !scope_url.hostname.is_empty() && !scope_url.is_ip_address() {
-            bun_dns::internal::prefetch(
+            __bun_dns_prefetch(
                 manager.event_loop.loop_(),
                 scope_url.hostname,
                 scope_url.get_port_auto(),
@@ -77,35 +83,19 @@ pub fn install_with_manager(
         }
     }
 
-    manager.refuse_unreadable_config(ctx, "install");
-
     // An error from the options or the environment is printed at every log level.
-    if manager.log_mut().has_errors() {
-        manager
-            .log_mut()
-            .print(std::ptr::from_mut(Output::error_writer()))?;
+    if manager.log.has_errors() {
+        manager.log.print(Output::error_writer())?;
         Global::crash();
     }
 
-    // reshaped for borrowck — `loadFromCwd` needs `manager`, `manager.lockfile`,
-    // and `manager.log` simultaneously. Route through a single
-    // raw provenance root so the three reborrows share a tag.
-    let load_result: lockfile::LoadResult = if manager.options.do_.load_lockfile() {
-        let mgr: *mut PackageManager = manager;
-        // SAFETY: `mgr` is the sole provenance root; `lockfile`, `*mgr`, and
-        // `*log` are disjoint storage. `load_from_cwd` only reads `manager`
-        // for option flags and writes through `lockfile`/`log`.
-        unsafe {
-            let log = (*mgr).log;
-            (*mgr)
-                .lockfile
-                .load_from_cwd::<true>(Some(&mut *mgr), &mut *log)
-        }
+    let load_result = if manager.options.do_.load_lockfile() {
+        manager.load_lockfile_from_cwd::<true>()
     } else {
         lockfile::LoadResult::NotFound
     };
 
-    update_lockfile_if_needed(manager, &load_result)?;
+    update_lockfile_if_needed(manager, &load_result);
 
     // Snapshot the loaded-from-lockfile package count so
     // `Lockfile::get_package_id` can tell loaded pins apart from packages
@@ -113,24 +103,28 @@ pub fn install_with_manager(
     manager.lockfile.mark_loaded_packages()?;
     manager.held_messages = Some(Vec::new());
 
-    let (config_version, changed_config_version) = load_result.choose_config_version();
+    let (config_version, changed_config_version) =
+        load_result.choose_config_version(&manager.lockfile);
     manager.options.config_version = Some(config_version);
 
     let mut root = lockfile::Package::default();
     let mut needs_new_lockfile = !matches!(load_result, lockfile::LoadResult::Ok { .. })
-        || (load_result.ok().lockfile.buffers.dependencies.is_empty()
+        || (manager.lockfile.buffers.dependencies.is_empty()
             && !manager.update_requests.is_empty());
 
     manager.options.enable.set(
         Enable::FORCE_SAVE_LOCKFILE,
         manager.options.enable.force_save_lockfile()
             || changed_config_version
-            || (matches!(load_result, lockfile::LoadResult::Ok { .. })
-                // if migrated always save a new lockfile
-                && (load_result.ok().migrated != lockfile::Migrated::None
-                    // if loaded from binary and save-text-lockfile is passed
-                    || (load_result.ok().format == lockfile::Format::Binary
-                        && manager.options.save_text_lockfile.unwrap_or(false)))),
+            || matches!(
+                &load_result,
+                lockfile::LoadResult::Ok(ok)
+                    // if migrated always save a new lockfile
+                    if ok.migrated != lockfile::Migrated::None
+                        // if loaded from binary and save-text-lockfile is passed
+                        || (ok.format == lockfile::Format::Binary
+                            && manager.options.save_text_lockfile.unwrap_or(false))
+            ),
     );
 
     if manager.subcommand == Subcommand::Dedupe {
@@ -156,12 +150,12 @@ pub fn install_with_manager(
 
     match &load_result {
         lockfile::LoadResult::Err(cause) => report_lockfile_load_error(manager, cause, log_level)?,
-        lockfile::LoadResult::Ok(ok) => {
+        lockfile::LoadResult::Ok(_) => {
             if manager.subcommand == Subcommand::Update {
                 record_updating_package_versions(manager);
             }
             'differ: {
-                root = match ok.lockfile.root_package() {
+                root = match manager.lockfile.root_package() {
                     Some(r) => r,
                     None => {
                         needs_new_lockfile = true;
@@ -183,83 +177,42 @@ pub fn install_with_manager(
                 let source_copy = root_package_json_source(manager, root_package_json_path, true)?;
 
                 let mut resolver: () = ();
-                // `parse` needs `manager`, `manager.log` and a fresh
-                // stack `lockfile` simultaneously. Route through raw ptrs so
-                // borrowck doesn't see overlapping `&mut PackageManager` /
-                // `&mut Lockfile`.
-                {
-                    // `log_mut()` reads the BACKREF `self.log: *mut Log` and
-                    // returns the disjoint CLI `Log` allocation (lifetime
-                    // decoupled from `&self`), so call it safely through
-                    // `manager` *before* establishing the raw-ptr split — no
-                    // borrow on `*manager` survives into the `&mut *mgr` below.
-                    let log = manager.log_mut();
-                    let mgr: *mut PackageManager = manager;
-                    maybe_root.parse(
-                        &mut lockfile,
-                        // SAFETY: `mgr` is the sole provenance root for `*manager`; `log` is a
-                        // disjoint backref and `lockfile` is a stack local, so this `&mut` is unique.
-                        unsafe { &mut *mgr },
-                        log,
-                        &source_copy,
-                        &mut resolver,
-                        Features::main(),
-                    )?;
-                }
+                let log = manager.log;
+                let (root_ctx, ctx) = manager.root_parse_context();
+                maybe_root.parse(
+                    &mut lockfile,
+                    ctx,
+                    log,
+                    &source_copy,
+                    &mut resolver,
+                    PackageKind::Main(root_ctx),
+                    Features::main(),
+                )?;
                 if PackageJSONEditor::steers_catalogs_to_latest(manager) {
                     PackageJSONEditor::steer_used_catalogs_to_latest(manager, Some(&mut lockfile))?;
                 }
-                let mut mapping = vec![invalid_package_id; maybe_root.dependencies.len as usize];
+                let mut mapping =
+                    vec![OptionalDependencyID::NONE; maybe_root.dependencies.len as usize];
 
-                // `Diff::generate` (in lockfile_real::package) needs `manager`,
-                // `manager.log`, `manager.lockfile` and a
-                // fresh `lockfile` simultaneously. Route through raw ptrs to satisfy
-                // borrowck.
-                manager.summary = {
-                    // `log_mut()` returns the disjoint CLI `Log` allocation
-                    // (BACKREF field, lifetime decoupled from `&self`); read it
-                    // and the `to_update` scalar safely through `manager`
-                    // *before* establishing the raw-ptr split so no borrow on
-                    // `*manager` survives into `mgr`'s `&mut` reborrows below.
-                    let log = manager.log_mut();
-                    let to_update = manager.to_update;
-                    let mgr: *mut PackageManager = manager;
-                    // SAFETY: `mgr` is the sole provenance root for the manager
-                    // from here on; `Diff::generate` reborrows disjoint fields
-                    // (`lockfile`, `update_requests`) through it. No other live
-                    // `&mut` to `*mgr` exists across the call.
-                    let from_lockfile: *mut Lockfile = unsafe { &raw mut *(*mgr).lockfile };
-                    let update_requests = if to_update {
-                        // SAFETY: shared reborrow of a field disjoint from `lockfile`; `mgr` is the
-                        // sole provenance root and `Diff::generate` does not mutate `update_requests`.
-                        Some(unsafe { &(&(*mgr).update_requests)[..] })
-                    } else {
-                        None
-                    };
-                    Diff::generate(
-                        // SAFETY: `mgr` is the sole provenance root; `Diff::generate` touches only
-                        // `PackageManager` fields disjoint from `lockfile`/`update_requests` via this.
-                        unsafe { &mut *mgr },
-                        log,
-                        // SAFETY: `from_lockfile` projects `(*mgr).lockfile`; `Diff::generate` never
-                        // reaches `manager.lockfile` through the `&mut *mgr` arg, so this is unique.
-                        unsafe { &mut *from_lockfile },
-                        &mut lockfile,
-                        &root,
-                        &maybe_root,
-                        update_requests,
-                        Some(&mut mapping[..]),
-                    )?
-                };
+                manager.summary = Diff::generate(
+                    manager,
+                    log,
+                    &mut lockfile,
+                    &root,
+                    &maybe_root,
+                    manager.to_update,
+                    Some(&mut mapping[..]),
+                )?;
 
-                // package.json has the rules of `packageExtensions`, the lockfile what they added.
+                // package.json has the `packageExtensions` themselves, and the lockfile has what
+                // they added.
                 manager.lockfile.package_extensions.rules =
                     core::mem::take(&mut lockfile.package_extensions.rules);
                 let mut extension_rows: Vec<DependencyID> = Vec::new();
                 if !manager.lockfile.package_extensions.is_empty() {
-                    let log = manager.log_mut();
+                    let log = manager.log;
                     if let Some((rows, removed)) =
-                        manager.lockfile.reconcile_package_extensions(log)?
+                        manager.lockfile.reconcile_package_extensions(log)
                     {
                         manager.summary.package_extensions_changed = true;
                         manager.summary.removed_extension_rows = removed;
@@ -272,9 +225,10 @@ pub fn install_with_manager(
                 let left_out = core::mem::take(&mut manager.summary.members_left_out);
                 if manager.summary.changes_dependencies() {
                     manager.summary.add += left_out.len() as u32;
+                    manager.summary.second_entries.clear();
                 } else {
                     for &row in left_out.iter().rev() {
-                        let _ = (lockfile.buffers.dependencies)
+                        let _ = (lockfile.buffers.dependencies.as_mut_vec())
                             .remove((maybe_root.dependencies.off + row) as usize);
                         let _ = mapping.remove(row as usize);
                         maybe_root.dependencies.len -= 1;
@@ -288,10 +242,10 @@ pub fn install_with_manager(
                     .self_contained_workspaces
                     .clear_retaining_capacity();
                 for key in lockfile.self_contained_workspaces.keys() {
-                    manager.lockfile.self_contained_workspaces.put(*key, ())?;
+                    manager.lockfile.self_contained_workspaces.put(*key, ());
                 }
                 manager.lockfile.linked_members = core::mem::take(&mut lockfile.linked_members);
-                // Nor does the lockfile's record of `trustedDependencies` decide.
+                // The lockfile's record of `trustedDependencies` doesn't decide either.
                 manager.lockfile.trusted_dependencies = lockfile.trusted_dependencies.take();
                 if manager.subcommand == Subcommand::Dedupe {
                     crate::dedupe::dedupe_after_differ(manager);
@@ -314,14 +268,9 @@ pub fn install_with_manager(
 
                 if !had_any_diffs {
                     // always grab latest scripts for root package
-                    maybe_root
-                        .scripts
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    builder.allocate()?;
-                    lf.packages.items_scripts_mut()[0] = maybe_root
+                    lf.packages.items_scripts_mut()[PackageID::ROOT] = maybe_root
                         .scripts
                         .clone_into(&lockfile.buffers.string_bytes, builder);
-                    builder.clamp();
                     if bare_update {
                         transitive = TransitiveUpdate::plan(manager, &direct_deps_before)?;
                         transitive.enqueue(manager)?;
@@ -331,54 +280,33 @@ pub fn install_with_manager(
                     let new_dependencies =
                         maybe_root.dependencies.get(&lockfile.buffers.dependencies);
 
-                    let kept_pruned: Vec<(Dependency, PackageID)> =
-                        if summary.pruned_workspaces.is_empty() {
-                            Vec::new()
-                        } else {
-                            root.dependencies
-                                .get(&lf.dependencies[..])
-                                .iter()
-                                .zip(root.resolutions.get(&lf.resolutions[..]))
-                                .filter(|(dep, _)| {
-                                    dep.behavior.is_workspace()
-                                        && summary.pruned_workspaces.contains(&dep.name_hash)
-                                })
-                                .map(|(dep, &res)| (dep.clone(), res))
-                                .collect()
-                        };
-
-                    for new_dep in new_dependencies {
-                        new_dep.count(&lockfile.buffers.string_bytes, builder);
-                    }
-
-                    for path in lockfile.workspace_paths.values() {
-                        builder.count(path.slice(&lockfile.buffers.string_bytes));
-                    }
-                    for version in lockfile.workspace_versions.values() {
-                        version.count(&lockfile.buffers.string_bytes, builder);
-                    }
-                    for patch_dep in lockfile.patched_dependencies.values() {
-                        builder.count(patch_dep.path.slice(&lockfile.buffers.string_bytes));
-                    }
-
-                    lockfile
-                        .overrides
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    lockfile
-                        .catalogs
-                        .count(&lockfile.buffers.string_bytes, builder);
-                    maybe_root
-                        .scripts
-                        .count(&lockfile.buffers.string_bytes, builder);
+                    let kept_pruned: Vec<(Dependency, OptionalPackageID)> = if summary
+                        .pruned_workspaces
+                        .is_empty()
+                        && summary.second_entries.is_empty()
+                    {
+                        Vec::new()
+                    } else {
+                        root.dependencies
+                            .get(lf.dependencies)
+                            .iter()
+                            .zip(root.resolutions.get(lf.resolutions))
+                            .enumerate()
+                            .filter(|(i, (dep, _))| {
+                                summary.second_entries.contains(&(*i as u32))
+                                    || (dep.behavior.is_workspace()
+                                        && summary.pruned_workspaces.contains(&dep.name_hash))
+                            })
+                            .map(|(_, (dep, &res))| (dep.clone(), res))
+                            .collect()
+                    };
 
                     let off = lf.dependencies.len() as u32;
                     let len = (new_dependencies.len() + kept_pruned.len()) as u32;
-                    let old_resolutions_list = lf.packages.items_resolutions()[0];
-                    lf.packages.items_dependencies_mut()[0] =
-                        lockfile::DependencySlice::new(off, len);
-                    lf.packages.items_resolutions_mut()[0] =
-                        lockfile::PackageIDSlice::new(off, len);
-                    builder.allocate()?;
+                    let rows = lockfile::DependencySlice::new(off, len);
+                    lf.packages.items_dependencies_mut()[PackageID::ROOT] = rows;
+                    lf.packages.items_resolutions_mut()[PackageID::ROOT] =
+                        lockfile::ResolutionSlice::new(off, len);
 
                     let all_name_hashes: Vec<PackageNameHash> = if !summary.overrides_changed {
                         Vec::new()
@@ -405,23 +333,13 @@ pub fn install_with_manager(
                     lf.dependencies.reserve(len as usize);
                     lf.resolutions.reserve(len as usize);
 
-                    // copy `old_resolutions` to a temporary Vec —
-                    // the slice indexes into `buffers.resolutions`, which we're
-                    // about to grow via spare-capacity writes / `set_len` below.
-                    let old_resolutions: Vec<PackageID> =
-                        old_resolutions_list.get(lf.resolutions).to_vec();
-
                     // `extend_from_fn`
-                    // writes into `spare_capacity_mut()` then bumps `len`, so we
+                    // writes into spare capacity then bumps `len`, so we
                     // never form `&mut [T]` over uninitialized storage and never drop garbage.
                     debug_assert_eq!(lf.dependencies.len(), off as usize);
                     debug_assert_eq!(lf.resolutions.len(), off as usize);
-                    bun_core::vec::extend_from_fn(lf.dependencies, len as usize, |_| {
-                        Dependency::default()
-                    });
-                    bun_core::vec::extend_from_fn(lf.resolutions, len as usize, |_| {
-                        invalid_package_id
-                    });
+                    (lf.dependencies).extend_from_fn(len as usize, |_| Dependency::default());
+                    (lf.resolutions).extend_from_fn(len as usize, |_| OptionalPackageID::NONE);
                     debug_assert_eq!(lf.dependencies.len(), (off + len) as usize);
                     debug_assert_eq!(lf.resolutions.len(), (off + len) as usize);
 
@@ -431,18 +349,18 @@ pub fn install_with_manager(
                             &lockfile.buffers.string_bytes,
                             builder,
                         )?;
-                        lf.dependencies[off as usize + i] = cloned;
-                        if mapping[i] != invalid_package_id {
-                            lf.resolutions[off as usize + i] = old_resolutions[mapping[i] as usize];
+                        lf.dependencies[rows.at(i)] = cloned;
+                        if let Some(old) = mapping[i].get() {
+                            lf.resolutions[rows.at(i)] = lf.resolutions[old];
                         }
                     }
                     for (k, (dep, res)) in kept_pruned.into_iter().enumerate() {
-                        let slot = off as usize + new_dependencies.len() + k;
+                        let slot = rows.at(new_dependencies.len() + k);
                         lf.dependencies[slot] = dep;
                         lf.resolutions[slot] = res;
                     }
 
-                    lf.packages.items_scripts_mut()[0] = maybe_root
+                    lf.packages.items_scripts_mut()[PackageID::ROOT] = maybe_root
                         .scripts
                         .clone_into(&lockfile.buffers.string_bytes, builder);
 
@@ -512,15 +430,42 @@ pub fn install_with_manager(
                         }
                     }
 
-                    builder.clamp();
+                    manager
+                        .summary
+                        .overridden_names
+                        .clone_from(&all_name_hashes);
+                    Diff::keep_while_refreshing(manager, PackageID::ROOT, root.dependencies, rows);
 
                     let invalidates_rows = (manager.summary.overrides_changed
                         && !all_name_hashes.is_empty())
                         || manager.summary.catalogs_changed;
-                    let mut pinned_rows = DynamicBitSet::default();
+                    let mut pinned_rows = IdSet::default();
                     if bare_update {
                         transitive = TransitiveUpdate::plan(manager, &direct_deps_before)?;
                         pinned_rows = transitive.enqueue(manager)?;
+                    }
+
+                    // Split this into two passes because the below may allocate memory or invalidate pointers
+                    let unmapped =
+                        |manager: &PackageManager, workspaces: bool| -> Vec<DependencyID> {
+                            (mapping.iter().enumerate())
+                                .filter(|(_, mapped)| mapped.is_none())
+                                .map(|(i, _)| rows.at(i))
+                                .filter(|&row| {
+                                    let row = &manager.lockfile.buffers.dependencies[row];
+                                    row.behavior.is_workspace() == workspaces
+                                })
+                                .collect()
+                        };
+                    let has_new_rows = manager.summary.add > 0 || manager.summary.update > 0;
+                    // Workspaces come first. A `catalog:` dependency that gets re-resolved below can
+                    // only link to a workspace that the root's own dependency on it has resolved.
+                    if has_new_rows {
+                        let _ = manager.get_cache_directory();
+                        let _ = manager.get_temporary_directory();
+                        for row in unmapped(manager, true) {
+                            enqueue_row(manager, row);
+                        }
                     }
 
                     if invalidates_rows {
@@ -540,27 +485,21 @@ pub fn install_with_manager(
                         reresolve_owned_rows(manager, &pinned_rows, |dependency| {
                             all_name_hashes.binary_search(&dependency.name_hash).is_ok()
                                 || (catalogs_changed
-                                    && dependency.version.tag == DependencyVersionTag::Catalog)
+                                    && dependency.version.tag() == DependencyVersionTag::Catalog)
                                 || catalog_overridden
                                     .binary_search(&dependency.name_hash)
                                     .is_ok()
                         });
                     }
 
-                    // Split this into two passes because the below may allocate memory or invalidate pointers
-                    if manager.summary.add > 0 || manager.summary.update > 0 {
-                        let _ = manager.get_cache_directory();
-                        let _ = manager.get_temporary_directory();
-
-                        for (i, _) in (mapping.iter().enumerate())
-                            .filter(|&(_, &mapped)| mapped == invalid_package_id)
-                        {
-                            enqueue_row(manager, off + i as DependencyID);
+                    if has_new_rows {
+                        for row in unmapped(manager, false) {
+                            enqueue_row(manager, row);
                         }
                     }
 
                     for row in extension_rows {
-                        manager.lockfile.buffers.resolutions[row as usize] = invalid_package_id;
+                        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
                         enqueue_row(manager, row);
                     }
 
@@ -621,11 +560,18 @@ pub fn install_with_manager(
         resolve_peers_without_waiting(manager)?;
     }
 
+    // `TransitiveUpdate::plan` only saw the versions in bun.lock. A direct dependency that `--latest`
+    // moves to a new major can have different dependencies and peer ranges.
+    let moved_direct = (bare_update
+        && manager.options.do_.update_to_latest()
+        && !manager.options.do_.update_direct_only())
+    .then_some(&direct_deps_before);
     if manager.pending_task_count() > 0
         || manager.peer_dependencies.readable_length() > 0
         || !named.latest_rows.is_empty()
+        || moved_direct.is_some()
     {
-        resolve_pending_tasks(manager, &root, log_level, &mut named)?;
+        resolve_pending_tasks(manager, &root, log_level, &mut named, moved_direct)?;
     }
 
     if manager.summary.changes_resolutions()
@@ -633,10 +579,17 @@ pub fn install_with_manager(
         && reresolve_links_to_dropped_workspaces(manager)
         && (manager.pending_task_count() > 0 || manager.peer_dependencies.readable_length() > 0)
     {
-        resolve_pending_tasks(manager, &root, log_level, &mut NamedUpdates::default())?;
+        resolve_pending_tasks(
+            manager,
+            &root,
+            log_level,
+            &mut NamedUpdates::default(),
+            None,
+        )?;
     }
 
-    // `--depth 0`: a transitive edge that shared the old package with a moved entry stays.
+    // With `--depth 0`, a transitive dependency that shared the old package with a moved dependency
+    // stays where it is.
     let direct_only = manager.options.do_.update_direct_only();
     direct_deps_before.redirect_dependents(&mut manager.lockfile, direct_only);
     transitive.redirect_dependents(&mut manager.lockfile);
@@ -648,25 +601,11 @@ pub fn install_with_manager(
     manager.log_held();
     transitive.print_plan(manager, &direct_deps_before, &named.moved);
     print_kept_patched(manager);
+    warn_unchecked_sources(manager);
 
-    match core::mem::take(&mut manager.deprecated_transitive) {
-        0 => {}
-        count => manager.log_mut().add_warning_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!(
-                "{} deprecated {} among the dependencies of dependencies (--verbose lists them)",
-                count,
-                if count == 1 { "version" } else { "versions" },
-            ),
-        ),
-    }
-
-    let had_errors_before_cleaning_lockfile = manager.log_mut().has_errors();
-    manager
-        .log_mut()
-        .print(std::ptr::from_mut(Output::error_writer()))?;
-    manager.log_mut().reset();
+    let had_errors_before_cleaning_lockfile = manager.log.has_errors();
+    manager.log.print(Output::error_writer())?;
+    manager.log.reset();
     super::add_catalog::refuse_declared_positionals(manager);
     super::package_json_write_back::fold_resolved_positionals(manager);
 
@@ -699,17 +638,18 @@ pub fn install_with_manager(
             clean_lockfile(manager, log_level)?;
             root = *manager.lockfile.packages.get(0);
         }
-        if !manager.lockfile.overrides.is_empty() && !manager.options.dry_run {
+        // A frozen install takes the versions that the lockfile has.
+        let is_frozen = manager.options.enable.frozen_lockfile()
+            && !matches!(load_result, lockfile::LoadResult::NotFound);
+        if !manager.lockfile.overrides.is_empty() && !manager.options.dry_run && !is_frozen {
             let outside = rows_outside_overrides(&manager.lockfile);
             if !outside.is_empty() {
-                let frozen = manager.options.enable.frozen_lockfile()
-                    && !matches!(load_result, lockfile::LoadResult::NotFound);
                 moved_by_overrides = reresolve_rows_outside_overrides(
                     manager,
                     outside,
-                    frozen.then(|| loaded_lockfile_name(&load_result)),
                     root_package_json_path,
                     &mut root,
+                    &lockfile_before_clean,
                     log_level,
                 )?;
                 had_any_diffs |= !moved_by_overrides.is_empty();
@@ -717,12 +657,11 @@ pub fn install_with_manager(
         }
 
         if manager.options.security_scanner.is_some() {
-            // Another package manager's lockfile says nothing about what the scanner has seen.
-            let loaded_bun_lockfile = lockfile_before_clean.loaded_package_count > 0
+            // Another package manager's lockfile doesn't say what the scanner has already seen.
+            let loaded_bun_lockfile = lockfile_before_clean.loaded_package_count.index() > 0
                 && load_result.migrated_from().is_none();
             run_security_scanner(
                 manager,
-                ctx,
                 original_cwd,
                 &lockfile_before_clean,
                 &named.moved,
@@ -734,16 +673,9 @@ pub fn install_with_manager(
 
     // append scripts to lockfile before generating new metahash
     manager.load_root_lifecycle_scripts(&root);
-    struct ClearRootLifecycleScripts(*mut PackageManager);
-    impl Drop for ClearRootLifecycleScripts {
-        fn drop(&mut self) {
-            // SAFETY: the pointer was derived from the live exclusive `manager`
-            // borrow; this runs once at scope exit (before `manager` is returned
-            // to the caller) and is the sole access to it at that instant.
-            unsafe { (*self.0).root_lifecycle_scripts = None };
-        }
-    }
-    let _clear_root_lifecycle_scripts = ClearRootLifecycleScripts(&raw mut *manager);
+    let mut clear_root_lifecycle_scripts =
+        scopeguard::guard(manager, |manager| manager.root_lifecycle_scripts = None);
+    let manager = &mut **clear_root_lifecycle_scripts;
 
     if let Some(root_scripts) = &manager.root_lifecycle_scripts {
         root_scripts.append_to_lockfile(&mut manager.lockfile);
@@ -757,7 +689,7 @@ pub fn install_with_manager(
         let packages = &lockfile.packages;
         let string_bytes = lockfile.buffers.string_bytes.as_slice();
         let lockfile_scripts = &mut lockfile.scripts;
-        for pkg_i in 0..packages.len() {
+        for pkg_i in packages.items_resolution().ids() {
             let resolution = packages.items_resolution()[pkg_i];
             if resolution.tag != ResolutionTag::Workspace {
                 continue;
@@ -771,11 +703,11 @@ pub fn install_with_manager(
             let (first_index, _, entries) =
                 scripts.get_script_entries(string_bytes, ResolutionTag::Workspace, add_node_gyp);
 
-            // -1: its only scripts are preprepare or postprepare, which do not run for a workspace.
-            if first_index != -1 {
-                for (i, maybe_entry) in entries.into_iter().enumerate() {
+            // None: its only scripts are preprepare or postprepare, which do not run for a workspace.
+            if first_index.is_some() {
+                for (maybe_entry, hook) in entries.into_iter().zip(lockfile_scripts.hooks_mut()) {
                     if let Some(entry) = maybe_entry {
-                        lockfile_scripts.hook_mut(i).push(entry);
+                        hook.push(entry);
                     }
                 }
             }
@@ -792,36 +724,28 @@ pub fn install_with_manager(
         && !matches!(load_result, lockfile::LoadResult::NotFound)
     {
         'frozen_lockfile: {
-            let mut changed_section = frozen_changed_section(manager, root_package_json_path);
+            let changed_section = frozen_changed_section(manager, root_package_json_path);
             if changed_section.is_none() {
-                // Only an install stores a hash in bun.lockb: it covers lifecycle scripts too.
+                // Only an install stores a hash in bun.lockb. The hash covers lifecycle scripts
+                // too.
                 let same_packages = if load_result.loaded_from_text_lockfile()
                     || load_result.migrated_from().is_some()
                     || manager.lockfile.meta_hash == [0; 32]
                 {
-                    bun_core::handle_oom(Lockfile::eql(
+                    Lockfile::eql(
                         &manager.lockfile,
                         &lockfile_before_clean,
-                        lockfile_before_clean.loaded_package_count as usize,
-                    ))
+                        lockfile_before_clean.loaded_package_count.index(),
+                    )
                 } else {
-                    !(manager
-                        .lockfile
-                        .has_meta_hash_changed(
-                            PackageManager::verbose_install()
-                                || manager.options.do_.print_meta_hash_string(),
-                            packages_len_before_install,
-                        )
-                        .unwrap_or(false))
+                    !manager.lockfile.has_meta_hash_changed(
+                        PackageManager::verbose_install()
+                            || manager.options.do_.print_meta_hash_string(),
+                        packages_len_before_install,
+                    )
                 };
                 if same_packages {
-                    // Same packages, other rows: a save would rewrite it. A migration is exempt.
-                    if load_result.migrated_from().is_some()
-                        || !manager.summary.changes_dependencies()
-                    {
-                        break 'frozen_lockfile;
-                    }
-                    changed_section = Some("dependencies");
+                    break 'frozen_lockfile;
                 }
             }
 
@@ -829,11 +753,18 @@ pub fn install_with_manager(
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
                 );
+                let lockfile_name = loaded_lockfile_name(&load_result);
                 if let Some(section) = changed_section {
                     bun_core::note!(
                         "{} in package.json changed since {} was saved",
                         section,
-                        loaded_lockfile_name(&load_result)
+                        lockfile_name
+                    );
+                } else if let Some(change) = &manager.summary.first_change {
+                    bun_core::note!(
+                        "dependencies in package.json changed since {} was saved: {}",
+                        lockfile_name,
+                        change
                     );
                 }
                 bun_core::note!(
@@ -862,38 +793,30 @@ pub fn install_with_manager(
     }
     super::patch_package::write_pending_patch(manager)?;
 
-    // BACKREF: `manager.lockfile` is a `Box<Lockfile>` whose allocation is
-    // never replaced for the remainder of this function (only its fields
-    // mutate). Wrap once as `ParentRef` so the two `save_lockfile` read sites
-    // below deref through the safe abstraction instead of per-site raw deref.
-    let lockfile_before_install = bun_ptr::ParentRef::<Lockfile>::new(&*manager.lockfile);
-
     let save_format = load_result.save_format(&manager.options);
 
     if manager.options.lockfile_only {
         if log_level != Options::LogLevel::Silent {
-            manager
-                .log_mut()
-                .print(std::ptr::from_mut(Output::error_writer()))?;
+            manager.log.print(Output::error_writer())?;
         }
-        if had_errors_before_cleaning_lockfile || manager.log_mut().has_errors() {
+        if had_errors_before_cleaning_lockfile || manager.log.has_errors() {
             Global::crash();
         }
         // save the lockfile and exit. make sure metahash is generated for binary lockfile
-        return save_lockfile_only(
+        save_lockfile_only(
             manager,
             ctx,
             &load_result,
             save_format,
             had_any_diffs,
-            lockfile_before_install,
             packages_len_before_install,
             log_level,
         );
+        return Ok(());
     }
 
     let (workspace_filters, install_root_dependencies) =
-        get_workspace_filters(manager, original_cwd)?;
+        get_workspace_filters(manager, original_cwd);
     // `workspace_filters` drops at end of scope
 
     let isolated = NodeLinker::Isolated
@@ -913,7 +836,6 @@ pub fn install_with_manager(
             root_package_json_path,
             had_errors_before_cleaning_lockfile,
         );
-        note_members_outside(manager);
 
         // Every workspace is a root dependency, so without a diff the workspace set is unchanged.
         if had_any_diffs {
@@ -930,7 +852,6 @@ pub fn install_with_manager(
         let mut summary = if isolated {
             install_isolated_packages(
                 manager,
-                ctx,
                 install_root_dependencies,
                 &workspace_filters,
                 None,
@@ -939,14 +860,14 @@ pub fn install_with_manager(
         } else {
             install_hoisted_packages(
                 manager,
-                ctx,
                 &workspace_filters,
                 install_root_dependencies,
                 log_level,
                 None,
             )?
         };
-        summary.fail += manager.report_offline_misses(&summary.offline_misses, &[0], isolated)?;
+        summary.fail +=
+            manager.report_offline_misses(&summary.offline_misses, &[PackageID::ROOT], isolated)?;
         if !isolated && warn_incorrect_peers {
             let served = lockfile::tree::served_peers(&manager.lockfile);
             manager.warn_incorrect_peers(&served);
@@ -971,15 +892,14 @@ pub fn install_with_manager(
         warn_unsupported_platform(manager, &workspace_filters, install_root_dependencies);
     }
     if log_level != Options::LogLevel::Silent {
-        manager
-            .log_mut()
-            .print(std::ptr::from_mut(Output::error_writer()))?;
+        manager.log.print(Output::error_writer())?;
     }
-    if had_errors_before_cleaning_lockfile || manager.log_mut().has_errors() {
+    if had_errors_before_cleaning_lockfile || manager.log.has_errors() {
         Global::crash();
     }
 
-    // Deleted while the rest of this function runs; its end waits for the deletion.
+    // Deleted in the background while the rest of this function runs. The end of the function waits
+    // for the deletion.
     let _old_modules_removal = (install_summary.old_modules.as_ref())
         .filter(|_| install_summary.fail == 0)
         .map(crate::prune::OldModules::remove);
@@ -991,13 +911,13 @@ pub fn install_with_manager(
             && if load_result.loaded_from_text_lockfile() && save_format == lockfile::Format::Text {
                 !manager.lockfile.eql(
                     &lockfile_before_clean,
-                    lockfile_before_clean.loaded_package_count as usize,
-                )?
+                    lockfile_before_clean.loaded_package_count.index(),
+                )
             } else {
                 manager.lockfile.has_meta_hash_changed(
                     PackageManager::verbose_install() || manager.options.do_.print_meta_hash_string(),
                     packages_len_before_install.min(manager.lockfile.packages.len()),
-                )?
+                )
             };
 
     // It's unnecessary work to re-save the lockfile if there are no changes.
@@ -1011,9 +931,12 @@ pub fn install_with_manager(
             && (did_meta_hash_change
                 || had_any_diffs
                 || !manager.update_requests.is_empty()
-                || (matches!(load_result, lockfile::LoadResult::Ok { .. })
-                    && (load_result.ok().serializer_result.packages_need_update
-                        || load_result.ok().serializer_result.migrated_from_lockb_v2))
+                || matches!(
+                    &load_result,
+                    lockfile::LoadResult::Ok(ok)
+                        if ok.serializer_result.packages_need_update
+                            || ok.serializer_result.migrated_from_lockb_v2
+                )
                 || manager.lockfile.is_empty()
                 || manager.options.enable.force_save_lockfile()));
 
@@ -1024,14 +947,13 @@ pub fn install_with_manager(
             &load_result,
             save_format,
             had_any_diffs,
-            lockfile_before_install.get(),
             packages_len_before_install,
             log_level,
-        )?;
+        );
     }
 
     // Before root lifecycle scripts, which exit the process on failure.
-    super::package_json_write_back::flush(manager)?;
+    super::package_json_write_back::flush(manager);
 
     // These folders are removed only after the save. If the save fails, bun exits above, and
     // bun.lock and package.json still refer to them.
@@ -1042,13 +964,11 @@ pub fn install_with_manager(
     }
     let runs_root_scripts =
         manager.options.do_.run_scripts() && install_root_dependencies && !manager.options.global;
-    // `skipped > 0` means that parts of an earlier install are still in place. Folders that the
-    // root's scripts created may be removed too, so this only runs if they run again afterwards.
+    // `skipped > 0` means part of an earlier install is still on disk.
     if !install_summary.places.is_empty()
         && install_summary.success > 0
         && install_summary.skipped > 0
         && install_summary.fail == 0
-        && (runs_root_scripts || manager.root_lifecycle_scripts.is_none())
     {
         crate::prune::remove_copies_of_the_older_layout(
             manager,
@@ -1070,7 +990,7 @@ pub fn install_with_manager(
     }
 
     if runs_root_scripts {
-        run_root_lifecycle_scripts(manager, ctx, log_level)?;
+        run_root_lifecycle_scripts(manager, log_level)?;
     }
 
     if log_level != Options::LogLevel::Silent {
@@ -1095,23 +1015,7 @@ pub fn install_with_manager(
 // ─── runAndWaitFn closure family ──────────────────────────────────────────
 // A const-generic struct + three thin wrapper fns.
 
-/// `RunTasksCallbacks` impl for the void-callback `runTasks` call inside
-/// `runAndWaitFn::isDone` (no hooks, `progress_bar = true`). Only these
-/// flags differ from the default.
-struct InstallWaitCallbacks;
-impl RunTasksCallbacks for InstallWaitCallbacks {
-    type Ctx = ();
-    const PROGRESS_BAR: bool = true;
-}
-
 struct RunAndWaitClosure<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool> {
-    // The caller also holds the same
-    // pointer to call `sleepUntil`. Storing `&mut PackageManager` would alias the outer
-    // borrow in `run_and_wait`. Keep a raw pointer; `run_and_wait` derives this pointer
-    // first and then reborrows *through it* for the `sleep_until` receiver, so both the
-    // receiver and the callback's reborrow share the same raw provenance root.
-    // See `run_and_wait` for the remaining `tick`/`event_loop` overlap note.
-    manager: *mut PackageManager,
     err: Option<crate::Error>,
     /// The wait also ends once only the deferred peers are left to resolve. The tarballs that are
     /// still being downloaded then do not hold up the requests that the peers need.
@@ -1121,14 +1025,7 @@ struct RunAndWaitClosure<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool> {
 impl<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool>
     RunAndWaitClosure<CHECK_PEERS, ONLY_PRE_PATCH>
 {
-    fn is_done(closure: &mut Self) -> bool {
-        // SAFETY: `closure.manager` is the raw provenance root set in `run_and_wait`.
-        // `sleep_until` is now an associated fn taking `*mut PackageManager` and
-        // `AnyEventLoop::tick_raw` reborrows the event loop only *between* `is_done`
-        // calls, so this `&mut PackageManager` is the unique live borrow for the
-        // duration of the callback (no `&mut event_loop` straddles it). The original
-        // `this: &mut` in `run_and_wait` is dead past the `let mgr = ...` line.
-        let this = unsafe { &mut *closure.manager };
+    fn is_done(closure: &mut Self, this: &mut PackageManager) -> bool {
         loop {
             if CHECK_PEERS {
                 if let Err(err) = this.process_peer_dependency_list() {
@@ -1139,13 +1036,8 @@ impl<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool>
 
             this.drain_dependency_list();
 
-            // void RunTasksCallbacks — the trait dispatch needs a
-            // concrete `RunTasksCallbacks` impl; `extract_ctx` collapses to `()` so we
-            // do NOT pass `this` as both receiver and ctx (would alias `&mut`).
             let log_level = this.options.log_level;
-            if let Err(err) =
-                run_tasks::<InstallWaitCallbacks>(this, &mut (), CHECK_PEERS, log_level)
-            {
+            if let Err(err) = run_tasks(this, Caller::Resolver, CHECK_PEERS, log_level) {
                 closure.err = Some(err);
                 return true;
             }
@@ -1168,7 +1060,7 @@ impl<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool>
         let pending_tasks = this.pending_task_count();
 
         if PackageManager::verbose_install() && pending_tasks > 0 {
-            if PackageManager::has_enough_time_passed_between_waiting_messages() {
+            if this.has_enough_time_passed_between_waiting_messages() {
                 bun_core::pretty_errorln!(
                     "<d>[PackageManager]<r> waiting for {} tasks\n",
                     pending_tasks,
@@ -1180,25 +1072,12 @@ impl<const CHECK_PEERS: bool, const ONLY_PRE_PATCH: bool>
     }
 
     fn run_and_wait(this: &mut PackageManager, stops_for_peers: bool) -> crate::Result<()> {
-        // Derive the raw pointer first and route *every* manager access through it.
-        // Previously `closure.manager` was taken from `this`, then `this` was reborrowed
-        // into `sleep_until`'s `&mut self` — under Stacked Borrows that reborrow popped
-        // the raw pointer's tag, so the later `&mut *closure.manager` in `is_done` used
-        // an invalidated provenance. Now `mgr` is the root: both the `sleep_until`
-        // receiver and the closure share it, and `this` is never touched again.
-        let mgr: *mut PackageManager = this;
         let mut closure = RunAndWaitClosure::<CHECK_PEERS, ONLY_PRE_PATCH> {
-            manager: mgr,
             err: None,
             stops_for_peers,
         };
 
-        // SAFETY: `mgr` was just derived from the live exclusive `this` borrow above and
-        // is the sole access path for the manager from here on. `sleep_until` takes the
-        // raw pointer directly (no `&mut self` receiver) and `tick_raw` holds no
-        // `&mut event_loop` across `is_done`, so `closure.manager`'s reborrow inside the
-        // callback never invalidates a live tag.
-        unsafe { PackageManager::sleep_until(mgr, &mut closure, Self::is_done) };
+        this.sleep_until(|this| Self::is_done(&mut closure, this));
 
         if let Some(err) = closure.err {
             return Err(err);
@@ -1282,7 +1161,7 @@ fn print_install_summary(
             && (this.update_requests.is_empty() || this.subcommand == Subcommand::Update)
         {
             // Hot no-op path (install/fastify bench): kept inline.
-            let count = this.lockfile.packages.len() as PackageID;
+            let count = this.lockfile.packages.len() as u32;
             let note = if this.subcommand == Subcommand::Update && this.wrote_package_json {
                 "up to date, package.json synced"
             } else {
@@ -1337,22 +1216,11 @@ fn print_summary_tree(
     install_summary: &PackageInstallSummary,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
-    // `Tree::print` reads `manager.{subcommand, workspace_name_hash, update_target_workspaces, updating_packages}` and writes `manager.{track_installed_bin, kept_patched_text, manifests}`, none overlapping the `Printer`'s `lockfile` / `options` / `update_requests` borrows.
-    let mgr: *mut PackageManager = this;
-    // `mgr` is the sole provenance root from here through the `Tree::print`
-    // call; the `Printer` reborrows shared `lockfile` / `options` /
-    // `update_requests`, and the `&mut *mgr` passed to `Tree::print` only
-    // touches disjoint `PackageManager` fields. Wrapped once as `ParentRef`
-    // so the three read-only field reborrows go through safe `Deref`
-    // instead of three per-site raw projections. Safe `From<NonNull>`
-    // construction — `mgr` was just derived from `&mut *this`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(mgr).expect("derived from &mut, non-null"),
-    );
+    let mut track_installed_bin = core::mem::take(&mut this.track_installed_bin);
     let printer = Printer {
-        lockfile: &mgr_ref.lockfile,
-        options: &mgr_ref.options,
-        updates: &mgr_ref.update_requests,
+        lockfile: &this.lockfile,
+        options: &this.options,
+        updates: &this.update_requests,
         successfully_installed: install_summary.successfully_installed.as_ref(),
     };
 
@@ -1360,16 +1228,17 @@ fn print_summary_tree(
     // Ensure at this point buffering is enabled.
     // We deliberately do not disable it after this.
     Output::enable_buffering();
-    let writer = Output::writer_buffered();
-    LockfilePrinter::Tree::print(
+    let writer = &mut Output::writer_buffered();
+    let print_result = LockfilePrinter::Tree::print(
         &printer,
-        // SAFETY: `mgr` is the sole provenance root; `Tree::print` writes only fields
-        // disjoint from `printer`'s shared `lockfile`/`options`/`update_requests` borrows.
-        unsafe { &mut *mgr },
+        this,
+        &mut track_installed_bin,
         writer,
         log_level,
         Output::enable_ansi_colors_stdout(),
-    )
+    );
+    this.track_installed_bin = track_installed_bin;
+    print_result
 }
 
 #[cold]
@@ -1483,7 +1352,8 @@ fn print_blocked_packages_info(summary: &PackageInstallSummary, global: bool) {
     }
 }
 
-/// Both linkers leave out what cannot run on the target: warns for what the project requires.
+/// Both linkers skip packages that can't run on the target platform. This warns about the ones that
+/// the project requires.
 #[cold]
 #[inline(never)]
 fn warn_unsupported_platform(
@@ -1495,20 +1365,17 @@ fn warn_unsupported_platform(
 
     let lockfile: &Lockfile = &manager.lockfile;
     let options = &manager.options;
-    let pkgs = lockfile.packages.slice();
+    let pkgs = &lockfile.packages;
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let rows_of = |id: PackageID| {
-        let list = pkgs.items_dependencies()[id as usize];
-        list.off..list.off + list.len
-    };
+    let rows_of = |id: PackageID| pkgs.items_dependencies()[id].ids();
 
-    let members = rows_of(0).filter(|&row| {
-        dependencies[row as usize].behavior.is_workspace()
+    let members = rows_of(PackageID::ROOT).filter(|&row| {
+        dependencies[row].behavior.is_workspace()
             && !lockfile::tree::is_filtered_dependency_or_workspace(
                 row,
-                0,
+                PackageID::ROOT,
                 workspace_filters,
                 install_root_dependencies,
                 manager,
@@ -1517,21 +1384,25 @@ fn warn_unsupported_platform(
                 &mut Default::default(),
             )
     });
-    let importers = (install_root_dependencies.then_some(0).into_iter())
-        .chain(members.map(|row| resolutions[row as usize]));
+    let importers = (install_root_dependencies
+        .then_some(PackageID::ROOT)
+        .into_iter())
+    .chain(members.filter_map(|row| resolutions[row].get()));
 
     let mut warned: Vec<PackageID> = Vec::new();
     for row in importers.flat_map(rows_of) {
-        let (dep, id) = (&dependencies[row as usize], resolutions[row as usize]);
-        if id as usize >= pkgs.len()
-            || dep.behavior.is_optional()
+        let dep = &dependencies[row];
+        let Some(id) = resolutions[row].within(pkgs.items_meta()) else {
+            continue;
+        };
+        if dep.behavior.is_optional()
             || dep.behavior.is_optional_peer()
             || !dep.behavior.is_placed(options.local_package_features)
-            || warned.contains(&id)
+            || id.is_in(&warned)
         {
             continue;
         }
-        let meta = &pkgs.items_meta()[id as usize];
+        let meta = &pkgs.items_meta()[id];
         let mut wants = String::new();
         if !meta.os.is_match(options.os) {
             wants.push_str("os ");
@@ -1545,15 +1416,14 @@ fn warn_unsupported_platform(
             continue;
         }
         warned.push(id);
-        manager.log_mut().add_warning_fmt(
+        manager.log.add_warning_fmt(
             None,
             bun_ast::Loc::EMPTY,
             format_args!(
-                "{}@{} was not installed: unsupported platform (wants {})",
-                pkgs.items_name()[id as usize].fmt(string_buf),
+                "skipping {}@{}: unsupported platform (wants {})",
+                pkgs.items_name()[id].fmt(string_buf),
                 bun_core::fmt::for_terminal(
-                    pkgs.items_resolution()[id as usize]
-                        .fmt(string_buf, bun_core::fmt::PathSep::Auto),
+                    pkgs.items_resolution()[id].fmt(string_buf, bun_core::fmt::PathSep::Auto),
                 ),
                 wants,
             ),
@@ -1561,38 +1431,13 @@ fn warn_unsupported_platform(
     }
 }
 
-/// Prints a note that names the workspaces outside the project, whose dependencies and scripts
-/// were skipped. See `Lockfile::is_member_outside`.
-fn note_members_outside(manager: &PackageManager) {
-    let lockfile: &Lockfile = &manager.lockfile;
-    let pkgs = lockfile.packages.slice();
-    let left_alone: Vec<&[u8]> = (0..pkgs.len())
-        .filter(|&id| {
-            lockfile.is_member_outside(id as PackageID)
-                && (pkgs.items_dependencies()[id].len > 0
-                    || pkgs.items_meta()[id].has_install_script())
-                && !(manager.summary.pruned_workspaces).contains(&pkgs.items_name_hash()[id])
-        })
-        .map(|id| lockfile.str(pkgs.items_resolution()[id].workspace()))
-        .collect();
-    if left_alone.is_empty() || manager.options.log_level.is_silent() {
-        return;
-    }
-    bun_core::note!(
-        "skipped the dependencies and scripts of {} workspace{} outside the project: {}",
-        left_alone.len(),
-        if left_alone.len() == 1 { "" } else { "s" },
-        lockfile::pruned_workspaces::quoted_names(&mut left_alone.iter().copied()),
-    );
-}
-
 pub(crate) fn get_workspace_filters(
     manager: &mut PackageManager,
     original_cwd: &[u8],
-) -> crate::Result<(Vec<WorkspaceFilter>, bool)> {
+) -> (Vec<WorkspaceFilter>, bool) {
     let ids = if manager.subcommand == Subcommand::Install {
         if manager.options.filter_patterns.is_empty() {
-            return Ok((Vec::new(), true));
+            return (Vec::new(), true);
         }
         WorkspaceFilter::select_workspaces(
             &manager.lockfile,
@@ -1601,13 +1446,13 @@ pub(crate) fn get_workspace_filters(
         )
     } else {
         match &manager.filtered_link_targets {
-            None => return Ok((Vec::new(), true)),
+            None => return (Vec::new(), true),
             Some(targets) => targets.package_ids(&manager.lockfile),
         }
     };
     let filters = vec![WorkspaceFilter::from_ids(ids)];
-    let install_root_dependencies = WorkspaceFilter::is_selected(&filters, 0);
-    Ok((filters, install_root_dependencies))
+    let install_root_dependencies = WorkspaceFilter::is_selected(&filters, PackageID::ROOT);
+    (filters, install_root_dependencies)
 }
 
 fn frozen_changed_section(
@@ -1615,7 +1460,7 @@ fn frozen_changed_section(
     root_package_json_path: &ZStr,
 ) -> Option<&'static str> {
     if manager.summary.overrides_changed {
-        Some(overrides_field_name(manager, root_package_json_path))
+        Some(overrides_field(manager, root_package_json_path).json_name())
     } else if manager.summary.catalogs_changed {
         Some("the catalog")
     } else if manager.summary.package_extensions_changed {
@@ -1627,19 +1472,19 @@ fn frozen_changed_section(
 
 #[cold]
 #[inline(never)]
-fn overrides_field_name(
+fn overrides_field(
     manager: &mut PackageManager,
     root_package_json_path: &ZStr,
-) -> &'static str {
-    let log = manager.log_mut();
+) -> lockfile::override_map::Field {
+    use lockfile::override_map::Field;
+    let log = manager.log;
     let WorkspacePackageJsonCacheResult::Entry(entry) = manager
         .workspace_package_json_cache
         .get_with_path(log, root_package_json_path.as_bytes(), Default::default())
     else {
-        return "overrides";
+        return Field::Overrides;
     };
-    lockfile::override_map::Field::of(&entry.root)
-        .map_or("overrides", |(field, _)| field.json_name())
+    Field::of(&entry.root).map_or(Field::Overrides, |(field, _)| field)
 }
 
 pub(crate) fn loaded_lockfile_name(load_result: &lockfile::LoadResult) -> &'static str {
@@ -1672,10 +1517,8 @@ fn report_lockfile_load_error(
     if log_level != Options::LogLevel::Silent
         && !crate::migration::reported_unsupported_lockfile_version(cause)
     {
-        if manager.log_mut().errors > 0 {
-            manager
-                .log_mut()
-                .print(std::ptr::from_mut(Output::error_writer()))?;
+        if manager.log.has_errors() {
+            manager.log.print(Output::error_writer())?;
         }
 
         Output::err(
@@ -1691,7 +1534,7 @@ fn report_lockfile_load_error(
         Output::flush();
     }
     // The lockfile is ignored from here on. Its parse errors must not fail the install.
-    manager.log_mut().reset();
+    manager.log.reset();
 
     if manager.options.enable.fail_early() {
         Global::crash();
@@ -1702,34 +1545,35 @@ fn report_lockfile_load_error(
 /// Root first, so that later rows dedupe onto what its rows append. Rows in no list are skipped.
 fn reresolve_owned_rows(
     manager: &mut PackageManager,
-    pinned_rows: &DynamicBitSet,
+    pinned_rows: &IdSet<DependencyID>,
     selects: impl Fn(&Dependency) -> bool,
 ) {
-    // Resolving appends packages and rows; only the lists present now are walked.
+    // Resolving appends packages and dependencies, so only walk the lists that exist now.
     let lists: Vec<lockfile::DependencySlice> =
         manager.lockfile.packages.items_dependencies().to_vec();
     for list in lists {
-        for dep_id in list.begin()..list.end() {
-            if pinned_rows.is_set_allow_out_of_bound(dep_id as usize, false)
-                || !selects(&manager.lockfile.buffers.dependencies[dep_id as usize])
+        for dep_id in list.ids() {
+            if pinned_rows.is_set_allow_out_of_bound(dep_id, false)
+                || !selects(&manager.lockfile.buffers.dependencies[dep_id])
             {
                 continue;
             }
-            manager.lockfile.buffers.resolutions[dep_id as usize] = invalid_package_id;
+            manager.lockfile.buffers.resolutions[dep_id] = OptionalPackageID::NONE;
             enqueue_row(manager, dep_id);
         }
     }
 }
 
 fn enqueue_row(manager: &mut PackageManager, row: DependencyID) {
-    let dependency = manager.lockfile.buffers.dependencies[row as usize].clone();
-    let resolution = manager.lockfile.buffers.resolutions[row as usize];
+    let dependency = manager.lockfile.buffers.dependencies[row].clone();
+    let resolution = manager.lockfile.buffers.resolutions[row].get();
     if let Err(err) = enqueue_dependency_with_main(manager, row, &dependency, resolution, false) {
         add_dependency_error(manager, &dependency, err);
     }
 }
 
-/// Runs when all else is resolved: a row that `clean` discards must not ask the registry.
+/// Runs once everything else is resolved, because a dependency that `clean` is going to discard
+/// must not send a request to the registry.
 #[cold]
 #[inline(never)]
 fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
@@ -1737,25 +1581,26 @@ fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
         let lockfile: &Lockfile = &manager.lockfile;
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let pkg_resolutions = lockfile.packages.items_resolution();
-        let root_edges = lockfile.packages.items_resolutions()[0].get(resolutions);
-        let mut reached: Option<DynamicBitSet> = None;
+        let root_edges = lockfile.packages.items_resolutions()[PackageID::ROOT].get(resolutions);
+        let mut reached: Option<IdSet<PackageID>> = None;
         let mut rows = Vec::new();
-        for (owner, (owned, owner_resolution)) in (lockfile.packages.items_dependencies().iter())
-            .zip(pkg_resolutions)
-            .enumerate()
+        for ((owner, owned), owner_resolution) in
+            (lockfile.packages.items_dependencies().iter_enumerated()).zip(pkg_resolutions)
         {
             if owner_resolution.tag != ResolutionTag::Npm {
                 continue;
             }
-            for row in owned.begin()..owned.end() {
-                let target = resolutions[row as usize];
-                if pkg_resolutions
-                    .get(target as usize)
-                    .is_some_and(|resolution| resolution.tag == ResolutionTag::Workspace)
-                    && !root_edges.contains(&target)
+            for row in owned.ids() {
+                if let Some(target) = resolutions[row].within(pkg_resolutions)
+                    && pkg_resolutions[target].tag == ResolutionTag::Workspace
+                    && !target.is_in(root_edges)
                     && reached
                         .get_or_insert_with(|| {
-                            reachable::packages(lockfile, resolutions, reachable::Options::all(0))
+                            reachable::packages(
+                                lockfile,
+                                resolutions,
+                                reachable::Options::all(PackageID::ROOT),
+                            )
                         })
                         .is_set(owner)
                 {
@@ -1772,7 +1617,7 @@ fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
             continue;
         }
         any = true;
-        manager.lockfile.buffers.resolutions[row as usize] = invalid_package_id;
+        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         enqueue_row(manager, row);
     }
     if any {
@@ -1806,33 +1651,54 @@ fn enqueue_named_updates(
     let mut matched_elsewhere = DynamicBitSet::init_empty(requests).unwrap_or_oom();
     let mut named = NamedUpdates::default();
     let mut peer_rows: Vec<DependencyID> = Vec::new();
-    let dependencies_len = manager.lockfile.buffers.dependencies.len();
-    for dependency_i in 0..dependencies_len {
-        let dependency = manager.lockfile.buffers.dependencies[dependency_i].clone();
-        let package_id = manager.lockfile.buffers.resolutions[dependency_i];
+    for row in manager.lockfile.buffers.dependencies.ids() {
+        let dependency = manager.lockfile.buffers.dependencies[row].clone();
+        // A dependency that is refreshed is already queued, like one that has no package.
+        let package_id = if manager.lockfile.is_refreshing(row) {
+            None
+        } else {
+            manager.lockfile.buffers.resolutions[row].get()
+        };
         let Some(request) = index_of_named_update(manager, &dependency, package_id) else {
             continue;
         };
-        if !walkable.is_set(dependency_i) {
+        if !walkable.is_set(row) {
             matched_elsewhere.set(request);
             continue;
         }
         matched.set(request);
         if collect_latest_rows {
-            named.latest_rows.push(dependency_i as DependencyID);
+            named.latest_rows.push(row);
         }
-        if package_id == invalid_package_id || dependency.behavior.is_bundled() {
+        let Some(package_id) = package_id else {
+            continue;
+        };
+        // The root's link to a workspace has no version to update. Other dependencies on that name
+        // can only link to the workspace while it stays resolved. The differ has just resolved a row
+        // that is at an appended package.
+        if package_id >= manager.lockfile.loaded_package_count
+            || dependency.behavior.is_bundled()
+            || dependency.behavior.is_workspace()
+        {
             continue;
         }
         if dependency.behavior.is_peer() {
-            if plannable_peers.is_set(dependency_i) {
-                peer_rows.push(dependency_i as DependencyID);
+            if plannable_peers.is_set(row) {
+                peer_rows.push(row);
             }
             continue;
         }
-        manager.lockfile.buffers.resolutions[dependency_i] = invalid_package_id;
-        named.moved.push((dependency_i as DependencyID, package_id));
-        enqueue_row(manager, dependency_i as DependencyID);
+        let refreshes_in_place = enqueue::may_refresh_in_place(&dependency)
+            && (manager.lockfile.get_parent_pkg_of_dependency(row)).is_some_and(|declarer| {
+                enqueue::refreshes_in_place(manager, declarer, &dependency, package_id)
+            });
+        if refreshes_in_place {
+            manager.lockfile.mark_refreshing(row);
+        } else {
+            manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
+        }
+        named.moved.push((row, package_id));
+        enqueue_row(manager, row);
     }
 
     reject_unknown_update_requests(
@@ -1848,7 +1714,7 @@ fn enqueue_named_updates(
 fn index_of_named_update(
     manager: &PackageManager,
     dependency: &Dependency,
-    package_id: PackageID,
+    package_id: Option<PackageID>,
 ) -> Option<usize> {
     let buf = manager.lockfile.buffers.string_bytes.as_slice();
     if let Some(i) =
@@ -1856,12 +1722,12 @@ fn index_of_named_update(
     {
         return Some(i);
     }
-    if package_id != invalid_package_id {
-        let name_hash = manager.lockfile.packages.items_name_hash()[package_id as usize];
+    if let Some(package_id) = package_id {
+        let name_hash = manager.lockfile.packages.items_name_hash()[package_id];
         if name_hash == dependency.name_hash {
             return None;
         }
-        let name = manager.lockfile.packages.items_name()[package_id as usize].slice(buf);
+        let name = manager.lockfile.packages.items_name()[package_id].slice(buf);
         return manager.index_of_update_request(name_hash, name);
     }
     let realname = dependency.realname();
@@ -1905,7 +1771,7 @@ fn reject_unknown_update_requests(
         "this workspace"
     };
     for &(i, request) in &out_of_scope {
-        let name = bstr::BStr::new(request.get_name());
+        let name = bstr::BStr::new(request.get_name(&manager.lockfile));
         Output::err_generic("\"{}\" is not a dependency of {}", (name, of_what));
         bun_core::pretty_errorln!("    <cyan>bun update -r {}<r>", name);
         for workspace in workspaces_reaching_request(manager, &scope, i) {
@@ -1917,7 +1783,8 @@ fn reject_unknown_update_requests(
         }
     }
     for request in &unknown {
-        let name = &bun_core::fmt::for_terminal(bstr::BStr::new(request.get_name()));
+        let name =
+            &bun_core::fmt::for_terminal(bstr::BStr::new(request.get_name(&manager.lockfile)));
         Output::err_generic("\"{}\" is not in {}", (name, lockfile_name));
         bun_core::pretty_errorln!("    <cyan>bun add {}<r>", name);
     }
@@ -1939,15 +1806,15 @@ fn workspaces_reaching_request<'a>(
     let dep_lists = packages.items_dependencies();
     let res_lists = packages.items_resolutions();
 
-    let mut owners = DynamicBitSet::init_empty(packages.len()).unwrap_or_oom();
+    let mut owners = IdSet::<PackageID>::init_empty(packages.len()).unwrap_or_oom();
     let all_deps = lockfile.buffers.dependencies.as_slice();
     let all_resolutions = lockfile.buffers.resolutions.as_slice();
-    for (pkg_id, (dep_list, res_list)) in dep_lists.iter().zip(res_lists).enumerate() {
+    for ((pkg_id, dep_list), res_list) in dep_lists.iter_enumerated().zip(res_lists) {
         if dep_list
             .get(all_deps)
             .iter()
             .zip(res_list.get(all_resolutions))
-            .any(|(dep, &res)| index_of_named_update(manager, dep, res) == Some(request_index))
+            .any(|(dep, res)| index_of_named_update(manager, dep, res.get()) == Some(request_index))
         {
             owners.set(pkg_id);
         }
@@ -1957,25 +1824,25 @@ fn workspaces_reaching_request<'a>(
     }
 
     let mut workspaces: Vec<&'a [u8]> = Vec::new();
-    for importer in 0..packages.len() {
+    for importer in package_resolutions.ids() {
         let tag = package_resolutions[importer].tag;
         if !matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace) {
             continue;
         }
         let name = names[importer].slice(buf);
         if name.is_empty()
-            || scope.contains_workspace(tag == ResolutionTag::Root, name_hashes[importer], name)
+            || scope.contains_workspace(Importer::new(tag, name_hashes[importer], name))
         {
             continue;
         }
         let reached = reachable::packages_from(
             lockfile,
             all_resolutions,
-            &[importer as PackageID],
-            false,
-            reachable::Options::all(0),
+            &[importer],
+            reachable::Skip::WorkspaceEdges,
+            reachable::Options::all(PackageID::ROOT),
         );
-        if (0..packages.len()).any(|pkg_id| owners.is_set(pkg_id) && reached.is_set(pkg_id)) {
+        if (names.ids()).any(|pkg_id| owners.is_set(pkg_id) && reached.is_set(pkg_id)) {
             workspaces.push(name);
         }
     }
@@ -1991,7 +1858,7 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
     // borrow keeps the disjoint columns alive without raw pointers.
     let lockfile: &Lockfile = &manager.lockfile;
     let updating_packages = &mut manager.updating_packages;
-    let packages = lockfile.packages.slice();
+    let packages = &lockfile.packages;
     let resolutions = packages.items_resolution();
     // Bare `-r`/`--filter` edits the targets' package.json files only after resolve (`package_json_write_back`), so their rows are registered here instead.
     let register_rows =
@@ -2000,22 +1867,22 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
         .options
         .do_
         .contains(crate::package_manager::options::Do::UPDATE_TO_LATEST);
-    let mut workspaces = DynamicBitSet::init_empty(packages.len()).unwrap_or_oom();
+    let mut workspaces = IdSet::<PackageID>::init_empty(packages.len()).unwrap_or_oom();
     match manager.update_target_workspaces.as_deref() {
         None => workspaces.set(
             manager
                 .root_package_id
-                .get(lockfile, manager.workspace_name_hash) as usize,
+                .get(lockfile, manager.workspace_name_hash),
         ),
         Some(targets) => {
             let buf = lockfile.buffers.string_bytes.as_slice();
             let names = packages.items_name();
             let name_hashes = packages.items_name_hash();
-            for (id, resolution) in resolutions.iter().enumerate() {
-                let is_root = resolution.tag == ResolutionTag::Root;
-                if (is_root || resolution.tag == ResolutionTag::Workspace)
+            for (id, resolution) in resolutions.iter_enumerated() {
+                let tag = resolution.tag;
+                if matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
                     && targets.iter().any(|target| {
-                        target.matches(is_root, name_hashes[id], names[id].slice(buf))
+                        target.matches(Importer::new(tag, name_hashes[id], names[id].slice(buf)))
                     })
                 {
                     workspaces.set(id);
@@ -2023,34 +1890,36 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
             }
         }
     }
-    let mut selected = workspaces.iterator::<true, true>();
-    while let Some(workspace_package_id) = selected.next() {
+    for workspace_package_id in workspaces.iter() {
         let workspace_dep_list = packages.items_dependencies()[workspace_package_id];
         let workspace_res_list = packages.items_resolutions()[workspace_package_id];
         let workspace_deps = workspace_dep_list.get(&lockfile.buffers.dependencies);
         let workspace_package_ids = workspace_res_list.get(&lockfile.buffers.resolutions);
         debug_assert_eq!(workspace_deps.len(), workspace_package_ids.len());
         for (dep, &package_id) in workspace_deps.iter().zip(workspace_package_ids) {
-            if dep.version.tag != DependencyVersionTag::Npm
-                && dep.version.tag != DependencyVersionTag::DistTag
-            {
+            if !matches!(
+                dep.version.tag(),
+                DependencyVersionTag::Npm | DependencyVersionTag::DistTag
+            ) {
                 continue;
             }
-            if package_id == invalid_package_id {
+            let Some(package_id) = package_id.get() else {
                 continue;
-            }
+            };
 
             let name = dep.name.slice(&lockfile.buffers.string_bytes);
             let entry_ptr = if register_rows {
-                if dep.version.tag == DependencyVersionTag::DistTag && !update_to_latest {
+                if dep.version.tag() == DependencyVersionTag::DistTag && !update_to_latest {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(name).unwrap_or_oom();
-                if !entry.found_existing {
-                    entry.value_ptr.original_version_literal =
-                        Box::from(dep.version.literal.slice(&lockfile.buffers.string_bytes));
-                }
-                entry.value_ptr
+                updating_packages
+                    .entry_ref(name)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(
+                            dep.version.literal.slice(&lockfile.buffers.string_bytes),
+                        ),
+                        ..Default::default()
+                    })
             } else {
                 let Some(entry_ptr) = updating_packages.get_mut(name) else {
                     continue;
@@ -2060,26 +1929,23 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
             if entry_ptr.original_version.is_some() {
                 continue;
             }
-            let original_resolution: Resolution = resolutions[package_id as usize];
-            if original_resolution.tag != ResolutionTag::Npm {
+            let original_resolution: Resolution = resolutions[package_id];
+            let ResolutionKind::Npm(npm) = original_resolution.kind() else {
                 continue;
-            }
-            entry_ptr.set_original_version(
-                original_resolution.npm().version,
-                &lockfile.buffers.string_bytes,
-            );
+            };
+            entry_ptr.set_original_version(npm.version, &lockfile.buffers.string_bytes);
         }
     }
-    PackageJSONEditor::record_catalog_originals(manager).unwrap_or_oom();
+    PackageJSONEditor::record_catalog_originals(manager);
 }
 
 fn root_package_json_source(
     manager: &mut PackageManager,
     root_package_json_path: &ZStr,
     has_lockfile: bool,
-) -> crate::Result<Source> {
+) -> crate::Result<Source<'static>> {
     let (verb, err) = match manager.workspace_package_json_cache.get_with_path(
-        manager.log_mut(),
+        manager.log,
         root_package_json_path.as_bytes(),
         Default::default(),
     ) {
@@ -2094,10 +1960,8 @@ fn root_package_json_source(
         WorkspacePackageJsonCacheResult::ReadErr(err) => ("read", err),
         WorkspacePackageJsonCacheResult::ParseErr(err) => ("parse", err),
     };
-    if manager.log_mut().errors > 0 {
-        manager
-            .log_mut()
-            .print(std::ptr::from_mut(Output::error_writer()))?;
+    if manager.log.has_errors() {
+        manager.log.print(Output::error_writer())?;
     }
     Output::err(
         err,
@@ -2114,7 +1978,7 @@ pub(crate) fn exit_on_empty_package_json(path: &[u8]) -> ! {
         "failed to parse '{}': file is empty",
         (bstr::BStr::new(path),),
     );
-    bun_core::note!("Restore package.json, or write {{}} to it to start without dependencies");
+    bun_core::note!("restore package.json, or write {{}} to start without dependencies");
     Global::exit(1)
 }
 
@@ -2135,7 +1999,7 @@ fn create_new_lockfile_and_enqueue(
     // the "an existing lockfile keeps its version" behavior everywhere else.
     let preserved_text_version = match load_result {
         lockfile::LoadResult::Ok(ok) if ok.format == lockfile::Format::Text => {
-            Some(ok.lockfile.text_lockfile_version)
+            Some(manager.lockfile.text_lockfile_version)
         }
         _ => None,
     };
@@ -2155,7 +2019,8 @@ fn create_new_lockfile_and_enqueue(
         Global::crash();
     }
 
-    // A loaded lockfile describes the project; a pnpm migration imports the yaml itself.
+    // A loaded lockfile already describes the project, and a pnpm migration imports the yaml
+    // itself.
     if !matches!(load_result, lockfile::LoadResult::Ok { .. }) {
         crate::pnpm::migrate_pnpm_workspace_config(manager)?;
     }
@@ -2167,27 +2032,17 @@ fn create_new_lockfile_and_enqueue(
     )?;
 
     let mut resolver: () = ();
-    {
-        // `log_mut()` reads the BACKREF `self.log` and returns the disjoint
-        // CLI `Log` allocation (lifetime decoupled from `&self`); call it
-        // safely *before* the raw-ptr split.
-        let log = manager.log_mut();
-        let mgr: *mut PackageManager = manager;
-        // SAFETY: `mgr` is the sole provenance root; `parse` reborrows the
-        // disjoint `lockfile` field through it. No other live `&mut` to
-        // `*mgr` exists across the call.
-        root.parse(
-            // SAFETY: disjoint field projection through the sole provenance root `mgr`.
-            unsafe { &mut (*mgr).lockfile },
-            // SAFETY: `parse` touches only `PackageManager` fields disjoint from
-            // `lockfile` through this borrow; `mgr` is the sole provenance root.
-            unsafe { &mut *mgr },
-            log,
-            &source_copy,
-            &mut resolver,
-            Features::main(),
-        )?;
-    }
+    let log = manager.log;
+    let (lockfile, root_ctx, ctx) = manager.parse_context_split();
+    root.parse(
+        lockfile,
+        ctx,
+        log,
+        &source_copy,
+        &mut resolver,
+        PackageKind::Main(root_ctx),
+        Features::main(),
+    )?;
     if PackageJSONEditor::steers_catalogs_to_latest(manager) {
         PackageJSONEditor::steer_used_catalogs_to_latest(manager, None)?;
     }
@@ -2216,6 +2071,7 @@ fn resolve_pending_tasks(
     root: &lockfile::Package,
     log_level: Options::LogLevel,
     named: &mut NamedUpdates,
+    moved_direct: Option<&DirectDependencies>,
 ) -> crate::Result<()> {
     if root.dependencies.len > 0 {
         let _ = manager.get_cache_directory();
@@ -2241,12 +2097,20 @@ fn resolve_pending_tasks(
         wait_for_resolution(manager)?;
     }
 
+    let moved_to = moved_direct.map_or(Vec::new(), |direct| direct.moved_to(&manager.lockfile));
+    if !moved_to.is_empty() {
+        let child_moves = crate::update_transitive::refresh_children_of(manager, &moved_to)?;
+        named.moved.extend(child_moves);
+        manager.drain_dependency_list();
+        wait_for_resolution(manager)?;
+    }
+
     if log_level.show_progress() {
         manager.end_progress_bar();
     } else if log_level != Options::LogLevel::Silent {
         bun_core::pretty_errorln!(
             "Resolved, downloaded and extracted [{}]",
-            manager.total_tasks,
+            manager.total_tasks.get(),
         );
         Output::flush();
     }
@@ -2266,17 +2130,16 @@ fn refresh_children_of_named(
         let pkg_res = lockfile.packages.items_resolution();
         latest_rows
             .iter()
-            .map(|&dep_id| resolutions[dep_id as usize])
+            .filter_map(|&dep_id| resolutions[dep_id].within(pkg_res))
             .filter(|&id| {
-                (id as usize) < pkg_res.len()
-                    && !matches!(
-                        pkg_res[id as usize].tag,
-                        ResolutionTag::Root | ResolutionTag::Workspace
-                    )
+                !matches!(
+                    pkg_res[id].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                )
             })
             .collect()
     };
-    index_sort::sort_indices_unstable(&mut package_ids, &mut |a, b| a.cmp(&b));
+    index_sort::sort_ids_unstable(&mut package_ids, |a, b| a.cmp(&b));
     package_ids.dedup();
     if package_ids.is_empty() {
         return Ok(Vec::new());
@@ -2287,7 +2150,7 @@ fn refresh_children_of_named(
 }
 
 fn wait_for_resolution(manager: &mut PackageManager) -> crate::Result<()> {
-    // What was queued since the last peer pass can provide a peer, so it is resolved first.
+    // Anything queued since the last peer pass can provide a peer, so it's resolved first.
     manager.look_ahead.in_peer_pass = false;
     if manager.pending_task_count() > 0 {
         wait_until_ready_for_peers(manager)?;
@@ -2304,7 +2167,7 @@ fn wait_for_resolution(manager: &mut PackageManager) -> crate::Result<()> {
 /// Resolves the deferred peers without waiting. A peer that needs a download stays in the queue.
 fn resolve_peers_without_waiting(manager: &mut PackageManager) -> crate::Result<()> {
     // An error ends the install, so the peers are not worth another round of requests.
-    if manager.log_mut().has_errors() {
+    if manager.log.has_errors() {
         return Ok(());
     }
     manager.peer_askers = None;
@@ -2330,32 +2193,91 @@ fn clean_lockfile(
     // The resolver keeps a registry package's dependency on a workspace as an npm range. Loading
     // a lockfile turns such a row into a workspace dependency, so the same is done here.
     (manager.lockfile).tag_workspace_links(manager.options.link_workspace_packages);
-    let new_lockfile = {
-        let mgr: *mut PackageManager = manager;
-        // SAFETY: `lockfile`, `update_requests`, and `*log` are disjoint storage
-        // within `*mgr`; `clean_with_logger` only reads `manager` for option flags
-        // and its preinstall_state, so a single raw provenance root keeps all
-        // reborrows under one tag (PORTING.md §Aliasing-split-borrow).
-        unsafe {
-            let log = (*mgr).log;
-            Lockfile::clean_with_logger(
-                &mut (*mgr).lockfile,
-                &mut *mgr,
-                &mut (*mgr).update_requests,
-                &mut *log,
-                log_level,
-            )?
-        }
-    };
+    // Non-npm packages do not use preinstall state before the linking stage.
+    (manager.preinstall_state).ensure_len(manager.lockfile.packages.len());
+    let new_lockfile = manager.lockfile.clean_with_logger(
+        &manager.options,
+        &mut manager.preinstall_state.0,
+        &mut manager.known_npm_aliases,
+        manager.log,
+        log_level,
+    )?;
+    // The package and dependency ids have changed.
+    manager.clear_cached_items_depending_on_lockfile_buffer();
+    if !manager.update_requests.is_empty() {
+        new_lockfile.bind_update_requests(
+            manager.pending_filtered_write.as_deref(),
+            manager.workspace_name_hash,
+            &mut manager.update_requests,
+        );
+    }
     let mut before_clean = core::mem::replace(&mut manager.lockfile, new_lockfile);
-    // For what `reresolve_rows_outside_overrides` resolves: the copy has only what is saved.
+    // `reresolve_rows_outside_overrides` needs these, and the copy only has what's saved in the
+    // lockfile.
     manager.lockfile.package_extensions.rules =
         core::mem::take(&mut before_clean.package_extensions.rules);
-    // The log had no error before: the tree builder refused a name. Stop before the linker.
-    if manager.log_mut().has_errors() {
+    // The log had no errors before this, so the tree builder refused a name. Stop before the linker
+    // runs.
+    if manager.log.has_errors() {
         manager.crash();
     }
     Ok(before_clean)
+}
+
+/// A clean renumbers packages and rows. Moves the package ids that `manager` cached in the first pass to `manager.lockfile`, and forgets the rest.
+#[cold]
+#[inline(never)]
+fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: &Lockfile) {
+    let cleaned: &Lockfile = &manager.lockfile;
+    // Returns false if the clean dropped the package.
+    let moved = |package_id: &mut PackageID| {
+        package_after_clean(before_first_clean, cleaned, *package_id).is_some_and(|id| {
+            *package_id = id;
+            true
+        })
+    };
+
+    (manager.appended_task_packages).retain(|task_id, package_id| {
+        let is_kept = moved(package_id);
+        if !is_kept {
+            // The next dependency on the dropped package starts the task again.
+            let _ = manager.network_dedupe_map.remove(task_id);
+        }
+        is_kept
+    });
+    manager
+        .folders
+        .retain(|_, entry| match &mut entry.resolution {
+            FolderResolution::PackageId(package_id) => moved(package_id),
+            _ => true,
+        });
+    // A dropped registry package that is appended again asks for its tarball like a new package.
+    let resolutions = before_first_clean.packages.items_resolution();
+    for (id, resolution) in resolutions.iter_enumerated() {
+        if let ResolutionKind::Npm(npm) = resolution.kind()
+            && package_after_clean(before_first_clean, cleaned, id).is_none()
+        {
+            let name = before_first_clean.packages.items_name()[id];
+            let _ = manager
+                .network_dedupe_map
+                .remove(&Task::Id::for_npm_package(
+                    before_first_clean.str(&name),
+                    npm.version,
+                ));
+        }
+    }
+
+    if manager.named_update_reachable.is_some() {
+        crate::update_scope::plan_named(manager);
+    }
+    // The peer pass of the first pass is over.
+    manager.look_ahead.in_peer_pass = false;
+    manager.peer_askers = None;
+    // A clean has no mapping for rows, so the rows that the first pass left waiting are dropped.
+    (manager.peer_dependencies).discard(manager.peer_dependencies.readable_length());
+    for waiters in manager.task_queue.values_mut() {
+        waiters.retain(|waiter| !matches!(waiter, TaskCallbackContext::Dependency(_)));
+    }
 }
 
 /// Returns the rows that resolve to a version that their `overrides` rule does not allow, each
@@ -2365,77 +2287,109 @@ fn rows_outside_overrides(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)>
     let buf = lockfile.buffers.string_bytes.as_slice();
     let names = lockfile.packages.items_name();
     let resolutions = lockfile.packages.items_resolution();
-    (lockfile.buffers.dependencies.iter())
+    (lockfile.buffers.dependencies.iter_enumerated())
         .zip(lockfile.buffers.resolutions.iter())
-        .enumerate()
-        .filter(|&(row, (dependency, &package_id))| {
-            lockfile.overrides.has_rule_for_name(dependency.name_hash)
+        .filter_map(|((row, dependency), package_id)| {
+            if lockfile.overrides.has_rule_for_name(dependency.name_hash)
                 && !dependency.behavior.is_bundled()
                 && !dependency.behavior.is_optional_peer()
-                && (package_id as usize) < resolutions.len()
-                && resolutions[package_id as usize].tag == ResolutionTag::Npm
-                && crate::dedupe::applied_override(lockfile, row as DependencyID, dependency)
-                    .is_some()
-                && crate::dedupe::effective_version(lockfile, row as DependencyID, dependency)
-                    .is_some_and(|version| {
+                && let Some(package_id) = package_id.within(resolutions)
+                && resolutions[package_id].tag == ResolutionTag::Npm
+                && crate::dedupe::applied_override(lockfile, row, dependency).is_some()
+                && crate::dedupe::effective_version(lockfile, row, dependency).is_some_and(
+                    |version| {
                         version.try_npm().is_some_and(|npm| {
                             // Under another name the row follows an `npm:` alias, not the rule.
-                            npm.name.slice(buf) == names[package_id as usize].slice(buf)
+                            npm.name.slice(buf) == names[package_id].slice(buf)
                                 // An empty range and `*` resolve to `latest`, even if that is a
                                 // prerelease, which no range accepts.
                                 && !npm.version.is_empty()
                                 && !crate::npm::is_any_version_range(version.literal.slice(buf))
                                 && !npm.version.satisfies(
-                                    resolutions[package_id as usize].npm().version,
+                                    resolutions[package_id].npm().version,
                                     buf,
                                     buf,
                                 )
                         })
-                    })
+                    },
+                )
+            {
+                return Some((row, package_id));
+            }
+            None
         })
-        .map(|(row, (_, &package_id))| (row as DependencyID, package_id))
         .collect()
 }
 
-/// Resolves the rows in `outside` again and returns the packages that they now resolve to. If the
-/// lockfile is frozen, `frozen` is its file name, and this exits with an error instead.
+/// Returns true if yarn would accept the locked version of `row`: it satisfies the `resolutions`
+/// rule that yarn applies to `row`, or `row`'s own range if yarn applies no rule to it.
+fn is_as_yarn_resolves(lockfile: &Lockfile, row: DependencyID, package_id: PackageID) -> bool {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let dependency = &lockfile.buffers.dependencies[row];
+    crate::dedupe::effective_version_as_yarn(lockfile, row, dependency).is_some_and(|version| {
+        version.try_npm().is_some_and(|npm| {
+            let resolved = lockfile.packages.items_resolution()[package_id].npm();
+            npm.name.slice(buf) == lockfile.packages.items_name()[package_id].slice(buf)
+                // `*` and an empty range resolve to `latest`, which can be a prerelease.
+                && (npm.version.is_empty()
+                    || crate::npm::is_any_version_range(version.literal.slice(buf))
+                    || npm.version.satisfies(resolved.version, buf, buf))
+        })
+    })
+}
+
+/// Resolves the rows in `outside` again and returns the packages that they now resolve to.
 #[cold]
 #[inline(never)]
 fn reresolve_rows_outside_overrides(
     manager: &mut PackageManager,
     mut outside: Vec<(DependencyID, PackageID)>,
-    frozen: Option<&'static str>,
     root_package_json_path: &ZStr,
     root: &mut lockfile::Package,
+    before_first_clean: &Lockfile,
     log_level: Options::LogLevel,
 ) -> crate::Result<Vec<PackageID>> {
+    // yarn applies `"x@^1.0.0"` in `resolutions` only to dependencies declared as exactly `^1.0.0`.
+    // Bun also applies it to overlapping ranges like `^1.1.0`. Rows that follow yarn's rule are
+    // accepted too, so that a lockfile migrated from yarn.lock is not rejected.
+    if manager.lockfile.overrides.has_scoped()
+        && overrides_field(manager, root_package_json_path)
+            == lockfile::override_map::Field::Resolutions
+    {
+        let lockfile: &Lockfile = &manager.lockfile;
+        outside.retain(|&(row, package_id)| !is_as_yarn_resolves(lockfile, row, package_id));
+    }
     let lockfile: &Lockfile = &manager.lockfile;
     let dependencies = lockfile.buffers.dependencies.as_slice();
-    let mut is_outside = DynamicBitSet::init_empty(dependencies.len()).unwrap_or_oom();
+    let mut is_outside = IdSet::<DependencyID>::init_empty(dependencies.len()).unwrap_or_oom();
     for &(row, _) in &outside {
-        is_outside.set(row as usize);
+        is_outside.set(row);
     }
-    // The packages that stay in the lockfile, because a row that no rule forbids resolves to them.
-    let mut held = DynamicBitSet::init_empty(lockfile.packages.len()).unwrap_or_oom();
-    for (row, &package_id) in lockfile.buffers.resolutions.iter().enumerate() {
-        if !is_outside.is_set(row) && (package_id as usize) < held.bit_length() {
-            held.set(package_id as usize);
+    // The packages that stay in the lockfile, because a dependency that no rule forbids resolves to
+    // them.
+    let mut held = IdSet::<PackageID>::init_empty(lockfile.packages.len()).unwrap_or_oom();
+    for (row, &package_id) in lockfile.buffers.resolutions.iter_enumerated() {
+        if !is_outside.is_set(row)
+            && let Some(package_id) = package_id.within_set(&held)
+        {
+            held.set(package_id);
         }
     }
     outside.retain(|&(row, package_id)| {
-        let dependency = &dependencies[row as usize];
-        // A peer takes the version that is installed, and loading bun.lock binds an optional row
-        // that never resolved by its name. Both only move if their package does not stay anyway.
+        let dependency = &dependencies[row];
+        // A peer uses the version that's installed, and loading bun.lock binds an optional
+        // dependency that never resolved by its name. Both only move if their package would
+        // otherwise be dropped.
         if dependency.behavior.is_peer() || dependency.behavior.is_optional() {
-            return !held.is_set(package_id as usize);
+            return !held.is_set(package_id);
         }
         // If a package lists a name in two dependency groups, bun.lock records one version for
         // both rows, and that version only has to fit one of the two ranges.
         !lockfile
             .get_parent_pkg_of_dependency(row)
             .is_some_and(|owner| {
-                let rows = lockfile.packages.items_dependencies()[owner as usize];
-                (rows.begin() as usize..rows.end() as usize).any(|other| {
+                let rows = lockfile.packages.items_dependencies()[owner];
+                rows.ids().any(|other| {
                     dependencies[other].name_hash == dependency.name_hash
                         && !dependencies[other].behavior.is_peer()
                         && !dependencies[other].behavior.is_workspace()
@@ -2443,54 +2397,32 @@ fn reresolve_rows_outside_overrides(
                 })
             })
     });
-    let Some(&(first_row, first_package)) = outside.first() else {
+    if outside.is_empty() {
         return Ok(Vec::new());
-    };
-    if let Some(lockfile_name) = frozen {
-        if log_level != Options::LogLevel::Silent {
-            let field = overrides_field_name(manager, root_package_json_path);
-            let lockfile: &Lockfile = &manager.lockfile;
-            let dependency = &lockfile.buffers.dependencies[first_row as usize];
-            let wanted = crate::dedupe::effective_version(lockfile, first_row, dependency)
-                .map_or(dependency.version.literal, |version| version.literal);
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
-            );
-            bun_core::note!(
-                "{} has {}, and {} in package.json asks for {}",
-                lockfile_name,
-                bstr::BStr::new(&crate::dedupe::label(lockfile, first_package)),
-                field,
-                bun_core::fmt::for_terminal(wanted.fmt(lockfile.buffers.string_bytes.as_slice())),
-            );
-            bun_core::note!(
-                "try re-running without <d>--frozen-lockfile<r> and commit the updated lockfile"
-            );
-        }
-        Global::crash();
     }
 
+    rebind_to_cleaned_lockfile(manager, before_first_clean);
     manager.lockfile.mark_loaded_packages()?;
     let mut moved: Vec<(DependencyID, PackageID)> = Vec::new();
     let mut peer_rows: Vec<DependencyID> = Vec::new();
     for (row, package_id) in outside {
-        if manager.lockfile.buffers.dependencies[row as usize]
+        if manager.lockfile.buffers.dependencies[row]
             .behavior
             .is_peer()
         {
             peer_rows.push(row);
             continue;
         }
-        manager.lockfile.buffers.resolutions[row as usize] = invalid_package_id;
+        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         moved.push((row, package_id));
         enqueue_row(manager, row);
     }
     enqueue_peer_rows(manager, &peer_rows, &mut moved)?;
     manager.drain_dependency_list();
     if manager.pending_task_count() > 0 || manager.peer_dependencies.readable_length() > 0 {
-        resolve_pending_tasks(manager, root, log_level, &mut NamedUpdates::default())?;
+        resolve_pending_tasks(manager, root, log_level, &mut NamedUpdates::default(), None)?;
     }
-    if manager.log_mut().has_errors() {
+    if manager.log.has_errors() {
         manager.crash();
     }
     redirect_moved_edges(&mut manager.lockfile, &moved, false);
@@ -2509,7 +2441,6 @@ fn reresolve_rows_outside_overrides(
 #[inline(never)]
 fn run_security_scanner(
     manager: &mut PackageManager,
-    ctx: Command::Context,
     original_cwd: &[u8],
     before_clean: &Lockfile,
     moved: &[(DependencyID, PackageID)],
@@ -2523,7 +2454,6 @@ fn run_security_scanner(
     ));
     match security_scanner::perform_security_scan_after_resolution(
         manager,
-        ctx,
         original_cwd,
         &seeds,
         loaded_bun_lockfile,
@@ -2535,9 +2465,6 @@ fn run_security_scanner(
                 }
                 crate::Error::SecurityScannerRetryFailed => {
                     "security scanner failed after partial install. This is probably a bug in Bun. Please report it at https://github.com/oven-sh/bun/issues"
-                }
-                crate::Error::InvalidPackageID => {
-                    "cannot perform partial install: security scanner package ID is invalid"
                 }
                 crate::Error::PartialInstallFailed => "failed to install security scanner package",
                 crate::Error::NoPackagesInstalled => {
@@ -2569,7 +2496,8 @@ fn run_security_scanner(
     }
 }
 
-// The one write while `Do::SAVE_LOCKFILE` is off; migrations save via `FORCE_SAVE_LOCKFILE`.
+// The only write that happens while `Do::SAVE_LOCKFILE` is off. Migrations save through
+// `FORCE_SAVE_LOCKFILE`.
 fn converts_binary_lockfile_to_text(
     load_result: &lockfile::LoadResult,
     save_format: lockfile::Format,
@@ -2585,7 +2513,7 @@ fn converts_binary_lockfile_to_text(
 #[cold]
 #[inline(never)]
 fn note_migrated_lockfile_not_saved(manager: &PackageManager, source: &str) {
-    if manager.options.log_level.is_silent() {
+    if !manager.options.log_level.is_verbose() {
         return;
     }
     Output::flush();
@@ -2595,7 +2523,7 @@ fn note_migrated_lockfile_not_saved(manager: &PackageManager, source: &str) {
         "bun.lock and package.json"
     };
     bun_core::note!(
-        "the lockfile is frozen, so the migration from {} was not written to {}; run 'bun install' and commit the result",
+        "lockfile is frozen, migration from {} not written to {}; run 'bun install' and commit the result",
         source,
         files,
     );
@@ -2604,30 +2532,28 @@ fn note_migrated_lockfile_not_saved(manager: &PackageManager, source: &str) {
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn save_lockfile_only(
     manager: &mut PackageManager,
     ctx: Command::Context,
     load_result: &lockfile::LoadResult,
     save_format: lockfile::Format,
     had_any_diffs: bool,
-    lockfile_before_install: bun_ptr::ParentRef<Lockfile>,
     packages_len_before_install: usize,
     log_level: Options::LogLevel,
-) -> crate::Result<()> {
+) {
     if (!manager.options.do_.save_lockfile()
         && !converts_binary_lockfile_to_text(load_result, save_format))
         || (manager.subcommand == Subcommand::Dedupe && manager.dedupe_report.is_none())
     {
         Output::flush();
-        return Ok(());
+        return;
     }
 
     // save the lockfile and exit. make sure metahash is generated for binary lockfile
     manager.lockfile.meta_hash = manager.lockfile.generate_meta_hash(
         PackageManager::verbose_install() || manager.options.do_.print_meta_hash_string(),
         packages_len_before_install,
-    )?;
+    );
 
     super::package_json_write_back::write_migrated(manager);
     let saved = save_lockfile(
@@ -2635,11 +2561,10 @@ fn save_lockfile_only(
         load_result,
         save_format,
         had_any_diffs,
-        lockfile_before_install.get(),
         packages_len_before_install,
         log_level,
-    )?;
-    super::package_json_write_back::flush(manager)?;
+    );
+    super::package_json_write_back::flush(manager);
 
     if manager.subcommand == Subcommand::Dedupe {
         if manager.options.do_.summary() {
@@ -2671,7 +2596,6 @@ fn save_lockfile_only(
         bun_core::pretty!("\n");
     }
     Output::flush();
-    Ok(())
 }
 
 #[cold]
@@ -2680,15 +2604,10 @@ fn write_yarn_lock_with_progress(
     manager: &mut PackageManager,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
-    // reshaped for borrowck — `Progress::start` returns
-    // `&mut self.root`, so re-access it via `manager.progress.root` after the
-    // `&mut manager` borrow ends instead of keeping a live `&mut Node`.
-    let mut node_started = false;
     if log_level.show_progress() {
         manager.progress.supports_ansi_escape_codes = Output::enable_ansi_colors_stderr();
-        let _ = manager.progress.start(b"Saving yarn.lock", 0);
+        manager.progress.start(b"Saving yarn.lock", 0);
         manager.progress.refresh();
-        node_started = true;
     } else if log_level != Options::LogLevel::Silent {
         bun_core::pretty_errorln!("Saved yarn.lock");
         Output::flush();
@@ -2696,11 +2615,11 @@ fn write_yarn_lock_with_progress(
 
     write_yarn_lock(manager)?;
     if log_level.show_progress() {
-        if node_started {
-            manager.progress.root.complete_one();
-        }
+        manager
+            .progress
+            .complete_one(crate::bun_progress::NodeId::Root);
         manager.progress.refresh();
-        manager.progress.root.end();
+        manager.progress.end();
         manager.progress = Default::default();
     }
     Ok(())
@@ -2710,7 +2629,6 @@ fn write_yarn_lock_with_progress(
 #[inline(never)]
 fn run_root_lifecycle_scripts(
     manager: &mut PackageManager,
-    ctx: Command::Context,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
     if let Some(scripts) = manager.root_lifecycle_scripts.take() {
@@ -2730,13 +2648,7 @@ fn run_root_lifecycle_scripts(
         let output_in_foreground = true;
         // `spawn_package_lifecycle_scripts` consumes by-value; `.take()`
         // moves it out (`package_name` is owned by the List and drops with it).
-        manager.spawn_package_lifecycle_scripts(
-            ctx,
-            scripts,
-            optional,
-            output_in_foreground,
-            None,
-        )?;
+        manager.spawn_package_lifecycle_scripts(scripts, optional, output_in_foreground, None)?;
 
         // .monotonic is okay because at this point, this value is only accessed from this
         // thread.

@@ -8,15 +8,15 @@ pub struct SortTypeConstituents {
     is_case_sensitive: bool,
     checks_intersections: bool,
     checks_unions: bool,
-    /// For each [`Group`], where it is in `groupOrder`. `u32::MAX` if it is not.
+    /// Each [`Group`]'s index in `groupOrder`, or `u32::MAX` if it isn't listed.
     positions: [u32; Group::COUNT],
 }
 
-const NOT_SORTED: Message = Message::new("notSorted", "{{type}} type constituents must be sorted.");
-const NOT_SORTED_NAMED: Message =
-    Message::new("notSortedNamed", "{{type}} type {{name}} constituents must be sorted.");
-const SUGGEST_FIX: Message =
-    Message::new("suggestFix", "Sort constituents of type (removes all comments).");
+const NOT_SORTED: &Message = &Message::new("notSorted", "{{type}} type constituents must be sorted.");
+const NOT_SORTED_NAMED: &Message =
+    &Message::new("notSortedNamed", "{{type}} type {{name}} constituents must be sorted.");
+const SUGGEST_FIX: &Message =
+    &Message::new("suggestFix", "Sort constituents of type (removes all comments).");
 
 #[derive(Copy, Clone)]
 enum Group {
@@ -117,12 +117,12 @@ impl SortTypeConstituents {
     }
 
     fn check<'a>(&self, ty: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
-        let (types, is_intersection) = match ty.kind() {
-            TypeKind::Union(types) => (types, false),
-            TypeKind::Intersection(types) => (types, true),
+        let (types, label, separator) = match ty.kind() {
+            TypeKind::Union(types) => (types, "Union", b" | "),
+            TypeKind::Intersection(types) => (types, "Intersection", b" & "),
             _ => return,
         };
-        // A stable sort changes nothing if no constituent is greater than the next.
+        // A stable sort is a no-op if no constituent is greater than the next.
         if types.iter().zip(types.iter().skip(1)).all(|(a, b)| self.compare(a, b) != Ordering::Greater) {
             return;
         }
@@ -137,18 +137,18 @@ impl SortTypeConstituents {
             Some(alias) => cx.report(ty, NOT_SORTED_NAMED).data("name", alias.name()),
             None => cx.report(ty, NOT_SORTED),
         }
-        .data("type", if is_intersection { "Intersection" } else { "Union" });
+        .data("type", label);
         let fix = |fixer: Fixer<'a>| {
             let mut sorted: Vec<TypeNode<'a>> = types.iter().collect();
             utils::sort::sort_by(&mut sorted, |a, b| self.compare(*a, *b));
             let mut replacement = Vec::new();
             for (i, constituent) in sorted.into_iter().enumerate() {
                 if i > 0 {
-                    replacement.extend_from_slice(if is_intersection { b" & " } else { b" | " });
+                    replacement.extend_from_slice(separator);
                 }
                 let text = constituent.text();
                 let needs_parentheses = type_node_requires_parentheses(constituent, text)
-                    || is_intersection && constituent.tag() == TypeTag::Union;
+                    || ty.tag() == TypeTag::Intersection && constituent.tag() == TypeTag::Union;
                 if needs_parentheses {
                     replacement.push(b'(');
                 }
@@ -182,7 +182,7 @@ impl Rule for SortTypeConstituents {
     fn new(options: &Options) -> Self {
         let object = options.object(0);
         let mut positions = [u32::MAX; Group::COUNT];
-        let mut place = |group: Group, at: usize| {
+        let mut record_position = |group: Group, at: usize| {
             let position = &mut positions[group as usize];
             *position = (*position).min(at as u32);
         };
@@ -190,13 +190,13 @@ impl Rule for SortTypeConstituents {
             Some(names) => {
                 for (at, name) in names.iter().enumerate() {
                     if let Some(group) = name.as_str().and_then(Group::named) {
-                        place(group, at);
+                        record_position(group, at);
                     }
                 }
             }
             None => {
                 for (at, group) in Group::DEFAULT_ORDER.into_iter().enumerate() {
-                    place(group, at);
+                    record_position(group, at);
                 }
             }
         }

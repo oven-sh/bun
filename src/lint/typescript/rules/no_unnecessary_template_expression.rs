@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_lint::ast::Regex as RegexLiteral;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_union_or_intersection_type, type_constituents};
-use bun_lint::types::utils::{get_constraint_info, is_string_like};
+use bun_lint::types::utils::{ConstraintTypeInfo, get_constraint_info, is_string_like};
 use bun_lint::types::{SyntaxKind, Type};
 use bun_lint::utils::text::number_to_string;
 use bun_lint::utils::ts_utils::{
@@ -11,9 +11,13 @@ use bun_lint::utils::ts_utils::{
 use smallvec::SmallVec;
 
 /// Disallow unnecessary template expressions.
-pub struct NoUnnecessaryTemplateExpression;
+pub struct NoUnnecessaryTemplateExpression {
+    /// It runs as `no-useless-template-literals`, which typescript-eslint had up to version 7. That rule reports the
+    /// expression and not the `${}` around it, doesn't mind comments, and doesn't look at types.
+    has_old_name: bool,
+}
 
-const NO_UNNECESSARY_TEMPLATE_EXPRESSION: Message = Message::new(
+const NO_UNNECESSARY_TEMPLATE_EXPRESSION: &Message = &Message::new(
     "noUnnecessaryTemplateExpression",
     "Template literal expression is unnecessary and can be simplified.",
 );
@@ -49,7 +53,7 @@ impl<'a> TemplateLiteralTypeOrValue<'a> for TypeTemplate<'a> {
     }
 }
 
-/// What can be written in the text of the template as well as between `${` and `}`.
+/// Something that could be written directly in the template's text instead of between `${` and `}`.
 #[derive(Copy, Clone)]
 enum Interpolation<'a> {
     /// `undefined`, `Infinity`, `NaN`, and the types `null` and `undefined`.
@@ -124,19 +128,19 @@ fn interpolation_of_type(node: TypeNode<'_>) -> Option<Interpolation<'_>> {
 }
 
 /// For tsgolint a line ends with `\n` or `\r\n`.
-fn starts_with_new_line(x: &[u8], is_oxlint: bool) -> bool {
-    match is_oxlint {
-        true => x.starts_with(b"\n") || x.starts_with(b"\r\n"),
-        false => strings::js_line_break_len(x) > 0,
+fn starts_with_new_line(x: &[u8], tool: Tool) -> bool {
+    match tool {
+        Tool::Oxlint => x.starts_with(b"\n") || x.starts_with(b"\r\n"),
+        Tool::Eslint => strings::js_line_break_len(x) > 0,
     }
 }
 
-/// Whitespace before the end of a line is clearer in `${' '}`.
-fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], is_oxlint: bool) -> bool {
+/// Whitespace at the end of a line is clearer as `${' '}`.
+fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], tool: Tool) -> bool {
     let is_whitespace = match kind {
         Interpolation::String(value) => strings::is_all_js_whitespace(value.bytes()),
         // tsgolint tests the value of a template without substitutions.
-        Interpolation::Template { value, .. } if is_oxlint => {
+        Interpolation::Template { value, .. } if tool == Tool::Oxlint => {
             value.is_some_and(|it| strings::is_all_js_whitespace(it.bytes()))
         }
         Interpolation::Template { quasi_count, first_raw, .. } => {
@@ -144,7 +148,7 @@ fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], is_oxlint: bool)
         }
         _ => false,
     };
-    is_whitespace && starts_with_new_line(next_raw, is_oxlint)
+    is_whitespace && starts_with_new_line(next_raw, tool)
 }
 
 fn backslashes_at_end(text: &[u8]) -> usize {
@@ -170,7 +174,7 @@ fn regex_text(regex: RegexLiteral) -> Vec<u8> {
     text
 }
 
-/// With a backslash before each `` ` `` and `${` that is not escaped.
+/// Adds a backslash before each unescaped `` ` `` and `${`.
 fn escape_template_syntax(value: &[u8]) -> Vec<u8> {
     let mut escaped = Vec::with_capacity(value.len() + 2);
     let mut backslashes = 0;
@@ -192,11 +196,11 @@ fn remove(span: Span) -> Fix {
     }
 }
 
-fn is_enum_member_type(ty: Type, is_oxlint: bool) -> bool {
+fn is_enum_member_type(ty: Type, tool: Tool) -> bool {
     type_constituents(ty).iter().any(|t| {
-        // tsgolint's `TypeRecurser` goes into the unions and intersections among them.
-        if is_oxlint && is_union_or_intersection_type(t) {
-            return is_enum_member_type(t, is_oxlint);
+        // tsgolint's `TypeRecurser` descends into nested unions and intersections.
+        if tool == Tool::Oxlint && is_union_or_intersection_type(t) {
+            return is_enum_member_type(t, tool);
         }
         t.get_symbol()
             .and_then(|symbol| symbol.value_declaration())
@@ -206,7 +210,7 @@ fn is_enum_member_type(ty: Type, is_oxlint: bool) -> bool {
 
 type Context<'a> = Cx<'a, NoUnnecessaryTemplateExpression>;
 
-/// `${a}`, without a comment. `first` is the interpolation with its parentheses.
+/// `${a}`, without a comment. `first` is the interpolation including its parentheses.
 fn is_trivial_interpolation<'a>(
     template: impl TemplateLiteralTypeOrValue<'a>,
     interpolations: usize,
@@ -217,8 +221,8 @@ fn is_trivial_interpolation<'a>(
         return false;
     }
     let (head, tail) = (template.span_of_quasi(0), template.span_of_quasi(1));
-    // tsgolint compares the values of the texts, and looks for comments before and after the interpolation, not in it.
-    if cx.language().is_oxlint {
+    // tsgolint compares the cooked texts, and looks for comments before and after the interpolation, not inside it.
+    if cx.language().is_oxlint() {
         let is_empty = |i: usize| template.cooked_of_quasi(i).is_some_and(|it| it.bytes().is_empty());
         return is_empty(0)
             && is_empty(1)
@@ -227,12 +231,12 @@ fn is_trivial_interpolation<'a>(
     }
     template.raw_of_quasi(0).is_empty()
         && template.raw_of_quasi(1).is_empty()
-        && !cx.file().comments_exist_between(head, tail)
+        && (cx.state || !cx.file().comments_exist_between(head, tail))
 }
 
-/// typescript-go's `GetExpressionPrecedence` of an expression without parentheses, where it is not typescript-eslint's
-/// `getOperatorPrecedence`: a call binds like a member access, `??` like `||`, and `=` and `satisfies` are not
-/// `Invalid`. Its `OptionalChain`, between `LeftHandSide` and `Member`, is `LeftHandSide` here.
+/// typescript-go's `GetExpressionPrecedence` for an unparenthesized expression, where it differs from
+/// typescript-eslint's `getOperatorPrecedence`: a call binds like a member access, `??` like `||`, and `=` and
+/// `satisfies` aren't `Invalid`. Its `OptionalChain`, between `LeftHandSide` and `Member`, is `LeftHandSide` here.
 fn get_expression_precedence(node: Expr) -> OperatorPrecedence {
     use OperatorPrecedence as P;
     if node.chain() != Chain::No {
@@ -249,8 +253,8 @@ fn get_expression_precedence(node: Expr) -> OperatorPrecedence {
     }
 }
 
-/// Whether tsgolint puts parentheses around `moved` where `template` was: if the parent of the template is an
-/// expression, unless `moved` binds more tightly than it. A `ParenthesizedExpression` binds the most tightly.
+/// True if tsgolint parenthesizes `moved` when it replaces `template`. It does if the template's parent is an
+/// expression, unless `moved` binds more tightly than that parent. A `ParenthesizedExpression` binds the most tightly.
 fn is_wrapped_by_tsgolint(template: Expr, moved: Expr) -> bool {
     use OperatorPrecedence as P;
     if template.is_parenthesized() {
@@ -259,10 +263,10 @@ fn is_wrapped_by_tsgolint(template: Expr, moved: Expr) -> bool {
     if moved.is_parenthesized() {
         return false;
     }
-    let around = match template.parent() {
+    let parent_precedence = match template.parent() {
         Node::Func(func) if func.is_arrow() => P::Assignment,
         Node::Expr(parent) => match get_operator_precedence_of_ts_parent(template) {
-            // The parent is not an expression for TypeScript: a `TemplateSpan`, a `JsxExpression`.
+            // For TypeScript the parent isn't an expression: a `TemplateSpan`, a `JsxExpression`.
             P::Invalid => return false,
             _ if parent.chain() != Chain::No => P::LeftHandSide,
             P::LeftHandSide if parent.tag() != ExprTag::New => P::Member,
@@ -271,18 +275,18 @@ fn is_wrapped_by_tsgolint(template: Expr, moved: Expr) -> bool {
                 Some(BinOp::And | BinOp::Or) => return true,
                 _ => P::LogicalOR,
             },
-            around => around,
+            parent_precedence => parent_precedence,
         },
         _ => return false,
     };
-    get_expression_precedence(moved) <= around
+    get_expression_precedence(moved) <= parent_precedence
 }
 
-/// Whether the parent of the `TemplateLiteralType` is an expression for typescript-go, which the
-/// `ExpressionWithTypeArguments` after `extends` or `implements` is: tsgolint then puts parentheses around the type.
+/// True if the `TemplateLiteralType`'s parent is an expression for typescript-go, which includes the
+/// `ExpressionWithTypeArguments` after `extends` or `implements`. tsgolint then parenthesizes the type.
 fn is_type_of_expression(template: TypeNode) -> bool {
     match template.parent() {
-        // The type arguments of `<a<T>></a>` are those of the `JsxOpeningElement`, which is no expression.
+        // The type arguments of `<a<T>></a>` belong to the `JsxOpeningElement`, which isn't an expression.
         Node::Expr(parent) => match parent.kind() {
             ExprKind::Jsx(jsx) => jsx.is_self_closing(),
             _ => true,
@@ -299,8 +303,27 @@ fn is_type_of_expression(template: TypeNode) -> bool {
     }
 }
 
-/// Whether the type around `template` would take `moved` apart: `A | B` in `T[]`, `T[K]`, `keyof T`, `T & C` or
-/// `[T?]`, a conditional type in a union or before the `?` of another. tsgolint writes no parentheses there.
+/// Returns the lowest precedence a type can have to replace `ty` without parentheses, or 0 if any type works there. A
+/// conditional or function type has precedence 0, a union 1, an intersection 2, `keyof T` 3.
+pub(crate) fn min_precedence_at(ty: TypeNode) -> u8 {
+    let is_ty = |it: TypeNode| it.span() == ty.span();
+    match ty.parent() {
+        Node::TupleElem(element) if element.is_optional() && element.name().is_none() => 4,
+        Node::Type(parent) => match parent.kind() {
+            TypeKind::Array(_) => 4,
+            TypeKind::IndexedAccess { obj, .. } if is_ty(obj) => 4,
+            TypeKind::Keyof(_) | TypeKind::Readonly(_) | TypeKind::Unique(_) => 3,
+            TypeKind::Intersection(_) => 2,
+            TypeKind::Union(_) => 1,
+            TypeKind::Cond { check, extends, .. } if is_ty(check) || is_ty(extends) => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// True if the type around `template` would split `moved` apart: `A | B` in `T[]`, `T[K]`, `keyof T`, `T & C` or
+/// `[T?]`, or a conditional type in a union or before another conditional's `?`. tsgolint adds no parentheses there.
 fn moved_type_needs_parentheses(template: TypeNode, moved: TypeNode) -> bool {
     let binding = match moved.kind() {
         TypeKind::Cond { .. } | TypeKind::Fn(_) => 0,
@@ -309,24 +332,24 @@ fn moved_type_needs_parentheses(template: TypeNode, moved: TypeNode) -> bool {
         TypeKind::Keyof(_) | TypeKind::Readonly(_) | TypeKind::Unique(_) | TypeKind::Infer(_) => 3,
         _ => return false,
     };
-    let is_template = |it: TypeNode| it.span() == template.span();
-    let needed = match template.parent() {
-        Node::TupleElem(element) if element.is_optional() && element.name().is_none() => 4,
-        Node::Type(parent) => match parent.kind() {
-            TypeKind::Array(_) => 4,
-            TypeKind::IndexedAccess { obj, .. } if is_template(obj) => 4,
-            TypeKind::Keyof(_) | TypeKind::Readonly(_) | TypeKind::Unique(_) => 3,
-            TypeKind::Intersection(_) => 2,
-            TypeKind::Union(_) => 1,
-            TypeKind::Cond { check, extends, .. } if is_template(check) || is_template(extends) => 1,
-            _ => 0,
-        },
-        _ => 0,
-    };
-    binding < needed
+    binding < min_precedence_at(template)
 }
 
-/// `head` is the text before the interpolation, `outer` the interpolation with its parentheses.
+/// True if `` `${interpolation}` `` is probably there to convert whatever a caller passes to a string. The declared
+/// type is what the author promises, not what arrives at run time. This covers parameters and `` a = `${a}` ``.
+fn is_coercion<'a>(template: Node<'a>, interpolation: Node<'a>) -> bool {
+    let (Node::Expr(template), Node::Expr(interpolation)) = (template, interpolation) else {
+        return false;
+    };
+    let Some(symbol) = interpolation.symbol() else {
+        return false;
+    };
+    let is_assigned_back = matches!(template.parent(), Node::Expr(parent)
+        if parent.tag() == ExprTag::Assign && parent.left().and_then(Expr::symbol) == Some(symbol));
+    is_assigned_back || matches!(symbol.declarations().next(), Some(Declaration::Param(_)))
+}
+
+/// `head` is the text before the interpolation, `outer` the interpolation including its parentheses.
 fn report_single_interpolation<'a>(
     node: Node<'a>,
     interpolation: Node<'a>,
@@ -334,16 +357,23 @@ fn report_single_interpolation<'a>(
     outer: Span,
     cx: &Context<'a>,
 ) {
-    if !cx.language().is_oxlint {
+    if !cx.language().is_oxlint() {
         let span = interpolation.span();
-        cx.report(Span::new(span.start.saturating_sub(2), span.end + 1), NO_UNNECESSARY_TEMPLATE_EXPRESSION)
-            .fix(|fixer| fixer.replace(node, get_moved_node_code(node, interpolation)));
+        let reported = match cx.state {
+            true => span,
+            false => Span::new(span.start.saturating_sub(2), span.end + 1),
+        };
+        cx.report(reported, NO_UNNECESSARY_TEMPLATE_EXPRESSION)
+            .fix_where_safe(
+                || !is_coercion(node, interpolation),
+                |fixer| fixer.replace(node, get_moved_node_code(node, interpolation)),
+            );
         return;
     }
-    // tsgolint reports from the `${`, whatever space follows, to the character after the interpolation and its
-    // parentheses, which are a part of what is in them.
+    // tsgolint reports from the `${`, whatever whitespace follows it, to the character after the interpolation. For
+    // tsgolint the interpolation includes its parentheses.
     cx.report(Span::new(head.end - 2, outer.end + 1), NO_UNNECESSARY_TEMPLATE_EXPRESSION)
-        .fix(|fixer| {
+        .fix_where_safe(|| !is_coercion(node, interpolation), |fixer| {
             let is_wrapped = match (node, interpolation) {
                 (Node::Expr(template), Node::Expr(moved)) => is_wrapped_by_tsgolint(template, moved),
                 (Node::Type(template), Node::Type(moved)) => {
@@ -371,17 +401,17 @@ fn report_interpolations<'a>(
             continue;
         };
         let next_raw = template.raw_of_quasi(index + 1);
-        if is_trailing_whitespace(kind, next_raw, cx.language().is_oxlint) {
+        if is_trailing_whitespace(kind, next_raw, cx.language().tool()) {
             continue;
         }
         let (prev_quasi, next_quasi) = (template.span_of_quasi(index), template.span_of_quasi(index + 1));
-        // tsgolint looks for comments before and after the interpolation, not in it.
-        let has_comments = match cx.language().is_oxlint {
-            true => {
+        // tsgolint looks for comments before and after the interpolation, not inside it.
+        let has_comments = match cx.language().tool() {
+            Tool::Oxlint => {
                 cx.file().comments_exist_between(prev_quasi, interpolation)
                     || cx.file().comments_exist_between(interpolation, next_quasi)
             }
-            false => cx.file().comments_exist_between(prev_quasi, next_quasi),
+            Tool::Eslint => !cx.state && cx.file().comments_exist_between(prev_quasi, next_quasi),
         };
         if has_comments {
             continue;
@@ -420,7 +450,7 @@ fn report_infos<'a>(infos: &[InterpolationInfo<'a>], cx: &Context<'a>) {
                 None
             }
             Interpolation::Template { quasi_count, first_raw, last_raw, .. } => {
-                // The `$` at its end and the `{` after it would be a `${`.
+                // The `$` at its end and the `{` after it would form a `${`.
                 if next_character_is_opening_curly_brace && ends_with_unescaped_dollar_sign(last_raw) {
                     fixes.push(Fix {
                         span: Span::empty(interpolation.end - 2),
@@ -428,7 +458,7 @@ fn report_infos<'a>(infos: &[InterpolationInfo<'a>], cx: &Context<'a>) {
                     });
                 }
                 // tsgolint also looks at the head of a template with substitutions.
-                if (quasi_count == 1 || cx.language().is_oxlint) && !first_raw.is_empty() {
+                if (quasi_count == 1 || cx.language().is_oxlint()) && !first_raw.is_empty() {
                     next_character_is_opening_curly_brace = first_raw.starts_with(b"{");
                 }
                 fixes.push(remove(Span::new(interpolation.start, interpolation.start + 1)));
@@ -455,7 +485,7 @@ fn report_infos<'a>(infos: &[InterpolationInfo<'a>], cx: &Context<'a>) {
             });
         }
 
-        // The `$` before the `${` and the `{` that follows it now.
+        // The `$` before the `${` and the `{` that now follows it would form a `${`.
         if next_character_is_opening_curly_brace && ends_with_unescaped_dollar_sign(info.prev_raw) {
             fixes.push(Fix {
                 span: Span::new(info.prev_quasi.end - 3, info.prev_quasi.end - 2),
@@ -463,7 +493,11 @@ fn report_infos<'a>(infos: &[InterpolationInfo<'a>], cx: &Context<'a>) {
             });
         }
 
-        cx.report(Span::new(warn_loc_start, warn_loc_end), NO_UNNECESSARY_TEMPLATE_EXPRESSION)
+        let reported = match cx.state {
+            true => interpolation,
+            false => Span::new(warn_loc_start, warn_loc_end),
+        };
+        cx.report(reported, NO_UNNECESSARY_TEMPLATE_EXPRESSION)
             .fix(|_| fixes);
     }
 }
@@ -482,7 +516,7 @@ impl NoUnnecessaryTemplateExpression {
         }
         let outer = first.outer_span();
         if is_trivial_interpolation(template, expressions.len(), outer, cx)
-            && get_constraint_info(first.ty()).constraint_type.is_some_and(is_string_like)
+            && get_constraint_info(first.ty()).constraint_type().is_some_and(is_string_like)
         {
             report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
             return;
@@ -499,12 +533,12 @@ impl NoUnnecessaryTemplateExpression {
         let Some(first) = types.first() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let outer = first.outer_span();
         if is_trivial_interpolation(template, types.len(), outer, cx) {
-            let info = get_constraint_info(first.ty());
-            if !info.is_type_parameter
-                && info.constraint_type.is_some_and(|it| is_string_like(it) && !is_enum_member_type(it, is_oxlint))
+            if let ConstraintTypeInfo::NonGeneric(ty) = get_constraint_info(first.ty())
+                && is_string_like(ty)
+                && !is_enum_member_type(ty, tool)
             {
                 report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
                 return;
@@ -523,10 +557,17 @@ impl Rule for NoUnnecessaryTemplateExpression {
     const ON: On = On::new()
         .exprs(&[ExprTag::Template])
         .types(&[TypeTag::Template]);
-    no_state!();
+    /// [`NoUnnecessaryTemplateExpression::has_old_name`]
+    type State<'a> = bool;
 
-    fn new(_: &Options) -> Self {
-        NoUnnecessaryTemplateExpression
+    fn new(options: &Options) -> Self {
+        NoUnnecessaryTemplateExpression {
+            has_old_name: options.object(1).bool_or("hasOldName", false),
+        }
+    }
+
+    fn start<'a>(&self, _: &'a File<'a>) -> Option<bool> {
+        Some(self.has_old_name)
     }
 
     fn expr<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -534,6 +575,9 @@ impl Rule for NoUnnecessaryTemplateExpression {
     }
 
     fn ty<'a>(&self, node: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
+        if self.has_old_name {
+            return;
+        }
         self.check_template_literal_type(node, cx);
     }
 }

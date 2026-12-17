@@ -6,21 +6,21 @@ pub struct NoUnsafeOptionalChaining {
     disallow_arithmetic_operators: bool,
 }
 
-const UNSAFE_OPTIONAL_CHAIN: Message = Message::new(
+const UNSAFE_OPTIONAL_CHAIN: &Message = &Message::new(
     "unsafeOptionalChain",
     "Unsafe usage of optional chaining. If it short-circuits with 'undefined' the evaluation will throw TypeError.",
 );
-const UNSAFE_ARITHMETIC: Message = Message::new(
+const UNSAFE_ARITHMETIC: &Message = &Message::new(
     "unsafeArithmetic",
     "Unsafe arithmetic operation on optional chaining. It can result in NaN.",
 );
 
-/// What becomes of the value of an expression.
+/// How an expression's value is used.
 #[derive(Copy, Clone)]
 pub enum Outcome {
     /// `undefined` throws a `TypeError`.
     Unsafe,
-    /// `undefined` makes `NaN`.
+    /// `undefined` produces `NaN`.
     Arithmetic,
     Safe,
 }
@@ -33,20 +33,20 @@ fn is_destructuring_pattern(pattern: Pat) -> bool {
     matches!(pattern.tag(), PatTag::Object | PatTag::Array)
 }
 
-/// Upstream goes down from each of these places to the optional chains. This is the way up.
+/// Upstream walks down from each of these positions to the optional chains. This walks up instead.
 ///
-/// oxlint 1.87 sees through what only concerns types, as in `(a?.b as T).c` and `(a?.b)!.c`. It says nothing about a
-/// spread among arguments, about the default value of a parameter and about `#a in b?.c`.
+/// oxlint 1.87 looks through type-only wrappers, as in `(a?.b as T).c` and `(a?.b)!.c`. It doesn't report a spread
+/// argument, a parameter's default value or `#a in b?.c`.
 ///
-/// `None`: it is the value of the parent, or can be.
-fn usage_of(e: Expr<'_>, is_oxlint: bool) -> Option<Outcome> {
+/// Returns `None` if `e` is, or can be, the parent's value.
+fn usage_of(e: Expr<'_>, tool: Tool) -> Option<Outcome> {
     let unsafe_if = |is_unsafe: bool| Some(if is_unsafe { Outcome::Unsafe } else { Outcome::Safe });
     match e.parent() {
         Node::Expr(parent) => match parent.kind() {
             ExprKind::Binary { op, left, right } => match op {
                 BinOp::And => None,
                 BinOp::Or | BinOp::Nullish | BinOp::Comma if right == e => None,
-                BinOp::In if is_oxlint && left.tag() == ExprTag::PrivateIdentifier => Some(Outcome::Safe),
+                BinOp::In if tool == Tool::Oxlint && left.tag() == ExprTag::PrivateIdentifier => Some(Outcome::Safe),
                 BinOp::In | BinOp::Instanceof => unsafe_if(right == e),
                 _ if is_arithmetic(op) => Some(Outcome::Arithmetic),
                 _ => Some(Outcome::Safe),
@@ -58,7 +58,7 @@ fn usage_of(e: Expr<'_>, is_oxlint: bool) -> Option<Outcome> {
             | ExprKind::Satisfies { .. }
             | ExprKind::NonNull(_)
             | ExprKind::Instantiation { .. }
-                if is_oxlint =>
+                if tool == Tool::Oxlint =>
             {
                 None
             }
@@ -74,7 +74,7 @@ fn usage_of(e: Expr<'_>, is_oxlint: bool) -> Option<Outcome> {
                 unsafe_if(obj == e && chain != Chain::Start)
             }
             // In an array or among arguments, not among the children of a JSX element.
-            ExprKind::Spread(_) if is_oxlint => {
+            ExprKind::Spread(_) if tool == Tool::Oxlint => {
                 unsafe_if(matches!(parent.parent(), Node::Expr(list) if list.tag() == ExprTag::Array))
             }
             ExprKind::Spread(_) => unsafe_if(parent.jsx_container_span().is_none()),
@@ -84,7 +84,7 @@ fn usage_of(e: Expr<'_>, is_oxlint: bool) -> Option<Outcome> {
         Node::Class(class) => unsafe_if(class.extends() == Some(e)),
         Node::VarDecl(declaration) => unsafe_if(is_destructuring_pattern(declaration.pat())),
         Node::Param(param) => {
-            unsafe_if(!is_oxlint && param.default() == Some(e) && is_destructuring_pattern(param.pat()))
+            unsafe_if(tool == Tool::Eslint && param.default() == Some(e) && is_destructuring_pattern(param.pat()))
         }
         Node::PatProp(property) => {
             unsafe_if(property.default() == Some(e) && is_destructuring_pattern(property.value()))
@@ -100,11 +100,11 @@ fn usage_of(e: Expr<'_>, is_oxlint: bool) -> Option<Outcome> {
 }
 
 impl NoUnsafeOptionalChaining {
-    /// `chain` is the whole of an optional chain.
+    /// `chain` is the root of an optional chain.
     #[inline(never)]
     fn check<'a>(&self, chain: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        let outcome = cx.state.find(chain.into(), |child, _| child.as_expr().and_then(|it| usage_of(it, is_oxlint)));
+        let tool = cx.language().tool();
+        let outcome = cx.state.find(chain.into(), |child, _| child.as_expr().and_then(|it| usage_of(it, tool)));
         match outcome.unwrap_or(Outcome::Safe) {
             Outcome::Unsafe => {
                 cx.report(chain, UNSAFE_OPTIONAL_CHAIN);

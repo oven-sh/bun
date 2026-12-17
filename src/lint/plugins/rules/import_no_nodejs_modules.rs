@@ -4,6 +4,7 @@ use bun_lint_oxlint::ast_util::static_string;
 use bun_lint_oxlint::import::{common_js_require, is_nodejs_builtin_module};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::modules::ModuleSystem;
 use rustc_hash::FxHashSet;
 
 /// Forbid Node.js builtin modules.
@@ -11,11 +12,11 @@ pub struct NoNodejsModules {
     allow: FxHashSet<Box<[u8]>>,
 }
 
-const NO_NODEJS_MODULES: Message = Message::new("", "Do not import Node.js builtin module \"{{name}}\"");
-const OXLINT: Message = Message::new("", "Do not import Node.js builtin module `{{module_name}}`");
+const NO_NODEJS_MODULES: &Message = &Message::new("", "Do not import Node.js builtin module \"{{name}}\"");
+const OXLINT: &Message = &Message::new("", "Do not import Node.js builtin module `{{module_name}}`");
 
 pub struct State<'a> {
-    /// `None`: oxlint goes by the name alone.
+    /// `None` for oxlint, which only checks the name.
     types: Option<ImportTypes<'a>>,
 }
 
@@ -34,8 +35,8 @@ impl Rule for NoNodejsModules {
         let mut on = On::new()
             .stmts(&[StmtTag::Import, StmtTag::ExportNamed, StmtTag::ExportStar])
             .exprs(&[ExprTag::ImportCall]);
-        // oxlint looks at `import a = require("a")` too.
-        if file.language().is_oxlint {
+        // oxlint also checks `import a = require("a")`.
+        if file.language().is_oxlint() {
             on = on.stmts(&[StmtTag::ImportEquals]);
         }
         if file.mentions("require") {
@@ -45,7 +46,7 @@ impl Rule for NoNodejsModules {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return Some(State { types: None });
         }
         Some(State { types: Some(ImportTypes::of(file)?) })
@@ -63,21 +64,23 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            let is_import_equals = stmt.tag() == StmtTag::ImportEquals;
-            let node = if is_import_equals { stmt.span_without_export() } else { stmt.span() };
-            self.check(module_name, node, is_import_equals, cx);
+            let (node, module_system) = match stmt.tag() {
+                StmtTag::ImportEquals => (stmt.span_without_export(), ModuleSystem::Require),
+                _ => (stmt.span(), ModuleSystem::Import),
+            };
+            self.check(module_name, node, module_system, cx);
         }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let is_oxlint = cx.state.types.is_none();
         let module_name = match e.kind() {
-            // oxlint reads a template too, and nothing that is in parentheses.
+            // oxlint also accepts a template literal, and rejects anything parenthesized.
             ExprKind::ImportCall { args } if is_oxlint => {
                 args.first().filter(|it| !it.is_parenthesized()).and_then(static_string)
             }
             ExprKind::ImportCall { args } => args.first().and_then(Expr::as_string),
-            // oxlint passes over `require?.("a")`, and over what is in parentheses.
+            // oxlint skips `require?.("a")` and anything parenthesized.
             ExprKind::Call(call) if is_oxlint => {
                 common_js_require(call).filter(|_| !call.is_optional()).and_then(Expr::as_string)
             }
@@ -85,14 +88,15 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            self.check(module_name, e.span(), e.tag() == ExprTag::Call, cx);
+            let module_system = if e.tag() == ExprTag::Call { ModuleSystem::Require } else { ModuleSystem::Import };
+            self.check(module_name, e.span(), module_system, cx);
         }
     }
 }
 
 impl NoNodejsModules {
     /// upstream's `reportIfMissing`
-    fn check<'a>(&self, module_name: Name<'a>, node: Span, is_require: bool, cx: &Cx<'a, Self>) {
+    fn check<'a>(&self, module_name: Name<'a>, node: Span, module_system: ModuleSystem, cx: &Cx<'a, Self>) {
         let name = module_name.bytes();
         if self.allow.contains(name) {
             return;
@@ -101,7 +105,7 @@ impl NoNodejsModules {
             None if name.starts_with(b"node:") || is_nodejs_builtin_module(name) => {
                 cx.report(node, OXLINT).data("module_name", module_name);
             }
-            Some(types) if types.of_name(name, is_require) == ImportType::Builtin => {
+            Some(types) if types.of_name(name, module_system) == ImportType::Builtin => {
                 cx.report(node, NO_NODEJS_MODULES).data("name", module_name);
             }
             _ => {}

@@ -1,6 +1,6 @@
 import { Archive, file, write } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { appendFile, exists } from "fs/promises";
+import { appendFile, exists, rm } from "fs/promises";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "path";
 import { TestRegistry } from "registry";
@@ -242,7 +242,7 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
     },
   );
 
-  // The sibling is not in the registry. The range links it, and `latest` does not stand in for the range.
+  // The sibling isn't in the registry. The range links it, and `latest` doesn't replace the range.
   test.each([[[]], [["-r"]], [["pkg2"]]])(
     "bun update --latest %j leaves a range that links a workspace",
     async args => {
@@ -336,6 +336,71 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
     await expectInSync(dir);
   });
 
+  test.each([
+    ["--latest -r", "2.0.0"],
+    ["--latest --filter pkg*", "2.0.0"],
+    ["-r", "1.0.1"],
+  ])("bun update <name> %s with a workspace that only has an alias of it", async (flags, version) => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:no-deps@~1.0.0" } },
+          pkg2: { dependencies: { "no-deps": "~1.0.0" } },
+        },
+      ),
+    );
+    await run(dir, "update", "no-deps", ...flags.split(" "));
+    expect((await pkg(dir, PKG1)).dependencies).toStrictEqual({ aliased: `npm:no-deps@~${version}` });
+    expect((await pkg(dir, PKG2)).dependencies).toStrictEqual({ "no-deps": `~${version}` });
+    await expectInSync(dir, [PKG1, PKG2]);
+  });
+
+  test("bun update <names> -r with a workspace that has one of them and an alias of the other", async () => {
+    const dir = await setup(
+      WORKSPACES({}, { pkg1: { dependencies: { "a-dep": "^1.0.1", aliased: "npm:no-deps@~1.0.0" } } }),
+    );
+    await run(dir, "update", "a-dep", "no-deps", "--latest", "-r");
+    expect((await pkg(dir, PKG1)).dependencies).toStrictEqual({ "a-dep": "^1.0.10", aliased: "npm:no-deps@~2.0.0" });
+    await expectInSync(dir, [PKG1]);
+  });
+
+  test("bun update <names> -r does not print the install of a workspace that only has an alias", async () => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:no-deps@~1.0.0" } },
+          pkg2: { dependencies: { "no-deps": "~1.0.0" } },
+          pkg3: { dependencies: { "a-dep": "^1.0.1" } },
+        },
+      ),
+    );
+    await rm(join(dir, "node_modules"), { recursive: true });
+    const { stdout } = await run(dir, "update", "no-deps", "a-dep", "-r");
+    expect(stdout).toMatch(/^\+ no-deps@1\.0\.1\b/m);
+    expect(stdout).not.toContain("+ aliased@");
+  });
+
+  test("bun update <name> -r --trust does not trust the name in a workspace that only has an alias of it", async () => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:uses-what-bin@^1.0.0" } },
+          pkg2: { dependencies: { "uses-what-bin": "^1.0.0" } },
+        },
+      ),
+    );
+    await rm(join(dir, "node_modules"), { recursive: true });
+    await run(dir, "update", "uses-what-bin", "-r", "--trust");
+    expect(await pkg(dir, PKG1)).toStrictEqual(
+      member("pkg1", { dependencies: { aliased: "npm:uses-what-bin@^1.5.0" } }),
+    );
+    expect((await pkg(dir, PKG2)).trustedDependencies).toContain("uses-what-bin");
+    await expectInSync(dir, [PKG1, PKG2]);
+  });
+
   test("bun update <name>@<range>", async () => {
     const dir = await setup({ "package.json": root({ dependencies: { "no-deps": "~1.0.0" } }) });
     expect((await run(dir, "update", "no-deps@^1.0.0")).stderr).toBe(SAVED);
@@ -359,7 +424,7 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
     await expectInSync(dir, [""], { stderr: duplicateWarning() });
   });
 
-  // Of two entries for one name, an install picks the second of each pair here.
+  // If there are two entries for one name, an install picks the second of each pair here.
   test.each([
     ["dependencies", "devDependencies"],
     ["dependencies", "optionalDependencies"],
@@ -439,6 +504,25 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
       expect(await pkgText(dir)).toBe(pkgBefore);
       expect(await resolutions(dir, "no-deps")).toStrictEqual(["no-deps@2.0.0"]);
       await expectInSync(dir);
+    },
+  );
+
+  // A library tests against the catalog's version and lists the versions it supports by hand.
+  test.each([">=1.0.0", "^1.0.0 || ^2.0.0", "*"])(
+    "bun update --latest keeps the peerDependencies range %s when devDependencies uses catalog:",
+    async range => {
+      const library = { devDependencies: { "no-deps": "catalog:" }, peerDependencies: { "no-deps": range } };
+      for (const update of [
+        (dir: string) => run(dir, "update", "--latest", "-r"),
+        (dir: string) => runIn(dir, PKG1, "update", "--latest"),
+      ]) {
+        const dir = await setup(MONOREPO(library, { catalog: { "no-deps": "^1.0.0" } }));
+        expect((await update(dir)).stderr).toBe(SAVED);
+        expect(await pkg(dir, PKG1)).toMatchObject(library);
+        expect((await pkg(dir)).catalog).toStrictEqual({ "no-deps": "^2.0.0" });
+        expect(await resolutions(dir, "no-deps")).toStrictEqual(["no-deps@2.0.0"]);
+        await expectInSync(dir);
+      }
     },
   );
 
@@ -1342,7 +1426,7 @@ describe.concurrent("$ref overrides", () => {
   });
 
   // For one-range-dep's no-deps row the rule wins over the root's npm: alias of that name. The alias is never overridden.
-  test("next to an npm: alias of its name the overridden row is re-resolved and the alias stays", async () => {
+  test("next to an npm: alias with its name, the overridden dependency is resolved again and the alias is kept", async () => {
     const overrides = { "no-deps": "$dep-with-tags" };
     const deps = (tags: string) =>
       root({

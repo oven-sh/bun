@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "fs";
 import { cp, readdir } from "fs/promises";
 import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 async function getServerUrl(process: Subprocess<any, "pipe", any>, all = { text: "" }) {
   // Read the port number from stdout
@@ -111,6 +112,7 @@ for (const development of [true, false]) {
       BUN_PORT: "0",
       NODE_ENV: development ? undefined : "production",
     };
+    beforeEach(() => void Object.assign(env, npmAtOneMoment()));
 
     const devServerLabel = development ? " dev server" : "";
     describe("react spa (no tailwind)", async () => {
@@ -377,7 +379,8 @@ console.log(Component);
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
   expect(stdout).toBe("");
-  expect(normalizeBunSnapshot(stderr, String(dir))).toMatchInlineSnapshot(`
+  // The progress is shown once half a second has passed.
+  expect(normalizeBunSnapshot(stderr.replace(/^Analyzing .*\n/gm, ""), String(dir))).toMatchInlineSnapshot(`
     "error: No component export found in "<dir>/Component.tsx"
 
     Please add an export to your file. For example:
@@ -552,6 +555,14 @@ describe.concurrent.todoIf(isWindows)("bun create <component> and files that are
     expect(created, stderr).toContain("src/App.html");
     expect(created).not.toContain("src/App.css");
     expect(readFileSync(path.join(String(dir), "src/App.css"), "utf8")).toBe(css);
+  });
+
+  test("finds the component through a backslash", async () => {
+    using dir = tempDir("create-jsx-files", { "src/ui/App.tsx": reactApp });
+
+    const { stderr, created } = await create(String(dir), "./src\\ui\\App.tsx");
+
+    expect(created, stderr).toEqual(templates.react("src/ui/App"));
   });
 
   // An existing shadcn/ui project has these files already, and the template has a row for each name.

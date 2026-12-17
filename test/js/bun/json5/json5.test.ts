@@ -2,7 +2,8 @@
 // Expected values verified against json5@2.2.3 reference implementation.
 import { JSON5 } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, integersThatNeedRounding, tempDir } from "harness";
+import { join } from "node:path";
 
 describe("escape sequences", () => {
   test("\\v vertical tab", () => {
@@ -302,6 +303,37 @@ describe("numbers - additional", () => {
     // 0xFFFFFFFFFFFFFFFF = u64 max
     expect(JSON5.parse("0xFFFFFFFFFFFFFFFF")).toEqual(18446744073709551615);
   });
+
+  // A JSON5 hex number is an ECMAScript HexIntegerLiteral: a Number of any magnitude, rounded to the
+  // nearest double. json5 returns `Number("0x...")` for it.
+  test("hex number of 2^64 or more", () => {
+    const zeros = (count: number) => Buffer.alloc(count, "0").toString();
+    expect(JSON5.parse("0x10000000000000000")).toBe(2 ** 64);
+    expect(JSON5.parse("0x1ffffffffffffffff")).toBe(2 ** 65);
+    expect(JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toBe(4.722366482869645e21);
+    expect(JSON5.parse("+0x1" + zeros(30))).toBe(2 ** 120);
+    expect(JSON5.parse("-0X1" + zeros(30))).toBe(-(2 ** 120));
+    // 2^1020 is finite and 2^1024 is not
+    expect(JSON5.parse(`{a: [0x1${zeros(255)}, 0x1${zeros(256)}], b: -0x1${zeros(256)}}`)).toEqual({
+      a: [2 ** 1020, Infinity],
+      b: -Infinity,
+    });
+  });
+
+  test("hex numbers round to the nearest double", () => {
+    // JSON5 has no `0o`, no `0b` and no digit separator.
+    const cases = integersThatNeedRounding().filter(([text]) => /^0x[0-9a-f]+$/i.test(text));
+    expect(cases.some(([, exact]) => exact >= 2n ** 64n)).toBe(true);
+    for (const [text, exact] of cases.slice()) {
+      if (exact !== 0n) cases.push(["-" + text, -exact], ["+" + text, exact]);
+    }
+    const wrong: object[] = [];
+    for (const [text, exact] of cases) {
+      const value = JSON5.parse(text);
+      if (!Object.is(value, Number(exact))) wrong.push({ text, value, nearest: Number(exact) });
+    }
+    expect(wrong).toEqual([]);
+  });
 });
 
 describe("objects - additional", () => {
@@ -520,6 +552,13 @@ describe("error messages", () => {
     expect(() => JSON5.parse("{a: hello}")).toThrow("Unexpected token");
   });
 
+  test("a NUL character doesn't end the input", () => {
+    const nul = String.fromCharCode(0);
+    expect(() => JSON5.parse(`1${nul}`)).toThrow("Unexpected character");
+    expect(() => JSON5.parse(`[1${nul}, @`)).toThrow("Unexpected character");
+    expect(JSON5.parse(`"a${nul}b"`)).toBe(`a${nul}b`);
+  });
+
   // -- Unterminated multi-line comment --
   test("unterminated multi-line comment", () => {
     expect(() => JSON5.parse("/* unterminated")).toThrow("Unterminated multi-line comment");
@@ -624,6 +663,11 @@ describe("error messages", () => {
     expect(() => JSON5.parse("{@key: 1}")).toThrow("Unexpected character");
   });
 
+  test("escape in a key that isn't an identifier character", () => {
+    expect(() => JSON5.parse("{a\\u002d: 1}")).toThrow("Invalid identifier start character");
+    expect(JSON5.parse("{a\\u0062: 1}")).toEqual({ ab: 1 });
+  });
+
   // -- Expected 'u' after '\\' in identifier --
   test("non-u escape in identifier key", () => {
     expect(() => JSON5.parse("{\\x0041: 1}")).toThrow("Invalid unicode escape");
@@ -705,11 +749,6 @@ describe("error messages", () => {
     expect(() => JSON5.parse("0x")).toThrow("Invalid hex number");
     expect(() => JSON5.parse("0X")).toThrow("Invalid hex number");
     expect(() => JSON5.parse("0xGG")).toThrow("Invalid hex number");
-  });
-
-  // -- Hex number too large --
-  test("hex number too large", () => {
-    expect(() => JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toThrow("Invalid hex number");
   });
 });
 
@@ -1352,6 +1391,18 @@ describe("input types", () => {
     const parsed = JSON5.parse(input);
     const expected: any = [1, 2, 3];
     expect(parsed).toEqual(expected);
+  });
+
+  test("an asset of Bun.build() parses as its bytes, and one written to outdir is refused", async () => {
+    using dir = tempDir("json5-build-output", {
+      "entry.js": `import doc from "./doc.json5" with { type: "file" };\nconsole.log(doc);`,
+      "doc.json5": "{a: 1, b: [1, 2,],}",
+    });
+    const entrypoints = [join(String(dir), "entry.js")];
+    const assetOf = (build: Bun.BuildOutput) => build.outputs.find(output => output.kind === "asset")!;
+    expect(JSON5.parse(assetOf(await Bun.build({ entrypoints })) as any)).toEqual({ a: 1, b: [1, 2] });
+    const written = assetOf(await Bun.build({ entrypoints, outdir: join(String(dir), "out") }));
+    expect(() => JSON5.parse(written as any)).toThrow("File blob cannot be used here");
   });
 
   test("throws on no arguments", () => {

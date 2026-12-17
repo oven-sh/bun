@@ -4392,8 +4392,15 @@
           "multiple": false
         },
         {
+          "name": "development",
+          "description": "Set NODE_ENV=development",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile",
-          "description": "Generate a standalone Bun executable containing your bundled code. Implies --production",
+          "description": "Generate a standalone Bun executable containing your bundled code",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4449,6 +4456,13 @@
           "description": "Build with sourcemaps - 'linked', 'inline', 'external', or 'none'",
           "hasValue": true,
           "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "input-sourcemaps",
+          "description": "Follow the sourcemaps of input files back to their original sources",
+          "hasValue": false,
           "required": false,
           "multiple": false
         },
@@ -4567,6 +4581,61 @@
           "multiple": false
         },
         {
+          "name": "tsconfig-raw",
+          "description": "Use this JSON in place of every tsconfig.json",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "abs-paths",
+          "description": "Use absolute paths in 'code', 'log' or 'metafile' (comma-separated)",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "line-limit",
+          "description": "Break lines soon after they reach this many bytes",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "legal-comments",
+          "description": "Where to put license comments: 'none', 'inline', 'eof', 'linked', or 'external'",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-overwrite",
+          "description": "Allow output files to overwrite input files",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "tree-shaking",
+          "description": "Remove unused top-level code: \"true\" or \"false\". Defaults to \"true\" unless --no-bundle is passed",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "drop-labels",
+          "description": "Remove statements with these labels, e.g. --drop-labels=DEV,TEST",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "emit-dce-annotations",
           "description": "Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed.",
           "hasValue": false,
@@ -4575,7 +4644,7 @@
         },
         {
           "name": "minify",
-          "description": "Enable all minification flags",
+          "description": "Minify syntax, whitespace and identifiers",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4602,6 +4671,13 @@
           "multiple": false
         },
         {
+          "name": "minify-restructure",
+          "description": "Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "css-chunking",
           "description": "Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS",
           "hasValue": false,
@@ -4619,13 +4695,6 @@
         {
           "name": "app",
           "description": "(EXPERIMENTAL) Build a web app for production using Bun Bake.",
-          "hasValue": false,
-          "required": false,
-          "multiple": false
-        },
-        {
-          "name": "server-components",
-          "description": "(EXPERIMENTAL) Enable server components",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4664,6 +4733,122 @@
         {
           "name": "debug-no-minify",
           "description": "When --app is set, do not minify anything",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "dts",
+          "description": "Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "library",
+          "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "aot",
+          "description": "(EXPERIMENTAL) Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "explain",
+          "description": "With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
+          "name": "aot-huge-heap",
+          "description": "With --aot: remove the 32 GB heap limit per thread. Uses more memory and runs slower",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "aot-allow-code-from-disk",
+          "description": "With --aot: let import(), require() and new Worker() load code that isn't in the executable from disk at run time. Makes it larger and slower",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "aot-harden",
+          "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
+          "name": "aot-order",
+          "description": "With --aot: lay the executable out by order files that runs of it wrote",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
+          "name": "aot-record-order",
+          "description": "With --aot: build an executable that writes an order file when it runs",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "no-compile-function-source",
+          "description": "With --aot: don't embed function source code. fn.toString() returns [native code], and an eval() or new Function() call the compiler didn't find at build time throws",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "no-compile-runtime",
+          "description": "With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "compile-in-place",
+          "description": "With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "trim",
+          "description": "(EXPERIMENTAL) Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "trim-locales",
+          "description": "Keep only these locales, such as en,de-AT. Implies --trim",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": true
+        },
+        {
+          "name": "obfuscate",
+          "description": "With --aot: strip function names and source locations from the executable and write them to <outfile>.map",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "compile-inspector",
+          "description": "With --aot: let a debugger attach to the executable (BUN_INSPECT, --inspect). Makes it larger and slower",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -5059,6 +5244,14 @@
       "name": "revision",
       "description": "Print version with revision and exit",
       "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "aot-program-file",
+      "description": "(EXPERIMENTAL) Run a file that bun compile --no-compile-runtime wrote. Has to be the first argument",
+      "hasValue": true,
+      "valueType": "val",
       "required": false,
       "multiple": false
     },

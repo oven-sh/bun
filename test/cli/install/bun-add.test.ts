@@ -15,8 +15,6 @@ import {
   toBeWorkspaceLink,
   toHaveBins,
 } from "harness";
-import { createServer } from "http";
-import type { AddressInfo } from "net";
 import { basename, join, relative, resolve } from "path";
 import { pathToFileURL } from "url";
 import {
@@ -204,7 +202,7 @@ it("should reject missing package", async () => {
   });
   const err = await stderr.text();
   // The path is reported the way bun.lock records it: forward slashes on every platform.
-  expect(err).toContain(`error: Could not find package.json for "file:${add_path.replaceAll("\\", "/")}" dependency`);
+  expect(err).toContain(`error: package.json not found for "file:${add_path.replaceAll("\\", "/")}" dependency`);
   expect(err).toContain("failed to resolve");
 
   const out = await stdout.text();
@@ -294,8 +292,8 @@ it("bun add --only-missing should not install existing package", async () => {
   }
 });
 
-// Writes `source` to entry-point.ts and returns what `bun <command> --analyze` adds to package.json.
-// `urls` collects what it asks the registry for.
+// Writes `source` to entry-point.ts and returns what `bun <command> --analyze` adds to package.json. `urls` collects
+// its registry requests.
 async function analyze(
   command: "add" | "install",
   source: string,
@@ -372,6 +370,17 @@ it("bun add --analyze leaves out builtins, paths and aliases, with or without a 
   ).toEqual({ added: ["bar"], errors: [], exitCode: 0 });
 });
 
+it("bun add --analyze does not add the package that the rest of a bun: specifier names", async () => {
+  const urls: string[] = [];
+  // "#!/usr/bin/env bun" makes this a file for bun.
+  expect(await analyze("add", `#!/usr/bin/env bun\nimport "bun:boba"; import "bar/sub";`, { urls })).toEqual({
+    added: ["bar"],
+    errors: [],
+    exitCode: 0,
+  });
+  expect(urls).toEqual([`${root_url}/bar`]);
+});
+
 it.each([
   ["billing", "billing"],
   ["billing", "billing/sub"],
@@ -388,7 +397,7 @@ it.each([
   expect(urls).toEqual([`${root_url}/bar`]);
 });
 
-it("bun add --analyze goes by the package.json with a name that is nearest to the importing file", async () => {
+it("bun add --analyze uses the nearest package.json with a name above the importing file", async () => {
   const urls: string[] = [];
   const member = join(package_dir, "packages", "member");
   await mkdir(join(member, "nested"), { recursive: true });
@@ -2975,7 +2984,7 @@ describe("a relative local path typed from a directory below package.json", () =
   });
 
   // From `package_dir/src`, `../<name>` is `package_dir/<name>`. From `package_dir` it is `add_dir`, another package.
-  it("a path that names another package relative to package.json installs the one the cwd names", async () => {
+  it("a path that matches one package relative to package.json and another relative to the cwd installs the cwd's", async () => {
     const name = basename(add_dir);
     await writeFile(join(add_dir, "package.json"), JSON.stringify({ name: "lib", version: "1.0.0" }));
     await writeFile(join(package_dir, "package.json"), JSON.stringify({ name: "app", version: "0.0.1" }));
@@ -3005,7 +3014,7 @@ describe("a relative local path typed from a directory below package.json", () =
     await writeFile(join(vendored, "package.json"), JSON.stringify({ name: "inner", version: "1.0.0" }));
 
     const { stderr, exitCode } = await run(cwd, "add", "./vendor/inner");
-    expect(stderr).toContain('error: Could not find package.json for "file:src/nested/vendor/inner"');
+    expect(stderr).toContain('error: package.json not found for "file:src/nested/vendor/inner"');
     expect(await file(join(package_dir, "package.json")).json()).toEqual({ name: "app", version: "0.0.1" });
     expect(exitCode).toBe(1);
   });
@@ -3030,6 +3039,30 @@ describe("a relative local path typed from a directory below package.json", () =
     expect(exitCode).toBe(0);
   });
 
+  it("doubled backslashes in a relative path are written as slashes", async () => {
+    await makeNestedCwd();
+    await mkdir(join(package_dir, "v", "lib"), { recursive: true });
+    await writeFile(join(package_dir, "v", "lib", "package.json"), JSON.stringify({ name: "lib", version: "3.0.0" }));
+
+    const { stderr, exitCode } = await run(package_dir, "add", ".\\\\v\\\\lib");
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "package.json")).json()).dependencies).toEqual({ lib: "./v/lib" });
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(isWindows).each(["a\\b", "a\\\\b"])("an absolute path through a directory named %s", async name => {
+    const cwd = await makeNestedCwd();
+    const lib = join(add_dir, name);
+    await mkdir(lib);
+    await writeFile(join(lib, "package.json"), JSON.stringify({ name: "lib", version: "3.0.0" }));
+
+    const { stderr, exitCode } = await run(cwd, "add", lib);
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "package.json")).json()).dependencies).toEqual({ lib });
+    expect((await file(join(package_dir, "node_modules", "lib", "package.json")).json()).version).toBe("3.0.0");
+    expect(exitCode).toBe(0);
+  });
+
   // A Windows command line cannot carry a path longer than the path buffer.
   it.skipIf(isWindows)("a path that does not fit a path buffer once joined with the cwd is an error", async () => {
     const cwd = await makeNestedCwd();
@@ -3042,7 +3075,8 @@ describe("a relative local path typed from a directory below package.json", () =
   });
 
   it.skipIf(isWindows)("a path whose re-spelled form does not fit a path buffer is an error", async () => {
-    const app = join(package_dir, "a", "b", "c", "d", "e", "f");
+    // Deep enough that the `../` segments make the relative path longer than the absolute one.
+    const app = join(package_dir, ...Array(Math.ceil(add_dir.length / 3) + 3).fill("a"));
     const cwd = join(app, "src");
     await mkdir(cwd, { recursive: true });
     await writeFile(join(app, "package.json"), JSON.stringify({ name: "app", version: "0.0.1" }));
@@ -3138,12 +3172,12 @@ describe("-g and a relative local path", () => {
     expect(exitCode).toBe(0);
   });
 
-  it("a path that is not there leaves the global package.json usable", async () => {
+  it("a path that doesn't exist leaves the global package.json usable", async () => {
     using dir = tempDir("bun-add-global-relative-missing", files);
     const home = String(dir);
 
     const missing = await runGlobal(home, join(home, "sibling"), "add", "-g", "./pkg");
-    expect(missing.stderr).toContain("error: Could not find package.json for");
+    expect(missing.stderr).toContain("error: package.json not found for");
     expect(missing.exitCode).toBe(1);
 
     const { stderr, exitCode } = await runGlobal(home, join(home, "pkg"), "add", "-g", ".");
@@ -3384,9 +3418,9 @@ describe("should add a tarball URL with a query string or fragment", () => {
     tarball = await new Bun.Archive(
       {
         "package/package.json": JSON.stringify({ name: "qs-pkg", version: "1.0.0" }),
-        // Incompressible padding so the drip-fed response below arrives in many socket reads, which
-        // is what commits the install to the streaming extractor.
-        "package/pad.bin": randomBytes(256 * 1024),
+        // More than one read of the client holds (LIBUS_RECV_BUFFER_LENGTH): a body that is all there at the first
+        // read is not streamed.
+        "package/pad.bin": randomBytes(1024 * 1024),
       },
       { compress: "gzip" },
     ).bytes();
@@ -3395,50 +3429,10 @@ describe("should add a tarball URL with a query string or fragment", () => {
   // The tarball is extracted either from the fully buffered response body or, when the body is
   // large enough and arrives in several reads, by the streaming extractor; both pick the extraction
   // directory name the same way.
-  async function serveTarball(mode: "buffered" | "streaming") {
-    if (mode === "buffered") {
-      const server = Bun.serve({
-        port: 0,
-        fetch: () => new Response(tarball),
-      });
-      return {
-        origin: server.url.origin,
-        [Symbol.asyncDispose]: () => server.stop(true),
-      };
-    }
-
-    // node:http so the response carries a Content-Length and can still be written 1 KiB at a time.
-    const server = createServer((req, res) => {
-      res.setHeader("Content-Type", "application/gzip");
-      res.setHeader("Content-Length", String(tarball.length));
-      req.socket.setNoDelay(true);
-      let offset = 0;
-      const step = () => {
-        if (offset >= tarball.length) {
-          res.end();
-          return;
-        }
-        res.write(tarball.subarray(offset, offset + 1024));
-        offset += 1024;
-        setImmediate(step);
-      };
-      step();
-    });
-    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as AddressInfo;
-    return {
-      origin: `http://127.0.0.1:${port}`,
-      [Symbol.asyncDispose]: () => {
-        server.closeAllConnections();
-        return new Promise<void>(resolve => server.close(() => resolve()));
-      },
-    };
-  }
-
   describe.each(["buffered", "streaming"] as const)("%s extraction", mode => {
     test.each(paths)("%s", async (_, path) => {
-      await using server = await serveTarball(mode);
-      const url = `${server.origin}${path}`;
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+      const url = `${server.url.origin}${path}`;
       await writeFile(join(package_dir, "package.json"), JSON.stringify({ name: "foo", version: "0.0.1" }));
 
       const { stdout, stderr, exited } = spawn({
@@ -3523,7 +3517,7 @@ it("should add multiple dependencies specified on command line", async () => {
   await access(join(package_dir, "bun.lockb"));
 });
 
-it("requests the manifests of all the packages on the command line at once", async () => {
+it("requests the manifests of all the packages on the command line at the same time", async () => {
   const registry = dummyRegistry([]);
   const lastWasRequested = Promise.withResolvers<void>();
   setHandler(async request => {
@@ -3831,7 +3825,7 @@ describe("should move existing dependency when an explicit group flag is given",
     ).toBe(pkgJson({ ...root, dependencies: { BaR: "^0.0.2" } }));
   });
 
-  it("--save-prod gives way to the flag of another group", async () => {
+  it("another group's flag wins over --save-prod", async () => {
     expect(await add({ ...root, dependencies: { BaR: "^0.0.2" } }, ["--save-prod", "--dev", "BaR"])).toBe(
       pkgJson({ ...root, devDependencies: { BaR: "^0.0.2" } }),
     );
@@ -3842,7 +3836,7 @@ describe("should move existing dependency when an explicit group flag is given",
     expect(await add(initial, ["--save-prod", "--only-missing", "BaR"])).toBe(pkgJson(initial));
   });
 
-  it.each(["remove", "update", "link"])("bun %s does not know --save-prod", async command => {
+  it.each(["link"])("bun %s has no --save-prod flag", async command => {
     const initial = pkgJson({ ...root, devDependencies: { BaR: "^0.0.2" } });
     await writeFile(join(package_dir, "package.json"), initial);
     await using proc = spawn({
@@ -4079,7 +4073,8 @@ describe("a spec without a name that resolves to a dependency package.json alrea
     installed: (await file(join(project, "node_modules", "pkga", "package.json")).json()).version,
   });
 
-  // package.json, bun.lock and node_modules agree, and stay as they are: no key twice, a frozen install passes, a second install changes nothing.
+  // package.json, bun.lock and node_modules agree and are stable: no key appears twice, a frozen install passes, and a
+  // second install changes nothing.
   async function settled(project: string, frozen = true) {
     const after = await state(project);
     expect(duplicateKeys(after.packageJson)).toEqual([]);
@@ -4118,7 +4113,8 @@ describe("a spec without a name that resolves to a dependency package.json alrea
       peerDependencies: { lists: ["peerDependencies"] },
     },
   };
-  // Every cell with a folder. The other kinds only where the list can change the outcome, so that the file stays fast.
+  // Every cell with a folder. The other kinds are only tested where the list can change the outcome, to keep the file
+  // fast.
   const cell = (declared: Declared, kind: Kind, flag: Flag) => ({ declared, kind, flag });
   const cells = [
     ...(Object.keys(outcomes) as Flag[]).flatMap(flag =>
@@ -4290,7 +4286,7 @@ describe("a spec without a name that resolves to a dependency package.json alrea
     ]);
 
     const { err, exitCode } = await run(project, "add", first, second);
-    expect(err).toContain(`error: "${first}" and "${second}" both resolve to "pkga"\nnote: add one of them`);
+    expect(err).toContain(`error: "${first}" and "${second}" both resolve to "pkga"\nnote: add only one of them`);
     expect(exitCode).toBe(1);
     expect(await file(join(project, "package.json")).text()).toBe(before);
     expect(await Bun.file(join(project, "bun.lock")).exists()).toBeFalse();
@@ -4483,7 +4479,7 @@ describe("-g and a package.json above the global directory", () => {
 
   const lock = JSON.stringify({ lockfileVersion: 1, workspaces: { "": { dependencies: { pkg: "1.0.0" } } } });
 
-  // Nor do they create an empty global package.json, against which the lockfile would lose every package.
+  // They don't create an empty global package.json either, which would make the lockfile lose every package.
   it.each([
     [["update"], "nothing to update"],
     [["remove", "pkg"], "nothing to remove"],

@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles } from "harness";
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 // Seccomp helper: installs a filter that makes one syscall (`BLOCK_SYSCALL`,
 // a `-D` define) fail with the errno given in argv[1], then execs argv[2..].
+// An errno of 0 makes the syscall raise SIGSYS (SECCOMP_RET_TRAP) instead.
 // With `-DBLOCK_ARG1=value` only calls whose second argument is `value` fail.
 // Shared by the describe blocks below.
 const helperSrc = `
@@ -34,6 +35,12 @@ const helperSrc = `
 #ifndef __NR_faccessat2
   #define __NR_faccessat2 439
 #endif
+#ifndef __NR_pidfd_open
+  #define __NR_pidfd_open 434
+#endif
+#ifndef __NR_close_range
+  #define __NR_close_range 436
+#endif
 
 /* instructions between the syscall-nr test and the errno return */
 #ifdef BLOCK_ARG1
@@ -47,6 +54,7 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
   if (MY_AUDIT_ARCH == 0) return 77; /* unsupported arch, skip */
   unsigned int err = (unsigned int)atoi(argv[1]);
+  unsigned int action = err == 0 ? SECCOMP_RET_TRAP : SECCOMP_RET_ERRNO | (err & SECCOMP_RET_DATA);
 
   struct sock_filter filter[] = {
     /* arch check */
@@ -62,7 +70,7 @@ int main(int argc, char **argv) {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, BLOCK_ARG1, 0, 1),
 #endif
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (err & SECCOMP_RET_DATA)),
+    BPF_STMT(BPF_RET | BPF_K, action),
     /* else → allow */
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
@@ -86,6 +94,7 @@ int main(int argc, char **argv) {
 }
 `;
 
+const TRAP = 0;
 // Linux errno values (identical on x86_64 and aarch64).
 const EPERM = 1;
 const EACCES = 13;
@@ -96,17 +105,20 @@ const ENOSYS = 38;
 const ENOTSUPP = 524;
 
 // Compile the seccomp helper for one syscall (and, with `arg1`, one value of
-// its second argument). Returns the binary path, or null if the host
-// genuinely can't build it (no cc, missing kernel headers). Any other compile
-// failure throws so a source regression isn't silently hidden as a skip.
+// its second argument).
 function tryBuildHelper(syscall: string, arg1?: string): string | null {
   const dir = tempDirWithFiles("seccomp-helper", {
     "block.c": helperSrc,
   });
-  const src = join(dir, "block.c");
-  const bin = join(dir, "block");
   const defines = [`-DBLOCK_SYSCALL=${syscall}`];
   if (arg1 !== undefined) defines.push(`-DBLOCK_ARG1=${arg1}`);
+  return tryCompile(join(dir, "block.c"), join(dir, "block"), defines);
+}
+
+// Returns the binary path, or null if the host genuinely can't build it (no
+// cc, missing kernel headers). Any other compile failure throws so a source
+// regression isn't silently hidden as a skip.
+function tryCompile(src: string, bin: string, defines: string[] = []): string | null {
   const compile = spawnSync("cc", ["-O0", ...defines, "-o", bin, src], { stdio: "pipe" });
 
   // compiler not on PATH — expected skip
@@ -450,36 +462,117 @@ describe.skipIf(!isLinux || isASAN)("bun build when prlimit64 is blocked by secc
   }
 });
 
+// Linux kernels older than 3.17 don't have getrandom(2).
+describe.skipIf(!isLinux)("bun build when getrandom is blocked by seccomp", () => {
+  const helperBin = tryBuildHelper("__NR_getrandom");
+
+  for (const [name, errno] of [
+    ["ENOSYS", ENOSYS],
+    ["EPERM", EPERM],
+  ] as const) {
+    test.concurrent(`bundles a file (${name})`, async () => {
+      if (helperBin == null) {
+        console.warn("SKIP getrandom seccomp: cc or seccomp headers not available");
+        return;
+      }
+      using dir = tempDir("getrandom-seccomp-build", { "index.js": `console.log("bun ok");` });
+      const cwd = String(dir);
+      const out = await runBunUnderSeccomp(helperBin, errno, ["build", "index.js", "--outdir=out"], { cwd });
+      if (out == null) {
+        console.warn("SKIP getrandom seccomp: seccomp not permitted in this environment");
+        return;
+      }
+      expect({ built: existsSync(join(cwd, "out", "index.js")), exitCode: out.exitCode }).toEqual({
+        built: true,
+        exitCode: 0,
+      });
+    });
+  }
+});
+
+// Android's seccomp policy raises SIGSYS for a disallowed syscall instead of returning an errno.
+describe.skipIf(!isLinux)("a syscall trapped by seccomp fails with ENOSYS", () => {
+  const closeRange = tryBuildHelper("__NR_close_range");
+  const pidfdOpen = tryBuildHelper("__NR_pidfd_open");
+
+  async function run(helperBin: string | null, argv: string[], cwd?: string) {
+    if (helperBin == null) {
+      console.warn("SKIP seccomp trap: cc or seccomp headers not available");
+      return null;
+    }
+    const out = await runBunUnderSeccomp(helperBin, TRAP, argv, { cwd });
+    if (out == null) {
+      console.warn("SKIP seccomp trap: seccomp not permitted in this environment");
+      return null;
+    }
+    return { stdout: out.stdout, exitCode: out.exitCode };
+  }
+
+  test.concurrent("close_range at startup and in a spawned child", async () => {
+    const out = await run(closeRange, ["-e", `process.stdout.write(Bun.spawnSync(["echo", "hi"]).stdout)`]);
+    if (out == null) return;
+    expect(out).toEqual({ stdout: "hi\n", exitCode: 0 });
+  });
+
+  // The signal-exit package listens for SIGSYS, so most CLIs do too.
+  test.concurrent("pidfd_open while process.on('SIGSYS') has a listener, and after it's removed", async () => {
+    const snippet = `
+      const { promise, resolve } = Promise.withResolvers();
+      process.on("SIGSYS", resolve);
+      const during = Bun.spawnSync(["echo", "hi"]).stdout.toString();
+      process.kill(process.pid, "SIGSYS");
+      await promise;
+      process.removeAllListeners("SIGSYS");
+      const after = Bun.spawnSync(["echo", "hi"]).stdout.toString();
+      console.log(JSON.stringify({ during, after }));
+    `;
+    const out = await run(pidfdOpen, ["-e", snippet]);
+    if (out == null) return;
+    expect(out).toEqual({ stdout: JSON.stringify({ during: "hi\n", after: "hi\n" }) + "\n", exitCode: 0 });
+  });
+
+  test.concurrent("pidfd_open in bun run --no-orphans isn't forwarded to the script as a signal", async () => {
+    using dir = tempDir("seccomp-trap-run", {
+      "package.json": JSON.stringify({ name: "app", scripts: { hello: "echo hello-from-script" } }),
+    });
+    const out = await run(pidfdOpen, ["run", "--no-orphans", "--silent", "hello"], String(dir));
+    if (out == null) return;
+    expect(out).toEqual({ stdout: "hello-from-script\n", exitCode: 0 });
+  });
+});
+
 // The kernel is not bound to the errno table bun knows: FUSE filesystems and
-// some drivers return codes above EHWPOISON (133). fs.fsyncSync decodes the
-// errno through SystemErrno::from_raw; a code outside the table must report
-// as EUNKNOWN instead of becoming an invalid enum value (a debug build used
-// to die on an assertion there).
-describe.skipIf(!isLinux)("node:fs errno outside the SystemErrno table", () => {
-  const helperBin = tryBuildHelper("__NR_fsync");
+// some drivers return codes above EHWPOISON (133). A code outside the table
+// must report as EUNKNOWN instead of becoming an invalid enum value (a debug
+// build used to die on an assertion there).
+describe.skipIf(!isLinux).each([
+  ["fsync", "fs.fsyncSync(fd)"],
+  ["fchmod", "fs.fchmodSync(fd, 0o644)"],
+])("node:fs errno outside the SystemErrno table: %s", (syscall, call) => {
+  const helperBin = tryBuildHelper(`__NR_${syscall}`);
 
   const snippet = `
     const fs = require("node:fs");
     const fd = fs.openSync(process.argv[1], "r");
     try {
-      fs.fsyncSync(fd);
+      ${call};
       console.log(JSON.stringify({ threw: false }));
     } catch (e) {
       console.log(JSON.stringify({ threw: true, errno: e.errno, code: e.code, syscall: e.syscall, message: e.message }));
     }
   `;
 
-  // fs.fsyncSync in a bun subprocess whose fsync(2) fails with `errno`.
+  // `call` in a bun subprocess whose `syscall` fails with `errno`.
   // Returns the parsed result line, or null on an environment skip.
-  async function fsyncWithErrno(errno: number) {
+  async function callWithErrno(errno: number) {
     if (helperBin == null) {
-      console.warn("SKIP fsync seccomp: cc or seccomp headers not available");
+      console.warn(`SKIP ${syscall} seccomp: cc or seccomp headers not available`);
       return null;
     }
     using dir = tempDir("fsync-seccomp-target", { "file.txt": "hello" });
     const out = await runUnderSeccomp(helperBin, errno, snippet, [join(String(dir), "file.txt")]);
     if (out == null) {
-      console.warn("SKIP fsync seccomp: seccomp not permitted in this environment");
+      console.warn(`SKIP ${syscall} seccomp: seccomp not permitted in this environment`);
       return null;
     }
     // Don't assert empty stderr — ASAN builds emit a startup warning there.
@@ -491,27 +584,145 @@ describe.skipIf(!isLinux)("node:fs errno outside the SystemErrno table", () => {
   }
 
   test.concurrent("a code above the table reports EUNKNOWN", async () => {
-    const result = await fsyncWithErrno(ENOTSUPP);
+    const result = await callWithErrno(ENOTSUPP);
     if (result == null) return;
     expect(result).toEqual({
       threw: true,
-      errno: expect.any(Number),
+      errno: -ENOTSUPP,
       code: "EUNKNOWN",
-      syscall: "fsync",
-      message: "EUNKNOWN: unknown error, fsync",
+      syscall,
+      message: `EUNKNOWN: unknown error, ${syscall}`,
     });
-    expect(result.errno).toBeLessThan(0);
   });
 
   test.concurrent("a code in the table keeps its name", async () => {
-    const result = await fsyncWithErrno(EACCES);
+    const result = await callWithErrno(EACCES);
     if (result == null) return;
     expect(result).toEqual({
       threw: true,
       errno: -EACCES,
       code: "EACCES",
-      syscall: "fsync",
-      message: "EACCES: permission denied, fsync",
+      syscall,
+      message: `EACCES: permission denied, ${syscall}`,
     });
+  });
+});
+
+// Termux runs the Linux build under PRoot, which points the path register of a syscall at a copy of the path and
+// leaves it there. An optimized build went on using the register: it freed the copy, or tried again with it.
+describe("a tracer leaves the path register of a syscall changed, like PRoot", () => {
+  const helperBin = isLinux
+    ? tryCompile(
+        join(import.meta.dir, "rewrite-path-register.c"),
+        join(tempDirWithFiles("rewrite-path-register", {}), "rewrite-path-register"),
+      )
+    : null;
+  const it = test.concurrent.skipIf(helperBin == null || spawnSync(helperBin, ["/dev/null", "true"]).status === 77);
+  const files = { "system/bin/linker64": "" };
+
+  /** `missing` has those of `expected` that were not both interrupted and tried again. */
+  async function run(cwd: string, argv: string[], expected: string[], env: Record<string, string | undefined> = {}) {
+    const log = join(cwd, "calls.log");
+    await using proc = Bun.spawn({
+      cmd: [helperBin!, log, bunExe(), ...argv],
+      cwd,
+      env: {
+        ...bunEnv,
+        BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache"),
+        BUN_FEATURE_FLAG_DISABLE_RESOLVE_BENEATH: undefined,
+        // LeakSanitizer does not work under ptrace.
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: "detect_leaks=0",
+        ...env,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const calls = readFileSync(log, "utf8")
+      .replaceAll(cwd + "/", "")
+      .split("\n");
+    return {
+      stdout,
+      stderr,
+      missing: expected.filter(call => calls.filter(line => line === call).length < 2),
+      staleRetries: calls.filter(call => call.endsWith(" ./overwritten")),
+      exitCode,
+    };
+  }
+
+  describe.each(["linux", "android"])("%s kernel", kernel => {
+    const env = (cwd: string) => ({ ANDROID_ROOT: kernel === "android" ? join(cwd, "system") : undefined });
+
+    it.each(["hoisted", "isolated"])("bun install --linker=%s of a tarball with a bin", async linker => {
+      using dir = tempDir("path-register-install", {
+        ...files,
+        "package.json": JSON.stringify({ name: "app", dependencies: { dep: "file:./dep.tgz" } }),
+        "dep.tgz": Buffer.from(
+          await new Bun.Archive(
+            {
+              "package/package.json": JSON.stringify({ name: "dep", version: "1.0.0", bin: { dep: "bin/dep.js" } }),
+              "package/bin/dep.js": "#!/usr/bin/env node\n",
+            },
+            { compress: "gzip" },
+          ).bytes(),
+        ),
+      });
+      const cwd = String(dir);
+      const expected = ["openat node_modules", kernel === "android" ? "faccessat system/bin/linker64" : "openat2 bin"];
+      expect(await run(cwd, ["install", `--linker=${linker}`], expected, env(cwd))).toEqual({
+        stdout: expect.stringContaining("1 package installed"),
+        stderr: expect.stringContaining("Saved lockfile"),
+        missing: [],
+        staleRetries: [],
+        exitCode: 0,
+      });
+      expect(readlinkSync(join(cwd, "node_modules/.bin/dep"))).toBe("../dep/bin/dep.js");
+      expect(statSync(join(cwd, "node_modules/.bin/dep")).mode & 0o100).toBe(0o100);
+    });
+
+    it("Bun.Archive.extract()", async () => {
+      using dir = tempDir("path-register-extract", {
+        ...files,
+        "a.zip": Buffer.from(await new Bun.Archive({ "a.txt": "a" }, { format: "zip" }).bytes()),
+      });
+      const cwd = String(dir);
+      const script = `console.log(await new Bun.Archive(Bun.file("a.zip")).extract("out"))`;
+      const expected = ["newfstatat a.zip", kernel === "android" ? "faccessat system/bin/linker64" : "openat2 a.txt"];
+      expect(await run(cwd, ["-e", script], expected, env(cwd))).toEqual({
+        stdout: "1\n",
+        stderr: expect.any(String),
+        missing: [],
+        staleRetries: [],
+        exitCode: 0,
+      });
+      expect(readFileSync(join(cwd, "out", "a.txt"), "utf8")).toBe("a");
+    });
+  });
+
+  it("bun pm pack", async () => {
+    using dir = tempDir("path-register-pack", { "package.json": JSON.stringify({ name: "app", version: "1.0.0" }) });
+    expect(await run(String(dir), ["pm", "pack", "--quiet"], ["newfstatat package.json"])).toEqual({
+      stdout: expect.stringContaining("app-1.0.0.tgz"),
+      stderr: expect.any(String),
+      missing: [],
+      staleRetries: [],
+      exitCode: 0,
+    });
+  });
+
+  it("the shell's cp", async () => {
+    using dir = tempDir("path-register-cp", { "from.txt": "text" });
+    const argv = ["exec", "cp from.txt to.txt"];
+    expect(
+      await run(String(dir), argv, ["newfstatat from.txt"], { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" }),
+    ).toEqual({
+      stdout: "",
+      stderr: expect.any(String),
+      missing: [],
+      staleRetries: [],
+      exitCode: 0,
+    });
+    expect(readFileSync(join(String(dir), "to.txt"), "utf8")).toBe("text");
   });
 });

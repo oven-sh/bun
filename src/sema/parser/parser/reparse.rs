@@ -1,4 +1,4 @@
-//! reparser.go: the tags of JSDoc comments become ordinary nodes, in JavaScript. Where it clones a type, the type is parsed again.
+//! reparser.go: in JavaScript, JSDoc tags become ordinary nodes. Where reparser.go clones a type, this reparses it.
 
 use super::jsdoc::{Attached, Reach};
 use super::{ListKind, Parser};
@@ -7,6 +7,7 @@ use bun_sema::check::jsdoc::syntax::{
     ClassName, DeclaredName, JsDoc, Name, Property, Signature, Tag, TagKind, TagType, TypeExpr,
     TypeShape,
 };
+use bun_sema::check::normalize_jsdoc_type_source_text;
 use bun_sema::hir::*;
 use smallvec::SmallVec;
 
@@ -26,9 +27,9 @@ pub(super) enum Host {
     /// A function declaration, a function expression or an arrow function.
     Function(FnId),
     Class(ClassId),
-    /// A member of a class, before it is on the stack of members. Its modifiers are on their stack: `modifiers` is empty.
+    /// A class member that isn't on `s.members` yet. Its modifiers are still on `s.modifiers`, so `modifiers` is empty.
     ClassMember(Member),
-    /// A property of an object literal, before it is on the stack of properties, and the type of its `@type` tag.
+    /// An object literal property that isn't on `s.props` yet, and the type from its `@type` tag.
     Property(Prop, TypeNodeId),
 }
 
@@ -37,8 +38,7 @@ fn modifiers_of(flags: Flags) -> Flags {
     flags.difference(Flags::GENERATOR | Flags::OPTIONAL | Flags::MISSING_BODY)
 }
 
-/// `entityNameToString`
-/// The names of those of `tags` that no parameter matches, with the code of what is said about each.
+/// Pushes the names of the `tags` that no parameter matches, each with the code of the error to report.
 fn push_unmatched_names<'d, 't>(
     tags: &[&'d Property<'t>],
     is_matched: &[bool],
@@ -56,21 +56,22 @@ fn push_unmatched_names<'d, 't>(
     }
 }
 
+/// `entityNameToString`
 fn entity_name_to_string(name: &[Name<'_>]) -> Vec<u8> {
     let parts: Vec<&[u8]> = name.iter().map(|part| &*part.text).collect();
     parts.join(&b'.')
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     // ───────────────────────────── helpers ─────────────────────────────
 
     fn name_atom(&mut self, name: &Name<'_>) -> Atom {
         self.atom(&name.text)
     }
 
-    /// The outermost parentheses around `e`: their start and end.
+    /// Start and end of the outermost parentheses around `e`.
     fn paren_of(&self, e: ExprId) -> Option<(u32, u32)> {
-        // An expression is added after its operands, its parentheses after it: the list is in the order of the ids.
+        // An expression is added after its operands, and its parentheses after it, so the list is ordered by id.
         let outermost = parentheses_around(&self.f, e).last()?;
         Some((outermost.1, outermost.2))
     }
@@ -155,7 +156,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
     }
 
-    /// `skipSatisfiesExpressions`: the function that `e` is then. `NONE`: it is no function.
+    /// Returns the function that `e` is after `skipSatisfiesExpressions`, or `NONE` if it isn't a function.
     fn function_of_expression(&self, mut e: ExprId) -> FnId {
         while e.is_some() && self.paren_of(e).is_none() {
             match self.f[e].kind {
@@ -211,7 +212,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         self.jsdoc.full_signatures.contains(&func.0)
     }
 
-    /// `checkNonIdentifierName`. It is an error of the parser, not of the comment.
+    /// `checkNonIdentifierName`.
     fn check_non_identifier_name(&mut self, name: &Name<'_>) {
         if bun_core::lexer::is_identifier(&name.text) {
             return;
@@ -222,6 +223,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             false => name.start,
         };
         match self.recovers() {
+            true if self.lx.compiles() => {
+                self.f.error(DiagnosticKind::JsDoc, start, name.end, 1003)
+            }
             true => self.f.error(DiagnosticKind::Parse, start, name.end, 1003),
             false => self.report(),
         }
@@ -234,14 +238,14 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         // `checkSourceElementWorker` has no case for a `JSDocVariadicType` or a `JSDocOptionalType`.
         let wrappers = TypeShape::VARIADIC | TypeShape::OPTIONAL;
         match expr.shape.intersects(wrappers) {
-            true => self.parse_type_again(expr, Reach::Resolved),
-            false => self.parse_type_again(expr, Reach::Checked),
+            true => self.reparse_jsdoc_type(expr, Reach::Resolved),
+            false => self.reparse_jsdoc_type(expr, Reach::Checked),
         }
     }
 
-    /// The same for a type that `checkSourceFile` never reaches: only `getTypeFromTypeNode` is called for it.
+    /// Like `reparse_type`, for a type `checkSourceFile` never reaches. Only `getTypeFromTypeNode` is called for it.
     fn reparse_unchecked_type(&mut self, expr: TypeExpr) -> TypeNodeId {
-        self.parse_type_again(expr, Reach::Resolved)
+        self.reparse_jsdoc_type(expr, Reach::Resolved)
     }
 
     /// `reparseJSDocTypeLiteral`
@@ -268,7 +272,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 continue;
             };
             let mut flags = Flags::REPARSED;
-            // A name that is not an identifier is still a name, as a string.
+            // A name that isn't an identifier becomes a string-literal name.
             if !bun_core::lexer::is_identifier(&name.text) {
                 flags |= Flags::STRING_NAME | Flags::LITERAL_NAME;
             }
@@ -348,9 +352,11 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                     Some(default) => self.reparse_type(default),
                     None => TypeNodeId::NONE,
                 };
-                let written = param.modifiers.iter();
-                let written = written.fold(Flags::empty(), |all, modifier| all | modifier.0);
-                let flags = Flags::REPARSED | written & (Flags::CONST | Flags::IN | Flags::OUT);
+                let modifier_flags = param.modifiers.iter();
+                let modifier_flags =
+                    modifier_flags.fold(Flags::empty(), |all, modifier| all | modifier.0);
+                let flags =
+                    Flags::REPARSED | modifier_flags & (Flags::CONST | Flags::IN | Flags::OUT);
                 let modifiers: SmallVec<[Modifier; 2]> = param
                     .modifiers
                     .iter()
@@ -400,18 +406,17 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
 
     // ───────────────────────────── tags ─────────────────────────────
 
-    /// `reparseTags`, in JavaScript only, and what the checker reads from the tags of `host` in every file.
+    /// `reparseTags` (JavaScript only), plus what the checker reads from `host`'s tags in every file.
     pub(super) fn reparse_tags(&mut self, host: &mut Host, attached: &Attached<'a>) {
-        // Reading the comments has ended the file.
+        // Parsing the comments already failed the file.
         if self.has_failed() {
             return;
         }
-        let is_js = self.f.is_js;
-        // `EagerJSDoc`: in TypeScript `withJSDoc` parses the comments only if one has a link.
+        let is_js = self.f.is_js();
         if let Host::Class(class) = *host
-            && (is_js || attached.has_see_or_link)
+            && is_js
         {
-            self.check_grammar_augments_tags(class, attached);
+            self.add_augments_tags(class, attached);
         }
         for (i, doc) in attached.docs.iter().enumerate() {
             let is_last = attached.last_has_tags && i + 1 == attached.docs.len();
@@ -428,7 +433,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
     }
 
-    /// The type alias for a `@typedef` or a `@callback`, in the namespaces of its name (`wrapInJSDocNamespace`).
+    /// Adds the type alias for a `@typedef` or a `@callback`, wrapped in the namespaces of its name
+    /// (`wrapInJSDocNamespace`).
     fn reparse_alias(
         &mut self,
         name: &DeclaredName<'_>,
@@ -456,7 +462,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             pos: tag.pos,
             end: tag.end,
         };
-        // `IsImplicitlyExportedJSDocDeclaration`: the binder exports the outermost one, only from a module.
+        // `IsImplicitlyExportedJSDocDeclaration`: the binder exports the outermost one, and only from a module.
         for (depth, namespace) in name.namespaces.iter().enumerate().rev() {
             let module = Module {
                 name: ModuleName::Ident(self.name_atom(namespace)),
@@ -468,9 +474,11 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 } else {
                     Flags::REPARSED
                 },
+                attributes: TypeNodeId::NONE,
                 body: self.f.list(&[statement]),
                 has_body: true,
                 specifies_module: false,
+                is_erased: true,
                 stmt: StmtId::NONE,
             };
             let module = self.f.add_module(module);
@@ -481,7 +489,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 end: name.name.end,
             };
         }
-        // `parseListIndex` passes only type aliases and imports on: the namespace is a member of the class.
+        // `parseListIndex` only passes on type aliases and imports, so the namespace becomes a member of the class.
         if let (Some(outermost), Host::ClassMember(_)) = (name.namespaces.first(), host) {
             self.flag(DiagnosticKind::Grammar, 1235, (outermost.start, 0), &[]);
         }
@@ -518,7 +526,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                     pos: tag.pos,
                     end: tag.end,
                 };
-                let statement = self.parse_import_again(*import, loc, reach);
+                let statement = self.reparse_jsdoc_import(*import, loc, reach);
                 self.jsdoc.reparsed.push(statement);
             }
             TagKind::Overload(signature) => {
@@ -549,7 +557,6 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                             ty: TypeNodeId::NONE,
                             init: ExprId::NONE,
                             func,
-                            name_pos: tag.name_pos,
                             start: tag.name_pos,
                             loc,
                             ..member
@@ -562,7 +569,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
     }
 
-    /// The name of the parameter for the tag `index` of a signature, which names `text`: `_` stands for what no identifier has.
+    /// Parameter name for tag number `index` of a signature, whose name is `text`. Characters that aren't valid in an
+    /// identifier become `_`.
     fn parameter_name(&mut self, text: &[u8], index: usize) -> Atom {
         if bun_core::lexer::is_identifier(text) {
             return self.atom(text);
@@ -582,7 +590,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         self.atom(&spelled)
     }
 
-    /// `reparseJSDocSignature`. `like`: the function an `@overload` tag is on. `None`: the function type of a `@callback`.
+    /// `reparseJSDocSignature`. `like`: the function an `@overload` tag is on. `None`: a `@callback`'s function type.
     fn reparse_signature(
         &mut self,
         signature: &Signature<'_>,
@@ -591,7 +599,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         tag: &Tag<'_>,
     ) -> FnId {
         let like = like.map(|like| self.f[like]);
-        // `checkNonIdentifierName(fun.Name())`: of the names that the parser accepts only a missing one is not valid.
+        // `checkNonIdentifierName(fun.Name())`: the only invalid name the parser accepts is a missing one.
         if let Some(like) = like
             && matches!(like.kind, FnKind::Decl | FnKind::Method)
             && like.name == known::empty
@@ -616,9 +624,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             let property = match &param.kind {
                 TagKind::This(ty) => {
                     if this_param.is_none() {
-                        // `thisIdent.Loc = thisTag.Loc`
+                        // `thisIdent.Loc = thisTag.Loc`. `GetTextOfNode` normalizes it in a type, which a `@callback` is.
                         let text = source.get(param.pos as usize..param.end as usize);
-                        let name = self.atom(text.unwrap_or_default());
+                        let text = text.unwrap_or_default();
+                        let name = match like {
+                            Some(_) => self.atom(text),
+                            None => self.atom(&normalize_jsdoc_type_source_text(text)),
+                        };
                         let this = Param {
                             pat: self.f.pat(PatKind::Ident(name), param.pos, param.end),
                             ty: self.reparse_type(*ty),
@@ -688,7 +700,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             kind,
             flags: flags | Flags::REPARSED,
             name,
-            name_pos: pos,
+            // `clonedName`: the name of the function the `@overload` tag is on, at its own position.
+            name_pos: like.map_or(pos, |like| like.name_pos),
             type_params,
             params,
             this_param,
@@ -696,6 +709,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             body: FnBody::None,
             anchor: pos,
             start: pos,
+            text_start: pos,
+            strictness: Strictness::Sloppy,
         })
     }
 
@@ -749,7 +764,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                     };
                     let this = self.f.add_param(this);
                     self.f[func].this_param = this;
-                    // `checkParameter`: the position of the parameter is that of the tag's name.
+                    // `checkParameter`: the parameter is positioned at the tag's name.
                     let code = match self.f[func].kind {
                         FnKind::Arrow => Some(2730),
                         FnKind::Constructor => Some(2681),
@@ -777,7 +792,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                         .first()
                         .is_some_and(|first| !first.is_missing())
                 {
-                    let implemented = self.reparse_class_name(class_name);
+                    let implemented = self.reparse_class_name(class_name, Reach::Checked);
                     let mut all: Vec<TypeNodeId> = self.f.ids(self.f[class].implements).collect();
                     all.push(implemented);
                     let all = self.f.list(&all);
@@ -816,7 +831,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             return;
         }
         self.f[param].flags |= Flags::OPTIONAL | Flags::REPARSED;
-        // `checkGrammarParameterList`, `checkGrammarAccessor`: the position of the `?` is that of the tag.
+        // `checkGrammarParameterList`, `checkGrammarAccessor`: the `?` is positioned at the tag.
         let Func {
             kind,
             type_params,
@@ -836,91 +851,80 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     }
 
     /// `A.B<T>` as a type.
-    fn reparse_class_name(&mut self, class_name: &ClassName<'_>) -> TypeNodeId {
+    fn reparse_class_name(&mut self, class_name: &ClassName<'_>, reach: Reach) -> TypeNodeId {
         let name: SmallVec<[(Atom, u32); 4]> = class_name
             .name
             .iter()
             .map(|name| (self.name_atom(name), name.start))
             .collect();
-        let args = self.reparse_type_arguments(class_name);
+        let args = self.reparse_type_arguments(class_name, reach);
         let name = self.f.entity_name(name.into_iter());
         let pos = class_name.name.first().map_or(0, |first| first.start);
         let kind = TypeNodeKind::Ref { name, args };
         self.f.ty(kind, pos, class_name.end)
     }
 
-    fn reparse_type_arguments(&mut self, class_name: &ClassName<'_>) -> IdList<TypeNodeId> {
+    fn reparse_type_arguments(
+        &mut self,
+        class_name: &ClassName<'_>,
+        reach: Reach,
+    ) -> IdList<TypeNodeId> {
         match class_name.type_args {
-            Some(type_args) => self.parse_type_arguments_again(type_args),
+            Some(type_args) => self.reparse_jsdoc_type_arguments(type_args, reach),
             None => IdList::EMPTY,
         }
     }
 
-    /// `checkGrammarClassDeclarationHeritageClauses`, the first `@augments` tag of any comment whose last name is not that of the `extends` clause. `Checker::check_grammar_augments_tags` decides between it and the other errors.
-    fn check_grammar_augments_tags(&mut self, class: ClassId, attached: &Attached<'_>) {
-        let extends = self.f[class].extends;
-        if extends.is_none() || self.paren_of(extends).is_some() {
+    /// Records the `@augments` tags in all of the class's comments for `checkJSDocAugmentsTagMatchesExtends`.
+    fn add_augments_tags(&mut self, class: ClassId, attached: &Attached<'_>) {
+        if self.f[class].extends.is_none() {
             return;
         }
-        // `getIdentifierFromEntityNameExpression`
-        let (ExprKind::Ident(target) | ExprKind::Dot { name: target, .. }) = self.f[extends].kind
-        else {
-            return;
-        };
         for tag in attached.docs.iter().flat_map(|doc| &doc.tags) {
-            if let TagKind::Augments(class_name, tag_name) = &tag.kind
-                && let Some(source) = class_name.name.last()
-                && target != self.name_atom(source)
-            {
-                let names: [&[u8]; 3] = [tag_name, &source.text, self.lx.text_of(target)];
-                let at = (source.start, source.end);
-                let diagnostic = Diagnostic::new(DiagnosticKind::Grammar, at, 8023, &names);
-                self.f.diagnostics.push(diagnostic);
-                self.f.unmatched_augments_tags.push((class, source.start));
-                return;
+            if let TagKind::Augments(class_name, tag_name) = &tag.kind {
+                let tag = AugmentsTag {
+                    class,
+                    class_name: self.reparse_class_name(class_name, Reach::Resolved),
+                    tag_name: self.atom(tag_name),
+                };
+                self.f.augments_tags.push(tag);
             }
         }
     }
 
-    /// `@augments`, `@extends`: the type arguments go to the `extends` clause, if it names the same class.
+    /// `@augments`, `@extends`: moves the type arguments to the `extends` clause, unless that clause is the name of another class.
     fn reparse_augments_tag(&mut self, class_name: &ClassName<'_>, class: ClassId) {
         let Class {
             extends,
             extends_args,
             ..
         } = self.f[class];
-        if extends.is_none() {
+        if extends.is_none() || !extends_args.is_empty() || class_name.type_args.is_none() {
             return;
         }
-        // From the last name to the first.
-        let mut written = Vec::new();
+        // `!IsEntityNameExpression(target.Expression) || isSameEntityName(..)`
+        let mut names = class_name.name.iter().rev();
+        let mut is_same = true;
         let mut at = extends;
-        let is_entity_name = loop {
+        let accepts = loop {
             if self.paren_of(at).is_some() {
-                break false;
+                break true;
             }
-            match self.f[at].kind {
-                ExprKind::Ident(name) => {
-                    written.push(name);
-                    break true;
-                }
-                ExprKind::Dot { obj, name, .. } => {
-                    written.push(name);
-                    at = obj;
-                }
-                _ => break false,
+            let (name, obj) = match self.f[at].kind {
+                ExprKind::Null if at == extends => break false,
+                ExprKind::Missing => break false,
+                ExprKind::Ident(name) => (name, ExprId::NONE),
+                ExprKind::Dot { obj, name, .. } if !self.is_private_name(name) => (name, obj),
+                _ => break true,
+            };
+            is_same &= names.next().is_some_and(|it| self.name_atom(it) == name);
+            if obj.is_none() {
+                break is_same && names.next().is_none();
             }
+            at = obj;
         };
-        // `HasSamePropertyAccessName`
-        let is_same = is_entity_name
-            && written.len() == class_name.name.len()
-            && written
-                .iter()
-                .rev()
-                .zip(&class_name.name)
-                .all(|(&a, b)| a == self.name_atom(b));
-        if is_same && extends_args.is_empty() && class_name.type_args.is_some() {
-            let args = self.reparse_type_arguments(class_name);
+        if accepts {
+            let args = self.reparse_type_arguments(class_name, Reach::Checked);
             self.f[class].extends_args = args;
         }
     }
@@ -994,7 +998,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             Host::ExpressionStatement(stmt) => {
                 let e = self.statement_expression(*stmt);
                 if e.is_some() && self.is_assignment_declaration(e) {
-                    // `SetType` without a test: the last tag replaces the others.
+                    // `SetType` is unconditional here, so the last tag wins.
                     if is_last_type_tag {
                         let ty = self.reparse_unchecked_type(ty);
                         let owner = JsDocTypeOwner::Assign(e);
@@ -1031,7 +1035,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         let has_no_typed_params = function.this_ty(&self.f).is_none()
             && params.iter().all(|param| self.f[param].ty.is_none());
         if type_params.is_empty() && ret.is_none() && has_no_typed_params {
-            let ty = self.reparse_unchecked_type(ty);
+            let ty = self.reparse_type(ty);
             self.f.jsdoc_types.push((JsDocTypeOwner::Fn(func), ty));
             self.jsdoc.full_signatures.insert(func.0);
         }
@@ -1102,7 +1106,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             }
             Host::ClassMember(member) => {
                 let is_modified = match member.kind {
-                    // They are not modifiers in an object literal, nor in anything nested in one.
+                    // They aren't modifiers in an object literal or in anything nested in one.
                     MemberKind::Method | MemberKind::Getter | MemberKind::Setter => {
                         !self.is_in_object_literal()
                     }
@@ -1152,10 +1156,11 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         matching.map(|(_, param)| param)
     }
 
-    /// `checkUnmatchedJSDocParameters`, as far as syntax decides. `getAllJSDocTags`: only the nearest comment counts, which gets here first.
+    /// `checkUnmatchedJSDocParameters`, as far as syntax can decide. `getAllJSDocTags`: only the nearest comment
+    /// counts, and it gets here first.
     fn note_unmatched_parameters(&mut self, host: &Host, doc: &JsDoc<'_>) {
         let func = match *host {
-            // `GetNextJSDocCommentLocation` does not go through an assignment.
+            // `GetNextJSDocCommentLocation` doesn't look through an assignment.
             Host::ExpressionStatement(stmt) => {
                 self.function_of_expression(self.statement_expression(stmt))
             }
@@ -1182,7 +1187,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         };
         self.f.functions_with_param_tags.push(func);
         // `isJs`
-        if !self.f.is_js {
+        if !self.f.is_js() {
             return;
         }
         let mut names = Vec::new();
@@ -1210,9 +1215,14 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if let [_] = last.name[..]
             && is_matched.last() == Some(&false)
             && !matches!(last.ty, TagType::None)
-            && !Self::is_array_type(&last.ty)
+            && self.may_refer_to_arguments(func)
         {
             errors.push((&last.name, 8029));
+            if let TagType::Expr(expr) = last.ty {
+                let ty = self.reparse_unchecked_type(expr);
+                let owner = JsDocTypeOwner::Arguments(func);
+                self.f.jsdoc_types.push((owner, ty));
+            }
         }
         push_unmatched_names(&tags, &is_matched, &mut errors);
         for (name, code) in errors {
@@ -1233,16 +1243,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
     }
 
-    /// `isArrayType`, decided from the syntax of the type.
-    fn is_array_type(ty: &TagType<'_>) -> bool {
-        match *ty {
-            TagType::None => false,
-            TagType::Literal { is_array, .. } => is_array,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::OPTIONAL) => false,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::VARIADIC) => true,
-            TagType::Expr(expr) => expr
-                .shape
-                .intersects(TypeShape::ARRAY | TypeShape::ARRAY_REFERENCE),
-        }
+    /// False if the text of `func`, which the parser has just read, has no name `arguments`.
+    fn may_refer_to_arguments(&self, func: FnId) -> bool {
+        let text = &self.lx.src[self.f[func].start as usize..self.pos() as usize];
+        bun_core::strings::contains(text, b"arguments") || bun_core::strings::contains(text, b"\\u")
     }
 }

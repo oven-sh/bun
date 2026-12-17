@@ -9,17 +9,17 @@ use std::cell::OnceCell;
 /// Enforce that namespaces are not used in React elements
 pub struct NoNamespace;
 
-const NO_NAMESPACE: Message = Message::new(
+const NO_NAMESPACE: &Message = &Message::new(
     "noNamespace",
     "React component {{name}} must not be in a namespace, as React does not support them",
 );
-const OXLINT: Message =
-    Message::new("", "React component {{component_name}} must not be in a namespace, as React does not support them.");
+const OXLINT: &Message =
+    &Message::new("", "React component {{component_name}} must not be in a namespace, as React does not support them.");
 
 impl Rule for NoNamespace {
     const META: Meta = Meta::plugin(Plugin::React, "no-namespace", Kind::None);
     const ON: On = On::new().exprs(&[ExprTag::Jsx, ExprTag::Call]);
-    /// The pragma. oxlint knows none.
+    /// The pragma. Unused for oxlint, which has no pragma setting.
     type State<'a> = OnceCell<&'a [u8]>;
 
     fn new(_: &Options) -> Self {
@@ -28,8 +28,8 @@ impl Rule for NoNamespace {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
-        // Upstream takes `React.#createElement` for `React.createElement`.
-        if !file.mentions("createElement") && (file.language().is_oxlint || !file.mentions("#createElement")) {
+        // Upstream treats `React.#createElement` as `React.createElement`.
+        if !file.mentions("createElement") && (file.language().is_oxlint() || !file.mentions("#createElement")) {
             return on;
         }
         on.calls_named(&["createElement"])
@@ -40,12 +40,12 @@ impl Rule for NoNamespace {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let call = e.as_call();
-        // In a tag, where a name with a hyphen or a colon is a string, or the first argument of `createElement`.
+        // The tag name, which is a string if it has a hyphen or a colon, or the first argument of `createElement`.
         let name = match call {
-            // oxlint has a node for parentheses.
-            Some(call) => call.args().first().filter(|it| !is_oxlint || !it.is_parenthesized()),
+            // oxlint's AST has a node for parentheses.
+            Some(call) => call.args().first().filter(|it| tool == Tool::Eslint || !it.is_parenthesized()),
             None => match e.kind() {
                 ExprKind::Jsx(jsx) => jsx.tag(),
                 _ => None,
@@ -57,16 +57,16 @@ impl Rule for NoNamespace {
         let Some(component_name) = name.as_string().filter(|it| strings::contains_char(it.bytes(), b':')) else {
             return;
         };
-        // oxlint takes the `createElement` of everything but `document`.
-        let is_element = call.is_none_or(|call| match is_oxlint {
-            true => is_create_element_call(call),
-            false => is_create_element(e, cx.state.get_or_init(|| get_from_context(cx.file()))),
+        // oxlint accepts any `createElement` except `document.createElement`.
+        let is_element = call.is_none_or(|call| match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => is_create_element(e, cx.state.get_or_init(|| get_from_context(cx.file()))),
         });
         if !is_element {
             return;
         }
-        if is_oxlint {
-            // oxlint points at the name.
+        if tool == Tool::Oxlint {
+            // oxlint reports the name.
             cx.report(name, OXLINT).data("component_name", component_name);
             return;
         }

@@ -1,5 +1,6 @@
 //! `angular-html-parser` 10.12: `ml_parser/parser.ts`.
 
+use super::Parser;
 use super::ast::{Attribute, Id, Kind, Node, Span, StartTagComment, Tree};
 use super::data::{self, TagDefinition};
 use super::error::{ErrorKind, SyntaxError};
@@ -9,8 +10,7 @@ use std::borrow::Cow;
 
 #[derive(Copy, Clone)]
 pub(crate) struct Options<'f> {
-    pub(crate) lexer: lexer::Options,
-    pub(crate) is_tag_name_case_sensitive: bool,
+    pub(crate) parser: Parser,
     /// Prettier's `shouldParseAsRawText(tagName, prefix, hasParent, attrs)`
     pub(crate) should_parse_as_raw_text:
         Option<&'f dyn Fn(&[u8], bool, &[LexedAttribute<'_>]) -> bool>,
@@ -20,7 +20,6 @@ pub(crate) struct ParseResult<'a> {
     /// Its children are the `rootNodes`.
     pub(crate) root: Id,
     pub(crate) errors: Vec<SyntaxError<'a>>,
-    pub(crate) is_nested_too_deeply: bool,
 }
 
 struct TreeBuilder<'a, 't, 'k> {
@@ -28,20 +27,18 @@ struct TreeBuilder<'a, 't, 'k> {
     tree: &'t mut Tree<'a>,
     tokens: &'k [Token],
     index: usize,
-    /// Where the tokens end that this is about, and what comes in the place of the token there.
+    /// The index where this builder's tokens end, and the token it sees there instead.
     end: usize,
     eof: Token,
     container_stack: Vec<Id>,
-    /// What is in no container goes here.
+    /// The parent of nodes that aren't in any container.
     root: Id,
     errors: Vec<SyntaxError<'a>>,
-    can_self_close: bool,
-    allow_htm_component_closing_tags: bool,
-    is_tag_name_case_sensitive: bool,
+    parser: Parser,
     is_nested_too_deeply: bool,
     stack_check: bun_core::StackCheck,
-    /// Where the cases of ICU expressions end that have been passed on the way to the end of one around them: by the
-    /// index of their first token, the index of the token that ends them.
+    /// Ends of the nested ICU cases that were passed while scanning for the end of an outer one: maps the index of a
+    /// case's first token to the index of the token that ends it.
     case_ends: FxHashMap<usize, usize>,
 }
 
@@ -85,7 +82,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         (node.kind == Kind::Element).then_some(node.tag_definition)
     }
 
-    /// While the tree is built, the name of an element is a part of the text, and so is its namespace.
+    /// While the tree is being built, an element's name and namespace are substrings of the text.
     fn full_name_of(&self, id: Id) -> FullName<'a> {
         let node = &self.tree[id];
         FullName {
@@ -102,7 +99,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         self.errors.push(SyntaxError::new(at, kind, name));
     }
 
-    /// The same for a message with the name of an element in it.
+    /// The same, for a message that includes an element's name.
     fn error_about(&mut self, at: u32, kind: ErrorKind, name: FullName<'a>) {
         self.errors.push(SyntaxError {
             prefix: name.prefix,
@@ -185,7 +182,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         id
     }
 
-    /// Whether a line feed at the start of a text in `parent` does not count.
+    /// True if a line feed at the start of a text in `parent` is ignored.
     fn ignores_first_lf(&self, parent: Option<Id>) -> bool {
         parent.is_some_and(|parent| {
             !self.tree.has_children(parent)
@@ -307,9 +304,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             container_stack: Vec::new(),
             root: case,
             errors: Vec::new(),
-            can_self_close: self.can_self_close,
-            allow_htm_component_closing_tags: self.allow_htm_component_closing_tags,
-            is_tag_name_case_sensitive: self.is_tag_name_case_sensitive,
+            parser: self.parser,
             is_nested_too_deeply: false,
             stack_check: self.stack_check,
             case_ends: std::mem::take(&mut self.case_ends),
@@ -325,17 +320,17 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         Some(case)
     }
 
-    /// `_collectExpansionExpTokens`: goes on to the token that ends the case.
+    /// `_collectExpansionExpTokens`: skips to the token that ends the case.
     fn skip_expansion_exp_tokens(&mut self, start: Token) -> Option<()> {
         use TokenType::{
             Eof, ExpansionCaseExpEnd, ExpansionCaseExpStart, ExpansionFormEnd, ExpansionFormStart,
         };
-        // It is in a case that has been gone through, and nothing was wrong in that.
+        // This case is nested in one that was already scanned without errors.
         if let Some(&end) = self.case_ends.get(&self.index) {
             self.index = end;
             return Some(());
         }
-        // What is open, and the index of the first token in it.
+        // The open forms and cases, each with the index of its first token.
         let mut stack = vec![(ExpansionCaseExpStart, self.index)];
         loop {
             let kind = self.peek().kind;
@@ -400,8 +395,8 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         }
     }
 
-    /// `_getElementFullName`, and the definition of what has that name, `:prefix:name`: there is none with a colon in
-    /// the name.
+    /// `_getElementFullName`, plus the definition for that name. With a namespace, the parser looks up `:prefix:name`.
+    /// No definition has a colon in its name, so that's the default definition.
     fn full_name(
         &self,
         token: Token,
@@ -415,12 +410,12 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         if !prefix.is_empty() {
             return (FullName { prefix, name }, &data::DEFAULT_TAG_DEFINITION);
         }
-        let definition = definition_of(name, self.is_tag_name_case_sensitive);
+        let definition = definition_of(name, self.parser.is_tag_name_case_sensitive());
         let mut prefix = definition.implicit_namespace_prefix.unwrap_or_default();
         if prefix.is_empty()
             && let Some(parent) = parent.map(|parent| self.full_name_of(parent))
             && !parent.prefix.is_empty()
-            && !definition_of(parent.name, self.is_tag_name_case_sensitive)
+            && !definition_of(parent.name, self.parser.is_tag_name_case_sensitive())
                 .prevent_namespace_inheritance
         {
             prefix = parent.prefix;
@@ -443,11 +438,11 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 }
                 TokenType::InElementComment => {
                     let token = self.advance();
-                    if let Parts::Comment(content, is_single_line) = token.parts {
+                    if let Parts::Comment(content, kind) = token.parts {
                         self.tree.start_tag_comments.push(StartTagComment {
                             span: token.span,
                             value: content.of(self.text),
-                            is_single_line,
+                            kind,
                         });
                     }
                 }
@@ -460,7 +455,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         if self.peek().kind == TokenType::TagOpenEndVoid {
             self.advance();
             is_self_closing = true;
-            if !(self.can_self_close
+            if !(self.parser.can_self_close()
                 || definition.can_self_close
                 || !full_name.prefix.is_empty()
                 || definition.is_void)
@@ -487,7 +482,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             .container()
             .and_then(|it| self.definition_of_node(it))
             .is_some_and(|it| {
-                // The full name of the child is asked for: with a namespace, no list has it.
+                // The lookup uses the child's full name, and no list has a name with a namespace.
                 it.is_void || (full_name.prefix.is_empty() && it.is_closed_by_child(full_name.name))
             });
         self.push_container(node, is_closed_by_child);
@@ -508,11 +503,12 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 
     fn consume_element_end_tag(&mut self, end_tag_token: Token) {
-        let full_name =
-            match self.allow_htm_component_closing_tags && end_tag_token.parts == Parts::None {
-                true => None,
-                false => Some(self.full_name(end_tag_token, self.closest_element_like_parent())),
-            };
+        let full_name = match self.parser.allows_htm_component_closing_tags()
+            && end_tag_token.parts == Parts::None
+        {
+            true => None,
+            false => Some(self.full_name(end_tag_token, self.closest_element_like_parent())),
+        };
         let at = end_tag_token.span.start;
         let name = full_name.map(|(name, _)| name);
         if let Some((name, _)) = full_name.filter(|(_, definition)| definition.is_void) {
@@ -535,7 +531,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         for stack_index in (0..self.container_stack.len()).rev() {
             let id = self.container_stack[stack_index];
             let kind = self.tree[id].kind;
-            // The name of a block has no namespace, and is never asked for.
+            // A block's name has no namespace and is never compared.
             let name = self.full_name_of(id);
             let is_expected = match kind == Kind::Element && !name.prefix.is_empty() {
                 true => Some(name) == expected_name,
@@ -603,7 +599,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         }
     }
 
-    /// A block whose start ends where the next token starts, with its parameters.
+    /// Makes a block, with its parameters, whose start span ends where the next token starts.
     fn block(&mut self, token: Token, has_end: bool) -> (Node<'a>, Option<Id>) {
         // Prettier's `normalizeAngularControlFlowBlock`.
         let mut parameters = None;
@@ -646,7 +642,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     fn consume_block_close(&mut self, token: Token) {
         let (depth, top) = (self.container_stack.len(), self.container());
         if !self.pop_container(None, Kind::AngularControlFlowBlock, Some(token.span)) {
-            // An element that was open has been closed on the way.
+            // An open element was closed along the way.
             let (prefix, name) = (&b""[..], &b""[..]);
             let name = (top.filter(|_| self.container_stack.len() < depth))
                 .map_or(FullName { prefix, name }, |top| self.full_name_of(top));
@@ -684,14 +680,14 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 }
 
-/// `new HtmlParser().parse(..)`, of the part of `text` from `start` on.
+/// `new HtmlParser().parse(..)`, for the part of `text` from `start` on. Returns `None` if it's nested too deeply.
 pub(crate) fn parse<'a>(
     tree: &mut Tree<'a>,
     text: &'a [u8],
     start: usize,
     options: Options<'_>,
-) -> ParseResult<'a> {
-    let is_case_sensitive = options.is_tag_name_case_sensitive;
+) -> Option<ParseResult<'a>> {
+    let is_case_sensitive = options.parser.is_tag_name_case_sensitive();
     let get_tag_content_type = |name: &[u8], has_parent: bool, attrs: &[LexedAttribute<'_>]| {
         let is_raw =
             options
@@ -707,8 +703,8 @@ pub(crate) fn parse<'a>(
         }
     };
     let get_tag_content_type: GetTagContentType<'_> = &get_tag_content_type;
-    let (tokens, mut errors) = lexer::tokenize(text, start, get_tag_content_type, options.lexer);
-    // As a rule a node is three or four tokens.
+    let (tokens, mut errors) = lexer::tokenize(text, start, get_tag_content_type, options.parser);
+    // A node is typically three or four tokens.
     tree.nodes.reserve(tokens.len() / 3);
     let root = tree.add(Node::new(Kind::Root, Span::new(0, text.len() as u32)));
     let end = tokens.len().saturating_sub(1);
@@ -726,9 +722,7 @@ pub(crate) fn parse<'a>(
         container_stack: Vec::new(),
         root,
         errors: Vec::new(),
-        can_self_close: options.lexer.can_self_close,
-        allow_htm_component_closing_tags: options.lexer.allow_htm_component_closing_tags,
-        is_tag_name_case_sensitive: is_case_sensitive,
+        parser: options.parser,
         is_nested_too_deeply: false,
         stack_check: crate::stack::check_for_tree(),
         case_ends: FxHashMap::default(),
@@ -737,11 +731,7 @@ pub(crate) fn parse<'a>(
     errors.append(&mut builder.errors);
     let ended = builder.eof.span.start;
     if (ended as usize) < text.len() {
-        errors.push(SyntaxError::new(ended, ErrorKind::TextBehindNul, b""));
+        errors.push(SyntaxError::new(ended, ErrorKind::TextAfterNul, b""));
     }
-    ParseResult {
-        root,
-        errors,
-        is_nested_too_deeply: builder.is_nested_too_deeply,
-    }
+    (!builder.is_nested_too_deeply).then_some(ParseResult { root, errors })
 }

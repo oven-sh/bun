@@ -1,6 +1,6 @@
 import assert from "assert";
 import { describe, expect, mock, test } from "bun:test";
-import { bunRun, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, tempDir } from "harness";
 import path from "path";
 
 test("require.extensions shape makes sense", () => {
@@ -162,6 +162,45 @@ test("wrapping an existing extension but it's secretly sync esm", () => {
     require.extensions[".cjs"] = original;
   }
 });
+test.concurrent("default loader throws when module._compile was replaced with a non-function", async () => {
+  using dir = tempDir("extensions-bad-compile", {
+    "plain.js": `module.exports = "plain";`,
+    "run.cjs": `
+      const Module = require("module");
+      const file = require("path").join(__dirname, "plain.js");
+      const original = Module._extensions[".js"];
+      const messages = [undefined, null, 42, true, "not a function", {}].map(value => {
+        Module._extensions[".js"] = function (module, filename) {
+          module._compile = value;
+          return original(module, filename);
+        };
+        try {
+          require(file);
+          return "did not throw";
+        } catch (e) {
+          return e.name + ": " + e.message;
+        }
+      });
+      Module._extensions[".js"] = original;
+      console.log(JSON.stringify({ messages: [...new Set(messages)], afterwards: require(file) }));
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run.cjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    messages: ["TypeError: module._compile is not a function"],
+    afterwards: "plain",
+  });
+  expect(exitCode).toBe(0);
+});
 test("mutating extensions is banned by some files", () => {
   // vercel is not allowed to mutate require.extensions
   const files = ["node_modules/next/dist/build/next-config-ts/index.js", "node_modules/@meteorjs/babel/index.js"];
@@ -309,5 +348,73 @@ describe.concurrent("handler that calls the loader it replaced, for a module tha
       exitCode: 0,
       signalCode: null,
     });
+  });
+});
+
+test.concurrent.each([".js", ".json", ".ts", ".mjs", ".mts", ".cts"])(
+  "Module._extensions['%s'] validates the path",
+  async extension => {
+    using dir = tempDir("extensions-path", {
+      "x": `console.log("ran")`,
+      "main.cjs": `
+        const M = require("module");
+        try {
+          M._extensions["${extension}"](new M("m"), require("path").join(__dirname, "x") + "\\0${extension}");
+        } catch (error) {
+          console.log(error.code);
+        }
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: "ERR_INVALID_ARG_VALUE",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  },
+);
+
+// A transpile on the thread pool resolves a macro import, and the resolver then reads the registered extensions. The
+// macro is missing so that it tries all of them, and its call ends a long file so that the list has changed by then.
+test.skipIf(!isASAN)("Module._extensions can change while an import() is transpiled on another thread", async () => {
+  using dir = tempDir("require-extensions-in-flight", {
+    "uses-a-macro.ts": [
+      `import { macro } from "./no-such-macro" with { type: "macro" };`,
+      ...Array.from({ length: 5_000 }, (_, i) => `export function f${i}(x: number) { return x + ${i}; }`),
+      `export const value = macro();`,
+    ].join("\n"),
+    "main.cjs": `
+      const Module = require("node:module");
+      Module._extensions[".first"] = () => {};
+      let settled = false;
+      import("./uses-a-macro.ts")
+        .then(
+          () => console.log("loaded"),
+          error => console.log(error.errors[0].message),
+        )
+        .finally(() => (settled = true));
+      // Each change makes the resolver free the list that it had.
+      (function change(add) {
+        if (settled) return;
+        if (add) Module._extensions[".second"] = () => {};
+        else delete Module._extensions[".second"];
+        setImmediate(change, !add);
+      })(true);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.cjs"],
+    // Without symbols the report of a bad read is printed at once, so the process aborts before the import() settles.
+    // The leak check needs symbols for its suppressions, and this test is not about leaks.
+    env: { ...bunEnv, ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:symbolize=0:detect_leaks=0` },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: 'Macro "./no-such-macro" not found\n',
+    stderr: "",
+    exitCode: 0,
   });
 });

@@ -1,7 +1,9 @@
+use bun_collections::DynamicBitSet;
 use bun_lint::code_path::{Event, Step};
 use bun_lint::prelude::*;
 use bun_lint::types::IdMap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 /// Disallow assignments that can lead to race conditions due to usage of `await` or `yield`.
@@ -9,23 +11,26 @@ pub struct RequireAtomicUpdates {
     allow_properties: bool,
 }
 
-const NON_ATOMIC_UPDATE: Message = Message::new(
+const NON_ATOMIC_UPDATE: &Message = &Message::new(
     "nonAtomicUpdate",
     "Possible race condition: `{{value}}` might be reassigned based on an outdated value of `{{value}}`.",
 );
-const NON_ATOMIC_OBJECT_UPDATE: Message = Message::new(
+const NON_ATOMIC_OBJECT_UPDATE: &Message = &Message::new(
     "nonAtomicObjectUpdate",
     "Possible race condition: `{{value}}` might be assigned based on an outdated state of `{{object}}`.",
 );
 
-/// A reference, and what it refers to.
-type Resolved<'a> = (Reference<'a>, Variable<'a>);
+/// A reference, the variable it resolves to, and the variable's number in [`Frame::numbers`].
+type Resolved<'a> = (Reference<'a>, Variable<'a>, usize);
 
-/// By where the identifier starts.
+/// Keyed by the identifier's start offset.
 type ReferenceMap<'a> = FxHashMap<u32, Resolved<'a>>;
 
-/// The references in `scope`, which is that of a function, without those in nested functions.
-fn create_reference_map<'a>(scope: Scope<'a>) -> ReferenceMap<'a> {
+/// Collects the references in the function scope `scope`, excluding nested functions.
+fn create_reference_map<'a>(
+    scope: Scope<'a>,
+    numbers: &mut FxHashMap<Variable<'a>, usize>,
+) -> ReferenceMap<'a> {
     let mut map = ReferenceMap::default();
     let mut scopes: SmallVec<[Scope<'a>; 8]> = SmallVec::new();
     scopes.push(scope);
@@ -34,7 +39,9 @@ fn create_reference_map<'a>(scope: Scope<'a>) -> ReferenceMap<'a> {
             let Some(variable) = reference.variable() else {
                 continue;
             };
-            map.insert(reference.ident().start(), (reference, variable));
+            let next = numbers.len();
+            let number = *numbers.entry(variable).or_insert(next);
+            map.insert(reference.ident().start(), (reference, variable, number));
         }
         scopes.extend(
             scope
@@ -45,7 +52,7 @@ fn create_reference_map<'a>(scope: Scope<'a>) -> ReferenceMap<'a> {
     map
 }
 
-/// What is assigned. For the `a` of `a.b = c`, which is read, it is `c`.
+/// Returns the assigned expression. For the `a` of `a.b = c`, which is a read, that's `c`.
 fn get_write_expr<'a>(reference: Reference<'a>) -> Option<Expr<'a>> {
     if let Some(write_expr) = reference.write_expr() {
         return Some(write_expr);
@@ -77,8 +84,8 @@ fn is_right_of_plain_assignment(write_expr: Expr) -> bool {
         if matches!(parent.kind(), ExprKind::Assign { op: None, value, .. } if value == write_expr))
 }
 
-/// The node of ESLint that an expression is the `right` of: an `AssignmentExpression`, an
-/// `AssignmentPattern`, a `ForInStatement` or a `ForOfStatement`.
+/// The ESLint node that has an expression as its `right`: an `AssignmentExpression`, an `AssignmentPattern`, a
+/// `ForInStatement` or a `ForOfStatement`.
 struct Assignment {
     span: Span,
     left: Span,
@@ -125,9 +132,9 @@ fn assignment_of<'a>(right: Expr<'a>) -> Option<Assignment> {
     }
 }
 
-/// Whether the variable can only be observed within the function that declares it.
+/// True if the variable can only be observed within the function that declares it.
 fn is_local_variable_without_escape(variable: Variable, is_member_access: bool) -> bool {
-    // It is referred to from a function, which is not where it is declared.
+    // Any other kind of variable isn't declared in the function that references it.
     let VariableKind::Declared(symbol) = variable.kind() else {
         return false;
     };
@@ -144,28 +151,32 @@ fn is_local_variable_without_escape(variable: Variable, is_member_access: bool) 
         .all(|reference| reference.scope().variable_scope() == function_scope)
 }
 
-#[derive(Default)]
-struct SegmentInfo<'a> {
-    outdated_read_variables: FxHashSet<Variable<'a>>,
-    fresh_read_variables: FxHashSet<Variable<'a>>,
+/// One bit per variable, because every segment has a copy of the sets of the segments before it.
+type Variables = DynamicBitSet<SmallVec<[usize; 2]>>;
+
+struct SegmentInfo {
+    outdated_read_variables: Variables,
+    fresh_read_variables: Variables,
 }
 
 struct Frame<'a> {
     code_path: CodePath<'a>,
-    /// Of an async function or a generator.
+    /// Only set for an async function or a generator.
     reference_map: Option<ReferenceMap<'a>>,
+    /// The variables of `reference_map`, numbered from 0.
+    numbers: FxHashMap<Variable<'a>, usize>,
 }
 
 #[derive(Default)]
 pub struct State<'a> {
     stack: Vec<Frame<'a>>,
     /// For the reachable segments of async functions and generators.
-    segment_info: IdMap<Segment<'a>, SegmentInfo<'a>>,
-    /// The current segments where the `ChainExpression` that is being left is left.
+    segment_info: IdMap<Segment<'a>, SegmentInfo>,
+    /// The current segments at the point where ESLint exits the `ChainExpression` being handled.
     segments_after_chain: Option<SmallVec<[Segment<'a>; 2]>>,
-    /// By what is assigned: the references to verify once that has been evaluated.
-    assignment_references: IdMap<Expr<'a>, SmallVec<[Resolved<'a>; 1]>>,
-    /// Where the `await` and the `yield` expressions of the file start, in ascending order.
+    /// Keyed by the assigned expression: the references to verify once it has been evaluated.
+    assignment_references: IdMap<Expr<'a>, SmallVec<[(Reference<'a>, Variable<'a>); 1]>>,
+    /// The start offsets of the file's `await` and `yield` expressions, in ascending order.
     pauses: Option<Vec<u32>>,
 }
 
@@ -176,7 +187,7 @@ impl<'a> State<'a> {
                 .exprs_of_kind(ExprTag::Await)
                 .chain(file.exprs_of_kind(ExprTag::Yield));
             let mut starts: Vec<u32> = pauses.map(|it| it.span().start).collect();
-            starts.sort_unstable();
+            starts.sort_numbers();
             starts
         });
         let first = pauses.get(pauses.partition_point(|&start| start < span.start));
@@ -184,7 +195,7 @@ impl<'a> State<'a> {
     }
 }
 
-/// What `:expression` matches.
+/// The tags that `:expression` matches.
 const EXPRESSIONS: [ExprTag; 33] = [
     ExprTag::Ident,
     ExprTag::This,
@@ -222,25 +233,25 @@ const EXPRESSIONS: [ExprTag; 33] = [
 ];
 
 impl RequireAtomicUpdates {
-    /// Checks an async function or a generator, with the functions in it: what is assigned can be
-    /// one of them, and is then looked at where it ends.
+    /// Checks an async function or a generator, including the functions nested in it. An assigned value can be one of
+    /// those, and it's handled on exit from it.
     fn check_function<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         if !cx.state.has_pause_in(cx.file(), func.span()) {
             return;
         }
-        // By the scopes, of which there are fewer around it than nodes.
-        let is_in_another = func.scope().is_some_and(|scope| {
+        // Walk the scope chain, which is shorter than the ancestor chain.
+        let is_nested_in_checked_function = func.scope().is_some_and(|scope| {
             scope.chain().any(|it| match it.node() {
                 Node::Func(outer) => outer != func && (outer.is_async() || outer.is_generator()),
                 _ => false,
             })
         });
-        if is_in_another {
+        if is_nested_in_checked_function {
             return;
         }
-        // ESLint leaves the `ChainExpression` around an optional chain where the ways through it have
-        // joined, which is after its outermost expression has been left. That the last of the
-        // events for that has been seen is only known when the segments have changed again.
+        // ESLint exits the `ChainExpression` around an optional chain after the paths through it have joined, which is
+        // after the exit from its outermost expression. The last of the join's events is only recognizable once a step
+        // arrives that isn't one of them.
         let mut chain = None;
         for step in func.code_path_steps(NodeTags::PAT | ExprTag::Ident.into(), EXPRESSIONS) {
             let is_join = matches!(
@@ -293,10 +304,12 @@ impl RequireAtomicUpdates {
             Node::Func(func) if func.is_async() || func.is_generator() => func.scope(),
             _ => None,
         };
-        let reference_map = scope.map(create_reference_map);
+        let mut numbers = FxHashMap::default();
+        let reference_map = scope.map(|it| create_reference_map(it, &mut numbers));
         cx.state.stack.push(Frame {
             code_path,
             reference_map,
+            numbers,
         });
     }
 
@@ -310,19 +323,18 @@ impl RequireAtomicUpdates {
 
     fn on_segment_start<'a>(&self, segment: Segment<'a>, _: Node<'a>, cx: &mut Cx<'a, Self>) {
         let state = &mut cx.state;
-        if !state
-            .stack
-            .last()
-            .is_some_and(|it| it.reference_map.is_some())
-        {
+        let Some(frame) = (state.stack.last()).filter(|it| it.reference_map.is_some()) else {
             return;
-        }
-        let mut info = SegmentInfo::default();
+        };
+        let mut info = SegmentInfo {
+            outdated_read_variables: Variables::collect_empty(frame.numbers.len()),
+            fresh_read_variables: Variables::collect_empty(frame.numbers.len()),
+        };
         for prev_segment in segment.prev_segments() {
             if let Some(prev) = state.segment_info.get(prev_segment) {
                 info.outdated_read_variables
-                    .extend(&prev.outdated_read_variables);
-                info.fresh_read_variables.extend(&prev.fresh_read_variables);
+                    .set_union(&prev.outdated_read_variables);
+                info.fresh_read_variables.set_union(&prev.fresh_read_variables);
             }
         }
         state.segment_info.insert(segment, info);
@@ -333,6 +345,7 @@ impl RequireAtomicUpdates {
         let Some(Frame {
             code_path,
             reference_map: Some(reference_map),
+            ..
         }) = state.stack.last()
         else {
             return;
@@ -342,7 +355,7 @@ impl RequireAtomicUpdates {
             Node::Pat(pat) if pat.tag() == PatTag::Ident => pat.span().start,
             _ => return,
         };
-        let Some(&(reference, variable)) = reference_map.get(&start) else {
+        let Some(&(reference, variable, number)) = reference_map.get(&start) else {
             return;
         };
         let code_path = *code_path;
@@ -359,9 +372,9 @@ impl RequireAtomicUpdates {
         if reference.is_read() && !write_expr.is_some_and(is_right_of_plain_assignment) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.fresh_read_variables.insert(variable);
-                    // What is freshly read again is no longer outdated.
-                    info.outdated_read_variables.remove(&variable);
+                    info.fresh_read_variables.set(number);
+                    // A variable that's freshly read again is no longer outdated.
+                    info.outdated_read_variables.unset(number);
                 }
             }
         }
@@ -382,6 +395,7 @@ impl RequireAtomicUpdates {
         let Some(Frame {
             code_path,
             reference_map: Some(_),
+            ..
         }) = state.stack.last()
         else {
             return;
@@ -393,13 +407,13 @@ impl RequireAtomicUpdates {
         if matches!(e.tag(), ExprTag::Await | ExprTag::Yield) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.outdated_read_variables
-                        .extend(info.fresh_read_variables.drain());
+                    info.outdated_read_variables.set_union(&info.fresh_read_variables);
+                    info.fresh_read_variables.set_all(false);
                 }
             }
         }
 
-        // `<T>e` is a `TSTypeAssertion`, which `:expression` does not match.
+        // `<T>e` is a `TSTypeAssertion`, which `:expression` doesn't match.
         if state.assignment_references.is_empty() || e.is_angle_bracket_assertion() {
             return;
         }
@@ -415,9 +429,14 @@ impl RequireAtomicUpdates {
             .take()
             .unwrap_or_else(|| code_path.current_segments());
         for (reference, variable) in references {
+            // An assigned function is exited in its own frame.
+            let frame = cx.state.stack.last();
+            let Some(&number) = frame.and_then(|it| it.numbers.get(&variable)) else {
+                continue;
+            };
             let is_outdated = segments.iter().any(|segment| {
                 let info = cx.state.segment_info.get(*segment);
-                info.is_some_and(|it| it.outdated_read_variables.contains(&variable))
+                info.is_some_and(|it| it.outdated_read_variables.is_set(number))
             });
             if !is_outdated {
                 continue;
@@ -446,7 +465,7 @@ impl Rule for RequireAtomicUpdates {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        // Nothing is outdated without one of them.
+        // Nothing can be outdated without an `await` or a `yield`.
         if !file.has_exprs([ExprTag::Await, ExprTag::Yield]) {
             return None;
         }

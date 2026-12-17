@@ -2,11 +2,12 @@
 
 use super::declared::Declares;
 use super::stmt::Start;
-use super::{ListKind, Parser, ctx, oxc, take_span};
-use crate::Refusal;
+use super::{ListKind, Parser, PartOf, ctx, oxc, take_span};
+use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ParserFamily;
 
 /// A name in an import or export specifier.
 #[derive(Copy, Clone)]
@@ -21,13 +22,13 @@ pub(super) struct Specifier {
     pub(super) start: u32,
     pub(super) is_type_only: bool,
     pub(super) property_name: Option<ExportName>,
-    /// Where `property_name` ends, if an `as` that is no name follows it.
+    /// End of `property_name`. Only set when the `as` after it is the keyword, not a name.
     property_name_end: u32,
     pub(super) name: ExportName,
     pub(super) end: u32,
 }
 
-/// The ranges of the imports and exports that are no statement of the file or of a module block.
+/// Ranges of the imports and exports that aren't direct statements of the file or of a module block.
 fn misplaced_declarations(f: &FileBuilder) -> Vec<core::ops::Range<u32>> {
     let mut is_well_placed = vec![false; f.stmts.len()];
     let lists = std::iter::once(f.body).chain(f.modules.iter().map(|it| it.body));
@@ -53,8 +54,8 @@ fn misplaced_declarations(f: &FileBuilder) -> Vec<core::ops::Range<u32>> {
     misplaced
 }
 
-/// "The parser expected to find a '}' to match the '{' token here.", at `open`: for the last error of
-/// the parser, whether it is about that `}` or not.
+/// Attaches "The parser expected to find a '}' to match the '{' token here." at `open` to the
+/// parser's last error if that's a 1005, even when it's about a different token than that `}`.
 fn relate_to_open_brace(diagnostics: &mut [Diagnostic], open: u32) {
     let mut errors = diagnostics.iter_mut();
     if let Some(last) = errors.rfind(|it| it.kind == DiagnosticKind::Parse)
@@ -67,32 +68,39 @@ fn relate_to_open_brace(diagnostics: &mut [Diagnostic], open: u32) {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
-    /// Whether the text is read as acorn or Babel read it: what TypeScript's parser leaves to the
-    /// checker is an error of their parsers.
+/// The declaration that is being parsed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOrExport {
+    Import,
+    Export,
+}
+
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
+    /// True if the file is parsed the way acorn or Babel parse it. They report as syntax errors
+    /// what TypeScript's parser leaves to the checker.
     #[inline]
-    fn is_read_as_by_other_parsers(&self) -> bool {
-        self.is_ecmascript || self.options.dialect.babel
+    fn parses_like_acorn_or_babel(&self) -> bool {
+        self.is_ecmascript || self.options.dialect.is_babel()
     }
 
-    /// `parseModuleSpecifier`, and the import attributes after it: the text, which is recorded as a
-    /// reference to that module. `NONE`: it is no string.
+    /// `parseModuleSpecifier` plus the import attributes after it. Returns the specifier's text and
+    /// records it as a reference to that module, or returns `NONE` if the token isn't a string.
     /// `is_type_only`: after `import type` or `export type`, the only declarations whose
     /// `resolution-mode` is honored.
     fn module_specifier(
         &mut self,
         kind: SpecifierKind,
-        is_export: bool,
+        declaration: ImportOrExport,
         is_type_only: bool,
     ) -> (Atom, ResolutionMode) {
         if self.token() != T::String {
-            self.expression_as_module_specifier(is_export);
+            self.expression_as_module_specifier(declaration);
             return (Atom::NONE, ResolutionMode::None);
         }
         let (spec, pos, end) = (self.lx.atom, self.pos(), self.lx.end);
         self.next();
         self.finish_name(pos, end);
-        let mut mode = self.import_attributes_of_declaration(is_export);
+        let mut mode = self.import_attributes_of_declaration(declaration);
         if !is_type_only {
             mode = ResolutionMode::None;
         }
@@ -105,23 +113,23 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         (spec, mode)
     }
 
-    /// `parseModuleSpecifier` at a token that is no string, and the import attributes after it: "We
-    /// allow arbitrary expressions here".
+    /// `parseModuleSpecifier` at a token that isn't a string, plus the import attributes after it:
+    /// "We allow arbitrary expressions here".
     #[cold]
     #[inline(never)]
-    fn expression_as_module_specifier(&mut self, is_export: bool) {
-        if self.is_read_as_by_other_parsers() {
-            // oxc's errors before this one count, so the file is not given up.
-            if self.recovers() && self.options.dialect.oxc {
+    fn expression_as_module_specifier(&mut self, declaration: ImportOrExport) {
+        if self.parses_like_acorn_or_babel() {
+            // oxc's earlier errors still have to be reported, so don't reject the file.
+            if self.recovers() && self.options.dialect.is_oxc() {
                 return self.error_at_token(1109, &[]);
             }
-            return self.refuse(Refusal::Reported);
+            return self.reject(Rejection::Reported);
         }
         let at = self.pos();
         let declarations = (self.f.imports.len(), self.f.exports.len());
-        // `parseExportDeclaration` has `setAwaitContext(true)`.
+        // `parseExportDeclaration` calls `setAwaitContext(true)`.
         let saved = self.context;
-        if is_export {
+        if declaration == ImportOrExport::Export {
             self.context |= ctx::AWAIT;
         }
         let expression = self.expression();
@@ -131,10 +139,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         self.string_literal_expected(expression, at);
         self.f.specifier_expressions.push(expression);
-        self.after_expressions_of_declaration(at, declarations);
-        self.import_attributes_of_declaration(is_export);
-        if is_export {
-            // The declaration is the next statement that is added.
+        self.check_expressions_of_declaration(at, declarations);
+        self.import_attributes_of_declaration(declaration);
+        if declaration == ImportOrExport::Export {
+            // The declaration will be the next statement added.
             let statement = StmtId(self.f.stmts.len() as u32);
             self.f
                 .exports_from_expressions
@@ -142,28 +150,23 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `checkExternalImportOrExportDeclaration`, of what is from `at` on in the place of a module
-    /// specifier. Whether it is there: nothing is reported about a missing one.
+    /// `checkExternalImportOrExportDeclaration` for the expression that starts at `at` where a
+    /// module specifier belongs. Returns false, and reports nothing, if the expression is missing.
     pub(super) fn string_literal_expected(&mut self, expression: ExprId, at: u32) -> bool {
-        let is_missing = matches!(
-            self.f.exprs.get(expression.idx()),
-            Some(Expr {
-                kind: ExprKind::Missing,
-                ..
-            })
-        ) && !self.is_parenthesized(expression);
+        let is_missing = self.is_missing(expression);
         if !is_missing {
-            self.flag(DiagnosticKind::Checker, 1141, (at, self.prev_end()), &[]);
+            let class = DiagnosticClass::EarlyError;
+            self.flag_with_class(DiagnosticKind::Checker, class, 1141, (at, self.prev_end()));
         }
         !is_missing
     }
 
-    /// After the statements of the file. `checkGrammarModuleElementContext` returns before
-    /// `checkExternalImportOrExportDeclaration` for a declaration that is no statement of the file
-    /// or of a module block: what `string_literal_expected` has flagged in one is taken back.
+    /// Call after parsing the file's statements. `checkGrammarModuleElementContext` returns before
+    /// `checkExternalImportOrExportDeclaration` for a declaration that isn't a direct statement of the file or of a
+    /// module block, so this drops what `string_literal_expected` flagged in those.
     #[cold]
     #[inline(never)]
-    pub(crate) fn forget_specifiers_of_misplaced_declarations(&mut self) {
+    pub(crate) fn drop_specifier_errors_in_misplaced_declarations(&mut self) {
         let misplaced = misplaced_declarations(&self.f);
         self.f.diagnostics.retain(|it| {
             it.kind != DiagnosticKind::Checker
@@ -172,72 +175,77 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         });
     }
 
-    /// After the expressions from `from` on that an import or export declaration has where strings
-    /// belong. `declarations`: how many imports and exports the file had before them.
+    /// Call after parsing the expressions, starting at `from`, that an import or export declaration
+    /// has where strings belong. `declarations`: the file's import and export counts before them.
     #[cold]
     #[inline(never)]
-    fn after_expressions_of_declaration(&mut self, from: u32, declarations: (usize, usize)) {
-        // The specifiers of the declaration hold the index that it was going to get.
+    fn check_expressions_of_declaration(&mut self, from: u32, declarations: (usize, usize)) {
+        // The declaration's specifiers already store the index it was going to get.
         let has_declarations = declarations != (self.f.imports.len(), self.f.exports.len());
-        // For an `await` that is a name, `reparseTopLevelAwait` parses the names of an import again
-        // too.
+        // If an `await` here is a name, `reparseTopLevelAwait` reparses the import's names too.
         let top_level = ctx::TOP_LEVEL | ctx::AWAIT;
-        let written = (from as usize)..(self.prev_end() as usize);
-        let written = self.lx.src.get(written).unwrap_or_default();
-        let has_await =
-            self.context & top_level == top_level && bun_core::strings::contains(written, b"await");
+        let source_text = (from as usize)..(self.prev_end() as usize);
+        let source_text = self.lx.src.get(source_text).unwrap_or_default();
+        let has_await = self.first_parse_is_off()
+            && self.context & top_level == top_level
+            && bun_core::strings::contains(source_text, b"await");
         if has_declarations || has_await {
-            self.refuse(Refusal::Unsupported);
+            self.reject(Rejection::Unsupported);
         }
     }
 
-    /// `tryParseImportAttributes`, and what `parseExportDeclaration` has in its place.
+    /// `tryParseImportAttributes`, or `parseExportDeclaration`'s equivalent.
     #[inline]
-    pub(super) fn import_attributes_of_declaration(&mut self, is_export: bool) -> ResolutionMode {
-        // After an import, `with` can be on the next line. After an export it starts a statement
-        // there for TypeScript, and for nobody else.
-        let is_statement =
-            is_export && self.newline_before() && !self.is_ecmascript && !self.options.dialect.oxc;
+    pub(super) fn import_attributes_of_declaration(
+        &mut self,
+        declaration: ImportOrExport,
+    ) -> ResolutionMode {
+        // After an import, `with` can be on the next line. After an export, TypeScript (and only
+        // TypeScript) starts a new statement at a `with` on the next line.
+        let is_statement = declaration == ImportOrExport::Export
+            && self.newline_before()
+            && !self.is_ecmascript
+            && !self.options.dialect.is_oxc();
         if self.token() == T::With && !is_statement {
-            return self.import_attributes_after_specifier(is_export);
+            return self.import_attributes_after_specifier(declaration);
         }
         if self.token() == T::Assert && !self.newline_before() {
-            // An error of the native parser.
-            match self.options.dialect.typescript_5 {
+            // A syntax error in the native parser, a grammar error in TypeScript 5. `bun run` accepts it.
+            match self.options.dialect.is_typescript_5() || self.options.compiles {
                 true => self.flag(
                     DiagnosticKind::Grammar,
                     2880,
                     (self.lx.start, self.lx.end),
                     &[],
                 ),
-                false => self.error_and_go_on(2880, self.range_of_token(), &[]),
+                false => self.error_and_continue(2880, self.range_of_token()),
             }
-            return self.import_attributes_after_specifier(is_export);
+            return self.import_attributes_after_specifier(declaration);
         }
         ResolutionMode::None
     }
 
     /// `parseImportAttributes`, at the keyword after a module specifier.
-    fn import_attributes_after_specifier(&mut self, is_export: bool) -> ResolutionMode {
-        // `parseExportDeclaration` has `setAwaitContext(true)`.
+    fn import_attributes_after_specifier(&mut self, declaration: ImportOrExport) -> ResolutionMode {
+        // `parseExportDeclaration` calls `setAwaitContext(true)`.
         let saved = self.context;
-        if is_export && !self.is_ecmascript {
+        if declaration == ImportOrExport::Export && !self.is_ecmascript {
             self.context |= ctx::AWAIT;
         }
-        let mode = self.import_attributes(false);
+        let mode = self.import_attributes(PartOf::Declaration);
         self.context = saved;
         mode
     }
 
-    /// `parseImportAttributes`, at `with`: they are kept as an object literal. Returns
-    /// `getResolutionModeOverride`. `is_in_type`: in `import("a", { with: { .. } })`, where a colon
-    /// follows the keyword, and where a token that is reported can be in the place of the keyword.
-    pub(crate) fn import_attributes(&mut self, is_in_type: bool) -> ResolutionMode {
+    /// `parseImportAttributes`, at `with`. Stores the attributes as an object literal and returns
+    /// `getResolutionModeOverride`. `PartOf::Type`: in `import("a", { with: { .. } })`, where a colon follows the
+    /// keyword, and where the caller may have reported another token in the keyword's place.
+    pub(crate) fn import_attributes(&mut self, part_of: PartOf) -> ResolutionMode {
         let keyword = self.pos();
-        if !is_in_type || matches!(self.token(), T::With | T::Assert) {
+        if part_of == PartOf::Declaration || matches!(self.token(), T::With | T::Assert) {
             self.next();
         }
-        if is_in_type {
+        if part_of == PartOf::Type {
             self.expect(T::Colon);
         }
         let open = self.pos();
@@ -249,32 +257,42 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let declarations = (self.f.imports.len(), self.f.exports.len());
         let base = self.s.props.len();
-        let (mut mode, mut has_only_strings) = (ResolutionMode::None, true);
+        let (mut mode, mut has_mode, mut has_only_strings) = (ResolutionMode::None, false, true);
         let lists = self.enter_list(ListKind::ImportAttributes);
         while self.is_in_list(T::CloseBrace) && self.is_at_element(ListKind::ImportAttributes) {
             // `parseImportAttribute`
             let (pos, element, token) = (self.pos(), self.full_start(), self.token());
-            // `tokenIsIdentifierOrKeyword` is true of a private name.
+            // `tokenIsIdentifierOrKeyword` is also true for a private name.
             if token != T::String
                 && (!token.is_identifier_or_keyword()
-                    || token == T::PrivateIdentifier && self.is_read_as_by_other_parsers())
+                    || token == T::PrivateIdentifier && self.parses_like_acorn_or_babel())
             {
                 self.fail();
                 break;
             }
             let key = self.lx.atom;
+            if token == T::Await
+                && !self.is_ecmascript
+                && !self.options.dialect.is_oxc()
+                && !self.options.compiles
+            {
+                self.note_identifier(key, pos);
+                self.note_await_as_a_name();
+            }
             self.next_after_name();
             self.expect(T::Colon);
-            // The checker reports all but a string.
+            // The checker reports anything but a string.
             let is_at_string = self.token() == T::String;
             let value = self.assignment_expression();
-            // A template without substitutions is one too.
+            // A template without substitutions is an `ExprKind::String` too.
             let text = match self.f.exprs.get(value.idx()).map(|it| it.kind) {
                 Some(ExprKind::String(text)) => Some(text),
                 _ => None,
             };
             has_only_strings &= is_at_string && text.is_some();
-            if token == T::String && self.lx.text_of(key) == b"resolution-mode" {
+            // `GetResolutionModeOverride`: the first attribute with that name counts.
+            if !has_mode && token == T::String && self.lx.text_of(key) == b"resolution-mode" {
+                has_mode = true;
                 // `IsStringLiteralLike`
                 let text = text.filter(|_| !self.is_parenthesized(value));
                 mode = match text.map(|it| self.lx.text_of(it)) {
@@ -294,7 +312,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 postfix_token: 0,
             });
             if !self.eat(T::Comma)
-                && !self.goes_on_without_comma(ListKind::ImportAttributes, element)
+                && !self.continues_without_comma(ListKind::ImportAttributes, element)
             {
                 break;
             }
@@ -304,18 +322,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.unclosed_import_attributes(open);
         }
         if !has_only_strings && !self.has_failed() {
-            // In a TypeScript file Prettier asks typescript-estree, which takes any expression.
+            // For a TypeScript file Prettier uses typescript-estree, which accepts any expression.
             match self.is_ecmascript {
-                // The linter has oxc's words for it.
-                true if self.options.dialect.oxc => {}
-                true => self.refuse(Refusal::Reported),
-                false if is_in_type => {}
-                false => self.after_expressions_of_declaration(open, declarations),
+                // The linter reports it with oxc's message.
+                true if self.options.dialect.is_oxc() => {}
+                true => self.reject(Rejection::Reported),
+                false if part_of == PartOf::Type => {}
+                false => self.check_expressions_of_declaration(open, declarations),
             }
-        }
-        // Only if it is the only attribute.
-        if self.s.props.len() != base + 1 {
-            mode = ResolutionMode::None;
         }
         let props = take_span!(self, props, base);
         let object = self.finish_expr(ExprKind::Object(props), open);
@@ -323,8 +337,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         mode
     }
 
-    /// The ends of `parseImportAttributes` and of the braces around them in `parseImportType`, at
-    /// another token than the `}` for the `{` at `open`.
+    /// The tail of `parseImportAttributes`, and of the braces around the attributes in
+    /// `parseImportType`, when the token isn't the `}` that closes the `{` at `open`.
     #[cold]
     #[inline(never)]
     pub(crate) fn unclosed_import_attributes(&mut self, open: u32) {
@@ -335,20 +349,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         relate_to_open_brace(&mut self.f.diagnostics, open);
     }
 
-    /// Leaves the await context that the top level is. `statementHasAwaitIdentifier` is restored
-    /// after the names that an import declares, after `import a = b` and after `export as namespace
-    /// a`: `reparseTopLevelAwait` parses no statement again for an `await` in them. Returns the
-    /// context to restore.
+    /// Clears the top level's await context and returns the context to restore. TypeScript restores
+    /// `statementHasAwaitIdentifier` after the names an import declares, after `import a = b` and after `export as
+    /// namespace a`, so `reparseTopLevelAwait` never reparses a statement for an `await` in them, only together with
+    /// another statement.
     #[inline(always)]
-    fn leave_await_context_of_top_level(&mut self) -> u32 {
+    fn clear_top_level_await_context(&mut self) -> u32 {
         let saved = self.context;
-        if saved & ctx::TOP_LEVEL != 0 && !self.is_ecmascript {
+        if saved & ctx::TOP_LEVEL != 0 && !self.is_ecmascript && self.first_parse_is_off() {
             self.context = saved & !ctx::AWAIT;
         }
         saved
     }
 
-    /// `parseIdentifier`: the name, which is not noted, and where the node is.
+    /// `parseIdentifier`. Returns the name and the node's position, without calling `note_identifier`.
     #[inline]
     pub(super) fn identifier_of_declaration(&mut self) -> (Atom, u32) {
         if !self.is_identifier() {
@@ -383,7 +397,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         name
     }
 
-    /// `parseImportOrExportSpecifier`, but for the error about the name.
+    /// `parseImportOrExportSpecifier`, except for the error about the name.
     pub(super) fn import_or_export_specifier(&mut self) -> Specifier {
         let start = self.pos();
         let (mut is_type_only, mut property_name, mut can_parse_as) = (false, None, true);
@@ -439,8 +453,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// The ends of `parseImportOrExportSpecifier` and of `parseImportSpecifier`, for a name that is
-    /// more than an identifier. `imported`: the name in the other module.
+    /// The tails of `parseImportOrExportSpecifier` and `parseImportSpecifier`, for a name that
+    /// isn't a plain identifier. `imported`: the name in the other module.
     #[cold]
     #[inline(never)]
     pub(super) fn unusual_name_of_import_specifier(
@@ -457,25 +471,25 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             token => !token.is_reserved_word(),
         };
         if !is_identifier {
-            self.error_and_go_on(1003, (name.pos, specifier.end), &[]);
+            self.error_and_continue(1003, (name.pos, specifier.end));
         }
-        // `ImportSpec::is_name_missing`
+        // See `ImportSpec::is_name_missing`.
         if name.token == T::String && specifier.property_name.is_none() {
             imported.text = known::empty;
         }
     }
 
-    /// For a local name of an export specifier that is more than an identifier. What is reported
-    /// about it if no `from` follows the specifiers is pushed on the stack of ids: its range.
+    /// For an export specifier whose local name isn't a plain identifier. If that's an error when
+    /// no `from` follows the specifiers, pushes the error's range on `s.ids`.
     #[cold]
     #[inline(never)]
     fn unusual_local_of_export_specifier(&mut self, specifier: &Specifier) {
         let local = specifier.property_name.unwrap_or(specifier.name);
-        if self.options.dialect.oxc && local.text.is_keyword_identifier() {
+        if self.options.dialect.is_oxc() && local.text.is_keyword_identifier() {
             self.f.keyword_identifier_positions.push(local.pos);
         }
-        let is_reported = match self.is_read_as_by_other_parsers() {
-            // It is a reference.
+        let is_reported = match self.parses_like_acorn_or_babel() {
+            // The local name is an identifier reference.
             true => local.token == T::String || local.token.is_reserved_word(),
             // `checkModuleExportName(node.PropertyName(), hasModuleSpecifier)`
             false => local.token == T::String && specifier.property_name.is_some(),
@@ -485,18 +499,18 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// Pops what `unusual_local_of_export_specifier` has pushed from `base` on, and reports it.
+    /// Pops the ranges `unusual_local_of_export_specifier` pushed since `base` and reports them.
     #[cold]
     #[inline(never)]
     fn report_locals_of_export(&mut self, base: usize, has_module_specifier: bool) {
-        if !has_module_specifier && self.is_read_as_by_other_parsers() {
-            self.refuse(Refusal::Reported);
+        if !has_module_specifier && self.parses_like_acorn_or_babel() {
+            self.reject(Rejection::Reported);
         } else if !has_module_specifier {
             for index in (base..self.s.ids.len()).step_by(2) {
                 let start = self.s.ids.get(index).copied();
                 let end = self.s.ids.get(index + 1).copied();
                 if let (Some(start), Some(end)) = (start, end) {
-                    self.flag(DiagnosticKind::Grammar, 1003, (start, end), &[]);
+                    self.flag_early_error(1003, (start, end), &[]);
                 }
             }
         }
@@ -511,14 +525,15 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         flags: Flags,
     ) -> StmtId {
         self.next();
-        let saved = self.leave_await_context_of_top_level();
+        let saved = self.clear_top_level_await_context();
         let clause_start = self.pos();
+        let phase_candidate = self.current_import_phase_modifier();
         let mut identifier = None;
         if self.is_identifier() || self.token() == T::TypeOf && self.is_flow() {
             identifier = Some((self.lx.atom, self.pos(), self.token()));
             self.next_after_name();
         }
-        let (mut type_only, mut is_deferred) = (false, false);
+        let (mut type_only, mut phase) = (false, ImportPhase::Evaluation);
         if let Some((_, keyword_pos, T::Type | T::TypeOf)) = identifier {
             let is_modifier = (self.token() != T::From
                 || self.is_identifier() && matches!(self.peek(), T::From | T::Equals))
@@ -532,40 +547,40 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     self.next_after_name();
                 }
             }
-        } else if let Some((name, keyword_pos, token)) = identifier
-            // For Babel and oxc `source` is a phase too. It is kept like `defer`: the text tells them apart.
-            && (token == T::Defer
-                || (self.options.dialect.babel || self.options.dialect.oxc)
-                    && self.lx.text_of(name) == b"source")
-        {
-            is_deferred = match self.token() {
+        } else if let Some((_, keyword_pos, _)) = identifier
+            && phase_candidate != ImportPhase::Evaluation
+            // `shouldParseImportPhaseModifier`
+            && match self.token() {
                 T::From => self.peek() != T::String,
                 token => !matches!(token, T::Comma | T::Equals),
-            };
-            if is_deferred {
-                // Only `import source x from "a"`.
-                if token != T::Defer && !self.is_identifier() {
-                    self.report();
-                }
-                self.unfinish_name(keyword_pos);
-                identifier = None;
-                if self.is_identifier() {
-                    identifier = Some((self.lx.atom, self.pos(), self.token()));
-                    self.next_after_name();
-                }
+            }
+        {
+            phase = phase_candidate;
+            // The other dialects only allow `import source x from "a"`. In TypeScript that's the checker's error.
+            if phase == ImportPhase::Source
+                && self.options.dialect.is_typescript_5()
+                && !self.is_identifier()
+            {
+                self.report();
+            }
+            self.unfinish_name(keyword_pos);
+            identifier = None;
+            if self.is_identifier() {
+                identifier = Some((self.lx.atom, self.pos(), self.token()));
+                self.next_after_name();
             }
         }
-        // Without a `=` oxc goes on with the clause, and misses the `from`.
+        // Without a `=`, oxc keeps parsing the import clause and then reports the missing `from`.
         if let Some((name, name_pos, _)) = identifier
-            && !is_deferred
+            && phase == ImportPhase::Evaluation
             && !matches!(self.token(), T::Comma | T::From)
-            && (self.token() == T::Equals || !self.options.dialect.oxc)
+            && (self.token() == T::Equals || !self.options.dialect.is_oxc())
         {
             let statement = self.import_equals(start, base, flags, (name, name_pos), type_only);
             self.context = saved;
             return statement;
         }
-        // The checker reports them.
+        // The checker reports modifiers here.
         let modifiers = self.take_modifiers(base);
         // `parseImportClause`
         let (mut default, mut default_pos) = (Atom::NONE, 0);
@@ -587,7 +602,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 self.next();
                 self.expect(T::As);
                 (namespace, namespace_pos) = self.identifier_of_declaration();
-                // The `ImportNamespaceSpecifier` of ESTree.
+                // ESTree's `ImportNamespaceSpecifier`.
                 self.finish_name(namespace_start, self.prev_end());
             } else {
                 has_named_imports = true;
@@ -608,7 +623,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         self.js_error((specifier.start, specifier.end), 8006, b"import...type");
                         if type_only && self.reports_like_oxc() {
                             let (errors, at) = (&mut self.f.diagnostics, specifier.start);
-                            oxc::type_modifier_twice(errors, at, oxc::Specifier::Import);
+                            oxc::duplicate_type_modifier(errors, at, oxc::Specifier::Import);
                         }
                     }
                     self.s.import_specs.push(ImportSpec {
@@ -622,7 +637,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         import: declaration,
                     });
                     if !self.eat(T::Comma)
-                        && !self.goes_on_without_comma(ListKind::ImportOrExportSpecifiers, element)
+                        && !self
+                            .continues_without_comma(ListKind::ImportOrExportSpecifiers, element)
                     {
                         break;
                     }
@@ -634,27 +650,31 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
         }
         self.context = saved;
-        // `tryParseImportClause`: without a clause there is nothing that the modifier is of.
-        if is_deferred && !has_clause {
-            match self.is_read_as_by_other_parsers() {
+        // `tryParseImportClause`: before TypeScript 7.1, a modifier without bindings made no clause.
+        if phase != ImportPhase::Evaluation && !has_clause && self.options.dialect.is_typescript_5()
+        {
+            match self.parses_like_acorn_or_babel() {
                 true => self.report(),
-                false => is_deferred = false,
+                false => phase = ImportPhase::Evaluation,
             }
         }
-        let clause_end = match has_clause {
+        let clause_end = match has_clause || phase != ImportPhase::Evaluation {
             true => self.prev_end(),
             false => clause_start,
         };
         if has_clause {
             self.expect(T::From);
         }
-        let kind = match has_clause {
-            true => SpecifierKind::Import,
-            false => SpecifierKind::SideEffect,
+        let kind = match phase {
+            ImportPhase::Source => SpecifierKind::SourceImport,
+            ImportPhase::Defer => SpecifierKind::Import,
+            ImportPhase::Evaluation if has_clause => SpecifierKind::Import,
+            ImportPhase::Evaluation => SpecifierKind::SideEffect,
         };
-        let (spec, mode) = self.module_specifier(kind, false, type_only);
+        let attributes_base = self.f.import_attributes.len();
+        let (spec, mode) = self.module_specifier(kind, ImportOrExport::Import, type_only);
+        let attributes = self.attributes_since(attributes_base);
         self.semicolon();
-        // The reference notes the names in this order.
         for index in specs..self.s.import_specs.len() {
             let ImportSpec { local, pos, .. } = self.s.import_specs[index];
             self.note_identifier(local, pos);
@@ -681,13 +701,38 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             named,
             has_named_imports,
             type_only,
-            is_deferred,
+            phase,
             mode,
             stmt: StmtId::NONE,
+            attributes,
+            loaded_as: Atom::NONE,
         });
         let statement = self.add_stmt(StmtKind::Import(declaration), start, modifiers);
         self.f[declaration].stmt = statement;
         statement
+    }
+
+    /// `currentImportPhaseModifier`
+    fn current_import_phase_modifier(&self) -> ImportPhase {
+        let dialect = self.options.dialect;
+        match self.token() {
+            // TypeScript 7.1 compares the source text, so a word with an escape is a name.
+            T::Defer | T::Source if self.lx.has_escape && !dialect.is_typescript_5() => {
+                ImportPhase::Evaluation
+            }
+            T::Defer => ImportPhase::Defer,
+            T::Source if self.has_source_phase() => ImportPhase::Source,
+            _ => ImportPhase::Evaluation,
+        }
+    }
+
+    /// True if `import source x from "m"` and `import.source("m")` are syntax in the file's dialect. In a TypeScript
+    /// file they are in every dialect, as in TypeScript 7.1.
+    pub(super) fn has_source_phase(&self) -> bool {
+        if !self.options.language.is_javascript() {
+            return true;
+        }
+        self.options.dialect.family != ParserFamily::Estree
     }
 
     /// `parseImportEqualsDeclaration`, at the `=`.
@@ -725,7 +770,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 expression = self.expression_as_required_module();
             }
             self.expect(T::CloseParen);
-            // The `TSExternalModuleReference` of ESTree.
+            // ESTree's `TSExternalModuleReference`.
             self.finish_name(reference_start, self.prev_end());
             ImportEqualsTarget::Require(spec)
         } else {
@@ -740,8 +785,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 };
                 self.s.names.push(part);
             }
-            let written = self.s.names.get(names..).unwrap_or_default();
-            let entity = self.f.entity_name(written.iter().copied());
+            let entity_parts = self.s.names.get(names..).unwrap_or_default();
+            let entity = self.f.entity_name(entity_parts.iter().copied());
             self.s.names.truncate(names);
             ImportEqualsTarget::Entity(entity)
         };
@@ -766,13 +811,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         statement
     }
 
-    /// `parseModuleSpecifier` in `parseExternalModuleReference`, at a token that is no string.
-    /// `NONE`: it is missing.
+    /// `parseModuleSpecifier` in `parseExternalModuleReference`, at a token that isn't a string.
+    /// Returns `NONE` if the expression is missing.
     #[cold]
     #[inline(never)]
     fn expression_as_required_module(&mut self) -> ExprId {
-        if self.is_read_as_by_other_parsers() {
-            self.refuse(Refusal::Reported);
+        if self.parses_like_acorn_or_babel() {
+            self.reject(Rejection::Reported);
             return ExprId::NONE;
         }
         let at = self.pos();
@@ -783,19 +828,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.string_literal_expected(expression, at) {
             return expression;
         }
-        // Nothing stands for it.
+        // A missing expression gets no node.
         if self.f.exprs.len() == expression.idx() + 1 {
             self.pop_expr();
         }
         ExprId::NONE
     }
 
-    /// `parseRightSideOfDot` in the `parseEntityName` of `parseModuleReference`, where a reserved
-    /// word is no name. `None`: at a `<`, before which `parseEntityName` ends.
+    /// `parseRightSideOfDot` in `parseModuleReference`'s `parseEntityName`, where a reserved word
+    /// isn't a name. Returns `None` at a `<`, where `parseEntityName` stops.
     #[inline]
     fn right_side_of_dot_in_module_reference(&mut self) -> Option<(Atom, u32)> {
         if !self.is_identifier() || self.newline_before() {
-            return self.right_side_of_dot_in_module_reference_in_general();
+            return self.right_side_of_dot_in_module_reference_slow();
         }
         let name = (self.lx.atom, self.pos());
         self.note_identifier(name.0, name.1);
@@ -805,14 +850,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     #[cold]
     #[inline(never)]
-    fn right_side_of_dot_in_module_reference_in_general(&mut self) -> Option<(Atom, u32)> {
+    fn right_side_of_dot_in_module_reference_slow(&mut self) -> Option<(Atom, u32)> {
         let token = self.token();
         // "The entity is part of a JSDoc-style generic."
         if token == T::LessThan {
             self.fail_unless_recovering();
             return None;
         }
-        // A name on the next line that a word follows on its line starts the next statement.
+        // A name on the next line starts the next statement if another word follows it on that line.
         let is_next_statement = self.newline_before()
             && token.is_identifier_or_keyword()
             && self.is_followed_by_word_on_same_line();
@@ -831,7 +876,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// `parseExportDeclaration`, after `export`.
     pub(crate) fn export_declaration(&mut self, start: Start, base: usize) -> StmtId {
-        // The checker reports them. In Flow: `declare`
+        // The checker reports modifiers here. In Flow: `declare`
         let modifiers = self.take_modifiers(base);
         let type_only = self.eat(T::Type);
         if self.token() == T::Asterisk {
@@ -841,13 +886,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             if self.eat(T::As) {
                 let name = self.module_export_name();
                 (alias, alias_pos) = (name.text, name.pos);
-                // The `ExportNamespaceSpecifier` of Babel. typescript-estree has no such node.
-                if self.options.is_javascript {
+                // Babel's `ExportNamespaceSpecifier`. typescript-estree has no such node.
+                if self.options.language.is_javascript() {
                     self.finish_name(star_pos, self.prev_end());
                 }
             }
             self.expect(T::From);
-            let (spec, mode) = self.module_specifier(SpecifierKind::Import, true, type_only);
+            let attributes_base = self.f.import_attributes.len();
+            let (spec, mode) =
+                self.module_specifier(SpecifierKind::Import, ImportOrExport::Export, type_only);
+            let attributes = self.attributes_since(attributes_base);
             self.semicolon();
             if alias.is_some() {
                 self.note_identifier(alias, alias_pos);
@@ -860,7 +908,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 star_pos,
                 alias_pos,
             };
-            return self.add_stmt(kind, start, modifiers);
+            let statement = self.add_stmt(kind, start, modifiers);
+            if attributes.is_some() {
+                self.f.export_star_attributes.push((statement, attributes));
+            }
+            return statement;
         }
         let declaration = ExportId(self.f.exports.len() as u32);
         let specs = self.s.export_specs.len();
@@ -881,7 +933,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 self.js_error((specifier.start, specifier.end), 8006, b"export...type");
                 if type_only && self.reports_like_oxc() {
                     let (errors, at) = (&mut self.f.diagnostics, specifier.start);
-                    oxc::type_modifier_twice(errors, at, oxc::Specifier::Export);
+                    oxc::duplicate_type_modifier(errors, at, oxc::Specifier::Export);
                 }
             }
             self.s.export_specs.push(ExportSpec {
@@ -895,7 +947,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 export: declaration,
             });
             if !self.eat(T::Comma)
-                && !self.goes_on_without_comma(ListKind::ImportOrExportSpecifiers, element)
+                && !self.continues_without_comma(ListKind::ImportOrExportSpecifiers, element)
             {
                 break;
             }
@@ -911,13 +963,15 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.s.ids.len() != unusual_locals {
             self.report_locals_of_export(unusual_locals, has_module_specifier);
         }
+        let attributes_base = self.f.import_attributes.len();
         let (spec, mode) = match has_module_specifier {
             true => {
                 self.expect(T::From);
-                self.module_specifier(SpecifierKind::Import, true, type_only)
+                self.module_specifier(SpecifierKind::Import, ImportOrExport::Export, type_only)
             }
             false => (Atom::NONE, ResolutionMode::None),
         };
+        let attributes = self.attributes_since(attributes_base);
         self.semicolon();
         let items = take_span!(self, export_specs, specs);
         let declaration = self.f.add_export(Export {
@@ -927,6 +981,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             type_only,
             mode,
             stmt: StmtId::NONE,
+            attributes,
         });
         let statement = self.add_stmt(StmtKind::ExportNamed(declaration), start, modifiers);
         self.f[declaration].stmt = statement;
@@ -938,16 +993,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let modifiers = self.take_modifiers(base);
         let is_export_equals = self.token() == T::Equals;
         self.next();
-        // `parseExportAssignment` has `setAwaitContext(true)`.
+        // `parseExportAssignment` calls `setAwaitContext(true)`.
         let saved = match self.is_ecmascript {
             true => self.enter_context(0, ctx::DISALLOW_IN),
-            // For oxc only that of the file is in the await context.
-            false if self.options.dialect.oxc && !self.has_context(ctx::TOP_LEVEL) => {
+            // For oxc, only a top-level `export default` or `export =` is in the await context.
+            false if self.options.dialect.is_oxc() && !self.has_context(ctx::TOP_LEVEL) => {
                 self.enter_context(0, ctx::DISALLOW_IN)
             }
             false => self.enter_context(ctx::AWAIT, ctx::DISALLOW_IN),
         };
-        let expression = self.assignment_expression();
+        // TypeScript sets the await context even on the first parse, so it applies to names too.
+        let in_names = self.names_are_in_await_context;
+        self.names_are_in_await_context |= !self.options.dialect.is_oxc();
+        let expression = self.outside_await_names(|p| p.assignment_expression());
+        self.names_are_in_await_context = in_names;
         self.context = saved;
         self.semicolon();
         let kind = match is_export_equals {
@@ -965,8 +1024,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let modifiers = self.take_modifiers(base);
         self.next();
         self.expect(T::Namespace);
-        let saved = self.leave_await_context_of_top_level();
-        let (name, _) = self.identifier();
+        if self.token() == T::Await {
+            self.leave_await_to_recovery();
+        }
+        let saved = self.clear_top_level_await_context();
+        let (name, _) = self.outside_await_names(|p| p.identifier());
         self.context = saved;
         self.semicolon();
         self.add_stmt(StmtKind::ExportAsNamespace(name), start, modifiers)

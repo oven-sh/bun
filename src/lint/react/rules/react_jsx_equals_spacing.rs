@@ -2,16 +2,21 @@ use crate::util_eslint::is_space_between_tokens;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
-/// Enforce or disallow spaces around equal signs in JSX attributes
-pub struct JsxEqualsSpacing {
-    /// `"always"`, not `"never"`
-    always: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
 }
 
-const NO_SPACE_BEFORE: Message = Message::new("noSpaceBefore", "There should be no space before '='");
-const NO_SPACE_AFTER: Message = Message::new("noSpaceAfter", "There should be no space after '='");
-const NEED_SPACE_BEFORE: Message = Message::new("needSpaceBefore", "A space is required before '='");
-const NEED_SPACE_AFTER: Message = Message::new("needSpaceAfter", "A space is required after '='");
+/// Enforce or disallow spaces around equal signs in JSX attributes
+pub struct JsxEqualsSpacing {
+    mode: Mode,
+}
+
+const NO_SPACE_BEFORE: &Message = &Message::new("noSpaceBefore", "There should be no space before '='");
+const NO_SPACE_AFTER: &Message = &Message::new("noSpaceAfter", "There should be no space after '='");
+const NEED_SPACE_BEFORE: &Message = &Message::new("needSpaceBefore", "A space is required before '='");
+const NEED_SPACE_AFTER: &Message = &Message::new("needSpaceAfter", "A space is required after '='");
 
 impl Rule for JsxEqualsSpacing {
     const META: Meta = Meta::plugin(Plugin::React, "jsx-equals-spacing", Kind::None).fixable(Fixable::Code);
@@ -19,7 +24,7 @@ impl Rule for JsxEqualsSpacing {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        JsxEqualsSpacing { always: options.str(0) == Some("always") }
+        JsxEqualsSpacing { mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never } }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -38,7 +43,7 @@ impl Rule for JsxEqualsSpacing {
             let value = skip_trivia(file.text(), equal_token.end);
             let spaced_before = is_spaced(file, name, at);
             let spaced_after = is_spaced(file, equal_token, value);
-            if self.always {
+            if self.mode == Mode::Always {
                 if !spaced_before {
                     cx.report_at(at, NEED_SPACE_BEFORE).fix(|fixer| fixer.insert_before(equal_token, " "));
                 }
@@ -57,7 +62,7 @@ impl Rule for JsxEqualsSpacing {
     }
 }
 
-/// `isSpaceBetweenTokens` of `first` and the token that starts at `second`, the next one.
+/// `isSpaceBetweenTokens` for `first` and the next token, which starts at `second`.
 fn is_spaced<'a>(file: &'a File<'a>, first: Span, second: u32) -> bool {
     match file.slice(Span::after(first, second)).first() {
         None => false,

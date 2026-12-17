@@ -1,47 +1,60 @@
-//! Unused declarations: 6133 6138 6192 6196 6198 6199 6205, under `noUnusedLocals` and
-//! `noUnusedParameters`.
+//! Unused declarations: 6133 6138 6192 6196 6198 6199 6205, under `noUnusedLocals` and `noUnusedParameters`.
 //!
-//! Follows `checkUnusedIdentifiers` and its callees in TypeScript 7.0.2's checker.go. They record
-//! references during checking. Here one pass over the file collects them.
+//! Mirrors `checkUnusedIdentifiers` and its callees in TypeScript 7.1's checker.go. A type reference and a property
+//! access mark the symbol they resolve to where they're resolved (`Program::reference_kinds`). The binder has resolved
+//! the identifiers, and a loop at the end of the file marks their symbols.
 
 use super::errors_enums_names::Location;
 use super::jsdoc::closing_bracket_after;
 use super::*;
 use crate::bind::{
-    Bound, ClassOwner, Decl, Flow, FlowId, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
-    ScopeKind, SymbolId,
+    Bound, ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind, SymbolId,
 };
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort};
 
-/// The meanings a name was resolved with.
-const VALUE: u8 = 1;
-const TYPE: u8 = 2;
-const NAMESPACE: u8 = 4;
-const ALL: u8 = 7;
-const ALIAS: u8 = 8;
+/// `referenceKinds != 0`
+const REFERENCED: u8 = 1;
+/// `referenceKinds&SymbolFlagsVariable != 0`
+const AS_VARIABLE: u8 = 2;
+/// `referenceKinds&SymbolFlagsTypeParameter != 0`
+const AS_TYPE_PARAMETER: u8 = 4;
 
-/// Whether `getTypeAtFlowNode`, for a property or element access at `flow`, reaches a node where it
-/// calls `isMatchingReference` or `getFlowReferenceKey`. For such a reference it does not go past
-/// the start of the function.
-fn compares_references(bound: &Bound, mut flow: FlowId, depth: u32) -> bool {
-    loop {
-        flow = match bound.flow[flow.idx()] {
-            Flow::Unreachable | Flow::Start { .. } => return false,
-            Flow::Assign { .. } | Flow::Cond { .. } | Flow::Switch { .. } | Flow::Loop { .. } => {
-                return true;
-            }
-            Flow::Label { start, len } => {
-                let edges = &bound.flow_edges[start as usize..(start + len) as usize];
-                return depth < 64
-                    && (edges.iter()).any(|&edge| compares_references(bound, edge, depth + 1));
-            }
-            Flow::StartInvoked { outer: before, .. }
-            | Flow::Call { before, .. }
-            | Flow::Reduce { before, .. }
-            | Flow::ArrayMutation { before, .. } => before,
-        };
-    }
+/// `referenceKinds` after a reference with `meaning`, as far as `checkUnusedIdentifiers` tells meanings apart.
+#[inline]
+fn reference_kinds(meaning: SymFlags) -> u8 {
+    let as_variable = u8::from(meaning.intersects(SymFlags::VARIABLE)) * AS_VARIABLE;
+    let as_type_parameter =
+        u8::from(meaning.contains(SymFlags::TYPE_PARAMETER)) * AS_TYPE_PARAMETER;
+    REFERENCED | as_variable | as_type_parameter
+}
+
+/// `lastSelfReferenceLocation`: true if `pos` is inside a function, class, interface, alias, enum or namespace
+/// declaration of `symbol`. A name there that resolves to `symbol` isn't a reference. Tests the declarations' spans
+/// instead of walking the ancestors.
+fn is_inside_declaration_of(hir: &hir::File, bound: &Bound, pos: u32, symbol: SymbolId) -> bool {
+    let declares_a_location = SymFlags::FUNCTION
+        | SymFlags::CLASS
+        | SymFlags::INTERFACE
+        | SymFlags::TYPE_ALIAS
+        | SymFlags::ENUM
+        | SymFlags::MODULE;
+    bound.symbol(symbol).flags.intersects(declares_a_location)
+        && bound.symbol(symbol).decls.iter().any(|&d| {
+            matches!(
+                d,
+                Decl::Fn(_)
+                    | Decl::Class(_)
+                    | Decl::Interface(_)
+                    | Decl::Alias(_)
+                    | Decl::Enum(_)
+                    | Decl::Module(_)
+            ) && matches!(hir.data(hir.node(d)), NodeData::Stmt(s)
+                    if (hir[s].loc.pos..hir[s].loc.end).contains(&pos))
+                // The local symbol of an exported declaration isn't the declaration's symbol.
+                && bound.symbol_of_declaration(d) == symbol
+        })
 }
 
 struct Unused<'a, 's> {
@@ -50,47 +63,150 @@ struct Unused<'a, 's> {
     hir: &'a hir::File<'s>,
     bound: &'a Bound<'s>,
     atoms: crate::atom::Atoms<'a, 's>,
-    /// `symbolReferenceLinks`, indexed by symbol: the meanings it was referenced with.
+    /// `symbolReferenceLinks`, indexed by symbol: see `reference_kinds`.
     referenced: Vec<u8>,
-    /// Indexed by scope: the symbol of the function, class, interface, enum, alias or namespace
-    /// declaration that owns the scope.
-    owner_of_scope: Vec<SymbolId>,
-    /// The file has a `return` whose expression is never checked: see `is_in_unchecked_return`.
-    has_unchecked_returns: bool,
     /// `Checker::never_checked` after `check_source_file`.
     never_checked: Vec<(u32, u32)>,
-    /// The starts of the parser's and the scanner's errors. Sorted. Empty for a file that parses.
+    /// The sorted starts of the parser's and the scanner's errors. Empty for a file that parses.
     syntax_errors: Vec<u32>,
     locals: bool,
     parameters: bool,
 }
 
-/// What a name resolves to where it is used.
+/// The symbol a name resolves to at a use site.
 #[derive(Copy, Clone)]
 struct Use {
     /// A symbol of the file.
     symbol: SymbolId,
-    /// The name is inside a declaration of the symbol (`lastSelfReferenceLocation`), which does not
-    /// count as a reference.
+    /// The name is inside a declaration of the symbol (`lastSelfReferenceLocation`), which doesn't count as a
+    /// reference.
     is_self_reference: bool,
 }
 
-/// What `Checker::private_property_read` finds.
+/// The result of `Checker::private_property_read`.
 enum PropertyRead {
-    /// The type of the receiver did not resolve.
+    /// The receiver's type didn't resolve.
     Unresolved,
-    /// No member of a class is marked.
+    /// The name is that of no private member.
     NotPrivate,
+    /// A private member, and this access only writes it: it isn't marked.
+    OnlyWritten,
     Private(Sym),
 }
 
 impl Checker<'_, '_> {
+    /// The end of `Resolve` with `isUse`: it has found `found` for the name at `pos` of `file`, looked up with
+    /// `meaning`. Only the file's own declarations are marked, because no other file reports them.
+    pub(super) fn symbol_referenced(&self, file: FileId, pos: u32, found: Sym, meaning: SymFlags) {
+        let kinds = reference_kinds(meaning);
+        let parts = self.files().parts(found);
+        let Some(&part) = parts.iter().find(|part| part.file == file) else {
+            return;
+        };
+        if self.reference_kinds_of(part) & kinds == kinds
+            || self.bound(file).is_resolved_on_demand(pos) && self.is_resolved_too_late(file, pos)
+        {
+            return;
+        }
+        if !is_inside_declaration_of(self.hir(file), self.bound(file), pos, part.id) {
+            self.add_reference_kinds(part, kinds);
+        }
+    }
+
+    /// `symbolReferenceLinks.Get(symbol).referenceKinds`
+    fn reference_kinds_of(&self, symbol: Sym) -> u8 {
+        (self.p.reference_kinds.flags(symbol)).unwrap_or_else(|| {
+            let late = self.late_reference_kinds.borrow();
+            let kinds = late.get(&symbol.file);
+            kinds
+                .and_then(|kinds| kinds.get(symbol.id.idx()).copied())
+                .unwrap_or(0)
+        })
+    }
+
+    /// `symbolReferenceLinks.Get(symbol).referenceKinds |= kinds`
+    fn add_reference_kinds(&self, symbol: Sym, kinds: u8) {
+        if self.p.reference_kinds.add(symbol, kinds) {
+            return;
+        }
+        let symbols = self.bound(symbol.file).symbols.len();
+        let mut late = self.late_reference_kinds.borrow_mut();
+        let of_file = late.entry(symbol.file).or_default();
+        if of_file.len() < symbols {
+            of_file.resize(symbols, 0);
+        }
+        if let Some(of_symbol) = of_file.get_mut(symbol.id.idx()) {
+            *of_symbol |= kinds;
+        }
+    }
+
+    /// `reference_kinds_of` each symbol of `file`, in order.
+    fn reference_kinds_in(&self, file: FileId) -> Vec<u8> {
+        let mut kinds = self.p.reference_kinds.flags_in(file);
+        let symbols = self.bound(file).symbols.len();
+        if kinds.len() < symbols {
+            kinds.resize(symbols, 0);
+            let late = self.late_reference_kinds.borrow();
+            for (of_symbol, &late) in kinds.iter_mut().zip(late.get(&file).into_iter().flatten()) {
+                *of_symbol |= late;
+            }
+        }
+        kinds
+    }
+
+    /// `Bound::is_resolved_on_demand` for `pos` in `file`. Returns true if tsc resolves what's there after
+    /// `checkUnusedIdentifiers` of `file`, if at all: for the check of a later file, for a declaration file, or not by
+    /// the end of `checkSourceFile`, while a later pass over every node of a kind does.
+    pub(super) fn is_resolved_too_late(&self, file: FileId, pos: u32) -> bool {
+        self.is_type_checked
+            || match self.task.file {
+                Some(visited) if visited == file => self.is_never_checked(pos),
+                Some(visited) => !self.is_checked_no_later_than(visited, file),
+                None => false,
+            }
+    }
+
+    /// `resolveEntityName` when a query resolves `alias`, an `export { a }`, `export = a` or `export default a`. A
+    /// misplaced one isn't checked, so nothing else references `a`.
+    pub(super) fn note_name_in_export(&mut self, alias: Sym) {
+        let Some((file, decl)) = self.files().declaration_of_alias_symbol(alias) else {
+            return;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let (scope, name) = match decl {
+            Decl::ExportSpec(item) if !hir[hir[item].export].has_module_specifier => {
+                (bound.export_scope[hir[item].export.idx()], hir[item].local)
+            }
+            // `getTargetOfExportAssignment` resolves nothing in a namespace.
+            Decl::ExportExpr(s) if bound.parent_of_stmt(s).is_namespace(hir) => return,
+            Decl::ExportExpr(s) => {
+                let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind else {
+                    return;
+                };
+                match (hir[e].kind, bound.expr_scope.get(&e)) {
+                    (ExprKind::Ident(name), Some(&scope)) if !is_parenthesized(hir, e) => {
+                        (scope, name)
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let names = self.tracked_names.entry(file).or_default();
+        names.push((scope, name, SymFlags::all()));
+    }
+
     pub(super) fn check_unused(&mut self, file: FileId) {
-        let options = &self.p.files.options;
+        let options = self.module_options(file);
         let (locals, parameters) = (options.no_unused_locals, options.no_unused_parameters);
         let renamed = std::mem::take(&mut self.renamed_binding_elements_in_types);
         let (hir, bound) = (self.hir(file), self.bound(file));
         if !(locals || parameters || !renamed.is_empty()) || hir.kind == FileKind::Declaration {
+            return;
+        }
+        // What only a function that is left out refers to would count as unused.
+        let is_replaced = |function: &Func| function.flags.contains(Flags::REPLACED_BODY);
+        if self.has_left_out_functions() || hir.fns.iter().any(is_replaced) {
             return;
         }
         let parse_errors = hir
@@ -105,64 +221,63 @@ impl Checker<'_, '_> {
             hir,
             bound,
             atoms: self.atoms(),
-            referenced: vec![0; bound.symbols.len()],
-            owner_of_scope: vec![SymbolId::NONE; bound.scopes.len()],
-            has_unchecked_returns: false,
+            referenced: self.reference_kinds_in(file),
             never_checked: self.never_checked.borrow().clone(),
             syntax_errors,
             locals,
             parameters,
         };
-        for (i, s) in bound.scopes.iter().enumerate() {
-            u.owner_of_scope[i] = match s.kind {
-                ScopeKind::Fn(f) if hir[f].kind == FnKind::Decl => bound.fn_symbol[f.idx()],
-                ScopeKind::Class(c)
-                    if matches!(bound.class_owner[c.idx()], ClassOwner::Stmt(_)) =>
-                {
-                    bound.class_symbol[c.idx()]
-                }
-                ScopeKind::Interface(id) => bound.interface_symbol[id.idx()],
-                ScopeKind::Enum(e) => bound.enum_symbol[e.idx()],
-                ScopeKind::Module(m) => bound.module_symbol[m.idx()],
-                _ => SymbolId::NONE,
-            };
+        self.note_identifiers(file, &mut u);
+        u.note_exports();
+        let reported = self.reported.len();
+        self.report_unused_declarations(&u, &renamed);
+        if self.reported.len() == reported {
+            return;
         }
-        for (a, &scope) in bound.alias_scope.iter().enumerate() {
-            if scope.is_some() {
-                u.owner_of_scope[scope.idx()] = bound.alias_symbol[a];
-            }
+        // Something has no reference yet. The lookups that are rarely a symbol's only reference are collected now.
+        self.reported.truncate(reported);
+        self.unused_private_members.clear();
+        self.unused_imports.clear();
+        self.note_rare_references(file, &mut u);
+        self.report_unused_declarations(&u, &renamed);
+    }
+
+    fn report_unused_declarations(&mut self, u: &Unused, renamed: &[PatPropId]) {
+        self.check_unused_renamed_binding_elements(u, renamed);
+        if u.locals || u.parameters {
+            self.check_unused_identifiers(u);
         }
-        u.has_unchecked_returns = hir.stmts.iter().any(
-            |s| matches!(s.kind, StmtKind::Return(e) if e.is_some() && u.is_in_unchecked_return(e)),
-        );
+    }
+
+    /// The calls of `Resolve` with `isUse` that aren't part of resolving an identifier, a type reference or a property.
+    fn note_rare_references(&mut self, file: FileId, u: &mut Unused) {
+        let (hir, bound) = (u.hir, u.bound);
         let index = self.exprs_by_kind(file);
-        self.note_identifiers(file, &index, &mut u);
-        u.note_references();
-        self.note_module_references(file, &mut u);
-        self.note_unresolved_type_references(file, &mut u);
-        self.note_untyped_signature_parameters(file, &mut u);
-        for &(of, scope, name, meaning) in &self.tracked_names {
-            if of == file {
-                let bit = if meaning == SymFlags::TYPE {
-                    TYPE
-                } else if meaning == SymFlags::NAMESPACE {
-                    NAMESPACE
-                } else {
-                    VALUE
-                };
-                u.note_name(scope, name, meaning, bit);
+        // `containsArgumentsReference` also passes `getResolvedSymbol` a declaration's name, and such a name is never a
+        // write (`IsWriteOnlyAccess`).
+        for &(_, scope, local) in bound.names_resolved_for_arguments.iter() {
+            if local.is_some() {
+                let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+                u.note_name(scope, known::arguments, meaning);
             }
         }
-        let links = &self.p.symbol_reference_links;
-        for (i, kinds) in u.referenced.iter_mut().enumerate() {
-            let id = SymbolId(i as u32);
-            if links.get(&self.task, &Sym { file, id }).is_some() {
-                *kinds |= ALIAS;
-            }
+        u.note_default_exports();
+        // `getExportsOfModule` resolves an `export =`, which can be in a block.
+        let equals = self
+            .files()
+            .export(self.files().file_symbol(file), known::export_equals);
+        if let Some(equals) = equals {
+            self.note_name_in_export(equals);
         }
-        // `Resolve` records the reference before `OnPropertyWithInvalidInitializer` makes it return
-        // nil, and the binder has no symbol for the name.
-        if !self.p.files.options.emit_standard_class_fields {
+        self.note_module_references(file, u);
+        self.note_unresolved_type_references(file, u);
+        self.note_untyped_signature_parameters(file, u);
+        for &(scope, name, meaning) in self.tracked_names.get(&file).into_iter().flatten() {
+            u.note_name(scope, name, meaning);
+        }
+        // `Resolve` records the reference before `OnPropertyWithInvalidInitializer` makes it return nil, and the binder
+        // has no symbol for the name.
+        if !self.module_options(file).emit_standard_class_fields {
             for &(e, scope) in &bound.free_idents {
                 if let ExprKind::Ident(name) = hir[e].kind
                     && let Err((2301 | 2844, _)) =
@@ -172,34 +287,14 @@ impl Checker<'_, '_> {
                     && !u.is_unchecked(e)
                     && !u.is_write_only(e)
                 {
-                    u.note_name(scope, name, SymFlags::VALUE, VALUE);
+                    u.note_name(scope, name, SymFlags::VALUE);
                 }
             }
         }
-        self.note_entity_name_expressions(file, &index, &mut u);
-        self.note_jsdoc_links(file, &mut u);
+        self.note_entity_name_expressions(file, &index, u);
+        self.note_jsdoc_links(file, u);
         if !hir.jsx.is_empty() {
-            self.note_jsx_factories(file, &index, &mut u);
-        }
-        if self.emits_first() {
-            self.note_names_resolved_by_emit(file, &index, &mut u);
-        }
-        // `bindTypeParameter`: a type parameter of a class and a member of its name are one symbol.
-        let is_member = |symbol: &SymbolId| {
-            let symbol = bound.symbols.get(symbol.idx());
-            symbol.is_some_and(|it| it.flags.intersects(SymFlags::CLASS_MEMBER))
-        };
-        if locals || bound.type_param_symbol.iter().any(is_member) {
-            self.note_private_reads(file, &mut u);
-            let is_declared_here = |symbol: &&Sym| symbol.file == file;
-            let marked = self.referenced_properties.iter().filter(is_declared_here);
-            for symbol in marked.copied().collect::<Vec<Sym>>() {
-                self.note_property_symbol(&mut u, symbol);
-            }
-        }
-        self.check_unused_renamed_binding_elements(&u, &renamed);
-        if locals || parameters {
-            self.check_unused_identifiers(&u);
+            self.note_jsx_factories(file, &index, u);
         }
     }
 
@@ -219,7 +314,7 @@ impl Checker<'_, '_> {
             let start = hir[hir[p].value].pos;
             let (node, name) = match hir[hir[p].value].kind {
                 PatKind::Ident(name) if name != known::empty => (
-                    self.place_of_token(file, start),
+                    self.span_of_token(file, start),
                     self.declaration_name_at(file, start),
                 ),
                 _ => ((file, start, start), b"(Missing)".to_vec()),
@@ -237,69 +332,98 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `getResolvedSymbol` of every identifier that is checked: `Resolve` with `isUse`.
-    fn note_identifiers(&mut self, file: FileId, index: &ExprsByKind, u: &mut Unused) {
+    /// `getResolvedSymbol` of every identifier that's checked: `Resolve` with `isUse`.
+    fn note_identifiers(&mut self, file: FileId, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
+        let index = self.exprs_by_kind(file);
         for &e in index.of(ExprTag::Ident) {
             let i = e.idx();
-            let symbol = bound.expr_symbol[i];
+            let symbol = bound.symbol_of_expr(ExprId(i as u32));
             if symbol.is_none()
-                || u.referenced[symbol.idx()] & VALUE != 0
+                || u.referenced[symbol.idx()] & AS_VARIABLE != 0
                 || bound.is_unchecked(i)
                 || u.is_unchecked(e)
-                || u.is_write_only(e)
-                || u.is_inside_declaration_of(e, symbol)
+                || bound.symbol(symbol).flags.contains(SymFlags::ASSIGNED) && u.is_write_only(e)
+                || is_inside_declaration_of(hir, bound, hir[e].pos, symbol)
             {
                 continue;
             }
-            // `checkVariableLikeDeclaration` only validates the alias that `const x = require("m")` declares. It does not check the
-            // initializer, so it does not resolve the callee.
-            if let Parent::Expr(call) = bound.expr_parent[i]
+            // `checkVariableLikeDeclaration` only validates the alias that `const x = require("m")` declares. It
+            // doesn't check the initializer, so it doesn't resolve the callee.
+            if hir.is_js()
+                && let Parent::Expr(call) = bound.parent_of_expr(ExprId(i as u32))
                 && call.is_some()
-                && let Parent::VarInit(d) = bound.expr_parent[call.idx()]
+                && let Parent::VarInit(d) = bound.parent_of_expr(call)
                 && matches!(hir[hir[d].pat].kind, PatKind::Ident(_))
                 && bound.required_by(hir, hir[d].pat).is_some()
             {
                 continue;
             }
-            if bound.symbols[symbol.idx()]
-                .flags
-                .intersects(SymFlags::VALUE)
-            {
-                u.referenced[symbol.idx()] |= VALUE;
+            if self.value_of_other_declaration(file, e).is_some() {
                 continue;
             }
-            // `getSymbol` finds an alias only if its target has the meaning. Otherwise the search
-            // goes on in the outer scopes.
+            if bound.symbol(symbol).flags.intersects(SymFlags::VALUE) {
+                u.referenced[symbol.idx()] |= reference_kinds(SymFlags::VALUE);
+                continue;
+            }
             let ExprKind::Ident(name) = hir[e].kind else {
                 continue;
             };
             let Ok(at) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0) else {
                 continue;
             };
+            // `getSymbol` finds an alias only if its target has the meaning. Otherwise the search continues in the
+            // outer scopes.
+            if (self.get_symbol(Some(self.files().sym(file, symbol)), SymFlags::VALUE)).is_some() {
+                u.referenced[symbol.idx()] |= reference_kinds(SymFlags::VALUE);
+                continue;
+            }
             let found = u.resolve_use_with(
                 bound.alias_idents[at].1,
                 name,
                 SymFlags::VALUE | SymFlags::EXPORT_VALUE,
-                &mut |held, meaning| self.get_symbol(held, meaning),
+                &mut |entry, meaning| self.get_symbol(entry, meaning),
             );
             if let Some(found) = found {
-                u.note_use(found, VALUE);
+                u.note_use(found, SymFlags::VALUE);
             }
         }
-        // `containsArgumentsReference` passes the name of a declaration to it too, and no such
-        // name is a write (`IsWriteOnlyAccess`).
-        for &(_, scope, local) in bound.names_resolved_for_arguments.iter() {
-            if local.is_some() {
-                let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-                u.note_name(scope, known::arguments, meaning, VALUE);
+        // `checkAndReportErrorForExtendingInterface` resolves the base of a class whose first name isn't a value with
+        // `resolveEntityName`.
+        for class in &hir.classes {
+            let mut first = class.extends;
+            let mut meaning = SymFlags::INTERFACE;
+            while first.is_some()
+                && let ExprKind::Dot { obj, .. } = hir[first].kind
+            {
+                first = obj;
+                meaning = SymFlags::NAMESPACE;
+            }
+            if first.is_some()
+                && let ExprKind::Ident(name) = hir[first].kind
+                && !bound.is_unchecked(first.idx())
+                && !u.is_unchecked(first)
+                && (bound.symbol_of_expr(first).some())
+                    .is_none_or(|symbol| u.referenced[symbol.idx()] & AS_VARIABLE == 0)
+                && self
+                    .get_entity_name_for_extending_interface(file, first)
+                    .is_some()
+            {
+                let scope = self.enclosing_scope_of_expr(file, first);
+                let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+                if self
+                    .files()
+                    .resolve_name(file, scope, name, value)
+                    .is_none()
+                {
+                    u.note_name(scope, name, meaning);
+                }
             }
         }
     }
 
-    /// `resolveQualifiedName` where it reports that `names` do not resolve. Unless it suggests
-    /// another spelling (2724), it asks `tryGetQualifiedNameAsValue`, which resolves the first name
-    /// as a value with `isUse`.
+    /// `resolveQualifiedName` where it reports that `names` don't resolve. Unless it suggests another spelling (2724),
+    /// it calls `tryGetQualifiedNameAsValue`, which resolves the first name as a value with `isUse`.
     fn note_qualified_name_as_value(
         &mut self,
         file: FileId,
@@ -319,11 +443,11 @@ impl Checker<'_, '_> {
         let reported = self.reported.len();
         self.check_qualified_name(file, scope, names, meaning);
         if self.reported.drain(reported..).any(|d| d.code != 2724) {
-            u.note_name(scope, hir[names.at(0)].text, SymFlags::VALUE, VALUE);
+            u.note_name(scope, hir[names.at(0)].text, SymFlags::VALUE);
         }
     }
 
-    /// `note_qualified_name_as_value` for the type references `a.b` whose type is the error type.
+    /// Runs `note_qualified_name_as_value` for the type references `a.b` whose type is the error type.
     fn note_unresolved_type_references(&mut self, file: FileId, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         for (i, node) in hir.types.iter().enumerate() {
@@ -344,17 +468,17 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The lookups of the `a` of every `import x = a.b`.
+    /// Records the lookups of `a` in every `import x = a.b`.
     fn note_module_references(&mut self, file: FileId, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         // `canCollectSymbolAliasAccessibilityData`
-        let marks_aliases = !self.p.files.options.verbatim_module_syntax;
+        let marks_aliases = !self.module_options(file).verbatim_module_syntax;
         let mut aliases = None;
         for (i, import) in hir.import_equals.iter().enumerate() {
             let ImportEqualsTarget::Entity(names) = import.target else {
                 continue;
             };
-            if matches!(bound.stmt_parent[import.stmt.idx()], Parent::None) {
+            if matches!(bound.parent_of_stmt(import.stmt), Parent::None) {
                 continue;
             }
             let scope = bound.import_equals_scope[i];
@@ -363,9 +487,9 @@ impl Checker<'_, '_> {
             }
             let any = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
             self.note_qualified_name_as_value(file, u, scope, names, any);
-            // `markAliasSymbolAsReferenced`: `getResolvedSymbol(a)` if the target is a value, which
-            // `unknownSymbol` is. Any other is exported by a namespace that is a value itself, and
-            // `note_module_reference` has looked that up as a value.
+            // `markAliasSymbolAsReferenced`: `getResolvedSymbol(a)` if the target is a value, which `unknownSymbol` is.
+            // Any other target is exported by a namespace that's itself a value, and `note_module_reference` has
+            // already looked that up as a value.
             if !marks_aliases || hir[names.at(0)].text == known::empty {
                 continue;
             }
@@ -373,18 +497,18 @@ impl Checker<'_, '_> {
             let x = ImportEqualsId(i as u32);
             if self.modules_is_marked_as_referenced(file, aliases, x, &mut Vec::new()) {
                 let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
-                u.note_name(scope, hir[names.at(0)].text, meaning, VALUE);
+                u.note_name(scope, hir[names.at(0)].text, meaning);
             }
         }
     }
 
-    /// `reportImplicitAny`, `case KindParameter`: `resolveName` of the name as a type, with `isUse`,
-    /// also where the message is only a suggestion. `checkParameter` requests the type of every
-    /// parameter, and `getTypeForVariableLikeDeclaration` has none for one of a signature that has
-    /// neither an annotation nor an initializer.
+    /// `reportImplicitAny`, `case KindParameter`: `resolveName` of the name as a type, with `isUse`, even where the
+    /// message is only a suggestion. `checkParameter` requests every parameter's type, and
+    /// `getTypeForVariableLikeDeclaration` has none for a signature's parameter that has neither an annotation nor an
+    /// initializer.
     fn note_untyped_signature_parameters(&self, file: FileId, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if hir.is_js && !self.is_check_js(file) {
+        if hir.is_js() && !self.is_check_js(file) {
             return;
         }
         for (i, param) in hir.params.iter().enumerate() {
@@ -410,63 +534,12 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            u.note_name(signature.scope, name, SymFlags::TYPE, TYPE);
+            u.note_name(signature.scope, name, SymFlags::TYPE);
         }
     }
 
-    /// `RuntimeSyntaxTransformer` writes `x || (x = {})` for an enum or a namespace `x`. In a file
-    /// that is emitted as CommonJS, `visitAssignmentExpression` asks for the exports of the target
-    /// (`getExports`, `GetReferencedImportDeclaration`). Its original is the name of the
-    /// declaration, which has no resolved symbol, so `getReferencedValueOrAliasSymbol` resolves it
-    /// with `isUse`. From that name `Resolve` passes over the declaration, which is then no
-    /// `lastSelfReferenceLocation`.
-    fn note_names_resolved_by_emit(&self, file: FileId, index: &ExprsByKind, u: &mut Unused) {
-        use crate::resolve::{JsxEmit, ModuleKind};
-        let (hir, bound, options) = (self.hir(file), self.bound(file), &self.p.files.options);
-        // `getScriptTransformers`: otherwise `referenceResolver` is the binder's own.
-        let transforms_jsx = hir.kind == FileKind::Tsx
-            && matches!(
-                options.jsx,
-                JsxEmit::React | JsxEmit::ReactJsx | JsxEmit::ReactJsxDev
-            );
-        let asks_the_checker =
-            !options.verbatim_module_syntax || transforms_jsx || options.emit_decorator_metadata;
-        // `getModuleTransformer`, `ImpliedModuleTransformer`, `CommonJSModuleTransformer.visitSourceFile`
-        let is_commonjs = options.module != ModuleKind::Preserve
-            && self.emit_module_format_of_file(file) < ModuleKind::Es2015
-            && (self.is_effective_external_module(file)
-                || !index.of(ExprTag::ImportCall).is_empty());
-        if !self.emits_js_file(file) || !asks_the_checker || !is_commonjs {
-            return;
-        }
-        // `ShouldPreserveConstEnums`
-        let preserves_const_enums = options.preserve_const_enums || options.isolated_modules;
-        // `shouldEmitEnumDeclaration`, `shouldEmitModuleDeclaration`
-        let enums = hir.enums.iter().enumerate().filter_map(|(i, it)| {
-            let is_emitted = !it.flags.contains(Flags::CONST) || preserves_const_enums;
-            is_emitted.then_some((it.stmt, it.name, it.flags, bound.enum_scope[i]))
-        });
-        let namespaces = (hir.modules.iter().enumerate()).filter_map(|(i, it)| match it.name {
-            ModuleName::Ident(name)
-                if bound.is_instantiated_module(ModuleId(i as u32), preserves_const_enums) =>
-            {
-                Some((it.stmt, name, it.flags, bound.module_scope[i]))
-            }
-            _ => None,
-        });
-        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::ALIAS;
-        for (stmt, name, flags, created) in enums.chain(namespaces) {
-            // `isExportOfNamespace`: `N.x || (N.x = {})`
-            let is_export_of_namespace = flags.contains(Flags::EXPORT)
-                && matches!(bound.stmt_parent[stmt.idx()], Parent::Module(_));
-            if !is_export_of_namespace && created.is_some() && !hir.is_ambient(hir.node(stmt)) {
-                u.note_name(bound.scopes[created.idx()].parent, name, meaning, VALUE);
-            }
-        }
-    }
-
-    /// The expressions that tsgo resolves with `resolveEntityName` besides checking them. In `a.b`
-    /// that resolves `a` as a namespace: see `note_namespace`.
+    /// The expressions that tsgo resolves with `resolveEntityName` in addition to checking them. In `a.b` that resolves
+    /// `a` as a namespace: see `note_namespace`.
     fn note_entity_name_expressions(&mut self, file: FileId, index: &ExprsByKind, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let is_checked = |u: &Unused, e: ExprId| !bound.is_unchecked(e.idx()) && !u.is_unchecked(e);
@@ -476,7 +549,8 @@ impl Checker<'_, '_> {
             .iter()
             .chain(index.of(ExprTag::Index))
         {
-            let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = hir[e].kind else {
+            let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = hir.checked_kind(e)
+            else {
                 continue;
             };
             if !is_property_access_entity_name_expression(hir, obj) || !is_checked(u, e) {
@@ -486,7 +560,7 @@ impl Checker<'_, '_> {
             let is_in_such_a_function =
                 || (self.get_containing_function(file, e)).is_some_and(has_inferred_return_type);
             // `isConstContext(e)`
-            let is_tested = match bound.expr_parent[e.idx()] {
+            let is_tested = match bound.parent_of_expr(e) {
                 // `checkExpressionForMutableLocation`, `checkAssertion`,
                 // `checkAndAggregateYieldOperandTypes`
                 Parent::Expr(parent) => match hir[parent].kind {
@@ -507,27 +581,32 @@ impl Checker<'_, '_> {
                 self.note_qualified_name(file, u, obj);
             }
         }
-        // `getAccessedPropertyName(e)` resolves the key of `x[a.b]`. `getFlowTypeOfReference` asks
-        // for it where it compares `e` with another reference.
+        // `getAccessedPropertyName(e)` resolves the key of `x[a.b]`. `getFlowTypeOfReference` calls it where it
+        // compares `e` with another access. Few keys begin with a name that has something to reference, so that
+        // walk comes last.
         for &e in index.of(ExprTag::Index) {
-            let ExprKind::Index { index: key, .. } = hir[e].kind else {
+            let ExprKind::Index { index: key, .. } = hir.checked_kind(e) else {
                 continue;
             };
             if !is_parenthesized(hir, key)
                 && is_property_access_entity_name_expression(hir, key)
                 && is_checked(u, e)
                 && !self.is_definite_assignment_target(file, e)
-                && compares_references(bound, bound.expr_flow[e.idx()], 0)
+                && let Some((scope, name)) = self.first_name_of_qualified_name(file, key)
+                && let Some((found, meaning)) = u.use_of_namespace(scope, name)
+                && !u.is_noted(found, meaning)
+                && self.resolves_key_of_access(file, e)
             {
-                self.note_qualified_name(file, u, key);
+                u.note_use(found, meaning);
             }
         }
+        let mut evaluated = FxHashSet::default();
         // `checkTemplateExpression`
         for &e in index.of(ExprTag::Template) {
-            let is_tagged = matches!(bound.expr_parent[e.idx()], Parent::Expr(parent)
-                if matches!(hir[parent].kind, ExprKind::TaggedTemplate(call) if hir[call].template == e));
+            let is_tagged = matches!(bound.parent_of_expr(e), Parent::Expr(parent)
+                if matches!(hir[parent].kind, ExprKind::TaggedTemplate(call) if hir.template_of(call) == e));
             if !is_tagged && is_checked(u, e) {
-                self.note_evaluated(file, u, e, Location::Expr(file, e));
+                self.note_evaluated(file, u, &mut evaluated, e, Location::Expr(file, e));
             }
         }
         // `checkBinaryLikeExpression`: the right operand of a shift.
@@ -536,49 +615,81 @@ impl Checker<'_, '_> {
             .iter()
             .chain(index.of(ExprTag::Assign))
         {
-            let (ExprKind::Binary { op, right, .. }
+            let (ExprKind::Binary { op, left, right }
             | ExprKind::Assign {
                 op: Some(op),
+                target: left,
                 value: right,
-                ..
             }) = hir[e].kind
             else {
                 continue;
             };
-            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) && is_checked(u, e) {
-                self.note_evaluated(file, u, right, Location::Expr(file, right));
+            if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) || !is_checked(u, e) {
+                continue;
+            }
+            // `leftOk && rightOk`
+            let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
+            if [left, right].into_iter().all(|operand| {
+                let ty = self.type_of_expr(file, operand);
+                let ty = self.non_nullable(ty);
+                self.is_assignable(ty, numeric)
+            }) {
+                let location = Location::Expr(file, right);
+                self.note_evaluated(file, u, &mut evaluated, right, location);
             }
         }
         // `computeConstantEnumMemberValue`
         for (i, member) in hir.enum_members.iter().enumerate() {
             if member.init.is_some() {
                 let location = Location::Member(file, EnumMemberId(i as u32));
-                self.note_evaluated(file, u, member.init, location);
+                self.note_evaluated(file, u, &mut evaluated, member.init, location);
             }
         }
     }
 
     /// `resolveEntityName(e, SymbolFlagsValue)` for `e` of the form `a.b`.
     fn note_qualified_name(&self, file: FileId, u: &mut Unused, e: ExprId) {
-        let hir = self.hir(file);
-        let mut first = e;
-        while let ExprKind::Dot { obj, .. } = hir[first].kind {
-            first = obj;
-        }
-        if let ExprKind::Ident(name) = hir[first].kind {
-            u.note_namespace(self.enclosing_scope_of_expr(file, first), name);
+        if let Some((scope, name)) = self.first_name_of_qualified_name(file, e) {
+            u.note_namespace(scope, name);
         }
     }
 
-    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, but the
-    /// initializer of a constant only once.
-    fn note_evaluated(&mut self, file: FileId, u: &mut Unused, e: ExprId, location: Location) {
+    /// The `a` of `e`, which is of the form `a.b`, and the scope it is looked up from.
+    fn first_name_of_qualified_name(&self, file: FileId, e: ExprId) -> Option<(ScopeId, Atom)> {
         let hir = self.hir(file);
-        let mut constants = smallvec::SmallVec::<[VarDeclId; 4]>::new();
+        let mut first = e;
+        while let ExprKind::Dot { obj, .. } = hir.checked_kind(first) {
+            first = obj;
+        }
+        match hir[first].kind {
+            ExprKind::Ident(name) => Some((self.enclosing_scope_of_expr(file, first), name)),
+            _ => None,
+        }
+    }
+
+    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, except what is in `evaluated`,
+    /// and adds that. An expression is there with the declaration that it is evaluated for, if any. An operand of
+    /// another evaluated expression has the same declarations before it as that one.
+    fn note_evaluated(
+        &mut self,
+        file: FileId,
+        u: &mut Unused,
+        evaluated: &mut FxHashSet<(ExprId, Option<Node>)>,
+        e: ExprId,
+        location: Location,
+    ) {
+        let hir = self.hir(file);
         let mut operands = smallvec::SmallVec::<[(ExprId, Location); 8]>::new();
         operands.push((e, location));
         while let Some((e, location)) = operands.pop() {
-            match hir[e].kind {
+            let declaration = match location {
+                Location::Expr(..) => None,
+                Location::Member(..) | Location::Variable(..) => Some(location.node(hir)),
+            };
+            if !evaluated.insert((e, declaration)) {
+                continue;
+            }
+            match hir.checked_kind(e) {
                 ExprKind::Unary {
                     op:
                         UnOp::Plus
@@ -616,15 +727,21 @@ impl Checker<'_, '_> {
                 ExprKind::Dot { .. } if is_property_access_entity_name_expression(hir, e) => {
                     self.note_qualified_name(file, u, e);
                 }
-                // The initializer of a constant.
+                // `evaluateEntity` resolves the name with `isUse`, even where the name is only written. Then it evaluates
+                // a constant's initializer.
                 ExprKind::Ident(_) => {
+                    let local = u.bound.symbol_of_expr(e);
+                    if local.is_some()
+                        && u.bound.symbol(local).flags.intersects(SymFlags::VALUE)
+                        && !is_inside_declaration_of(hir, u.bound, hir[e].pos, local)
+                    {
+                        u.referenced[local.idx()] |= reference_kinds(SymFlags::VALUE);
+                    }
                     if let Some(symbol) =
                         self.resolve_entity_name_expression(file, e, SymFlags::VALUE)
                         && let Some((of, d)) = self.constant_variable_declaration(symbol, location)
                         && of == file
-                        && !constants.contains(&d)
                     {
-                        constants.push(d);
                         operands.push((hir[d].init, Location::Variable(of, d)));
                     }
                 }
@@ -633,12 +750,11 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `markJsxAliasReferenced`: a tag is a call of the factory, which must be in scope at the tag,
-    /// unless an existing module is imported for it implicitly
-    /// (`getJsxNamespaceContainerForImplicitImport`).
+    /// `markJsxAliasReferenced`: a tag is a call of the factory, which must be in scope at the tag, unless an existing
+    /// module is imported for it implicitly (`getJsxNamespaceContainerForImplicitImport`).
     fn note_jsx_factories(&self, file: FileId, index: &ExprsByKind, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let (options, atoms) = (&self.p.files.options, self.atoms());
+        let (options, atoms) = (self.module_options(file), self.atoms());
         let runtime = crate::program::jsx_runtime_of(options, hir, &self.p.files.atoms);
         if runtime.is_some_and(|spec| {
             self.files()
@@ -648,8 +764,8 @@ impl Checker<'_, '_> {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(self.files(), self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(self.files(), self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         // `shouldFactoryRefErr`
         let meaning = match options.jsx {
@@ -667,8 +783,7 @@ impl Checker<'_, '_> {
             }
             let is_fragment = hir[j].tag.is_none();
             let scope = u.scope_of(e);
-            // `symbolReferenced`: the factory is marked as referenced even by a tag inside its own
-            // declaration.
+            // `symbolReferenced`: the factory is marked as referenced even by a tag inside its own declaration.
             if let Some(found) = u.resolve_use(
                 scope,
                 if is_fragment {
@@ -678,17 +793,17 @@ impl Checker<'_, '_> {
                 },
                 meaning,
             ) {
-                u.referenced[found.symbol.idx()] |= ALL;
+                u.referenced[found.symbol.idx()] |= reference_kinds(SymFlags::all());
             }
             // `getJsxFactoryEntity`: a fragment uses both factories.
             if is_fragment {
-                u.note_name(scope, factory, meaning, VALUE);
+                u.note_name(scope, factory, meaning);
             }
         }
     }
 
-    /// `checkJSDocComment`: the name of each `{@link name}` in the JSDoc of a node that
-    /// `checkSourceElement` visits is resolved, which references its first identifier.
+    /// `checkJSDocComment`: the name of each `{@link name}` in the JSDoc of a node that `checkSourceElement` visits is
+    /// resolved, which references its first identifier.
     fn note_jsdoc_links(&self, file: FileId, u: &mut Unused) {
         let atoms = &self.atoms();
         let hir = self.hir(file);
@@ -702,7 +817,7 @@ impl Checker<'_, '_> {
                 continue;
             };
             from = host.start as usize;
-            let comments = jsdoc_comment_ranges(text, &host, hir.is_js);
+            let comments = jsdoc_comment_ranges(hir, &host);
             let is_stack_low = || self.is_stack_low();
             let links = (comments.iter())
                 .flat_map(|&(start, end)| super::jsdoc::links(text, start, end, &is_stack_low));
@@ -721,8 +836,8 @@ impl Checker<'_, '_> {
                 let Some(first) = atoms.lookup(&names[0]) else {
                     continue;
                 };
-                // `resolveJSDocMemberName`: a qualified name that does not resolve as an entity
-                // name is a member of the symbol its left side names.
+                // `resolveJSDocMemberName`: a qualified name that doesn't resolve as an entity name is a member of the
+                // symbol its left side refers to.
                 if names.len() > 1 {
                     u.note_namespace(scope, first);
                     let names: Vec<Atom> = names.iter().map(|name| atoms.intern(name)).collect();
@@ -734,302 +849,106 @@ impl Checker<'_, '_> {
                         continue;
                     }
                 }
-                u.note_name(scope, first, all, ALL);
+                u.note_name(scope, first, all);
             }
         }
     }
 
-    /// Records the reads of private members: every place where `markPropertyAsReferenced` is
-    /// called.
-    fn note_private_reads(&mut self, file: FileId, u: &mut Unused) {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        // Only the private members of the file are marked, so an access with any other name is not
-        // resolved. A computed name is not known in advance.
-        let private = hir
-            .members
-            .iter()
-            .filter(|m| m.flags.contains(Flags::PRIVATE) || matches!(m.key, PropKey::Private(_)));
-        let may_be_any = private.clone().any(|m| m.key.name().is_none());
-        let parameters = hir
-            .params
-            .iter()
-            .filter(|p| p.flags.contains(Flags::PRIVATE));
-        let names: crate::util::FxHashSet<Atom> = private
-            .filter_map(|m| m.key.name())
-            .chain(parameters.filter_map(|p| match hir[p.pat].kind {
-                PatKind::Ident(name) => Some(name),
-                _ => None,
-            }))
-            .collect();
-        if names.is_empty() && !may_be_any {
-            return;
-        }
-        let is_private = |name: Atom| may_be_any || names.contains(&name);
-        for i in 0..hir.exprs.len() {
-            let e = ExprId(i as u32);
-            if !matches!(
-                hir.exprs[i].kind,
-                ExprKind::Dot { .. }
-                    | ExprKind::Index { .. }
-                    | ExprKind::Assign { op: None, .. }
-                    | ExprKind::PrivateIdentifier(_)
-            ) || bound.is_unchecked(i)
-                || u.is_unchecked(e)
-            {
-                continue;
-            }
-            match hir.exprs[i].kind {
-                ExprKind::Dot { obj, name, .. } if is_private(name) => {
-                    let receiver = self.type_of_expr(file, obj);
-                    let receiver = self.non_nullable(receiver);
-                    self.note_property(file, u, receiver, name, Some(e), None);
-                }
-                ExprKind::Index { obj, index, .. } => {
-                    let key = self.type_of_expr(file, index);
-                    // `shouldDeferIndexedAccessType`: no property is looked up for a generic key.
-                    if self.is_generic(key) {
-                        continue;
-                    }
-                    let receiver = self.type_of_expr(file, obj);
-                    let receiver = self.non_nullable(receiver);
-                    // `getIndexedAccessTypeOrUndefined`: each member of a union of keys names a property.
-                    for &k in self.parts(key) {
-                        if let Some(name) = self.property_name_of_type(k).filter(|&n| is_private(n))
-                        {
-                            self.note_property(file, u, receiver, name, Some(e), None);
-                        }
-                    }
-                }
-                // `({ x } = o)`: `checkBinaryLikeExpression`
-                ExprKind::Assign {
-                    op: None,
-                    target,
-                    value,
-                } if matches!(hir[target].kind, ExprKind::Object(_) | ExprKind::Array(_)) => {
-                    let source = self.type_of_expr(file, value);
-                    let from_this = (matches!(hir[value].kind, ExprKind::This)
-                        && !is_parenthesized(hir, value))
-                    .then_some(e);
-                    self.note_destructured(file, u, target, source, from_this);
-                }
-                // `checkPrivateIdentifierExpression`: a read, wherever the expression appears.
-                ExprKind::PrivateIdentifier(name) => {
-                    if let Some((_, m)) =
-                        self.lookup_symbol_for_private_identifier_declaration(file, e, name)
-                    {
-                        let symbol = self.symbol_of_member(file, m);
-                        self.note_property_symbol(u, symbol);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // `for ({ x } of os)`: `checkForOfStatement`
-        for (i, s) in hir.stmts.iter().enumerate() {
-            if let StmtKind::ForOf {
-                left,
-                expr,
-                is_await,
-                ..
-            } = s.kind
-                && !matches!(bound.stmt_parent[i], Parent::None)
-                && !u.is_never_checked(s.start)
-                && let StmtKind::Expr(target) = hir[left].kind
-                && matches!(hir[target].kind, ExprKind::Object(_) | ExprKind::Array(_))
-            {
-                let visited = self.type_of_expr(file, expr);
-                let source = self.iterated_type(visited, is_await);
-                self.note_destructured(file, u, target, source, None);
-            }
-        }
-        // `const { x } = o`: `checkVariableLikeDeclaration`. `PropertyNameOrName` of every binding
-        // element is looked up in the destructured type, even that of a rest element or of an
-        // array pattern element.
-        let unchecked = self.unchecked_jsdoc_types(file);
-        for i in 0..hir.pats.len() {
-            if u.is_never_checked(hir.pats[i].pos)
-                || matches!(bound.pat_parent[i], PatParent::None)
-                || unchecked.contain(hir.pats[i].pos)
-            {
-                continue;
-            }
-            let mut read = Vec::new();
-            match hir.pats[i].kind {
-                PatKind::Object(props) => {
-                    for p in props.iter() {
-                        // "variable renaming in function type notation is confusing": it returns
-                        // before it asks for the type of the parent.
-                        if self.is_renamed_binding_element(file, p)
-                            && self.returns_before_type_of_symbol(file, hir[p].value)
-                        {
-                            continue;
-                        }
-                        let name = match (hir[p].key, hir[hir[p].value].kind) {
-                            (PropKey::None, PatKind::Ident(name)) => Some(name),
-                            (key, _) => self.member_name(file, key),
-                        };
-                        read.extend(name.filter(|&n| is_private(n)));
-                    }
-                }
-                PatKind::Array(elems) => {
-                    for element in elems.iter() {
-                        if let PatKind::Ident(name) = hir[hir[element].pat].kind
-                            && is_private(name)
-                        {
-                            read.push(name);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if !read.is_empty() {
-                let whole = self.type_of_pat(file, PatId(i as u32));
-                for name in read {
-                    self.note_property(file, u, whole, name, None, None);
-                }
-            }
-        }
-    }
-
-    /// `checkDestructuringAssignment`: `target`, the pattern of a destructuring assignment or a
-    /// part of it, is assigned `source`.
-    /// `from_this`: the assignment, if `target` is its whole pattern and the right-hand side is
-    /// `this`.
-    fn note_destructured(
-        &mut self,
-        file: FileId,
-        u: &mut Unused,
-        target: ExprId,
-        source: TypeId,
-        from_this: Option<ExprId>,
-    ) {
-        let hir = self.hir(file);
-        // Whether `e` is a nested pattern, with or without a default.
-        let is_pattern = |e: ExprId| {
-            let e = match hir[e].kind {
-                ExprKind::Assign {
-                    op: None, target, ..
-                } => target,
-                _ => e,
-            };
-            matches!(hir[e].kind, ExprKind::Object(_) | ExprKind::Array(_))
-        };
-        match hir[target].kind {
-            // The default is assigned too, as an ordinary assignment.
-            ExprKind::Assign {
-                op: None, target, ..
-            } => {
-                let source = if self.p.files.options.strict_null_checks {
-                    self.without_undefined(source)
-                } else {
-                    source
-                };
-                self.note_destructured(file, u, target, source, None);
-            }
-            // `checkObjectLiteralDestructuringPropertyAssignment`
-            ExprKind::Object(props) => {
-                for p in props.iter() {
-                    if !matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand) {
-                        continue;
-                    }
-                    let (key, pos) = (hir[p].key, hir[p].pos);
-                    let Some(name) = self.try_get_name_from_property_name(file, key, pos) else {
-                        continue;
-                    };
-                    self.note_property(file, u, source, name, None, from_this);
-                    if hir[p].value.is_some()
-                        && is_pattern(hir[p].value)
-                        && let Some(element) = self.type_of_property(source, name)
-                    {
-                        self.note_destructured(file, u, hir[p].value, element, None);
-                    }
-                }
-            }
-            // `checkArrayLiteralAssignment`
-            ExprKind::Array(items) => {
-                for (i, item) in hir.ids(items).enumerate() {
-                    let (item, is_rest) = match hir[item].kind {
-                        ExprKind::Spread(rest) => (rest, true),
-                        _ => (item, false),
-                    };
-                    if is_pattern(item) {
-                        let element = self.element_of_destructured(source, i, is_rest, None);
-                        self.note_destructured(file, u, item, element, None);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// `markPropertyAsReferenced` for the property `name` of `receiver`. `at`: the `a.b` or `a[b]`
-    /// that accesses it, if any.
-    /// `from_this`: the assignment, for a property named in the pattern of `({ b } = this)`.
-    fn note_property(
-        &mut self,
-        file: FileId,
-        u: &mut Unused,
-        receiver: TypeId,
-        name: Atom,
-        at: Option<ExprId>,
-        from_this: Option<ExprId>,
-    ) {
-        let is_this_type = matches!(self.data(receiver), TypeData::ThisParam(_));
-        let receiver = self.apparent_type(receiver);
-        let symbol = match self.private_property_read(file, receiver, name, at) {
-            PropertyRead::Unresolved => return u.note_members_named(name),
-            PropertyRead::NotPrivate => return,
-            PropertyRead::Private(symbol) => symbol,
-        };
-        // A self-reference from inside any declaration of the member is not a reference.
-        if (from_this.is_some() || at.is_some_and(|e| self.is_self_type_access(file, e, receiver)))
-            && let Some(inside) = at.or(from_this).and_then(|e| u.enclosing_member_fn(e))
-            && self.symbol_of_member(file, inside) == symbol
-            && (is_this_type || {
-                let members = self.members_of_symbol(symbol);
-                self.is_uninstantiated(file, &members)
-            })
-        {
-            return;
-        }
-        self.note_property_symbol(u, symbol);
-    }
-
-    /// `markPropertyAsReferenced` where it is called, for a member that another file than `file`
-    /// declares: the property `name` of `receiver` is accessed in `file`. `note_private_reads`
-    /// collects the accesses in the file of the declaration. `at`: as for `note_property`. No
-    /// declaration of the member contains the access, so `isSelfTypeAccess` does not matter.
+    /// `markPropertyAsReferenced` for the property `name` of `receiver`, accessed in `file`. `at` is the `a.b` or `a[b]`
+    /// that accesses it, if any. `from_this` is the assignment, for a property named in the pattern of `({ b } = this)`.
+    /// True if the name is that of no private member, which depends on `receiver` and `name` alone.
     pub(super) fn mark_property_as_referenced(
         &mut self,
         file: FileId,
         receiver: TypeId,
         name: Atom,
         at: Option<ExprId>,
-    ) {
-        let Some(visited) = self.task.file else {
-            return;
-        };
-        if !self.p.files.options.no_unused_locals {
-            return;
+        from_this: Option<ExprId>,
+    ) -> bool {
+        if !self.can_mark_properties_as_referenced(file) {
+            return false;
         }
+        let is_this_type = matches!(self.data(receiver), TypeData::ThisParam(_));
         let receiver = self.apparent_type(receiver);
-        let PropertyRead::Private(symbol) = self.private_property_read(file, receiver, name, at)
-        else {
-            return;
+        let symbol = match self.private_property_read(file, receiver, name, at) {
+            PropertyRead::Private(symbol) => symbol,
+            PropertyRead::NotPrivate => return true,
+            PropertyRead::Unresolved | PropertyRead::OnlyWritten => return false,
         };
-        // `checkUnusedClassMembers` comes at the end of the file of the declaration.
-        let files = self.files();
-        if symbol.file == file || files.rank_of_file(visited) > files.rank_of_file(symbol.file) {
-            return;
+        let options = self.module_options(symbol.file);
+        if !(options.no_unused_locals || options.no_unused_parameters) {
+            return false;
         }
-        // The checkers of a `checkerPool` share nothing.
-        if self.referenced_properties.insert(symbol) && self.task.checker_count == 0 {
-            self.p.properties_referenced_before.lock().insert(symbol);
+        let files = self.files();
+        if symbol.file != file {
+            // `checkUnusedClassMembers` runs at the end of the declaration's file.
+            let is_in_time =
+                |visited| files.rank_of_file(visited) <= files.rank_of_file(symbol.file);
+            if !self.task.file.is_some_and(is_in_time) {
+                return false;
+            }
+            self.note_effect_on_errors_of(symbol.file);
+            if self.reference_kinds_of(symbol) == 0 {
+                self.p.properties_referenced_before.lock().insert(symbol);
+            }
+        } else if (files.flags(symbol)).intersects(SymFlags::METHOD | SymFlags::ACCESSOR)
+            && (from_this.is_some()
+                || at.is_some_and(|e| self.is_self_type_access(file, e, receiver)))
+            && let Some(inside) = at
+                .or(from_this)
+                .and_then(|e| self.enclosing_member_fn(file, e))
+            && self.symbol_of_member(file, inside) == symbol
+            && (is_this_type || {
+                let members = self.members_of_symbol(symbol);
+                self.is_uninstantiated(file, &members)
+            })
+        {
+            // A self-reference from inside any declaration of the member isn't a reference.
+            return false;
+        }
+        self.property_referenced(symbol);
+        false
+    }
+
+    /// `symbolReferenceLinks.Get(symbol).referenceKinds |= SymbolFlagsAll`
+    pub(super) fn property_referenced(&self, symbol: Sym) {
+        self.add_reference_kinds(symbol, reference_kinds(SymFlags::all()));
+    }
+
+    pub(super) fn reports_unused(&self) -> bool {
+        let options = &self.p.files.options;
+        self.p.files.is_compile_build() || options.no_unused_locals || options.no_unused_parameters
+    }
+
+    /// False if `markPropertyAsReferenced(prop, ..)` marks nothing new.
+    pub(super) fn may_mark_property(&self, prop: &Prop) -> bool {
+        self.reports_unused()
+            && !matches!(prop.source, PropSource::Symbol(symbol)
+                if self.reference_kinds_of(symbol) != 0)
+    }
+
+    /// The class method or accessor that directly contains `e`: `FindAncestor(e, IsFunctionLikeDeclaration)`, if that's
+    /// one.
+    fn enclosing_member_fn(&self, file: FileId, e: ExprId) -> Option<MemberId> {
+        let hir = self.hir(file);
+        let function = hir.find_ancestor(hir.parent(hir.node(e)), |n| {
+            hir.function_of(n).is_some() && hir.kind(n) != Kind::ClassStaticBlockDeclaration
+        });
+        match hir.data(function) {
+            NodeData::Member(m) => Some(m),
+            _ => None,
         }
     }
 
-    /// The start of `markPropertyAsReferenced`, up to `isSelfTypeAccess`, for the property `name`
-    /// of the apparent type `receiver`, accessed in `file`. `at`: as for `note_property`.
+    /// False if no file reports a member as unused that an access in `file` refers to.
+    pub(super) fn can_mark_properties_as_referenced(&self, file: FileId) -> bool {
+        let options = self.module_options(file);
+        self.is_in_compile_build(file) || options.no_unused_locals || options.no_unused_parameters
+    }
+
+    /// The start of `markPropertyAsReferenced`, up to `isSelfTypeAccess`, for the property `name` of the apparent type
+    /// `receiver`, accessed in `file`: the class member it then marks. `at` is the same as for
+    /// `mark_property_as_referenced`.
     fn private_property_read(
         &mut self,
         file: FileId,
@@ -1037,9 +956,9 @@ impl Checker<'_, '_> {
         name: Atom,
         at: Option<ExprId>,
     ) -> PropertyRead {
-        // `createUnionOrIntersectionProperty`: a private property must exist in every member of a
-        // union. If all members have the same property, the result is the first member's property.
-        // Otherwise there is no property, or a synthesized one, and that one is marked.
+        // `createUnionOrIntersectionProperty`: a private property must exist in every member of a union. If all members
+        // have the same property, the result is the first member's property. Otherwise there's no property, or a
+        // synthesized one, and that one is marked.
         let mut found: Option<(&Prop, MapperId)> = None;
         for &part in self.parts(receiver) {
             let part = self.apparent_type(part);
@@ -1088,32 +1007,18 @@ impl Checker<'_, '_> {
         let PropSource::Symbol(symbol) = prop.source else {
             return PropertyRead::NotPrivate;
         };
-        // A write-only access is not a reference, unless the write calls a setter.
+        // A write-only access isn't a reference, unless the write calls a setter.
         if at.is_some_and(|e| self.bound(file).is_write_only_access(self.hir(file), e))
             && !self
                 .flags_of_property(symbol)
                 .contains(SymFlags::SET_ACCESSOR)
         {
-            return PropertyRead::NotPrivate;
+            return PropertyRead::OnlyWritten;
         }
         PropertyRead::Private(symbol)
     }
 
-    /// `symbolReferenceLinks.Get(symbol).referenceKinds |= SymbolFlagsAll` for the symbol of a
-    /// property. The marks are on the symbols the binder gave its declarations.
-    fn note_property_symbol(&mut self, u: &mut Unused, symbol: Sym) {
-        let file = u.file;
-        let declarations = self.declarations_of_property(symbol);
-        for &(_, declaration) in declarations.iter().filter(|it| it.0 == file) {
-            let own = u.bound.symbol_of_declaration(declaration);
-            if own.is_some() {
-                u.referenced[own.idx()] |= ALL;
-            }
-        }
-    }
-
-    /// Whether `createUnionOrIntersectionProperty` treats the two as the same property: same
-    /// declaration, same type.
+    /// True if `createUnionOrIntersectionProperty` treats the two as the same property: same declaration, same type.
     fn is_same_property(
         &mut self,
         a: &Prop,
@@ -1130,11 +1035,10 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `isSelfTypeAccess` for `e`: `obj.name`, or `obj[key]` where `of` is the type a property
-    /// access uses for `obj`.
+    /// `isSelfTypeAccess` for `e`: `obj.name`, or `obj[key]` where `of` is the type a property access uses for `obj`.
     fn is_self_type_access(&self, file: FileId, e: ExprId, of: TypeId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let (obj, is_dot) = match hir[e].kind {
+        let (obj, is_dot) = match hir.checked_kind(e) {
             ExprKind::Dot { obj, .. } => (obj, true),
             ExprKind::Index { obj, .. } => (obj, false),
             _ => return false,
@@ -1142,11 +1046,12 @@ impl Checker<'_, '_> {
         if is_parenthesized(hir, obj) {
             return false;
         }
+        // The `this` of `typeof this.b` is an identifier without a resolved symbol.
         if matches!(hir[obj].kind, ExprKind::This) {
-            return true;
+            return !bound.is_in_type_query(e);
         }
-        // The symbol of `a` in `a.b` is compared with the symbol of its first identifier. For
-        // `a.c.b` the former is the property `c`, which is not the symbol of `a`.
+        // The symbol of `a` in `a.b` is compared with the symbol of its first identifier. For `a.c.b` the former is the
+        // property `c`, which isn't the symbol of `a`.
         if is_dot {
             return matches!(hir[obj].kind, ExprKind::Ident(_));
         }
@@ -1154,7 +1059,7 @@ impl Checker<'_, '_> {
             return false;
         }
         let first = first_identifier(hir, obj);
-        // For `a[k]` it is the symbol of the type of `a`: the class.
+        // For `a[k]` it's the symbol of the type of `a`: the class.
         let class = match self.data(of) {
             TypeData::Ref { target, .. } => *target,
             TypeData::Anon {
@@ -1163,19 +1068,19 @@ impl Checker<'_, '_> {
             } => *class,
             _ => return false,
         };
-        let symbol = bound.expr_symbol[first.idx()];
+        let symbol = bound.symbol_of_expr(first);
         matches!(hir[first].kind, ExprKind::Ident(_))
             && symbol.is_some()
             && self.files().sym(file, symbol) == class
-            // The name of a declaration with an `export` modifier resolves to the local symbol,
-            // while the type has the export symbol.
-            && !bound.symbols[symbol.idx()].decls.iter().any(|d| matches!(*d, Decl::Class(c) if hir[c].flags.contains(Flags::EXPORT)))
+            // The name of a declaration with an `export` modifier resolves to the local symbol, while the type has the
+            // export symbol.
+            && !bound.symbol(symbol).decls.iter().any(|d| matches!(*d, Decl::Class(c) if hir[c].flags.contains(Flags::EXPORT)))
     }
 
-    /// Whether the property that `members` declare is the declared symbol in every type it is found
-    /// in: `instantiateSymbol` returns it unchanged.
+    /// True if the property that `members` declare is the declared symbol in every type it's found in, i.e.
+    /// `instantiateSymbol` returns it unchanged.
     fn is_uninstantiated(&mut self, file: FileId, members: &[(FileId, MemberId)]) -> bool {
-        // The properties of the static side are the exports of the class themselves.
+        // The static side's properties are the class's exports themselves.
         if members
             .iter()
             .all(|&(f, m)| self.hir(f)[m].flags.contains(Flags::STATIC))
@@ -1193,7 +1098,7 @@ impl Checker<'_, '_> {
         };
         is_thisless(hir, m)
             && self
-                .outer_type_params(file, bound.class_scope[class.idx()])
+                .type_params_in_scope(file, bound.class_scope[class.idx()])
                 .iter()
                 .all(|&t| matches!(self.data(t), TypeData::ThisParam(_)))
     }
@@ -1205,16 +1110,16 @@ struct JSDocHost {
     loc: TextRange,
     /// The position of its first token.
     start: u32,
-    /// Where the names in its comments are resolved from.
+    /// The scope from which the names in its comments are resolved.
     scope: ScopeId,
-    /// `GetJSDocCommentRanges`: the comments on the line of the previous token are its comments
-    /// too.
+    /// `GetJSDocCommentRanges`: the comments on the previous token's line are its comments too.
     owns_trailing_comments: bool,
 }
 
-/// `withJSDoc`, `GetJSDocCommentRanges`: the JSDoc comments of `host` that the parser parses while
-/// it parses the file (`EagerJSDoc`).
-fn jsdoc_comment_ranges(text: &[u8], host: &JSDocHost, is_js: bool) -> Vec<(usize, usize)> {
+/// `withJSDoc`, `GetJSDocCommentRanges`: the JSDoc comments of `host` that the parser parses while it parses the file
+/// (`EagerJSDoc`).
+fn jsdoc_comment_ranges(hir: &File, host: &JSDocHost) -> Vec<(usize, usize)> {
+    let text: &[u8] = &hir.text;
     // `isJSDocLikeText`
     let is_jsdoc = |&(start, end): &(usize, usize)| {
         let comment = &text[start..end];
@@ -1223,9 +1128,8 @@ fn jsdoc_comment_ranges(text: &[u8], host: &JSDocHost, is_js: bool) -> Vec<(usiz
     let pos = host.loc.pos as usize;
     let trailing = super::spans::get_trailing_comment_ranges(text, pos);
     let leading = super::spans::get_leading_comment_ranges(text, pos);
-    // `jsdocScannerInfo`: every comment before the first token of the host sets the flags of that
-    // token.
-    if !is_js
+    // `jsdocScannerInfo`: every comment before the host's first token sets that token's flags.
+    if !hir.is_js()
         && !(trailing.iter().chain(&leading))
             .any(|comment| is_jsdoc(comment) && has_see_or_link_tag(&text[comment.0..comment.1]))
     {
@@ -1243,7 +1147,7 @@ fn jsdoc_comment_ranges(text: &[u8], host: &JSDocHost, is_js: bool) -> Vec<(usiz
 
 const SEE_OR_LINK_TAGS: [&[u8]; 4] = [b"see", b"link", b"linkcode", b"linkplain"];
 
-/// `scanJSDocCommentForTags`: whether `comment` sets `TokenFlagsPrecedingJSDocWithSeeOrLink`.
+/// `scanJSDocCommentForTags`: true if `comment` sets `TokenFlagsPrecedingJSDocWithSeeOrLink`.
 fn has_see_or_link_tag(mut comment: &[u8]) -> bool {
     while let Some(at) = bun_core::strings::index_of_char_usize(comment, b'@') {
         comment = &comment[at + 1..];
@@ -1286,7 +1190,7 @@ pub(super) fn is_thisless(hir: &hir::File, m: MemberId) -> bool {
     };
     f.ret.is_some()
         && is_thisless_type(hir, f.ret)
-        && (f.this_ty(hir).is_none() || is_thisless_type(hir, f.this_ty(hir)))
+        && (f.this_ty(hir).some()).is_none_or(|ty| is_thisless_type(hir, ty))
         && f.params.iter().all(is_thisless_parameter)
         && f.type_params
             .iter()
@@ -1295,7 +1199,7 @@ pub(super) fn is_thisless(hir: &hir::File, m: MemberId) -> bool {
 
 /// `isThislessType`
 pub(super) fn is_thisless_type(hir: &hir::File, t: TypeNodeId) -> bool {
-    // A parenthesized type is not inspected. Parentheses are only visible in the source text.
+    // A parenthesized type isn't inspected. Parentheses are only visible in the source text.
     if hir
         .text
         .get(..hir[t].pos as usize)
@@ -1318,77 +1222,39 @@ pub(super) fn is_thisless_type(hir: &hir::File, t: TypeNodeId) -> bool {
 impl Unused<'_, '_> {
     // ───────────────────────────── references ─────────────────────────────
 
-    fn note_references(&mut self) {
+    /// `export { a }` references `a` with any meaning, past `checkGrammarModuleElementContext`.
+    fn note_exports(&mut self) {
         let (hir, bound) = (self.hir, self.bound);
-        for i in 0..hir.types.len() {
-            let scope = bound.type_scope[i];
-            let TypeNodeKind::Ref { name, .. } = hir.types[i].kind else {
-                continue;
-            };
-            if bound.is_unchecked_type(i) || self.is_never_checked(hir.types[i].pos) {
-                continue;
-            }
-            let Some(first) = hir.texts(name).next() else {
-                continue;
-            };
-            let (meaning, bit) = if name.len() == 1 {
-                (SymFlags::TYPE, TYPE)
-            } else {
-                (SymFlags::NAMESPACE, NAMESPACE)
-            };
-            if meaning == SymFlags::NAMESPACE {
-                self.note_namespace(scope, first);
-            } else {
-                self.note_name(scope, first, meaning, bit);
-            }
-        }
-        for (i, s) in hir.stmts.iter().enumerate() {
-            if matches!(bound.stmt_parent[i], Parent::None) {
-                continue;
-            }
-            // `export { a }` references `a` with any meaning, past
-            // `checkGrammarModuleElementContext`.
-            if let StmtKind::ExportNamed(id) = s.kind
-                && !hir[id].has_module_specifier
-                && matches!(bound.stmt_parent[i], Parent::File | Parent::Module(_))
+        for (i, export) in hir.exports.iter().enumerate() {
+            if !export.has_module_specifier
+                && matches!(
+                    bound.parent_of_stmt(export.stmt),
+                    Parent::File | Parent::Module(_)
+                )
             {
-                let scope = bound.export_scope[id.idx()];
-                for item in hir[id].items.iter() {
-                    self.note_name(scope, hir[item].local, SymFlags::all(), ALL);
+                for item in export.items.iter() {
+                    self.note_name(bound.export_scope[i], hir[item].local, SymFlags::all());
                 }
             }
         }
-        // `export default I`, `export = I`: a type is accepted too.
-        for &(e, scope) in &bound.free_idents {
-            if let Parent::Stmt(s) = bound.expr_parent[e.idx()]
+    }
+
+    /// `checkExportAssignment`: `export default I` and `export = I` reference `I` with any meaning, unless they're
+    /// misplaced or in a namespace.
+    fn note_default_exports(&mut self) {
+        let (hir, bound) = (self.hir, self.bound);
+        for &(e, scope) in bound.free_idents.iter().chain(&bound.alias_idents) {
+            if let Parent::Stmt(s) = bound.parent_of_expr(e)
                 && matches!(
                     hir[s].kind,
                     StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_)
                 )
                 && let ExprKind::Ident(name) = hir[e].kind
-                && !self.is_never_checked(hir[e].pos)
+                && !is_parenthesized(hir, e)
+                && bound.parent_of_stmt(s).allows_export_assignment(hir)
             {
-                self.note_name(scope, name, SymFlags::all(), ALL);
+                self.note_name(scope, name, SymFlags::all());
             }
-        }
-    }
-
-    /// Property access `.name` on a receiver whose type did not resolve: conservatively marks every member of the file with that name as referenced.
-    fn note_members_named(&mut self, name: Atom) {
-        let (hir, bound) = (self.hir, self.bound);
-        let members = (0..hir.members.len())
-            .filter(|&m| hir.members[m].key.name() == Some(name))
-            .map(|m| bound.member_symbol[m]);
-        let is_it = |p: &ParamId| {
-            hir[*p].flags.contains(Flags::PRIVATE)
-                && matches!(hir[hir[*p].pat].kind, PatKind::Ident(n) if n == name)
-        };
-        let properties = (0..hir.params.len() as u32)
-            .map(ParamId)
-            .filter(is_it)
-            .map(|p| bound.symbol_of_declaration(Decl::ParameterProperty(p)));
-        for symbol in members.chain(properties).filter(|symbol| symbol.is_some()) {
-            self.referenced[symbol.idx()] |= ALL;
         }
     }
 
@@ -1398,17 +1264,17 @@ impl Unused<'_, '_> {
         kinds.is_some_and(|&kinds| kinds != 0)
     }
 
-    /// The scope that contains `e`. If the binder did not record it, the scope of the innermost
-    /// enclosing function, class or namespace.
+    /// The scope that contains `e`. If the binder didn't record it, the scope of the innermost enclosing function,
+    /// class or namespace.
     fn scope_of(&self, e: ExprId) -> ScopeId {
         let (hir, bound) = (self.hir, self.bound);
         if let Some(&scope) = bound.expr_scope.get(&e) {
             return scope;
         }
         let mut scope = ScopeId(0);
-        hir.find_ancestor(hir.parent(hir.node(e)), |around| {
-            let (function, class) = (hir.function_of(around), hir.class_of(around));
-            let found = match hir.data(around) {
+        hir.find_ancestor(hir.parent(hir.node(e)), |ancestor| {
+            let (function, class) = (hir.function_of(ancestor), hir.class_of(ancestor));
+            let found = match hir.data(ancestor) {
                 _ if function.is_some() => bound.fns[function.idx()].scope,
                 _ if class.is_some() => bound.class_scope[class.idx()],
                 NodeData::Stmt(s) => match hir[s].kind {
@@ -1425,12 +1291,12 @@ impl Unused<'_, '_> {
         scope
     }
 
-    /// The statement, member, parameter, function type, named tuple member or variable declaration
-    /// that has `at` in the trivia before its first token, where its JSDoc comments are
-    /// (`withJSDoc`). Those are the nodes with comments that are passed to `checkSourceElement`.
+    /// The statement, member, parameter, function type, named tuple member or variable declaration that has `at` in the
+    /// trivia before its first token, where its JSDoc comments are (`withJSDoc`). Those are the nodes with comments
+    /// that are passed to `checkSourceElement`.
     fn jsdoc_host_at(&self, at: u32) -> Option<JSDocHost> {
         let (hir, bound) = (self.hir, self.bound);
-        // The range of a node is empty if the parser did not record it.
+        // A node's range is empty if the parser didn't record it.
         let follows = |loc: TextRange, start: u32| loc.end != 0 && (loc.pos..start).contains(&at);
         // A query visits a declared name without its declaration.
         let is_visited = |start: u32| !self.is_never_checked(at) && !self.is_never_checked(start);
@@ -1442,16 +1308,18 @@ impl Unused<'_, '_> {
                 owns_trailing_comments,
             })
         };
-        let is_checked = |i: usize| !matches!(bound.stmt_parent[i], Parent::None);
+        let is_checked = |i: usize| !matches!(bound.parent_of_stmt(StmtId(i as u32)), Parent::None);
         let mut statements = hir.stmts.iter().enumerate();
         if let Some((i, s)) = statements.find(|&(i, s)| follows(s.loc, s.start) && is_checked(i)) {
             let is_host = match s.kind {
-                // `parseExpressionOrLabeledStatement`, `hasParen`: the comments belong to the
-                // `ParenthesizedExpression` alone, which `checkSourceElement` never visits.
+                // `parseExpressionOrLabeledStatement`, `hasParen`: the comments only belong to the
+                // `ParenthesizedExpression`, which `checkSourceElement` never visits.
                 StmtKind::Expr(_) => hir.text.get(s.start as usize) != Some(&b'('),
                 // `checkTryStatement` and `checkCatchClause` call `checkBlock` themselves.
-                StmtKind::Block(_) => !matches!(bound.stmt_parent[i], Parent::Stmt(outer)
-                    if outer.is_some() && matches!(hir[outer].kind, StmtKind::Try { .. })),
+                StmtKind::Block(_) => {
+                    !matches!(bound.parent_of_stmt(StmtId(i as u32)), Parent::Stmt(outer)
+                    if outer.is_some() && matches!(hir[outer].kind, StmtKind::Try { .. }))
+                }
                 _ => true,
             };
             if !is_host {
@@ -1473,8 +1341,8 @@ impl Unused<'_, '_> {
                 false,
             );
         }
-        // `parseClassElement`: a `;` is a member of the class too, for which the HIR has nothing.
-        // Any other `;` in a class ends a member or a statement that starts in the class.
+        // `parseClassElement`: a `;` is also a class member, which the HIR doesn't store. Any other `;` in a class ends
+        // a member or a statement that starts in the class.
         let text: &[u8] = &hir.text;
         let next_token = bun_core::strings::index_of(&text[at as usize..], b"*/")
             .map(|end| skip_trivia(text, at as usize + end + 2) as u32);
@@ -1508,8 +1376,8 @@ impl Unused<'_, '_> {
         }
         let mut parameters = hir.params.iter().enumerate();
         if let Some((i, p)) = parameters.find(|(_, p)| follows(p.loc, p.pos)) {
-            // `parseSimpleArrowFunctionExpression`: the comments belong to the `ArrowFunction`
-            // alone, which `checkSourceElement` never visits.
+            // `parseSimpleArrowFunctionExpression`: the comments only belong to the `ArrowFunction`, which
+            // `checkSourceElement` never visits.
             let parameter = hir.node(ParamId(i as u32));
             let function = hir.parent(parameter);
             if hir.kind(function) == Kind::ArrowFunction
@@ -1524,9 +1392,8 @@ impl Unused<'_, '_> {
                 true,
             );
         }
-        // `parseFunctionOrConstructorType`, `parseTupleElementNameOrTupleElementType`: the first
-        // token, `node.End()`, a type that is checked if the node is, and the scope. `node.Pos()`
-        // is stored for neither.
+        // `parseFunctionOrConstructorType`, `parseTupleElementNameOrTupleElementType`: the first token, `node.End()`, a
+        // type that's checked if the node is, and the scope. `node.Pos()` isn't stored for either.
         let function_types = (hir.types.iter().enumerate()).filter_map(|(i, t)| match t.kind {
             TypeNodeKind::Fn(f) => Some((t.pos, t.end, i, bound.fns[f.idx()].scope)),
             _ => None,
@@ -1534,8 +1401,13 @@ impl Unused<'_, '_> {
         let named_tuple_members = (hir.tuple_elems.iter())
             .filter(|member| member.name.is_some() && member.written.is_some())
             .map(|member| {
-                let written = member.written.idx();
-                (member.start, member.end, written, bound.type_scope[written])
+                let type_index = member.written.idx();
+                (
+                    member.start,
+                    member.end,
+                    type_index,
+                    bound.type_scope[type_index],
+                )
             });
         let after = function_types
             .chain(named_tuple_members)
@@ -1554,11 +1426,10 @@ impl Unused<'_, '_> {
         if s.is_none() || !matches!(hir[s].kind, StmtKind::Var(_)) {
             return None;
         }
-        host(d.loc, hir[d.pat].pos, bound.stmt_scope[s.idx()], true)
+        host(d.loc, hir[d.pat].pos, bound.scope_of_stmt(s), true)
     }
 
-    /// `Resolve` from a child of `s` that is not a statement: the scope that `s` creates, or else
-    /// the scope it is in.
+    /// `Resolve` from a child of `s` that isn't a statement: the scope that `s` creates, or else the scope it's in.
     fn scope_of_statement(&self, s: StmtId) -> ScopeId {
         let (hir, bound) = (self.hir, self.bound);
         let inside = match hir[s].kind {
@@ -1575,19 +1446,19 @@ impl Unused<'_, '_> {
             {
                 body
             }
-            // An empty block declares nothing.
+            // An empty block doesn't declare anything.
             StmtKind::Block(list) => hir.ids(list).next().unwrap_or(s),
             _ => s,
         };
-        bound.stmt_scope[inside.idx()]
+        bound.scope_of_stmt(inside)
     }
 
-    /// `reparseJSDocComment`: in JavaScript the comment of a `@param`, `@property` or `@this` tag
-    /// that is nested in another tag is the JSDoc of each parameter and property signature made
-    /// from the tag. Where the names in the comment of the tag at `tag` are resolved from.
+    /// `reparseJSDocComment`: in JavaScript the comment of a `@param`, `@property` or `@this` tag that's nested in
+    /// another tag is the JSDoc of each parameter and property signature made from the tag. Returns the scopes from
+    /// which the names in the comment of the tag at `tag` are resolved.
     fn scopes_of_reparsed_tag(&self, tag: u32) -> Vec<ScopeId> {
         let hir = self.hir;
-        if !hir.is_js {
+        if !hir.is_js() {
             return Vec::new();
         }
         let is_made_from_it =
@@ -1602,8 +1473,7 @@ impl Unused<'_, '_> {
         scopes.filter(|scope| scope.is_some()).collect()
     }
 
-    /// `Resolve` from a child of `p`, so that `lastLocation` is a parameter where the locals of the
-    /// function are searched.
+    /// `Resolve` from a child of `p`, so that `lastLocation` is a parameter where the function's locals are searched.
     fn scope_of_parameter(&self, p: ParamId) -> ScopeId {
         let bound = self.bound;
         let function = bound.param_fn[p.idx()];
@@ -1611,7 +1481,7 @@ impl Unused<'_, '_> {
             return ScopeId::NONE;
         }
         let scope = bound.fns[function.idx()].scope;
-        // The scopes inside a function follow its own.
+        // A function's inner scopes come right after its own.
         let mut inside = (bound.scopes.iter().enumerate().skip(scope.idx() + 1))
             .take_while(|(_, inner)| inner.parent >= scope);
         inside
@@ -1619,15 +1489,15 @@ impl Unused<'_, '_> {
             .map_or(scope, |(i, _)| ScopeId(i as u32))
     }
 
-    /// `GetHostSignatureFromJSDoc`: the scope of the signature that `m` is, or that is the type of
-    /// `m` if it is a property signature. Otherwise the scope that encloses `m`.
+    /// `GetHostSignatureFromJSDoc`: the scope of the signature that `m` is, or that's the type of `m` if it's a
+    /// property signature. Otherwise the scope that encloses `m`.
     fn scope_of_member(&self, m: MemberId) -> ScopeId {
         let (hir, bound) = (self.hir, self.bound);
         let (member, owner) = (&hir[m], bound.member_owner[m.idx()]);
         if member.func.is_some() {
             return bound.fns[member.func.idx()].scope;
         }
-        // A `ParenthesizedType` is not function-like.
+        // A `ParenthesizedType` isn't function-like.
         if member.kind == MemberKind::Property
             && !matches!(owner, MemberOwner::Class(_))
             && member.ty.is_some()
@@ -1642,8 +1512,8 @@ impl Unused<'_, '_> {
         bound.member_scope[m.idx()]
     }
 
-    /// The lookups of the first of `names`, the `a.b` of `import x = a.b`, that are made whether or
-    /// not `x` is referenced. Returns whether the target of `x` is `unknownSymbol`.
+    /// The lookups of the first of `names`, the `a.b` of `import x = a.b`, that are made whether or not `x` is
+    /// referenced. Returns true if the target of `x` is `unknownSymbol`.
     fn note_module_reference(&mut self, scope: ScopeId, names: Span<NameId>) -> bool {
         let names: Vec<Atom> = self.hir.texts(names).collect();
         let Some(&first) = names.first() else {
@@ -1653,9 +1523,9 @@ impl Unused<'_, '_> {
         // `getSymbolOfPartOfRightHandSideOfImportEquals`
         self.note_namespace(scope, first);
         // `checkAndReportErrorForResolvingImportAliasToTypeOnlySymbol`
-        self.note_name(scope, first, any, ALL);
-        // `checkImportEqualsDeclaration`: "Target is a value symbol, check that it is not hidden by
-        // a local declaration with the same name"
+        self.note_name(scope, first, any);
+        // `checkImportEqualsDeclaration`: "Target is a value symbol, check that it is not hidden by a local declaration
+        // with the same name"
         let meaning = if names.len() == 1 {
             SymFlags::NAMESPACE
         } else {
@@ -1667,47 +1537,79 @@ impl Unused<'_, '_> {
             flags != SymFlags::all() && flags.intersects(SymFlags::VALUE)
         }) {
             let meaning = SymFlags::VALUE | SymFlags::NAMESPACE;
-            self.note_name(scope, first, meaning, VALUE | NAMESPACE);
+            self.note_name(scope, first, meaning);
         }
         target.is_none()
     }
 
-    /// `resolveEntityName(name, SymbolFlagsNamespace)`: a name that does not resolve to a namespace
-    /// is looked up again, as an alias, with `isUse`. That lookup passes over a variable of the
-    /// name, so it marks an import that the variable shadows.
+    /// `resolveEntityName(name, SymbolFlagsNamespace)`: a name that doesn't resolve to a namespace is looked up again,
+    /// as an alias, with `isUse`. That lookup skips a variable with that name, so it marks an import that the variable
+    /// shadows.
     fn note_namespace(&mut self, scope: ScopeId, name: Atom) {
-        let meaning = SymFlags::NAMESPACE;
-        if let Some(found) = self.resolve_use(scope, name, meaning) {
-            self.note_use(found, NAMESPACE);
-        } else if (self.files.resolve_name(self.file, scope, name, meaning)).is_none() {
-            self.note_name(scope, name, SymFlags::ALIAS, ALIAS);
+        if let Some((found, meaning)) = self.use_of_namespace(scope, name) {
+            self.note_use(found, meaning);
         }
     }
 
-    /// `Resolve` with `isUse`. A name that does not resolve to a symbol declared in the file
-    /// references nothing here.
-    fn note_name(&mut self, from: ScopeId, name: Atom, meaning: SymFlags, bit: u8) {
+    /// What `note_namespace` references, and the meaning that it is found with.
+    fn use_of_namespace(&self, scope: ScopeId, name: Atom) -> Option<(Use, SymFlags)> {
+        let meaning = SymFlags::NAMESPACE;
+        if let Some(found) = self.resolve_use(scope, name, meaning) {
+            return Some((found, meaning));
+        }
+        if (self.files.resolve_name(self.file, scope, name, meaning)).is_some() {
+            return None;
+        }
+        let found = self.resolve_use(scope, name, SymFlags::ALIAS)?;
+        Some((found, SymFlags::ALIAS))
+    }
+
+    /// True if `note_use(found, meaning)` would change nothing.
+    fn is_noted(&self, found: Use, meaning: SymFlags) -> bool {
+        let kinds = reference_kinds(meaning);
+        found.is_self_reference || self.referenced[found.symbol.idx()] & kinds == kinds
+    }
+
+    /// `Resolve` with `isUse`. A name that doesn't resolve to a symbol declared in the file doesn't reference anything
+    /// here.
+    fn note_name(&mut self, from: ScopeId, name: Atom, meaning: SymFlags) {
         if let Some(found) = self.resolve_use(from, name, meaning) {
-            self.note_use(found, bit);
+            self.note_use(found, meaning);
         }
     }
 
     /// `symbol.isReferenced |= meaning`
-    fn note_use(&mut self, found: Use, bit: u8) {
+    fn note_use(&mut self, found: Use, meaning: SymFlags) {
         if !found.is_self_reference {
-            self.referenced[found.symbol.idx()] |= bit;
+            self.referenced[found.symbol.idx()] |= reference_kinds(meaning);
         }
     }
 
-    /// `Resolve`: what the name resolves to, if that is declared in the file.
+    /// The symbol of the function, class, interface, enum, alias or namespace declaration that owns `scope`.
+    fn declaration_of_scope(&self, scope: ScopeId) -> SymbolId {
+        let (hir, bound) = (self.hir, self.bound);
+        match bound.scopes[scope.idx()].kind {
+            ScopeKind::Fn(f) if hir[f].kind == FnKind::Decl => bound.fn_symbol[f.idx()],
+            ScopeKind::Class(c) if matches!(bound.class_owner[c.idx()], ClassOwner::Stmt(_)) => {
+                bound.class_symbol[c.idx()]
+            }
+            ScopeKind::Interface(id) => bound.interface_symbol[id.idx()],
+            ScopeKind::TypeAlias(a) => bound.alias_symbol[a.idx()],
+            ScopeKind::Enum(e) => bound.enum_symbol[e.idx()],
+            ScopeKind::Module(m) => bound.module_symbol[m.idx()],
+            _ => SymbolId::NONE,
+        }
+    }
+
+    /// `Resolve`: what the name resolves to, if that's declared in the file.
     fn resolve_use(&self, from: ScopeId, name: Atom, meaning: SymFlags) -> Option<Use> {
         let files = self.files;
-        self.resolve_use_with(from, name, meaning, &mut |held, meaning| {
-            held.filter(|&sym| files.means(sym, meaning))
+        self.resolve_use_with(from, name, meaning, &mut |entry, meaning| {
+            entry.filter(|&sym| files.means(sym, meaning))
         })
     }
 
-    /// The same. `get_symbol`: `getSymbol`, given the entry of a table for the name.
+    /// Same as `resolve_use`. `get_symbol` is `getSymbol`, given a table's entry for the name.
     fn resolve_use_with(
         &self,
         from: ScopeId,
@@ -1718,11 +1620,11 @@ impl Unused<'_, '_> {
         let files = self.files;
         // The most recently searched scope.
         let mut found_in = ScopeId::NONE;
-        let lookup = &mut |table: SymbolTable, held: Option<Sym>, meaning: SymFlags| {
+        let lookup = &mut |table: SymbolTable, entry: Option<Sym>, meaning: SymFlags| {
             if let SymbolTable::Locals(_, scope) = table {
                 found_in = scope;
             }
-            get_symbol(held, meaning)
+            get_symbol(entry, meaning)
         };
         let start = self.bound.scope_to_resolve_from(from, name);
         let found = files
@@ -1733,21 +1635,21 @@ impl Unused<'_, '_> {
             .iter()
             .find(|part| part.file == self.file)?
             .id;
-        // `lastSelfReferenceLocation`: the outermost declaration that contains the name, below the
-        // scope where it is found.
+        // `lastSelfReferenceLocation`: the outermost declaration that contains the name, below the scope where it's
+        // found.
         let mut inside = SymbolId::NONE;
         let mut scope = from;
         while scope != found_in {
             let s = &self.bound.scopes[scope.idx()];
-            // The name of a method or an accessor is a child of it, but its scope is not inside
-            // that of the function.
+            // The name of a method or an accessor is its child, but the name's scope isn't inside the function's.
             if let ScopeKind::FunctionName(f) = s.kind
                 && self.bound.fns[f.idx()].scope == found_in
             {
                 break;
             }
-            if self.owner_of_scope[scope.idx()].is_some() {
-                inside = self.owner_of_scope[scope.idx()];
+            let declaration = self.declaration_of_scope(scope);
+            if declaration.is_some() {
+                inside = declaration;
             }
             scope = s.parent;
         }
@@ -1762,40 +1664,9 @@ impl Unused<'_, '_> {
         self.bound.is_write_only_access(self.hir, e)
     }
 
-    /// Whether `e` is inside a function, class, enum or namespace declaration of `symbol`:
-    /// `isSelfReferenceLocation`.
-    fn is_inside_declaration_of(&self, e: ExprId, symbol: SymbolId) -> bool {
-        let (hir, bound) = (self.hir, self.bound);
-        bound.symbols[symbol.idx()]
-            .flags
-            .intersects(SymFlags::FUNCTION | SymFlags::CLASS | SymFlags::ENUM | SymFlags::MODULE)
-            && bound.symbols[symbol.idx()].decls.iter().any(|&d| {
-                // The span of the declaration contains `e`: a position test instead of an ancestor walk.
-                matches!(
-                    d,
-                    Decl::Fn(_) | Decl::Class(_) | Decl::Enum(_) | Decl::Module(_)
-                ) && matches!(hir.data(hir.node(d)), NodeData::Stmt(s)
-                        if (hir[s].loc.pos..hir[s].loc.end).contains(&hir[e].pos))
-            })
-    }
-
-    /// The class method or accessor that directly contains `e`: `FindAncestor(e,
-    /// IsFunctionLikeDeclaration)`, if that is one.
-    fn enclosing_member_fn(&self, e: ExprId) -> Option<MemberId> {
-        let hir = self.hir;
-        let function = hir.find_ancestor(hir.parent(hir.node(e)), |n| {
-            hir.function_of(n).is_some() && hir.kind(n) != Kind::ClassStaticBlockDeclaration
-        });
-        match hir.data(function) {
-            NodeData::Member(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    /// Whether the checker never visits `e`, so that nothing in `e` counts as a reference.
+    /// True if the checker never visits `e`, so that nothing in `e` counts as a reference.
     fn is_unchecked(&self, e: ExprId) -> bool {
-        self.has_unchecked_returns && self.is_in_unchecked_return(e)
-            || self.is_never_checked(self.hir[e].pos)
+        self.is_never_checked(self.hir[e].pos)
     }
 
     fn is_never_checked(&self, pos: u32) -> bool {
@@ -1803,50 +1674,30 @@ impl Unused<'_, '_> {
         never_checked.any(|&(from, to)| (from..to).contains(&pos))
     }
 
-    /// Not `is_never_checked` for the node of `scope`, a `ScopeKind::Block`. The scope does not
-    /// store the node: it is `GetEnclosingBlockScopeContainer` of every declaration among its
-    /// locals (`bindBlockScopedDeclaration`).
+    /// The negation of `is_never_checked` for the node of `scope`, a `ScopeKind::Block`. The scope doesn't store the
+    /// node. It's `GetEnclosingBlockScopeContainer` of every declaration among its locals
+    /// (`bindBlockScopedDeclaration`).
     fn is_block_scope_checked(&self, scope: ScopeId) -> bool {
         if self.never_checked.is_empty() {
             return true;
         }
         let (hir, bound) = (self.hir, self.bound);
         let first = bound.table(bound.scopes[scope.idx()].locals).first();
-        let Some(&declaration) = first.and_then(|it| bound.symbols[it.1.idx()].decls.first())
-        else {
+        let Some(&declaration) = first.and_then(|it| bound.symbol(it.1).decls.first()) else {
             return true;
         };
         let container = hir.get_enclosing_block_scope_container(hir.node(declaration));
-        // A `CaseBlock` is a part of its statement.
+        // A `CaseBlock` is part of its statement.
         container.is_none() || !self.is_never_checked(hir.start(container.row()))
     }
 
-    /// Whether `e` is in the expression of a `return` that is outside a function or directly in a class static block.
-    /// `checkReturnStatement` reports such a statement and returns before it checks the expression.
-    fn is_in_unchecked_return(&self, e: ExprId) -> bool {
-        let hir = self.hir;
-        // A `return` was visited, and the function that contains it has not been reached yet.
-        let mut in_return = false;
-        let static_block = hir.find_ancestor(hir.node(e), |around| {
-            if hir.kind(around) == Kind::ReturnStatement {
-                in_return = true;
-            }
-            let function = hir.function_of(around);
-            function.is_some()
-                && std::mem::take(&mut in_return)
-                && hir[function].kind == FnKind::StaticBlock
-        });
-        static_block.is_some() || in_return
-    }
-
     fn starts_with_underscore(&self, name: Atom) -> bool {
-        name.is_some() && self.atoms.bytes(name).first() == Some(&b'_')
+        self.atoms.bytes(name).first() == Some(&b'_')
     }
 
-    // `reportUnused` drops the diagnostics for a node that has
-    // `NodeFlagsThisNodeOrAnySubNodesHasError`. The parser flags the first node it finishes after
-    // an error (`finishNodeWithEnd`), and the binder flags the ancestors. Node ends are not stored,
-    // so the `*_has_syntax_error` functions treat a node as extending to the start of the next
+    // `reportUnused` drops the diagnostics for a node that has `NodeFlagsThisNodeOrAnySubNodesHasError`. The parser
+    // flags the first node it finishes after an error (`finishNodeWithEnd`), and the binder flags the ancestors. Node
+    // ends aren't stored, so the `*_has_syntax_error` functions treat a node as extending to the start of the next
     // node.
 
     /// `NodeFlagsThisNodeOrAnySubNodesHasError`
@@ -1870,8 +1721,7 @@ impl Unused<'_, '_> {
                 MemberOwner::Class(class) => self.member_has_syntax_error(class, m),
                 _ => false,
             },
-            // The error may be in another part of the import than the one that is unused: node ends
-            // are not stored.
+            // The error may be in a different part of the import than the unused one, because node ends aren't stored.
             NodeData::ImportSpec(_)
             | NodeData::Part(Part::ImportClause | Part::NamedBindings, _) => {
                 let is_statement = |n: Node| matches!(hir.data(n), NodeData::Stmt(_));
@@ -1888,13 +1738,13 @@ impl Unused<'_, '_> {
         }
     }
 
-    /// Whether a syntax error starts in `start..=end`.
+    /// True if a syntax error starts in `start..=end`.
     fn has_syntax_error_in(&self, start: u32, end: u32) -> bool {
         let first = self.syntax_errors.partition_point(|&at| at < start);
         self.syntax_errors.get(first).is_some_and(|&at| at <= end)
     }
 
-    /// Whether a name in `pat` is missing (`createMissingIdentifier`).
+    /// True if a name in `pat` is missing (`createMissingIdentifier`).
     fn has_missing_name(&self, pat: PatId) -> bool {
         let hir = self.hir;
         match hir[pat].kind {
@@ -1905,12 +1755,12 @@ impl Unused<'_, '_> {
         }
     }
 
-    /// Start of the node after the statement `s`, and whether that node is a statement. If nothing
-    /// follows `s`, the position of the closing bracket of the enclosing block.
+    /// Start of the node after the statement `s`, and whether that node is a statement. If nothing follows `s`, the
+    /// position of the enclosing block's closing bracket.
     fn start_of_next(&self, s: StmtId) -> (u32, bool) {
         let (hir, bound) = (self.hir, self.bound);
         let next_in = |list: IdList<StmtId>| hir.ids(list).skip_while(|&other| other != s).nth(1);
-        let next = match bound.stmt_parent[s.idx()] {
+        let next = match bound.parent_of_stmt(s) {
             Parent::File => next_in(hir.body),
             Parent::Module(m) => next_in(hir[m].body),
             Parent::FnBody(f) => match hir[f].body {
@@ -2034,7 +1884,7 @@ impl Unused<'_, '_> {
             PatKind::Ident(name) => name,
         };
         let symbol = bound.pat_symbol[pat.idx()];
-        if symbol.is_some() && self.referenced[symbol.idx()] & VALUE != 0 {
+        if symbol.is_some() && self.referenced[symbol.idx()] & AS_VARIABLE != 0 {
             return false;
         }
         let excuses_underscore = match bound.pat_parent[pat.idx()] {
@@ -2042,12 +1892,12 @@ impl Unused<'_, '_> {
             PatParent::Var(d) => {
                 let stmt = bound.var_stmt[d.idx()];
                 let heads_a_loop = stmt.is_some()
-                    && matches!(bound.stmt_parent[stmt.idx()], Parent::Stmt(outer) if outer.is_some()
+                    && matches!(bound.parent_of_stmt(stmt), Parent::Stmt(outer) if outer.is_some()
                         && matches!(hir[outer].kind, StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. } if left == stmt));
                 heads_a_loop || matches!(hir[d].kind, VarKind::Using | VarKind::AwaitUsing)
             }
             PatParent::Prop(parent, p) => {
-                // In `{ a, ...b }`, `a` exists to be omitted from `b`.
+                // In `{ a, ...b }`, `a` only exists to be omitted from `b`.
                 if let PatKind::Object(props) = hir[parent].kind
                     && let Some(last) = props.iter().last()
                     && last != p
@@ -2055,8 +1905,7 @@ impl Unused<'_, '_> {
                 {
                     return false;
                 }
-                // Only a binding that follows a property name could choose its name: not `{ _a }`,
-                // not `{ ..._a }`.
+                // Only a binding that follows a property name could choose its name: not `{ _a }`, not `{ ..._a }`.
                 !hir[p].is_rest && hir[p].pos != hir[pat].pos
             }
             PatParent::Elem(..) => true,
@@ -2068,22 +1917,32 @@ impl Unused<'_, '_> {
     fn is_unreferenced_type_parameter(&self, p: TypeParamId) -> bool {
         let symbol = self.bound.type_param_symbol[p.idx()];
         symbol.is_some()
-            && self.referenced[symbol.idx()] & TYPE == 0
+            && self.referenced[symbol.idx()] & AS_TYPE_PARAMETER == 0
             && !self.starts_with_underscore(self.hir[p].name)
     }
 }
 
+/// `UnusedKind`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnusedKind {
+    Local,
+    Parameter,
+}
+
 impl Checker<'_, '_> {
-    /// `checkUnusedIdentifiers`. The nodes `registerForUnusedIdentifiersCheck` collects there are
-    /// iterated by kind here. The check of a node collects it, so one that is never checked is not
-    /// among them, wherever the declarations of its locals are.
+    /// `checkUnusedIdentifiers`. tsgo iterates the nodes that `registerForUnusedIdentifiersCheck` collected. Here
+    /// they're iterated by kind. A node is collected when it's checked, so one that's never checked isn't included,
+    /// wherever the declarations of its locals are.
     fn check_unused_identifiers(&mut self, u: &Unused<'_, '_>) {
         let (hir, bound) = (u.hir, u.bound);
         let unchecked = self.unchecked_jsdoc_types(u.file);
         for (i, scope) in bound.scopes.iter().enumerate() {
             let checks_locals = match scope.kind {
                 // `checkSourceFile`: `IsExternalOrCommonJSModule`
-                ScopeKind::File => hir.has_module_syntax || bound.commonjs_indicator.is_some(),
+                ScopeKind::File => {
+                    hir.has_module_syntax && hir.script_for_project.is_none()
+                        || bound.commonjs_indicator.is_some()
+                }
                 // `checkModuleDeclaration`: `!IsGlobalScopeAugmentation(node)`
                 ScopeKind::Module(m) => {
                     hir[m].name != ModuleName::Global && !u.is_never_checked(hir[m].name_pos)
@@ -2091,8 +1950,10 @@ impl Checker<'_, '_> {
                 ScopeKind::Block => u.is_block_scope_checked(ScopeId(i as u32)),
                 // Among overloads, only the implementation.
                 ScopeKind::Fn(f) => {
+                    let kind = hir.kind(hir.node(f));
                     !matches!(hir[f].body, FnBody::None)
-                        && hir.kind(hir.node(f)).is_function_like_declaration()
+                        && (kind.is_function_like_declaration()
+                            || kind == Kind::ClassStaticBlockDeclaration)
                         && !u.is_never_checked(hir[f].start)
                 }
                 _ => false,
@@ -2136,9 +1997,16 @@ impl Checker<'_, '_> {
                     && !u.is_never_checked(t.pos)
                     && u.is_unreferenced_type_parameter(param)
                 {
-                    let at = self.place_of_token(u.file, hir[param].pos);
+                    let at = self.span_of_token(u.file, hir[param].pos);
                     let args = [Arg::Atom(hir[param].name)];
-                    self.report_unused(u, hir.node(TypeNodeId(i as u32)), true, at, 6196, &args);
+                    self.report_unused(
+                        u,
+                        hir.node(TypeNodeId(i as u32)),
+                        UnusedKind::Parameter,
+                        at,
+                        6196,
+                        &args,
+                    );
                 }
             }
         }
@@ -2152,12 +2020,15 @@ impl Checker<'_, '_> {
         &mut self,
         u: &Unused<'_, '_>,
         location: Node,
-        is_parameter: bool,
+        kind: UnusedKind,
         at: (FileId, u32, u32),
         code: u32,
         args: &[Arg<'_>],
     ) {
-        let is_error = if is_parameter { u.parameters } else { u.locals };
+        let is_error = match kind {
+            UnusedKind::Parameter => u.parameters,
+            UnusedKind::Local => u.locals,
+        };
         if is_error && !u.hir.is_ambient(location) && !u.has_syntax_error(location) {
             self.error_at(at, code, args).by_another_node = true;
         }
@@ -2167,17 +2038,19 @@ impl Checker<'_, '_> {
     fn check_unused_locals_and_parameters(&mut self, u: &Unused<'_, '_>, scope: ScopeId) {
         let (hir, bound, file) = (u.hir, u.bound, u.file);
         let mut variable_parents: Vec<Node> = Vec::new();
-        let mut import_clauses: Vec<(Node, Node)> = Vec::new();
+        let mut import_clauses: Vec<(Node, Node, SymbolId)> = Vec::new();
         for &(name, local) in bound.table(bound.scopes[scope.idx()].locals) {
-            // A missing name is a syntax error inside its declaration, so `reportUnused` drops its
-            // diagnostic.
+            // A missing name is a syntax error inside its declaration, so `reportUnused` drops its diagnostic.
             if name == known::empty || name.is_none() {
                 continue;
             }
-            let symbol = &bound.symbols[local.idx()];
             let kinds = u.referenced[local.idx()];
+            if kinds & AS_VARIABLE != 0 {
+                continue;
+            }
+            let symbol = bound.symbol(local);
             if if symbol.flags.contains(SymFlags::TYPE_PARAMETER) {
-                !symbol.flags.intersects(SymFlags::VARIABLE) || kinds & VALUE != 0
+                !symbol.flags.intersects(SymFlags::VARIABLE)
             } else {
                 kinds != 0
                     || symbol.export_symbol.is_some()
@@ -2185,7 +2058,7 @@ impl Checker<'_, '_> {
             } {
                 continue;
             }
-            for &decl in &symbol.decls {
+            for (i, &decl) in symbol.decls.iter().enumerate() {
                 let declaration = hir.node(decl);
                 match hir.kind(declaration) {
                     Kind::VariableDeclaration | Kind::Parameter | Kind::BindingElement => {
@@ -2198,15 +2071,14 @@ impl Checker<'_, '_> {
                         if !u.starts_with_underscore(name) {
                             // `importClauseFromImported`
                             let is_clause = |n: Node| hir.kind(n) == Kind::ImportClause;
-                            import_clauses
-                                .push((hir.find_ancestor(declaration, is_clause), declaration));
+                            let clause = hir.find_ancestor(declaration, is_clause);
+                            import_clauses.push((clause, declaration, local));
                         }
                     }
                     // `IsAmbientModule`
                     Kind::ModuleDeclaration
                         if matches!(decl, Decl::Module(m)
                             if !matches!(hir[m].name, ModuleName::Ident(_))) => {}
-                    // `export default function f() {}`
                     Kind::FunctionDeclaration
                     | Kind::ClassDeclaration
                     | Kind::InterfaceDeclaration
@@ -2215,19 +2087,16 @@ impl Checker<'_, '_> {
                     | Kind::EnumDeclaration
                     | Kind::ModuleDeclaration
                     | Kind::ImportEqualsDeclaration
-                    | Kind::ExportSpecifier
-                        if !hir
-                            .flags(declaration)
-                            .intersects(Flags::EXPORT | Flags::DEFAULT)
-                            || matches!(
-                                decl,
-                                Decl::Alias(_)
-                                    | Decl::Enum(_)
-                                    | Decl::Module(_)
-                                    | Decl::ImportEquals(_)
-                            ) =>
-                    {
-                        self.report_unused_local(u, declaration, name)
+                    | Kind::ExportSpecifier => {
+                        // The name of an `@overload` signature is a clone of the function's name.
+                        let is_reparsed = |d: &Node| hir.flags(*d).contains(Flags::REPARSED);
+                        let mut later = symbol.decls[i..].iter().map(|&d| hir.node(d));
+                        let named = match hir.kind(declaration) {
+                            Kind::FunctionDeclaration => later.find(|d| !is_reparsed(d)),
+                            _ => None,
+                        };
+                        let named = hir.name(named.unwrap_or(declaration));
+                        self.report_unused_local(u, declaration, named, name)
                     }
                     _ => {}
                 }
@@ -2245,14 +2114,15 @@ impl Checker<'_, '_> {
                 if decls.len() > 1 && decls.iter().all(|d| u.is_unreferenced(hir[d].pat)) {
                     let start = self.start_after_modifiers(file, stmt);
                     let at = (file, start, self.end_of_var_decl_list(file, decls));
-                    self.report_unused(u, parent, false, at, 6199, &[]);
+                    self.report_unused(u, parent, UnusedKind::Local, at, 6199, &[]);
                 } else {
                     for d in decls.iter() {
                         self.report_unused_variable_declaration(u, hir.node(d), hir[d].pat);
                     }
                 }
             } else if let Some(function) = hir.fns.get(hir.function_of(parent).idx()) {
-                // `reportUnusedParameters`, `reportUnusedVariableDeclarations`: not a parameter property, and not a parameter named `this`.
+                // `reportUnusedParameters`, `reportUnusedVariableDeclarations`: not a parameter property, and not a
+                // parameter named `this`.
                 for p in function.params.iter() {
                     if !hir.is_parameter_property_declaration(hir.node(p))
                         && !matches!(hir[hir[p].pat].kind, PatKind::Ident(known::this))
@@ -2276,22 +2146,29 @@ impl Checker<'_, '_> {
             let declaration_count = usize::from(import.default.is_some())
                 + usize::from(import.namespace.is_some())
                 + import.named.len();
-            if declaration_count > 1 && declaration_count == unuseds.len() {
-                let at = (file, hir[stmt].start, self.end_of_stmt(file, stmt));
-                self.report_unused(u, clause, false, at, 6192, &[]);
-            } else {
-                for &(_, unused) in unuseds {
-                    self.report_unused_local(u, unused, hir.text(hir.name(unused)));
-                }
+            let is_whole = declaration_count > 1 && declaration_count == unuseds.len();
+            let start = hir[stmt].start;
+            if is_whole {
+                let at = (file, start, self.end_of_stmt(file, stmt));
+                self.report_unused(u, clause, UnusedKind::Local, at, 6192, &[]);
+            }
+            for &(_, unused, id) in unuseds {
+                let named = hir.name(unused);
+                self.report_unused_local(u, unused, named, hir.text(named));
+                self.unused_imports.push(super::errors::UnusedImport {
+                    symbol: Sym { file, id },
+                    start: hir.start(named),
+                    declaration: is_whole.then_some(start),
+                });
             }
         }
     }
 
-    /// `reportUnusedLocal`
-    fn report_unused_local(&mut self, u: &Unused<'_, '_>, node: Node, name: Atom) {
+    /// `reportUnusedLocal`. `named` is `node.Name()`.
+    fn report_unused_local(&mut self, u: &Unused<'_, '_>, node: Node, named: Node, name: Atom) {
         let hir = u.hir;
-        // `IsTypeDeclaration`: the bindings of `import type` are type declarations. (Not those of
-        // `import { type T }`, nor `* as ns`.)
+        // `IsTypeDeclaration`: the bindings of `import type` are type declarations. (Not those of `import { type T }`,
+        // nor `* as ns`.)
         let is_type_declaration = match hir.kind(node) {
             Kind::ClassDeclaration
             | Kind::InterfaceDeclaration
@@ -2308,23 +2185,26 @@ impl Checker<'_, '_> {
             }
             _ => false,
         };
-        let at = self.place_of_token(u.file, hir.start(hir.name(node)));
+        let at = self.span_of_token(u.file, hir.start(named));
         let code = if is_type_declaration { 6196 } else { 6133 };
-        self.report_unused(u, node, false, at, code, &[Arg::Atom(name)]);
+        self.report_unused(u, node, UnusedKind::Local, at, code, &[Arg::Atom(name)]);
     }
 
-    /// `reportUnusedVariableDeclarations`, for one of them. `root`: the variable declaration or
-    /// parameter whose name is or contains `pat`, which is the node `reportUnusedVariable` walks up
-    /// to.
+    /// `reportUnusedVariableDeclarations`, for one of them. `root` is the variable declaration or parameter whose name
+    /// is or contains `pat`, which is the node `reportUnusedVariable` walks up to.
     fn report_unused_variable_declaration(&mut self, u: &Unused<'_, '_>, root: Node, pat: PatId) {
         let (hir, file) = (u.hir, u.file);
-        let is_parameter = hir.kind(root) == Kind::Parameter;
+        let kind = if hir.kind(root) == Kind::Parameter {
+            UnusedKind::Parameter
+        } else {
+            UnusedKind::Local
+        };
         let elements: Vec<PatId> = match hir[pat].kind {
             PatKind::Missing => return,
             PatKind::Ident(name) => {
                 if u.is_unreferenced(pat) {
-                    let at = self.place_of_token(file, hir[pat].pos);
-                    self.report_unused(u, root, is_parameter, at, 6133, &[Arg::Atom(name)]);
+                    let at = self.span_of_token(file, hir[pat].pos);
+                    self.report_unused(u, root, kind, at, 6133, &[Arg::Atom(name)]);
                 }
                 return;
             }
@@ -2334,7 +2214,7 @@ impl Checker<'_, '_> {
         // `reportUnusedBindingElements`
         if elements.len() > 1 && elements.iter().all(|&e| u.is_unreferenced(e)) {
             let at = (file, hir[pat].pos, self.end_of_pat(file, pat));
-            self.report_unused(u, root, is_parameter, at, 6198, &[]);
+            self.report_unused(u, root, kind, at, 6198, &[]);
         } else {
             for e in elements {
                 self.report_unused_variable_declaration(u, root, e);
@@ -2350,8 +2230,7 @@ impl Checker<'_, '_> {
         params: Span<TypeParamId>,
     ) {
         let (hir, file) = (u.hir, u.file);
-        // `reportUnused` receives the declaration they belong to, which contains the syntax error
-        // of a missing name.
+        // `reportUnused` receives the declaration they belong to, which contains the syntax error of a missing name.
         if params.iter().any(|p| hir[p].name == known::empty) {
             return;
         }
@@ -2367,9 +2246,8 @@ impl Checker<'_, '_> {
             return;
         }
         if params.len() > 1 && params.iter().all(|p| u.is_unreferenced_type_parameter(p)) {
-            // `rangeOfTypeParameters`: starts at the `<`. A list synthesized from `@template` tags
-            // begins at the `@` of the first tag (`gatherTypeParameters`), so the range starts one
-            // position before that.
+            // `rangeOfTypeParameters`: starts at the `<`. A list synthesized from `@template` tags begins at the `@` of
+            // the first tag (`gatherTypeParameters`), so the range starts one position before that.
             let first = hir[params.at(0)].start;
             let open = if hir[params.at(0)].flags.contains(Flags::REPARSED) {
                 let before = hir.text.get(..first as usize).unwrap_or_default();
@@ -2384,12 +2262,26 @@ impl Checker<'_, '_> {
             if hir.text.get(close) == Some(&b',') {
                 close = skip_trivia(&hir.text, close + 1);
             }
-            return self.report_unused(u, node, true, (file, start, close as u32 + 1), 6205, &[]);
+            return self.report_unused(
+                u,
+                node,
+                UnusedKind::Parameter,
+                (file, start, close as u32 + 1),
+                6205,
+                &[],
+            );
         }
         for p in params.iter() {
             if u.is_unreferenced_type_parameter(p) {
                 let at = (file, hir[p].start, self.end_of_type_param(file, p));
-                self.report_unused(u, node, true, at, 6196, &[Arg::Atom(hir[p].name)]);
+                self.report_unused(
+                    u,
+                    node,
+                    UnusedKind::Parameter,
+                    at,
+                    6196,
+                    &[Arg::Atom(hir[p].name)],
+                );
             }
         }
     }
@@ -2416,41 +2308,52 @@ impl Checker<'_, '_> {
                         continue;
                     }
                     let symbol = self.symbol_of_member(file, m);
-                    // Already reported on the getter.
+                    // Already reported on the getter. `member.Symbol()` is the binder's symbol.
                     if member.kind == MemberKind::Setter
-                        && self
-                            .flags_of_property(symbol)
+                        && (bound.symbol(bound.member_symbol[i]).flags)
                             .contains(SymFlags::GET_ACCESSOR)
                     {
                         continue;
                     }
-                    if !u.is_referenced(bound.member_symbol[i]) {
-                        let (start, end) = (member.name_pos, self.end_of_member_name(file, m));
+                    if !u.is_referenced(symbol.id) {
+                        // The name of an `@overload` signature is a clone of the method's name.
+                        let is_written = |it: &Member| !it.flags.contains(Flags::REPARSED);
+                        let named = hir.members[i..].iter().position(is_written);
+                        let named = MemberId((i + named.unwrap_or(0)) as u32);
+                        let (start, end) =
+                            (hir[named].name_pos, self.end_of_member_name(file, named));
                         let name = hir.text.get(start as usize..end as usize);
                         let (at, name) = ((file, start, end), Arg::Bytes(name.unwrap_or_default()));
-                        self.report_unused(u, hir.node(m), false, at, 6133, &[name]);
+                        self.report_unused(u, hir.node(m), UnusedKind::Local, at, 6133, &[name]);
                         self.unused_private_members.push((symbol, start));
                     }
                 }
                 MemberKind::Constructor => {
                     for p in hir[member.func].params.iter() {
-                        // Whether the parameter property is referenced. The parameter itself may be referenced
-                        // even if the property is not.
+                        // Checks the parameter property. The parameter itself may be referenced even if the property
+                        // isn't.
                         let property = bound.symbol_of_declaration(Decl::ParameterProperty(p));
                         if hir[p].flags.contains(Flags::PRIVATE) && !u.is_referenced(property) {
                             let pat = hir[p].pat;
-                            // `ast.SymbolName(parameter.Symbol())`: a pattern (1187) has no name, and
-                            // its symbol is `InternalSymbolNameMissing`.
+                            // `ast.SymbolName(parameter.Symbol())`: a pattern (1187) has no name, and its symbol is
+                            // `InternalSymbolNameMissing`.
                             let (at, name) = match hir[pat].kind {
                                 PatKind::Ident(name) => {
-                                    (self.place_of_token(file, hir[pat].pos), Arg::Atom(name))
+                                    (self.span_of_token(file, hir[pat].pos), Arg::Atom(name))
                                 }
                                 _ => (
                                     (file, hir[pat].pos, self.end_of_pat(file, pat)),
                                     Arg::Bytes(b"\xFEmissing"),
                                 ),
                             };
-                            self.report_unused(u, hir.node(p), false, at, 6138, &[name]);
+                            self.report_unused(
+                                u,
+                                hir.node(p),
+                                UnusedKind::Local,
+                                at,
+                                6138,
+                                &[name],
+                            );
                             if property.is_some() {
                                 let symbol = self.files().sym(file, property);
                                 self.unused_private_members.push((symbol, at.1));

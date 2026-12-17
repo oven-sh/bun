@@ -70,7 +70,7 @@ fn write_result(out: &mut Vec<u8>, result: &FileResult) {
             );
             if result.is_fixed {
                 out.extend_from_slice(b",\"output\":");
-                json_stringify(result.written().unwrap_or_default(), out);
+                json_stringify(result.text_to_write().unwrap_or_default(), out);
             } else if linted.has_source {
                 out.extend_from_slice(b",\"source\":");
                 json_stringify(text, out);
@@ -86,27 +86,28 @@ fn write_result(out: &mut Vec<u8>, result: &FileResult) {
 }
 
 pub(super) fn write_results(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
-    // The text of every file with a problem is in it: on all threads.
-    let mut pieces: Guarded<Vec<Vec<u8>>> =
-        Guarded::new(results.iter().map(|_| Vec::new()).collect());
-    meta.pool.for_each(results.len(), 8, &|index| {
-        let mut piece = Vec::new();
-        write_result(&mut piece, &results[index]);
-        pieces.lock()[index] = piece;
-    });
-    let pieces = pieces.get_mut();
-    out.reserve(pieces.iter().map(|it| it.len() + 1).sum::<usize>() + 2);
+    // The output includes the text of every file with a problem, so it's built on all threads, and not all at once.
+    const FILES_AT_ONCE: usize = 512;
     out.push(b'[');
-    for (i, piece) in pieces.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
+    let mut separator: &[u8] = b"";
+    for results in results.chunks(FILES_AT_ONCE) {
+        let mut pieces: Guarded<Vec<Vec<u8>>> =
+            Guarded::new(results.iter().map(|_| Vec::new()).collect());
+        meta.pool.for_each(results.len(), 8, &|index| {
+            let mut piece = Vec::new();
+            write_result(&mut piece, &results[index]);
+            pieces.lock()[index] = piece;
+        });
+        for piece in pieces.get_mut().iter() {
+            meta.make_room(out);
+            out.extend_from_slice(std::mem::replace(&mut separator, b","));
+            out.extend_from_slice(piece);
         }
-        out.extend_from_slice(piece);
     }
     out.push(b']');
 }
 
-/// `rulesMeta` has what is known here of the `meta` of each rule that is reported.
+/// `rulesMeta` holds what's known here about the `meta` of each reported rule.
 pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     out.extend_from_slice(b"{\"results\":");
     write_results(out, results, meta);
@@ -155,13 +156,13 @@ pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], met
                 out.extend_from_slice(b",\"fixable\":\"whitespace\"")
             }
         }
-        if rule.has_suggestions {
+        if rule.suggestions != bun_lint::rule::Suggestions::No {
             out.extend_from_slice(b",\"hasSuggestions\":true");
         }
         if rule.is_deprecated {
             out.extend_from_slice(b",\"deprecated\":true");
         }
-        // The comma before the first.
+        // Remove the comma before the first entry.
         if out.len() > start {
             out.remove(start);
         }

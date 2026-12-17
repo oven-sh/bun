@@ -1,23 +1,25 @@
-// DuplexUpgradeContext holds a TLSSocket whose Handlers allocation is freed
+// UpgradedDuplex holds a TLSSocket whose Handlers allocation is freed
 // (via Handlers.markInactive → vm.allocator.destroy) the first time
-// active_connections hits 0. Several callbacks in DuplexUpgradeContext kept
+// active_connections hits 0. Several callbacks in UpgradedDuplex kept
 // dispatching into the TLSSocket after that point, reading tls.handlers on
 // freed memory. Each case below used to abort under ASAN; the fix nulls
 // `this.tls` before the freeing call so subsequent callbacks short-circuit
 // on the existing null-check.
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls as tlsCert } from "harness";
+import { join } from "node:path";
 
-async function run(script: string, expected = "ok") {
+// `script` is the source of a script, or the arguments that run a fixture file.
+async function run(script: string | string[], expected = "ok", env: Record<string, string> = {}) {
   // Spawn a subprocess so an ASAN use-after-poison report shows up as a
   // non-zero exit + stderr dump rather than killing the test runner itself.
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", script],
+    cmd: [bunExe(), ...(typeof script === "string" ? ["-e", script] : script)],
     // Disable the external ASAN symbolizer: when the UAF fires it can wedge
     // on a broken pipe to llvm-symbolizer and the subprocess never exits,
     // turning a clear assertion failure into a test timeout.
-    env: { ...bunEnv, ASAN_OPTIONS: "symbolize=0:abort_on_error=1:allow_user_segv_handler=1" },
+    env: { ...bunEnv, ASAN_OPTIONS: "symbolize=0:abort_on_error=1:allow_user_segv_handler=1", ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -35,7 +37,7 @@ async function run(script: string, expected = "ok") {
 // test spawns an independent subprocess so they can run concurrently.
 describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) does not read freed Handlers", () => {
   test("when duplex.end() throws after close", async () => {
-    // UpgradedDuplex.onClose → DuplexUpgradeContext.onClose → TLSSocket.onClose
+    // UpgradedDuplex.onClose → TLSSocket.onClose
     // frees the Handlers; UpgradedDuplex.onClose then calls duplex.end(). If
     // that throws, onError → tls.handleError → getHandlers() read the freed
     // allocation.
@@ -70,7 +72,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
 
       // startTLS runs on the next tick; once onOpen has fired (is_open=true),
       // emitting "close" on the duplex triggers the SSL wrapper's fast
-      // shutdown → UpgradedDuplex.onClose → DuplexUpgradeContext.onClose →
+      // shutdown → UpgradedDuplex.onClose →
       // TLSSocket.onClose (frees handlers) → callWriteOrEnd → duplex.end()
       // throws → onError.
       setImmediate(() => {
@@ -89,7 +91,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
 
   test("when a pre-open duplex error races StartTLS", async () => {
     // An error on the duplex before the queued .StartTLS task runs
-    // (is_open == false) routed to DuplexUpgradeContext.onError →
+    // (is_open == false) routed to UpgradedDuplex.onError →
     // tls.handleConnectError(), freeing the Handlers. The .StartTLS task
     // then fired onOpen → tls.onOpen → isServer() → getHandlers() on the
     // freed allocation.
@@ -111,7 +113,7 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
       sock.on("close", () => {});
 
       // Non-Buffer data triggers UpgradedDuplex.onReceivedData's error branch
-      // → DuplexUpgradeContext.onError with is_open == false, before the
+      // → UpgradedDuplex.onError with is_open == false, before the
       // queued .StartTLS task has run.
       queueMicrotask(() => {
         duplex.emit("data", "string, not a buffer");
@@ -124,6 +126,26 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
         });
       });
     `);
+  });
+
+  test.serial.skipIf(!isASAN || !isLinux)("or leak the socket when that error follows destroy()", async () => {
+    await run(
+      `
+      // Not while the script is evaluated: leaksan.supp hides what that allocates.
+      setImmediate(() => {
+        const duplex = new (require("node:stream").Duplex)({ read() {}, write(chunk, enc, cb) { cb(); } });
+        require("node:tls").connect({ socket: duplex }).destroy();
+        duplex.emit("data", "string, not a buffer");
+        setImmediate(() => console.log("ok"));
+      });
+    `,
+      "ok",
+      {
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
+        ASAN_OPTIONS: "allow_user_segv_handler=1:detect_leaks=1",
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dir, "../../../leaksan.supp")}`,
+      },
+    );
   });
 
   // Serial: four debug subprocesses at once reach the default test timeout on a loaded machine.
@@ -231,4 +253,19 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
       "eof in 'end'\neof in 'readable'\nok",
     );
   });
+});
+
+test("a TLS socket over a Duplex frees its native context whichever way the connection ends", async () => {
+  const one = { open: 1, ended: 0 };
+  const pair = { open: 2, ended: 0 };
+  const expected = {
+    "destroy() before the engine starts": one,
+    "destroy() twice": pair,
+    "end() on both sides": pair,
+    "a string from the transport before the engine starts": one,
+    "its Bun.ModuleGraph is disposed before the engine starts": one,
+    "destroy(), then its Bun.ModuleGraph is disposed in the same turn": one,
+  };
+  const fixture = join(import.meta.dir, "tls-duplex-context-freed-fixture.mjs");
+  await run([fixture], JSON.stringify(expected), { TLS_KEY: tlsCert.key, TLS_CERT: tlsCert.cert });
 });

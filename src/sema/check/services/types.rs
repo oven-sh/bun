@@ -1,7 +1,9 @@
-//! What is asked of a type.
+//! Queries about a type.
 
+use super::super::enclosing_declaration::Enclosing;
 use super::super::print;
 use super::*;
+use crate::check::services::SignatureKind;
 
 impl<'c, 'p, 's> Services<'c, 'p, 's> {
     #[inline]
@@ -9,7 +11,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         TypeFlags::from_bits_truncate(self.c.flags(ty))
     }
 
-    /// typescript-eslint's `getTypeFlags`: of a union, the flags of all its constituents.
+    /// typescript-eslint's `getTypeFlags`: for a union, the combined flags of its constituents.
     pub fn flags_of_constituents(&mut self, ty: TypeId) -> TypeFlags {
         let flags = self.c.flags(ty);
         if flags & tf::UNION == 0 {
@@ -29,19 +31,19 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         flags
     }
 
-    /// `type.objectFlags`, derived from what the type is made of.
+    /// `type.objectFlags`, derived from the type's data.
     pub fn object_flags(&mut self, ty: TypeId) -> ObjectFlags {
         let mut flags = ObjectFlags::empty();
         match *self.c.data(ty) {
             TypeData::Ref { target, .. } => {
-                let of_target = self.c.files().flags(target);
+                let target_flags = self.c.files().flags(target);
                 if self.c.has_this_type(target) {
                     flags |= ObjectFlags::REFERENCE;
                 }
                 if self.c.declared_type(target) == ty {
-                    if of_target.contains(SymFlags::CLASS) {
+                    if target_flags.contains(SymFlags::CLASS) {
                         flags |= ObjectFlags::CLASS;
-                    } else if of_target.contains(SymFlags::INTERFACE) {
+                    } else if target_flags.contains(SymFlags::INTERFACE) {
                         flags |= ObjectFlags::INTERFACE;
                     }
                 }
@@ -77,16 +79,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             TypeData::Synth(ref shape) => {
                 flags |= ObjectFlags::ANONYMOUS;
-                if shape.instantiation_expression.is_some() {
+                if shape.instantiation_expression().is_some() {
                     flags |= ObjectFlags::INSTANTIATION_EXPRESSION_TYPE;
                 }
-                if shape.is_object_rest_type {
+                if shape.is_object_rest_type() {
                     flags |= ObjectFlags::OBJECT_REST_TYPE;
                 }
                 if shape.is_js_literal {
                     flags |= ObjectFlags::JS_LITERAL;
                 }
-                if shape.single_signature_arguments.is_some() {
+                if shape.single_signature_arguments().is_some() {
                     flags |= ObjectFlags::SINGLE_SIGNATURE_TYPE;
                 }
                 if self.c.is_instantiating(shape.mapper) {
@@ -123,12 +125,12 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
     }
 
-    /// Whether what is stored as the alias of `ty` is the enum that it is the declared type of.
+    /// True if `ty` is an enum's declared type, whose stored alias is the enum itself.
     fn is_enum_union(&self, ty: TypeId) -> bool {
         self.c.flags(ty) & (tf::UNION | tf::ENUM_LITERAL) == tf::UNION | tf::ENUM_LITERAL
     }
 
-    /// `type.aliasSymbol`. That of the declared type of an enum with several members is the enum.
+    /// `type.aliasSymbol`. For the declared type of an enum with several members, it's the enum.
     pub fn alias_symbol(&mut self, ty: TypeId) -> Option<SymbolRef> {
         // `getUnresolvedSymbolForEntityName`
         if let TypeData::UnresolvedName { name, .. } = *self.c.data(ty) {
@@ -271,8 +273,8 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                     constraint: self.c.mapped_keys(ty),
                     name_type: self.c.mapped_name_type(ty),
                     template: self.c.mapped_template(ty),
-                    readonly: mapped.readonly,
-                    optional: mapped.optional,
+                    readonly: mapped.readonly(),
+                    optional: mapped.optional(),
                 }
             }
             TypeData::Template {
@@ -371,7 +373,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
     }
 
-    /// `getBaseTypes`, which is defined for the declared type of a class or an interface.
+    /// `getBaseTypes`, which is only defined for the declared type of a class or interface.
     pub fn base_types(&mut self, ty: TypeId) -> &'c [TypeId] {
         let TypeData::Ref { target, .. } = *self.c.data(ty) else {
             return &[];
@@ -411,16 +413,12 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         if let Some(&known) = self.many_signatures.get(&(ty, kind)) {
             return known;
         }
-        let signatures = self.c.signatures(ty, kind == SignatureKind::Construct);
+        let signatures = self.c.signatures(ty, kind);
         let signatures = self.list(&signatures);
         if signatures.len() > MANY {
             self.many_signatures.insert((ty, kind), signatures);
         }
         signatures
-    }
-
-    pub fn compare_types(&mut self, a: TypeId, b: TypeId) -> Option<std::cmp::Ordering> {
-        Some(self.c.compare_types(a, b))
     }
 
     pub fn type_to_string(
@@ -471,7 +469,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             .fold(0, |all, it| all | it.1);
         let enclosing = enclosing.and_then(|node| {
             let scope = self.scope_at(node)?;
-            let at = super::super::enclosing_declaration::Enclosing::at_scope(node.file, scope);
+            let at = Enclosing::at_node(node.file, scope, node.node);
             Some((at, self.expr_of(node).unwrap_or(ExprId::NONE)))
         });
         print::to_valid_utf8(print::type_to_string_with(self.c, ty, enclosing, flags))

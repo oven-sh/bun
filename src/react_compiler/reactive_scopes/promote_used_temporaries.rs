@@ -9,6 +9,7 @@
 //! Corresponds to `src/ReactiveScopes/PromoteUsedTemporaries.ts`.
 
 use crate::collections::FxHashSet as HashSet;
+use bun_sort::SortByNumber;
 
 use crate::collections::IdBitSet;
 use crate::collections::IdMap;
@@ -700,14 +701,8 @@ fn promote_interposed_block(
                 promote_interposed_instruction(instr, state, inter_state, consts, globals, env);
             }
             ReactiveStatement::Scope(scope) => {
-                // The memo block compares its dependencies before anything inside it runs.
-                let dependencies = &env.scopes[scope.scope.0 as usize].dependencies;
-                if dependencies.iter().any(|dependency| {
-                    !dependency.path.is_empty()
-                        || is_reassignable(dependency.identifier, consts, env)
-                }) {
-                    inter_state.statement(Effect::Read);
-                }
+                // The memo block compares its dependencies first, and what writes must not print in it: it may not run.
+                inter_state.statement(Effect::Read);
                 promote_interposed_block(
                     &scope.instructions,
                     state,
@@ -794,7 +789,7 @@ fn promote_interposed_operands(
     if !env.has_stack() {
         return Effect::None;
     }
-    operands.sort_by_key(|place| {
+    operands.sort_by_number(|place| {
         let declaration_id = env.identifiers[place.identifier.0 as usize].declaration_id;
         std::cmp::Reverse(
             inter_state

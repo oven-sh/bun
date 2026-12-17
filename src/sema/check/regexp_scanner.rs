@@ -1,14 +1,15 @@
-//! Regular expression literals, parsed as an engine parses them: 1499 to 1538, and the scanner's
-//! errors about their escapes and about missing syntax: 1005 1125 1126 1198 1199 1487 1488.
+//! Parses regular expression literals the way an engine does and reports errors 1499 to 1538, plus
+//! the scanner's errors about escapes and missing syntax (1005, 1125, 1126, 1198, 1199, 1487, 1488).
 //!
-//! A port of regexp.go and unicodeproperties.go of TypeScript 7.0.2's scanner, of
-//! `ReScanSlashToken`, `scanEscapeSequence`, `scanUnicodeEscape`, `scanIdentifier` and
-//! `scanIdentifierParts` of its scanner.go to the extent that regular expressions use them, and of
-//! `checkGrammarRegularExpressionLiteral` of grammarchecks.go, which decides which of those errors
-//! are reported.
+//! Ported from TypeScript 7.1:
+//! - regexp.go and unicodeproperties.go from the scanner
+//! - `ReScanSlashToken`, `scanEscapeSequence`, `scanUnicodeEscape`, `scanIdentifier` and
+//!   `scanIdentifierParts` from scanner.go, as far as regular expressions use them
+//! - `checkGrammarRegularExpressionLiteral` from grammarchecks.go, which decides which of those errors are reported
 //!
 //! tsgo always enables Annex B, so its `anyUnicodeModeOrNonAnnexB` is `anyUnicodeMode`.
 
+use super::errors_operators::language_version;
 use super::explain::NOWHERE;
 use super::sink::held;
 use super::*;
@@ -23,29 +24,26 @@ impl Checker<'_, '_> {
         if has_parse_diagnostics(hir) {
             return;
         }
-        // `GetEmitScriptTarget`
-        let target = match self.p.files.options.target {
-            ScriptTarget::None => ScriptTarget::ES2025,
-            target => target,
-        };
-        let mut noted: Vec<Noted> = Vec::new();
-        check_regular_expression_literal(&hir.text, hir[e].pos as usize, target, &mut noted);
-        for (start, end, code, args) in noted {
+        let target = language_version(self);
+        let mut scan_errors: Vec<RegExpError> = Vec::new();
+        check_regular_expression_literal(&hir.text, hir[e].pos as usize, target, &mut scan_errors);
+        for (start, end, code, args) in scan_errors {
             // `Did_you_mean_0` is attached to the previous error and has no file.
             match self.reported.last_mut() {
                 Some(last) if code == 1369 => {
                     last.add_related_info(Reported::new(NOWHERE, code, held(args)));
                 }
                 _ => {
-                    self.add_diagnostic(Reported::new((file, start, end), code, held(args)));
+                    let diagnostic = Reported::new((file, start, end), code, held(args));
+                    self.add_diagnostic(diagnostic.with_class(DiagnosticClass::TypeScriptGrammar));
                 }
             }
         }
     }
 }
 
-/// An error: its start, its end, its code, and its message arguments.
-type Noted = (u32, u32, u32, Vec<Vec<u8>>);
+/// An error's start, end, code and message arguments.
+type RegExpError = (u32, u32, u32, Vec<Vec<u8>>);
 
 const HAS_INDICES: u8 = 1 << 0; // d
 const GLOBAL: u8 = 1 << 1; // g
@@ -77,15 +75,22 @@ fn regexp_flag(ch: u32) -> Option<u8> {
 const RUNE_ERROR: u32 = 0xFFFD;
 const BACKSLASH: u32 = b'\\' as u32;
 
-/// The value a member of a character class represents. tsgo uses a string.
+/// The value of a character class member. tsgo uses a string.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ClassAtom {
-    /// `""`: itself a class, such as `\d`.
+    /// tsgo's `""`. The member is itself a class, such as `\d`.
     None,
     /// One character. Half of a surrogate pair counts as one.
     Char(u32),
     /// More than one character.
     Text,
+}
+
+/// Where an escape is. `Atom` is tsgo's `atomEscape`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EscapePlace {
+    Atom,
+    Class,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -94,12 +99,12 @@ enum ClassSetExpressionType {
     ClassSubtraction,
 }
 
-/// The call of `scanClassSetOperand` after which a `scanClassSetExpression` continues.
+/// Which `scanClassSetOperand` call a `scanClassSetExpression` resumes after.
 #[derive(Copy, Clone)]
 enum ClassSetOperand {
     /// The first operand.
     First,
-    /// The end of a range. It starts at this position.
+    /// The end of a range that starts at this position.
     RangeEnd(usize),
     /// Another operand of a union.
     Union,
@@ -107,36 +112,34 @@ enum ClassSetOperand {
     SubExpression(ClassSetExpressionType),
 }
 
-/// The variables of a `scanClassSetExpression`, and of the `scanClassSetSubExpression` it calls.
+/// The locals of a `scanClassSetExpression` call and of the `scanClassSetSubExpression` it calls.
 struct ClassSetExpression {
     is_character_complement: bool,
     expression_may_contain_strings: bool,
     /// `expressionMayContainStrings` of `scanClassSetSubExpression`.
     sub_expression_may_contain_strings: bool,
     start: usize,
-    /// The character the expression starts with.
-    first: u8,
     operand: ClassAtom,
     continues_after: ClassSetOperand,
 }
 
-/// `ReScanSlashToken` when it reports errors. The first `/` is at `token_start`.
+/// `ReScanSlashToken` in its error-reporting mode. The first `/` is at `token_start`.
 fn check_regular_expression_literal(
     text: &[u8],
     token_start: usize,
     target: ScriptTarget,
-    noted: &mut Vec<Noted>,
+    scan_errors: &mut Vec<RegExpError>,
 ) {
     if text.get(token_start) != Some(&b'/') {
         return;
     }
-    // Scans to the end first, to read the flags. A `[` inside a class does nothing here and a `]`
-    // always closes it, even with `v`.
+    // Scan to the end first to read the flags. Here a `[` inside a class is ignored and a `]`
+    // always closes the class, even with `v`.
     let start_of_body = token_start + 1;
     let mut p = start_of_body;
     let (mut in_escape, mut in_character_class, mut named_capture_groups) = (false, false, false);
     loop {
-        // An unterminated literal is reported by the parser.
+        // The parser reports an unterminated literal.
         let Some(&ch) = text.get(p) else { return };
         match ch {
             b'\n' | b'\r' => return,
@@ -172,7 +175,7 @@ fn check_regular_expression_literal(
         named_capturing_groups: Vec::new(),
         pending_low_surrogate: 0,
         last_error: None,
-        noted,
+        scan_errors,
     };
     p += 1;
     let mut flags = 0u8;
@@ -199,7 +202,17 @@ fn check_regular_expression_literal(
     parser.run();
 }
 
-/// `regExpParser`, and the parts of its underlying `Scanner` that it uses.
+/// The state of the alternative that contains a group, while the group's disjunction is scanned.
+struct OpenGroup {
+    /// `isPreviousTermQuantifiable` after the group.
+    is_quantifiable: bool,
+    /// Length of `named_capturing_groups` at the start of the alternative.
+    alternative_names: usize,
+    /// Number of names that earlier alternatives of the enclosing disjunctions defined.
+    disjunction_names: usize,
+}
+
+/// `regExpParser`, plus the parts of its underlying `Scanner` that it uses.
 struct RegExpParser<'a> {
     text: &'a [u8],
     pos: usize,
@@ -208,37 +221,37 @@ struct RegExpParser<'a> {
     target: ScriptTarget,
     any_unicode_mode: bool,
     unicode_sets_mode: bool,
-    /// The pattern contains a `(?<name>`.
+    /// True if the pattern contains a `(?<name>`.
     named_capture_groups: bool,
     /// See `scan_class_set_expression`.
     may_contain_strings: bool,
-    /// Named or not.
+    /// Counts both named and unnamed groups.
     number_of_capturing_groups: usize,
     /// The names of all named capturing groups.
     group_specifiers: Vec<Cow<'a, [u8]>>,
-    /// `\k<name>`: the span of the name, and the name.
+    /// For each `\k<name>`: the name's span and the name.
     group_name_references: Vec<(usize, usize, Cow<'a, [u8]>)>,
-    /// `\1`: the span of the number, and the number.
+    /// For each `\1`: the number's span and the number.
     decimal_escapes: Vec<(usize, usize, usize)>,
-    /// Which of `group_specifiers` are in the alternatives being parsed. tsgo has a stack of sets,
-    /// one per alternative.
+    /// Indexes into `group_specifiers` of the groups in the alternatives being parsed. tsgo has a
+    /// stack of sets, one per alternative.
     named_capturing_groups: Vec<usize>,
-    /// Without `u` or `v` a character above U+FFFF counts as two. The first has been returned
-    /// without advancing. This is the second.
+    /// Without `u` or `v`, a character above U+FFFF counts as two. This is the second half, set
+    /// when the first half was returned without advancing.
     pending_low_surrogate: u32,
     /// Position of the most recently reported error.
     last_error: Option<usize>,
-    noted: &'a mut Vec<Noted>,
+    scan_errors: &'a mut Vec<RegExpError>,
 }
 
 impl<'a> RegExpParser<'a> {
-    /// The filter `checkGrammarRegularExpressionLiteral` applies to the scanner's errors: an error
-    /// at the same position as the previous one is dropped.
+    /// Reports an error, with the filter that `checkGrammarRegularExpressionLiteral` applies to the
+    /// scanner's errors: an error at the same position as the previous one is dropped.
     fn error(&mut self, code: u32, start: usize, length: usize) {
         self.error_with(code, start, length, Vec::new);
     }
 
-    /// The same for an error whose message has arguments.
+    /// Same as `error`, for a message with arguments.
     fn error_with(
         &mut self,
         code: u32,
@@ -252,13 +265,13 @@ impl<'a> RegExpParser<'a> {
                 0 => super::explain::NO_LENGTH,
                 _ => (start + length) as u32,
             };
-            self.noted.push((start as u32, end, code, args()));
+            self.scan_errors.push((start as u32, end, code, args()));
         }
     }
 
-    /// `Did_you_mean_0`, which `checkGrammarRegularExpressionLiteral` attaches to the previous
-    /// error if that error covers the same text: the entry of `candidates` that `name` may be a
-    /// misspelling of.
+    /// Adds `Did_you_mean_0` with the entry of `candidates` that `name` may be a misspelling of.
+    /// `checkGrammarRegularExpressionLiteral` attaches it to the previous error, and only if that
+    /// error covers the same text.
     fn suggest<'c>(
         &mut self,
         start: usize,
@@ -268,21 +281,21 @@ impl<'a> RegExpParser<'a> {
     ) {
         let (start, end) = (start as u32, (start + length) as u32);
         if self
-            .noted
+            .scan_errors
             .last()
             .is_some_and(|last| (last.0, last.1) == (start, end))
             && let Some(suggestion) = spelling_suggestion(name, candidates)
         {
-            self.noted.push((start, end, 1369, vec![suggestion]));
+            self.scan_errors.push((start, end, 1369, vec![suggestion]));
         }
     }
 
-    /// 1508 for the character `ch` at `start`.
+    /// Reports 1508 for the character `ch` at `start`.
     fn error_unexpected(&mut self, start: usize, ch: u8) {
         self.error_with(1508, start, 1, || vec![vec![ch]]);
     }
 
-    /// `char`. `None` for its -1: end of the body.
+    /// `char`. Returns `None` where tsgo returns -1, at the end of the body.
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.peek_at(0)
@@ -322,8 +335,8 @@ impl<'a> RegExpParser<'a> {
                 self.suggest(*pos, *end - *pos, name, names);
             }
         }
-        // With Annex B a number greater than the number of groups is an octal escape or the literal
-        // digits. It is most likely a mistake anyway.
+        // With Annex B, a number greater than the number of groups is an octal escape or literal
+        // digits. It's most likely a mistake anyway.
         for (pos, end, value) in std::mem::take(&mut self.decimal_escapes) {
             if value > self.number_of_capturing_groups {
                 let groups = self.number_of_capturing_groups;
@@ -341,40 +354,47 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// `scanDisjunction`: `Alternative ('|' Alternative)*`. The disjunction of a group is scanned
-    /// by the same loop: tsgo recurses, on a stack that grows.
+    /// `scanDisjunction`: `Alternative ('|' Alternative)*`. A group's disjunction is scanned by the
+    /// same loop. tsgo recurses instead, on a stack that grows.
     fn scan_disjunction(&mut self) {
-        // For each open group, the state of the alternative that contains it:
-        // `isPreviousTermQuantifiable` after the group, and the length of `named_capturing_groups`
-        // at the start of the alternative.
-        let mut open_groups: Vec<(bool, usize)> = Vec::new();
+        let mut open_groups: Vec<OpenGroup> = Vec::new();
+        // `disjunctionNames` of every open disjunction, innermost last.
+        let mut disjunction_names: Vec<usize> = Vec::new();
         let mut is_previous_term_quantifiable = false;
         let mut outer = self.named_capturing_groups.len();
         loop {
             let is_in_group = !open_groups.is_empty();
             let opened = self.scan_alternative(is_in_group, is_previous_term_quantifiable);
             is_previous_term_quantifiable = false;
-            if let Some(is_group_quantifiable) = opened {
-                open_groups.push((is_group_quantifiable, outer));
+            if let Some(is_quantifiable) = opened {
+                open_groups.push(OpenGroup {
+                    is_quantifiable,
+                    alternative_names: outer,
+                    disjunction_names: disjunction_names.len(),
+                });
                 outer = self.named_capturing_groups.len();
                 continue;
             }
-            self.named_capturing_groups.truncate(outer);
+            disjunction_names.extend(self.named_capturing_groups.drain(outer..));
             if self.peek() == Some(b'|') {
                 self.pos += 1;
                 continue;
             }
-            let Some(enclosing) = open_groups.pop() else {
+            let Some(group) = open_groups.pop() else {
                 return;
             };
+            // One of the group's alternatives matches, so the rest of the enclosing alternative sees all their names.
+            self.named_capturing_groups
+                .extend(disjunction_names.drain(group.disjunction_names..));
             self.scan_expected_char(b')');
-            (is_previous_term_quantifiable, outer) = enclosing;
+            is_previous_term_quantifiable = group.is_quantifiable;
+            outer = group.alternative_names;
         }
     }
 
-    /// `scanAlternative`: `Term*`, a term being an assertion, or an atom and perhaps a quantifier.
-    /// `Some`: the disjunction of a group is next, and this is `isPreviousTermQuantifiable` after
-    /// the group, with which the alternative is continued. `None`: the alternative has ended.
+    /// `scanAlternative`: `Term*`, where a term is an assertion, or an atom with an optional quantifier.
+    /// Returns `Some` if a group's disjunction is next. The value is `isPreviousTermQuantifiable` after the
+    /// group, to pass back in when the alternative resumes. Returns `None` at the end of the alternative.
     fn scan_alternative(
         &mut self,
         is_in_group: bool,
@@ -437,6 +457,14 @@ impl<'a> RegExpParser<'a> {
                                         self.error(1504, flags_start, self.pos - flags_start);
                                     }
                                 }
+                                if self.pos != flags_start && self.target < ScriptTarget::ES2025 {
+                                    self.error_with(
+                                        18062,
+                                        flags_start,
+                                        self.pos - flags_start,
+                                        || vec![b"es2025".to_vec()],
+                                    );
+                                }
                                 self.scan_expected_char(b':');
                                 is_previous_term_quantifiable = true;
                             }
@@ -495,8 +523,8 @@ impl<'a> RegExpParser<'a> {
         None
     }
 
-    /// The `{` case of `scanAlternative`. True: it opens a quantifier, and the closing token is
-    /// next. False: it is an ordinary character, and so are the characters consumed after it.
+    /// The `{` case of `scanAlternative`. Returns true if the `{` opens a quantifier, with the closing
+    /// token next. Returns false if it's an ordinary character, as are the characters consumed after it.
     fn scan_braced_quantifier(&mut self) -> bool {
         let start = self.pos;
         self.pos += 1;
@@ -537,7 +565,7 @@ impl<'a> RegExpParser<'a> {
         true
     }
 
-    /// `scanPatternModifiers`: the flags of `(?ims-ims:`
+    /// `scanPatternModifiers`: the flags in `(?ims-ims:`
     fn scan_pattern_modifiers(&mut self, mut curr_flags: u8) -> u8 {
         while self.pos < self.end {
             let (ch, size) = decode_rune(&self.text[self.pos..]);
@@ -548,10 +576,7 @@ impl<'a> RegExpParser<'a> {
                 None => self.error(1499, self.pos, size),
                 Some(flag) if curr_flags & flag != 0 => self.error(1500, self.pos, size),
                 Some(flag) if flag & MODIFIERS == 0 => self.error(1509, self.pos, size),
-                Some(flag) => {
-                    curr_flags |= flag;
-                    self.check_flag_availability(flag, self.pos, size);
-                }
+                Some(flag) => curr_flags |= flag,
             }
             self.pos += size;
         }
@@ -577,7 +602,7 @@ impl<'a> RegExpParser<'a> {
             }
             _ => {
                 if !self.scan_character_class_escape() && !self.scan_decimal_escape() {
-                    self.scan_character_escape(true);
+                    self.scan_character_escape(EscapePlace::Atom);
                 }
             }
         }
@@ -600,8 +625,8 @@ impl<'a> RegExpParser<'a> {
     }
 
     /// `scanCharacterEscape`: after the backslash, `c` and a letter, a syntax character, or an
-    /// escape `scan_escape_sequence` handles.
-    fn scan_character_escape(&mut self, atom_escape: bool) -> ClassAtom {
+    /// escape that `scan_escape_sequence` handles.
+    fn scan_character_escape(&mut self, place: EscapePlace) -> ClassAtom {
         let Some(ch) = self.peek() else {
             self.error(1513, self.pos - 1, 1);
             return ClassAtom::Char(BACKSLASH);
@@ -618,7 +643,7 @@ impl<'a> RegExpParser<'a> {
                 }
                 if self.any_unicode_mode {
                     self.error(1512, self.pos - 2, 2);
-                } else if atom_escape {
+                } else if place == EscapePlace::Atom {
                     self.pos -= 1;
                     return ClassAtom::Char(BACKSLASH);
                 }
@@ -630,17 +655,16 @@ impl<'a> RegExpParser<'a> {
                 ClassAtom::Char(u32::from(ch))
             }
             _ => {
-                // Back to the backslash.
+                // Back up to the backslash.
                 self.pos -= 1;
-                self.scan_escape_sequence(atom_escape)
+                self.scan_escape_sequence(place)
             }
         }
     }
 
-    /// `scanEscapeSequence`, at the backslash, with the flags `scanCharacterEscape` passes it:
-    /// `RegularExpression`, `AnnexB`, `AnyUnicodeMode` if that is the mode, and `AtomEscape`
-    /// outside a class.
-    fn scan_escape_sequence(&mut self, atom_escape: bool) -> ClassAtom {
+    /// `scanEscapeSequence`, at the backslash, with the flags that `scanCharacterEscape` passes it:
+    /// `RegularExpression`, `AnnexB`, `AnyUnicodeMode` in that mode, and `AtomEscape` outside a class.
+    fn scan_escape_sequence(&mut self, place: EscapePlace) -> ClassAtom {
         let start = self.pos;
         self.pos += 1;
         let Some(ch) = self.peek() else {
@@ -651,7 +675,7 @@ impl<'a> RegExpParser<'a> {
         let is_octal_digit = |ch: Option<u8>| matches!(ch, Some(b'0'..=b'7'));
         match ch {
             b'0'..=b'7' => {
-                // `\08` is `\0` and `8`, though a zero before any digit makes an octal escape.
+                // `\08` is `\0` then `8`, but a zero before any digit still counts as an octal escape.
                 if ch == b'0' && !self.peek().is_some_and(|next| next.is_ascii_digit()) {
                     return ClassAtom::Char(0);
                 }
@@ -666,7 +690,7 @@ impl<'a> RegExpParser<'a> {
                     .iter()
                     .fold(0u32, |code, &digit| code * 8 + u32::from(digit - b'0'));
                 self.error_with(
-                    if !atom_escape && ch != b'0' {
+                    if place == EscapePlace::Class && ch != b'0' {
                         1536
                     } else {
                         1487
@@ -684,7 +708,10 @@ impl<'a> RegExpParser<'a> {
                 let text = self.text;
                 let end = self.pos;
                 self.error_with(
-                    if atom_escape { 1488 } else { 1537 },
+                    match place {
+                        EscapePlace::Atom => 1488,
+                        EscapePlace::Class => 1537,
+                    },
                     start,
                     end - start,
                     || vec![text[start..end].to_vec()],
@@ -711,8 +738,8 @@ impl<'a> RegExpParser<'a> {
                 let Some(code_point) = code_point else {
                     return ClassAtom::Text;
                 };
-                // With `u` or `v`, two escapes of four digits that make a surrogate pair are one character. Those in braces never
-                // pair up, and without the flags nothing does.
+                // With `u` or `v`, two four-digit escapes that form a surrogate pair are one
+                // character. Braced escapes never pair up, and nothing pairs up without those flags.
                 if (0xD800..=0xDBFF).contains(&code_point)
                     && self.any_unicode_mode
                     && self.peek() == Some(b'\\')
@@ -767,7 +794,7 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// `scanUnicodeEscape`, at the backslash of a `\u`. `None` for its -1.
+    /// `scanUnicodeEscape`, at the backslash of a `\u`. Returns `None` where tsgo returns -1.
     fn scan_unicode_escape(&mut self, should_emit_invalid_escape_error: bool) -> Option<u32> {
         self.pos += 2;
         let start = self.pos;
@@ -775,7 +802,7 @@ impl<'a> RegExpParser<'a> {
         if extended {
             self.pos += 1;
         }
-        // `scanHexDigits`: four, or in braces as many as there are and at least one.
+        // `scanHexDigits`: exactly four digits, or one or more in braces.
         let digits_start = self.pos;
         while (extended || self.pos < digits_start + 4)
             && self.peek().is_some_and(|digit| digit.is_ascii_hexdigit())
@@ -828,10 +855,11 @@ impl<'a> RegExpParser<'a> {
     /// `scanGroupName`, past the `<`.
     fn scan_group_name(&mut self, is_reference: bool) {
         let start = self.pos;
-        let name = self.scan_identifier();
-        if self.pos == start {
+        let Some(name) = self.scan_identifier() else {
             self.error(1514, self.pos, 0);
-        } else if is_reference {
+            return;
+        };
+        if is_reference {
             self.group_name_references.push((start, self.pos, name));
         } else if self
             .named_capturing_groups
@@ -840,32 +868,42 @@ impl<'a> RegExpParser<'a> {
         {
             self.error(1515, start, self.pos - start);
         } else {
+            // An earlier group of this name can only be in another alternative. Below ES2018 the group is an error already.
+            if (ScriptTarget::ES2018..ScriptTarget::ES2025).contains(&self.target)
+                && self.group_specifiers.contains(&name)
+            {
+                self.error_with(18063, start, self.pos - start, || vec![b"es2025".to_vec()]);
+            }
             self.named_capturing_groups
                 .push(self.group_specifiers.len());
             self.group_specifiers.push(name);
         }
     }
 
-    /// `scanIdentifier`, `scanIdentifierParts`: the name, with its escapes decoded. It cannot start
-    /// with an escape.
-    fn scan_identifier(&mut self) -> Cow<'a, [u8]> {
+    /// `scanIdentifier`, `scanIdentifierParts` for a group name. Returns the name with its escapes decoded.
+    fn scan_identifier(&mut self) -> Option<Cow<'a, [u8]>> {
         let text = self.text;
         let start = self.pos;
         let (mut ch, mut size) = decode_rune(&text[self.pos..]);
-        if !is_identifier_start(ch) {
-            return Cow::Borrowed(&text[start..start]);
-        }
-        loop {
-            self.pos += size;
-            (ch, size) = decode_rune(&text[self.pos..]);
-            if !is_identifier_part(ch) {
-                break;
+        let mut name = Vec::new();
+        if is_identifier_start(ch) {
+            loop {
+                self.pos += size;
+                (ch, size) = decode_rune(&text[self.pos..]);
+                if !is_identifier_part(ch) {
+                    break;
+                }
             }
+            if ch != BACKSLASH {
+                return Some(Cow::Borrowed(&text[start..self.pos]));
+            }
+            name.extend_from_slice(&text[start..self.pos]);
+        } else if ch == BACKSLASH {
+            let escaped = self.scan_identifier_escape(is_identifier_start)?;
+            name.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            return None;
         }
-        if ch != BACKSLASH {
-            return Cow::Borrowed(&text[start..self.pos]);
-        }
-        let mut name = text[start..self.pos].to_vec();
         let mut start = self.pos;
         loop {
             let (ch, size) = decode_rune(&text[self.pos..]);
@@ -873,21 +911,46 @@ impl<'a> RegExpParser<'a> {
                 self.pos += size;
                 continue;
             }
+            let escape_start = self.pos;
             if ch == BACKSLASH
-                && let Some(escaped) = self.peek_unicode_escape()
-                && is_identifier_part(escaped)
-                && let Some(escaped) = char::from_u32(escaped)
+                && let Some(escaped) = self.scan_identifier_escape(is_identifier_part)
             {
-                name.extend_from_slice(&text[start..self.pos]);
+                name.extend_from_slice(&text[start..escape_start]);
                 name.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
-                self.scan_unicode_escape(true);
                 start = self.pos;
                 continue;
             }
             break;
         }
         name.extend_from_slice(&text[start..self.pos]);
-        Cow::Owned(name)
+        Some(Cow::Owned(name))
+    }
+
+    /// `scanIdentifierEscape`, at a backslash. A group name may also spell a character as two `\uXXXX` surrogates,
+    /// with or without `u` or `v`.
+    fn scan_identifier_escape(&mut self, is_valid: fn(u32) -> bool) -> Option<char> {
+        let escaped = self.peek_unicode_escape()?;
+        if is_valid(escaped) {
+            self.scan_unicode_escape(true);
+            return char::from_u32(escaped);
+        }
+        if self.peek_at(2) == Some(b'{') || !(0xD800..=0xDBFF).contains(&escaped) {
+            return None;
+        }
+        let save_pos = self.pos;
+        self.scan_unicode_escape(false);
+        if self.peek() == Some(b'\\')
+            && self.peek_at(2) != Some(b'{')
+            && let Some(low @ 0xDC00..=0xDFFF) = self.peek_unicode_escape()
+        {
+            let code_point = 0x10000 + ((escaped - 0xD800) << 10) + (low - 0xDC00);
+            if is_valid(code_point) {
+                self.scan_unicode_escape(false);
+                return char::from_u32(code_point);
+            }
+        }
+        self.pos = save_pos;
+        None
     }
 
     /// `isClassContentExit` for the next character.
@@ -920,8 +983,8 @@ impl<'a> RegExpParser<'a> {
                 self.error(1516, max_start, self.pos - max_start);
                 continue;
             }
-            // The empty string decodes as U+FFFD with length 0, which equals its own length, so it
-            // is compared like a single character.
+            // tsgo decodes the empty string as U+FFFD with length 0, which equals the string's
+            // length, so it's compared like a single character.
             let max_character = if max_character == ClassAtom::None {
                 ClassAtom::Char(RUNE_ERROR)
             } else {
@@ -935,7 +998,7 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// `--` or `&&` is next.
+    /// True if `--` or `&&` is next.
     fn is_at_class_set_operator(&self) -> bool {
         matches!(
             (self.peek(), self.peek_at(1)),
@@ -943,14 +1006,15 @@ impl<'a> RegExpParser<'a> {
         )
     }
 
-    /// `scanClassSetExpression`: `'^'? (ClassUnion | ClassIntersection | ClassSubtraction)`, the
-    /// contents of brackets with `v`. A class nested in it is scanned by the same loop: tsgo
-    /// recurses, on a stack that grows.
+    /// `scanClassSetExpression`: `'^'? (ClassUnion | ClassIntersection | ClassSubtraction)`, the contents of
+    /// brackets with `v`. A nested class is scanned by the same loop. tsgo recurses instead, on a stack that grows.
     ///
-    /// Sets `may_contain_strings` to whether it can match more than one character at once. A union
-    /// can if any of its operands can, an intersection if all of them can, a subtraction if the
-    /// first can; `\q{..}` can unless each alternative is one character, `\p{..}` if it is a
-    /// property of strings.
+    /// Sets `may_contain_strings` to true if the expression can match more than one character at a time:
+    /// - a union, if any operand can
+    /// - an intersection, if all operands can
+    /// - a subtraction, if the first operand can
+    /// - `\q{..}`, unless every alternative is one character
+    /// - `\p{..}`, if it's a property of strings
     fn scan_class_set_expression(&mut self) {
         let mut enclosing: Vec<ClassSetExpression> = Vec::new();
         let (mut class, mut calls_operand) = self.start_class_set_expression();
@@ -958,7 +1022,7 @@ impl<'a> RegExpParser<'a> {
             let operand = if calls_operand {
                 self.scan_class_set_operand()
             } else {
-                // The rest of the `scanClassSetOperand` that called it.
+                // Finish the `scanClassSetOperand` that called this expression.
                 let Some(outer) = enclosing.pop() else {
                     return;
                 };
@@ -979,8 +1043,8 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// `scanClassSetExpression`, up to its first call of `scanClassSetOperand`. False: it returned
-    /// without another call.
+    /// `scanClassSetExpression` up to its first `scanClassSetOperand` call. The flag is false if it
+    /// returned without making that call.
     fn start_class_set_expression(&mut self) -> (ClassSetExpression, bool) {
         let is_character_complement = self.peek() == Some(b'^');
         if is_character_complement {
@@ -991,7 +1055,6 @@ impl<'a> RegExpParser<'a> {
             expression_may_contain_strings: false,
             sub_expression_may_contain_strings: false,
             start: self.pos,
-            first: self.peek().unwrap_or(0),
             operand: ClassAtom::None,
             continues_after: ClassSetOperand::First,
         };
@@ -1007,8 +1070,8 @@ impl<'a> RegExpParser<'a> {
         (class, true)
     }
 
-    /// `scanClassSetExpression`, from where `scanClassSetOperand` returned `operand` up to the next
-    /// call of it. False: it returned without another call.
+    /// `scanClassSetExpression` from where `scanClassSetOperand` returned `operand` up to the next
+    /// call. Returns false if it returned without another call.
     fn continue_class_set_expression(
         &mut self,
         class: &mut ClassSetExpression,
@@ -1040,8 +1103,6 @@ impl<'a> RegExpParser<'a> {
                                 ClassSetExpressionType::ClassIntersection,
                             );
                         }
-                        // tsgo names the character the expression starts with, not the `&`.
-                        self.error_unexpected(self.pos, class.first);
                     }
                     _ => {
                         if is_character_complement && self.may_contain_strings {
@@ -1069,6 +1130,10 @@ impl<'a> RegExpParser<'a> {
             }
             ClassSetOperand::Union => {
                 class.operand = operand;
+                if is_character_complement && self.may_contain_strings {
+                    self.error(1518, class.start, self.pos - class.start);
+                }
+                class.expression_may_contain_strings |= self.may_contain_strings;
                 self.scan_class_union(class, false)
             }
             ClassSetOperand::SubExpression(expression_type) => {
@@ -1080,8 +1145,8 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// The loop of `scanClassSetExpression`, up to the next call of `scanClassSetOperand`. False:
-    /// it returned without another call. `is_after_range`: the loop continues after its `switch`.
+    /// `scanClassSetExpression`'s loop up to the next `scanClassSetOperand` call. Returns false if it
+    /// returned without another call. With `is_after_range`, the loop resumes after its `switch`.
     fn scan_class_union(
         &mut self,
         class: &mut ClassSetExpression,
@@ -1108,21 +1173,15 @@ impl<'a> RegExpParser<'a> {
                     class.continues_after = ClassSetOperand::RangeEnd(self.pos);
                     return true;
                 }
-                b'&' if is_at_switch => {
+                b'&' if is_at_switch && self.peek_at(1) == Some(b'&') => {
                     class.start = self.pos;
-                    self.pos += 1;
+                    self.pos += 2;
+                    self.error(1519, self.pos - 2, 2);
                     if self.peek() == Some(b'&') {
+                        self.error_unexpected(self.pos, ch);
                         self.pos += 1;
-                        self.error(1519, self.pos - 2, 2);
-                        if self.peek() == Some(b'&') {
-                            self.error_unexpected(self.pos, ch);
-                            self.pos += 1;
-                        }
-                        class.operand = ClassAtom::Text;
-                    } else {
-                        self.error_unexpected(self.pos - 1, ch);
-                        class.operand = ClassAtom::Char(u32::from(ch));
                     }
+                    class.operand = ClassAtom::Text;
                     continue;
                 }
                 _ => {}
@@ -1145,8 +1204,8 @@ impl<'a> RegExpParser<'a> {
     }
 
     /// `scanClassSetSubExpression`: `('&&' ClassSetOperand)+` or `('--' ClassSetOperand)+`, after
-    /// an operand and up to the next call of `scanClassSetOperand`. False: it returned without
-    /// another call, and so did the `scanClassSetExpression` that called it.
+    /// an operand and up to the next `scanClassSetOperand` call. Returns false if it returned
+    /// without another call, and so did the `scanClassSetExpression` that called it.
     fn scan_class_set_sub_expression(
         &mut self,
         class: &mut ClassSetExpression,
@@ -1180,7 +1239,7 @@ impl<'a> RegExpParser<'a> {
                         self.error_unexpected(self.pos - 1, b'&');
                     }
                 }
-                // The operator is expected.
+                // Expected the operator.
                 _ => self.error_with(1005, self.pos, 0, || {
                     vec![
                         match expression_type {
@@ -1210,7 +1269,7 @@ impl<'a> RegExpParser<'a> {
     }
 
     /// `scanClassSetOperand`: a class in brackets, a class escape, `\q{..}`, or a character.
-    /// `None`: the contents of a class in brackets are next.
+    /// Returns `None` if the contents of a class in brackets are next.
     fn scan_class_set_operand(&mut self) -> Option<ClassAtom> {
         self.may_contain_strings = false;
         Some(match self.peek() {
@@ -1267,8 +1326,8 @@ impl<'a> RegExpParser<'a> {
         }
     }
 
-    /// `scanClassSetCharacter`: a character that is not a syntax character of classes and not a
-    /// doubled punctuator, or an escape.
+    /// `scanClassSetCharacter`: an escape, or a character that's neither a class syntax character
+    /// nor a doubled punctuator.
     fn scan_class_set_character(&mut self) -> ClassAtom {
         let Some(ch) = self.peek() else {
             return ClassAtom::None;
@@ -1287,7 +1346,7 @@ impl<'a> RegExpParser<'a> {
                     self.pos += 1;
                     ClassAtom::Char(u32::from(inner))
                 }
-                _ => self.scan_character_escape(false),
+                _ => self.scan_character_escape(EscapePlace::Class),
             };
         }
         if self.peek_at(1) == Some(ch)
@@ -1342,7 +1401,7 @@ impl<'a> RegExpParser<'a> {
                 ClassAtom::Char(u32::from(b'-'))
             }
             _ if self.scan_character_class_escape() => ClassAtom::None,
-            _ => self.scan_character_escape(false),
+            _ => self.scan_character_escape(EscapePlace::Class),
         }
     }
 
@@ -1387,23 +1446,27 @@ impl<'a> RegExpParser<'a> {
                 let property_value = self.scan_word_characters();
                 if self.pos == property_value_start {
                     self.error(1525, self.pos, 0);
-                } else if let Some(&is_general_category) = values
-                    && !match is_general_category {
-                        true => GENERAL_CATEGORY_VALUES.contains(property_value),
-                        false => SCRIPT_VALUES.contains(property_value),
+                } else if let Some(&value_set) = values
+                    && !match value_set {
+                        UnicodeValueSet::GeneralCategory => {
+                            GENERAL_CATEGORY_VALUES.contains(property_value)
+                        }
+                        UnicodeValueSet::Script => SCRIPT_VALUES.contains(property_value),
                     }
                 {
                     let (start, length) = (property_value_start, property_value.len());
                     self.error(1526, start, length);
                     // `getSpellingSuggestionForUnicodePropertyValue`
-                    match is_general_category {
-                        true => self.suggest(
+                    match value_set {
+                        UnicodeValueSet::GeneralCategory => self.suggest(
                             start,
                             length,
                             property_value,
                             GENERAL_CATEGORY_VALUES.iter(),
                         ),
-                        false => self.suggest(start, length, property_value, SCRIPT_VALUES.iter()),
+                        UnicodeValueSet::Script => {
+                            self.suggest(start, length, property_value, SCRIPT_VALUES.iter())
+                        }
                     }
                 }
             } else if self.pos == property_name_or_value_start {
@@ -1477,9 +1540,11 @@ impl<'a> RegExpParser<'a> {
             return ClassAtom::None;
         }
         let (ch, size) = decode_rune(&self.text[self.pos..]);
+        // A U+FFFD in the text has length 3. Only the one of length 1 stands for invalid UTF-8.
+        let is_invalid = ch == RUNE_ERROR && size == 1;
         if self.any_unicode_mode {
             self.pos += size;
-            return if ch == RUNE_ERROR {
+            return if is_invalid {
                 ClassAtom::None
             } else {
                 ClassAtom::Char(ch)
@@ -1489,8 +1554,8 @@ impl<'a> RegExpParser<'a> {
             self.pos += size;
             return ClassAtom::Char(std::mem::take(&mut self.pending_low_surrogate));
         }
-        if ch == RUNE_ERROR {
-            // One byte of it.
+        if is_invalid {
+            // Invalid UTF-8: consume one byte.
             self.pos += 1;
             return ClassAtom::Char(u32::from(self.text[self.pos - 1]));
         }
@@ -1522,7 +1587,7 @@ impl<'a> RegExpParser<'a> {
     }
 }
 
-/// `compareDecimalStrings`: numbers of any length.
+/// `compareDecimalStrings`. Handles numbers of any length.
 fn compare_decimal_strings(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     fn without_leading_zeros(digits: &[u8]) -> &[u8] {
         &digits[digits
@@ -1534,7 +1599,7 @@ fn compare_decimal_strings(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-/// `strconv.ParseInt(digits, 16, 32)`: an overflowing value is only known to be large.
+/// `strconv.ParseInt(digits, 16, 32)`. Saturates, so an overflowing value is only known to be large.
 fn parse_hex(digits: &[u8]) -> u32 {
     digits.iter().fold(0u32, |value, &digit| {
         value
@@ -1572,6 +1637,17 @@ fn decode_rune(text: &[u8]) -> (u32, usize) {
     (ch, size)
 }
 
+#[inline(never)]
+fn runes_of(text: &[u8]) -> Vec<char> {
+    if text.is_ascii() {
+        return text.iter().map(|&byte| char::from(byte)).collect();
+    }
+    let invalid = |chunk: &std::str::Utf8Chunk| !chunk.invalid().is_empty();
+    text.utf8_chunks()
+        .flat_map(|c| c.valid().chars().chain(invalid(&c).then_some('\u{FFFD}')))
+        .collect()
+}
+
 /// `GetSpellingSuggestion`
 pub fn get_spelling_suggestion<'c, T: Copy>(
     name: &[u8],
@@ -1579,26 +1655,81 @@ pub fn get_spelling_suggestion<'c, T: Copy>(
     get_name: impl Fn(T) -> &'c [u8],
     compare: impl Fn(T, T) -> std::cmp::Ordering,
 ) -> Option<T> {
-    let runes = |text: &[u8]| -> Vec<char> {
-        let invalid = |chunk: &std::str::Utf8Chunk| !chunk.invalid().is_empty();
-        text.utf8_chunks()
-            .flat_map(|c| c.valid().chars().chain(invalid(&c).then_some('\u{FFFD}')))
-            .collect()
-    };
-    let name_runes = runes(name);
-    let maximum_length_difference = 2.max((name_runes.len() as f64 * 0.34) as usize);
-    // A candidate with a greater distance is not suggested.
-    let mut best_distance = (name_runes.len() as f64 * 0.4).floor() + 0.9;
+    let mut closest = Closest::to(name);
     let mut best: Option<T> = None;
     for candidate in candidates {
-        let candidate_name = get_name(candidate);
-        if candidate_name.is_empty()
-            || candidate_name.len().abs_diff(name_runes.len()) > maximum_length_difference
-            || candidate_name == name
-        {
-            continue;
+        let is_better = match closest.compare_with(get_name(candidate)) {
+            None => false,
+            Some(std::cmp::Ordering::Less) => true,
+            Some(_) => best.is_none_or(|best| compare(candidate, best).is_lt()),
+        };
+        if is_better {
+            best = Some(candidate);
         }
-        let candidate_runes = runes(candidate_name);
+    }
+    best
+}
+
+/// The same for both cases of a letter.
+fn class_of(byte: u8) -> usize {
+    usize::from(byte.to_ascii_lowercase() & 63)
+}
+
+/// The part of `GetSpellingSuggestion` that only looks at the names.
+struct Closest<'n> {
+    name: &'n [u8],
+    name_runes: Vec<char>,
+    maximum_length_difference: usize,
+    /// For each [`class_of`] a character, the positions in the name that hold one. Only for up to 64 ASCII characters.
+    positions: Option<[u64; 64]>,
+    /// The distance of the closest candidate so far. Candidates farther away than this aren't suggested.
+    best_distance: f64,
+}
+
+impl<'n> Closest<'n> {
+    fn to(name: &'n [u8]) -> Self {
+        let name_runes = runes_of(name);
+        let positions = (name.len() <= 64 && name.is_ascii()).then(|| {
+            let mut positions = [0; 64];
+            for (at, &byte) in name.iter().enumerate() {
+                positions[class_of(byte)] |= 1 << at;
+            }
+            positions
+        });
+        Closest {
+            name,
+            maximum_length_difference: 2.max((name_runes.len() as f64 * 0.34) as usize),
+            positions,
+            best_distance: (name_runes.len() as f64 * 0.4).floor() + 0.9,
+            name_runes,
+        }
+    }
+
+    /// How far `candidate_name` is from the name, unless it's farther away than `best_distance` or isn't compared at all.
+    #[inline(never)]
+    fn distance_of(&self, candidate_name: &[u8]) -> Option<f64> {
+        let name_runes = &self.name_runes[..];
+        if candidate_name.is_empty()
+            || candidate_name.len().abs_diff(name_runes.len()) > self.maximum_length_difference
+            || candidate_name == self.name
+        {
+            return None;
+        }
+        // FOR SPEED: a character outside the longest common subsequence, whatever its case, is inserted or deleted on the
+        // way from one name to the other, which costs 1. Most names of a like length hold too many of them.
+        if let Some(positions) = &self.positions
+            && candidate_name.is_ascii()
+        {
+            let unmatched = candidate_name.iter().fold(u64::MAX, |unmatched, &byte| {
+                let matched = unmatched & positions[class_of(byte)];
+                unmatched.wrapping_add(matched) | (unmatched - matched)
+            });
+            let common = unmatched.count_zeros() as usize;
+            if (name_runes.len() + candidate_name.len() - 2 * common) as f64 > self.best_distance {
+                return None;
+            }
+        }
+        let candidate_runes = runes_of(candidate_name);
         // Two-letter names are easy to distinguish, unless they differ only by case.
         let lower = |runes: &[char]| {
             runes
@@ -1606,21 +1737,22 @@ pub fn get_spelling_suggestion<'c, T: Copy>(
                 .flat_map(|c| c.to_lowercase())
                 .collect::<Vec<_>>()
         };
-        if candidate_name.len() < 3 && lower(&candidate_runes) != lower(&name_runes) {
-            continue;
+        if candidate_name.len() < 3 && lower(&candidate_runes) != lower(name_runes) {
+            return None;
         }
-        let Some(distance) = levenshtein_with_max(&name_runes, &candidate_runes, best_distance)
-        else {
-            continue;
-        };
-        if distance < best_distance {
-            best_distance = distance;
-            best = Some(candidate);
-        } else if best.is_none_or(|best| compare(candidate, best).is_lt()) {
-            best = Some(candidate);
-        }
+        levenshtein_with_max(name_runes, &candidate_runes, self.best_distance)
     }
-    best
+
+    /// Returns `Less` if `candidate_name` is closer to the name than every candidate before it, and `None` if it can't
+    /// be suggested.
+    fn compare_with(&mut self, candidate_name: &[u8]) -> Option<std::cmp::Ordering> {
+        let distance = self.distance_of(candidate_name)?;
+        if distance < self.best_distance {
+            self.best_distance = distance;
+            return Some(std::cmp::Ordering::Less);
+        }
+        Some(std::cmp::Ordering::Equal)
+    }
 }
 
 /// `GetSpellingSuggestionForStrings`
@@ -1631,8 +1763,8 @@ pub(super) fn spelling_suggestion<'c>(
     get_spelling_suggestion(name, candidates, |c| c, |a, b| a.cmp(b)).map(|best| best.to_vec())
 }
 
-/// `levenshteinWithMax`: a substitution costs 2, and a case change costs almost nothing. `None` for
-/// its -1: more than `max_value`.
+/// `levenshteinWithMax`: a substitution costs 2, and a case change costs almost nothing. Returns
+/// `None` where tsgo returns -1, when the distance exceeds `max_value`.
 fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64> {
     let mut previous: Vec<f64> = (0..=s2.len()).map(|j| j as f64).collect();
     let mut current = vec![0.0; s2.len() + 1];
@@ -1655,12 +1787,11 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
             let distance = if c1 == c2 {
                 previous[j - 1]
             } else {
-                let substitution = previous[j - 1]
-                    + if c1.to_lowercase().eq(c2.to_lowercase()) {
-                        0.1
-                    } else {
-                        2.0
-                    };
+                let differs_by_case = match c1.is_ascii() && c2.is_ascii() {
+                    true => c1.eq_ignore_ascii_case(&c2),
+                    false => c1.to_lowercase().eq(c2.to_lowercase()),
+                };
+                let substitution = previous[j - 1] + if differs_by_case { 0.1 } else { 2.0 };
                 (previous[j] + 1.0)
                     .min(current[j - 1] + 1.0)
                     .min(substitution)
@@ -1680,12 +1811,18 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
     (distance <= max_value).then_some(distance)
 }
 
+#[derive(Clone, Copy)]
+enum UnicodeValueSet {
+    GeneralCategory,
+    Script,
+}
+
 bun_core::comptime_string_map! {
-    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set. `true`: `General_Category` values. `false`:
-    /// `Script` values, which `Script_Extensions` also accepts.
-    static NON_BINARY_UNICODE_PROPERTIES: bool = {
-        b"General_Category" => true, b"gc" => true,
-        b"Script" => false, b"sc" => false, b"Script_Extensions" => false, b"scx" => false,
+    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set.
+    static NON_BINARY_UNICODE_PROPERTIES: UnicodeValueSet = {
+        b"General_Category" => UnicodeValueSet::GeneralCategory, b"gc" => UnicodeValueSet::GeneralCategory,
+        b"Script" => UnicodeValueSet::Script, b"sc" => UnicodeValueSet::Script,
+        b"Script_Extensions" => UnicodeValueSet::Script, b"scx" => UnicodeValueSet::Script,
     };
 }
 
@@ -1761,4 +1898,74 @@ bun_core::comptime_string_set! {
         "Warang_Citi", "Wcho", "Wancho", "Xpeo", "Old_Persian", "Xsux", "Cuneiform", "Yezi", "Yezidi", "Yiii", "Yi", "Zanb",
         "Zanabazar_Square", "Zinh", "Inherited", "Qaai", "Zyyy", "Common", "Zzzz", "Unknown",
     };
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::{Closest, levenshtein_with_max, runes_of};
+
+    fn names() -> Vec<Vec<u8>> {
+        let written: [&[u8]; 12] = [
+            b"parseInt",
+            b"parseFloat",
+            b"queueMicrotask",
+            b"Promise",
+            b"promises",
+            b"total_sum",
+            b"$total",
+            b"ab",
+            b"Ab",
+            b"x1",
+            b"lastIndexOf",
+            "na\u{ef}ve".as_bytes(),
+        ];
+        let mut names: Vec<Vec<u8>> = written.iter().map(|name| name.to_vec()).collect();
+        let mut state = 1u32;
+        for name in written.iter().filter(|name| name.is_ascii()) {
+            for _ in 0..24 {
+                let mut changed = name.to_vec();
+                for _ in 0..1 + state % 3 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let at = (state >> 8) as usize % changed.len();
+                    match state >> 28 {
+                        0..=4 => changed.insert(at, b'a' + (state >> 16) as u8 % 26),
+                        5..=8 if changed.len() > 1 => drop(changed.remove(at)),
+                        9..=12 => changed[at] = b'A' + (state >> 16) as u8 % 26,
+                        _ => changed[at] ^= 0x20 * u8::from(changed[at].is_ascii_alphabetic()),
+                    }
+                }
+                names.push(changed);
+            }
+        }
+        names
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe code, 76,000 pairs of names five times")]
+    fn characters_refuse_only_names_that_are_too_far_apart() {
+        let names = names();
+        let mut accepted = 0;
+        for name in &names {
+            let runes = runes_of(name);
+            let most = 2.max((runes.len() as f64 * 0.34) as usize);
+            for candidate in &names {
+                let is_compared = candidate.len().abs_diff(runes.len()) <= most
+                    && candidate != name
+                    && (candidate.len() >= 3 || candidate.eq_ignore_ascii_case(name));
+                for best_distance in [0.9, 1.9, 2.9, 4.9, 6.9] {
+                    let distance =
+                        || levenshtein_with_max(&runes, &runes_of(candidate), best_distance);
+                    let expected = is_compared.then(distance).flatten();
+                    let closest = Closest {
+                        best_distance,
+                        ..Closest::to(name)
+                    };
+                    let found = closest.distance_of(candidate);
+                    assert_eq!(found, expected, "{name:?} {candidate:?} {best_distance}");
+                    accepted += usize::from(found.is_some());
+                }
+            }
+        }
+        assert!(accepted > 1000);
+    }
 }

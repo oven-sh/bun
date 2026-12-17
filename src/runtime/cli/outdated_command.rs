@@ -20,7 +20,8 @@ struct GroupedOutdatedInfo {
     grouped_workspace_names: Option<Box<[u8]>>,
 }
 
-/// Between the two names of an aliased dependency: `"my-alias": "npm:dep@1.0.0"` is listed as `my-alias@npm:dep`.
+/// Printed between the two names of an aliased dependency: `"my-alias": "npm:dep@1.0.0"` is listed
+/// as `my-alias@npm:dep`.
 const ALIAS_SEPARATOR: &str = "@npm:";
 
 /// A name as a cell prints it. Widths are taken from this text, not from the raw name.
@@ -134,9 +135,6 @@ impl OutdatedCommand {
                 let root_pkg_id = manager
                     .root_package_id
                     .get(&manager.lockfile, manager.workspace_name_hash);
-                if root_pkg_id == bun_install::INVALID_PACKAGE_ID {
-                    return Ok(());
-                }
                 (vec![root_pkg_id], false)
             };
         populate_manifest_cache::populate_manifest_cache(
@@ -166,11 +164,11 @@ impl OutdatedCommand {
         let pkg_names_buf = manager.lockfile.buffers.string_bytes.as_slice();
         let string_buf = declared.string_bytes();
         // (name hash, catalog name hash, behavior)
-        let catalog_key = |item: &DeclaredDependency| {
+        let catalog_key = |item: &DeclaredDependency, catalog_name: &[u8]| {
             let dep = declared.dependency(item);
             (
                 hash(dep.name.slice(string_buf)),
-                hash(dep.version.catalog().slice(string_buf)),
+                hash(catalog_name),
                 dep.behavior,
             )
         };
@@ -180,9 +178,9 @@ impl OutdatedCommand {
             bun_collections::HashMap::new();
 
         for item in outdated_items {
-            if declared.dependency(item).version.tag == dependency::Tag::Catalog {
+            if let dependency::Value::Catalog(catalog) = &declared.dependency(item).version.value {
                 catalog_map
-                    .entry(catalog_key(item))
+                    .entry(catalog_key(item, catalog.slice(string_buf)))
                     .or_default()
                     .push(item.workspace_pkg_id);
             } else {
@@ -195,11 +193,12 @@ impl OutdatedCommand {
 
         // One row per catalog entry, at the first workspace that uses it.
         for item in outdated_items {
-            let version = &declared.dependency(item).version;
-            if version.tag != dependency::Tag::Catalog {
+            let dependency::Value::Catalog(catalog) = &declared.dependency(item).version.value
+            else {
                 continue;
-            }
-            let Some(workspace_list) = catalog_map.get(&catalog_key(item)) else {
+            };
+            let cat_name = catalog.slice(string_buf);
+            let Some(workspace_list) = catalog_map.get(&catalog_key(item, cat_name)) else {
                 continue;
             };
             if workspace_list[0] != item.workspace_pkg_id {
@@ -207,7 +206,6 @@ impl OutdatedCommand {
             }
             let mut workspace_names: Vec<u8> = Vec::new();
 
-            let cat_name = version.catalog().slice(string_buf);
             if !cat_name.is_empty() {
                 workspace_names.extend_from_slice(b"catalog:");
                 workspace_names.extend_from_slice(cat_name);
@@ -219,7 +217,7 @@ impl OutdatedCommand {
                 if i > 0 {
                     workspace_names.extend_from_slice(b", ");
                 }
-                let workspace_name = pkg_names[workspace_id as usize].slice(pkg_names_buf);
+                let workspace_name = pkg_names[workspace_id].slice(pkg_names_buf);
                 workspace_names.extend_from_slice(workspace_name);
             }
             workspace_names.push(b')');
@@ -246,7 +244,7 @@ impl OutdatedCommand {
             match arg {
                 b"" => {}
                 b"*" | b"**" => package_patterns.push(FilterType::All),
-                // As a glob, `*` stops at the `/` of a scoped name.
+                // As a glob, `*` would stop at the `/` of a scoped name.
                 b"!*" | b"!**" => return None,
                 _ => package_patterns.push(FilterType::Name(arg)),
             }
@@ -277,10 +275,10 @@ impl OutdatedCommand {
         for row in declared.rows() {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let dep = declared.dependency(row);
-            let resolution = manager.lockfile.packages.items_resolution()[row.package_id as usize];
+            let resolution = manager.lockfile.packages.items_resolution()[row.package_id];
 
             let package_name =
-                manager.lockfile.packages.items_name()[row.package_id as usize].slice(string_buf);
+                manager.lockfile.packages.items_name()[row.package_id].slice(string_buf);
             let dep_name = dep.name.slice(declared.string_bytes());
             let alias = (dep_name != package_name).then_some(dep_name);
 
@@ -289,12 +287,10 @@ impl OutdatedCommand {
             }
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
-            let mut expired = false;
-            let Some(manifest) = manager.manifests.by_name_allow_expired(
+            let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,
                 package_name,
-                Some(&mut expired),
                 needs_extended,
             ) else {
                 continue;
@@ -345,9 +341,8 @@ impl OutdatedCommand {
                 fit(column, version_len + if filtered { " *".len() } else { 0 });
             }
 
-            let workspace_name = manager.lockfile.packages.items_name()
-                [row.workspace_pkg_id as usize]
-                .slice(string_buf);
+            let workspace_name =
+                manager.lockfile.packages.items_name()[row.workspace_pkg_id].slice(string_buf);
             fit(4, printed_width(&printed(workspace_name)));
 
             outdated_ids.push(*row);
@@ -394,7 +389,6 @@ impl OutdatedCommand {
         let table = Table::<COLUMN_LEFT_PAD, COLUMN_RIGHT_PAD, ENABLE_ANSI_COLORS>::init(
             &COLUMN_NAMES[..columns],
             &outdated.column_inside_lengths[..columns],
-            "blue",
         );
         let symbols = TableSymbols {
             enable_ansi_colors: ENABLE_ANSI_COLORS,
@@ -433,16 +427,14 @@ impl OutdatedCommand {
                 }
 
                 let package_name =
-                    manager.lockfile.packages.items_name()[package_id as usize].slice(string_buf);
-                let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
+                    manager.lockfile.packages.items_name()[package_id].slice(string_buf);
+                let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
                 let scope = manager.options.scope_for_package_name(package_name).clone();
-                let mut expired = false;
-                let Some(manifest) = manager.manifests.by_name_allow_expired(
+                let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                     cache_ctx,
                     &scope,
                     package_name,
-                    Some(&mut expired),
                     needs_extended,
                 ) else {
                     continue;
@@ -505,7 +497,7 @@ impl OutdatedCommand {
                     let workspace_name: &[u8] = if let Some(names) = &item.grouped_workspace_names {
                         names
                     } else {
-                        manager.lockfile.packages.items_name()[item.dep.workspace_pkg_id as usize]
+                        manager.lockfile.packages.items_name()[item.dep.workspace_pkg_id]
                             .slice(string_buf)
                     };
                     let workspace_name = printed(workspace_name);

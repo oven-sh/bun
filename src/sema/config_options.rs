@@ -1,5 +1,6 @@
 //! Validates the `compilerOptions` of a config file: unknown options and values of the wrong type.
 
+use crate::config::is_network_path_value;
 use crate::hir::{ExprId, PropId};
 use crate::json::{Json, TsConfigSourceFile};
 
@@ -22,15 +23,15 @@ pub(crate) enum Kind {
     Number,
     Object,
     List(Element),
-    /// A string or a list of them. Not `null` (`DisallowNullOrUndefined`).
+    /// A string or a list of strings. Not `null` (`DisallowNullOrUndefined`).
     ListOrElement,
     /// The allowed values, and the formerly allowed values. Case-insensitive.
     OneOf(&'static [&'static [u8]], &'static [&'static [u8]]),
 }
 
 bun_core::comptime_string_map! {
-    /// `CommandLineCompilerOptionsMap`, without the command-line-only options: maps the lowercased
-    /// name to the name and the kind of value it accepts.
+    /// `CommandLineCompilerOptionsMap`, without the command-line-only options. Maps the lowercased name to the name and
+    /// the kind of value it accepts.
     static OPTIONS: (&'static [u8], Kind) = {
         b"all" => (b"all", Kind::Boolean),
         b"allowarbitraryextensions" => (b"allowArbitraryExtensions", Kind::Boolean),
@@ -52,6 +53,7 @@ bun_core::comptime_string_map! {
         b"declarationmap" => (b"declarationMap", Kind::Boolean),
         b"deduplicatepackages" => (b"deduplicatePackages", Kind::Boolean),
         b"diagnostics" => (b"diagnostics", Kind::Boolean),
+        b"disabledynamicimportextensionrewriting" => (b"disableDynamicImportExtensionRewriting", Kind::Boolean),
         b"disablereferencedprojectload" => (b"disableReferencedProjectLoad", Kind::Boolean),
         b"disablesizelimit" => (b"disableSizeLimit", Kind::Boolean),
         b"disablesolutionsearching" => (b"disableSolutionSearching", Kind::Boolean),
@@ -67,8 +69,8 @@ bun_core::comptime_string_map! {
         b"explainfiles" => (b"explainFiles", Kind::Boolean),
         b"extendeddiagnostics" => (b"extendedDiagnostics", Kind::Boolean),
         b"forceconsistentcasinginfilenames" => (b"forceConsistentCasingInFileNames", Kind::Boolean),
-        b"generatecpuprofile" => (b"generateCpuProfile", Kind::String),
-        b"generatetrace" => (b"generateTrace", Kind::String),
+        b"generatecpuprofile" => (b"generateCpuProfile", Kind::FilePath),
+        b"generatetrace" => (b"generateTrace", Kind::FilePath),
         b"ignoredeprecations" => (b"ignoreDeprecations", Kind::String),
         b"importhelpers" => (b"importHelpers", Kind::Boolean),
         b"incremental" => (b"incremental", Kind::Boolean),
@@ -120,12 +122,12 @@ bun_core::comptime_string_map! {
         b"outfile" => (b"outFile", Kind::FilePath),
         b"paths" => (b"paths", Kind::Object),
         b"plugins" => (b"plugins", Kind::List(Element::Object)),
-        b"pprofdir" => (b"pprofDir", Kind::String),
+        b"pprofdir" => (b"pprofDir", Kind::FilePath),
         b"preserveconstenums" => (b"preserveConstEnums", Kind::Boolean),
         b"preservesymlinks" => (b"preserveSymlinks", Kind::Boolean),
         b"preservewatchoutput" => (b"preserveWatchOutput", Kind::Boolean),
         b"pretty" => (b"pretty", Kind::Boolean),
-        b"project" => (b"project", Kind::String),
+        b"project" => (b"project", Kind::FilePath),
         b"quiet" => (b"quiet", Kind::Boolean),
         b"reactnamespace" => (b"reactNamespace", Kind::String),
         b"removecomments" => (b"removeComments", Kind::Boolean),
@@ -149,7 +151,7 @@ bun_core::comptime_string_map! {
         b"strictpropertyinitialization" => (b"strictPropertyInitialization", Kind::Boolean),
         b"stripinternal" => (b"stripInternal", Kind::Boolean),
         b"target" => (b"target", Kind::OneOf(
-            &[b"es6", b"es2015", b"es2016", b"es2017", b"es2018", b"es2019", b"es2020", b"es2021", b"es2022", b"es2023", b"es2024", b"es2025", b"esnext"],
+            &[b"es6", b"es2015", b"es2016", b"es2017", b"es2018", b"es2019", b"es2020", b"es2021", b"es2022", b"es2023", b"es2024", b"es2025", b"es2026", b"esnext"],
             &[b"es5"],
         )),
         b"traceresolution" => (b"traceResolution", Kind::Boolean),
@@ -165,7 +167,18 @@ bun_core::comptime_string_map! {
 
 bun_core::comptime_string_set! {
     /// The options declared `IsCommandLineOnly` (tsoptions).
-    static COMMAND_LINE_ONLY_OPTIONS = { b"help", b"ignoreConfig", b"listFilesOnly", b"locale", b"showConfig", b"watch" };
+    static COMMAND_LINE_ONLY_OPTIONS = { b"help", b"ignoreConfig", b"listFilesOnly", b"locale", b"runExternalCode", b"showConfig", b"watch" };
+}
+
+bun_core::comptime_string_set! {
+    /// `commonOptionsWithBuild`. Every other option is in `optionsForCompiler`.
+    static COMMON_OPTIONS_WITH_BUILD = {
+        b"help", b"watch", b"preserveWatchOutput", b"listFiles", b"explainFiles", b"listEmittedFiles", b"pretty",
+        b"traceResolution", b"diagnostics", b"extendedDiagnostics", b"generateCpuProfile", b"generateTrace",
+        b"incremental", b"declaration", b"declarationMap", b"emitDeclarationOnly", b"sourceMap", b"inlineSourceMap",
+        b"noCheck", b"deduplicatePackages", b"noEmit", b"assumeChangesOnlyAffectDirectDependencies", b"locale",
+        b"quiet", b"singleThreaded", b"pprofDir", b"checkers", b"runExternalCode",
+    };
 }
 
 /// An error in an option.
@@ -173,19 +186,19 @@ bun_core::comptime_string_set! {
 pub struct Problem {
     /// `propertyAssignment`
     pub property: PropId,
-    /// Which element of the list it is about. `None`: the whole value.
+    /// The list element the error is about. `None`: the whole value.
     pub index: Option<usize>,
-    /// The code of TypeScript's message, and the message arguments.
+    /// TypeScript's message code, and the message arguments.
     pub code: u32,
     pub args: Vec<Vec<u8>>,
     /// Its span in the file: start, end.
     pub span: Option<(u32, u32)>,
 }
 
-/// Parses `--name text` from a command line: the canonical spelling of the option, which `name`
-/// matches case-insensitively, and its value. `None`: there is no such option, its value cannot be
-/// expressed as a single word, or `text` is not a valid value for it. What is no key of the
-/// `EnumMap` of the option is left as it is written, for `invalid_enum_type`.
+/// Parses `--name text` from a command line. Returns the canonical spelling of the option, which `name` matches
+/// case-insensitively, and its value. Returns `None` if there's no such option, its value can't be expressed as a
+/// single word, or `text` isn't a valid value for it. Text that isn't a key of the option's `EnumMap` is kept as
+/// written, for `invalid_enum_type`.
 pub fn from_text(name: &[u8], text: &[u8]) -> Option<(&'static [u8], Json)> {
     let &(name, kind) = OPTIONS.get_ascii_case_insensitive(name)?;
     let value = match kind {
@@ -200,8 +213,7 @@ pub fn from_text(name: &[u8], text: &[u8]) -> Option<(&'static [u8], Json)> {
                 .unwrap_or_else(|| text.to_vec()),
         ),
         Kind::Number => Json::Number(std::str::from_utf8(text.trim_ascii()).ok()?.parse().ok()?),
-        // `ParseListTypeOption`: a flag is no list. Only the items of an enum-valued list are
-        // trimmed.
+        // `ParseListTypeOption`: a flag isn't a list. Only the items of an enum-valued list are trimmed.
         Kind::List(Element::String | Element::FilePath | Element::Lib)
             if text.trim_ascii().starts_with(b"-") =>
         {
@@ -227,7 +239,7 @@ pub fn from_text(name: &[u8], text: &[u8]) -> Option<(&'static [u8], Json)> {
     Some((name, value))
 }
 
-/// If the option `name`, matched case-insensitively, is enum-valued or boolean: its allowed values.
+/// Returns the allowed values of the option `name`, matched case-insensitively, if it's enum-valued or boolean.
 pub fn choices(name: &[u8]) -> Option<&'static [&'static [u8]]> {
     match OPTIONS.get_ascii_case_insensitive(name)?.1 {
         Kind::Boolean => Some(&[b"true", b"false"]),
@@ -236,8 +248,18 @@ pub fn choices(name: &[u8]) -> Option<&'static [&'static [u8]]> {
     }
 }
 
-/// `createDiagnosticForInvalidEnumType` for `value`, which `from_text` has made of the option
-/// `name`: the allowed values, if it is no key of `EnumMap` or has an item that is none.
+/// Returns the values that the enum-valued option `name`, matched case-insensitively, allowed once. They are still keys
+/// of its `EnumMap`.
+#[cfg(feature = "baselines")]
+pub fn former_choices(name: &[u8]) -> &'static [&'static [u8]] {
+    match OPTIONS.get_ascii_case_insensitive(name) {
+        Some((_, Kind::OneOf(_, once))) => once,
+        _ => &[],
+    }
+}
+
+/// `createDiagnosticForInvalidEnumType` for `value`, which `from_text` produced for the option `name`. Returns the
+/// allowed values if `value`, or one of its items, isn't a key of `EnumMap`.
 pub fn invalid_enum_type(name: &[u8], value: &Json) -> Option<Vec<&'static [u8]>> {
     let kind = OPTIONS.get_ascii_case_insensitive(name)?.1;
     let is_key = |item: &Json| {
@@ -253,8 +275,8 @@ pub fn invalid_enum_type(name: &[u8], value: &Json) -> Option<Vec<&'static [u8]>
     }
 }
 
-/// `convertJsonOptionOfEnumType`: the key of `EnumMap` that `value` is, in whatever letter case.
-/// `kind` is that of the option, or that of the list that has the option for its `Elements`.
+/// `convertJsonOptionOfEnumType`: returns the key of `EnumMap` that `value` matches case-insensitively. `kind` is the
+/// option's kind, or the kind of the list whose `Elements` the option is.
 fn convert_json_option_of_enum_type(kind: Kind, value: &[u8]) -> Option<Vec<u8>> {
     let key = crate::config::strings_to_lower(value);
     let is_key = match kind {
@@ -265,9 +287,10 @@ fn convert_json_option_of_enum_type(kind: Kind, value: &[u8]) -> Option<Vec<u8>>
     is_key.then_some(key)
 }
 
-/// The rest of `convertJsonOption`, for a value of the right type. `convertJsonOptionOfListType`
-/// converts the elements first, those for which `is_invalid` holds to nil. Unless
-/// `listPreserveFalsyValues`, what is falsy then is left out: not `""` as a path.
+/// The rest of `convertJsonOption`, for a value of the right type. `convertJsonOptionOfListType` converts the elements
+/// first, and turns those for which `is_invalid` returns true into nil. It then drops falsy elements unless
+/// `listPreserveFalsyValues` is set. A `""` path is no longer falsy at that point, because it was resolved against
+/// `base_path`.
 pub fn converted(
     name: &[u8],
     value: &Json,
@@ -293,8 +316,8 @@ pub fn converted(
     }
 }
 
-/// `converted` for a value that is no list. `kind` is that of the option, or that of the list that
-/// has the option for its `Elements`.
+/// `converted` for a value that isn't a list. `kind` is the option's kind, or the kind of the list whose `Elements` the
+/// option is.
 fn converted_non_list(kind: Option<Kind>, value: &Json, base_path: &[u8]) -> Json {
     match (kind, value) {
         (Some(Kind::FilePath | Kind::List(Element::FilePath)), Json::String(path)) => Json::String(
@@ -320,18 +343,18 @@ pub fn is_file_path(name: &[u8]) -> bool {
     )
 }
 
-/// `CommandLineOptionTypeList` is the kind of the option `name`.
+/// True if the option `name` has the kind `CommandLineOptionTypeList`.
 pub(crate) fn is_list(name: &[u8]) -> bool {
     matches!(kind_of(name), Some(Kind::List(_)))
 }
 
-/// `CommandLineOptionTypeEnum` is the kind of the option `name`.
+/// True if the option `name` has the kind `CommandLineOptionTypeEnum`.
 pub(crate) fn is_enum(name: &[u8]) -> bool {
     matches!(kind_of(name), Some(Kind::OneOf(..)))
 }
 
-/// `CommandLineCompilerOptionsMap.Get(name)`, its name: `name` in whatever letter case. The map has
-/// the command-line-only options too.
+/// The name of `CommandLineCompilerOptionsMap.Get(name)`, which matches `name` case-insensitively. The map has the
+/// command-line-only options too.
 pub fn possible_option(name: &[u8]) -> Option<&'static [u8]> {
     let is_name = |option: &&'static [u8]| option.eq_ignore_ascii_case(name);
     match OPTIONS.get_ascii_case_insensitive(name) {
@@ -340,11 +363,19 @@ pub fn possible_option(name: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
-/// Which object of a configuration file the options are in.
+/// `CommandLineOptionNameMap.GetSpellingSuggestion`
+fn spelling_suggestion(
+    name: &[u8],
+    options: impl Iterator<Item = &'static [u8]>,
+) -> Option<&'static [u8]> {
+    crate::check::get_spelling_suggestion(name, options, |option| option, |a, b| a.cmp(b))
+}
+
+/// The object of a configuration file that the options are in.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum In {
     CompilerOptions,
-    /// `tsconfigRootOptionsMap`. What it does not have is not an error, but for `excludes`.
+    /// `tsconfigRootOptionsMap`. A property that isn't in it isn't an error, except for `excludes`.
     Root,
     TypeAcquisition,
 }
@@ -366,7 +397,7 @@ pub(crate) enum Declaration {
 }
 
 impl Declaration {
-    /// `ElementOptions.Get(key)`, if that is its name.
+    /// `ElementOptions.Get(key)`, if `key` is spelled exactly like its name.
     pub(crate) fn element(self, key: &[u8]) -> Option<Declaration> {
         let named = |names: &[&'static [u8]]| names.iter().copied().find(|name| *name == key);
         match self {
@@ -376,6 +407,7 @@ impl Declaration {
                     b"include",
                     b"exclude",
                     b"references",
+                    b"contentMappers",
                     b"extends",
                     b"compileOnSave",
                     b"compilerOptions",
@@ -405,7 +437,7 @@ impl Declaration {
     }
 
     /// `getCompilerOptionValueTypeString`
-    pub(crate) fn takes(self) -> &'static [u8] {
+    pub(crate) fn value_type_name(self) -> &'static [u8] {
         match self {
             Declaration::Root | Declaration::Of(_, Kind::Object) => b"object",
             Declaration::Of(_, Kind::Boolean) => b"boolean",
@@ -422,7 +454,7 @@ impl Declaration {
 fn kind_of_root(name: &[u8]) -> Option<Kind> {
     Some(match name {
         b"files" | b"include" | b"exclude" => Kind::List(Element::String),
-        b"references" => Kind::List(Element::Object),
+        b"references" | b"contentMappers" => Kind::List(Element::Object),
         b"extends" => Kind::ListOrElement,
         b"compileOnSave" => Kind::Boolean,
         b"compilerOptions" | b"typeAcquisition" => Kind::Object,
@@ -430,11 +462,19 @@ fn kind_of_root(name: &[u8]) -> Option<Kind> {
     })
 }
 
-/// The errors of `onPropertySet`, which runs `convertJsonOption`, for each property of the object
-/// `written` of `file`.
-pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<Problem> {
+/// Returns the errors of `onPropertySet`, which runs `convertJsonOption`, for each property of the object `object` in
+/// `file`. Paths are relative to `base_path`.
+pub fn problems(
+    file: &TsConfigSourceFile,
+    object: ExprId,
+    within: In,
+    base_path: &[u8],
+) -> Vec<Problem> {
     let mut out = Vec::new();
-    for (property, name) in file.properties(written) {
+    // `rootCompilerOptions[0]`
+    let mut root_compiler_option = None;
+    let mut has_compiler_options = false;
+    for (property, name) in file.properties(object) {
         let name = &name.to_vec();
         let value = &file.convert_property_value_to_json(file.initializer(property));
         let name_span = Some(file.name_span(property));
@@ -449,6 +489,20 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             });
             continue;
         }
+        has_compiler_options |= name == b"compilerOptions";
+        if within == In::Root
+            && root_compiler_option.is_none()
+            && possible_option(name).is_some_and(|option| option == &name[..])
+            && !COMMON_OPTIONS_WITH_BUILD.contains(name)
+        {
+            root_compiler_option = Some(Problem {
+                property,
+                index: None,
+                code: 6258,
+                args: vec![name.clone()],
+                span: name_span,
+            });
+        }
         if within == In::Root && name == b"excludes" {
             out.push(Problem {
                 property,
@@ -459,8 +513,8 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             });
             continue;
         }
-        // `null` unsets the value from a configuration that this one extends. `onPropertySet` looks
-        // no further, so an unknown option that is `null` is not reported.
+        // `null` unsets the value from a configuration that this one extends. `onPropertySet` stops there, so an
+        // unknown option that is `null` isn't reported.
         if matches!(value, Json::Null) && !(within == In::Root && name == b"extends") {
             continue;
         }
@@ -475,11 +529,18 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             let (suggestion, with, without) = match within {
                 In::Root => continue,
                 In::TypeAcquisition => {
-                    let mut options = TYPE_ACQUISITION_OPTIONS.iter();
-                    let other_case = options.find(|option| option.0.eq_ignore_ascii_case(name));
-                    (other_case.map(|option| option.0), 17018, 17010)
+                    let options = || TYPE_ACQUISITION_OPTIONS.iter().map(|option| option.0);
+                    let other_case = options().find(|option| option.eq_ignore_ascii_case(name));
+                    let suggestion = other_case.or_else(|| spelling_suggestion(name, options()));
+                    (suggestion, 17018, 17010)
                 }
-                In::CompilerOptions => (possible_option(name), 5025, 5023),
+                In::CompilerOptions => {
+                    let options = OPTIONS.values().map(|option| option.0);
+                    let options = options.chain(COMMAND_LINE_ONLY_OPTIONS.iter());
+                    let suggestion =
+                        possible_option(name).or_else(|| spelling_suggestion(name, options));
+                    (suggestion, 5025, 5023)
+                }
             };
             let (code, args) = match suggestion {
                 Some(suggestion) => (with, vec![name.clone(), suggestion.to_vec()]),
@@ -494,12 +555,12 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             });
             continue;
         };
-        let mut wrong = |takes: &[u8]| {
+        let mut wrong = |value_type_name: &[u8]| {
             out.push(Problem {
                 property,
                 index: None,
                 code: 5024,
-                args: vec![name.clone(), takes.to_vec()],
+                args: vec![name.clone(), value_type_name.to_vec()],
                 span: value_span,
             });
         };
@@ -511,6 +572,9 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
                 [b"'", &allowed.join(&b"', '"[..])[..], b"'"].concat(),
             ]
         };
+        let is_network_path = |value: &Json| {
+            (value.as_str()).is_some_and(|path| is_network_path_value(path, base_path))
+        };
         let kind = match (kind, value) {
             (Kind::ListOrElement, Json::Array(_)) => Kind::List(Element::String),
             (kind, _) => kind,
@@ -519,26 +583,36 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             Kind::ListOrElement if value.as_str().is_none() => wrong(b"string or Array"),
             Kind::Boolean if value.as_bool().is_none() => wrong(b"boolean"),
             Kind::String | Kind::FilePath if value.as_str().is_none() => wrong(b"string"),
+            Kind::FilePath if is_network_path(value) => out.push(Problem {
+                property,
+                index: None,
+                code: 5116,
+                args: value.as_str().map(<[u8]>::to_vec).into_iter().collect(),
+                span: value_span,
+            }),
             Kind::Number if !matches!(value, Json::Number(_)) => wrong(b"number"),
             Kind::Object if value.as_object().is_none() => wrong(b"object"),
             Kind::List(element) => match value.as_array() {
                 None => wrong(b"Array"),
-                // `convertJsonOptionOfListType`: each element is converted by itself.
+                // `convertJsonOptionOfListType`: each element is converted on its own.
                 Some(items) => {
                     let elements: Vec<ExprId> = file.elements(file.initializer(property)).collect();
                     // `commandLineOptionElements`
-                    let of_element = match &name[..] {
+                    let element_name = match &name[..] {
                         b"customConditions" => b"condition".to_vec(),
                         b"plugins" => b"plugin".to_vec(),
                         _ => name.clone(),
                     };
-                    // `convertArrayLiteralExpressionToJson` leaves out what is `null`, so an element
-                    // has its index among the others. Its node is looked up by it all the same.
-                    let mut among_others = 0;
+                    // `convertArrayLiteralExpressionToJson` drops `null`s, so an element's index only counts the other
+                    // elements. TypeScript still looks up its node with it.
+                    let mut non_null_index = 0;
                     for (index, item) in items.iter().enumerate() {
-                        let at = among_others;
-                        among_others += usize::from(*item != Json::Null);
+                        let at = non_null_index;
+                        non_null_index += usize::from(*item != Json::Null);
                         let (code, args) = match (element, item) {
+                            (Element::FilePath, Json::String(path)) if is_network_path(item) => {
+                                (5116, vec![path.clone()])
+                            }
                             (_, Json::Null)
                             | (Element::String | Element::FilePath, Json::String(_))
                             | (Element::Object, Json::Object(_)) => continue,
@@ -552,12 +626,14 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
                                 (6046, not_one_of(&mut crate::resolve::LIBS.iter()))
                             }
                             (Element::String | Element::FilePath, _) => {
-                                (5024, vec![of_element.clone(), b"string".to_vec()])
+                                (5024, vec![element_name.clone(), b"string".to_vec()])
                             }
                             (Element::Object, _) => {
-                                (5024, vec![of_element.clone(), b"object".to_vec()])
+                                (5024, vec![element_name.clone(), b"object".to_vec()])
                             }
-                            (Element::Lib, _) => (5024, vec![of_element.clone(), b"enum".to_vec()]),
+                            (Element::Lib, _) => {
+                                (5024, vec![element_name.clone(), b"enum".to_vec()])
+                            }
                         };
                         out.push(Problem {
                             property,
@@ -588,5 +664,6 @@ pub fn problems(file: &TsConfigSourceFile, written: ExprId, within: In) -> Vec<P
             _ => {}
         }
     }
+    out.extend(root_compiler_option.filter(|_| !has_compiler_options));
     out
 }

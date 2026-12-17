@@ -5,6 +5,9 @@ const { basename } = require("node:path");
 // The native `node:fs` binding, shared via `internal/fs/binding`.
 const fs = require("internal/fs/binding");
 
+const { isUint8Array } = require("node:util/types");
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
+
 // Creates an ignore matcher function from the `ignore` watch option,
 // mirroring node lib/internal/fs/watchers.js createIgnoreMatcher.
 // string -> glob (patterns without a slash also match the basename),
@@ -77,24 +80,6 @@ let dispatchNativeEvent: (watcher: FSWatcher, eventType: string, filename: unkno
 let refNativeWatcher: (watcher: FSWatcher) => void;
 let unrefNativeWatcher: (watcher: FSWatcher) => void;
 
-let uvErrorMap: Map<number, [code: string, description: string]> | undefined;
-
-// Mirrors node's UVException for the watch syscall:
-// "ENOENT: no such file or directory, watch '/path'".
-function makeWatchUVException(status: number, filename: unknown) {
-  uvErrorMap ??= process.binding("uv").getErrorMap() as Map<number, [code: string, description: string]>;
-  const entry = uvErrorMap.$get(status);
-  const code = entry ? entry[0] : "UNKNOWN";
-  const description = entry ? entry[1] : "unknown error";
-  const err: any = new Error(`${code}: ${description}, watch '${filename}'`);
-  err.errno = status;
-  err.code = code;
-  err.syscall = "watch";
-  err.path = filename;
-  err.filename = filename;
-  return err;
-}
-
 class FSEvent {
   #owner: FSWatcher;
   constructor(owner: FSWatcher) {
@@ -111,7 +96,14 @@ class FSEvent {
       // raw FSEvent rather than going through FSWatcher.close().
       closeNativeWatcherWithoutEvent(owner);
       owner._handle = null;
-      owner.emit("error", makeWatchUVException(status, filename));
+      // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/watchers.js#L269-L275
+      const error: Error & { filename?: unknown } = new (require("internal/errors").UVException)({
+        errno: status,
+        syscall: "watch",
+        path: filename,
+      });
+      error.filename = filename;
+      owner.emit("error", error);
       return;
     }
     dispatchNativeEvent(owner, eventType, filename);
@@ -171,7 +163,9 @@ class FSWatcher extends EventEmitter {
     try {
       this.#watcher = fs.watch(path, options || {}, onEvent);
     } catch (e: any) {
-      e.path = path;
+      // Node has the text of the caller's filename here. The binding made `e.path` from the bytes that it opened.
+      if (typeof path === "string") e.path = path;
+      else if (isUint8Array(path)) e.path = BufferPrototypeUtf8Slice.$call(path);
       e.filename = path;
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L317
       // Only ENOENT is suppressed, and the watcher is left unstarted rather than

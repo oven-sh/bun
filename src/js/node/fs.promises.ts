@@ -461,7 +461,9 @@ const exports = {
         throw require("internal/fs/cp-sync").fsEisdirError({
           code: "EISDIR",
           message: "is a directory",
-          path,
+          // Node converts a URL before this check, so the error names the file path. Its rmSync names the href.
+          // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/promises.js#L1651-L1652
+          path: typeof path === "string" ? path : require("internal/url").toPathIfFileURL(path),
           syscall: "rm",
           errno: $processBindingConstants.os.errno.EISDIR,
         });

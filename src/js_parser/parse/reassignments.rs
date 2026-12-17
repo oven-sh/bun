@@ -13,17 +13,29 @@ pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
     calls_eval: bool,
     names: Vec<&'a [u8]>,
+    /// `may_assign` moves `names` here. Most files never call it.
+    unique_names: HashMap<&'a [u8], ()>,
 }
 
-impl Reassignments<'_> {
+impl<'a> Reassignments<'a> {
+    /// Whether anything in the file can assign to a variable of this name.
+    pub(crate) fn may_assign(&mut self, name: &'a [u8], define: &Define) -> bool {
+        for name in self.names.drain(..) {
+            self.unique_names.insert(name, ());
+        }
+        self.calls_eval
+            || self.unique_names.contains_key(&name)
+            || define.aliased_names().any(|it| it == name)
+    }
+
     /// `symbols` are hoisted already.
-    pub(crate) fn unmark_annotated_functions(self, symbols: &mut [Symbol], define: &Define) {
+    pub(crate) fn unmark_annotated_functions(&self, symbols: &mut [Symbol], define: &Define) {
         if !self.has_annotated_function {
             return;
         }
         let mut names = HashMap::<&[u8], ()>::default();
         // With "--define X=f", "X = g" assigns to "f"
-        for name in self.names.into_iter().chain(define.aliased_names()) {
+        for name in self.names.iter().copied().chain(define.aliased_names()) {
             names.insert(name, ());
         }
         let may_call_eval = self.calls_eval || names.contains_key(&b"eval".as_slice());

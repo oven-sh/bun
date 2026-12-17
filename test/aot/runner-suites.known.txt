@@ -112,6 +112,45 @@ test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules >
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
+# These: a mock of what an earlier test file loaded. Plain keeps the importers that the running test file has imported or required. Compiled releases them, so a later mock of one does not reach the test file.
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a CommonJS module that the file mocks before it loads it, and then mocks an import of > is mocked again, and its original is loaded again: ./between
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a CommonJS module that the file mocks before it loads it, and then mocks an import of > is mocked again, and its original is loaded again: ./dep
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a factory that the file's import calls loads the importer
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a second jest.doMock() at the top reaches what the file imports
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a second mock.module() at the top reaches what the file imports
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a spy on a module that is imported after the mock
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an ES module that the file mocks before it loads it, and then mocks an import of > is mocked again, and its original is loaded again: ./between
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an ES module that the file mocks before it loads it, and then mocks an import of > is mocked again, and its original is loaded again: ./dep
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > every jest.doMock() in a test reaches what the file imports, which isn't loaded again
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > every jest.mock() in a test reaches what the file imports, which isn't loaded again
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > every mock.module() in a test reaches what the file imports, which isn't loaded again
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > every vi.mock() in a test reaches what the file imports, which isn't loaded again
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from (jest.doMock("./manual"), await import("./manual"))
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from await import("./consumer")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from await import("./loaded-by-this-file")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from await importFromPreload()
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from await vi.importActual("./consumer")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from await vi.importMock("./manual")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from createRequire(import.meta.url)("./consumer")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from jest.requireActual("./consumer")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from require("./consumer")
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file got the importer from requireFromPreload()
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file itself was evicted before
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is async
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is jest.doMock() of a package
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is mock.module() of a package
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is of a builtin
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is of a module that a preload loaded
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is vi.doMock() of a package
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is vi.mock() of a package
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the importer is mocked before and after its import
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by a barrel
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by a cycle
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by a later require() whose result is kept
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by an import of a CommonJS module
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by require() in a CommonJS module
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the modules are linked by require() in an ES module
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > what the file hasn't loaded yet is loaded again, and reads the mock as it runs > the importers of the modules that stay
 test/js/bun/test/vitest-flavor.test.ts: [test] globals = "vitest" > is part of the transpiler cache key
 test/js/bun/test/import-meta-env.test.ts: import.meta.env > in other realms
 # These ask about the transpiler cache, which a compiled run doesn't use: they say nothing about compiled code.

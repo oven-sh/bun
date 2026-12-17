@@ -160,6 +160,8 @@ public:
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
+        // What has been imported or required since the running test file started, whichever file fetched it. Evictions add what those modules link to.
+        WTF::HashSet<String> modulesHeldByTestFile = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
@@ -198,6 +200,8 @@ public:
         bool hasVirtualModules() const { return virtualModules != nullptr; }
 
         void addModuleMock(JSC::VM& vm, const String& path, JSC::JSObject* mock);
+
+        bool hasEarlierTestFile() const { return testFile > 1; }
 
         std::optional<String> resolveVirtualModule(const String& path, const String& from);
 
@@ -436,5 +440,7 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
+// Only needed if hasEarlierTestFile().
+void holdModuleForTestFile(Zig::GlobalObject*, const String& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 }

@@ -4897,11 +4897,11 @@ pub(crate) mod __gated_printer {
             loc: bun_ast::Loc,
             level: Level,
         ) {
-            // "a ?? b && c" is a syntax error.
+            // "a && b ?? c" is a syntax error, and the left side of "??" has the level of "?:".
             let wrap = level.gte(if inverted {
                 Level::Prefix
             } else {
-                Level::NullishCoalescing
+                Level::Conditional
             });
             if wrap {
                 self.print(b"(");

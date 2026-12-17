@@ -140,6 +140,61 @@ describe.each([
     `,
   ],
   [
+    "RegExp() returns its argument on another thread",
+    "2,2",
+    String.raw`
+      const make = () => /\w+/g;
+      const other = make(), literal = make(), constructed = Reflect.construct(RegExp, ["\\w+", "g"]);
+      literal.test("aa bb");
+      constructed.test("aa bb");
+      new Thread(() => other.test("x") + RegExp(literal).source + RegExp(constructed).source).join();
+      console.log(literal.lastIndex + "," + constructed.lastIndex);
+    `,
+  ],
+  // A generator that outlives the loop it was inlined into goes on in the straight form, and has no other.
+  [
+    "RegExp() in a generator that is resumed after its loop",
+    "a1b1c,2",
+    String.raw`
+      const regExps = [Reflect.construct(RegExp, ["c", "g"])];
+      regExps[0].test("cc");
+      regExps[0].test("cc");
+      function* sources(limit) {
+        for (let i = 0; i < limit; i++) yield new RegExp("a" + i).source + RegExp("b" + i).source + RegExp(regExps[0]).source;
+      }
+      function first(hidden) { for (const value of sources(4)) if (hidden.leaves) return value; }
+      const second = new Thread(() => {
+        const prototype = Object.getPrototypeOf(sources(0));
+        let kept;
+        first({ get leaves() {
+          Object.setPrototypeOf(prototype, { __proto__: Object.getPrototypeOf(prototype), return() { kept = this; return {}; } });
+          return true;
+        } });
+        return kept.next().value;
+      }).join();
+      console.log(second + "," + regExps[0].lastIndex);
+    `,
+  ],
+  [
+    "threads run the generic loops of replace() and match() on one literal",
+    "0,0,0,0",
+    String.raw`
+      Object.freeze(RegExp.prototype);
+      const text = Buffer.alloc(24, "ax bx ").toString(), started = { count: 0 };
+      function countWrong() {
+        Atomics.add(started, "count", 1);
+        while (Atomics.load(started, "count") < 4);
+        let wrong = 0;
+        for (let i = 0; i < 1000; i++) {
+          if (text.replace(/[ab]x /g, "-") !== "--------") wrong++;
+          if (String(text.match(/ax/g)) !== "ax,ax,ax,ax") wrong++;
+        }
+        return wrong;
+      }
+      console.log(Array.from({ length: 4 }, () => new Thread(countWrong)).map(thread => thread.join()).join());
+    `,
+  ],
+  [
     "a read through an heir",
     "0",
     String.raw`
@@ -166,7 +221,7 @@ describe.each([
       console.log(...lists);
     `,
   ],
-])("%s", (_, stdout, source) => {
+])("%s", (name, stdout, source) => {
   let dir: ReturnType<typeof tempDir>;
   const script = () => join(String(dir), "index.js");
   const executable = () => join(String(dir), isWindows ? "index.exe" : "index");
@@ -185,11 +240,20 @@ describe.each([
   test("bun compile", async () => {
     expect(await run(executable())).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
+
+  if (name.endsWith("resumed after its loop")) {
+    test("the generator is inlined", async () => {
+      const counts = join(String(dir), "counts");
+      await runWith({ BUN_JSC_aotCountsPath: counts }, [executable()]);
+      expect(await Bun.file(counts).text()).toMatch(/^1\toperation:operationAOTTakeGeneratorLeftInPlace/m);
+    });
+  }
 });
 
 describe.each([
   ["word.source + word.flags", false],
   ["word instanceof RegExp", false],
+  ["RegExp(word, 'g').source", false],
   ["word.toString() + `${word}` + String(word)", false],
   ["String(word) + word.source + word.lastIndex", true],
 ])("bun compile, a Thread evaluates %s", (expression, isForEachThread) => {

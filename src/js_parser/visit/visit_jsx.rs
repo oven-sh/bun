@@ -121,7 +121,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.create_element_args(loc, tag, element),
             )
         } else if let Some(spread_loc) = spread_before_key(&element.properties) {
-            if !core::mem::replace(&mut self.has_classic_runtime_warned, true) {
+            if self.warns_about_weird_code()
+                && !core::mem::replace(&mut self.has_classic_runtime_warned, true)
+            {
                 self.log().add_warning(
                     Some(self.source),
                     spread_loc,
@@ -169,6 +171,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         members: fn(&Pragma) -> &MemberList,
     ) -> Expr {
         let parts = copy_parts(self.arena, members(&self.options.jsx).iter());
+
+        // With a second use, its initializer is not inlined into the pure call and "a.h()" keeps its "this"
+        if let [name, ..] = parts
+            && let ref_ = self.find_symbol_with_record_usage::<false>(loc, name).r#ref
+            && ref_.is_valid()
+            && !self.const_values.contains_key(&ref_)
+            && self.symbols[ref_.inner_index() as usize].kind != symbol::Kind::Import
+        {
+            self.record_usage(ref_);
+        }
         self.instantiate_define_parts(loc, parts, UsedAs::Value)
     }
 
@@ -225,8 +237,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         });
 
         // Copied, because another expression can reference the same object (e.g. a macro result)
-        while let Some(object) = only_spread_object(&properties) {
-            properties.clear();
+        let objects = core::iter::successors(only_spread_object(&properties), |object| {
+            only_spread_object(&object.properties)
+        });
+        if let Some(object) = objects.last() {
+            let has_children = !element.children.is_empty();
+            properties =
+                G::PropertyList::init_capacity(object.properties.len() + usize::from(has_children));
             properties.extend_from_slice(&object.properties);
         }
 

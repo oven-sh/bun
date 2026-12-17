@@ -1414,6 +1414,90 @@ describe("ES Decorators", () => {
     });
   });
 
+  describe("a computed key is converted to a property key once", () => {
+    // Each conversion gives another key, so a second one names another property.
+    const prelude = `
+      let count = 0, name;
+      const key = { toString: () => "k" + count++ };
+      const dec = (_, context) => { name = context.name; };
+      const keys = target => Reflect.ownKeys(target).filter(it => /^k\\d/.test(String(it)));
+      const report = (...values) => console.log(JSON.stringify([count, name, ...values]));
+    `;
+
+    test.concurrent.each([
+      ["static field", "class A { @dec static [key] = () => 0 } report(keys(A), A.k0?.name);", [1, "k0", ["k0"], "k0"]],
+      [
+        "instance field",
+        "class A { @dec [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "k0", ["k0"], "k0"],
+      ],
+      ["method", "class A { @dec static [key]() { return 1 } } report(keys(A), A.k0());", [1, "k0", ["k0"], 1]],
+      ["getter", "class A { @dec static get [key]() { return 1 } } report(keys(A), A.k0);", [1, "k0", ["k0"], 1]],
+      ["accessor", "class A { @dec static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);", [1, "k0", ["k0"], 2]],
+      [
+        "accessor in a class without decorators",
+        "class A { static accessor [key] = () => 0 } name = A.k0.name; A.k0 = 1; report(keys(A), A.k0);",
+        [1, "k0", ["k0"], 1],
+      ],
+      [
+        "undecorated accessor next to a decorated field",
+        "class A { @dec x = 1; static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
+        [1, "x", ["k0"], 2],
+      ],
+      [
+        "method in front of a decorated private field",
+        "let before; class A { static [key]() {} @(before = count, dec) #x } report(keys(A), before);",
+        [1, "#x", ["k0"], 1],
+      ],
+      [
+        "undecorated field next to a decorated one",
+        "class A { @dec x = 1; [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "x", ["k0"], "k0"],
+      ],
+      [
+        "key that is converted to a symbol",
+        `const symbol = Symbol("s"); const key2 = { [Symbol.toPrimitive]: () => (count++, symbol) };
+         class A { @dec static [key2] = () => 0 } report(name === symbol, A[symbol]?.name);`,
+        [1, null, true, "[s]"],
+      ],
+      [
+        "class named Reflect",
+        "{ class Reflect { @dec static ['a' + count] = 1; static accessor ['b' + count] = 2 } report(Reflect.a0, Reflect.b0); }",
+        [0, "a0", 1, 2],
+      ],
+      ["number", "class A { @dec static [count + 1] = () => 0 } report(A[1]?.name);", [0, "1", "1"]],
+    ])("%s", async (_, code, expected) => {
+      const { stdout, stderr, exitCode } = await runDecorator(prelude + code);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual(expected);
+      expect(exitCode).toBe(0);
+    });
+
+    test("an accessor in a class without decorators needs no helper", () => {
+      const out = new Bun.Transpiler({ loader: "ts" }).transformSync("class A { accessor [Symbol.iterator] = 1 }");
+      expect(out).toContain("Symbol.iterator");
+      expect(out).not.toContain("bun:wrap");
+    });
+
+    test.concurrent("the getter and the setter of an accessor with a legacy decorator share a key", async () => {
+      using dir = tempDir("legacy-accessor-computed-key", {
+        "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+        "main.ts": `
+          let count = 0;
+          const key: any = { toString: () => "k" + count++ };
+          const dec: any = () => {};
+          class A { @dec static accessor [key] = 1 }
+          (A as any).k0++;
+          console.log((A as any).k0);
+        `,
+      });
+      const { stdout, stderr, exitCode } = await runIn(String(dir), ["main.ts"]);
+      expect(filterStderr(stderr)).toBe("");
+      expect(stdout).toBe("2\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
   // A lowered class keeps its members where they are written. Decorator lists
   // are evaluated in the key of their member, a leading static block applies
   // them, and what runs between two instance fields rides in the next one.

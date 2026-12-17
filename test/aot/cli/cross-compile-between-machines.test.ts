@@ -28,6 +28,8 @@ const targets = listIn("TARGETS");
 const plainPrograms = [
   "byte-literals/buffer-from-every-encoding.ts",
   "byte-literals/hex-strings.ts",
+  "coroutines/delegated-calls-run-generators.mjs",
+  "coroutines/delegates-to-generators-that-may-be-changed.mjs",
   "gc/old-owners-take-new-cells.mjs",
   "gc/arrays-change-their-storage-in-every-way.cjs",
   "gc/a-timeout-stops-loops-and-recursions-of-setters.mjs",

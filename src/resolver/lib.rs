@@ -992,7 +992,7 @@ pub mod fs {
         }
 
         /// Evicts `file_path` from the directory-entry cache; returns whether
-        /// an entry was removed.
+        /// it was ever looked up, also when another thread evicted it first.
         pub(crate) fn bust_entries_cache(&self, file_path: &[u8]) -> bool {
             self.entries.lock().remove(file_path)
         }

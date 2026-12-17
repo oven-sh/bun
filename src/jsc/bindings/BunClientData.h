@@ -83,6 +83,7 @@ class DOMWrapperWorld;
 #include "NodeVMOptionNames.h"
 #include "NodeVMSourceOriginCache.h"
 #include <JavaScriptCore/HeapObserver.h>
+#include <JavaScriptCore/WeakGCSet.h>
 namespace Zig {
 class GlobalObject;
 }
@@ -255,6 +256,9 @@ public:
     // Live size of the heap as measured by the most recent collection, eden or full.
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
+    void didCreateGlobalObject(JSC::JSGlobalObject*);
+    size_t globalObjectCount() const;
+
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* defaultGlobalObject { nullptr };
@@ -298,6 +302,9 @@ public:
     // "process", "stdout" and "stderr", atomized by the first jsFunctionIsStandardOutputStream.
     std::array<JSC::Identifier, 3> standardOutputStreamNames;
 
+    // Counts `delete require.cache[key]`, also of a key that is not there.
+    uint32_t requireCacheDeletions { 0 };
+
     // Linked list of StrongRootBlock cells backing bun_jsc::Strong handles
     // (see StrongRootBlock.h). Raw pointers into the GC heap: they are rooted
     // by a SimpleMarkingConstraint registered in JSVMClientData::create(), so
@@ -305,9 +312,8 @@ public:
     // node:vm / `bun test --isolate` globals share one list).
     Bun::StrongRootBlock* m_strongRootBlockHead { nullptr };
     Bun::StrongRootBlock* m_strongRootBlockFree { nullptr };
-    // Last block acquire() found room in; always on the active list (cleared by
-    // release() if unlinked), so it is already rooted via m_strongRootBlockHead.
-    Bun::StrongRootBlock* m_strongRootBlockCursor { nullptr };
+    // First of the active blocks that are not full. They are already rooted via m_strongRootBlockHead.
+    Bun::StrongRootBlock* m_strongRootBlockWithRoom { nullptr };
     JSC::Structure* m_strongRootBlockStructure { nullptr };
 
     // Backing storage for Bun::IsolatedModuleCache (see IsolatedModuleCache.h).
@@ -387,6 +393,7 @@ private:
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
+    JSC::WeakGCSet<JSC::JSGlobalObject> m_globalObjects;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

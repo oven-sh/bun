@@ -53,6 +53,8 @@ public:
 
     BUN_EXPORT int GetIdentityHash();
 
+    BUN_EXPORT Local<Context> GetCreationContextChecked(Isolate* isolate);
+
 private:
     BUN_EXPORT Local<Data> SlowGetInternalField(int index);
     BUN_EXPORT void* SlowGetAlignedPointerFromInternalField(int index, uint16_t tag);

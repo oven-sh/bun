@@ -2296,6 +2296,160 @@ test.concurrent("as node, --require-module finds export names in code, and not i
   expect(await proc.exited).toBe(0);
 });
 
+describe.concurrent("a repeated require()", () => {
+  const files = {
+    "node_modules/pkg/package.json": `{"exports":{"custom":"./custom.js","default":"./default.js"}}`,
+    "node_modules/pkg/custom.js": `module.exports = "custom"`,
+    "node_modules/pkg/default.js": `module.exports = "default"`,
+    "a.js": `module.exports = "a" + (globalThis.loads = (globalThis.loads ?? 0) + 1)`,
+    "b.js": `module.exports = "b"`,
+    "sub/a.js": `module.exports = "sub"`,
+    "c/index.js": `module.exports = "folder"`,
+  };
+  const prelude = `const Module = require("module"), fs = require("fs"), path = require("path");
+    const a = path.resolve("a.js"), b = path.resolve("b.js");
+    const attempt = f => { try { return f() } catch (e) { return e.code ?? e.name } };
+    const repeat = (id = "./a", load = require) => [...new Set([1, 2, 3].map(() => attempt(() => load(id))))].join();
+    const rereadFolder = () => repeat("./missing");`;
+
+  test.each(
+    [
+      ["a deleted entry", `delete require.cache[a]; return repeat()`, "a2"],
+      ["a collected entry", `delete require.cache[a]; module.children = []; Bun.gc(true); return repeat()`, "a2"],
+      ["an entry replaced by an object", `require.cache[a] = { exports: "fake" }; return repeat()`, "fake"],
+      ["an entry replaced by a module", `require(b); require.cache[a] = require.cache[b]; return repeat()`, "b"],
+      ["replaced exports", `require.cache[a].exports = "new"; return repeat()`, "new"],
+      ["emptied children", `module.children.length = 0; repeat(); return module.children.length`, "1"],
+      ["a loaded module whose file is gone", `fs.rmSync(a); rereadFolder(); return repeat()`, "a1"],
+      [
+        "a new file after the entry is deleted and loaded again",
+        `repeat("./c");
+      fs.writeFileSync("c.js", "module.exports = 'file'");
+      rereadFolder();
+      delete require.cache[path.resolve("c/index.js")];
+      require("./c/index.js");
+      return repeat("./c")`,
+        "file",
+      ],
+      [
+        "a new file after what require.resolve() answers is deleted",
+        `repeat("./c");
+      fs.writeFileSync("c.js", "module.exports = 'file'");
+      rereadFolder();
+      delete require.cache[require.resolve("./c")];
+      return repeat("./c")`,
+        "file",
+      ],
+      ["module.filename", `module.filename = path.resolve("sub/x.js"); return repeat()`, "sub"],
+      ["chdir without a filename", `module.filename = "x"; repeat(); process.chdir("sub"); return repeat()`, "sub"],
+      ["another requirer", `return repeat("./a", Module.createRequire(path.resolve("sub/x.js")))`, "sub"],
+      ["paths", `return repeat("./a", id => module.require(id, { paths: [path.resolve("sub")] }))`, "sub"],
+      ["a query", `return repeat("./a?x") + repeat()`, "a2a1"],
+      [
+        "Module._resolveFilename",
+        `const original = Module._resolveFilename;
+      Module._resolveFilename = () => b;
+      const patched = repeat();
+      Module._resolveFilename = original;
+      return patched + repeat()`,
+        "ba1",
+      ],
+      [
+        "Module.prototype.require that calls a patched Module._load",
+        `const original = Module._load;
+      Module._load = (id, parent) => original(id, parent) + original("./b", parent);
+      Module.prototype.require = function (id) { return Module._load(id, this) };
+      return repeat()`,
+        "a1b",
+      ],
+      [
+        "a resolve hook",
+        `const hooks = Module.registerHooks({ resolve: (id, context, next) => next("./b", context) });
+      const hooked = repeat();
+      hooks.deregister();
+      return hooked + repeat()`,
+        "ba1",
+      ],
+      [
+        "the conditions of a resolve hook",
+        `repeat("pkg");
+      Module.registerHooks({ resolve: (id, context, next) => next(id, { ...context, conditions: ["custom"] }) });
+      return repeat("pkg")`,
+        "custom",
+      ],
+      [
+        "an onResolve plugin",
+        `Bun.plugin({ setup: build => void build.onResolve({ filter: /a$/ }, () => ({ path: b })) });
+      const redirected = repeat();
+      Bun.plugin.clearAll();
+      return redirected + repeat()`,
+        "ba1",
+      ],
+      [
+        "a virtual module",
+        `repeat("pkg");
+      Bun.plugin({ setup: build => void build.module("pkg", () => ({ loader: "object", exports: { x: "virtual" } })) });
+      return repeat("pkg", id => require(id).x)`,
+        "virtual",
+      ],
+      [
+        "mock.module of bun:test",
+        `require("bun:test").mock.module(a, () => ({ x: "mock" })); return repeat("./a", id => require(id).x)`,
+        "mock",
+      ],
+      [
+        "mock.module of node:test",
+        `const mock = require("node:test").mock.module("./a.js", { exports: { default: "mock" } });
+      const mocked = repeat();
+      mock.restore();
+      return mocked + repeat()`,
+        "mocka1",
+        ["--experimental-test-module-mocks"],
+      ],
+      [
+        "a revoked blob: URL",
+        `const url = URL.createObjectURL(new Blob(["module.exports = 1"]));
+      const before = repeat(url);
+      URL.revokeObjectURL(url);
+      return before + repeat(url)`,
+        "1MODULE_NOT_FOUND",
+      ],
+      [
+        "a dropped permission",
+        `process.permission.drop("fs.read"); const loaded = repeat(); delete require.cache[a]; return loaded + repeat()`,
+        "a1ERR_ACCESS_DENIED",
+        ["--permission", "--allow-fs-read=*"],
+      ],
+    ].map(([name, body, expected, flags = []]) => [name, body, expected, flags]),
+  )("respects %s", async (_, body, expected, flags) => {
+    using dir = tempDir("repeated-require", {
+      ...files,
+      "main.cjs": `${prelude} console.log(repeat(), String((() => { ${body} })()));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", ...flags, "main.cjs"],
+      argv0: body.includes("registerHooks") ? "node" : "bun",
+      cwd: String(dir),
+      env: bunEnv,
+    });
+    expect(await proc.stdout.text()).toBe(`a1 ${expected}\n`);
+    expect(await proc.exited).toBe(0);
+  });
+
+  test("respects --hot, also in a function that outlives the reload", async () => {
+    using dir = tempDir("repeated-require-hot", {
+      ...files,
+      "main.cjs": `${prelude}
+        console.log((globalThis.firstRepeat ??= repeat)(), repeat());
+        if (repeat !== firstRepeat) process.exit(0);
+        setInterval(() => fs.appendFileSync(a, ";"), 20);`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "--hot", "main.cjs"], cwd: String(dir), env: bunEnv });
+    expect(await proc.stdout.text()).toBe("a1 a1\na2 a2\n");
+    expect(await proc.exited).toBe(0);
+  });
+});
+
 describe.concurrent("CommonJS as node", () => {
   const strict = ["--require-module"];
   const late = "globalThis.f = () => { exports.late = 1 };";

@@ -21,7 +21,6 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSString.h>
 #include <JavaScriptCore/ObjectConstructor.h>
-#include <JavaScriptCore/SubspaceInlines.h>
 #include <wtf/StdLibExtras.h>
 
 extern "C" void Bun__zeroStackBelow();
@@ -213,33 +212,30 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGenerateHeapSnapshotWithNumericValues, (JSGlo
 
 #pragma clang attribute pop
 
-static size_t globalObjectCount(VM& vm, JSGlobalObject* globalObject)
-{
-    size_t count = 0;
-    HeapIterationScope iterationScope(vm.heap);
-    for (Subspace* subspace : std::array<Subspace*, 2> { defaultGlobalObject(globalObject)->subspace(), WebCore::clientData(vm)->heapData().subspaces().m_subspaceForNodeVMGlobalObject }) {
-        if (subspace)
-            subspace->forEachLiveCell([&](HeapCell*, HeapCell::Kind) { count++; });
-    }
-    return count;
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = JSC::getVM(globalObject);
     size_t limit = heapSizeLimit(vm);
-    size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : vm.heap.size();
+    auto* clientData = WebCore::clientData(vm);
+    // The same as process.memoryUsage().heapUsed: heap.size() walks every block.
+    size_t used = clientData->heapSizeAfterLastCollection();
+    if (!used)
+        used = vm.heap.blockBytesAllocated();
+    size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : used;
+    size_t peakRSS = 0;
+    getPeakRSS(&peakRSS);
     JSObject* sizes = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     auto put = [&](ASCIILiteral name, size_t value) {
         sizes->putDirect(vm, Identifier::fromString(vm, name), jsNumber(value));
     };
     put("limit"_s, limit);
     put("old"_s, old);
-    put("oldCapacity"_s, limit ? old : vm.heap.capacity());
+    put("oldCapacity"_s, limit ? old : std::max(old, vm.heap.capacity()));
     put("young"_s, limit ? vm.heap.bytesAllocatedSinceLastCollection() : 0);
     put("capacity"_s, vm.heap.capacity());
     put("external"_s, vm.heap.extraMemorySize());
-    put("contexts"_s, globalObjectCount(vm, globalObject));
+    put("contexts"_s, clientData->globalObjectCount());
+    put("peakRSS"_s, peakRSS);
     return JSValue::encode(sizes);
 }
 

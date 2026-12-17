@@ -1385,6 +1385,7 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
+    WebCore::clientData(vm)->didCreateGlobalObject(this);
     applyDisableProtoFlag(this);
     auto* errorConstructor = m_errorStructure.constructor(this);
     if (Bun__pretendsToBeNode) [[unlikely]]

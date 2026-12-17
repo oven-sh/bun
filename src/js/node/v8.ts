@@ -51,7 +51,7 @@ const generateHeapSnapshotWithNumericValues = $newCppFunction(
 );
 /** Under --max-old-space-size or resourceLimits, `old` and `young` are what counts toward the limit. Else `limit` and `young` are 0. */
 const getHeapSizes: () => Record<
-  "limit" | "old" | "oldCapacity" | "young" | "capacity" | "external" | "contexts",
+  "limit" | "old" | "oldCapacity" | "young" | "capacity" | "external" | "contexts" | "peakRSS",
   number
 > = $newCppFunction("NodeV8.cpp", "jsFunctionGetHeapSizes", 0);
 
@@ -224,7 +224,6 @@ function totalmem() {
 
 function getHeapStatistics() {
   const sizes = getHeapSizes();
-  const memory = require("bun:jsc").memoryUsage();
   const used = sizes.old + sizes.young;
 
   // These numbers need to be plausible, even if incorrect
@@ -235,13 +234,13 @@ function getHeapStatistics() {
   return {
     total_heap_size: used,
     total_heap_size_executable: used >> 1,
-    total_physical_size: memory.peak,
+    total_physical_size: sizes.peakRSS,
     total_available_size: Math.max((sizes.limit || totalmem()) - used, 0),
     used_heap_size: used,
     total_allocated_bytes: sizes.capacity,
-    heap_size_limit: sizes.limit || Math.min(memory.peak * 10, totalmem()),
+    heap_size_limit: sizes.limit || Math.min(sizes.peakRSS * 10, totalmem()),
     malloced_memory: used,
-    peak_malloced_memory: memory.peak,
+    peak_malloced_memory: sizes.peakRSS,
 
     // -- Copied from Node:
     does_zap_garbage: 0,

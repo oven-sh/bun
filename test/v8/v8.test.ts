@@ -143,6 +143,36 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
     });
   });
 
+  it("Value::IntegerValue and Uint32::Value", async () => {
+    await checkSameOutput(
+      "test_v8_integer_value",
+      `[0, 7, -1.9, 2 ** 31, 2 ** 32 - 1, 2 ** 53, 2 ** 63 - 1024, 2 ** 63, -(2 ** 63), Infinity, -Infinity, NaN, "12", null,
+        undefined, { valueOf: () => 3.5 }, 1n, Symbol(), { valueOf() { throw new RangeError(); } }]`,
+    );
+  });
+
+  it("Value::IsArrayBufferView and ArrayBufferView::HasBuffer", async () => {
+    await checkSameOutput(
+      "test_v8_has_buffer",
+      `[1, null, "a", [], new ArrayBuffer(1), new Uint8Array(64), new Uint8Array(65), new Float64Array(9),
+        new Uint8Array(new ArrayBuffer(1)), new DataView(new ArrayBuffer(1))]`,
+    );
+  });
+
+  it("Object::GetCreationContextChecked and Context::Scope", async () => {
+    await checkSameOutput("test_v8_creation_context", "[() => {}, globalThis]");
+  });
+
+  it("keeps new handles alive in calls made after a collection", async () => {
+    await checkSameOutput(
+      "test_handle_scope_reuse",
+      `[12, () => {
+        if (process.isBun) require("bun:jsc")[(globalThis.n = (globalThis.n ?? 0) + 1) % 5 === 1 ? "fullGC" : "edenGC"]();
+        Array.from({ length: 2000 }, (_, i) => String(i + 0.5));
+      }]`,
+    );
+  });
+
   describe("Value type checks", () => {
     it("Math.fround returns a double-encoded value", () => {
       // If this fails, you need to find a new way to make a JSValue which uses the double encoding

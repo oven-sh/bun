@@ -79,4 +79,13 @@ size_t ArrayBufferView::ByteLength()
     return view->byteLength();
 }
 
+bool ArrayBufferView::HasBuffer() const
+{
+    auto* view = localToObjectPointer<JSC::JSArrayBufferView>();
+    RELEASE_ASSERT(view, "v8::ArrayBufferView::HasBuffer: not an ArrayBufferView");
+    // Addons count on V8's limit (V8_TYPED_ARRAY_MAX_SIZE_IN_HEAP) when they copy a view without a buffer to the stack.
+    constexpr size_t maxSizeWithoutBuffer = 64;
+    return view->hasArrayBuffer() || view->byteLength() > maxSizeWithoutBuffer;
+}
+
 } // namespace v8

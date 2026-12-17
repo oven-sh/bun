@@ -4,6 +4,21 @@ import { readdirSync } from "node:fs";
 import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
 import { createContext, runInContext } from "node:vm";
 
+test("v8.getHeapStatistics follows the heap and its contexts", async () => {
+  const script = `
+    const stats = require("v8").getHeapStatistics;
+    console.log(stats().used_heap_size > 0, stats().number_of_native_contexts);
+    const contexts = Array.from({ length: 20 }, () => require("vm").createContext());
+    Bun.gc(true);
+    console.log(stats().used_heap_size === process.memoryUsage().heapUsed, stats().number_of_native_contexts);
+    contexts.length = 0;
+    Bun.gc(true);
+    console.log(stats().number_of_native_contexts < 10);`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv });
+  expect(await proc.stdout.text()).toBe("true 1\ntrue 21\ntrue\n");
+  expect(await proc.exited).toBe(0);
+});
+
 describe("v8.isStringOneByteRepresentation", () => {
   test("rejects non-string arguments", () => {
     for (const value of [undefined, null, false, 5n, 5, Symbol(), () => {}, {}]) {

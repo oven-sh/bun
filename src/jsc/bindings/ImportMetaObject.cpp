@@ -302,6 +302,28 @@ static void completeRequireStack(JSValue error, JSValue requirer)
     ResolveMessage__setRequirers(JSValue::encode(error), paths.begin(), paths.size());
 }
 
+static JSC::EncodedJSValue resolveForRequire(Zig::GlobalObject* globalObject, JSString* request, JSValue from, JSValue parentModule)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(parentModule);
+    bool dependsOnFilesAlone = requirer && from.isString() && !globalObject->moduleHooks() && !Bun::hasCompiledModules()
+        && globalObject->onResolvePlugins.isEmpty() && globalObject->onLoadPlugins.isEmpty();
+    if (dependsOnFilesAlone) {
+        auto* key = requirer->findRepeatedRequest(globalObject, request, asString(from));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (key)
+            return JSValue::encode(key);
+    }
+
+    JSValue key = JSValue::decode(Bun__resolveSync(globalObject, JSValue::encode(request), JSValue::encode(from), false, false));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (dependsOnFilesAlone && key.isString()) {
+        requirer->didResolveRequest(globalObject, request, asString(from), asString(key));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return JSValue::encode(key);
+}
+
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -465,7 +487,9 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         return {};
     }
 
-    auto result = Bun__resolveSync(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve);
+    auto result = isESM || isRequireDotResolve
+        ? Bun__resolveSync(lexicalGlobalObject, JSC::JSValue::encode(moduleName), JSValue::encode(from), isESM, isRequireDotResolve)
+        : resolveForRequire(globalObject, asString(moduleName), from, parentModule);
     if (auto* exception = scope.exception()) [[unlikely]] {
         completeRequireStack(exception->value(), parentModule);
         return {};

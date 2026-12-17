@@ -1291,11 +1291,16 @@ WTF::Vector<WTF::String> JSCommonJSModule::parentFilenames()
     return filenames;
 }
 
-void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
+bool JSCommonJSModule::hasChild(JSCommonJSModule* child) const
 {
     // The search takes no lock: only the JS thread writes m_children, and the GC marker thread only reads it.
     JSValue value = child;
-    if (child->hasBeenAddedAsChild && m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; }) != WTF::notFound)
+    return child->hasBeenAddedAsChild && m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; }) != WTF::notFound;
+}
+
+void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
+{
+    if (hasChild(child))
         return;
     child->hasBeenAddedAsChild = true;
     WTF::Locker locker { cellLock() };
@@ -1336,9 +1341,20 @@ void JSCommonJSModule::destroy(JSC::JSCell* cell)
     static_cast<JSCommonJSModule*>(cell)->JSCommonJSModule::~JSCommonJSModule();
 }
 
+// Node's relativeResolveCache, but only for what a module asks for more than once.
+struct RepeatedRequest {
+    WTF::String from;
+    JSC::Weak<JSString> key;
+    JSC::Weak<JSCommonJSModule> module;
+};
+using RepeatedRequests = WTF::HashMap<WTF::String, RepeatedRequest>;
+
 struct RecordBesideModuleObject {
     uint32_t requestingCompiledModule { JSCommonJSModule::noCompiledModule };
     WTF::HashSet<uint32_t, WTF::IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> compiledModulesAmongChildren;
+    // The module's thread uses them without the lock, while another thread can move the record.
+    std::unique_ptr<RepeatedRequests> repeatedRequests;
+    uint32_t seenRequireCacheDeletions { 0 };
 };
 
 static WTF::Lock recordsBesideModuleObjectsLock;
@@ -1375,6 +1391,74 @@ void JSCommonJSModule::forgetCompiledModulesAmongChildren()
         return;
     WTF::Locker locker { recordsBesideModuleObjectsLock };
     recordsBesideModuleObjects().find(this)->value.compiledModulesAmongChildren.clear();
+}
+
+static RepeatedRequests& ensureRepeatedRequests(JSCommonJSModule* requirer)
+{
+    uint32_t deletions = WebCore::clientData(requirer->vm())->requireCacheDeletions;
+    WTF::Locker locker { recordsBesideModuleObjectsLock };
+    requirer->hasRecordBesideCell = true;
+    auto& record = recordsBesideModuleObjects().ensure(requirer, [] { return RecordBesideModuleObject {}; }).iterator->value;
+    if (!record.repeatedRequests)
+        record.repeatedRequests = makeUnique<RepeatedRequests>();
+    // `delete require.cache[require.resolve(request)]` leaves the old key in place if the request now names another file.
+    if (std::exchange(record.seenRequireCacheDeletions, deletions) != deletions) [[unlikely]]
+        record.repeatedRequests->clear();
+    return *record.repeatedRequests;
+}
+
+JSString* JSCommonJSModule::findRepeatedRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from)
+{
+    if (!hasRecordBesideCell)
+        return nullptr;
+    auto& requests = ensureRepeatedRequests(this);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto requestString = request->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    auto fromString = from->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    auto entry = requests.find(requestString.data);
+    if (entry == requests.end())
+        return nullptr;
+
+    auto* key = entry->value.key.get();
+    auto* module = entry->value.module.get();
+    if (key && module && entry->value.from == fromString.data) {
+        JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (cached == module)
+            return key;
+    }
+    requests.remove(entry);
+    return nullptr;
+}
+
+void JSCommonJSModule::didResolveRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from, JSString* key)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto keyString = key->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    // A blob: URL can be revoked.
+    if (!isAbsolutePath(keyString.data))
+        return;
+    JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
+    RETURN_IF_EXCEPTION(scope, );
+    auto* module = dynamicDowncast<JSCommonJSModule>(cached);
+    if (!module || !(m_childrenValue || hasChild(module)))
+        return;
+
+    auto requestString = request->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    auto fromString = from->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    // Otherwise the answer depends on the working directory.
+    if (!isAbsolutePath(fromString.data))
+        return;
+    // Unlike `key`, the filename lives as long as the module.
+    auto* filename = dynamicDowncast<JSString>(module->filename());
+    if (filename && WTF::equal(filename->tryGetValueImpl(), keyString->impl()))
+        key = filename;
+    ensureRepeatedRequests(this).set(requestString.data, RepeatedRequest { fromString.data, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
 }
 
 JSCommonJSModule::~JSCommonJSModule()

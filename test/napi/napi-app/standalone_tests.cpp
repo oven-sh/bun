@@ -688,6 +688,44 @@ test_napi_handle_scope_nesting(const Napi::CallbackInfo &info) {
   return ok(env);
 }
 
+// Makes strings that only `depth` nested handle scopes refer to, calls `innermost`
+// and reads them back. Returns one of them through the escape slot.
+static napi_value hold_strings(napi_env env, uint32_t depth, uint32_t count,
+                               napi_value innermost) {
+  napi_escapable_handle_scope scope;
+  NODE_API_CALL(env, napi_open_escapable_handle_scope(env, &scope));
+  auto text = [](uint32_t depth, uint32_t i) {
+    return std::to_string(depth) + " string " + std::to_string(i);
+  };
+  std::vector<Napi::String> strings;
+  for (uint32_t i = 0; i < count; i++) {
+    strings.push_back(Napi::String::New(env, text(depth, i)));
+  }
+  if (depth > 0) {
+    Napi::String escaped(env, hold_strings(env, depth - 1, count, innermost));
+    NODE_API_ASSERT(env, escaped.Utf8Value() == text(depth - 1, 0));
+  } else {
+    Napi::Function(env, innermost).Call({});
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    NODE_API_ASSERT(env, strings[i].Utf8Value() == text(depth, i));
+  }
+  napi_value result;
+  NODE_API_CALL(env, napi_escape_handle(env, scope, strings[0], &result));
+  NODE_API_CALL(env, napi_close_escapable_handle_scope(env, scope));
+  return result;
+}
+
+// test_napi_handle_scope_reuse(gc, rounds, innermost)
+static napi_value test_napi_handle_scope_reuse(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  for (uint32_t i = 0; i < info[1].As<Napi::Number>().Uint32Value(); i++) {
+    NODE_API_ASSERT(env, hold_strings(env, i % 2 ? 40 : 2, i % 3 ? 3 : 40, info[2]));
+  }
+  puts("all strings survived");
+  return ok(env);
+}
+
 // call this with a bunch (>10) of string arguments representing increasing
 // decimal numbers. ensures that the runtime does not let these arguments be
 // freed.
@@ -4888,6 +4926,7 @@ void register_standalone_tests(Napi::Env env, Napi::Object exports) {
   REGISTER_FUNCTION(env, exports, test_napi_delete_property);
   REGISTER_FUNCTION(env, exports, test_napi_escapable_handle_scope);
   REGISTER_FUNCTION(env, exports, test_napi_handle_scope_nesting);
+  REGISTER_FUNCTION(env, exports, test_napi_handle_scope_reuse);
   REGISTER_FUNCTION(env, exports, test_napi_handle_scope_many_args);
   REGISTER_FUNCTION(env, exports, test_napi_ref);
   REGISTER_FUNCTION(env, exports, test_napi_run_script);

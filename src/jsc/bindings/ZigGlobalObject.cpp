@@ -1166,6 +1166,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    WebCore::clientData(vm)->requireCacheDeletions++;
     JSValue keyValue = callFrame->argument(0);
     if (!keyValue.isString())
         return JSValue::encode(jsBoolean(false));
@@ -2535,6 +2536,7 @@ void GlobalObject::finishCreation(VM& vm)
     ASSERT(inherits(info()));
 
     setConsoleClient(WebCore::clientData(vm)->consoleClient());
+    WebCore::clientData(vm)->didCreateGlobalObject(this);
 
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());

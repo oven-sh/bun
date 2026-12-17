@@ -44,8 +44,24 @@ void StrongRootBlock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(StrongRootBlock);
 
-// Returns a block with at least one free slot. Tries the allocation cursor
-// first, walks the active list only when that block is full, reuses the parked
+void StrongRootBlock::listAsHavingRoom(WebCore::JSVMClientData* clientData)
+{
+    m_previousWithRoom = nullptr;
+    m_nextWithRoom = std::exchange(clientData->m_strongRootBlockWithRoom, this);
+    if (m_nextWithRoom)
+        m_nextWithRoom->m_previousWithRoom = this;
+}
+
+void StrongRootBlock::unlistAsHavingRoom(WebCore::JSVMClientData* clientData)
+{
+    auto& link = m_previousWithRoom ? m_previousWithRoom->m_nextWithRoom : clientData->m_strongRootBlockWithRoom;
+    ASSERT(link == this);
+    link = m_nextWithRoom;
+    if (m_nextWithRoom)
+        m_nextWithRoom->m_previousWithRoom = m_previousWithRoom;
+}
+
+// Returns a block with at least one free slot. Reuses the parked
 // spare if nothing has room, and allocates only as a last resort. JSC does not
 // relocate cells, so the returned pointer is stable while the block is on the
 // active list.
@@ -56,27 +72,13 @@ DEFINE_VISIT_CHILDREN(StrongRootBlock);
 // marking converges.
 StrongRootBlock* StrongRootBlock::acquire(WebCore::JSVMClientData* clientData, JSC::VM& vm, unsigned& outFreeSlot)
 {
-    if (auto* cursor = clientData->m_strongRootBlockCursor) {
-        if (!cursor->isFull()) {
-            outFreeSlot = cursor->findFreeSlot();
-            return cursor;
+    while (auto* block = clientData->m_strongRootBlockWithRoom) {
+        if (!block->isEmpty()) [[likely]] {
+            outFreeSlot = block->findFreeSlot();
+            return block;
         }
-    }
-
-    // Blocks emptied by sweep-time deletes stay linked (see Bun__StrongRef__delete); keep one, release the rest here.
-    StrongRootBlock* found = nullptr;
-    for (auto* b = clientData->m_strongRootBlockHead; b;) {
-        auto* next = b->next();
-        if (b->isEmpty() && found)
-            release(clientData, vm, b);
-        else if (!b->isFull() && !found)
-            found = b;
-        b = next;
-    }
-    if (found) {
-        clientData->m_strongRootBlockCursor = found;
-        outFreeSlot = found->findFreeSlot();
-        return found;
+        // Emptied during a sweep (see Bun__StrongRef__delete).
+        release(clientData, vm, block);
     }
 
     StrongRootBlock* block = clientData->m_strongRootBlockFree;
@@ -88,9 +90,11 @@ StrongRootBlock* StrongRootBlock::acquire(WebCore::JSVMClientData* clientData, J
         block = StrongRootBlock::create(vm, clientData->m_strongRootBlockStructure);
     }
 
-    block->setNext(vm, clientData->m_strongRootBlockHead);
-    clientData->m_strongRootBlockHead = block;
-    clientData->m_strongRootBlockCursor = block;
+    if (auto* next = std::exchange(clientData->m_strongRootBlockHead, block)) {
+        block->m_next.set(vm, block, next);
+        next->m_previous = block;
+    }
+    block->listAsHavingRoom(clientData);
     outFreeSlot = 0;
     return block;
 }
@@ -99,20 +103,16 @@ StrongRootBlock* StrongRootBlock::acquire(WebCore::JSVMClientData* clientData, J
 // block of slack) or leave it unreachable so GC reclaims it.
 void StrongRootBlock::release(WebCore::JSVMClientData* clientData, JSC::VM& vm, StrongRootBlock* block)
 {
-    if (clientData->m_strongRootBlockCursor == block)
-        clientData->m_strongRootBlockCursor = nullptr;
-    StrongRootBlock* head = clientData->m_strongRootBlockHead;
-    if (head == block) {
-        clientData->m_strongRootBlockHead = block->next();
-    } else {
-        for (auto* prev = head; prev; prev = prev->next()) {
-            if (prev->next() == block) {
-                prev->setNext(vm, block->next());
-                break;
-            }
-        }
-    }
-    block->setNext(vm, nullptr);
+    block->unlistAsHavingRoom(clientData);
+    auto* next = block->next();
+    auto* previous = std::exchange(block->m_previous, nullptr);
+    if (previous)
+        previous->m_next.setMayBeNull(vm, previous, next);
+    else
+        clientData->m_strongRootBlockHead = next;
+    if (next)
+        next->m_previous = previous;
+    block->m_next.clear();
 
     if (!clientData->m_strongRootBlockFree)
         clientData->m_strongRootBlockFree = block;

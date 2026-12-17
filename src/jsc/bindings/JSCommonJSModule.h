@@ -83,7 +83,7 @@ public:
     bool m_isParentStored { false };
     // Of the object that createRequire() has made: code of the executable called it. A loader that code from disk makes finds no file of the executable, whatever path it is given.
     bool isCreatedByImageCode { false };
-    // What else an ahead-of-time executable keeps of a few of these objects lies in a record beside the cell.
+    // What else is kept of a few of these objects lies in a record beside the cell.
     bool hasRecordBesideCell { false };
     // For an object that require() created for a compiled file: the parent's `children` already list it.
     bool isListedAsChild { false };
@@ -125,6 +125,7 @@ public:
 private:
     uint32_t compiledModuleThatAsksByRecord() const;
     bool listsCompiledModuleAsChild(uint32_t);
+    bool hasChild(JSCommonJSModule*) const;
 
 public:
     ~JSCommonJSModule();
@@ -177,6 +178,9 @@ public:
     JSValue filename() { return m_filename.get(); }
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
+    // The key in require.cache that `request` resolved to before, if the same module is still under it. Otherwise null.
+    JSString* findRepeatedRequest(Zig::GlobalObject*, JSString* request, JSString* from);
+    void didResolveRequest(Zig::GlobalObject*, JSString* request, JSString* from, JSString* key);
     void addChild(JSC::VM&, JSCommonJSModule* child);
     void createChildrenArray(JSC::JSGlobalObject*);
 

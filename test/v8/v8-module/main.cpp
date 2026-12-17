@@ -1465,6 +1465,57 @@ void perform_object_set_by_key(const FunctionCallbackInfo<Value> &info) {
   }
 }
 
+void test_v8_integer_value(const FunctionCallbackInfo<Value> &info) {
+  Local<Context> context = info.GetIsolate()->GetCurrentContext();
+  int64_t value;
+  if (!info[0]->IntegerValue(context).To(&value)) {
+    return;
+  }
+  LOG_EXPR(value);
+  if (info[0]->IsUint32()) {
+    LOG_EXPR(info[0].As<Uint32>()->Value());
+  }
+}
+
+void test_v8_has_buffer(const FunctionCallbackInfo<Value> &info) {
+  for (int i = 0; i < info.Length(); i++) {
+    LOG_EXPR(info[i]->IsArrayBufferView());
+    if (info[i]->IsArrayBufferView()) {
+      Local<ArrayBufferView> view = info[i].As<ArrayBufferView>();
+      LOG_EXPR(view->HasBuffer());
+      view->Buffer();
+      LOG_EXPR(view->HasBuffer());
+    }
+  }
+}
+
+void test_v8_creation_context(const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  Local<Context> context = info[0].As<Object>()->GetCreationContextChecked(isolate);
+  Context::Scope scope(context);
+  LOG_EXPR(context->Global()->StrictEquals(info[1]));
+  LOG_EXPR(isolate->GetCurrentContext()->Global()->StrictEquals(info[1]));
+}
+
+// Calls info[1] while only handles refer to info[0] new strings. Returns how many are intact.
+void hold_strings(const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  auto make = [&](size_t i) {
+    std::string text = "string " + std::to_string(i);
+    return String::NewFromUtf8(isolate, text.c_str()).ToLocalChecked();
+  };
+  std::vector<Local<String>> strings;
+  while (strings.size() < info[0].As<Number>()->Value()) {
+    strings.push_back(make(strings.size()));
+  }
+  info[1].As<Function>()->Call(isolate->GetCurrentContext(), info[1], 0, nullptr).ToLocalChecked();
+  double intact = 0;
+  for (size_t i = 0; i < strings.size(); i++) {
+    intact += strings[i]->StrictEquals(make(i));
+  }
+  info.GetReturnValue().Set(Number::New(isolate, intact));
+}
+
 void test_v8_value_type_checks(const FunctionCallbackInfo<Value> &info) {
   if (info.Length() < 1) {
     return fail(info, "Expected 1 argument");
@@ -2297,6 +2348,10 @@ void initialize(Local<Object> exports, Local<Value> module,
   NODE_SET_METHOD(exports, "test_v8_value_type_checks",
                   test_v8_value_type_checks);
   NODE_SET_METHOD(exports, "test_v8_integer", test_v8_integer);
+  NODE_SET_METHOD(exports, "test_v8_integer_value", test_v8_integer_value);
+  NODE_SET_METHOD(exports, "test_v8_has_buffer", test_v8_has_buffer);
+  NODE_SET_METHOD(exports, "test_v8_creation_context", test_v8_creation_context);
+  NODE_SET_METHOD(exports, "hold_strings", hold_strings);
   NODE_SET_METHOD(exports, "perform_to_int32", perform_to_int32);
   NODE_SET_METHOD(exports, "get_function_script_origin",
                   get_function_script_origin);

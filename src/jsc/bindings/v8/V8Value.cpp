@@ -118,6 +118,11 @@ bool Value::IsBigInt() const
     return localToJSValue().isBigInt();
 }
 
+bool Value::IsArrayBufferView() const
+{
+    return localToJSValue().inherits<JSC::JSArrayBufferView>();
+}
+
 bool Value::IsUint8Array() const
 {
     JSC::JSValue value = localToJSValue();
@@ -158,6 +163,17 @@ MaybeLocal<Int32> Value::ToInt32(Local<Context> context) const
     RETURN_IF_EXCEPTION(scope, MaybeLocal<Int32>());
 
     return MaybeLocal<Int32>(context->currentHandleScope()->createLocal<Int32>(vm, JSC::jsNumber(i)));
+}
+
+Maybe<int64_t> Value::IntegerValue(Local<Context> context) const
+{
+    Zig::GlobalObject* globalObject = context->globalObject();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
+
+    double d = localToJSValue().toIntegerOrInfinity(globalObject);
+    RETURN_IF_EXCEPTION(scope, Nothing<int64_t>());
+
+    return Just(clampTo<int64_t>(d));
 }
 
 Maybe<uint32_t> Value::Uint32Value(Local<Context> context) const

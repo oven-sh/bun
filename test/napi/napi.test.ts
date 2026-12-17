@@ -273,6 +273,13 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     it("keeps the parent handle scope alive", async () => {
       await checkSameOutput("test_napi_handle_scope_nesting", []);
     });
+    it("keeps new values alive in scopes opened after a collection", async () => {
+      const args = `[12, () => {
+        if (process.isBun) require("bun:jsc")[(globalThis.n = (globalThis.n ?? 0) + 1) % 5 === 1 ? "fullGC" : "edenGC"]();
+        Array.from({ length: 2000 }, (_, i) => String(i + 0.5));
+      }]`;
+      expect(await checkSameOutput("test_napi_handle_scope_reuse", args)).toBe("all strings survived");
+    });
     it("exists when calling a napi constructor", async () => {
       await checkSameOutput("test_napi_class_constructor_handle_scope", []);
     });

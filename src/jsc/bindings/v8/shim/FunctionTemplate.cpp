@@ -191,11 +191,12 @@ JSC::JSValue FunctionTemplate::invokeCallback(JSC::JSGlobalObject* globalObject,
     auto& vm = JSC::getVM(globalObject);
 
     HandleScope hs(isolate);
+    auto* handles = isolate->currentHandleScope();
 
-    Local<Object> thisObject = hs.createLocal<Object>(vm, jscThis);
+    Local<Object> thisObject = handles->createLocal<Object>(vm, jscThis);
 
     // In V8, the target is the function being called
-    Local<Value> target = hs.createLocal<Value>(vm, callee);
+    Local<Value> target = handles->createLocal<Value>(vm, callee);
 
     // Build a synthetic ApiCallbackExitFrame: one contiguous array of
     // pointer-sized slots that V8's inline FunctionCallbackInfo accessors index
@@ -234,7 +235,7 @@ JSC::JSValue FunctionTemplate::invokeCallback(JSC::JSGlobalObject* globalObject,
     slot(Info::kReceiverIndex) = thisObject.tagged();
 
     for (size_t i = 0; i < argc; i++) {
-        Local<Value> argValue = hs.createLocal<Value>(vm, args.at(i));
+        Local<Value> argValue = handles->createLocal<Value>(vm, args.at(i));
         slot(Info::kFirstJSArgumentIndex + i) = argValue.tagged();
     }
 

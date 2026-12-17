@@ -16,7 +16,24 @@ impl Checker<'_, '_> {
     /// True if no query is in progress, so the current query is a top-level query.
     #[inline]
     pub(super) fn is_top_level_query(&self) -> bool {
-        self.stack.is_empty() && self.contextual.is_empty()
+        self.stack.is_empty() && self.contextual.is_empty() && !self.is_asked_before_check()
+    }
+
+    /// See `Visits::AfterQuestions`. They're asked in the visit of the first file.
+    pub(super) fn ask_before_check(&mut self) {
+        #[cfg(feature = "baselines")]
+        if let crate::resolve::Visits::AfterQuestions(ask) = self.files().options.visits {
+            ask(self);
+        }
+    }
+
+    /// True while TypeScript's test harness asks about a program that isn't checked yet. Then tsgo starts anywhere too.
+    #[inline]
+    pub(super) fn is_asked_before_check(&self) -> bool {
+        #[cfg(feature = "baselines")]
+        return self.questions.are_in_progress();
+        #[cfg(not(feature = "baselines"))]
+        false
     }
 
     #[inline]
@@ -36,9 +53,16 @@ impl Checker<'_, '_> {
     pub(super) fn prepare_query_for_fn(&mut self, file: FileId, func: FnId) -> bool {
         let is_from_outside = self.is_top_level_query();
         if is_from_outside {
-            self.prepare_fn(file, func);
+            self.prepare_fn_unless_prepared_last(file, func);
         }
         is_from_outside
+    }
+
+    #[inline]
+    fn prepare_fn_unless_prepared_last(&mut self, file: FileId, func: FnId) {
+        if self.last_prepared != (file, func) {
+            self.prepare_fn(file, func);
+        }
     }
 
     #[inline]
@@ -49,7 +73,9 @@ impl Checker<'_, '_> {
         let bound = self.bound(file);
         let root = root_declaration(bound, pat);
         match root {
-            PatParent::Param(p) => self.prepare_fn(file, bound.param_fn[p.idx()]),
+            PatParent::Param(p) => {
+                self.prepare_fn_unless_prepared_last(file, bound.param_fn[p.idx()]);
+            }
             PatParent::Var(d) => {
                 let stmt = bound.var_stmt[d.idx()];
                 if stmt.is_some() {

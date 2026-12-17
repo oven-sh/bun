@@ -1,12 +1,13 @@
 //! Misplaced or conflicting declarations: 2372 2373, 2428, 2374, 2717 2403 2687.
 //!
 //! Mirrors the end of `onSuccessfullyResolvedSymbol`, `checkTypeParameterListsIdentical`,
-//! `checkTypeForDuplicateIndexSignatures` and `checkVariableLikeDeclaration` in TypeScript 7.0.2's checker.go, and
+//! `checkTypeForDuplicateIndexSignatures` and `checkVariableLikeDeclaration` in TypeScript 7.1's checker.go, and
 //! `Resolve` in its nameresolver.go.
 
 use super::*;
 use crate::bind::{Decl, PatParent, SymbolId};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 
 impl Checker<'_, '_> {
     pub(super) fn check_declarations(&mut self, file: FileId) {
@@ -107,18 +108,35 @@ impl Checker<'_, '_> {
             if sym.file == file && sym.id.idx() != i {
                 continue;
             }
-            let decls = self.files().decls_of(sym);
-            self.check_type_parameter_lists_identical(file, sym, &decls);
+            let files = self.files();
+            let parts = files.parts(sym);
+            if (parts.first()).is_none_or(|&first| files.get_merged_symbol(first) == sym) {
+                self.check_type_parameter_lists_identical(file, sym);
+                continue;
+            }
+            // An augmentation through a re-export makes another clone, and `getSymbolOfDeclaration` is the one that the
+            // declaration was merged into. What the check of a later file reports for its clone is too late for this file.
+            let mut clones: Vec<Sym> = Vec::new();
+            for &part in parts.iter() {
+                let clone = files.get_merged_symbol(part);
+                if (files.flags(part)).intersects(SymFlags::CLASS | SymFlags::INTERFACE)
+                    && self.reports_semantic_errors(part.file)
+                    && self.position_in_check_order(part.file) <= self.position_in_check_order(file)
+                    && !clones.contains(&clone)
+                {
+                    clones.push(clone);
+                    self.check_type_parameter_lists_identical(file, clone);
+                }
+            }
         }
     }
 
-    /// `checkTypeParameterListsIdentical` for the declarations `decls` that merge into `sym`.
-    fn check_type_parameter_lists_identical(
-        &mut self,
-        file: FileId,
-        sym: Sym,
-        decls: &[(FileId, Decl)],
-    ) {
+    /// `checkTypeParameterListsIdentical`. Reports at the declarations in `file`.
+    fn check_type_parameter_lists_identical(&mut self, file: FileId, sym: Sym) {
+        if self.symbols_with_identical_type_parameters.contains(&sym) {
+            return;
+        }
+        let decls = self.files().decls_of(sym);
         // `getClassOrInterfaceDeclarationsOfSymbol`. Each with its `declaration.Name()`, which is nil for
         // `export default class {}`.
         let lists: Vec<(FileId, Span<TypeParamId>, Option<u32>)> = decls
@@ -127,6 +145,8 @@ impl Checker<'_, '_> {
                 Decl::Class(c) => {
                     let class = &self.hir(f)[c];
                     let name = class.name.is_some().then_some(class.name_pos);
+                    let name =
+                        name.or_else(|| self.files.is_compile_build().then_some(class.start));
                     Some((f, class.type_params, name))
                 }
                 Decl::Interface(i) => {
@@ -170,6 +190,9 @@ impl Checker<'_, '_> {
                     }
                 }
             }
+        }
+        if identical {
+            self.symbols_with_identical_type_parameters.insert(sym);
         }
         if !identical {
             for l in lists.iter().filter(|l| l.0 == file) {
@@ -250,13 +273,13 @@ impl Checker<'_, '_> {
             Decl::Var(pat) | Decl::Param(pat) => (hir[pat].pos, self.end_of_pat(file, pat)),
             _ => return,
         };
-        let start = super::spans::start_of_error_range(hir, start, end);
         // `DeclarationNameToString`
-        let name: &[u8] = match start == end {
-            true => b"(Missing)",
-            false => &hir.text[start as usize..end as usize],
+        let name = match start == end {
+            true => Cow::Borrowed(&b"(Missing)"[..]),
+            false => super::spans::text_of_node_at(hir, start, end),
         };
-        let (at, name) = ((file, start, end), Arg::Bytes(name));
+        let start = super::spans::start_of_error_range(hir, start, end);
+        let (at, name) = ((file, start, end), Arg::Bytes(&name));
         let differs = if value_declaration == own {
             declarations.iter().any(|&d| {
                 d != own
@@ -264,7 +287,8 @@ impl Checker<'_, '_> {
                     && !self.are_declaration_flags_identical(d, own)
             })
         } else {
-            self.check_type_of_secondary_declaration(symbol, value_declaration, own, at, name);
+            let declared = (value_declaration, own);
+            self.check_type_of_secondary_declaration(symbol, declared, at, name);
             !self.are_declaration_flags_identical(own, value_declaration)
         };
         if differs {
@@ -277,8 +301,7 @@ impl Checker<'_, '_> {
     fn check_type_of_secondary_declaration(
         &mut self,
         symbol: Sym,
-        value_declaration: (FileId, Decl),
-        node: (FileId, Decl),
+        (value_declaration, node): ((FileId, Decl), (FileId, Decl)),
         at: (FileId, u32, u32),
         name: Arg<'_>,
     ) {
@@ -311,9 +334,8 @@ impl Checker<'_, '_> {
             related.map(|(start, end)| self.new_diagnostic((of, start, end), 6203, &[name]));
         let code = if is_property { 2717 } else { 2403 };
         let args = [name, Arg::Type(t), Arg::Type(declaration_type)];
-        self.error_at(at, code, &args)
-            .related_information
-            .extend(related);
+        let diagnostic = self.error_at(at, code, &args);
+        diagnostic.related_information.extend(related);
     }
 
     /// `convertAutoToAny(getWidenedTypeForVariableLikeDeclaration(declaration, false))`. For `symbol.ValueDeclaration`

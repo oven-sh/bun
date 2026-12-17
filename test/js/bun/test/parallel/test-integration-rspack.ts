@@ -1,9 +1,12 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tmpdirSync } from "harness";
 import { join } from "path";
+import { npmAtOneMoment } from "../../../../_util/npm-at-one-moment";
 
 const cwd = tmpdirSync();
 console.log([0, cwd]);
+
+const env = { ...bunEnv, ...npmAtOneMoment() };
 
 let proc = Bun.spawn({
   // Pinned: rsbuild 2.0.x bundles mimalloc v3 inside @rspack/binding-win32-arm64-msvc.
@@ -13,7 +16,7 @@ let proc = Bun.spawn({
   cmd: [bunExe(), "create", "rsbuild@1", "app", "--template", "solid-ts"],
   stdio: ["ignore", "inherit", "inherit"],
   cwd,
-  env: bunEnv,
+  env,
 });
 await proc.exited;
 console.log([1]);
@@ -24,7 +27,7 @@ proc = Bun.spawn({
   cmd: [bunExe(), "install"],
   stdio: ["ignore", "inherit", "inherit"],
   cwd: join(cwd, "app"),
-  env: bunEnv,
+  env,
 });
 await proc.exited;
 console.log([2]);
@@ -35,7 +38,7 @@ proc = Bun.spawn({
   cmd: [bunExe(), "--bun", "run", "build"],
   stdio: ["ignore", "inherit", "inherit"],
   cwd: join(cwd, "app"),
-  env: bunEnv,
+  env,
 });
 await proc.exited;
 console.log([3]);

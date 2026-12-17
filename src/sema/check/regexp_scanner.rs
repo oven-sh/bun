@@ -1,7 +1,7 @@
 //! Parses regular expression literals the way an engine does and reports errors 1499 to 1538, plus
 //! the scanner's errors about escapes and missing syntax (1005, 1125, 1126, 1198, 1199, 1487, 1488).
 //!
-//! Ported from TypeScript 7.0.2:
+//! Ported from TypeScript 7.1:
 //! - regexp.go and unicodeproperties.go from the scanner
 //! - `ReScanSlashToken`, `scanEscapeSequence`, `scanUnicodeEscape`, `scanIdentifier` and
 //!   `scanIdentifierParts` from scanner.go, as far as regular expressions use them
@@ -9,6 +9,7 @@
 //!
 //! tsgo always enables Annex B, so its `anyUnicodeModeOrNonAnnexB` is `anyUnicodeMode`.
 
+use super::errors_operators::language_version;
 use super::explain::NOWHERE;
 use super::sink::held;
 use super::*;
@@ -23,11 +24,7 @@ impl Checker<'_, '_> {
         if has_parse_diagnostics(hir) {
             return;
         }
-        // `GetEmitScriptTarget`
-        let target = match self.p.files.options.target {
-            ScriptTarget::None => ScriptTarget::ES2025,
-            target => target,
-        };
+        let target = language_version(self);
         let mut scan_errors: Vec<RegExpError> = Vec::new();
         check_regular_expression_literal(&hir.text, hir[e].pos as usize, target, &mut scan_errors);
         for (start, end, code, args) in scan_errors {
@@ -37,7 +34,8 @@ impl Checker<'_, '_> {
                     last.add_related_info(Reported::new(NOWHERE, code, held(args)));
                 }
                 _ => {
-                    self.add_diagnostic(Reported::new((file, start, end), code, held(args)));
+                    let diagnostic = Reported::new((file, start, end), code, held(args));
+                    self.add_diagnostic(diagnostic.with_class(DiagnosticClass::TypeScriptGrammar));
                 }
             }
         }
@@ -88,6 +86,13 @@ enum ClassAtom {
     Text,
 }
 
+/// Where an escape is. `Atom` is tsgo's `atomEscape`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EscapePlace {
+    Atom,
+    Class,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ClassSetExpressionType {
     ClassIntersection,
@@ -114,8 +119,6 @@ struct ClassSetExpression {
     /// `expressionMayContainStrings` of `scanClassSetSubExpression`.
     sub_expression_may_contain_strings: bool,
     start: usize,
-    /// The expression's first character.
-    first: u8,
     operand: ClassAtom,
     continues_after: ClassSetOperand,
 }
@@ -197,6 +200,16 @@ fn check_regular_expression_literal(
     parser.any_unicode_mode = flags & ANY_UNICODE_MODE != 0;
     parser.unicode_sets_mode = flags & UNICODE_SETS != 0;
     parser.run();
+}
+
+/// The state of the alternative that contains a group, while the group's disjunction is scanned.
+struct OpenGroup {
+    /// `isPreviousTermQuantifiable` after the group.
+    is_quantifiable: bool,
+    /// Length of `named_capturing_groups` at the start of the alternative.
+    alternative_names: usize,
+    /// Number of names that earlier alternatives of the enclosing disjunctions defined.
+    disjunction_names: usize,
 }
 
 /// `regExpParser`, plus the parts of its underlying `Scanner` that it uses.
@@ -344,31 +357,38 @@ impl<'a> RegExpParser<'a> {
     /// `scanDisjunction`: `Alternative ('|' Alternative)*`. A group's disjunction is scanned by the
     /// same loop. tsgo recurses instead, on a stack that grows.
     fn scan_disjunction(&mut self) {
-        // For each open group, the state of the alternative that contains it:
-        // `isPreviousTermQuantifiable` after the group, and the length of `named_capturing_groups`
-        // at the start of the alternative.
-        let mut open_groups: Vec<(bool, usize)> = Vec::new();
+        let mut open_groups: Vec<OpenGroup> = Vec::new();
+        // `disjunctionNames` of every open disjunction, innermost last.
+        let mut disjunction_names: Vec<usize> = Vec::new();
         let mut is_previous_term_quantifiable = false;
         let mut outer = self.named_capturing_groups.len();
         loop {
             let is_in_group = !open_groups.is_empty();
             let opened = self.scan_alternative(is_in_group, is_previous_term_quantifiable);
             is_previous_term_quantifiable = false;
-            if let Some(is_group_quantifiable) = opened {
-                open_groups.push((is_group_quantifiable, outer));
+            if let Some(is_quantifiable) = opened {
+                open_groups.push(OpenGroup {
+                    is_quantifiable,
+                    alternative_names: outer,
+                    disjunction_names: disjunction_names.len(),
+                });
                 outer = self.named_capturing_groups.len();
                 continue;
             }
-            self.named_capturing_groups.truncate(outer);
+            disjunction_names.extend(self.named_capturing_groups.drain(outer..));
             if self.peek() == Some(b'|') {
                 self.pos += 1;
                 continue;
             }
-            let Some(enclosing) = open_groups.pop() else {
+            let Some(group) = open_groups.pop() else {
                 return;
             };
+            // One of the group's alternatives matches, so the rest of the enclosing alternative sees all their names.
+            self.named_capturing_groups
+                .extend(disjunction_names.drain(group.disjunction_names..));
             self.scan_expected_char(b')');
-            (is_previous_term_quantifiable, outer) = enclosing;
+            is_previous_term_quantifiable = group.is_quantifiable;
+            outer = group.alternative_names;
         }
     }
 
@@ -436,6 +456,14 @@ impl<'a> RegExpParser<'a> {
                                     if self.pos == flags_start + 1 {
                                         self.error(1504, flags_start, self.pos - flags_start);
                                     }
+                                }
+                                if self.pos != flags_start && self.target < ScriptTarget::ES2025 {
+                                    self.error_with(
+                                        18062,
+                                        flags_start,
+                                        self.pos - flags_start,
+                                        || vec![b"es2025".to_vec()],
+                                    );
                                 }
                                 self.scan_expected_char(b':');
                                 is_previous_term_quantifiable = true;
@@ -548,10 +576,7 @@ impl<'a> RegExpParser<'a> {
                 None => self.error(1499, self.pos, size),
                 Some(flag) if curr_flags & flag != 0 => self.error(1500, self.pos, size),
                 Some(flag) if flag & MODIFIERS == 0 => self.error(1509, self.pos, size),
-                Some(flag) => {
-                    curr_flags |= flag;
-                    self.check_flag_availability(flag, self.pos, size);
-                }
+                Some(flag) => curr_flags |= flag,
             }
             self.pos += size;
         }
@@ -577,7 +602,7 @@ impl<'a> RegExpParser<'a> {
             }
             _ => {
                 if !self.scan_character_class_escape() && !self.scan_decimal_escape() {
-                    self.scan_character_escape(true);
+                    self.scan_character_escape(EscapePlace::Atom);
                 }
             }
         }
@@ -601,7 +626,7 @@ impl<'a> RegExpParser<'a> {
 
     /// `scanCharacterEscape`: after the backslash, `c` and a letter, a syntax character, or an
     /// escape that `scan_escape_sequence` handles.
-    fn scan_character_escape(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_character_escape(&mut self, place: EscapePlace) -> ClassAtom {
         let Some(ch) = self.peek() else {
             self.error(1513, self.pos - 1, 1);
             return ClassAtom::Char(BACKSLASH);
@@ -618,7 +643,7 @@ impl<'a> RegExpParser<'a> {
                 }
                 if self.any_unicode_mode {
                     self.error(1512, self.pos - 2, 2);
-                } else if atom_escape {
+                } else if place == EscapePlace::Atom {
                     self.pos -= 1;
                     return ClassAtom::Char(BACKSLASH);
                 }
@@ -632,14 +657,14 @@ impl<'a> RegExpParser<'a> {
             _ => {
                 // Back up to the backslash.
                 self.pos -= 1;
-                self.scan_escape_sequence(atom_escape)
+                self.scan_escape_sequence(place)
             }
         }
     }
 
     /// `scanEscapeSequence`, at the backslash, with the flags that `scanCharacterEscape` passes it:
     /// `RegularExpression`, `AnnexB`, `AnyUnicodeMode` in that mode, and `AtomEscape` outside a class.
-    fn scan_escape_sequence(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_escape_sequence(&mut self, place: EscapePlace) -> ClassAtom {
         let start = self.pos;
         self.pos += 1;
         let Some(ch) = self.peek() else {
@@ -665,7 +690,7 @@ impl<'a> RegExpParser<'a> {
                     .iter()
                     .fold(0u32, |code, &digit| code * 8 + u32::from(digit - b'0'));
                 self.error_with(
-                    if !atom_escape && ch != b'0' {
+                    if place == EscapePlace::Class && ch != b'0' {
                         1536
                     } else {
                         1487
@@ -683,7 +708,10 @@ impl<'a> RegExpParser<'a> {
                 let text = self.text;
                 let end = self.pos;
                 self.error_with(
-                    if atom_escape { 1488 } else { 1537 },
+                    match place {
+                        EscapePlace::Atom => 1488,
+                        EscapePlace::Class => 1537,
+                    },
                     start,
                     end - start,
                     || vec![text[start..end].to_vec()],
@@ -827,10 +855,11 @@ impl<'a> RegExpParser<'a> {
     /// `scanGroupName`, past the `<`.
     fn scan_group_name(&mut self, is_reference: bool) {
         let start = self.pos;
-        let name = self.scan_identifier();
-        if self.pos == start {
+        let Some(name) = self.scan_identifier() else {
             self.error(1514, self.pos, 0);
-        } else if is_reference {
+            return;
+        };
+        if is_reference {
             self.group_name_references.push((start, self.pos, name));
         } else if self
             .named_capturing_groups
@@ -839,32 +868,42 @@ impl<'a> RegExpParser<'a> {
         {
             self.error(1515, start, self.pos - start);
         } else {
+            // An earlier group of this name can only be in another alternative. Below ES2018 the group is an error already.
+            if (ScriptTarget::ES2018..ScriptTarget::ES2025).contains(&self.target)
+                && self.group_specifiers.contains(&name)
+            {
+                self.error_with(18063, start, self.pos - start, || vec![b"es2025".to_vec()]);
+            }
             self.named_capturing_groups
                 .push(self.group_specifiers.len());
             self.group_specifiers.push(name);
         }
     }
 
-    /// `scanIdentifier`, `scanIdentifierParts`. Returns the name with its escapes decoded. The name
-    /// can't start with an escape.
-    fn scan_identifier(&mut self) -> Cow<'a, [u8]> {
+    /// `scanIdentifier`, `scanIdentifierParts` for a group name. Returns the name with its escapes decoded.
+    fn scan_identifier(&mut self) -> Option<Cow<'a, [u8]>> {
         let text = self.text;
         let start = self.pos;
         let (mut ch, mut size) = decode_rune(&text[self.pos..]);
-        if !is_identifier_start(ch) {
-            return Cow::Borrowed(&text[start..start]);
-        }
-        loop {
-            self.pos += size;
-            (ch, size) = decode_rune(&text[self.pos..]);
-            if !is_identifier_part(ch) {
-                break;
+        let mut name = Vec::new();
+        if is_identifier_start(ch) {
+            loop {
+                self.pos += size;
+                (ch, size) = decode_rune(&text[self.pos..]);
+                if !is_identifier_part(ch) {
+                    break;
+                }
             }
+            if ch != BACKSLASH {
+                return Some(Cow::Borrowed(&text[start..self.pos]));
+            }
+            name.extend_from_slice(&text[start..self.pos]);
+        } else if ch == BACKSLASH {
+            let escaped = self.scan_identifier_escape(is_identifier_start)?;
+            name.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            return None;
         }
-        if ch != BACKSLASH {
-            return Cow::Borrowed(&text[start..self.pos]);
-        }
-        let mut name = text[start..self.pos].to_vec();
         let mut start = self.pos;
         loop {
             let (ch, size) = decode_rune(&text[self.pos..]);
@@ -872,21 +911,46 @@ impl<'a> RegExpParser<'a> {
                 self.pos += size;
                 continue;
             }
+            let escape_start = self.pos;
             if ch == BACKSLASH
-                && let Some(escaped) = self.peek_unicode_escape()
-                && is_identifier_part(escaped)
-                && let Some(escaped) = char::from_u32(escaped)
+                && let Some(escaped) = self.scan_identifier_escape(is_identifier_part)
             {
-                name.extend_from_slice(&text[start..self.pos]);
+                name.extend_from_slice(&text[start..escape_start]);
                 name.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
-                self.scan_unicode_escape(true);
                 start = self.pos;
                 continue;
             }
             break;
         }
         name.extend_from_slice(&text[start..self.pos]);
-        Cow::Owned(name)
+        Some(Cow::Owned(name))
+    }
+
+    /// `scanIdentifierEscape`, at a backslash. A group name may also spell a character as two `\uXXXX` surrogates,
+    /// with or without `u` or `v`.
+    fn scan_identifier_escape(&mut self, is_valid: fn(u32) -> bool) -> Option<char> {
+        let escaped = self.peek_unicode_escape()?;
+        if is_valid(escaped) {
+            self.scan_unicode_escape(true);
+            return char::from_u32(escaped);
+        }
+        if self.peek_at(2) == Some(b'{') || !(0xD800..=0xDBFF).contains(&escaped) {
+            return None;
+        }
+        let save_pos = self.pos;
+        self.scan_unicode_escape(false);
+        if self.peek() == Some(b'\\')
+            && self.peek_at(2) != Some(b'{')
+            && let Some(low @ 0xDC00..=0xDFFF) = self.peek_unicode_escape()
+        {
+            let code_point = 0x10000 + ((escaped - 0xD800) << 10) + (low - 0xDC00);
+            if is_valid(code_point) {
+                self.scan_unicode_escape(false);
+                return char::from_u32(code_point);
+            }
+        }
+        self.pos = save_pos;
+        None
     }
 
     /// `isClassContentExit` for the next character.
@@ -991,7 +1055,6 @@ impl<'a> RegExpParser<'a> {
             expression_may_contain_strings: false,
             sub_expression_may_contain_strings: false,
             start: self.pos,
-            first: self.peek().unwrap_or(0),
             operand: ClassAtom::None,
             continues_after: ClassSetOperand::First,
         };
@@ -1040,8 +1103,6 @@ impl<'a> RegExpParser<'a> {
                                 ClassSetExpressionType::ClassIntersection,
                             );
                         }
-                        // tsgo's message shows the expression's first character, not the `&`.
-                        self.error_unexpected(self.pos, class.first);
                     }
                     _ => {
                         if is_character_complement && self.may_contain_strings {
@@ -1069,6 +1130,10 @@ impl<'a> RegExpParser<'a> {
             }
             ClassSetOperand::Union => {
                 class.operand = operand;
+                if is_character_complement && self.may_contain_strings {
+                    self.error(1518, class.start, self.pos - class.start);
+                }
+                class.expression_may_contain_strings |= self.may_contain_strings;
                 self.scan_class_union(class, false)
             }
             ClassSetOperand::SubExpression(expression_type) => {
@@ -1108,21 +1173,15 @@ impl<'a> RegExpParser<'a> {
                     class.continues_after = ClassSetOperand::RangeEnd(self.pos);
                     return true;
                 }
-                b'&' if is_at_switch => {
+                b'&' if is_at_switch && self.peek_at(1) == Some(b'&') => {
                     class.start = self.pos;
-                    self.pos += 1;
+                    self.pos += 2;
+                    self.error(1519, self.pos - 2, 2);
                     if self.peek() == Some(b'&') {
+                        self.error_unexpected(self.pos, ch);
                         self.pos += 1;
-                        self.error(1519, self.pos - 2, 2);
-                        if self.peek() == Some(b'&') {
-                            self.error_unexpected(self.pos, ch);
-                            self.pos += 1;
-                        }
-                        class.operand = ClassAtom::Text;
-                    } else {
-                        self.error_unexpected(self.pos - 1, ch);
-                        class.operand = ClassAtom::Char(u32::from(ch));
                     }
+                    class.operand = ClassAtom::Text;
                     continue;
                 }
                 _ => {}
@@ -1287,7 +1346,7 @@ impl<'a> RegExpParser<'a> {
                     self.pos += 1;
                     ClassAtom::Char(u32::from(inner))
                 }
-                _ => self.scan_character_escape(false),
+                _ => self.scan_character_escape(EscapePlace::Class),
             };
         }
         if self.peek_at(1) == Some(ch)
@@ -1342,7 +1401,7 @@ impl<'a> RegExpParser<'a> {
                 ClassAtom::Char(u32::from(b'-'))
             }
             _ if self.scan_character_class_escape() => ClassAtom::None,
-            _ => self.scan_character_escape(false),
+            _ => self.scan_character_escape(EscapePlace::Class),
         }
     }
 
@@ -1387,23 +1446,27 @@ impl<'a> RegExpParser<'a> {
                 let property_value = self.scan_word_characters();
                 if self.pos == property_value_start {
                     self.error(1525, self.pos, 0);
-                } else if let Some(&is_general_category) = values
-                    && !match is_general_category {
-                        true => GENERAL_CATEGORY_VALUES.contains(property_value),
-                        false => SCRIPT_VALUES.contains(property_value),
+                } else if let Some(&value_set) = values
+                    && !match value_set {
+                        UnicodeValueSet::GeneralCategory => {
+                            GENERAL_CATEGORY_VALUES.contains(property_value)
+                        }
+                        UnicodeValueSet::Script => SCRIPT_VALUES.contains(property_value),
                     }
                 {
                     let (start, length) = (property_value_start, property_value.len());
                     self.error(1526, start, length);
                     // `getSpellingSuggestionForUnicodePropertyValue`
-                    match is_general_category {
-                        true => self.suggest(
+                    match value_set {
+                        UnicodeValueSet::GeneralCategory => self.suggest(
                             start,
                             length,
                             property_value,
                             GENERAL_CATEGORY_VALUES.iter(),
                         ),
-                        false => self.suggest(start, length, property_value, SCRIPT_VALUES.iter()),
+                        UnicodeValueSet::Script => {
+                            self.suggest(start, length, property_value, SCRIPT_VALUES.iter())
+                        }
                     }
                 }
             } else if self.pos == property_name_or_value_start {
@@ -1477,9 +1540,11 @@ impl<'a> RegExpParser<'a> {
             return ClassAtom::None;
         }
         let (ch, size) = decode_rune(&self.text[self.pos..]);
+        // A U+FFFD in the text has length 3. Only the one of length 1 stands for invalid UTF-8.
+        let is_invalid = ch == RUNE_ERROR && size == 1;
         if self.any_unicode_mode {
             self.pos += size;
-            return if ch == RUNE_ERROR {
+            return if is_invalid {
                 ClassAtom::None
             } else {
                 ClassAtom::Char(ch)
@@ -1489,7 +1554,7 @@ impl<'a> RegExpParser<'a> {
             self.pos += size;
             return ClassAtom::Char(std::mem::take(&mut self.pending_low_surrogate));
         }
-        if ch == RUNE_ERROR {
+        if is_invalid {
             // Invalid UTF-8: consume one byte.
             self.pos += 1;
             return ClassAtom::Char(u32::from(self.text[self.pos - 1]));
@@ -1572,6 +1637,17 @@ fn decode_rune(text: &[u8]) -> (u32, usize) {
     (ch, size)
 }
 
+#[inline(never)]
+fn runes_of(text: &[u8]) -> Vec<char> {
+    if text.is_ascii() {
+        return text.iter().map(|&byte| char::from(byte)).collect();
+    }
+    let invalid = |chunk: &std::str::Utf8Chunk| !chunk.invalid().is_empty();
+    text.utf8_chunks()
+        .flat_map(|c| c.valid().chars().chain(invalid(&c).then_some('\u{FFFD}')))
+        .collect()
+}
+
 /// `GetSpellingSuggestion`
 pub fn get_spelling_suggestion<'c, T: Copy>(
     name: &[u8],
@@ -1579,26 +1655,81 @@ pub fn get_spelling_suggestion<'c, T: Copy>(
     get_name: impl Fn(T) -> &'c [u8],
     compare: impl Fn(T, T) -> std::cmp::Ordering,
 ) -> Option<T> {
-    let runes = |text: &[u8]| -> Vec<char> {
-        let invalid = |chunk: &std::str::Utf8Chunk| !chunk.invalid().is_empty();
-        text.utf8_chunks()
-            .flat_map(|c| c.valid().chars().chain(invalid(&c).then_some('\u{FFFD}')))
-            .collect()
-    };
-    let name_runes = runes(name);
-    let maximum_length_difference = 2.max((name_runes.len() as f64 * 0.34) as usize);
-    // Candidates farther away than this aren't suggested.
-    let mut best_distance = (name_runes.len() as f64 * 0.4).floor() + 0.9;
+    let mut closest = Closest::to(name);
     let mut best: Option<T> = None;
     for candidate in candidates {
-        let candidate_name = get_name(candidate);
-        if candidate_name.is_empty()
-            || candidate_name.len().abs_diff(name_runes.len()) > maximum_length_difference
-            || candidate_name == name
-        {
-            continue;
+        let is_better = match closest.compare_with(get_name(candidate)) {
+            None => false,
+            Some(std::cmp::Ordering::Less) => true,
+            Some(_) => best.is_none_or(|best| compare(candidate, best).is_lt()),
+        };
+        if is_better {
+            best = Some(candidate);
         }
-        let candidate_runes = runes(candidate_name);
+    }
+    best
+}
+
+/// The same for both cases of a letter.
+fn class_of(byte: u8) -> usize {
+    usize::from(byte.to_ascii_lowercase() & 63)
+}
+
+/// The part of `GetSpellingSuggestion` that only looks at the names.
+struct Closest<'n> {
+    name: &'n [u8],
+    name_runes: Vec<char>,
+    maximum_length_difference: usize,
+    /// For each [`class_of`] a character, the positions in the name that hold one. Only for up to 64 ASCII characters.
+    positions: Option<[u64; 64]>,
+    /// The distance of the closest candidate so far. Candidates farther away than this aren't suggested.
+    best_distance: f64,
+}
+
+impl<'n> Closest<'n> {
+    fn to(name: &'n [u8]) -> Self {
+        let name_runes = runes_of(name);
+        let positions = (name.len() <= 64 && name.is_ascii()).then(|| {
+            let mut positions = [0; 64];
+            for (at, &byte) in name.iter().enumerate() {
+                positions[class_of(byte)] |= 1 << at;
+            }
+            positions
+        });
+        Closest {
+            name,
+            maximum_length_difference: 2.max((name_runes.len() as f64 * 0.34) as usize),
+            positions,
+            best_distance: (name_runes.len() as f64 * 0.4).floor() + 0.9,
+            name_runes,
+        }
+    }
+
+    /// How far `candidate_name` is from the name, unless it's farther away than `best_distance` or isn't compared at all.
+    #[inline(never)]
+    fn distance_of(&self, candidate_name: &[u8]) -> Option<f64> {
+        let name_runes = &self.name_runes[..];
+        if candidate_name.is_empty()
+            || candidate_name.len().abs_diff(name_runes.len()) > self.maximum_length_difference
+            || candidate_name == self.name
+        {
+            return None;
+        }
+        // FOR SPEED: a character outside the longest common subsequence, whatever its case, is inserted or deleted on the
+        // way from one name to the other, which costs 1. Most names of a like length hold too many of them.
+        if let Some(positions) = &self.positions
+            && candidate_name.is_ascii()
+        {
+            let unmatched = candidate_name.iter().fold(u64::MAX, |unmatched, &byte| {
+                let matched = unmatched & positions[class_of(byte)];
+                unmatched.wrapping_add(matched) | (unmatched - matched)
+            });
+            let common = unmatched.count_zeros() as usize;
+            if (name_runes.len() + candidate_name.len() - 2 * common) as f64 > self.best_distance {
+                return None;
+            }
+        }
+        let candidate_runes = runes_of(candidate_name);
         // Two-letter names are easy to distinguish, unless they differ only by case.
         let lower = |runes: &[char]| {
             runes
@@ -1606,21 +1737,22 @@ pub fn get_spelling_suggestion<'c, T: Copy>(
                 .flat_map(|c| c.to_lowercase())
                 .collect::<Vec<_>>()
         };
-        if candidate_name.len() < 3 && lower(&candidate_runes) != lower(&name_runes) {
-            continue;
+        if candidate_name.len() < 3 && lower(&candidate_runes) != lower(name_runes) {
+            return None;
         }
-        let Some(distance) = levenshtein_with_max(&name_runes, &candidate_runes, best_distance)
-        else {
-            continue;
-        };
-        if distance < best_distance {
-            best_distance = distance;
-            best = Some(candidate);
-        } else if best.is_none_or(|best| compare(candidate, best).is_lt()) {
-            best = Some(candidate);
-        }
+        levenshtein_with_max(name_runes, &candidate_runes, self.best_distance)
     }
-    best
+
+    /// Returns `Less` if `candidate_name` is closer to the name than every candidate before it, and `None` if it can't
+    /// be suggested.
+    fn compare_with(&mut self, candidate_name: &[u8]) -> Option<std::cmp::Ordering> {
+        let distance = self.distance_of(candidate_name)?;
+        if distance < self.best_distance {
+            self.best_distance = distance;
+            return Some(std::cmp::Ordering::Less);
+        }
+        Some(std::cmp::Ordering::Equal)
+    }
 }
 
 /// `GetSpellingSuggestionForStrings`
@@ -1655,12 +1787,11 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
             let distance = if c1 == c2 {
                 previous[j - 1]
             } else {
-                let substitution = previous[j - 1]
-                    + if c1.to_lowercase().eq(c2.to_lowercase()) {
-                        0.1
-                    } else {
-                        2.0
-                    };
+                let differs_by_case = match c1.is_ascii() && c2.is_ascii() {
+                    true => c1.eq_ignore_ascii_case(&c2),
+                    false => c1.to_lowercase().eq(c2.to_lowercase()),
+                };
+                let substitution = previous[j - 1] + if differs_by_case { 0.1 } else { 2.0 };
                 (previous[j] + 1.0)
                     .min(current[j - 1] + 1.0)
                     .min(substitution)
@@ -1680,12 +1811,18 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
     (distance <= max_value).then_some(distance)
 }
 
+#[derive(Clone, Copy)]
+enum UnicodeValueSet {
+    GeneralCategory,
+    Script,
+}
+
 bun_core::comptime_string_map! {
-    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set. `true` means
-    /// `General_Category` values. `false` means `Script` values, which `Script_Extensions` also accepts.
-    static NON_BINARY_UNICODE_PROPERTIES: bool = {
-        b"General_Category" => true, b"gc" => true,
-        b"Script" => false, b"sc" => false, b"Script_Extensions" => false, b"scx" => false,
+    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set.
+    static NON_BINARY_UNICODE_PROPERTIES: UnicodeValueSet = {
+        b"General_Category" => UnicodeValueSet::GeneralCategory, b"gc" => UnicodeValueSet::GeneralCategory,
+        b"Script" => UnicodeValueSet::Script, b"sc" => UnicodeValueSet::Script,
+        b"Script_Extensions" => UnicodeValueSet::Script, b"scx" => UnicodeValueSet::Script,
     };
 }
 
@@ -1761,4 +1898,74 @@ bun_core::comptime_string_set! {
         "Warang_Citi", "Wcho", "Wancho", "Xpeo", "Old_Persian", "Xsux", "Cuneiform", "Yezi", "Yezidi", "Yiii", "Yi", "Zanb",
         "Zanabazar_Square", "Zinh", "Inherited", "Qaai", "Zyyy", "Common", "Zzzz", "Unknown",
     };
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::{Closest, levenshtein_with_max, runes_of};
+
+    fn names() -> Vec<Vec<u8>> {
+        let written: [&[u8]; 12] = [
+            b"parseInt",
+            b"parseFloat",
+            b"queueMicrotask",
+            b"Promise",
+            b"promises",
+            b"total_sum",
+            b"$total",
+            b"ab",
+            b"Ab",
+            b"x1",
+            b"lastIndexOf",
+            "na\u{ef}ve".as_bytes(),
+        ];
+        let mut names: Vec<Vec<u8>> = written.iter().map(|name| name.to_vec()).collect();
+        let mut state = 1u32;
+        for name in written.iter().filter(|name| name.is_ascii()) {
+            for _ in 0..24 {
+                let mut changed = name.to_vec();
+                for _ in 0..1 + state % 3 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let at = (state >> 8) as usize % changed.len();
+                    match state >> 28 {
+                        0..=4 => changed.insert(at, b'a' + (state >> 16) as u8 % 26),
+                        5..=8 if changed.len() > 1 => drop(changed.remove(at)),
+                        9..=12 => changed[at] = b'A' + (state >> 16) as u8 % 26,
+                        _ => changed[at] ^= 0x20 * u8::from(changed[at].is_ascii_alphabetic()),
+                    }
+                }
+                names.push(changed);
+            }
+        }
+        names
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "no unsafe code, 76,000 pairs of names five times")]
+    fn characters_refuse_only_names_that_are_too_far_apart() {
+        let names = names();
+        let mut accepted = 0;
+        for name in &names {
+            let runes = runes_of(name);
+            let most = 2.max((runes.len() as f64 * 0.34) as usize);
+            for candidate in &names {
+                let is_compared = candidate.len().abs_diff(runes.len()) <= most
+                    && candidate != name
+                    && (candidate.len() >= 3 || candidate.eq_ignore_ascii_case(name));
+                for best_distance in [0.9, 1.9, 2.9, 4.9, 6.9] {
+                    let distance =
+                        || levenshtein_with_max(&runes, &runes_of(candidate), best_distance);
+                    let expected = is_compared.then(distance).flatten();
+                    let closest = Closest {
+                        best_distance,
+                        ..Closest::to(name)
+                    };
+                    let found = closest.distance_of(candidate);
+                    assert_eq!(found, expected, "{name:?} {candidate:?} {best_distance}");
+                    accepted += usize::from(found.is_some());
+                }
+            }
+        }
+        assert!(accepted > 1000);
+    }
 }

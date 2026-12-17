@@ -18,9 +18,7 @@ pub struct Integrity {
     /// We transform it though.
     pub value: [u8; DIGEST_BUF_LEN],
 }
-// SAFETY: `#[repr(C)]` with a `#[repr(transparent)] u8` tag + `[u8; 64]` →
-// size 65, align 1, no padding bytes, `Copy + 'static`. Every byte initialized.
-unsafe impl bytemuck::NoUninit for Integrity {}
+bun_core::impl_no_uninit!(Integrity);
 
 impl Default for Integrity {
     fn default() -> Self {
@@ -169,18 +167,8 @@ impl Integrity {
 
     /// Compute a sha512 integrity hash from raw bytes (e.g. a downloaded tarball).
     pub(crate) fn for_bytes(bytes: &[u8]) -> Integrity {
-        const LEN: usize = SHA512_DIGEST_LEN;
         let mut value: [u8; DIGEST_BUF_LEN] = EMPTY_DIGEST_BUF;
-        // SAFETY: engine is null (default).
-        unsafe {
-            Crypto::SHA512::hash(
-                bytes,
-                (&mut value[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches"),
-                core::ptr::null_mut(),
-            )
-        };
+        Crypto::SHA512::hash(bytes, &mut value);
         Integrity {
             tag: Tag::SHA512,
             value,
@@ -198,44 +186,30 @@ impl Integrity {
     }
 
     pub(crate) fn verify_by_tag(tag: Tag, bytes: &[u8], sum: &[u8]) -> bool {
-        let mut digest: [u8; DIGEST_BUF_LEN] = [0u8; DIGEST_BUF_LEN];
-
         match tag {
             Tag::SHA1 => {
                 const LEN: usize = SHA1_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                // SAFETY: engine is null (default).
-                unsafe { Crypto::SHA1::hash(bytes, ptr, core::ptr::null_mut()) };
-                strings::eql_long(ptr, &sum[0..LEN], true)
+                let mut digest = [0u8; LEN];
+                Crypto::SHA1::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA512 => {
                 const LEN: usize = SHA512_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                // SAFETY: engine is null (default).
-                unsafe { Crypto::SHA512::hash(bytes, ptr, core::ptr::null_mut()) };
-                strings::eql_long(ptr, &sum[0..LEN], true)
+                let mut digest = [0u8; LEN];
+                Crypto::SHA512::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA256 => {
                 const LEN: usize = SHA256_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                // SAFETY: engine is null (default).
-                unsafe { Crypto::SHA256::hash(bytes, ptr, core::ptr::null_mut()) };
-                strings::eql_long(ptr, &sum[0..LEN], true)
+                let mut digest = [0u8; LEN];
+                Crypto::SHA256::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             Tag::SHA384 => {
                 const LEN: usize = SHA384_DIGEST_LEN;
-                let ptr: &mut [u8; LEN] = (&mut digest[0..LEN])
-                    .try_into()
-                    .expect("infallible: size matches");
-                // SAFETY: engine is null (default).
-                unsafe { Crypto::SHA384::hash(bytes, ptr, core::ptr::null_mut()) };
-                strings::eql_long(ptr, &sum[0..LEN], true)
+                let mut digest = [0u8; LEN];
+                Crypto::SHA384::hash(bytes, &mut digest);
+                strings::eql_long(&digest, &sum[0..LEN])
             }
             _ => false,
         }
@@ -250,13 +224,13 @@ impl fmt::Display for Integrity {
         f.write_str(algorithm)?;
         f.write_str("-")?;
 
-        let mut base64_buf = [0u8; 512];
+        let mut base64_buf = [0u8; bun_base64::encode_len_from_size(DIGEST_BUF_LEN)];
         let bytes = self.slice();
+        bun_base64::encode(&mut base64_buf, bytes);
+        let without_padding = &base64_buf[..base64.encoder.calc_size(bytes.len())];
 
         // SAFETY: base64 alphabet is pure ASCII.
-        f.write_str(unsafe {
-            core::str::from_utf8_unchecked(base64.encoder.encode(&mut base64_buf, bytes))
-        })?;
+        f.write_str(unsafe { core::str::from_utf8_unchecked(without_padding) })?;
 
         // consistentcy with yarn.lock
         match self.tag {
@@ -272,9 +246,6 @@ impl fmt::Display for Integrity {
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Tag(pub u8);
-// SAFETY: `#[repr(transparent)]` newtype over `u8` — same layout as `u8`,
-// no padding, `Copy + 'static`.
-unsafe impl bytemuck::NoUninit for Tag {}
 
 impl Tag {
     pub(crate) const UNKNOWN: Tag = Tag(0);
@@ -427,11 +398,7 @@ impl Streaming {
                 }
             }
             Hasher::Sha512(h) => {
-                h.r#final(
-                    (&mut out[0..SHA512_DIGEST_LEN])
-                        .try_into()
-                        .expect("infallible: size matches"),
-                );
+                h.r#final(&mut out);
                 Integrity {
                     tag: Tag::SHA512,
                     value: out,
@@ -452,7 +419,7 @@ impl Streaming {
             return false;
         }
         let len = self.expected.tag.digest_len();
-        strings::eql_long(&computed.value[0..len], &self.expected.value[0..len], true)
+        strings::eql_long(&computed.value[0..len], &self.expected.value[0..len])
     }
 }
 

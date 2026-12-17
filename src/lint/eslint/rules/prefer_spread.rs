@@ -3,8 +3,8 @@ use bun_lint::prelude::*;
 /// Require spread operators instead of `.apply()`.
 pub struct PreferSpread;
 
-const PREFER_SPREAD: Message =
-    Message::new("preferSpread", "Use the spread operator instead of '.apply()'.");
+const PREFER_SPREAD: &Message =
+    &Message::new("preferSpread", "Use the spread operator instead of '.apply()'.");
 
 impl Rule for PreferSpread {
     const META: Meta = Meta::eslint("prefer-spread", Kind::Suggestion);
@@ -44,7 +44,8 @@ impl Rule for PreferSpread {
             Some(expected_this) => ast_utils::equal_tokens(cx.file(), expected_this, this_arg),
             // For oxlint, only calling an identifier has no `this`.
             None => {
-                ast_utils::is_null_or_undefined(this_arg) && (!cx.language().is_oxlint || applied.tag() == ExprTag::Ident)
+                ast_utils::is_null_or_undefined(this_arg)
+                    && (!cx.language().is_oxlint() || applied.tag() == ExprTag::Ident)
             }
         };
         if is_valid_this_arg {

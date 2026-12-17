@@ -2,8 +2,7 @@
 //! the CLI crate so subsystems (install, bundler, bake, shell) can reference
 //! the parsed-options shape without importing the CLI itself.
 //!
-//! `create()` (which calls `Arguments.parse`) and the `global_cli_ctx`/
-//! `context_data` storage stay in `cli.rs`.
+//! `create()` (which calls `Arguments.parse`) stays in `cli.rs`.
 
 use crate::schema::api;
 use bun_collections::ArrayHashMap;
@@ -20,14 +19,12 @@ use crate::offline_mode::OfflineMode;
 pub struct ContextData {
     pub start_time: i128,
     pub args: api::TransformOptions,
-    /// Raw pointer (not `&mut`) so `Default` works and so the
-    /// process-global `CONTEXT_DATA` static can be zero-initialized before
-    /// `create_context_data()` writes the real `&mut Log` into it.
-    // SAFETY: written exactly once in single-threaded CLI startup; thereafter
-    // always non-null for the process lifetime. Callers deref via `ctx.log()`.
-    pub log: *mut bun_ast::Log,
+    pub log: &'static bun_ast::Log,
     pub positionals: Vec<Box<[u8]>>,
     pub passthrough: Vec<Box<[u8]>>,
+    /// `--runExternalCode`, typed by the person who ran the command: `--check` runs the content mappers that
+    /// tsconfig.json lists. Nothing but the command line sets this.
+    pub runs_external_code: bool,
     pub install: Option<Box<api::BunInstall>>,
 
     pub debug: DebugOptions,
@@ -44,11 +41,13 @@ pub struct ContextData {
 
     pub preloads: Vec<Box<[u8]>>,
     pub has_loaded_global_config: bool,
+    /// Where the process started, if a relative `--cwd` changed its directory. Parsing the same arguments again gives the same result only from here.
+    pub original_cwd: Option<Box<[u8]>>,
 }
 
-impl Default for ContextData {
+impl ContextData {
     // ── Startup .text page-fault reduction ───────────────────────────────
-    // `--version` perf showed `ContextData::default` (1 638 B) plus its
+    // `--version` perf showed `ContextData::new` (1 638 B) plus its
     // out-of-line callees (`TransformOptions` / `DebugOptions` / `TestOptions`
     // / `BundlerOptions` / `RuntimeOptions` / `CodeCoverageOptions` /
     // `CompileTarget` / `CpuProf` …) sampling 31× across ≈10 distinct 4 KB
@@ -64,13 +63,14 @@ impl Default for ContextData {
     // and lives on a single contiguous page. This removes the per-type callees
     // from the startup fault set without violating any niche invariants.
     #[inline(always)]
-    fn default() -> Self {
+    pub fn new(log: &'static bun_ast::Log) -> Self {
         Self {
             start_time: 0,
             args: api::TransformOptions::default(),
-            log: core::ptr::null_mut(),
+            log,
             positionals: Vec::new(),
             passthrough: Vec::new(),
+            runs_external_code: false,
             install: None,
             debug: DebugOptions::default(),
             test_options: TestOptions::default(),
@@ -84,98 +84,8 @@ impl Default for ContextData {
             no_exit_on_error: false,
             preloads: Vec::new(),
             has_loaded_global_config: false,
+            original_cwd: None,
         }
-    }
-}
-
-impl ContextData {
-    /// Deref the process-lifetime `*mut Log` set in `create_context_data()`.
-    ///
-    /// Takes `&mut self` (not `&self`) so the borrow checker ties the returned
-    /// `&mut Log` to an exclusive borrow of the `ContextData` — a
-    /// `&self -> &mut Log` accessor would let two
-    /// live `&mut Log` overlap (UB). Note this is *necessary but not
-    /// sufficient*: the same `*Log` is borrowed (not owned) from the CLI
-    /// caller and is also fanned out to and stored by the transpiler/bundler
-    /// options, the install pipeline (migration,
-    /// `PackageManagerOptions`), JSON parsing,
-    /// etc. Exclusive `self` does NOT exclude those
-    /// aliases — see `# Safety` for the full precondition.
-    ///
-    /// # Safety
-    /// - `self.log` must have been populated by `create_context_data()` (i.e.
-    ///   this `ContextData` is the global CLI context) and remain valid for the
-    ///   lifetime of the returned reference.
-    /// - No other reference (`&` or `&mut`) to the pointed-to `Log` — including
-    ///   any derived from the CLI caller's original `*Log` or from copies held
-    ///   by the transpiler/bundler/install/JSON subsystems — may be live for
-    ///   the lifetime of the returned `&mut`.
-    #[inline]
-    pub unsafe fn log(&mut self) -> &mut bun_ast::Log {
-        debug_assert!(!self.log.is_null());
-        // SAFETY: single-threaded CLI startup writes a process-lifetime pointer
-        // and never invalidates it; the caller's `# Safety` contract guarantees
-        // no overlapping borrow of the same `Log` (which is aliased elsewhere —
-        // `&mut self` alone cannot prove exclusivity here).
-        unsafe { &mut *self.log }
-    }
-
-    /// Mutable accessor for the process-lifetime CLI `Log`.
-    ///
-    /// `self.log` is the `*mut bun_ast::Log` written exactly once by
-    /// `create_context_data()` during single-threaded CLI startup, pointing at
-    /// the static `Cli::LOG_` storage. Other subsystems that copy the same
-    /// `*mut Log` (transpiler, install) reborrow it via their own raw-pointer
-    /// accessors. Centralizing the deref here removes ~20 identical
-    /// `unsafe { &mut *ctx.log }` blocks at call sites.
-    ///
-    /// Takes `&self` (not `&mut self`) because several CLI entry points hold
-    /// `&Context<'_>` (= `&&mut ContextData`) and a `&mut self` receiver could
-    /// not prove exclusivity over the `Log` anyway — the pointer is aliased
-    /// outside `ContextData` (see `Transpiler::log_mut`,
-    /// `PackageManager::log_mut`). Note that a `&self` receiver provides **no**
-    /// static guarantee against interleaving two `log_mut()` results — shared
-    /// borrows do not exclude one another — hence this function is `unsafe`.
-    ///
-    /// # Safety
-    /// The caller must ensure that for the lifetime of the returned `&mut Log`
-    /// no other reference to the same `Log` exists: no second `log_mut()`
-    /// borrow, no overlapping [`log_ref`] borrow, and no live `&mut Log`
-    /// obtained via any other aliasing path (`Transpiler::log_mut`,
-    /// `PackageManager::log_mut`, etc.). CLI dispatch is single-threaded, so
-    /// this reduces to "do not hold the result across a call that may itself
-    /// reborrow the log".
-    ///
-    /// # Panics
-    /// If `self.log` is null (i.e. `create_context_data()` has not run).
-    #[track_caller]
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn log_mut(&self) -> &mut bun_ast::Log {
-        assert!(
-            !self.log.is_null(),
-            "ContextData::log_mut() before create_context_data()"
-        );
-        // SAFETY: `self.log` is non-null (asserted) and points at the
-        // process-static `Cli::LOG_` (`'static`); the caller's `# Safety`
-        // contract guarantees no overlapping borrow of the same `Log`.
-        unsafe { &mut *self.log }
-    }
-
-    /// Shared-ref counterpart of [`log_mut`] for read-only inspection
-    /// (`has_errors()`, `print()`).
-    #[track_caller]
-    #[inline]
-    pub fn log_ref(&self) -> &bun_ast::Log {
-        assert!(
-            !self.log.is_null(),
-            "ContextData::log_ref() before create_context_data()"
-        );
-        // SAFETY: `self.log` is non-null (asserted) and points at the
-        // process-static `Cli::LOG_`; shared `&` may freely alias other
-        // shared borrows. Callers of `log_mut` are obligated not to hold a
-        // live `&mut Log` overlapping this.
-        unsafe { &*self.log }
     }
 }
 
@@ -193,19 +103,27 @@ pub struct BundlerOptions {
     pub entry_naming: Box<[u8]>,
     pub chunk_naming: Box<[u8]>,
     pub asset_naming: Box<[u8]>,
+    pub drop_labels: Box<[Box<[u8]>]>,
+    pub jsx_preserve: bool,
     pub react_fast_refresh: bool,
     /// `--check`: type check the entry points and what they import, and do not bundle if there are errors.
     pub check: bool,
+    pub dts: bool,
+    pub library: bool,
+    /// `bun compile`: the executable never takes the place of an entry point.
+    pub keeps_entry_points: bool,
     pub react_compiler: bool,
     pub code_splitting: bool,
     pub split_require: bool,
     pub transform_only: bool,
     pub inline_entrypoint_import_meta_main: bool,
     pub minify_syntax: bool,
+    pub minify_restructure: bool,
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub ignore_dce_annotations: bool,
+    pub tree_shaking: bundle_enums::TreeShaking,
     pub emit_dce_annotations: bool,
     pub deprecated_namespace_object_setters: bool,
     pub output_format: bundle_enums::Format,
@@ -216,7 +134,10 @@ pub struct BundlerOptions {
     pub bytecode_order: Vec<Box<[u8]>>,
     pub banner: Box<[u8]>,
     pub footer: Box<[u8]>,
+    pub output: crate::output_options::OutputOptions,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -224,7 +145,7 @@ pub struct BundlerOptions {
     pub bake_debug_dump_server: bool,
     pub bake_debug_disable_minify: bool,
 
-    pub production: bool,
+    pub node_env: bundle_enums::RequestedNodeEnv,
 
     pub env_behavior: api::DotEnvBehavior,
     pub env_prefix: Box<[u8]>,
@@ -241,12 +162,16 @@ pub struct BundlerOptions {
     /// `--compile-jit-policy`: JSC tier-up threshold scale baked into the executable (1 = normal).
     pub compile_jit_policy: f32,
     pub compile_assets: Vec<Box<[u8]>>,
+    /// `bun compile`, `--compile --aot`. `None`: the program is bundled, not compiled ahead of time.
+    pub aot: Option<Box<crate::aot_options::AotOptions>>,
+    /// `--trim` of a build that is not compiled ahead of time. With `aot` the request is `AotOptions::trim`, and this one is the default.
+    pub trim: crate::trim::TrimRequest,
     pub windows: bundle_enums::WindowsOptions,
     pub allow_unresolved: Option<Vec<Box<[u8]>>>,
 }
 
 impl Default for BundlerOptions {
-    // See `ContextData::default` — folded into the single startup call site.
+    // See `ContextData::new` — folded into the single startup call site.
     #[inline(always)]
     fn default() -> Self {
         Self {
@@ -259,20 +184,27 @@ impl Default for BundlerOptions {
             entry_naming: Box::from(&b"[dir]/[name].[ext]"[..]),
             chunk_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
             asset_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
+            drop_labels: Box::default(),
+            jsx_preserve: false,
             react_fast_refresh: false,
             check: false,
+            dts: false,
+            library: false,
+            keeps_entry_points: false,
             react_compiler: false,
             code_splitting: false,
             split_require: true,
             transform_only: false,
             inline_entrypoint_import_meta_main: false,
             minify_syntax: false,
+            minify_restructure: false,
             minify_whitespace: false,
             minify_identifiers: false,
             keep_names: false,
             ignore_dce_annotations: false,
+            tree_shaking: bundle_enums::TreeShaking::WhenBundling,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,
@@ -280,13 +212,15 @@ impl Default for BundlerOptions {
             bytecode_order: Vec::new(),
             banner: Box::default(),
             footer: Box::default(),
+            output: Default::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,
             bake_debug_dump_server: false,
             bake_debug_disable_minify: false,
-            production: false,
+            node_env: bundle_enums::RequestedNodeEnv::Unspecified,
             env_behavior: api::DotEnvBehavior::disable,
             env_prefix: Box::default(),
             elide_lines: None,
@@ -300,6 +234,8 @@ impl Default for BundlerOptions {
             compile_executable_path: None,
             compile_jit_policy: 1.0,
             compile_assets: Vec::new(),
+            aot: None,
+            trim: Default::default(),
             windows: bundle_enums::WindowsOptions::default(),
             allow_unresolved: None,
         }
@@ -308,50 +244,7 @@ impl Default for BundlerOptions {
 
 pub type Context<'a> = &'a mut ContextData;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Process-global CLI context handle.
-//
-// `ContextData` is owned by the CLI crate (storage lives in
-// `bun_runtime::cli::command::CONTEXT_DATA`), but lower-tier crates such as
-// `bun_jsc` need read access to parsed runtime options (e.g.
-// `runtime_options.console_depth`) without taking a forward dep on
-// `bun_runtime`. The CLI publishes its pointer here via `set_global` during
-// single-threaded startup; readers use `try_get`.
-static GLOBAL_CLI_CTX: core::sync::atomic::AtomicPtr<ContextData> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
-/// Publish the process-global CLI context. Called once from
-/// `bun_runtime::cli::command::create_context_data` during single-threaded
-/// startup.
-///
-/// # Safety
-/// `ctx` must outlive the process (it points into a `static`).
-#[inline]
-pub unsafe fn set_global(ctx: *mut ContextData) {
-    GLOBAL_CLI_CTX.store(ctx, core::sync::atomic::Ordering::Release);
-}
-
-/// Raw pointer to the process-global CLI context (null before
-/// `set_global`). Higher-tier crates that need a `&mut` view should go
-/// through this single source of truth rather than keeping a parallel static.
-#[inline]
-pub fn global_ptr() -> *mut ContextData {
-    GLOBAL_CLI_CTX.load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// Read-only handle to the process-global CLI context, or `None` if the CLI
-/// has not been initialized (embedder/tests). Prefer this over
-/// `bun_runtime::cli::Command::get` from crates below `bun_runtime`.
-#[inline]
-pub fn try_get<'a>() -> Option<&'a ContextData> {
-    let p = GLOBAL_CLI_CTX.load(core::sync::atomic::Ordering::Acquire);
-    // SAFETY: pointer was published from a process-lifetime `static` in
-    // single-threaded startup; treated as read-only here.
-    unsafe { p.as_ref() }
-}
-
 pub struct DebugOptions {
-    pub silent: bool,
     pub hot_reload: HotReload,
     /// `--watch-kill-signal`: signal whose JS handlers run before a `--watch`
     /// reload (node delivers this signal to its watched child; default SIGTERM).
@@ -376,15 +269,13 @@ pub struct DebugOptions {
     pub package_bundle_map: ArrayHashMap<Box<[u8]>, bundle_enums::BundlePackage>,
 
     pub test_directory: Box<[u8]>,
-    pub output_file: Box<[u8]>,
 }
 
 impl Default for DebugOptions {
-    // See `ContextData::default` — folded into the single startup call site.
+    // See `ContextData::new` — folded into the single startup call site.
     #[inline(always)]
     fn default() -> Self {
         Self {
-            silent: false,
             hot_reload: HotReload::None,
             watch_kill_signal: bun_core::SignalCode::DEFAULT,
             watch_kill_signal_arg: None,
@@ -399,7 +290,6 @@ impl Default for DebugOptions {
             editor: Box::default(),
             package_bundle_map: ArrayHashMap::default(),
             test_directory: Box::default(),
-            output_file: Box::default(),
         }
     }
 }
@@ -423,6 +313,23 @@ pub enum HotReload {
     Watch,
 }
 
+/// Which files `bun test` compiles with the React Compiler. Test files, preloads and `node_modules` are never compiled.
+#[derive(Default)]
+pub struct ReactCompilerScope {
+    /// Folders or globs, relative to the working directory. Empty means every file.
+    pub include: Vec<Box<[u8]>>,
+    pub exclude: Vec<Box<[u8]>>,
+}
+
+/// `[test]` and `vi.setConfig()` options, in the order Vitest applies them before each test.
+pub const RESETS_BEFORE_EACH_TEST: [&str; 5] = [
+    "restoreMocks",
+    "mockReset",
+    "clearMocks",
+    "unstubEnvs",
+    "unstubGlobals",
+];
+
 pub struct TestOptions {
     pub default_timeout_ms: u32,
     pub update_snapshots: bool,
@@ -440,17 +347,16 @@ pub struct TestOptions {
     pub path_ignore_patterns: Vec<Box<[u8]>>,
     pub path_ignore_patterns_from_cli: bool,
     pub test_filter_pattern: Option<Box<[u8]>>,
-    /// `?*bun.jsc.RegularExpression` — typed as opaque to keep this file free
-    /// of `jsc/` references. Read via `test_filter_regex()`.
-    // FORWARD_DECL(b0): erased bun_jsc::RegularExpression to break the T3→T6
-    // back-edge. High tier owns construction/destruction; this field only
-    // stores the pointer. LIFETIMES.tsv says OWNED, so the high-tier setter is
-    // responsible for freeing any previous value.
-    pub test_filter_regex: Option<core::ptr::NonNull<()>>, // SAFETY: erased *mut bun_jsc::RegularExpression
+    pub test_filter_regex: Option<&'static bun_yarr::RegularExpression>,
     pub max_concurrency: u32,
+    pub resets_before_each_test: [Option<bool>; RESETS_BEFORE_EACH_TEST.len()],
+    /// The absolute path of the file that `--config` names. The workers of `--parallel` read it instead of `./bunfig.toml`.
+    pub config_file: Option<Box<[u8]>>,
     /// `bun test --isolate`: run each test file in a fresh global object on
     /// the same VM, force-closing leaked handles between files.
     pub isolate: bool,
+    /// `--isolate=modules`: all files share one global object, and each gets its own `Bun.ModuleGraph`.
+    pub isolate_modules: bool,
     /// `bun test --parallel[=N]`: run test files across N worker
     /// processes. 0 means not requested. Implies `isolate` in workers.
     pub parallel: u32,
@@ -460,6 +366,8 @@ pub struct TestOptions {
     /// Internal: this process is a `--parallel` worker. Files arrive over
     /// fd 3, results are written back over fd 3; no discovery, no header.
     pub test_worker: bool,
+    /// Flags of the command line that go into the argv of each `--parallel` worker as they are.
+    pub flags_for_workers: Vec<Box<[u8]>>,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -474,6 +382,11 @@ pub struct TestOptions {
     pub timings_files: Vec<Box<[u8]>>,
     /// `bun test --update-timings`: merge this run's measured per-file durations into `timings_file`.
     pub update_timings: bool,
+    /// `--environment` or `[test] environment`. A file's `@vitest-environment` / `@jest-environment` comment overrides it.
+    pub environment: Option<TestEnvironment>,
+    pub globals: Option<TestGlobals>,
+    /// `--react-compiler` or `[test] reactCompiler`.
+    pub react_compiler: Option<ReactCompilerScope>,
 
     pub reporters: Reporters,
     pub reporter_outfile: Option<Box<[u8]>>,
@@ -485,25 +398,86 @@ pub struct Shard {
     pub count: u32,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum TestEnvironment {
+    Node,
+    Jsdom,
+    HappyDom,
+}
+
+impl TestEnvironment {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"node" => Some(Self::Node),
+            b"jsdom" => Some(Self::Jsdom),
+            b"happy-dom" => Some(Self::HappyDom),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Jsdom => "jsdom",
+            Self::HappyDom => "happy-dom",
+        }
+    }
+}
+
+/// The module a file's `test`, `expect` and other globals come from.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum TestGlobals {
+    /// "bun:test", except in a file that imports "vitest".
+    Bun,
+    Vitest,
+}
+
+impl TestGlobals {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"bun" => Some(Self::Bun),
+            b"vitest" => Some(Self::Vitest),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+            Self::Vitest => "vitest",
+        }
+    }
+}
+
 #[derive(Default, Copy, Clone)]
 pub struct Reporters {
     pub dots: bool,
     pub only_failures: bool,
     pub junit: bool,
+    pub junit_suites: Option<JunitSuites>,
 }
 
-impl TestOptions {
-    /// Returns the erased `*mut bun_jsc::RegularExpression`. Caller (high tier)
-    /// casts back: `unsafe { &*ptr.cast::<bun_jsc::RegularExpression>() }`.
-    #[inline]
-    pub fn test_filter_regex(&self) -> Option<core::ptr::NonNull<()>> {
-        // SAFETY: erased bun_jsc::RegularExpression — see field decl.
-        self.test_filter_regex
+#[derive(Copy, Clone, Default, Eq, PartialEq)]
+pub enum JunitSuites {
+    /// A `describe` block is a `<testsuite>` inside the file's `<testsuite>`.
+    #[default]
+    Nested,
+    /// A `describe` block is a prefix on its `<testcase>` names.
+    Flat,
+}
+
+impl JunitSuites {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"nested" => Some(Self::Nested),
+            b"flat" => Some(Self::Flat),
+            _ => None,
+        }
     }
 }
 
 impl Default for TestOptions {
-    // See `ContextData::default` — folded into the single startup call site.
+    // See `ContextData::new` — folded into the single startup call site.
     #[inline(always)]
     fn default() -> Self {
         Self {
@@ -532,14 +506,21 @@ impl Default for TestOptions {
             // Cap the default to 5 there; the `--max-concurrency` flag still
             // overrides explicitly.
             max_concurrency: if bun_core::env::ENABLE_ASAN { 5 } else { 20 },
+            resets_before_each_test: [None; RESETS_BEFORE_EACH_TEST.len()],
+            config_file: None,
             isolate: false,
+            isolate_modules: false,
             parallel: 0,
             parallel_delay_ms: None,
             test_worker: false,
+            flags_for_workers: Vec::new(),
             changed: None,
             shard: None,
             timings_files: Vec::new(),
             update_timings: false,
+            environment: None,
+            globals: None,
+            react_compiler: None,
             reporters: Reporters::default(),
             reporter_outfile: None,
         }
@@ -574,7 +555,7 @@ pub struct RuntimeOptions {
     pub redis_preconnect: bool,
     pub sql_preconnect: bool,
     pub eval: Eval,
-    pub preconnect: Vec<Box<[u8]>>,
+    pub preconnect: Vec<&'static [u8]>,
     pub experimental_http2_fetch: bool,
     pub experimental_http3_fetch: bool,
     pub dns_result_order: Box<[u8]>,
@@ -585,7 +566,6 @@ pub struct RuntimeOptions {
     /// `node --interactive`. (`-i` is taken by `--install=fallback`.)
     pub interactive: bool,
     pub preserve_symlinks_main: bool,
-    pub console_depth: Option<u16>,
     pub cron_title: Box<[u8]>,
     pub cron_period: Box<[u8]>,
     pub cpu_prof: CpuProf,
@@ -594,31 +574,33 @@ pub struct RuntimeOptions {
 
 #[derive(Default)]
 pub struct Eval {
-    pub script: Box<[u8]>,
+    pub script: &'static [u8],
     pub eval_and_print: bool,
     /// Under `--interactive`, `script` holds the node:repl bootstrap; this
     /// holds the user's actual `-e` bytes so `process._eval` reports them
     /// (or `undefined` when empty). `None` = not `--interactive`.
-    pub interactive_script: Option<Box<[u8]>>,
+    pub interactive_script: Option<&'static [u8]>,
+    /// `bun lint` or `bun fmt` started this process to read a configuration that its own tool reads in Node.js.
+    pub reads_configuration: bool,
 }
 
 pub struct CpuProf {
     pub enabled: bool,
-    pub name: Box<[u8]>,
-    pub dir: Box<[u8]>,
+    pub name: &'static [u8],
+    pub dir: &'static [u8],
     pub interval: u32,
     pub md_format: bool,
     pub json_format: bool,
 }
 
 impl Default for CpuProf {
-    // See `ContextData::default` — folded into the single startup call site.
+    // See `ContextData::new` — folded into the single startup call site.
     #[inline(always)]
     fn default() -> Self {
         Self {
             enabled: false,
-            name: Box::default(),
-            dir: Box::default(),
+            name: b"",
+            dir: b"",
             interval: 1000,
             md_format: false,
             json_format: false,
@@ -630,12 +612,12 @@ impl Default for CpuProf {
 pub struct HeapProf {
     pub enabled: bool,
     pub text_format: bool,
-    pub name: Box<[u8]>,
-    pub dir: Box<[u8]>,
+    pub name: &'static [u8],
+    pub dir: &'static [u8],
 }
 
 impl Default for RuntimeOptions {
-    // See `ContextData::default` — folded into the single startup call site.
+    // See `ContextData::new` — folded into the single startup call site.
     #[inline(always)]
     fn default() -> Self {
         Self {
@@ -653,7 +635,6 @@ impl Default for RuntimeOptions {
             expose_gc: false,
             interactive: false,
             preserve_symlinks_main: false,
-            console_depth: None,
             cron_title: Box::default(),
             cron_period: Box::default(),
             cpu_prof: CpuProf::default(),

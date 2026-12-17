@@ -1,6 +1,7 @@
 import { dlopen } from "bun:ffi";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  autoInstallTempDir,
   bunEnv,
   bunExe,
   isASAN,
@@ -81,7 +82,7 @@ type Options = {
 };
 
 async function format(files: Record<string, string>, args: string[], options: Options = {}) {
-  using dir = tempDir("bun-format", files);
+  using dir = (options.env?.BUN_CONFIG_REGISTRY ? autoInstallTempDir : tempDir)("bun-format", files);
   options.before?.(String(dir));
   await using proc = spawn({
     cmd: [...command, ...args],
@@ -117,6 +118,9 @@ async function formatChecked(files: Record<string, string>, args: string[], opti
  */
 const slowdown = (odd: { cpu: number }, plain: { cpu: number }) =>
   odd.cpu / Math.max(plain.cpu, isWindows ? 1 / 64 : 0);
+
+/** What's already formatted is formatted too. */
+const formatsAll = { BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT: "1" };
 
 /** True if the temporary directory is inside a repository. */
 const isInRepository = (function look(directory: string): boolean {
@@ -950,6 +954,87 @@ describe.concurrent("bun fmt", () => {
     expect(checked.exitCode).toBe(0);
   });
 
+  test("formats the syntax that's new in TypeScript 7.1", async () => {
+    // The attributes of an ambient module are printed like those of an import.
+    const rows = [
+      [
+        `declare module '*.css' with {"type":'css'} { const sheet: CSSStyleSheet; export default sheet }`,
+        `declare module "*.css" with { type: "css" } {\n  const sheet: CSSStyleSheet;\n  export default sheet;\n}`,
+      ],
+      [`declare module "a" with {type:"text",}`, `declare module "a" with { type: "text" };`],
+      [`declare module "a" with {type:"text";};`, `declare module "a" with { type: "text" };`],
+      [`declare module "a"\n  with {\n    type: "text"\n  }\n  {}`, `declare module "a" with { type: "text" } {}`],
+      [`declare module "a" with {};`, `declare module "a" with {};`],
+      [`declare module "a" with { b: "c"; 'd-e': "f" } {}`, `declare module "a" with { b: "c", "d-e": "f" } {}`],
+      [`declare module "a" with { b: "c"\n  d: "e" };`, `declare module "a" with { b: "c", d: "e" };`],
+      [`declare module "a" with {\n  b: "c", d: "e" } {}`, `declare module "a" with {\n  b: "c",\n  d: "e",\n} {}`],
+      [
+        `declare module "a" with { type: "text", ${Buffer.alloc(30, "b")}: "${Buffer.alloc(30, "c")}" };`,
+        `declare module "a" with {\n  type: "text",\n  ${Buffer.alloc(30, "b")}: "${Buffer.alloc(30, "c")}",\n};`,
+      ],
+      [
+        `declare module "a" /* 1 */ with /* 2 */ { /* 3 */ type /* 4 */ : /* 5 */ "b" /* 6 */ } /* 7 */ { /* 8 */ }`,
+        `declare module "a" /* 1 */ with /* 2 */ {\n  /* 3 */ type /* 4 */: /* 5 */ "b" /* 6 */,\n} /* 7 */ {\n  /* 8 */\n}`,
+      ],
+      [`declare module "a" with { /* 1 */ };`, `declare module "a" with {/* 1 */};`],
+      [
+        `declare module "a" with { b: "c", // 1\n  d: "e" };`,
+        `declare module "a" with {\n  b: "c", // 1\n  d: "e",\n};`,
+      ],
+      [`declare module "a" // 1\n  with { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`declare module "a" with // 1\n  { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`declare module "a" with { type: "b" } // 1\n  {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`import   source   a   from   './a.wasm'`, `import source a from "./a.wasm";`],
+      [
+        `import source /* 1 */ a /* 2 */ from "a" with {type:'b'}`,
+        `import source /* 1 */ a /* 2 */ from "a" with { type: "b" };`,
+      ],
+      [
+        `import source from "a"; import source source from "a"`,
+        `import source from "a";\nimport source source from "a";`,
+      ],
+      [`a = import . source ( './a.wasm' )`, `a = import.source("./a.wasm");`],
+      [`a = import.source(/* 1 */ "a", {with:{type:"b"}})`, `a = import.source(/* 1 */ "a", { with: { type: "b" } });`],
+      [
+        `class A { #a = 1; b(c: A) { let d: typeof   this . #a; let e: typeof c.#a.f; let g: typeof c.h.#a<string> } }`,
+        `class A {\n  #a = 1;\n  b(c: A) {\n    let d: typeof this.#a;\n    let e: typeof c.#a.f;\n    let g: typeof c.h.#a<string>;\n  }\n}`,
+      ],
+    ];
+    // A declaration file has no statements.
+    const extensions = (code: string) => [
+      "ts",
+      "tsx",
+      "mts",
+      "cts",
+      ...(/^(declare|import) /.test(code) ? ["d.ts"] : []),
+    ];
+    const names = rows.flatMap(([code], index) => extensions(code).map(extension => `${index}.${extension}`));
+    const column = (at: 0 | 1) => Object.fromEntries(names.map(name => [name, rows[parseInt(name)][at] + "\n"]));
+    const result = await formatChecked(column(0), [], { reads: names });
+    expect(result.files).toEqual(column(1));
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    expect((await format(column(1), ["--check"])).exitCode).toBe(0);
+    // An oxfmt config selects another dialect of the parser.
+    const oxfmt = { ".oxfmtrc.json": "{}\n" };
+    expect((await format({ ...oxfmt, ...column(0) }, ["--debug-check"])).exitCode).toBe(0);
+    const withOxfmt = await format({ ...oxfmt, ...column(0) }, [], { reads: names });
+    expect(withOxfmt.exitCode).toBe(0);
+    const again = await format({ ...oxfmt, ...(withOxfmt.files as Record<string, string>) }, ["--check"]);
+    expect(again.exitCode).toBe(0);
+
+    const options = [
+      ["--no-semi", `declare module "a" with { b: "c", "d-e": "f" }\n`],
+      ["--single-quote", `declare module 'a' with { b: 'c', 'd-e': 'f' };\n`],
+      ["--quote-props=consistent", `declare module "a" with { "b": "c", "d-e": "f" };\n`],
+      ["--no-bracket-spacing", `declare module "a" with {b: "c", "d-e": "f"};\n`],
+      ["--print-width=30", `declare module "a" with {\n  b: "c",\n  "d-e": "f",\n};\n`],
+      ["--print-width=30 --trailing-comma=none", `declare module "a" with {\n  b: "c",\n  "d-e": "f"\n};\n`],
+    ];
+    const stdin = `declare module "a" with { b: "c", "d-e": "f" };\n`;
+    const printed = options.map(([flags]) => format({}, [...flags.split(" "), "--stdin-filepath=a.d.ts"], { stdin }));
+    expect((await Promise.all(printed)).map(it => it.raw)).toEqual(options.map(it => it[1]));
+  });
+
   test("keeps two comments before an arrow function's `=>` on the same line", async () => {
     // Prettier 3.9.9 prints `(a) /* b */\n/* c */ => d`, and no line break is allowed before `=>`.
     const files = {
@@ -1521,6 +1606,14 @@ describe.concurrent("bun fmt", () => {
     const files = { ".oxfmtrc.json": "{}", "a.js": "// @flow\ntype A = { a /* comment */ : B };\n" };
     const result = await format(files, ["--parser", "flow", "a.js"], { reads: ["a.js"] });
     expect(result.files["a.js"]).toBe("// @flow\ntype A = { a /* comment */: B };\n");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("an operator behind an assertion applies to the assertion with an oxfmt config", async () => {
+    // oxfmt 0.72 prints `(a || ((b + c) as number)) * d`, which is another value, and rejects the second.
+    const files = { ".oxfmtrc.json": "{}", "a.ts": "x = a || b + c as number * d;\nx = a + b as number * c;\n" };
+    const result = await format(files, ["a.ts"], { reads: ["a.ts"] });
+    expect(result.files["a.ts"]).toBe("x = a || ((b + c) as number) * d;\nx = ((a + b) as number) * c;\n");
     expect(result.exitCode).toBe(0);
   });
 
@@ -2492,6 +2585,215 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual({ "a.scss": "@media (a\\ ) {\n  b {\n    c: d;\n  }\n}\n@each .a\\ ;\n" });
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  // https://github.com/oven-sh/bun/issues/49042
+  describe("a media query with a bracket that's still open at the end of the style sheet", () => {
+    const unclosed = "@media (min-width: 640px {\n  .a {\n    color: red;\n  }\n}\n.b {\n  color: blue;\n}\n";
+    /** `format`, in both flavors. The last paragraph of stderr is the summary, so it's left out. */
+    const inBothFlavors = (files: Record<string, string>) =>
+      Promise.all(
+        [[], ["--flavor=oxfmt"]].map(async flags => {
+          const result = await format(files, flags, { reads: Object.keys(files) });
+          const errors = result.stderr.split("\n\n").slice(0, -1).sort();
+          return { files: result.files, errors, exitCode: result.exitCode };
+        }),
+      );
+
+    test.each<[Record<string, string>, string[]]>([
+      [{}, []],
+      [{}, ["--check"]],
+      [{}, ["-l"]],
+      [{ ".prettierrc": "{}\n" }, []],
+      [{ ".prettierrc": "{}\n" }, ["--check"]],
+      [{ ".oxfmtrc.json": "{}\n" }, []],
+      [{ ".oxfmtrc.json": "{}\n" }, ["--check"]],
+    ])("is a syntax error, and the file isn't written: %j %j", async (configuration, flags) => {
+      const { files, stdout, stderr, exitCode } = await format(
+        { ...configuration, "a.css": unclosed },
+        [...flags, "--log-level=error", "a.css"],
+        { reads: ["a.css"] },
+      );
+      expect({ files, stdout, error: stderr.split("\n\n")[0], exitCode }).toEqual({
+        files: { "a.css": unclosed },
+        stdout: "",
+        error: problem("a.css", "Unclosed bracket", [1, 8, "@media (min-width: 640px {"]),
+        exitCode: 2,
+      });
+    });
+
+    // Each row is the languages, the text before `rest`, the line and the column of the bracket, and Prettier 3.9.9's
+    // output. postcss takes the rest of the file for the parameters. oxfmt 0.72.0 rejects all of them.
+    const rest = ".a:hover{b:c}\n";
+    const all = ["css", "scss", "less"];
+    test.each<[string[], string, number, number, string | null]>([
+      [all, "@media (min-width: 640px {\n}\n", 1, 8, "@media ;\n"],
+      [all, "@media ( {\n}\n", 1, 8, "@media ;\n"],
+      [all, "@MEDIA (a {\n}\n", 1, 8, "@media ;\n"],
+      [all, "x{y:z}\n@media screen and (a {\n}\n", 2, 19, "x {\n  y: z;\n}\n@media screen and;\n"],
+      [all, "@media (a), (b {\n}\n", 1, 13, "@media (a), ;\n"],
+      [all, "@media (a {\n  b {\n    c: rgb(0, 0, 0);\n  }\n}\n", 1, 8, "@media ;\n"],
+      [all, "@media (a) [b (c {\n}\n", 1, 12, "@media (a) [b;\n"],
+      [all, "@media (a {\n  b: c);\n}\n", 1, 8, "@media ((a {\n b: c);\n}) .a:hover{b:c};\n"],
+      [all, "@media [a {\n}\n", 1, 8, "@media [a { } .a:hover{b:c};\n"],
+      [all, "@custom-media --a (min-width: 1px;\n", 1, 19, "@custom-media --a;\n"],
+      [all, "@Custom-Media --a (b;\n", 1, 19, "@custom-media --a;\n"],
+      [all, "@media (a /* http://b */ {\n}\n", 1, 8, "@media ;\n"],
+      [all, "@media (a // b\n{\n}\n", 1, 8, "@media ;\n"],
+      [all, "@media (a { // b\n}\n", 1, 8, "@media ;\n"],
+      [all, "@custom-media --a (b; // c\n", 1, 19, "@custom-media --a;\n"],
+      [["scss"], "@media (a: #{$b} {\n}\n/* c */\n", 1, 8, "@media (a: #{$b} {\n}\n\n.a:hover{b:c};\n"],
+      [["scss"], "@custom-media --a url(b;\n", 1, 22, "@custom-media --a;\n"],
+      // A bracket in a `//` comment doesn't count.
+      [["scss"], "@media (a {\n}\n// 1) b\n", 1, 8, "@media (a {\n}\n// 1) b .a:hover{b:c};\n"],
+      [["less"], "@media (a {\n}\n// 1) b\n", 1, 8, "@media (a {\n}\n// 1) b .a:hover {\n  b: c;\n}\n"],
+      [["less"], "@media a // (b\n  and (c {\n}\n", 2, 7, "@media a //;\n"],
+      [["css"], "@media a // (b\n{\n}\n", 1, 13, "@media a //;\n"],
+      // Prettier says that the block around it isn't closed.
+      [all, "x {\n  @media (a {\n  }\n}\n", 2, 10, null],
+    ])("%j: %j", async (languages, before, line, column, byPrettier) => {
+      const text = before + rest;
+      expect(text).not.toBe(byPrettier);
+      const files = Object.fromEntries(languages.map(language => [`a.${language}`, text]));
+      const errors = Object.keys(files)
+        .map(name => problem(name, "Unclosed bracket", [line, column, text.split("\n")[line - 1]]))
+        .sort();
+      const expected = { files, errors, exitCode: 2 };
+      expect(await inBothFlavors(files)).toEqual([expected, expected]);
+    });
+
+    // Each row is the head of a rule and Prettier 3.9.9's output for the whole file.
+    test.each([
+      ["@media a // (b\n{", "@media a //;\n"],
+      ["@media a // [b\n  and (c) {", "@media a // [b and (c);\n"],
+      ["@media (a // (b\n) {", "@media ;\n"],
+      ["@media a // (b // c\n{", "@media a //;\n"],
+      ["@media a // (b/c; d)\n{", "@media a // (b/c; d) {\n  x {\n    y: z;\n  }\n}\n"],
+    ])("isn't one in a // comment: %j", async (head, byPrettier) => {
+      const written = `${head}\n  x {\n    y: z;\n  }\n}\n`;
+      expect(written).not.toBe(byPrettier);
+      const files = {
+        "a.less": `${head}x{y:z}}\n`,
+        "b.less": written,
+        "c.scss": `${head}x{y:z}}\n`,
+        "d.scss": written,
+      };
+      const expected = {
+        files: Object.fromEntries(Object.keys(files).map(name => [name, written])),
+        errors: [],
+        exitCode: 0,
+      };
+      expect(await inBothFlavors(files)).toEqual([expected, expected]);
+    });
+
+    test("isn't one in a // comment on the last line", async () => {
+      const files = { "a.less": "/* prettier-ignore */\n@custom-media --a b // (c" };
+      const expected = { files: { "a.less": files["a.less"] + "\n" }, errors: [], exitCode: 0 };
+      expect(await inBothFlavors(files)).toEqual([expected, expected]);
+    });
+
+    test("other at-rules aren't refused, because postcss miscounts the brackets around a URL", async () => {
+      // All of these are valid. The comment keeps Prettier from adding a `;` to what it takes for parameters.
+      const files = Object.fromEntries(
+        Object.entries({
+          "a.scss": "@-moz-document url-prefix(http://a.com/) {\n  .a {\n    b: c;\n  }\n}\n",
+          "b.scss": "@import URL(//a.com/b.css);\n.a {\n  b: c;\n}\n",
+          "c.css": "@import url( /a[b.css );\n",
+          "d.less": '@a: "b", // (c\n  "d";\n.e {\n  f: @a;\n}\n',
+          "e.less": ".media ({\n  a: b;\n});\n.media(@a) {\n}\n",
+        }).map(([name, text]) => [name, "/* prettier-ignore */\n" + text]),
+      );
+      const expected = { files, errors: [], exitCode: 0 };
+      expect(await inBothFlavors(files)).toEqual([expected, expected]);
+    });
+
+    test("a // in the URL of another at-rule doesn't hide its bracket", async () => {
+      const files = { "a.less": "@import url(//a.com/b.css);\nx {\n  y: z;\n}\n" };
+      const expected = { files, errors: [], exitCode: 0 };
+      expect(await inBothFlavors({ "a.less": "@import url( //a.com/b.css );\nx{y:z}\n" })).toEqual([
+        expected,
+        expected,
+      ]);
+    });
+
+    test.each([[[]], [["--flavor=oxfmt", "--svelte"]]])("stays as written in another language: %j", async flags => {
+      const indented = unclosed.replace(/^(?=.)/gm, "  ");
+      // `gap` shows that the rest of the file is formatted.
+      const files = (gap: string) => ({
+        "a.html": `<p${gap}id="a">a</p>\n<style>\n${indented}</style>\n`,
+        "b.html": `<p${gap}style="@media (a { b: c }">a</p>\n`,
+        "c.vue": `<template><p${gap}id="a">a</p></template>\n<style lang="scss">\n${unclosed}</style>\n`,
+        "d.md": `#${gap}a\n\n\`\`\`css\n${unclosed}\`\`\`\n`,
+        "e.js": `const${gap}a = css\`\n${unclosed}\`;\n`,
+        "f.js": `const${gap}a = styled.div\`\n\${b};\n${unclosed}\`;\n`,
+        "g.hbs": `<p${gap}id="a">a</p>\n<style>\n${indented}</style>`,
+        "h.svelte": `<p${gap}id="a">a</p>\n\n<style>\n${unclosed}</style>\n`,
+      });
+      const result = await format(files("   "), ["--log-level=warn", ...flags], { reads: Object.keys(files("")) });
+      expect(result).toMatchObject({
+        files: files(" "),
+        stderr: "4 | @media (min-width: 640px {\n           ^\nwarn: Unclosed bracket\n   at h.svelte:4:8",
+        exitCode: 0,
+      });
+    });
+  });
+
+  describe("a media query with a bracket that doesn't pair up", () => {
+    // Each row is the query, Bun's output and Prettier 3.9.9's output. Prettier counts the brackets in comments,
+    // strings and escapes too, and drops everything from the one that's left over.
+    test.each([
+      ["print /* :( */", "print /* :( */", "print /*"],
+      ["print /* 1) a */ and (b: c)", "print /* 1) a */ and (b: c)", "print /* 1) a */ and (b:"],
+      ["(a /* ( */)", "(a /* ( */)", ""],
+      ["(a /* ) */)", "(a /* ) */)", "(a /*)"],
+      ["(a /* :{ */)", "(a /* :{ */)", ""],
+      ['(a: "(")', '(a: "(")', ""],
+      ["(a\\()", "(a\\()", ""],
+      ["(a: /* } b{ */ c)", "(a: /* } b{ */ c)", "((a: /* }) b{ */ c)"],
+      // The queries before it are formatted.
+      ["(a: b)  and (c),\n\n  d /* ( */, e", "(a: b) and (c), d /* ( */, e", "(a: b) and (c), d /*"],
+      // oxfmt 0.72.0 rejects these.
+      ["a), b", "a), b", ""],
+      ["(a) and b)", "(a) and b)", "(a) and"],
+      // Prettier is right about these.
+      ["(a: b)   /* (c) */", "(a: b) /* (c) */", null],
+      ["(a: b)   /* ) */ and (c: d)", "(a: b) /* ) */ and (c: d)", null],
+      ["(a:calc((1px + 2px) * 3))   and (b)", "(a: calc((1px + 2px) * 3)) and (b)", null],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const ugly = `@media ${before}{x{y:z}}\n@custom-media --a ${before};\n`;
+      const written = `@media ${after} {\n  x {\n    y: z;\n  }\n}\n@custom-media --a ${after};\n`;
+      const files = Object.fromEntries(
+        ["css", "scss", "less"].flatMap(language => [
+          [`a.${language}`, ugly],
+          [`b.${language}`, written],
+        ]),
+      );
+      const names = Object.keys(files);
+      for (const result of await Promise.all([
+        format(files, ["--log-level=warn"], { reads: names }),
+        format(files, ["--log-level=warn", "--flavor=oxfmt"], { reads: names }),
+      ])) {
+        expect(result).toMatchObject({
+          files: Object.fromEntries(names.map(name => [name, written])),
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+    });
+  });
+
+  // Each row is the selector, Bun's output and Prettier 3.9.9's output, which has lost the name.
+  test.each([
+    [":is(b))", ":--a :is(b))", ":is(b))"],
+    ["b/* c */d", ":--a b/* c */d", "b/* c */d"],
+    ["b ,c", ":--a b, c", null],
+  ])("a @custom-selector keeps its name: %j", async (before, after, byPrettier) => {
+    expect(after).not.toBe(byPrettier);
+    const written = `@custom-selector ${after};\n`;
+    const files = { "a.css": `@custom-selector   :--a ${before};\n`, "b.css": written };
+    const result = await format(files, ["--log-level=warn"], { reads: ["a.css", "b.css"] });
+    expect(result).toMatchObject({ files: { "a.css": written, "b.css": written }, stderr: "", exitCode: 0 });
   });
 
   describe("a selector without a namespace", () => {
@@ -5845,6 +6147,20 @@ exports.format = async text => "by Prettier";
     expect(await format(files, args, { stdin: ugly })).toMatchObject({ raw: formatted, exitCode: 0 });
   });
 
+  test.each([
+    "C:\\p\\node_modules\\@ianvs\\prettier-plugin-sort-imports\\lib\\index.js",
+    "C:/p/node_modules/@ianvs/prettier-plugin-sort-imports/lib/index.js",
+    "C:\\p\\node_modules/@prettier\\plugin-oxc/index.js",
+    "C:\\p\\node_modules\\a\\node_modules\\@prettier\\plugin-oxc\\index.js",
+    "C:\\p\\node_modules\\prettier-plugin-tailwindcss\\dist\\index.mjs",
+    "@trivago/prettier-plugin-sort-imports",
+  ])("a built-in plugin is recognized by the path of a file in its package: %s", async plugin => {
+    const result = await format({ "a.js": ugly }, ["--plugin", plugin], { reads: ["a.js"] });
+    expect(result.stderr).not.toContain("does not include the plugin");
+    expect(result.files["a.js"]).toBe(formatted);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("an unsupported plugin in an override only skips the files that the override matches", async () => {
     const overrides = [{ files: "legacy/**", options: { plugins: ["prettier-plugin-brace-style"] } }];
     const files = { ".prettierrc": JSON.stringify({ overrides }), "a.js": ugly, "legacy/b.js": ugly };
@@ -5910,6 +6226,25 @@ exports.format = async text => "by Prettier";
     const result = await format(files, [], { reads: ["a.js", "b.astro", "c.svelte"] });
     expect(result.files).toEqual({ "a.js": formatted, "b.astro": files["b.astro"], "c.svelte": files["c.svelte"] });
     expect(result.stderr).toContain("does not support its language yet: 1 .astro\n");
+    expect(result.exitCode).toBe(2);
+  });
+
+  // Each registers a parser and a printer under new names, for these file names only.
+  test.each<[string, string[]]>([
+    ["prettier-plugin-ember-template-tag", [".gjs", ".gts"]],
+    ["@shopify/prettier-plugin-liquid", [".liquid"]],
+    ["prettier-plugin-blade", [".blade.php"]],
+    ["prettier-plugin-edgejs", [".edge"]],
+    ["prettier-plugin-sql-cst", [".sql", ".sqlite", ".bigquery"]],
+    ["prettier-plugin-terraform-formatter", [".tf"]],
+    ["@zackad/prettier-plugin-twig", [".twig"]],
+  ])("%s only adds a language", async (plugin, endings) => {
+    const others = Object.fromEntries(endings.map(ending => [`b${ending}`, "b   b\n"]));
+    const files = { ".prettierrc": JSON.stringify({ plugins: [plugin] }), "a.js": ugly, ...others };
+    const result = await format(files, [], { reads: ["a.js", ...Object.keys(others)] });
+    expect(result.files).toEqual({ "a.js": formatted, ...others });
+    expect(result.stderr).toContain(`Not installed: prettier, ${plugin}\n`);
+    expect(result.stderr).not.toContain("does not include");
     expect(result.exitCode).toBe(2);
   });
 
@@ -6355,6 +6690,94 @@ exports.format = async text => "by Prettier";
     });
   });
 
+  // The time of the last access tells that a file has been read, where the file system keeps it.
+  const unread = (path: string) => utimesSync(path, 1, Date.now() / 1000);
+  const keepsAccessTime = (() => {
+    if (!isLinux) return false;
+    using dir = tempDir("format-atime", { a: "a" });
+    unread(join(String(dir), "a"));
+    readFileSync(join(String(dir), "a"));
+    return statSync(join(String(dir), "a")).atimeMs > 1000;
+  })();
+  /** `saved` is written once `bun fmt` has read `read`. */
+  async function formatWhileSaving(files: Record<string, string>, flags: string[], read: string, saved: string[]) {
+    const all = {
+      ...files,
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../${read}").atimeMs > 1000;
+const end = Date.now() + ${keepsAccessTime ? 20_000 : 0};
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+fs.writeFileSync(__dirname + "/../${saved[0]}", ${JSON.stringify(saved[1])});
+module.exports = {};
+`,
+      ".prettierignore": "*.cjs\n",
+      "z/b.js": "b;\n",
+      // Enough for the search to go on on several threads.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // Enough for each thread to take files. If one alone does, it isn't woken for a file that another thread finds.
+      "large.js": "//" + Buffer.alloc(4 * 32 * 1024, "-").toString() + "\n",
+    };
+    const result = await format(all, [...flags, "--threads=4", "."], {
+      reads: [...Object.keys(files), "z/was-read.txt"],
+      before: dir => unread(join(dir, read)),
+    });
+    if (keepsAccessTime) expect(result.files["z/was-read.txt"]).toBe("true");
+    return result;
+  }
+
+  test.each([
+    ["before( 1 )\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(1);\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(\n", "after( 2 )\n", [], "after(2);\n", 0],
+    ["before(1);\n", "after( 2 )\n", ["--check"], "after( 2 )\n", 1],
+    ["before( 1 )\n", "after(2);\n", ["--check"], "after(2);\n", 0],
+  ])("a file that is saved while the search goes on: %j, %j, %j", async (before, saved, flags, after, exitCode) => {
+    const result = await formatWhileSaving({ "a.js": before }, flags, "a.js", ["a.js", saved]);
+    expect(result.files["a.js"]).toBe(after);
+    expect(result.exitCode).toBe(exitCode);
+  });
+
+  test("a tsconfig.json that is saved while the search goes on", async () => {
+    const files = {
+      ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }\n`,
+      "tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }\n`,
+      "a.tsx": `import React from "react";\nexport const a = <a />;\n`,
+      // `a.tsx` has to wait for the end of the search. This is found after it, and doesn't.
+      "y/.prettierrc": "{}\n",
+      "y/b.js": "b;\n",
+    };
+    const saved = ["tsconfig.json", `{ "compilerOptions": { "jsx": "react" } }\n`];
+    const result = await formatWhileSaving(files, [], "y/b.js", saved);
+    expect(result.files["a.tsx"]).toBe(files["a.tsx"]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.skipIf(!keepsAccessTime)("a file that is found last doesn't wait for the end of the search", async () => {
+    const all = {
+      // So little that one thread alone takes files.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // By the time this is read, that thread has nothing left to do.
+      "y/.editorconfig": Buffer.alloc(8 << 20, "#\n").toString(),
+      "y/b.js": "b;\n",
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../y/b.js").atimeMs > 1000;
+const end = Date.now() + 20_000;
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+module.exports = {};
+`,
+      "z/b.js": "b;\n",
+      ".prettierignore": "*.cjs\n",
+    };
+    const result = await format(all, ["--threads=4", "."], {
+      reads: ["z/was-read.txt"],
+      before: dir => unread(join(dir, "y/b.js")),
+    });
+    expect(result.files["z/was-read.txt"]).toBe("true");
+    expect(result.exitCode).toBe(0);
+  });
+
   test.each([
     ["arrays", (depth: number) => Buffer.alloc(depth, "[").toString() + Buffer.alloc(depth, "]").toString()],
     [
@@ -6767,6 +7190,26 @@ exports.format = async text => "by Prettier";
     expect(result.exitCode).toBe(2);
   });
 
+  test("Flow: a spread in an object type can be a union that starts with `|`", async () => {
+    const code = `// @flow
+type A = {|
+  a: 1,
+  ...
+    | {|
+        b: 2,
+      |}
+    | {||},
+|};
+type B = {
+  ...C | D,
+};
+`;
+    const files = { "a.js": code.replace("...C | D", "...| C | D") };
+    const result = await format(files, ["a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("Flow: a declared function has no body", async () => {
     const code = `// @flow
 declare function f(x: number): string;
@@ -6832,6 +7275,30 @@ type V = { m<T extends string>(x: T): T, n<T: string>(x: T): T };
     },
   );
 
+  test("Flow: with --arrow-parens=avoid, the function type of an indexer keeps its parentheses", async () => {
+    const code = `// @flow
+type A = {|
+  [name: string]: (B) => { [string]: mixed },
+  [string]: (B) => C,
+  a: B => C,
+  [[slot]]: B => C,
+  +b: B => C,
+  m(): B => C,
+|};
+declare class D {
+  [k: string]: (B) => C;
+  static [k: string]: (B) => C;
+  a: B => C;
+}
+interface I {
+  [k: string]: (B) => C;
+}
+`;
+    const result = await format({ "a.js": code }, ["--arrow-parens=avoid", "--check", "a.js"]);
+    expect(result.stderr).not.toContain("a.js");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("Flow: a type guard as the return type of an arrow function gets no parentheses", async () => {
     // Prettier 3.9.9 prints `(x: mixed): (x is { a: () => void }) => true`, which its `flow` parser can't parse.
     const code = `// @flow
@@ -6873,6 +7340,12 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     ["a.ts", "type T<in out A, const B_ = 1> = A;"],
     ["a.ts", "interface I<const A> {}"],
     ["a.ts", "function f<in A>() {}"],
+    ["a.ts", "({ a? });"],
+    ["a.ts", "({ a?: 1 });"],
+    ["a.ts", "({ a! });"],
+    ["a.ts", "({ a!: 1 });"],
+    ["a.ts", "({ a?() {} });"],
+    ["a.ts", "({ a? } = b);"],
   ])("with an .oxfmtrc.json, code that OXC's parser rejects is a syntax error: %s: %j", async (name, code) => {
     const files = { [name]: code + "\n" };
     const result = await format({ ...files, ".oxfmtrc.json": "{}\n" }, [name], { reads: [name] });
@@ -7008,6 +7481,46 @@ try {
     expect(result.files["a.js"]).toBe(code);
     // Wall-clock time is meaningless on a busy machine. It took 8 seconds in a release build when it was quadratic.
     expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 3);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test.each([
+    [
+      "names in a pattern with `quoteProps: consistent`",
+      "a.js",
+      { quoteProps: "consistent" },
+      30_000,
+      (list: (item: (i: number) => string) => string) => [
+        `const {\n${list(i => `  "a${i}": b${i},\n`)}} = o;\n({\n${list(i => `  c${i}: d${i},\n`)}  "e-f": g,\n} = o);\n`,
+        `const {\n${list(i => `  a${i}: b${i},\n`)}} = o;\n({\n${list(i => `  "c${i}": d${i},\n`)}  "e-f": g,\n} = o);\n`,
+      ],
+    ],
+    [
+      "groups of unused imports with prettier-plugin-organize-imports",
+      "a.ts",
+      { plugins: ["prettier-plugin-organize-imports"] },
+      100_000,
+      (list: (item: (i: number) => string) => string) => [
+        `${list(i => `import a${i} from "m${i}";\n\n`)}declare module "m7" {}\n`,
+        `import a7 from "m7";\n\ndeclare module "m7" {}\n`,
+      ],
+    ],
+    [
+      "dots in a Markdown link",
+      "a.md",
+      {},
+      300_000,
+      (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+  ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
+    const length = isDebug || isASAN ? count / 10 : count;
+    const [before, after] = texts(item => Array.from({ length }, (_, i) => item(i)).join(""));
+    const result = await format({ [name]: before, ".prettierrc": JSON.stringify(options) }, [name], {
+      reads: [name],
+      env: formatsAll,
+    });
+    expect(result.files[name] === after).toBe(true);
+    expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 5);
     expect(result.exitCode).toBe(0);
   });
 
@@ -7552,16 +8065,17 @@ try {
       "// Returns the sum.\nfunction add(first, second) {\n  const sum = first + second; // a number\n  return [sum, { first, second }];\n}\n\n";
     const length = Math.ceil(texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0) / texts.length);
     for (const configuration of [{}, { ".oxfmtrc.json": "{}\n" }]) {
-      const run = (text: (index: number) => string) =>
+      const run = (text: (index: number) => string, env = {}) =>
         format(
           {
             ...configuration,
             ...Object.fromEntries(shapes.map(([ending], index) => [`${index}.${ending}`, text(index)])),
           },
           ["--check", "--log-level", "silent"],
+          { env },
         );
       const odd = await run(index => texts[index]);
-      const plain = await run(() => ordinary.repeat(length / ordinary.length));
+      const plain = await run(() => ordinary.repeat(length / ordinary.length), formatsAll);
       // 2.3 to 3 on Linux and 8.3 on Windows when all is well. One shape that takes quadratic time adds 9 or more.
       expect(slowdown(odd, plain)).toBeLessThan(isWindows ? 16 : 8);
     }
@@ -8455,6 +8969,21 @@ try {
       });
     });
 
+    test("prettier-plugin-organize-imports: a Flow function type whose parameter has no name", async () => {
+      const { files, exitCode } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "a.js": `// @flow\nimport b from "b";\nimport a from "a";\nexport type T = (A) => B;\nexport default [a, b];\n`,
+        },
+        [],
+        { reads: ["a.js"] },
+      );
+      expect(files).toEqual({
+        "a.js": `// @flow\nimport a from "a";\nimport b from "b";\nexport type T = (A) => B;\nexport default [a, b];\n`,
+      });
+      expect(exitCode).toBe(0);
+    });
+
     // TypeScript 6.0.3 follows them all. For two that extend each other, it reports the cycle and uses the options of
     // both.
     test("prettier-plugin-organize-imports: follows a chain of tsconfig.json `extends` of any length", async () => {
@@ -8476,6 +9005,29 @@ try {
         { reads: ["chain/a.tsx", "circle/a.tsx"] },
       );
       expect(files).toEqual({ "chain/a.tsx": jsx, "circle/a.tsx": jsx });
+    });
+
+    test("prettier-plugin-organize-imports: a backslash separates in `extends`", async () => {
+      const jsx = `import React from "react";\nexport const a = <div />;\n`;
+      const { files } = await format(
+        {
+          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+          "base.json": `{ "compilerOptions": { "jsx": "react" } }`,
+          "relative/a.tsx": jsx,
+          "relative/tsconfig.json": JSON.stringify({ extends: "..\\base.json" }),
+          "rooted/a.tsx": jsx,
+        },
+        [],
+        {
+          reads: ["relative/a.tsx", "rooted/a.tsx"],
+          before: dir =>
+            writeFileSync(
+              join(dir, "rooted", "tsconfig.json"),
+              JSON.stringify({ extends: join(dir, "base.json").replaceAll("/", "\\") }),
+            ),
+        },
+      );
+      expect(files).toEqual({ "relative/a.tsx": jsx, "rooted/a.tsx": jsx });
     });
 
     test("reads .editorconfig unless --no-editorconfig is passed", async () => {
@@ -9565,7 +10117,7 @@ describe.concurrent("path handling", () => {
       stderr: "inherit",
     });
     const stdout = await proc.stdout.text();
-    const { config } = JSON.parse(stdout.slice(stdout.lastIndexOf("<marker>") + "<marker>".length));
+    const { config } = JSON.parse(stdout.split("<marker>").at(-2)!);
     // Nothing is installed there, so each group gets an error.
     expect(config.groups.map(({ error, ...which }: { error: string }) => [typeof error, which])).toEqual(
       groups.map(({ classes, ...which }) => ["string", which]),
@@ -9815,6 +10367,20 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     expect(result.errors).toEqual([]);
     expect(result.files).toEqual(mapped(expected.files, text => text.replaceAll("\n", after)));
     expect(result.exitCode).toBe(0);
+  });
+
+  test("--end-of-line auto: style sheets on one thread that share a declaration keep their own line breaks", async () => {
+    // Line breaks become \n before parsing, so the declaration has one text in all three files.
+    const each = (text: string) => ({
+      "a.css": text.replaceAll("\n", "\r\n"),
+      "b.css": text,
+      "c.css": text.replaceAll("\n", "\r"),
+    });
+    expect(await bytesAfter(each('a{content:"x\\\ny"}\n'), ["--threads=1", "--end-of-line", "auto"])).toEqual({
+      errors: [],
+      exitCode: 0,
+      files: each('a {\n  content: "x\\\ny";\n}\n'),
+    });
   });
 
   test("a multi-line template as a computed key", async () => {
@@ -11257,5 +11823,99 @@ describe.concurrent("[fmt] in bunfig.toml", () => {
       "experimental-cli",
       "lsp",
     ]);
+  });
+});
+
+describe.concurrent("files that are formatted, or nearly", () => {
+  const around = (text: string) => {
+    const settled = Array.from({ length: 8 }, (_, i) => `function f${i}(a) {\n  return a + ${i};\n}\n`).join("\n");
+    return `${settled}\n${text}\n${settled.replaceAll("function f", "function g")}`;
+  };
+  const cases: [name: string, text: string, options?: object][] = [
+    ["a.ts", "export const shown = (\n  n: number,\n): number => (n > 0 ? Math.floor(n) : 0);\n", { printWidth: 44 }],
+    ["a.js", "h();\n", { useTabs: true }],
+    ["a.js", "h();\n", { tabWidth: 4 }],
+    ["a.ts", "export const shown = (\n  n: number,\n): number => (n > 0 ? Math.floor(n) : 0);\n", { printWidth: 43 }],
+    ["a.ts", "const inked = columns.flatMap(\n  (count, x) => (count > 0 ? [x] : []),\n);\n", { printWidth: 43 }],
+    ["a.ts", "const inked = columns.flatMap(\n  (count, x) => (count > 0 ? [x] : []),\n);\n", { printWidth: 42 }],
+    [
+      "a.tsx",
+      `mock(\n  "../../a/long/enough/path/to/a/module",\n  <T,>() => ({\n    a: 1,\n  }),\n);\n`,
+      { printWidth: 50 },
+    ],
+    ["a.ts", "function h(\n  a: A,\n): (\n  b: B,\n\n  c: C,\n) => D {\n  return a;\n}\n"],
+    ["a.ts", "h(() => ({}.x as Api).size());\n"],
+    ["a.ts", "h(() => ({ a: 1 } as unknown as Api).size() + 1);\n"],
+    ["a.ts", "({ a: 1 } as any, b);\n"],
+    ["a.tsx", `const a = <span extends className="a" />;\n`],
+    ["a.js", "async(...() => {});\n"],
+    ["a.js", "async ()\n{\n  d;\n}\n"],
+    ["a.js", "const // a\n// b\nv = 1,\n  w = 2;\n"],
+    ["a.ts", "class C {\n  export // a\n  constructor() {}\n}\n", { semi: false }],
+    ["a.js", "function h() {\n  one();\n  two( );\n  three();\n}\n"],
+    ["a.js", "h(() => {\n  one();\n\n\n  two();\n});\n"],
+    ["a.js", "debugger;\nh( );\n"],
+    ["a.js", "let f0;\n"],
+    ["a.js", "export const a = 1;\nexport { b as a };\n"],
+    ["a.js", "// prettier-ignore\nh( );\n"],
+    ["a.js", "h();\n", { endOfLine: "crlf" }],
+    ["a.jsx", 'const a = (\n  <a>\n    b{" "}\n    <c />\n  </a>\n);\n'],
+    ["a.js", "const a = css`\n  color:red;\n`;\n"],
+    ["a.ts", "function h({\n  a,\n  b, // c\n}: {/* d */}) {}\n"],
+    ["a.jsx", "h = import(<a />);\n"],
+    ["a.js", "h(\n  function () {\n    return a;\n  },\n  b /* c */\n);\n", { trailingComma: "none" }],
+  ];
+  test.each([".prettierrc", ".oxfmtrc.json"])("are treated like any other file with %s", async configuration => {
+    const files: Record<string, string> = {};
+    cases.forEach(([name, text, options = {}], i) => {
+      files[`${i}/${configuration}`] = JSON.stringify(options);
+      files[`${i}/alone.${name}`] = text;
+      files[`${i}/among.${name}`] = around(text);
+      files[`${i}/crlf.${name}`] = around(text).replaceAll("\n", "\r\n");
+    });
+    const reads = Object.keys(files);
+    const results = [];
+    for (const env of [{}, formatsAll]) {
+      const runs = await Promise.all([format(files, ["-l"], { env }), format(files, [], { env, reads })]);
+      results.push(runs.map(({ cpu, raw, ...rest }) => rest));
+    }
+    expect(results[0]).toEqual(results[1]);
+    expect(results[0][0].stdout).toContain("0/among.a.ts");
+  });
+
+  test("are written whether they're found early or late", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 40; i++)
+      files[
+        `${Array(i % 8)
+          .fill("d")
+          .join("/")}/${i}.js`.replace(/^\//, "")
+      ] = `f( ${i} )`;
+    const reads = Object.keys(files);
+    const result = await format(files, [], { reads });
+    expect(Object.values(result.files)).toEqual(reads.map(it => `f(${/(\d+)\.js/.exec(it)![1]});\n`));
+    expect(result.exitCode).toBe(0);
+  });
+
+  // Alone: Windows charges a tick of 15.6 ms to whichever thread it finds running.
+  test.serial.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
+    const files = {
+      "a.js": around("h();\n")
+        .repeat(6000)
+        .replace(/function \w+/g, "x = function ")
+        .replace(/^}$/gm, "};"),
+    };
+    // What else the machine does only adds to a run, so the least counts.
+    let [start, settled, all] = [Infinity, Infinity, Infinity];
+    for (let i = 0; i < 3; i++) {
+      const runs = [
+        await format({ "a.js": formatted }, ["-l"]),
+        await format(files, ["-l"]),
+        await format(files, ["-l"], { env: formatsAll }),
+      ];
+      expect(runs.map(it => it.stdout)).toEqual(["", "", ""]);
+      [start, settled, all] = [start, settled, all].map((least, i) => Math.min(least, runs[i].cpu));
+    }
+    expect(all - start).toBeGreaterThan(1.5 * (settled - start));
   });
 });

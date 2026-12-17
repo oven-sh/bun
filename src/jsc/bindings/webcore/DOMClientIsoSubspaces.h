@@ -29,9 +29,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteSession { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteLimits { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteTagStore { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSSinkConstructor { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSSinkController { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSSink { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForStringDecoder { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForPendingVirtualModuleResult { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForCallSite { nullptr };
@@ -66,34 +63,17 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForNativePromiseContext { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForObjectTemplate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForInternalFieldObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSMIMEType { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSMIMEParams { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForV8GlobalInternals { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForFunctionTemplate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForV8Function { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSNodeHTTPServerSocket { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSX509Certificate { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSNodePerformanceHooksHistogram { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWasmStreamingCompiler { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSWebView { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForBindgenClass[Bun::Bindgen::Counts::numberOfClasses] {};
     /* --- bun --- */
 
-    GCClient::IsoSubspace* m_clientSubspaceForDOMException { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForDOMFormData { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForDOMFormDataIterator { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForDOMURL { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForURLPattern { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForURLSearchParams { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForURLSearchParamsIterator { nullptr };
-
-    GCClient::IsoSubspace* m_clientSubspaceForCookie { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCookieMap { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCookieMapIterator { nullptr };
-
-    GCClient::IsoSubspace* m_clientSubspaceForFetchHeaders { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForFetchHeadersIterator { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForByteLengthQueuingStrategy { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForCountQueuingStrategy { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForReadableByteStreamController { nullptr };
@@ -137,37 +117,14 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForWritableStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultController { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultWriter { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCloseEvent { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForWebSocket { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForCryptoKey { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForSubtleCrypto { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForBroadcastChannel { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCustomEvent { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForMessageChannel { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForMessageEvent { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForMessagePort { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextDecoderStream { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForTextEncoder { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextEncoderStream { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformance { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceEntry { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceMark { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceMeasure { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceObserver { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceObserverEntryList { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceTiming { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceResourceTiming { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForPerformanceServerTiming { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForWorker { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWorkerGlobalScope { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForBakeGlobalScope { nullptr };
 
-    GCClient::IsoSubspace* m_clientSubspaceForAbortController { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForAbortSignal { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForErrorEvent { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForEvent { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForEventTarget { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForEventEmitter { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSSign { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSVerify { nullptr };
@@ -177,10 +134,7 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForJSSecretKeyObject { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSPublicKeyObject { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSPrivateKeyObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForServerRouteList { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForBunRequest { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForJSConnectionsList { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSHTTPParser { nullptr };
 };
 } // namespace WebCore

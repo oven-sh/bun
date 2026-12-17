@@ -4,8 +4,8 @@ use bun_lint::prelude::*;
 /// Disallow comparisons where both sides are exactly the same.
 pub struct NoSelfCompare;
 
-const COMPARING_TO_SELF: Message =
-    Message::new("comparingToSelf", "Comparing to itself is potentially pointless.");
+const COMPARING_TO_SELF: &Message =
+    &Message::new("comparingToSelf", "Comparing to itself is potentially pointless.");
 
 /// True if `text` ends with an escape that's valid in an identifier: `\u0061`, `\u{61}`.
 fn ends_with_escape(text: &[u8]) -> bool {
@@ -51,7 +51,7 @@ impl Rule for NoSelfCompare {
         if left.tag() != right.tag() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_same = match left.tag() {
             // oxlint compares the values of literals: `"a" === 'a'`, `1.0 === 1`.
             ExprTag::String if is_oxlint => left.as_string() == right.as_string(),

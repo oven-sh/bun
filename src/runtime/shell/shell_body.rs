@@ -8,15 +8,10 @@ use std::io::Write as _;
 use bun_alloc::Arena as Bump;
 use bun_core::EncodedSlice;
 use bun_core::String as BunString;
-#[cfg(windows)]
-use bun_core::ZStr;
 use bun_core::strings;
 use bun_jsc::EncodedSliceJsc as _;
-use bun_jsc::StringJsc as _;
-use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    self as jsc, CallFrame, JSArrayIterator, JSGlobalObject, JSValue, JsResult,
-    MarkedArgumentBuffer,
+    self as jsc, JSArrayIterator, JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer,
 };
 use bun_simdutf_sys::simdutf;
 use bun_sys::{self as sys, SystemError};
@@ -36,9 +31,6 @@ pub(crate) use bun_shell_parser::parse::{
     LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr, needs_escape_bunstr,
     needs_escape_utf8_ascii_latin1,
 };
-
-#[cfg(windows)]
-pub(crate) const WINDOWS_DEV_NULL: &ZStr = bun_core::zstr!("NUL");
 
 // ───────────────────────────── ShellErr ─────────────────────────────
 
@@ -80,16 +72,13 @@ impl ShellErr {
         match self {
             ShellErr::Sys(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed due to error: <b>bunsh: {}: {}<r>",
+                    "<r><red>error<r>: <b>bunsh: {}: {}<r>",
                     err.message,
                     err.path
                 );
             }
             ShellErr::Custom(custom) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed due to error: <b>{}<r>",
-                    bstr::BStr::new(&*custom)
-                );
+                bun_core::pretty_errorln!("<r><red>error<r>: <b>{}<r>", bstr::BStr::new(&*custom));
             }
         }
         bun_core::Global::exit(1)
@@ -284,7 +273,9 @@ pub(crate) fn shell_cmd_from_js(
             let template_value = match template_args.next()? {
                 Some(v) => v,
                 None => {
-                    return Err(global.throw(format_args!("Shell script is missing JSValue arg")));
+                    return Err(global.throw(format_args!(
+                        "Shell script template has fewer values than placeholders"
+                    )));
                 }
             };
             // Note: builder holds &mut out_script/jsstrings; NLL releases the
@@ -351,7 +342,7 @@ pub(crate) fn handle_template_value(
                                 .throw());
                         }
 
-                        if !builder.append_utf8::<true>(path)? {
+                        if !builder.append_utf8::<true>(path) {
                             return Err(global.throw(format_args!(
                                 "Shell script string contains invalid UTF-16"
                             )));
@@ -379,11 +370,11 @@ pub(crate) fn handle_template_value(
 
         if crate::webcore::ReadableStream::from_js(template_value, global)?.is_some() {
             return Err(global.throw(format_args!(
-                "ReadableStream is not supported as a shell redirect yet. Buffer it first, e.g. `< ${{await new Response(stream).blob()}}`, or use Bun.spawn({{ stdin: stream }})"
+                "ReadableStream is not supported as a shell redirect yet. Wrap it in a Response, e.g. `< ${{new Response(stream)}}`, or use Bun.spawn({{ stdin: stream }})"
             )));
         }
 
-        if let Some(_req) = template_value.as_::<crate::webcore::Response>() {
+        if template_value.is::<crate::webcore::Response>() {
             let idx = out_jsobjs.size();
             out_jsobjs.append(template_value);
             let mut cursor = std::io::Cursor::new(&mut jsobjref_buf[..]);
@@ -432,7 +423,7 @@ pub(crate) fn handle_template_value(
                 if i < last {
                     let str = BunString::static_(" ");
                     let mut b = ShellSrcBuilder::init(global, out_script, jsstrings);
-                    if !b.append_bun_str::<false>(str)? {
+                    if !b.append_bun_str::<false>(str) {
                         return Err(global
                             .throw(format_args!("Shell script string contains invalid UTF-16")));
                     }
@@ -456,7 +447,7 @@ pub(crate) fn handle_template_value(
                         .throw());
                 }
 
-                if !builder.append_bun_str::<false>(bunstr)? {
+                if !builder.append_bun_str::<false>(bunstr) {
                     return Err(
                         global.throw(format_args!("Shell script string contains invalid UTF-16"))
                     );
@@ -536,17 +527,15 @@ impl<'a> ShellSrcBuilder<'a> {
                 .throw());
         }
 
-        Ok(self.append_bun_str::<ALLOW_ESCAPE>(bunstr)?)
+        Ok(self.append_bun_str::<ALLOW_ESCAPE>(bunstr))
     }
 
-    pub(crate) fn append_bun_str<const ALLOW_ESCAPE: bool>(
-        &mut self,
-        bunstr: BunString,
-    ) -> Result<bool, bun_alloc::AllocError> {
+    #[must_use]
+    pub(crate) fn append_bun_str<const ALLOW_ESCAPE: bool>(&mut self, bunstr: BunString) -> bool {
         let invalid = (bunstr.is_utf16() && !simdutf::validate::utf16le(bunstr.utf16()))
             || (bunstr.is_utf8() && !simdutf::validate::utf8(bunstr.byte_slice()));
         if invalid {
-            return Ok(false);
+            return false;
         }
         if ALLOW_ESCAPE {
             // `needs_escape_bunstr` is true for empty strings: `${''}` must still
@@ -556,43 +545,41 @@ impl<'a> ShellSrcBuilder<'a> {
                 || is_if_clause_keyword_bunstr(&bunstr)
                 || self.outbuf_ends_with_var_ref()
             {
-                self.append_js_str_ref(bunstr)?;
-                return Ok(true);
+                self.append_js_str_ref(bunstr);
+                return true;
             }
         }
         if bunstr.is_utf16() {
-            self.append_utf16_impl(bunstr.utf16())?;
-            return Ok(true);
+            self.append_utf16_impl(bunstr.utf16());
+            return true;
         }
         if bunstr.is_utf8() || strings::is_all_ascii(bunstr.byte_slice()) {
-            self.append_utf8_impl(bunstr.byte_slice())?;
-            return Ok(true);
+            self.append_utf8_impl(bunstr.byte_slice());
+            return true;
         }
-        self.append_latin1_impl(bunstr.byte_slice())?;
-        Ok(true)
+        self.append_latin1_impl(bunstr.byte_slice());
+        true
     }
 
-    pub(crate) fn append_utf8<const ALLOW_ESCAPE: bool>(
-        &mut self,
-        utf8: &[u8],
-    ) -> crate::Result<bool> {
+    #[must_use]
+    pub(crate) fn append_utf8<const ALLOW_ESCAPE: bool>(&mut self, utf8: &[u8]) -> bool {
         let invalid = simdutf::validate::utf8(utf8);
         // Note: the name `invalid` is misleading — it holds the validity bool.
         if !invalid {
-            return Ok(false);
+            return false;
         }
         if ALLOW_ESCAPE {
             if needs_escape_utf8_ascii_latin1(utf8)
                 || IfClauseTok::from_text(utf8).is_some()
                 || self.outbuf_ends_with_var_ref()
             {
-                self.append_js_str_ref(BunString::clone_utf8(utf8))?;
-                return Ok(true);
+                self.append_js_str_ref(BunString::clone_utf8(utf8));
+                return true;
             }
         }
 
-        self.append_utf8_impl(utf8)?;
-        Ok(true)
+        self.append_utf8_impl(utf8);
+        true
     }
 
     fn outbuf_ends_with_var_ref(&self) -> bool {
@@ -606,36 +593,24 @@ impl<'a> ShellSrcBuilder<'a> {
         }
     }
 
-    pub(crate) fn append_utf16_impl(&mut self, utf16: &[u16]) -> Result<(), bun_alloc::AllocError> {
-        let size = simdutf::length::utf8::from::utf16::le(utf16);
-        self.outbuf.reserve(size);
+    pub(crate) fn append_utf16_impl(&mut self, utf16: &[u16]) {
+        // Invalid UTF-16 takes the WTF-8 fallback inside the conversion.
         strings::convert_utf16_to_utf8_append(self.outbuf, utf16);
-        // Infallible: invalid UTF-16 takes the WTF-8 fallback inside the
-        // conversion, and Rust aborts on OOM.
-        Ok(())
     }
 
-    pub(crate) fn append_utf8_impl(&mut self, utf8: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn append_utf8_impl(&mut self, utf8: &[u8]) {
         self.outbuf.extend_from_slice(utf8);
-        Ok(())
     }
 
-    pub(crate) fn append_latin1_impl(
-        &mut self,
-        latin1: &[u8],
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn append_latin1_impl(&mut self, latin1: &[u8]) {
         // `allocate_latin1_into_utf8_with_list` appends ALL of `latin1` after `len`,
         // including its leading ASCII run; pre-appending any of it would duplicate it.
         let len = self.outbuf.len();
         let buf = core::mem::take(self.outbuf);
         *self.outbuf = strings::allocate_latin1_into_utf8_with_list(buf, len, latin1);
-        Ok(())
     }
 
-    pub(crate) fn append_js_str_ref(
-        &mut self,
-        bunstr: BunString,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn append_js_str_ref(&mut self, bunstr: BunString) {
         let idx = self.jsstrs_to_escape.len();
         let mut cursor = std::io::Cursor::new(&mut self.jsstr_ref_buf[..]);
         write!(
@@ -649,7 +624,6 @@ impl<'a> ShellSrcBuilder<'a> {
         let n = cursor.position() as usize;
         self.outbuf.extend_from_slice(&self.jsstr_ref_buf[..n]);
         self.jsstrs_to_escape.push(bunstr);
-        Ok(())
     }
 }
 
@@ -658,74 +632,43 @@ impl<'a> ShellSrcBuilder<'a> {
 /// Used in JS tests, see `internal-for-testing.ts` and shell tests.
 pub(crate) mod testing_apis {
     use super::*;
+    use bun_jsc::bindgen::{JsLocal, JsScope};
 
-    #[bun_jsc::host_fn]
-    pub(crate) fn disabled_on_this_platform(
-        global: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn disabled_on_this_platform(builtin: &[u8]) -> bool {
         #[cfg(windows)]
         {
-            let _ = (global, callframe);
-            return Ok(JSValue::FALSE);
+            let _ = builtin;
+            false
         }
         #[cfg(not(windows))]
         {
-            // SAFETY: bun_vm() is non-null for a Bun-owned global.
-            let vm = global.bun_vm();
-            let mut arguments = jsc::ArgumentsSlice::init(vm, callframe.arguments());
-            let string: JSValue = match arguments.next_eat() {
-                Some(s) => s,
-                None => {
-                    return Err(global.throw(format_args!(
-                        "shellInternals.disabledOnPosix: expected 1 arguments, got 0"
-                    )));
-                }
-            };
-
-            let bunstr = string.to_bun_string(global)?;
-            let utf8str = bunstr.to_utf8();
-
-            for disabled in crate::shell::builtin::Kind::DISABLED_ON_POSIX {
-                // `strum::IntoStaticStr` would yield the PascalCase variant name
-                // ("Cp"), so use `Kind::as_str` for the lowercase name.
-                if utf8str.slice() == disabled.as_str().as_bytes() {
-                    return Ok(JSValue::TRUE);
-                }
-            }
-            Ok(JSValue::FALSE)
+            // `strum::IntoStaticStr` would yield the PascalCase variant name
+            // ("Cp"), so use `Kind::as_str` for the lowercase name.
+            crate::shell::builtin::Kind::DISABLED_ON_POSIX
+                .iter()
+                .any(|disabled| builtin == disabled.as_str().as_bytes())
         }
     }
 
-    /// Codegen (`generated_js2native.rs`) wraps this with `host_fn_result`, so we
-    /// expose the bare `JsHostFnZig` signature here and do the buffer scope inline.
-    pub(crate) fn shell_lex(global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-        MarkedArgumentBuffer::new(|buf| shell_lex_impl(global, callframe, buf))
+    pub(crate) fn shell_lex<'a>(
+        cx: &mut JsScope<'a>,
+        strings: JsLocal<'a>,
+        template_args: JsLocal<'a>,
+    ) -> JsResult<String> {
+        let global = cx.global();
+        MarkedArgumentBuffer::new(|buf| {
+            shell_lex_impl(global, strings.to_js(), template_args.to_js(), buf)
+        })
     }
 
     fn shell_lex_impl(
         global: &JSGlobalObject,
-        callframe: &CallFrame,
+        string_args: JSValue,
+        template_args_js: JSValue,
         marked_argument_buffer: &mut MarkedArgumentBuffer,
-    ) -> JsResult<JSValue> {
-        // SAFETY: bun_vm() is non-null for a Bun-owned global.
-        let vm = global.bun_vm();
-        let mut arguments = jsc::ArgumentsSlice::init(vm, callframe.arguments());
-        let string_args: JSValue = match arguments.next_eat() {
-            Some(s) => s,
-            None => {
-                return Err(global.throw(format_args!("shell_parse: expected 2 arguments, got 0")));
-            }
-        };
-
+    ) -> JsResult<String> {
         let arena = Bump::new();
 
-        let template_args_js: JSValue = match arguments.next_eat() {
-            Some(s) => s,
-            None => {
-                return Err(global.throw(format_args!("shell: expected 2 arguments, got 0")));
-            }
-        };
         let mut template_args = template_args_js.array_iterator(global)?;
         let mut jsstrings: Vec<BunString> = Vec::with_capacity(4);
 
@@ -744,13 +687,16 @@ pub(crate) mod testing_apis {
             if strings::is_all_ascii(&script[..]) {
                 let mut lexer = LexerAscii::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
                 if let Err(err) = lexer.lex() {
-                    return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
+                    return Err(global
+                        .throw_error(crate::Error::from(err), "Failed to parse the shell script"));
                 }
                 break 'brk lexer.get_result();
             }
             let mut lexer = LexerUnicode::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
             if let Err(err) = lexer.lex() {
-                return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
+                return Err(
+                    global.throw_error(crate::Error::from(err), "Failed to parse the shell script")
+                );
             }
             lexer.get_result()
         };
@@ -766,41 +712,31 @@ pub(crate) mod testing_apis {
             test_tokens.push(test_tok);
         }
 
-        let str = format!("{}", test::tokens_json_fmt(&test_tokens[..]));
-        let bun_str = BunString::from_bytes(str.as_bytes());
-        bun_str.to_js(global)
+        Ok(format!("{}", test::tokens_json_fmt(&test_tokens[..])))
     }
 
     /// Testing API: parse the shell template-string arguments and return the
     /// AST as a JSON string (or throw on a parse error). Arguments are pinned
     /// in a `MarkedArgumentBuffer` for GC safety while parsing.
-    pub(crate) fn shell_parse(global: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-        MarkedArgumentBuffer::new(|buf| shell_parse_impl(global, callframe, buf))
+    pub(crate) fn shell_parse<'a>(
+        cx: &mut JsScope<'a>,
+        strings: JsLocal<'a>,
+        template_args: JsLocal<'a>,
+    ) -> JsResult<String> {
+        let global = cx.global();
+        MarkedArgumentBuffer::new(|buf| {
+            shell_parse_impl(global, strings.to_js(), template_args.to_js(), buf)
+        })
     }
 
     fn shell_parse_impl(
         global: &JSGlobalObject,
-        callframe: &CallFrame,
+        string_args: JSValue,
+        template_args_js: JSValue,
         marked_argument_buffer: &mut MarkedArgumentBuffer,
-    ) -> JsResult<JSValue> {
-        // SAFETY: bun_vm() is non-null for a Bun-owned global.
-        let vm = global.bun_vm();
-        let mut arguments = jsc::ArgumentsSlice::init(vm, callframe.arguments());
-        let string_args: JSValue = match arguments.next_eat() {
-            Some(s) => s,
-            None => {
-                return Err(global.throw(format_args!("shell_parse: expected 2 arguments, got 0")));
-            }
-        };
-
+    ) -> JsResult<String> {
         let arena = Bump::new();
 
-        let template_args_js: JSValue = match arguments.next_eat() {
-            Some(s) => s,
-            None => {
-                return Err(global.throw(format_args!("shell: expected 2 arguments, got 0")));
-            }
-        };
         let mut template_args = template_args_js.array_iterator(global)?;
         let mut jsstrings: Vec<BunString> = Vec::with_capacity(4);
         let mut script: Vec<u8> = Vec::new();
@@ -837,19 +773,14 @@ pub(crate) mod testing_apis {
                     return Err(global.throw(format_args!("{}", bstr::BStr::new(errstr))));
                 }
 
-                return Err(global.throw_error(err, "failed to lex/parse shell"));
+                return Err(global.throw_error(err, "Failed to parse the shell script"));
             }
         };
 
-        // `crate::shell::ast::Script` is a `'static`-erased alias of
-        // `bun_shell_parser::ast::Script`, so it formats directly.
-        let str = format!(
-            "{}",
-            bun_shell_parser::json_fmt::script_json_fmt(&script_ast)
-        );
-        bun_string_jsc::create_utf8_for_js(global, str.as_bytes())
+        let mut json = String::new();
+        let script_json = bun_shell_parser::json_fmt::script_json_fmt(&script_ast);
+        core::fmt::write(&mut json, format_args!("{script_json}"))
+            .map_err(|_| global.throw_stack_overflow())?;
+        Ok(json)
     }
 }
-// `generated_js2native.rs` snake-cases `TestingAPIs` as `testing_ap_is`
-// (the codegen splits on capitalisation runs).
-pub(crate) use testing_apis as testing_ap_is;

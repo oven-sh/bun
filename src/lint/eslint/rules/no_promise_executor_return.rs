@@ -1,4 +1,5 @@
 use super::array_callback_return::{is_expression_void, void_prepend_fixer};
+use crate::rules::array_callback_return::ReturnForm;
 use bun_lint::prelude::*;
 
 /// Disallow returning values from Promise executor functions.
@@ -6,12 +7,12 @@ pub struct NoPromiseExecutorReturn {
     allow_void: bool,
 }
 
-const RETURNS_VALUE: Message = Message::new(
+const RETURNS_VALUE: &Message = &Message::new(
     "returnsValue",
     "Return values from promise executor functions cannot be read.",
 );
-const PREPEND_VOID: Message = Message::new("prependVoid", "Prepend `void` to the expression.");
-const WRAP_BRACES: Message = Message::new("wrapBraces", "Wrap the expression in `{}`.");
+const PREPEND_VOID: &Message = &Message::new("prependVoid", "Prepend `void` to the expression.");
+const WRAP_BRACES: &Message = &Message::new("wrapBraces", "Wrap the expression in `{}`.");
 
 /// ESLint's `curlyWrapFixer`. `arrow` is the `=>` of `function`.
 fn curly_wrap_fixer<'a>(fixer: Fixer<'a>, function: Expr<'a>, arrow: Span) -> [Fix; 2] {
@@ -64,8 +65,10 @@ impl Rule for NoPromiseExecutorReturn {
                 _ => true,
             };
             // oxlint includes the parentheses in the body.
-            cx.report(if cx.language().is_oxlint { body.outer_span() } else { body.span() }, RETURNS_VALUE)
-                .suggest(PREPEND_VOID, |fixer| allow_void.then(|| void_prepend_fixer(fixer, body, arrow, false)))
+            cx.report(if cx.language().is_oxlint() { body.outer_span() } else { body.span() }, RETURNS_VALUE)
+                .suggest(PREPEND_VOID, |fixer| {
+                    allow_void.then(|| void_prepend_fixer(fixer, body, arrow, ReturnForm::Arrow))
+                })
                 .suggest(WRAP_BRACES, |fixer| can_wrap.then(|| curly_wrap_fixer(fixer, executor, arrow)));
             return;
         }
@@ -80,7 +83,7 @@ impl Rule for NoPromiseExecutorReturn {
             let start = statement.span().start;
             let keyword = Span::new(start, start + "return".len() as u32);
             cx.report(statement, RETURNS_VALUE).suggest(PREPEND_VOID, |fixer| {
-                allow_void.then(|| void_prepend_fixer(fixer, argument, keyword, true))
+                allow_void.then(|| void_prepend_fixer(fixer, argument, keyword, ReturnForm::Statement))
             });
         }
     }

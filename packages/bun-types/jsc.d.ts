@@ -259,7 +259,9 @@ declare module "bun:jsc" {
   /**
    * Returns how many times a function has been optimized: `1` if the function
    * currently has DFG- or FTL-compiled code, plus one for each time its
-   * optimized code has been thrown away ({@link reoptimizationRetryCount}).
+   * optimized code has been thrown away and the function had to be optimized
+   * again. That includes the times that {@link reoptimizationRetryCount}
+   * leaves out, so this number can be more than one above that count.
    * Returns `0` while the function is still running in the interpreter or the
    * baseline JIT, and `1000000` when the JIT is disabled.
    *
@@ -323,6 +325,13 @@ declare module "bun:jsc" {
    * retry doubles how long the function has to run before it is optimized
    * again, so a function with a high count is being deoptimized repeatedly.
    *
+   * JavaScriptCore leaves a few of those times out of the count, because the
+   * next compile is not expected to fail the same way: a large function
+   * reached code that had never run before it was compiled, or something that
+   * the compiled code relied on changed (for example, a getter on a prototype
+   * was redefined). They do not lengthen the wait, and
+   * {@link numberOfDFGCompiles} counts them.
+   *
    * Returns `0` for functions that have not been compiled by the baseline JIT
    * yet.
    */
@@ -330,9 +339,7 @@ declare module "bun:jsc" {
 
   /**
    * Runs every pending microtask right now: promise reactions,
-   * `queueMicrotask()` callbacks, and `process.nextTick()` callbacks. The event
-   * loop does not run: the callbacks of completed I/O, messages, and timers wait
-   * until the current callback returns.
+   * `queueMicrotask()` callbacks, and `process.nextTick()` callbacks.
    *
    * Microtasks normally run only after the current script or callback
    * finishes; this lets synchronous code observe their effects immediately.
@@ -555,9 +562,10 @@ declare module "bun:jsc" {
     column: number;
     /**
      * The tier the function was running in when sampled: `"LLInt"`,
-     * `"Baseline"`, `"DFG"`, or `"FTL"` for JavaScript functions, or one of the
-     * other names from the tier breakdown in {@link SamplingProfile.bytecodes}
-     * (native functions show up as `"Unknown Executable"`).
+     * `"Baseline"`, `"DFG"`, or `"FTL"` for JavaScript functions, `"AOT"` for a
+     * function compiled ahead of time, or one of the other names from the tier
+     * breakdown in {@link SamplingProfile.bytecodes} (native functions show up
+     * as `"Unknown Executable"`).
      */
     category: string;
     /**
@@ -748,6 +756,7 @@ declare module "bun:jsc" {
    * - Baseline is the first JIT compilation tier: the least optimized, but the fastest to compile
    * - DFG ("Data Flow Graph") is the second JIT compilation tier: some optimizations, but slower to compile
    * - FTL ("Faster Than Light") is the third JIT compilation tier: the most optimizations, but the slowest to compile
+   * - AOT ("Ahead Of Time") is code that `bun build --compile --aot` compiled to machine code when the executable was built
    *
    * @param callback The function to profile. It is called immediately, with `args`.
    * @param sampleInterval How often to sample the stack, in microseconds. Defaults to 1000 (once a millisecond).

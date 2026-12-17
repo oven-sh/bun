@@ -4,7 +4,7 @@ import { MAX_PATH_BYTES } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { Client, Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 devTest("import identifier doesnt get renamed", {
   framework: minimalFramework,
@@ -80,6 +80,67 @@ devTest('uses "development" condition', {
     await dev.fetch("/").equals("Environment: development");
   },
 });
+devTest('a module that "browser" disables is empty, and a query is ignored', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "./node.ts": false, "ws": false } }`,
+    "node.ts": `invalid syntax`,
+    "a.ts": `export default 1;`,
+    "index.ts": `
+      import node, { name } from "./node";
+      import a from "./a.ts?v=1";
+      console.log(JSON.stringify([node, name, require("ws")(), a]));
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("[{},null,{},1]");
+    await dev.write("a.ts", `export default 2;`);
+    await c.expectMessage("[{},null,{},2]");
+    await dev.patch("index.ts", { find: ", a]", replace: ", -a]" });
+    await c.expectMessage("[{},null,{},-2]");
+  },
+});
+devTest('a module that "browser" disables is not part of a hot update', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "ws": false } }`,
+    "index.ts": `import { a } from "ws"; import "./accepts"; globalThis.a = a;`,
+    "accepts.ts": `import { a } from "ws"; console.log("one " + a); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one undefined");
+    await dev.patch("accepts.ts", { find: "one", replace: "two" });
+    await c.expectMessage("two undefined");
+
+    const [, script] = (await dev.fetch("/").text()).match(/src="([^"]+\.js)"/)!;
+    await dev.fetch(script).text();
+    const { sources } = await dev.fetch(script + ".map").json();
+    expect(sources).toContain("bun:///(disabled):ws");
+  },
+});
+devTest("a suffix that would make a second module of a file is an error", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "a.svg": `<svg />`,
+    "index.ts": `
+      import url from "./a.svg?v=1";
+      import raw from "./a.svg?raw";
+      import icon from "./a.svg#icon";
+      console.log(url, raw, icon);
+    `,
+  },
+  async test(dev) {
+    await using _ = await dev.client("/", {
+      errors: [
+        `index.ts:2:17: error: Could not resolve: "./a.svg?raw"`,
+        `index.ts:3:18: error: Could not resolve: "./a.svg#icon"`,
+      ],
+    });
+  },
+});
 devTest("importing a file before it is created", {
   files: {
     "index.html": emptyHtmlFile({
@@ -101,6 +162,29 @@ devTest("importing a file before it is created", {
     });
 
     await c.expectMessage("value: 456");
+  },
+});
+devTest("a linked package gets its first dependency", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "index.ts": `import "@app/utils";`,
+    // In a scope, which the server has not listed yet when the link is made.
+    "node_modules/@app/.keep": "",
+    "packages/utils/package.json": `{ "name": "@app/utils", "exports": "./src/lib/index.ts" }`,
+    "packages/utils/src/lib/index.ts": `export {};`,
+  },
+  async test(dev) {
+    fs.symlinkSync(dev.join("packages/utils"), dev.join("node_modules/@app/utils"), "junction");
+    expect((await dev.fetch("/")).status).toBe(200);
+
+    dev.mkdir("packages/utils/node_modules/dep");
+    fs.writeFileSync(dev.join("packages/utils/node_modules/dep/index.js"), `console.log("from dep");`);
+    await dev.write("packages/utils/src/lib/index.ts", `import "dep";`);
+
+    const page = await dev.fetch("/");
+    expect(page.status).toBe(200);
+    const script = (await page.text()).match(/src="([^"]+\.js)"/)![1];
+    await dev.fetch(script).expect.toInclude("from dep");
   },
 });
 // After a failed resolution, the dev server evicts the specifier's path and its parent from the
@@ -227,7 +311,8 @@ devTest("default export same-scope handling", {
     for (const file of filesExpectingMove) {
       await dev.writeNoChanges(file);
       const chunk = await c.getMostRecentHmrChunk();
-      expect(chunk).toMatch(/default:\s*(function|class)\s*MOVE/);
+      // A module with a body stores the class where the statement is: `namespace.default = class MOVE`.
+      expect(chunk).toMatch(/default\s*[:=]\s*(function|class)\s*MOVE/);
     }
 
     await dev.writeNoChanges("fixture7.ts");
@@ -366,6 +451,30 @@ devTest("deleting imported file shows error then recovers", {
     });
   },
 });
+devTest('a "use client" module exports a decorated class as its default', {
+  framework: minimalFramework,
+  files: {
+    "replace.js": `export const replace = Class => class extends Class { static replaced = true; };`,
+    "named.js": `
+      "use client";
+      import { replace } from "./replace";
+      @replace export default class Named {}
+    `,
+    "anonymous.js": `
+      "use client";
+      import { replace } from "./replace";
+      export default @replace class {}
+    `,
+    "routes/index.ts": `
+      import named from "../named";
+      import anonymous from "../anonymous";
+      export default () => new Response([named.value.replaced, anonymous.value.replaced].join());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("true,true");
+  },
+});
 // Without a separate SSR graph, the server bundle keeps a "use client" module
 // and the parser wraps its exported values in `registerClientReference(value,
 // file, name)`. The parser chose `file` by the JSX development flag. A
@@ -452,16 +561,53 @@ devTest("repairing a missing import in a framework without server components", {
     await dev.fetch("/").equals("index");
   },
 });
-// Regression test: DirectoryWatchStore.Dep.source_file_path borrows the key
-// string from IncrementalGraph.bundled_files. When a client-component boundary
-// is demoted (its "use client" directive is removed) the server graph calls
-// client_graph.disconnectAndDeleteFile which frees that key. Previously the
-// Dep was left pointing at freed memory, and the next directory-watch event
-// that re-resolved that Dep read it (use-after-free, caught by ASAN).
+// A `"use client"` module is replaced on the server by a client reference
+// proxy, which the transform in `AstBuilder` generates. The dev server makes
+// the namespace object of a module before the body of the module runs, so the
+// body has to store each reference in it.
+devTest("the server reads the namespace of a client reference proxy after an update", {
+  // separateSSRGraph puts the proxy in the server graph, where an update
+  // loads it again.
+  framework: {
+    ...minimalFramework,
+    serverComponents: {
+      ...minimalFramework.serverComponents!,
+      separateSSRGraph: true,
+    },
+  },
+  files: {
+    "routes/index.ts": `
+      import * as Comp from '../components/Comp';
+      export default function (req, meta) {
+        return new Response(
+          'keys: ' + Object.keys(Comp).sort().join(',') +
+          ' | value: ' + typeof Comp.marker.value +
+          ' | uid: ' + Comp.marker.uid,
+        );
+      }
+    `,
+    "components/Comp.ts": `
+      "use client";
+      export const marker = "one";
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("keys: marker | value: function | uid: marker");
+    await dev.write(
+      "components/Comp.ts",
+      `
+        "use client";
+        export const marker = "two";
+      `,
+    );
+    await dev.fetch("/").equals("keys: marker | value: function | uid: marker");
+  },
+});
+// Demoting a client component boundary deletes the file from the client graph, along with its directory watches.
 devTest("removing 'use client' from a component with a pending resolution failure", {
   // separateSSRGraph is required so the "use client" file is parsed with the
   // browser target; otherwise the resolution failure is attributed to the
-  // server graph and the client-graph key is never borrowed.
+  // server graph.
   framework: {
     ...minimalFramework,
     serverComponents: {
@@ -501,7 +647,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Re-bundle Comp.ts with a failing import while it is still a CCB.
     // With separateSSRGraph the re-parse runs under the browser target,
     // so trackResolutionFailure inserts a second Dep whose
-    // source_file_path is the client graph's key for Comp.ts.
+    // source_file is Comp.ts in the client graph.
     await dev.write(
       "components/Comp.ts",
       `
@@ -513,9 +659,9 @@ devTest("removing 'use client' from a component with a pending resolution failur
     );
 
     // Drop the directive and the failing import so the server parse
-    // succeeds. server_graph.receiveChunk now sees scb=false with
-    // was_ccb=true and calls client_graph.disconnectAndDeleteFile, which
-    // frees the key string that the Comp.ts Dep still references.
+    // succeeds. The server graph now sees scb=false with
+    // was_ccb=true and calls disconnect_and_delete_client_file, which
+    // removes the Comp.ts Dep.
     await dev.write(
       "components/Comp.ts",
       `
@@ -526,9 +672,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
 
     // Create the previously-missing file. The components/ directory watch
     // is still alive (Sibling's Dep), so HotReloadEvent.processFileList
-    // walks every Dep for components/ and dereferences each
-    // source_file_path. Under ASAN the stale Comp.ts client-graph Dep is
-    // a heap-use-after-free here and the dev server aborts.
+    // walks every Dep for components/.
     await dev.write("components/missing.ts", `export const value = "ok";`, { errors: null });
 
     // The server must still be alive and responding.
@@ -877,6 +1021,379 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     },
   });
 }
+// An edit must not bundle the unchanged imports of the edited file again.
+// https://github.com/oven-sh/bun/issues/48078
+{
+  // The files imported after these come after the first 512 files of the graph.
+  const fillerNames = Array.from({ length: 520 }, (_, i) => `filler/m${i}.ts`);
+  const filler = Object.fromEntries(fillerNames.map(name => [name, `export default 0;`]));
+  const importFiller = (root: string) => fillerNames.map(name => `import "${root}/${name}";`).join("\n");
+
+  const page = (n: number) => `
+    import "./unchanged";
+    console.log("page ${n}");
+    import.meta.hot.accept();
+  `;
+  const clientFiles = {
+    ...filler,
+    "page.ts": page(1),
+    "unchanged.ts": `console.log("unchanged");`,
+  };
+  async function expectUpdateOfPageOnly(dev: Dev, c: Client) {
+    await dev.write("page.ts", page(2));
+    const modules = (await c.getMostRecentHmrChunk()).matchAll(/^  "(.+?)": \[/gm);
+    expect(Array.from(modules, match => match[1])).toEqual(["page.ts"]);
+    await c.expectMessage("page 2");
+  }
+
+  for (const { name, styles, firstImport, css } of [
+    { name: "imported by a script", styles: [], firstImport: `import "./style.css";`, css: "" },
+    { name: "with an @import", styles: [], firstImport: `import "./style.css";`, css: `@import "./base.css";` },
+    { name: "linked by the page", styles: ["style.css"], firstImport: "", css: "" },
+  ]) {
+    devTest(`the first update of a large client graph with a stylesheet has the edited module only (${name})`, {
+      files: {
+        ...clientFiles,
+        "index.html": emptyHtmlFile({ styles, scripts: ["entry.ts"] }),
+        "entry.ts": `${firstImport}\n${importFiller(".")}\nimport "./page";`,
+        "style.css": `${css} .a { color: red; }`,
+        "base.css": `.b { color: red; }`,
+      },
+      async test(dev) {
+        await using c = await dev.client("/", { storeHotChunks: true });
+        await c.expectMessage("unchanged", "page 1");
+        await expectUpdateOfPageOnly(dev, c);
+      },
+    });
+  }
+  devTest("an update has the edited module only after an update made the client graph large and added an @import", {
+    files: {
+      ...clientFiles,
+      "index.html": emptyHtmlFile({ styles: ["style.css"], scripts: ["entry.ts"] }),
+      "entry.ts": `import.meta.hot.accept();`,
+      "style.css": `.a { color: red; }`,
+      "base.css": `.b { color: red; }`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { storeHotChunks: true });
+      {
+        await using _batch = await dev.batchChanges();
+        await dev.write("entry.ts", `${importFiller(".")}\nimport "./page";\nimport.meta.hot.accept();`);
+        await dev.write("style.css", `@import "./base.css"; .a { color: red; }`);
+      }
+      await c.expectMessage("unchanged", "page 1");
+      await c.style(".b").color.expect.toBe("red");
+      await expectUpdateOfPageOnly(dev, c);
+    },
+  });
+  devTest("an update of a large client graph has the edited module only after a failed import", {
+    files: {
+      ...clientFiles,
+      "index.html": emptyHtmlFile({ scripts: ["entry.ts"] }),
+      "entry.ts": `import "./broken";\n${importFiller(".")}\nimport "./page";`,
+      "broken.ts": `import "./missing";`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("broken.ts", `export {};`);
+      await using c = await dev.client("/", { storeHotChunks: true });
+      await c.expectMessage("unchanged", "page 1");
+      await expectUpdateOfPageOnly(dev, c);
+    },
+  });
+  devTest("an update has the edited module only after an edit to the stylesheet of its import", {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["page.ts"] }),
+      "page.ts": page(1),
+      "unchanged.ts": `
+        import "./style.css";
+        console.log("unchanged");
+      `,
+      "style.css": `.a { color: red; }`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { storeHotChunks: true });
+      await c.expectMessage("unchanged", "page 1");
+      await dev.write("style.css", `.a { color: blue; }`);
+      await c.style(".a").color.expect.toBe("#00f");
+      await expectUpdateOfPageOnly(dev, c);
+      await c.style(".a").color.expect.toBe("#00f");
+    },
+  });
+
+  const respondWithLoads = `export default () => Response.json(globalThis.loads);`;
+  // Without a client entry point, the client graph has no file before the first bundle.
+  devTest("an edit to a client component doesn't bundle its import again in a client graph that started empty", {
+    framework: minimalFramework,
+    pluginFile: countLoads("(Comp|unchanged)[.]ts$"),
+    files: {
+      "routes/index.ts": `import "../style.css";\nimport "../Comp";\n${respondWithLoads}`,
+      "Comp.ts": `"use client"; import "./unchanged"; export const n = 1;`,
+      "unchanged.ts": `export {};`,
+      "style.css": `.a { color: red; }`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(200);
+      await dev.write("Comp.ts", `"use client"; import "./unchanged"; export const n = 2;`);
+      expect(await dev.fetch("/").json()).toEqual({
+        "Comp.ts": 2,
+        "Comp.ts (client)": 2,
+        "unchanged.ts": 1,
+        "unchanged.ts (client)": 1,
+      });
+    },
+  });
+  devTest("an edit in a large server graph doesn't bundle an import again after a failed import", {
+    framework: minimalFramework,
+    pluginFile: countLoads("(edited|unchanged)[.]ts$"),
+    files: {
+      ...filler,
+      "routes/index.ts": `import "../broken";\n${importFiller("..")}\nimport "../edited";\n${respondWithLoads}`,
+      "broken.ts": `import "./missing";`,
+      "edited.ts": `import "./unchanged"; export const n = 1;`,
+      "unchanged.ts": `export {};`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("broken.ts", `export {};`);
+      await dev.write("edited.ts", `import "./unchanged"; export const n = 2;`);
+      expect(await dev.fetch("/").json()).toEqual({ "edited.ts": 2, "unchanged.ts": 1 });
+      await dev.writeNoChanges("routes/index.ts");
+      expect(await dev.fetch("/").json()).toEqual({ "edited.ts": 2, "unchanged.ts": 1 });
+    },
+  });
+  devTest("a route of a large server graph imports the stylesheet of another route as text", {
+    framework: minimalFramework,
+    files: {
+      ...filler,
+      "routes/index.ts": `
+        import "../style.css";
+        ${importFiller("..")}
+        export default (req, meta) => Response.json(meta.styles.length);
+      `,
+      "routes/text.ts": `
+        import text from "../style.css" with { type: "text" };
+        export default () => new Response(text);
+      `,
+      "style.css": `.a { color: red; }`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(1);
+      await dev.fetch("/text").equals(".a { color: red; }");
+    },
+  });
+}
+// An edit to a server file bundles its stylesheets again, for the server graph.
+{
+  const framework = {
+    ...minimalFramework,
+    fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+  };
+  const files = {
+    "client.ts": `
+      import { onServerSideReload } from "bun:bake/client";
+      onServerSideReload(async () => console.log("server side reload"));
+    `,
+    "routes/index.ts": `
+      import "../style.css";
+      export default (req, meta) =>
+        new Response(\`<!DOCTYPE html><script type="module" src="\${meta.modules[0]}"></script>\`, {
+          headers: { "Content-Type": "text/html" },
+        });
+    `,
+    "style.css": `@import "./child.css"; .a { color: red; }`,
+    "child.css": `.b { color: red; }`,
+    "other.css": `@import "./style.css";`,
+  };
+  const withoutStylesheet = files["routes/index.ts"].replace(`import "../style.css";`, "");
+  // Refuses to load `file` for the server while the unwatched file "refuse" exists.
+  const refuseOnServer = (file: string) => `
+    import { existsSync } from "node:fs";
+    export default [
+      {
+        name: "refuse",
+        setup(build) {
+          build.onLoad({ filter: /${file}$/ }, args => {
+            if (args.side === "server" && existsSync(import.meta.dir + "/refuse")) throw "refused";
+          });
+        },
+      },
+    ];
+  `;
+
+  for (const file of ["style.css", "child.css"] as const) {
+    for (const { name, broken, error, pluginFile } of [
+      {
+        name: "syntax error",
+        broken: `.b {\n color: red;\n color\n}\n`,
+        error: ":4:1: error: Unexpected end of input",
+      },
+      {
+        name: "failed import",
+        broken: `@import "./missing.css";`,
+        error: `:1:1: error: Could not resolve: "./missing.css"`,
+      },
+      // The stylesheet still has a chunk.
+      {
+        name: "import that a plugin refuses",
+        broken: `@import "./missing.css";`,
+        error: ": error: refused",
+        pluginFile: `
+          const refuse = () => { throw "refused" };
+          export default [{ name: "refuse", setup: build => build.onResolve({ filter: /missing/ }, refuse) }];
+        `,
+      },
+    ]) {
+      devTest(`fixing a stylesheet that failed for the server graph clears the error (${file}, ${name})`, {
+        framework,
+        files,
+        pluginFile,
+        async test(dev) {
+          await using c = await dev.client("/");
+          await dev.write(file, broken, { dedent: false, errors: [file + error] });
+          await dev.write("routes/index.ts", files["routes/index.ts"], { errors: null });
+          await dev.write(file, files[file], { errors: [] });
+          // The server doesn't ask for a reload while it knows of a failure.
+          await dev.writeNoChanges("routes/index.ts");
+          await c.expectMessage("server side reload");
+        },
+      });
+    }
+    devTest(`the next build of a stylesheet that failed for the server graph clears the error (${file})`, {
+      framework,
+      files,
+      pluginFile: refuseOnServer(file),
+      async test(dev) {
+        await using c = await dev.client("/");
+        fs.writeFileSync(dev.join("refuse"), "");
+        await dev.write("routes/index.ts", files["routes/index.ts"], { errors: [`${file}: error: refused`] });
+        fs.unlinkSync(dev.join("refuse"));
+        await dev.write("routes/index.ts", files["routes/index.ts"], { errors: [] });
+        await c.expectMessage("server side reload");
+      },
+    });
+    devTest(`a build for the browser keeps the error of a stylesheet that failed for the server graph (${file})`, {
+      framework,
+      files: { ...files, "client.ts": `import.meta.hot.accept();` },
+      pluginFile: refuseOnServer(file),
+      async test(dev) {
+        await using c = await dev.client("/");
+        fs.writeFileSync(dev.join("refuse"), "");
+        const errors = [`${file}: error: refused`];
+        await dev.write("routes/index.ts", files["routes/index.ts"], { errors });
+        await dev.write("client.ts", `import "./other.css"; import.meta.hot.accept();`, { errors });
+      },
+    });
+  }
+  devTest("a script that imports a stylesheet that failed for the server graph keeps its error", {
+    framework,
+    files: { ...files, "client.ts": `import.meta.hot.accept();`, "routes/index.ts": withoutStylesheet },
+    pluginFile: refuseOnServer("style.css"),
+    async test(dev) {
+      await using c = await dev.client("/");
+      fs.writeFileSync(dev.join("refuse"), "");
+      const errors = ["style.css: error: refused"];
+      await dev.write("routes/index.ts", files["routes/index.ts"], { errors });
+      await dev.write("client.ts", `import "./style.css"; import.meta.hot.accept();`, { errors });
+      expect((await dev.fetch("/")).status).toBe(500);
+    },
+  });
+  devTest("a stylesheet that fails for the server graph only keeps its error", {
+    framework,
+    files: { ...files, "client.ts": `import "./style.css";`, "refuse": "" },
+    pluginFile: refuseOnServer("style.css"),
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["style.css: error: refused"] });
+    },
+  });
+}
+// Every copy of a "use client" file is compiled with the file's own tsconfig.json.
+{
+  const files = {
+    "app/tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        jsx: "react-jsx",
+        jsxImportSource: "own-jsx",
+        experimentalDecorators: true,
+        useDefineForClassFields: false,
+      },
+    }),
+    "app/Comp.tsx": `
+      "use client";
+      function countArgs(...args) {
+        Base.decoratorArgs = args.length;
+      }
+      class Base {
+        static decoratorArgs = 0;
+        static setterCalls = 0;
+        set field(value) {
+          Base.setterCalls++;
+        }
+      }
+      class Derived extends Base {
+        field = 1;
+        @countArgs method() {}
+      }
+      new Derived();
+      export const compiled = {
+        jsx: <div />,
+        decoratorArgs: Base.decoratorArgs,
+        setterCalls: Base.setterCalls,
+      };
+    `,
+    "node_modules/own-jsx/package.json": JSON.stringify({ name: "own-jsx", version: "1.0.0" }),
+    "node_modules/own-jsx/jsx-runtime.js": `export const jsx = () => "own-jsx";`,
+    "node_modules/own-jsx/jsx-dev-runtime.js": `export const jsxDEV = () => "own-jsx dev";`,
+    "node_modules/react/package.json": JSON.stringify({ name: "react", version: "1.0.0" }),
+    "node_modules/react/jsx-runtime.js": `export const jsx = () => "react";`,
+    "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "react dev";`,
+    "routes/index.ts": `
+      import * as Comp from "../app/Comp";
+      export default function (req, meta) {
+        return Response.json({ compiled: Comp.compiled, modules: meta.modules });
+      }
+    `,
+  };
+  // A legacy decorator of a method gets (target, key, descriptor). With
+  // "useDefineForClassFields": false a field assignment calls the setter.
+  const compiled = { jsx: "own-jsx dev", decoratorArgs: 3, setterCalls: 1 };
+
+  devTest("the SSR copy of a 'use client' file keeps the file's tsconfig options", {
+    framework: { ...minimalFramework, serverComponents: separateSSRGraph },
+    files: {
+      ...files,
+      "routes/ssr.ts": `
+        import { compiled } from "../app/Comp" with { bunBakeGraph: "ssr" };
+        export default function () {
+          return Response.json(compiled);
+        }
+      `,
+    },
+    async test(dev) {
+      // This page makes the SSR copy. The second one loads it.
+      expect((await dev.fetch("/")).status).toBe(200);
+      expect(await dev.fetch("/ssr").json()).toEqual(compiled);
+    },
+  });
+  devTest("the browser copy of a 'use client' file keeps the file's tsconfig options", {
+    framework: {
+      fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+      serverComponents: oneServerGraph,
+    },
+    files: { ...files, "client.ts": `import "bun:bake/client";` },
+    async test(dev) {
+      const page = await dev.fetch("/").json();
+      const script = await dev.fetch(page.modules[0]).text();
+      // The runtime comes first and names every helper, so look at the module only.
+      const start = script.indexOf('"app/Comp.tsx":');
+      const module = script.slice(start, script.indexOf("\n  },", start));
+      expect(module).toContain("own-jsx/jsx-dev-runtime");
+      expect(module).not.toContain("react/jsx-dev-runtime");
+      expect(module).toContain("__legacyDecorateClassTS");
+      expect(module).toContain("this.field = 1");
+    },
+  });
+}
 devTest("build error in a file imported by a 'use client' component", {
   framework: minimalFramework,
   files: {
@@ -1044,6 +1561,368 @@ devTest("importing bun on the client", {
     });
   },
 });
+// (module (func (export "run") (param i32 i32) (result i32) local.get 0 local.get 1 <operator>)). Every byte is ASCII.
+const wasmOf = (operator: string) =>
+  `\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03run\0\0\x0a\x09\x01\x07\0\x20\0\x20\x01${operator}\x0b`;
+const [addWasm, mulWasm] = [wasmOf("\x6a"), wasmOf("\x6c")];
+devTest("source phase imports share one module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import url from "./add.wasm";
+      import source add from "./add.wasm";
+      import { shared } from "./lib.ts";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      const calls = [await import.source("./add.wasm"), await import.source(url)];
+      const same = [shared, ...calls].map(module => module === add);
+      console.log([typeof url, run(add), run(await import.source("./mul.wasm")), ...same].join());
+    `,
+    "lib.ts": `import source shared from "./add.wasm"; export { shared };`,
+    "add.wasm": Buffer.from(addWasm),
+    "mul.wasm": Buffer.from(mulWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string,7,12,true,true,true");
+  },
+});
+devTest("source phase importer cannot be required in the browser, as in a production build", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      try {
+        require("./lib.ts");
+      } catch (error) {
+        console.log(error.message);
+      }
+    `,
+    "lib.ts": `import source add from "./add.wasm"; export { add };`,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(
+      `Cannot require "lib.ts" because "bun:source:add.wasm" uses top-level await, but 'require' is a synchronous operation.`,
+    );
+  },
+});
+devTest("source phase import is hot reloaded", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.wasm";
+      console.log(new WebAssembly.Instance(op).exports.run(3, 4));
+      import.meta.hot.accept();
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage(12);
+  },
+});
+devTest("source phase import is accepted by its specifier", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      console.log("ran " + run(op) + " " + run(await import.source("./lazy.wasm")));
+      import.meta.hot.accept("./op.wasm", next => console.log("op " + run(next.default) + " " + run(op)));
+      import.meta.hot.accept(["./lazy.wasm"], ([next]) => console.log("lazy " + run(next.default)));
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    "lazy.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran 7 7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("op 12 12");
+    await dev.write("lazy.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("lazy 12");
+    await dev.write("op.wasm", addWasm, { dedent: false });
+    await c.expectMessage("op 7 7");
+  },
+});
+devTest("source phase import is accepted by its specifier on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      const results = [run(op)];
+      import.meta.hot.accept("../op.wasm", next => results.push(run(next.default)));
+      export default () => new Response(results.join());
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("7,12");
+  },
+});
+devTest("source phase import with a type attribute is hot reloaded", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.bin" with { type: "wasm" };
+      console.log(new WebAssembly.Instance(op).exports.run(3, 4));
+      import.meta.hot.accept();
+    `,
+    "op.bin": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+    await dev.write("op.bin", mulWasm, { dedent: false });
+    await c.expectMessage(12);
+  },
+});
+devTest("source phase import behind import() does not delay the page", {
+  files: {
+    // The file compiles only after the entry point has run.
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }).replace(
+      "<head>",
+      `<head><script>
+        const compile = WebAssembly.compile, started = new Promise(resolve => (globalThis.start = resolve));
+        WebAssembly.compile = bytes => started.then(() => compile(bytes));
+      </script>`,
+    ),
+    "index.ts": `
+      import("./lazy.ts").then(({ result }) => console.log(result));
+      start();
+    `,
+    "lazy.ts": `export { result } from "./lib.ts";`,
+    "lib.ts": `
+      import source add from "./add.wasm";
+      export const result = new WebAssembly.Instance(add).exports.run(3, 4);
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+  },
+});
+devTest("source phase import that a hot update adds", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `console.log("before"); import.meta.hot.accept();`,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("before");
+    await dev.write(
+      "index.ts",
+      `import source add from "./add.wasm"; console.log(new WebAssembly.Instance(add).exports.run(3, 4));`,
+    );
+    await c.expectMessage(7);
+  },
+});
+devTest("source phase import of the URL of a file gives the module of the file", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import url from "./add.wasm";
+      console.log((await import.source(url)) === (await import.source("./add.wasm")));
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(true);
+  },
+});
+devTest("source phase import that never settles does not hold up a hot update", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const { fetch } = globalThis;
+      globalThis.fetch = url => (console.log(url), new Promise(() => {}));
+      import.source(["", "never.wasm"].join("/"));
+      globalThis.fetch = fetch;
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("/never.wasm");
+    await dev.write("index.ts", `console.log("updated");`);
+    await c.expectMessage("updated");
+  },
+});
+devTest("source phase import of a module without a source does not run it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const failures = [];
+      for (const load of [
+        () => import.source("./esm.ts"),
+        () => import.source("./cjs.cjs"),
+        () => import.source("./style.css"),
+        () => import.source(["node", "fs"].join(":")),
+        () => import("./statement.ts"),
+        () => import.source("./invalid.wasm"),
+      ]) {
+        try {
+          await load();
+        } catch (error) {
+          failures.push(error.code ?? error.name);
+        }
+      }
+      console.log(failures.join());
+    `,
+    "statement.ts": `import source none from "./esm.ts"; console.log("ran", none);`,
+    "esm.ts": `console.log("ran"); export {};`,
+    "cjs.cjs": `console.log("ran"); module.exports = "/";`,
+    "style.css": `a { color: red; }`,
+    "invalid.wasm": Buffer.from(addWasm.slice(0, 12)),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage([...Array(5).fill("ERR_SOURCE_PHASE_NOT_DEFINED"), "CompileError"].join());
+  },
+});
+devTest("source phase import of a module without a source leaves its hot reload alone", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./dep.ts"; import.source("./dep.ts").catch(error => console.log(error.code));`,
+    "dep.ts": `export {}; import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ERR_SOURCE_PHASE_NOT_DEFINED");
+    await dev.write("dep.ts", `export {}; console.log("updated");`);
+    await c.expectMessage("updated");
+  },
+});
+devTest("source phase import in the browser compiles with the options of an ES module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const { compile } = WebAssembly;
+      WebAssembly.compile = (bytes, options) => (console.log(JSON.stringify(options)), compile(bytes));
+      await import.source("./add.wasm");
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`{"builtins":["js-string"],"importedStringConstants":"wasm:js/string-constants"}`);
+  },
+});
+devTest("source phase imports on the server compile what a plugin loads", {
+  framework: minimalFramework,
+  pluginFile: `
+    const modules = ${JSON.stringify({ add: btoa(addWasm), sub: btoa(wasmOf("\x6b")), mul: btoa(mulWasm) })};
+    const load = name => ({ contents: Buffer.from(modules[name], "base64"), loader: "wasm" });
+    export default [
+      {
+        name: "wasm",
+        setup(build) {
+          build.onResolve({ filter: /^generated$/ }, ({ path }) => ({ path, namespace: "virtual" }));
+          build.onLoad({ filter: /./, namespace: "virtual" }, () => load("sub"));
+          build.onLoad({ filter: /replaced.wasm$/ }, () => load("mul"));
+          build.onLoad({ filter: /op.wat$/ }, async ({ path }) => load((await Bun.file(path).text()).trim()));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import source replaced from "../replaced.wasm";
+      import source op from "../op.wat";
+      export default async function () {
+        const modules = [replaced, op, await import.source("generated")];
+        return new Response(modules.map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+      }
+    `,
+    "replaced.wasm": Buffer.from(addWasm),
+    "op.wat": "add",
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("12,7,-1");
+    await dev.write("op.wat", "mul");
+    await dev.fetch("/").equals("12,12,-1");
+  },
+});
+devTest("source phase imports on the server with a computed specifier", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import url from "../op.wasm";
+      export default async function () {
+        const same = op === (await import.source(url));
+        const outside = await import.source(process.cwd() + "/outside.bin", { with: { type: "wasm" } });
+        return new Response([same, new WebAssembly.Instance(outside).exports.run(3, 4)].join());
+      }
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    "outside.bin": Buffer.from(mulWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("true,12");
+  },
+});
+devTest("source phase imports on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import source strings from "../strings.wasm";
+      new WebAssembly.Instance(strings, {});
+      export default async function () {
+        const same = op === (await import.source("../op.wasm"));
+        const builtin = await import.source("node:fs").catch(error => error.code);
+        return new Response([new WebAssembly.Instance(op).exports.run(3, 4), same, builtin].join());
+      }
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    // (module (import "wasm:js/string-constants" "hi" (global externref)))
+    "strings.wasm": Buffer.from("\0asm\x01\0\0\0\x02\x20\x01\x18wasm:js/string-constants\x02hi\x03\x6f\0"),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("7,true,ERR_SOURCE_PHASE_NOT_DEFINED");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("12,true,ERR_SOURCE_PHASE_NOT_DEFINED");
+  },
+});
+// The dev server cannot defer a module. A call without an import record would be printed as written, which a browser may not parse.
+for (const [name, code, errors] of [
+  [
+    "import.defer() of a string is a build error",
+    `import.defer("./dep.ts").then(console.log);`,
+    ["index.ts:1:14: error: Bundling deferred imports is not supported in the development server"],
+  ],
+  [
+    "import.defer() of a specifier that is not a string is a build error",
+    `
+      const specifier = (name: string) => "./" + name;
+      import.defer(specifier("dep.ts")).then(console.log);
+    `,
+    ["index.ts:2:1: error: Bundling deferred imports is not supported in the development server"],
+  ],
+] as const) {
+  devTest(name, {
+    files: {
+      "index.html": emptyHtmlFile({
+        styles: [],
+        scripts: ["index.ts"],
+      }),
+      "index.ts": code,
+      "dep.ts": `export const value = 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: [...errors] });
+    },
+  });
+}
 devTest("import.meta.main", {
   files: {
     "index.html": emptyHtmlFile({
@@ -1168,6 +2047,61 @@ devTest("barrel optimization skips unused submodules", {
   },
 });
 
+// Each module is named in a scope of its own, so a name does not get a number
+// because another module of the bundle declares it too.
+devTest("top-level function keeps its name when another module declares the same name", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { name as otherName } from "./other.ts";
+      export default function App() {}
+      console.log(App.name + " " + otherName);
+    `,
+    "other.ts": `
+      function App() {}
+      export const name = App.name;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("App App");
+  },
+});
+
+// An export of an import, or of a name that is assigned again, reserves no
+// second name, so a nested `<export>2` is not printed as `<export>22`.
+devTest("nested function keeps its name next to a live export of the same stem", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { nested as local } from "./local/index.js";
+      import { nested as dep } from "dep";
+      import { nested as assigned } from "./assigned.js";
+      console.log([local(), dep(), assigned()].join(" "));
+    `,
+    "assigned.js": `
+      export let count = 0;
+      export function inc() { count++; }
+      export function nested() { function count2() {} return count2.name; }
+    `,
+    "local/button.js": `export function Button() {}`,
+    "local/index.js": `
+      export { Button } from "./button.js";
+      export function nested() { function Button2() {} return Button2.name; }
+    `,
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", type: "module" }),
+    "node_modules/dep/button.js": `export function Button() {}`,
+    "node_modules/dep/index.js": `
+      export { Button } from "./button.js";
+      export function nested() { function Button2() {} return Button2.name; }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("Button2 Button2 count2");
+  },
+});
+
 devTest("barrel optimization: adding a new import triggers reload", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
@@ -1219,6 +2153,182 @@ devTest("barrel optimization: adding a new import triggers reload", {
       );
     });
     await c.expectMessage("result: ALPHA BETA GAMMA");
+  },
+});
+
+// A `sideEffects: false` package whose entry only re-exports. Nothing imports `Gamma`, so the barrel keeps a deferred
+// export, and every build that gets to it has it again.
+const barrelLib = {
+  "node_modules/barrel-lib/package.json": JSON.stringify({
+    name: "barrel-lib",
+    version: "1.0.0",
+    main: "./index.js",
+    sideEffects: false,
+  }),
+  "node_modules/barrel-lib/index.js": `
+    export { Alpha } from './alpha.js';
+    export { Beta } from './beta.js';
+    export { Gamma } from './gamma.js';
+  `,
+  "node_modules/barrel-lib/alpha.js": `export const Alpha = "ALPHA";`,
+  "node_modules/barrel-lib/beta.js": `export const Beta = "BETA";`,
+  "node_modules/barrel-lib/gamma.js": `export const Gamma = "GAMMA";`,
+};
+
+for (const separateSSRGraph of [false, true]) {
+  // A client component that another one imports stays in the browser graph without its directive.
+  devTest(`use client is removed from a file that a client component imports (separateSSRGraph: ${separateSSRGraph})`, {
+    framework: {
+      ...minimalFramework,
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph },
+    },
+    files: {
+      "A.ts": `"use client"; import { B } from "./B"; export const A = "A" + B;`,
+      "B.ts": `"use client"; export const B = "B1";`,
+      "routes/index.ts": `
+        import * as A from "../A";
+        import * as B from "../B";
+        export default () => new Response(Object.keys(A).join() + " " + Object.keys(B).join());
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("A B");
+      await dev.write("B.ts", `export const B = "B2";`);
+      await dev.fetch("/").equals("A B");
+      await dev.write("B.ts", `"use client"; export const B = "B3";`);
+      await dev.fetch("/").equals("A B");
+      await dev.write("A.ts", `"use client"; export const A = "A alone";`);
+      await dev.write("B.ts", `export const B = "B4";`);
+      await dev.fetch("/").equals("A B");
+    },
+  });
+}
+
+// Bun's parser takes this regular expression.
+devTest("server: text that JavaScriptCore refuses does not abort the dev server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `export default () => new Response("v1");`,
+    "routes/other.ts": `export default () => new Response("other");`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("v1");
+    await dev.write("routes/index.ts", `const r = /(/; export default () => new Response("v2 " + r);`);
+    await dev.fetch("/other").equals("other");
+    await dev.write("routes/index.ts", `export default () => new Response("v3");`);
+    await dev.fetch("/").equals("v3");
+  },
+});
+
+devTest("server: the error of every file that JavaScriptCore refuses is printed", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `import "../a"; import "../b"; export default () => new Response("v1");`,
+    "a.ts": `export {};`,
+    "b.ts": `export {};`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("v1");
+    {
+      await using _batch = await dev.batchChanges();
+      await dev.write("a.ts", `export const a = /(/;`);
+      await dev.write("b.ts", `export const b = /+/;`);
+    }
+    // They are printed in either order, and a wait consumes the lines before its match.
+    const { cursor } = dev.output;
+    await dev.output.waitForLine(/Invalid regular expression: missing \)/);
+    dev.output.cursor = cursor;
+    await dev.output.waitForLine(/Invalid regular expression: nothing to repeat/);
+    await dev.fetch("/").equals("v1");
+  },
+});
+
+for (const name of ["eval", "arguments"]) {
+  // The import is named after the file.
+  devTest(`server: a strict file that re-exports a file with the name ${name}`, {
+    framework: minimalFramework,
+    files: {
+      "routes/index.ts": `import * as lib from "../lib.js"; export default () => Response.json(lib);`,
+      "lib.js": `"use strict"; export * from "./${name}.js";`,
+      [name + ".js"]: `export const value = "${name}";`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(JSON.stringify({ value: name }));
+    },
+  });
+}
+
+// The other files of the save are loaded without the one that is refused.
+devTest("server: the files that come with text that JavaScriptCore refuses are loaded", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `export default () => new Response("v1");`,
+    "routes/other.ts": `import { other } from "../other"; export default () => new Response(other);`,
+    "other.ts": `export const other = "other 1";`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("v1");
+    await dev.fetch("/other").equals("other 1");
+    {
+      await using _batch = await dev.batchChanges();
+      // New, and imported by the refused file alone.
+      await dev.write("helper.ts", `export const helper = "helper";`);
+      await dev.write("other.ts", `export const other = "other 2";`);
+      await dev.write(
+        "routes/index.ts",
+        `import { helper } from "../helper"; const r = /(/; export default () => new Response(helper + r);`,
+      );
+    }
+    await dev.fetch("/other").equals("other 2");
+    await dev.write(
+      "routes/index.ts",
+      `import { helper } from "../helper"; export default () => new Response("v3 " + helper);`,
+    );
+    await dev.fetch("/").equals("v3 helper");
+  },
+});
+
+// The first request for /other makes a build in which the barrel has one more re-export. Nobody saved the barrel, so its
+// importers do not run again.
+devTest("barrel optimization: server: the first request for a route leaves the importers of its barrel as they are", {
+  framework: minimalFramework,
+  files: {
+    "counter.ts": `
+      import { Beta } from 'barrel-lib';
+      let requests = 0;
+      export const count = () => Beta + " request " + ++requests;
+    `,
+    "routes/index.ts": `
+      import { count } from '../counter';
+      export default function () {
+        return new Response("index " + count());
+      }
+    `,
+    "routes/other.ts": `
+      import { Alpha } from 'barrel-lib';
+      import { count } from '../counter';
+      export default function () {
+        return new Response("other " + Alpha + " " + count());
+      }
+    `,
+    "routes/plain.ts": `
+      export default function () {
+        return new Response("plain");
+      }
+    `,
+    ...barrelLib,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("index BETA request 1");
+    await dev.fetch("/").equals("index BETA request 2");
+    // The first request for a route that does not import the barrel leaves counter.ts as it is.
+    await dev.fetch("/plain").equals("plain");
+    await dev.fetch("/").equals("index BETA request 3");
+    // The first request for /other. Its build has the barrel again.
+    await dev.fetch("/other").equals("other ALPHA BETA request 4");
+    await dev.fetch("/").equals("index BETA request 5");
+    // The second request for /other makes no build.
+    await dev.fetch("/other").equals("other ALPHA BETA request 6");
   },
 });
 
@@ -1745,9 +2855,8 @@ devTest("recovers from importing a file in a directory that can't be opened", {
   },
 });
 
-// Nested `:fullscreen` rules copy the body once per vendor prefix at each level, which the CSS
-// printer rejects. This only fails because the dev server prints and minifies with different targets.
-// If that changes, this test needs another stylesheet that fails to print.
+// Compiling nesting away writes the parent selector for each `&`. With two per level the printer
+// stops at its expansion limit.
 devTest("editing an @imported stylesheet recovers from a failed CSS print", {
   files: {
     "index.html": emptyHtmlFile({
@@ -1755,11 +2864,7 @@ devTest("editing an @imported stylesheet recovers from a failed CSS print", {
       body: "hello",
     }),
     "main.css": `@import "./child.css";\nbody { margin: 0; }\n`,
-    "child.css":
-      Array.from({ length: 30 }, (_, i) => `.x${i}:fullscreen {`).join("\n") +
-      "\ncolor: red;\n" +
-      Buffer.alloc(30, "}").toString() +
-      "\n",
+    "child.css": "&:is(.a, &.b) {\n".repeat(20) + "color: red;\n" + "}\n".repeat(20),
   },
   async test(dev) {
     await using c = await dev.client("/", {
@@ -1858,6 +2963,21 @@ devTest("dev server survives a css resolution error with an edge adjustment", {
   },
 });
 
+devTest("a CommonJS module can use the automatic JSX runtime", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import element from "./commonjs.jsx";
+      console.log(element);
+    `,
+    "commonjs.jsx": `module.exports = <commonjs />;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = tag => tag;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("commonjs");
+  },
+});
 // The dev server builds its define table from the env map once. Assigning to a proxy variable frees the map's value.
 const startupProxy = "http://proxy-at-startup.example:8080/" + Buffer.alloc(120, "a").toString();
 async function clientBundle(dev: Dev) {

@@ -11,9 +11,9 @@ pub struct JsxNoDuplicateProps {
     ignore_case: bool,
 }
 
-const NO_DUPLICATE_PROPS: Message = Message::new("noDuplicateProps", "No duplicate props allowed");
-const JSX_NO_DUPLICATE_PROPS: Message =
-    Message::new("", "No duplicate props allowed. The prop \"{{prop_name}}\" is duplicated.");
+const NO_DUPLICATE_PROPS: &Message = &Message::new("noDuplicateProps", "No duplicate props allowed");
+const JSX_NO_DUPLICATE_PROPS: &Message =
+    &Message::new("", "No duplicate props allowed. The prop \"{{prop_name}}\" is duplicated.");
 
 /// With more attributes than this, the names go into a hash set.
 const FEW: usize = 8;
@@ -35,7 +35,7 @@ impl Rule for JsxNoDuplicateProps {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        (!file.language().is_oxlint || is_jsx(file)).then_some(())
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -47,7 +47,7 @@ impl Rule for JsxNoDuplicateProps {
         if count < 2 {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint doesn't have this option.
         if self.ignore_case && !is_oxlint {
             let mut props: FxHashSet<Cow<'a, [u8]>> = FxHashSet::default();

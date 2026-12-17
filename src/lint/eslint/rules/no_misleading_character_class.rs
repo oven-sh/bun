@@ -19,20 +19,20 @@ pub struct NoMisleadingCharacterClass {
     allow_escape: bool,
 }
 
-const SUGGEST_UNICODE_FLAG: Message =
-    Message::new("suggestUnicodeFlag", "Add unicode 'u' flag to regex.");
+const SUGGEST_UNICODE_FLAG: &Message =
+    &Message::new("suggestUnicodeFlag", "Add unicode 'u' flag to regex.");
 
 /// ESLint's `kinds`, in the order they're reported.
-const KINDS: [Message; 6] = [
-    Message::new(
+const KINDS: [&Message; 6] = [
+    &Message::new(
         "surrogatePairWithoutUFlag",
         "Unexpected surrogate pair in character class. Use 'u' flag.",
     ),
-    Message::new("surrogatePair", "Unexpected surrogate pair in character class."),
-    Message::new("combiningClass", "Unexpected combined character in character class."),
-    Message::new("emojiModifier", "Unexpected modified Emoji in character class."),
-    Message::new("regionalIndicatorSymbol", "Unexpected national flag in character class."),
-    Message::new("zwj", "Unexpected joined character sequence in character class."),
+    &Message::new("surrogatePair", "Unexpected surrogate pair in character class."),
+    &Message::new("combiningClass", "Unexpected combined character in character class."),
+    &Message::new("emojiModifier", "Unexpected modified Emoji in character class."),
+    &Message::new("regionalIndicatorSymbol", "Unexpected national flag in character class."),
+    &Message::new("zwj", "Unexpected joined character sequence in character class."),
 ];
 const SURROGATE_PAIR_WITHOUT_U_FLAG: usize = 0;
 const SURROGATE_PAIR: usize = 1;
@@ -92,12 +92,12 @@ fn find_character_sequences<'r>(
     chars: &[Option<Character<'r>>],
     unfiltered_chars: &[Character<'r>],
     found: &mut Found<'r>,
-    is_oxlint: bool,
+    tool: Tool,
 ) {
     let at = |index: usize| chars.get(index).copied().flatten();
-    let is_combining_character: fn(u32) -> bool = match is_oxlint {
-        true => is_combining_character_for_oxlint,
-        false => is_combining_character,
+    let is_combining_character: fn(u32) -> bool = match tool {
+        Tool::Oxlint => is_combining_character_for_oxlint,
+        Tool::Eslint => is_combining_character,
     };
     let mut zwj_sequence: Option<Match<'r>> = None;
     for index in 1..chars.len() {
@@ -136,7 +136,7 @@ fn find_character_sequences<'r>(
         {
             zwj_sequence = Some(match zwj_sequence {
                 // oxlint reports each joiner with the characters before and after it.
-                Some((first, last)) if last == previous && !is_oxlint => (first, next),
+                Some((first, last)) if last == previous && tool == Tool::Eslint => (first, next),
                 Some(finished) => {
                     found[ZWJ].push(finished);
                     (previous, next)
@@ -268,13 +268,14 @@ impl NoMisleadingCharacterClass {
         let is_flagged = |char: &Character<'r>| !(self.allow_escape && node.is_acceptable_escape_sequence(*char));
         let chars: SmallVec<[Option<Character<'r>>; 8]> =
             unfiltered_chars.iter().map(|char| is_flagged(char).then_some(*char)).collect();
-        find_character_sequences(&chars, unfiltered_chars, found, node.node.file().language().is_oxlint);
+        find_character_sequences(&chars, unfiltered_chars, found, node.node.file().language().tool());
     }
 
     /// `unicode_fixer` adds the `u` flag.
     fn verify<'a>(
         &self,
         node: Expr<'a>,
+        call: Option<Expr<'a>>,
         pattern: &[u8],
         flags: &[u8],
         unicode_fixer: impl Fn(Fixer<'a>) -> Option<Fix>,
@@ -320,13 +321,20 @@ impl NoMisleadingCharacterClass {
             let report = cx
                 .report(span, message)
                 .shorter_first()
-                .hint("What looks like one character is several, and the class matches each of them alone.");
+                .hint("This is several code points, and the class matches each one separately.");
             if kind == SURROGATE_PAIR_WITHOUT_U_FLAG {
                 report.suggest(SUGGEST_UNICODE_FLAG, &unicode_fixer);
             }
         };
         let (text, whole) = (cx.text(), node.node.span());
         for (kind, matches) in found.iter().enumerate() {
+            // ESLint 8 reports the literal or the call, once for each kind.
+            if cx.language().eslint_major < 9 {
+                if !matches.is_empty() {
+                    report(kind, call.unwrap_or(node.node).span());
+                }
+                continue;
+            }
             if node.literal.is_none() {
                 if !matches.is_empty() {
                     report(kind, whole);
@@ -392,7 +400,7 @@ impl Rule for NoMisleadingCharacterClass {
                     checked_pattern_nodes.insert(pattern_node);
                     Cow::Borrowed(literal.pattern())
                 }
-                _ if file.language().is_oxlint && !oxlint_can_read(pattern_node) => continue,
+                _ if file.language().is_oxlint() && !oxlint_can_read(pattern_node) => continue,
                 _ => match get_static_value(pattern_node, scope) {
                     None | Some(StaticValue::Regex { .. }) => continue,
                     Some(value) => match value.to_js_string() {
@@ -404,7 +412,7 @@ impl Rule for NoMisleadingCharacterClass {
             let flags = match flags_node {
                 None => Cow::Borrowed(&b""[..]),
                 // oxlint treats flags it can't read as absent, except for a template with substitutions.
-                Some(flags_node) if file.language().is_oxlint && !oxlint_can_read(flags_node) => {
+                Some(flags_node) if file.language().is_oxlint() && !oxlint_can_read(flags_node) => {
                     match (flags_node.skip_type_wrappers().kind(), pattern_node.kind()) {
                         (ExprKind::Template(_), _) => continue,
                         (_, ExprKind::Regex(literal)) => Cow::Borrowed(literal.flags()),
@@ -435,11 +443,11 @@ impl Rule for NoMisleadingCharacterClass {
                     .then(|| fixer.insert_before(Span::empty(flags_node.span().end - 1), "u"))
             };
             // oxlint finds the characters in the source text under an `as`.
-            let source_node = match file.language().is_oxlint {
-                true => pattern_node.skip_type_wrappers(),
-                false => pattern_node,
+            let source_node = match file.language().tool() {
+                Tool::Oxlint => pattern_node.skip_type_wrappers(),
+                Tool::Eslint => pattern_node,
             };
-            self.verify(source_node, &pattern, &flags, unicode_fixer, cx);
+            self.verify(source_node, Some(ref_node), &pattern, &flags, unicode_fixer, cx);
         }
 
         for e in std::mem::take(&mut cx.state) {
@@ -450,7 +458,7 @@ impl Rule for NoMisleadingCharacterClass {
                 let unicode_fixer = |fixer: Fixer<'a>| {
                     (*is_valid.get_or_init(|| is_valid_with_u(literal.pattern()))).then(|| fixer.insert_after(e, "u"))
                 };
-                self.verify(e, literal.pattern(), literal.flags(), unicode_fixer, cx);
+                self.verify(e, None, literal.pattern(), literal.flags(), unicode_fixer, cx);
             }
         }
     }

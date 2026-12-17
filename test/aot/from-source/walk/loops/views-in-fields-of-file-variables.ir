@@ -1,0 +1,8 @@
+# f1 = sum
+# -- source: main.ts
+# var holder: any = JSON.parse("{\"n\":3}"); holder.t = new Int32Array([1, 2, 3, 4]);
+# function sum(n: any): number { let s = 0; for (let i = 0, end = n | 0; i < end; i++) s = (s + holder.t[i & 3]) | 0; return s; }
+# print(sum(JSON.parse("6")));
+# -- end of source
+# RUN(ANSWERS): run-in-shell mechanisms=all
+# ANSWERS: 13

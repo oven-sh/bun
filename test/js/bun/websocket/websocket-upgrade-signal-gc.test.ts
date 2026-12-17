@@ -17,8 +17,8 @@ test("request.signal from WebSocket upgrade catch-all is collectable after the r
     using server = Bun.serve({
       port: 0,
       fetch(req, server) {
-        // Access req.signal to materialize the JSAbortSignal wrapper, and add an
-        // abort listener so isReachableFromOpaqueRoots checks hasPendingActivity().
+        // Access req.signal to materialize the wrapper, and add an abort listener
+        // so that the pending request keeps it alive.
         req.signal.addEventListener("abort", () => {});
         registry.register(req.signal, undefined);
         // Do NOT upgrade — return a plain response so the request finalizes

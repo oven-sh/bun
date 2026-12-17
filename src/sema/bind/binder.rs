@@ -1,14 +1,37 @@
 use super::*;
 use crate::atom::known;
 use crate::util::number_repeated;
+use bun_sort::SortByNumber;
+
+mod runtime_hooks;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelKind {
+    /// `FlowFlagsBranchLabel`
+    Branch,
+    /// `FlowFlagsLoopLabel`
+    Loop,
+}
+
+/// A link of an optional chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainLink {
+    Continue,
+    /// `?.` (`IsOptionalChainRoot`)
+    Start,
+}
 
 /// A label while the file is being bound.
 struct Label {
     /// Its antecedents.
     edges: smallvec::SmallVec<[FlowId; 4]>,
+    /// No antecedent has a higher id.
+    highest_edge: FlowId,
+    /// How many of `edges`, from the first on, are in `Binder::edges_of_long_labels`.
+    indexed_edges: u32,
     /// Its flow node, created once something follows it.
     node: FlowId,
-    is_loop: bool,
+    kind: LabelKind,
 }
 
 /// A scope's names, or a symbol's exports or members, while the file is being bound. Most tables
@@ -17,10 +40,75 @@ struct Label {
 struct Table {
     few: SmallVec<[(Atom, SymbolId); Table::FEW]>,
     /// Replaces `few` once there are more than `Table::FEW` names.
-    many: Option<Names>,
+    many: Option<Box<Names>>,
 }
 
-type Names = FxHashMap<Atom, SymbolId>;
+#[derive(Default)]
+struct Names {
+    entries: Vec<(Atom, SymbolId)>,
+    slots: Vec<u32>,
+}
+
+impl Names {
+    const FEWEST_SLOTS: usize = 32;
+    const NO_ENTRY: u32 = u32::MAX;
+
+    #[inline]
+    fn first_slot(&self, name: Atom) -> usize {
+        let hash = u64::from(name.0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        hash as usize & self.slots.len().wrapping_sub(1)
+    }
+
+    #[inline]
+    fn get(&self, name: Atom) -> Option<&SymbolId> {
+        let mut at = self.first_slot(name);
+        loop {
+            let entry = self.entries.get(*self.slots.get(at)? as usize)?;
+            if entry.0 == name {
+                return Some(&entry.1);
+            }
+            at = (at + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    fn insert(&mut self, name: Atom, symbol: SymbolId) -> Option<SymbolId> {
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mut at = self.first_slot(name);
+        loop {
+            let Some(entry) = self.entries.get_mut(self.slots[at] as usize) else {
+                self.slots[at] = self.entries.len() as u32;
+                self.entries.push((name, symbol));
+                return None;
+            };
+            if entry.0 == name {
+                return Some(std::mem::replace(&mut entry.1, symbol));
+            }
+            at = (at + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let slot_count = (self.slots.len() * 2).max(Names::FEWEST_SLOTS);
+        self.slots.clear();
+        self.slots.resize(slot_count, Names::NO_ENTRY);
+        for index in 0..self.entries.len() {
+            let mut at = self.first_slot(self.entries[index].0);
+            while self.slots[at] != Names::NO_ENTRY {
+                at = (at + 1) & (slot_count - 1);
+            }
+            self.slots[at] = index as u32;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.slots.clear();
+    }
+}
 
 impl Table {
     const FEW: usize = 8;
@@ -29,7 +117,7 @@ impl Table {
     fn get(&self, name: Atom) -> Option<&SymbolId> {
         match &self.many {
             None => (self.few.iter().find(|entry| entry.0 == name)).map(|entry| &entry.1),
-            Some(many) => many.get(&name),
+            Some(many) => many.get(name),
         }
     }
 
@@ -51,11 +139,23 @@ impl Table {
             self.few.push((name, symbol));
             return None;
         }
-        let mut many = spare.pop().unwrap_or_default();
-        many.extend(self.few.drain(..));
+        cold_path();
+        let mut many = Box::new(spare.pop().unwrap_or_default());
+        for entry in self.few.drain(..) {
+            many.insert(entry.0, entry.1);
+        }
         many.insert(name, symbol);
         self.many = Some(many);
         None
+    }
+
+    #[inline]
+    fn insert_absent(&mut self, name: Atom, symbol: SymbolId, spare: &mut Vec<Names>) {
+        if self.many.is_none() && self.few.len() < Table::FEW {
+            self.few.push((name, symbol));
+        } else {
+            self.insert(name, symbol, spare);
+        }
     }
 
     fn extend(
@@ -70,13 +170,20 @@ impl Table {
 
     #[inline]
     fn len(&self) -> usize {
-        self.many.as_ref().map_or(self.few.len(), |many| many.len())
+        self.entries().len()
     }
 
-    /// In no particular order.
+    #[inline]
+    fn entries(&self) -> &[(Atom, SymbolId)] {
+        match &self.many {
+            None => &self.few,
+            Some(many) => &many.entries,
+        }
+    }
+
+    /// In insertion order. A name that gets another symbol keeps its place.
     fn iter(&self) -> impl Iterator<Item = (&Atom, &SymbolId)> {
-        let few = self.few.iter().map(|entry| (&entry.0, &entry.1));
-        few.chain(self.many.iter().flat_map(|many| many.iter()))
+        self.entries().iter().map(|entry| (&entry.0, &entry.1))
     }
 }
 
@@ -112,6 +219,7 @@ pub(super) struct Buffers {
     containing_classes: Vec<ClassId>,
     returns: Vec<u32>,
     yields: Vec<u32>,
+    label_edges: Vec<Label>,
 }
 
 thread_local! {
@@ -131,17 +239,50 @@ pub(super) fn replace_buffers(buffers: Option<Box<Buffers>>) -> Option<Box<Buffe
     BUFFERS.replace(buffers)
 }
 
-/// Returns `list` filled with `len` copies of `value`.
-fn filled<T: Clone>(mut list: Vec<T>, len: usize, value: T) -> Vec<T> {
+#[inline]
+fn fill<T: Clone + Send>(list: &mut Vec<T>, len: usize, value: T) {
     list.clear();
-    list.resize(len, value);
-    list
+    if len != 0 {
+        make_room(list, len, len);
+        list.resize(len, value);
+    }
+}
+
+/// For an empty list, which is about to get `likely` items and hardly more than `most`.
+fn make_room<T: Send>(list: &mut Vec<T>, likely: usize, most: usize) {
+    debug_assert!(list.is_empty());
+    if list.capacity() < most {
+        // To grow it would copy the whole block, which makes all of it resident.
+        *list = Vec::new();
+        list.reserve(most);
+        crate::util::prefault(&mut list.spare_capacity_mut()[..likely]);
+    }
+}
+
+fn has_decorated_statements(f: &File) -> bool {
+    f.modifiers_of_stmts.iter().any(|of| {
+        let mut modifiers = f.modifier_list(of.1).iter();
+        modifiers.any(|modifier| matches!(modifier.kind, ModifierKind::Decorator(_)))
+    })
+}
+
+fn has_repeated_name(names: &[Atom]) -> bool {
+    for (index, name) in names.iter().enumerate() {
+        for earlier in &names[..index] {
+            if earlier == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) struct Binder<'f, 's> {
     f: &'f File<'s>,
     options: BindOptions,
     atoms: &'f dyn crate::atom::Intern,
+    /// `bind_below_defines`
+    names_in_place: &'f [PathInPlace<'f>],
     b: BoundBuilder,
     tables: Vec<Table>,
     /// For `Table::insert`.
@@ -167,6 +308,11 @@ pub(super) struct Binder<'f, 's> {
     is_unchecked: bool,
     /// Until the file is finished, `start` of a label's flow node identifies its entry here.
     label_edges: Vec<Label>,
+    /// An index in `label_edges` and an antecedent of that label. See `Label::indexed_edges`.
+    edges_of_long_labels: crate::util::FxHashSet<(usize, FlowId)>,
+    private_names_of_classes: crate::util::FxHashSet<(ClassId, Atom)>,
+    /// The symbol in `ambient_modules` for a container and a name.
+    ambient_modules_by_name: FxHashMap<(ScopeId, Atom), SymbolId>,
     /// `FlowFlagsReferenced`, one bit per flow node.
     referenced: Vec<u64>,
     /// The start flow node for functions without a body, where no outer narrowing applies.
@@ -202,6 +348,7 @@ pub(super) struct Binder<'f, 's> {
     containing_classes: Vec<ClassId>,
     /// The node being bound is in a decorator of the last of `containing_classes` itself.
     is_in_class_decorator: bool,
+    runtime_hooks: runtime_hooks::State,
     returns: Vec<u32>,
     yields: Vec<u32>,
     /// `seenThisKeyword`
@@ -215,6 +362,10 @@ pub(super) struct Binder<'f, 's> {
     by_alias: bool,
     /// Type literal nesting depth of the type being bound.
     type_literal_depth: u32,
+    /// Same for conditional types.
+    conditional_type_depth: u32,
+    /// The nodes being bound are in the type arguments of an import type.
+    is_in_import_type_arguments: bool,
     /// The function whose parameters are being visited, with no node in between that
     /// `requiresScopeChangeWorker` doesn't descend into.
     scope_change_of: FnId,
@@ -225,6 +376,10 @@ pub(super) struct Binder<'f, 's> {
     instance_states: Vec<InstanceState>,
     /// See `Binder::answer_along_chain`.
     chain_answers: std::cell::RefCell<Vec<u8>>,
+    has_chain_answers: std::cell::Cell<bool>,
+    has_decorated_statements: bool,
+    /// For `Bound::has_signature_that_names_a_local`. `resolve` sets it.
+    has_signature_that_names_a_local: std::cell::Cell<bool>,
     stack_check: bun_core::StackCheck,
 }
 
@@ -248,92 +403,35 @@ struct InstanceStates {
     ran_out_of_stack: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
+}
+
 impl<'f, 's> Binder<'f, 's> {
     pub(super) fn run(
         f: &'f File<'s>,
         options: BindOptions,
         atoms: &'f dyn crate::atom::Intern,
     ) -> BoundBuilder {
-        Self::run_in(f, options, atoms, &mut Buffers::default())
+        Self::run_in(f, options, &[], atoms, &mut Buffers::default())
     }
 
     pub(super) fn run_in(
         f: &'f File<'s>,
         options: BindOptions,
+        names_in_place: &'f [PathInPlace<'f>],
         atoms: &'f dyn crate::atom::Intern,
         buffers: &mut Buffers,
     ) -> BoundBuilder {
         buffers.b.clear();
-        let old = std::mem::take(&mut buffers.b);
-        let mut b = BoundBuilder {
-            expr_kinds: filled(old.expr_kinds, 0, NOT_REACHED),
-            expr_symbol: filled(old.expr_symbol, f.exprs.len(), SymbolId::NONE),
-            expr_parent: filled(old.expr_parent, f.exprs.len(), PackedParent::default()),
-            expr_flow: filled(old.expr_flow, f.exprs.len(), UNREACHABLE),
-            stmt_parent: filled(old.stmt_parent, f.stmts.len(), PackedParent::default()),
-            stmt_scope: filled(old.stmt_scope, f.stmts.len(), ScopeId::NONE),
-            stmt_flow: filled(old.stmt_flow, f.stmts.len(), UNREACHABLE),
-            case_fallthrough: filled(old.case_fallthrough, f.cases.len(), FlowId::NONE),
-            type_scope: filled(old.type_scope, f.types.len(), ScopeId::NONE),
-            type_by_alias: filled(old.type_by_alias, f.types.len(), false),
-            pat_parent: filled(old.pat_parent, f.pats.len(), PatParent::None),
-            pat_symbol: filled(old.pat_symbol, f.pats.len(), SymbolId::NONE),
-            prop_owner: filled(old.prop_owner, f.props.len(), ExprId::NONE),
-            member_owner: filled(old.member_owner, f.members.len(), MemberOwner::None),
-            member_symbol: filled(old.member_symbol, f.members.len(), SymbolId::NONE),
-            member_scope: filled(old.member_scope, f.members.len(), ScopeId::NONE),
-            param_fn: filled(old.param_fn, f.params.len(), FnId::NONE),
-            type_param_symbol: filled(old.type_param_symbol, f.type_params.len(), SymbolId::NONE),
-            type_param_scope: filled(old.type_param_scope, f.type_params.len(), ScopeId::NONE),
-            fns: filled(old.fns, f.fns.len(), parents::NO_FUNCTION),
-            requires_scope_change: filled(old.requires_scope_change, f.fns.len(), false),
-            fn_symbol: filled(old.fn_symbol, f.fns.len(), SymbolId::NONE),
-            class_symbol: filled(old.class_symbol, f.classes.len(), SymbolId::NONE),
-            class_owner: filled(
-                old.class_owner,
-                f.classes.len(),
-                ClassOwner::Stmt(StmtId::NONE),
-            ),
-            class_scope: filled(old.class_scope, f.classes.len(), ScopeId::NONE),
-            interface_symbol: filled(old.interface_symbol, f.interfaces.len(), SymbolId::NONE),
-            interface_scope: filled(old.interface_scope, f.interfaces.len(), ScopeId::NONE),
-            interface_contains_this: filled(old.interface_contains_this, f.interfaces.len(), false),
-            enum_scope: filled(old.enum_scope, f.enums.len(), ScopeId::NONE),
-            module_scope: filled(old.module_scope, f.modules.len(), ScopeId::NONE),
-            alias_symbol: filled(old.alias_symbol, f.aliases.len(), SymbolId::NONE),
-            alias_scope: filled(old.alias_scope, f.aliases.len(), ScopeId::NONE),
-            enum_symbol: filled(old.enum_symbol, f.enums.len(), SymbolId::NONE),
-            enum_member_symbol: filled(
-                old.enum_member_symbol,
-                f.enum_members.len(),
-                SymbolId::NONE,
-            ),
-            enum_member_owner: filled(old.enum_member_owner, f.enum_members.len(), EnumId::NONE),
-            module_symbol: filled(old.module_symbol, f.modules.len(), SymbolId::NONE),
-            module_instance_state: filled(
-                old.module_instance_state,
-                f.modules.len(),
-                ModuleInstanceState::NonInstantiated,
-            ),
-            var_stmt: filled(old.var_stmt, f.var_decls.len(), StmtId::NONE),
-            case_stmt: filled(old.case_stmt, f.cases.len(), StmtId::NONE),
-            import_scope: filled(old.import_scope, f.imports.len(), ScopeId::NONE),
-            import_equals_scope: filled(
-                old.import_equals_scope,
-                f.import_equals.len(),
-                ScopeId::NONE,
-            ),
-            export_scope: filled(old.export_scope, f.exports.len(), ScopeId::NONE),
-            // The rest are empty and keep their capacity.
-            ..old
-        };
-        b.flow.push(Flow::Unreachable);
-
         let mut this = Self {
             f,
             options,
             atoms,
-            b,
+            names_in_place,
+            b: std::mem::take(&mut buffers.b),
             tables: std::mem::take(&mut buffers.tables),
             spare_names: std::mem::take(&mut buffers.spare_names),
             scope: ScopeId::NONE,
@@ -344,7 +442,10 @@ impl<'f, 's> Binder<'f, 's> {
             flow: UNREACHABLE,
             is_reached: false,
             is_unchecked: false,
-            label_edges: Vec::new(),
+            label_edges: std::mem::take(&mut buffers.label_edges),
+            edges_of_long_labels: Default::default(),
+            private_names_of_classes: Default::default(),
+            ambient_modules_by_name: Default::default(),
             referenced: Vec::new(),
 
             start_of_signatures: FlowId::NONE,
@@ -365,6 +466,7 @@ impl<'f, 's> Binder<'f, 's> {
             this_property: PropId::NONE,
             containing_classes: std::mem::take(&mut buffers.containing_classes),
             is_in_class_decorator: false,
+            runtime_hooks: Default::default(),
             returns: std::mem::take(&mut buffers.returns),
             yields: std::mem::take(&mut buffers.yields),
             seen_this: false,
@@ -372,15 +474,90 @@ impl<'f, 's> Binder<'f, 's> {
             flow_after_name: FlowId::NONE,
             by_alias: false,
             type_literal_depth: 0,
+            conditional_type_depth: 0,
+            is_in_import_type_arguments: false,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
             chain_answers: Default::default(),
+            has_chain_answers: Default::default(),
+            has_decorated_statements: has_decorated_statements(f),
+            has_signature_that_names_a_local: Default::default(),
             // Same limit as the parser. The checker walks whatever gets bound, and its time can be
             // quadratic or cubic in the depth.
             stack_check: bun_core::StackCheck::init()
                 .with_at_most(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize),
         };
+        let b = &mut this.b;
+        fill(&mut b.expr_symbol, f.exprs.len(), SymbolId::NONE);
+        fill(&mut b.expr_parent, f.exprs.len(), PackedParent::default());
+        fill(&mut b.expr_flow, f.exprs.len(), UNREACHABLE);
+        fill(&mut b.context_sensitive, f.exprs.len().div_ceil(64), 0);
+        fill(&mut b.stmt_parent, f.stmts.len(), PackedParent::default());
+        fill(&mut b.stmt_scope, f.stmts.len(), ScopeId::NONE);
+        fill(&mut b.stmt_flow, f.stmts.len(), UNREACHABLE);
+        fill(&mut b.case_fallthrough, f.cases.len(), FlowId::NONE);
+        fill(&mut b.type_scope, f.types.len(), ScopeId::NONE);
+        fill(&mut b.type_by_alias, f.types.len(), false);
+        fill(&mut b.pat_parent, f.pats.len(), PatParent::None);
+        fill(&mut b.pat_symbol, f.pats.len(), SymbolId::NONE);
+        fill(&mut b.prop_owner, f.props.len(), ExprId::NONE);
+        fill(&mut b.member_owner, f.members.len(), MemberOwner::None);
+        fill(&mut b.member_symbol, f.members.len(), SymbolId::NONE);
+        fill(&mut b.member_scope, f.members.len(), ScopeId::NONE);
+        fill(&mut b.param_fn, f.params.len(), FnId::NONE);
+        fill(
+            &mut b.type_param_symbol,
+            f.type_params.len(),
+            SymbolId::NONE,
+        );
+        fill(&mut b.type_param_scope, f.type_params.len(), ScopeId::NONE);
+        fill(&mut b.fns, f.fns.len(), parents::NO_FUNCTION);
+        fill(&mut b.requires_scope_change, f.fns.len(), false);
+        fill(&mut b.fn_symbol, f.fns.len(), SymbolId::NONE);
+        fill(&mut b.class_symbol, f.classes.len(), SymbolId::NONE);
+        fill(
+            &mut b.class_owner,
+            f.classes.len(),
+            ClassOwner::Stmt(StmtId::NONE),
+        );
+        fill(&mut b.class_scope, f.classes.len(), ScopeId::NONE);
+        fill(&mut b.interface_symbol, f.interfaces.len(), SymbolId::NONE);
+        fill(&mut b.interface_scope, f.interfaces.len(), ScopeId::NONE);
+        fill(&mut b.interface_contains_this, f.interfaces.len(), false);
+        fill(&mut b.enum_scope, f.enums.len(), ScopeId::NONE);
+        fill(&mut b.module_scope, f.modules.len(), ScopeId::NONE);
+        fill(&mut b.alias_symbol, f.aliases.len(), SymbolId::NONE);
+        fill(&mut b.alias_scope, f.aliases.len(), ScopeId::NONE);
+        fill(&mut b.enum_symbol, f.enums.len(), SymbolId::NONE);
+        fill(
+            &mut b.enum_member_symbol,
+            f.enum_members.len(),
+            SymbolId::NONE,
+        );
+        fill(&mut b.enum_member_owner, f.enum_members.len(), EnumId::NONE);
+        fill(&mut b.module_symbol, f.modules.len(), SymbolId::NONE);
+        fill(
+            &mut b.module_instance_state,
+            f.modules.len(),
+            ModuleInstanceState::NonInstantiated,
+        );
+        fill(&mut b.var_stmt, f.var_decls.len(), StmtId::NONE);
+        fill(&mut b.case_stmt, f.cases.len(), StmtId::NONE);
+        fill(&mut b.import_scope, f.imports.len(), ScopeId::NONE);
+        fill(
+            &mut b.import_equals_scope,
+            f.import_equals.len(),
+            ScopeId::NONE,
+        );
+        fill(&mut b.export_scope, f.exports.len(), ScopeId::NONE);
+        let named = f.members.len() + f.pats.len() + f.type_params.len() + f.enum_members.len();
+        let more = f.fns.len() + f.stmts.len() + f.props.len();
+        make_room(&mut b.symbols, named, named + more);
+        make_room(&mut b.scopes, f.fns.len(), more);
+        make_room(&mut this.tables, f.fns.len(), more);
+        // The rest are empty and keep their capacity.
+        b.flow.push(Flow::Unreachable);
         this.file();
         if this.b.ran_out_of_stack {
             return BoundBuilder {
@@ -389,9 +566,11 @@ impl<'f, 's> Binder<'f, 's> {
             };
         }
         this.finish();
-        for mut names in this.tables.iter_mut().filter_map(|table| table.many.take()) {
-            names.clear();
-            this.spare_names.push(names);
+        for table in &mut this.tables {
+            if let Some(mut names) = table.many.take() {
+                names.clear();
+                this.spare_names.push(*names);
+            }
         }
         this.tables.clear();
         this.statement_lists.clear();
@@ -401,6 +580,7 @@ impl<'f, 's> Binder<'f, 's> {
         this.containing_classes.clear();
         this.returns.clear();
         this.yields.clear();
+        this.label_edges.clear();
         buffers.tables = this.tables;
         buffers.spare_names = this.spare_names;
         buffers.statement_lists = this.statement_lists;
@@ -410,6 +590,7 @@ impl<'f, 's> Binder<'f, 's> {
         buffers.containing_classes = this.containing_classes;
         buffers.returns = this.returns;
         buffers.yields = this.yields;
+        buffers.label_edges = this.label_edges;
         this.b
     }
 
@@ -417,9 +598,12 @@ impl<'f, 's> Binder<'f, 's> {
     /// binder passes through `stmt`, `pat`, `ty` or `expr`.
     #[inline]
     fn is_out_of_stack(&mut self) -> bool {
-        let is_out_of_stack = !self.stack_check.is_safe_to_recurse();
-        self.b.ran_out_of_stack |= is_out_of_stack;
-        is_out_of_stack
+        if self.stack_check.is_safe_to_recurse() {
+            return false;
+        }
+        cold_path();
+        self.b.ran_out_of_stack = true;
+        true
     }
 
     // ───────────────────────────── symbols and scopes ─────────────────────────────
@@ -463,10 +647,15 @@ impl<'f, 's> Binder<'f, 's> {
     /// `addDeclarationToSymbol`
     fn add_declaration_to_symbol(&mut self, symbol: SymbolId, decl: Decl, includes: SymFlags) {
         let b = &mut self.b;
-        b.symbols[symbol.idx()].flags |= includes;
-        b.symbols[symbol.idx()].decls.push(decl);
+        let there = &mut b.symbols[symbol.idx()];
+        there.flags |= includes;
+        if matches!(there.decls, GrowingDecls::None) {
+            there.decls = GrowingDecls::One(decl);
+        } else {
+            there.decls.push(decl);
+        }
         if includes.intersects(SymFlags::VALUE) {
-            Self::set_value_declaration(&mut b.symbols[symbol.idx()]);
+            Self::set_value_declaration(there);
         }
         match decl {
             Decl::Var(it) | Decl::Param(it) | Decl::Require(it) => b.pat_symbol[it.idx()] = symbol,
@@ -492,8 +681,9 @@ impl<'f, 's> Binder<'f, 's> {
     /// `SetValueDeclaration(symbol, node)` for the declaration that was just added.
     fn set_value_declaration(symbol: &mut GrowingSymbol) {
         let last = symbol.decls.len() - 1;
+        let node = symbol.decls[last];
         let value_declaration = symbol.decls.get(symbol.value_declaration as usize);
-        if replaces_value_declaration(value_declaration.copied(), symbol.decls[last]) {
+        if value_declaration.is_none_or(|&it| replaces_value_declaration(Some(it), node)) {
             symbol.value_declaration = last as u32;
         }
     }
@@ -573,7 +763,7 @@ impl<'f, 's> Binder<'f, 's> {
             // `GetElementOrPropertyAccessName`
             Decl::ExportsProperty(e) | Decl::Expando(e) | Decl::ThisProperty(e) => {
                 return match (f[e].kind, define_property_call(f, e)) {
-                    (ExprKind::Assign { target, .. }, _) => match f[target].kind {
+                    (ExprKind::Assign { target, .. }, _) => match f.checked_kind(target) {
                         ExprKind::Dot { name, .. } => name,
                         ExprKind::Index { index, .. } => self.literal_name(index),
                         _ => Atom::NONE,
@@ -617,7 +807,10 @@ impl<'f, 's> Binder<'f, 's> {
         let f = self.f;
         let is_private = match decl {
             Decl::Member(it) => matches!(f[it].key, PropKey::Private(_)),
-            Decl::EnumMember(it) => is_private_name_at(f, f[it].pos),
+            Decl::EnumMember(it) => {
+                cold_path();
+                is_private_name_at(f, f[it].pos)
+            }
             _ => false,
         };
         if is_private {
@@ -698,6 +891,11 @@ impl<'f, 's> Binder<'f, 's> {
             known::computed
         } else if parent.is_some() && self.b.modifier_flags(self.f, decl).contains(Flags::DEFAULT) {
             known::default
+        } else if let Decl::Var(it) | Decl::Param(it) | Decl::Require(it) = decl
+            && let PatKind::Ident(name) = self.f[it].kind
+            && name.is_some()
+        {
+            name
         } else {
             self.note_class_of_private_name(decl);
             self.get_declaration_name(decl)
@@ -711,9 +909,10 @@ impl<'f, 's> Binder<'f, 's> {
             None => {
                 let symbol = self.new_symbol(SymFlags::empty(), name);
                 if !is_in_no_table {
-                    self.tables[table.idx()].insert(name, symbol, &mut self.spare_names);
+                    self.tables[table.idx()].insert_absent(name, symbol, &mut self.spare_names);
                 }
                 if is_replaceable_by_method {
+                    cold_path();
                     self.b.symbols[symbol.idx()].flags |= replaceable;
                 }
                 symbol
@@ -749,12 +948,14 @@ impl<'f, 's> Binder<'f, 's> {
             }
         };
         if is_computed_name == IsComputedName::Yes {
+            cold_path();
             self.b.computed_symbols.push((table, symbol));
         }
         self.add_declaration_to_symbol(symbol, decl, includes);
         let there = &mut self.b.symbols[symbol.idx()];
         // A symbol with any declaration other than `export { a as b }` is in scope.
         if existing == Some(symbol) {
+            cold_path();
             there.flags.remove(SymFlags::EXPORT_ONLY);
         }
         if there.parent.is_none() {
@@ -886,9 +1087,10 @@ impl<'f, 's> Binder<'f, 's> {
         includes: SymFlags,
         excludes: SymFlags,
     ) -> SymbolId {
-        let s = &self.b.scopes[self.scope.idx()];
+        let scope = self.declaration_scope();
+        let s = &self.b.scopes[scope.idx()];
         if s.symbol.is_some() && matches!(s.kind, ScopeKind::File | ScopeKind::Module(_)) {
-            return self.declare_module_member(self.scope, decl, includes, excludes);
+            return self.declare_module_member(scope, decl, includes, excludes);
         }
         let locals = s.locals;
         self.declare_symbol(locals, SymbolId::NONE, decl, includes, excludes)
@@ -906,9 +1108,12 @@ impl<'f, 's> Binder<'f, 's> {
         let s = &self.b.scopes[scope.idx()];
         match s.kind {
             ScopeKind::Module(m)
-                if !self.f.has_module_syntax
+                if !self.f.is_module_for(self.f[m].name)
                     && !matches!(self.f[m].name, ModuleName::Ident(_))
-                    && matches!(self.b.scopes[s.parent.idx()].kind, ScopeKind::File) =>
+                    && matches!(
+                        self.b.scopes[self.declaration_scope_at(s.parent).idx()].kind,
+                        ScopeKind::File
+                    ) =>
             {
                 Some(m)
             }
@@ -916,17 +1121,31 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// True if `m` is a `module "m" { }` or a `global { }` that is a statement of a script. The
+    /// body of a label or of an `if` isn't a statement of the file, though it has the file's scope.
+    fn is_ambient_module_of_script(&self, m: ModuleId) -> bool {
+        let name = self.f[m].name;
+        !matches!(name, ModuleName::Ident(_))
+            && !self.f.is_module_for(name)
+            && matches!(self.b.parent_of_stmt(self.f[m].stmt), Parent::File)
+    }
+
     /// `collectModuleReferences`: records the module specifier of an import or export statement if
-    /// it gets resolved. That's the case at the top level of the file and inside an ambient module
-    /// declared by a script. Module augmentations and namespaces aren't visited.
-    fn statement_specifier(&mut self, spec: Atom) {
-        if matches!(self.b.scopes[self.scope.idx()].kind, ScopeKind::File) {
-            self.specifier(spec);
-        } else if spec.is_some()
-            && let Some(m) = self.enclosing_ambient_module(self.scope)
-            && (self.f[m].flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration)
-        {
-            self.b.ambient_specifiers.push(spec);
+    /// it gets resolved. That's the case for a statement of the file itself and for a statement of
+    /// an ambient module that a script declares. `parent` is the parent of the statement. The body
+    /// of another statement, module augmentations and namespaces aren't visited.
+    fn statement_specifier(&mut self, spec: Atom, parent: Parent) {
+        match parent {
+            Parent::File => self.specifier(spec),
+            Parent::Module(m)
+                if spec.is_some()
+                    && self.is_ambient_module_of_script(m)
+                    && (self.f[m].flags.contains(Flags::AMBIENT)
+                        || self.f.kind == FileKind::Declaration) =>
+            {
+                self.b.ambient_specifiers.push(spec);
+            }
+            _ => {}
         }
     }
 
@@ -937,21 +1156,23 @@ impl<'f, 's> Binder<'f, 's> {
         FlowId(self.b.flow.len() as u32 - 1)
     }
 
-    fn new_label(&mut self, is_loop: bool) -> FlowId {
+    fn new_label(&mut self, kind: LabelKind) -> FlowId {
         self.label_edges.push(Label {
             edges: Default::default(),
+            highest_edge: FlowId(0),
+            indexed_edges: 0,
             node: FlowId::NONE,
-            is_loop,
+            kind,
         });
         FlowId(PENDING | (self.label_edges.len() as u32 - 1))
     }
 
     fn branch_label(&mut self) -> FlowId {
-        self.new_label(false)
+        self.new_label(LabelKind::Branch)
     }
 
     fn loop_label(&mut self) -> FlowId {
-        self.new_label(true)
+        self.new_label(LabelKind::Loop)
     }
 
     /// Index of `label` in `label_edges`.
@@ -964,10 +1185,9 @@ impl<'f, 's> Binder<'f, 's> {
         let at = self.edges_of(label);
         if self.label_edges[at].node.is_none() {
             let (start, len) = (at as u32, 0);
-            self.label_edges[at].node = self.new_flow(if self.label_edges[at].is_loop {
-                Flow::Loop { start, len }
-            } else {
-                Flow::Label { start, len }
+            self.label_edges[at].node = self.new_flow(match self.label_edges[at].kind {
+                LabelKind::Loop => Flow::Loop { start, len },
+                LabelKind::Branch => Flow::Label { start, len },
             });
         }
         self.label_edges[at].node
@@ -1012,18 +1232,38 @@ impl<'f, 's> Binder<'f, 's> {
             return;
         }
         let at = self.edges_of(label);
-        let edges = &mut self.label_edges[at].edges;
-        if !edges.contains(&from) {
+        let Label {
+            edges,
+            highest_edge,
+            indexed_edges,
+            ..
+        } = &mut self.label_edges[at];
+        // Most antecedents are newer than all the others. In `a && 1 && b && 2 && ..` every second one isn't.
+        const MAX_EDGES_SEARCHED: usize = 16;
+        let is_highest = from.0 > highest_edge.0;
+        let is_known = !is_highest
+            && if edges.len() <= MAX_EDGES_SEARCHED {
+                edges.contains(&from)
+            } else {
+                let known = &mut self.edges_of_long_labels;
+                known.extend(edges[*indexed_edges as usize..].iter().map(|&it| (at, it)));
+                *indexed_edges = edges.len() as u32;
+                known.contains(&(at, from))
+            };
+        if !is_known {
+            if is_highest {
+                *highest_edge = from;
+            }
             edges.push(from);
             self.set_flow_node_referenced(from);
         }
     }
 
     fn finish_label(&mut self, label: FlowId) -> FlowId {
-        let edges = &self.label_edges[self.edges_of(label)].edges;
-        match edges.len() {
-            0 => UNREACHABLE,
-            1 => edges[0],
+        let edges: &[FlowId] = &self.label_edges[self.edges_of(label)].edges;
+        match *edges {
+            [] => UNREACHABLE,
+            [only] => only,
             _ => self.node_of(label),
         }
     }
@@ -1031,6 +1271,8 @@ impl<'f, 's> Binder<'f, 's> {
     fn has_edges(&self, label: FlowId) -> bool {
         !self.label_edges[self.edges_of(label)].edges.is_empty()
     }
+
+    const LINKS_NOT_CACHED: usize = 32;
 
     /// Answers a yes/no question that `step` either answers for an expression or forwards to the
     /// next expression down a chain such as `a.b.c`. The binder asks at every link. To keep a chain
@@ -1041,6 +1283,8 @@ impl<'f, 's> Binder<'f, 's> {
     /// is yes".
     /// `is_lasting` is called after the walk and returns true if `step`'s answers can't change
     /// anymore.
+    #[cold]
+    #[inline(never)]
     fn answer_along_chain(
         &self,
         question: u8,
@@ -1064,8 +1308,9 @@ impl<'f, 's> Binder<'f, 's> {
             }
             links += 1;
         };
-        if links > 32 && is_lasting() {
+        if links > Self::LINKS_NOT_CACHED && is_lasting() {
             let entry = is_known | if answer { is_yes } else { 0 };
+            self.has_chain_answers.set(true);
             self.chain_answers
                 .borrow_mut()
                 .resize(self.f.exprs.len(), 0);
@@ -1082,12 +1327,33 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// `isNarrowableReference`
     fn is_narrowable_reference(&self, e: ExprId) -> bool {
+        if !self.has_chain_answers.get() {
+            let mut at = e;
+            for _ in 0..=Self::LINKS_NOT_CACHED {
+                match narrowable_reference_step(self.f, at) {
+                    Ok(answer) => return answer,
+                    Err(next) => at = next,
+                }
+            }
+        }
         let step = |binder: &Self, e| narrowable_reference_step(binder.f, e);
         self.answer_along_chain(0, e, step, || true)
     }
 
     /// `containsNarrowableReference`
     fn contains_narrowable_reference(&self, e: ExprId) -> bool {
+        if !self.has_chain_answers.get() {
+            let mut at = e;
+            for _ in 0..=Self::LINKS_NOT_CACHED {
+                if self.is_narrowable_reference(at) {
+                    return true;
+                }
+                match self.chain_of(at) {
+                    Some((inner, _)) => at = inner,
+                    None => return false,
+                }
+            }
+        }
         // `chain_of` looks at the parent of `x!`, which is only known after the binder has visited
         // it.
         let has_non_null = std::cell::Cell::new(false);
@@ -1124,7 +1390,7 @@ impl<'f, 's> Binder<'f, 's> {
         {
             e = left;
         }
-        match self.f[e].kind {
+        match self.f.checked_kind(e) {
             ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. } | ExprKind::Index { .. } => {
                 self.contains_narrowable_reference(e)
             }
@@ -1137,7 +1403,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     return true;
                 }
-                matches!(self.f[call.callee].kind, ExprKind::Dot { obj, .. } if self.contains_narrowable_reference(obj))
+                matches!(self.f.checked_kind(call.callee), ExprKind::Dot { obj, .. } if self.contains_narrowable_reference(obj))
             }
             ExprKind::NonNull(x) => self.is_narrowing_expression(x),
             ExprKind::Unary {
@@ -1197,7 +1463,21 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn flow_condition(&mut self, sense: bool, before: FlowId, expr: ExprId) -> FlowId {
+    fn flow_conditions(&mut self, expr: ExprId, on_true: FlowId, on_false: FlowId) {
+        let mut is_narrowing = None;
+        let t = self.flow_condition(true, self.flow, expr, &mut is_narrowing);
+        self.add_edge(on_true, t);
+        let f = self.flow_condition(false, self.flow, expr, &mut is_narrowing);
+        self.add_edge(on_false, f);
+    }
+
+    fn flow_condition(
+        &mut self,
+        sense: bool,
+        before: FlowId,
+        expr: ExprId,
+        is_narrowing: &mut Option<bool>,
+    ) -> FlowId {
         if before == UNREACHABLE {
             return before;
         }
@@ -1212,11 +1492,11 @@ impl<'f, 's> Binder<'f, 's> {
         ) && !is_parenthesized(self.f, expr)
             && !matches!(self.b.parent_of_expr(expr), Parent::Expr(p)
                 if matches!(self.f[p].kind, ExprKind::Binary { op: BinOp::Nullish, .. })
-                    || self.chain_of(p).is_some_and(|(inner, is_root)| is_root && inner == expr))
+                    || self.chain_of(p) == Some((expr, ChainLink::Start)))
         {
             return UNREACHABLE;
         }
-        if !self.is_narrowing_expression(expr) {
+        if !*is_narrowing.get_or_insert_with(|| self.is_narrowing_expression(expr)) {
             return before;
         }
         self.set_flow_node_referenced(before);
@@ -1290,10 +1570,7 @@ impl<'f, 's> Binder<'f, 's> {
         (self.true_target, self.false_target) = saved;
         // An optional chain handles its own conditions.
         if e.is_none() || !self.is_logical(e) && self.chain_of(e).is_none() {
-            let t = self.flow_condition(true, self.flow, e);
-            self.add_edge(on_true, t);
-            let f = self.flow_condition(false, self.flow, e);
-            self.add_edge(on_false, f);
+            self.flow_conditions(e, on_true, on_false);
         }
     }
 
@@ -1309,6 +1586,7 @@ impl<'f, 's> Binder<'f, 's> {
         let enters = is_bound && !is_parenthesized(self.f, e);
         match self.f[e].kind {
             ExprKind::Array(items) => {
+                self.b.assignment_patterns.push(e);
                 for item in self.f.ids(items) {
                     let target = match self.f[item].kind {
                         ExprKind::Spread(x) => x,
@@ -1319,6 +1597,7 @@ impl<'f, 's> Binder<'f, 's> {
                 return;
             }
             ExprKind::Object(props) => {
+                self.b.assignment_patterns.push(e);
                 for p in props.iter() {
                     let (kind, value) = (self.f[p].kind, self.f[p].value);
                     if value.is_none() {
@@ -1370,16 +1649,8 @@ impl<'f, 's> Binder<'f, 's> {
 
     fn file(&mut self) {
         // `setCommonJSModuleIndicator`: not in a file that imports or exports.
-        if self.f.is_js && (!self.f.has_module_syntax || self.f.is_forced_module) {
-            self.b.commonjs_indicator = (0..self.f.exprs.len() as u32).map(ExprId).find(|&e| {
-                require_argument(self.f, e).is_some()
-                    || matches!(
-                        assignment_declaration_kind(self.f, e),
-                        JsDeclarationKind::ModuleExports
-                            | JsDeclarationKind::ExportsProperty(_)
-                            | JsDeclarationKind::ObjectDefinePropertyExports
-                    )
-            });
+        if self.f.is_js() && (!self.f.has_module_syntax || self.f.is_forced_module) {
+            self.b.commonjs_indicator = find_commonjs_indicator(self.f);
         }
         let is_module = self.f.has_module_syntax || self.b.commonjs_indicator.is_some();
         // `bindSourceFileAsExternalModule`
@@ -1401,7 +1672,7 @@ impl<'f, 's> Binder<'f, 's> {
         self.stmts(self.f.body, Parent::File);
         // `bindContainer`: the aliases that JSDoc tags declare at the top level of the file are
         // declared after all its statements are bound.
-        if self.f.is_js {
+        if self.f.is_js() {
             for s in self.f.ids(self.f.body) {
                 if let StmtKind::TypeAlias(alias) = self.f[s].kind
                     && self.f[alias].flags.contains(Flags::REPARSED)
@@ -1553,7 +1824,7 @@ impl<'f, 's> Binder<'f, 's> {
             if is_parenthesized(self.f, e) {
                 return None;
             }
-            let (obj, name) = match self.f[e].kind {
+            let (obj, name) = match self.f.checked_kind(e) {
                 ExprKind::Ident(name) => break self.lookup_name(name, scope)?,
                 ExprKind::Dot { obj, name, .. }
                     if !is_private_name_at(self.f, self.f.name_pos(e)) =>
@@ -1561,7 +1832,7 @@ impl<'f, 's> Binder<'f, 's> {
                     (obj, name)
                 }
                 ExprKind::Index { obj, index, .. }
-                    if self.f.is_js && is_string_or_numeric_literal_like(self.f, index) =>
+                    if self.f.is_js() && is_string_or_numeric_literal_like(self.f, index) =>
                 {
                     (obj, self.literal_name(index))
                 }
@@ -1587,7 +1858,7 @@ impl<'f, 's> Binder<'f, 's> {
             // `IsFunctionDeclaration`, `IsClassDeclaration`
             Decl::Fn(f) if matches!(self.b.fns[f.idx()].owner, FnOwner::Stmt(_)) => Some(symbol),
             Decl::Class(c)
-                if self.f.is_js && matches!(self.b.class_owner[c.idx()], ClassOwner::Stmt(_)) =>
+                if self.f.is_js() && matches!(self.b.class_owner[c.idx()], ClassOwner::Stmt(_)) =>
             {
                 Some(symbol)
             }
@@ -1598,7 +1869,7 @@ impl<'f, 's> Binder<'f, 's> {
                 };
                 let decl = &self.f[d];
                 // `NodeFlagsConst`, a bit that `NodeFlagsAwaitUsing` has too.
-                if !matches!(decl.kind, VarKind::Const | VarKind::AwaitUsing) && !self.f.is_js {
+                if !matches!(decl.kind, VarKind::Const | VarKind::AwaitUsing) && !self.f.is_js() {
                     return None;
                 }
                 self.symbol_of_expando_initializer(decl.init, decl.ty.is_some())
@@ -1608,7 +1879,7 @@ impl<'f, 's> Binder<'f, 's> {
             | Decl::ExportsProperty(e)
             | Decl::Expando(e)
             | Decl::ThisProperty(e)
-                if self.f.is_js =>
+                if self.f.is_js() =>
             {
                 let ExprKind::Assign { value, .. } = self.f[e].kind else {
                     return None;
@@ -1640,8 +1911,8 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 Some(self.b.fn_symbol[func.idx()])
             }
-            ExprKind::Class(c) if self.f.is_js => Some(self.b.class_symbol[c.idx()]),
-            ExprKind::Object(props) if self.f.is_js && props.is_empty() && !is_annotated => {
+            ExprKind::Class(c) if self.f.is_js() => Some(self.b.class_symbol[c.idx()]),
+            ExprKind::Object(props) if self.f.is_js() && props.is_empty() && !is_annotated => {
                 if self.b.expr_symbol[init.idx()].is_none() {
                     let (decl, flags) = (Decl::ObjectLiteral(init), SymFlags::OBJECT_LITERAL);
                     self.bind_anonymous_declaration(decl, flags, known::object_literal);
@@ -1673,40 +1944,67 @@ impl<'f, 's> Binder<'f, 's> {
     /// isn't bound in that node's scope. Returns `None` for an object literal, a JSX element's
     /// attributes or a type literal. Those are containers (`GetContainerFlags`) with neither locals
     /// nor exports.
-    fn container_of_expando(&self, e: ExprId, scope: ScopeId) -> Option<ScopeId> {
+    fn container_of_expando(
+        &self,
+        e: ExprId,
+        scope: ScopeId,
+        long_climbs: &mut FxHashMap<ExprId, Parent>,
+    ) -> Option<ScopeId> {
         let (f, b) = (self.f, &self.b);
         let scope_of_function = |func: FnId| func.is_some().then(|| b.fns[func.idx()].scope);
-        let mut parent = b.parent_of_expr(e);
-        loop {
-            parent = match parent {
-                Parent::Expr(outer) if outer.is_some() => b.parent_of_expr(outer),
-                Parent::Prop(_) | Parent::PropKey(..) => return None,
-                Parent::MethodKey(p) => return scope_of_function(f.function_of(f.node(p))),
-                Parent::ParamDecorator(p) => {
-                    return scope_of_function(b.param_fn[p.idx()]);
-                }
-                Parent::MemberKey(m) | Parent::MemberDecorator(m) => {
-                    return match b.member_owner[m.idx()] {
-                        _ if f[m].func.is_some() => scope_of_function(f[m].func),
-                        MemberOwner::Class(c) => Some(b.class_scope[c.idx()]),
-                        MemberOwner::Interface(i) => Some(b.interface_scope[i.idx()]),
-                        MemberOwner::TypeLiteral(_) | MemberOwner::None => None,
-                    };
-                }
-                Parent::ClassDecorator(c) => {
-                    return Some(b.class_scope[c.idx()]);
-                }
-                _ => return Some(scope),
-            };
+        match self.parent_of_enclosing_expressions(e, long_climbs) {
+            Parent::Prop(_) | Parent::PropKey(..) => None,
+            Parent::MethodKey(p) => scope_of_function(f.function_of(f.node(p))),
+            Parent::ParamDecorator(p) => scope_of_function(b.param_fn[p.idx()]),
+            Parent::MemberKey(m) | Parent::MemberDecorator(m) => match b.member_owner[m.idx()] {
+                _ if f[m].func.is_some() => scope_of_function(f[m].func),
+                MemberOwner::Class(c) => Some(b.class_scope[c.idx()]),
+                MemberOwner::Interface(i) => Some(b.interface_scope[i.idx()]),
+                MemberOwner::TypeLiteral(_) | MemberOwner::None => None,
+            },
+            Parent::ClassDecorator(c) => Some(b.class_scope[c.idx()]),
+            _ => Some(self.declaration_scope_at(scope)),
         }
+    }
+
+    /// The first ancestor of `e` that isn't an expression. An operand of a comma chain of minified code has as many operators
+    /// above it as operands follow it. So a climb that gets long notes its end at each expression it passes from there on, and
+    /// the next one stops there.
+    fn parent_of_enclosing_expressions(
+        &self,
+        e: ExprId,
+        long_climbs: &mut FxHashMap<ExprId, Parent>,
+    ) -> Parent {
+        const SHORT_CLIMB: usize = 8;
+        let mut passed = Vec::new();
+        let mut parent = self.b.parent_of_expr(e);
+        let mut steps = 0;
+        while let Parent::Expr(outer) = parent
+            && outer.is_some()
+        {
+            steps += 1;
+            if steps > SHORT_CLIMB {
+                if let Some(&end) = long_climbs.get(&outer) {
+                    parent = end;
+                    break;
+                }
+                passed.push(outer);
+            }
+            parent = self.b.parent_of_expr(outer);
+        }
+        if !passed.is_empty() {
+            long_climbs.extend(passed.into_iter().map(|outer| (outer, parent)));
+        }
+        parent
     }
 
     /// `bindDeferredExpandoAssignments`: `f.name = value`, `f[key] = value` and, in JavaScript,
     /// `Object.defineProperty(f, key, descriptor)` declare a property of `f`.
     fn bind_deferred_expando_assignments(&mut self) {
         let assignments = std::mem::take(&mut self.expando_assignments);
+        let mut long_climbs = FxHashMap::default();
         for &(e, scope) in &assignments {
-            let Some(scope) = self.container_of_expando(e, scope) else {
+            let Some(scope) = self.container_of_expando(e, scope, &mut long_climbs) else {
                 continue;
             };
             // `getParentOfPropertyAssignment`, `getDeclarationName`: the text of a literal key. `key` is `NONE` for `obj.name`.
@@ -1718,7 +2016,7 @@ impl<'f, 's> Binder<'f, 's> {
                     {
                         continue;
                     }
-                    match self.f[target].kind {
+                    match self.f.checked_kind(target) {
                         ExprKind::Dot { obj, name, .. }
                             if !is_private_name_at(self.f, self.f.name_pos(target)) =>
                         {
@@ -1771,15 +2069,60 @@ impl<'f, 's> Binder<'f, 's> {
             self.b.expando_declarations.push(e);
         }
         self.expando_assignments = assignments;
-        self.b.expando_declarations.as_mut_slice().sort_unstable();
+        self.b.expando_declarations.sort_numbers();
+    }
+
+    fn list_nested_names(&mut self) {
+        let is_nested = |s: &&Scope| s.symbol.is_none() && s.parent.is_some() && s.locals.is_some();
+        let mut count = 0usize;
+        for s in self.b.scopes.iter().filter(is_nested) {
+            count += self.tables[s.locals.idx()].len();
+        }
+        if count == 0 {
+            return;
+        }
+        let words = (count / 8 + 1).next_power_of_two();
+        fill(&mut self.b.nested_names, words, 0);
+        for s in self.b.scopes.iter().filter(is_nested) {
+            for entry in self.tables[s.locals.idx()].entries() {
+                let (word, bit) = bit_of_nested_name(words, entry.0);
+                self.b.nested_names[word] |= bit;
+            }
+        }
+    }
+
+    #[inline]
+    fn may_be_nested_name(&self, name: Atom) -> bool {
+        let nested_names = &self.b.nested_names;
+        if nested_names.is_empty() {
+            return false;
+        }
+        let (word, bit) = bit_of_nested_name(nested_names.len(), name);
+        nested_names[word] & bit != 0
     }
 
     /// `Resolve` for the value `name`, limited to what the file declares. Runs once everything is
-    /// declared. Returns `None` for `argumentsSymbol`.
-    fn resolve(&self, mut scope: ScopeId, name: Atom) -> Option<SymbolId> {
+    /// declared. Returns `None` for `argumentsSymbol`. If the search continues outside of a namespace or an enum,
+    /// `innermost_namespace` is set to the scope of the first one.
+    fn resolve(
+        &self,
+        mut scope: ScopeId,
+        name: Atom,
+        innermost_namespace: &mut ScopeId,
+    ) -> Option<SymbolId> {
         let (b, tables) = (&self.b, &self.tables);
         // `lastLocation`: the kind of the scope the search has just left.
         let mut from = ScopeKind::Block;
+        if name != known::arguments && !self.may_be_nested_name(name) {
+            while scope.is_some() {
+                let s = &b.scopes[scope.idx()];
+                if s.symbol.is_some() || s.parent.is_none() {
+                    break;
+                }
+                from = s.kind;
+                scope = s.parent;
+            }
+        }
         while scope.is_some() {
             let s = &b.scopes[scope.idx()];
             // Same as `Bound::property_with_invalid_initializer`, but the tables aren't flattened
@@ -1791,6 +2134,8 @@ impl<'f, 's> Binder<'f, 's> {
                     tables[b.scopes[b.fns[constructor.idx()].scope.idx()].locals.idx()].get(name)
                 && b.symbols[local.idx()].flags.intersects(SymFlags::VALUE)
             {
+                cold_path();
+                self.has_signature_that_names_a_local.set(true);
                 return Some(SymbolId::NONE);
             }
             // `meaning&ast.SymbolFlagsType`: a class's or interface's type parameter shares one
@@ -1803,9 +2148,28 @@ impl<'f, 's> Binder<'f, 's> {
                 && b.symbols[symbol.idx()]
                     .flags
                     .intersects(SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::ALIAS)
-                && b.is_visible_from(from, b.symbols[symbol.idx()].flags, SymFlags::VALUE)
+                && (!matches!(
+                    from,
+                    ScopeKind::TypeParamList(_)
+                        | ScopeKind::Param(_)
+                        | ScopeKind::ReturnType(_)
+                        | ScopeKind::Extends
+                ) || b.is_visible_from(from, b.symbols[symbol.idx()].flags, SymFlags::VALUE))
             {
-                return Some(b.export_symbol_of_value_symbol_if_exported(symbol));
+                let local = &b.symbols[symbol.idx()];
+                if let ScopeKind::TypeParamList(_) | ScopeKind::Param(_) | ScopeKind::ReturnType(_) =
+                    from
+                    && !local.flags.contains(SymFlags::PARAMETER)
+                {
+                    self.has_signature_that_names_a_local.set(true);
+                }
+                let is_exported =
+                    local.flags.contains(SymFlags::EXPORT_VALUE) && local.export_symbol.is_some();
+                return Some(if is_exported {
+                    local.export_symbol
+                } else {
+                    symbol
+                });
             }
             // The name `default` doesn't resolve in the scope that exports it. For an enum and a
             // namespace merged into one symbol, the enum scope sees only the members and the
@@ -1826,6 +2190,7 @@ impl<'f, 's> Binder<'f, 's> {
                     _ => (SymFlags::VALUE | SymFlags::ALIAS) & SymFlags::MODULE_MEMBER,
                 })
             {
+                cold_path();
                 return Some(symbol);
             }
             // A method's or accessor's name is its child, so its locals are searched. From there
@@ -1839,6 +2204,8 @@ impl<'f, 's> Binder<'f, 's> {
                 && !(b.symbols[symbol.idx()].flags & SymFlags::VALUE)
                     .intersects(SymFlags::TYPE | SymFlags::FUNCTION_SCOPED_VARIABLE)
             {
+                cold_path();
+                self.has_signature_that_names_a_local.set(true);
                 return Some(symbol);
             }
             if name == known::arguments
@@ -1846,6 +2213,11 @@ impl<'f, 's> Binder<'f, 's> {
                 && b.has_arguments(self.f, f)
             {
                 return None;
+            }
+            if innermost_namespace.is_none()
+                && matches!(s.kind, ScopeKind::Module(_) | ScopeKind::Enum(_))
+            {
+                *innermost_namespace = scope;
             }
             from = s.kind;
             scope = s.parent;
@@ -1934,7 +2306,8 @@ impl<'f, 's> Binder<'f, 's> {
             return self.b.arguments_objects.binary_search(&e).is_ok();
         }
         let scope = self.scope_of_name(node);
-        let Some(symbol) = self.resolve(scope, known::arguments) else {
+        let mut innermost_namespace = ScopeId::NONE;
+        let Some(symbol) = self.resolve(scope, known::arguments, &mut innermost_namespace) else {
             return true;
         };
         self.b
@@ -2026,8 +2399,11 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     fn finish(&mut self) {
+        self.list_nested_names();
         // Resolves names, now that everything is declared.
         let idents = std::mem::take(&mut self.idents);
+        let has_jsx = !self.f.jsx.is_empty();
+        let mut recently_resolved = [(ScopeId::NONE, Atom::NONE, None, ScopeId::NONE); 256];
         for &(expr, scope) in &idents {
             let ExprKind::Ident(name) = self.f[expr].kind else {
                 continue;
@@ -2037,17 +2413,31 @@ impl<'f, 's> Binder<'f, 's> {
             if name == known::empty {
                 continue;
             }
-            let Some(symbol) = self.resolve(scope, name) else {
+            let key = u64::from(scope.0) << 32 | u64::from(name.0);
+            let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+            let recent = &mut recently_resolved[slot];
+            if (recent.0, recent.1) != (scope, name) {
+                let mut innermost_namespace = ScopeId::NONE;
+                let symbol = self.resolve(scope, name, &mut innermost_namespace);
+                *recent = (scope, name, symbol, innermost_namespace);
+            }
+            let innermost_namespace = recent.3;
+            let Some(symbol) = recent.2 else {
                 self.b.arguments_objects.push(expr);
                 continue;
             };
             self.b.expr_symbol[expr.idx()] = symbol;
             // There are two for every `<div></div>`, and only the baseline writers resolve them.
-            if matches!(self.b.parent_of_expr(expr), Parent::Expr(x)
+            if has_jsx
+                && matches!(self.b.parent_of_expr(expr), Parent::Expr(x)
                 if matches!(self.f[x].kind, ExprKind::Jsx(j) if self.f[j].tag == expr || self.f[j].close_tag == expr))
                 && self.is_intrinsic_jsx_identifier(expr)
             {
                 continue;
+            }
+            if symbol.is_some() && innermost_namespace.is_some() {
+                cold_path();
+                (self.b.idents_out_of_namespaces).push((expr, innermost_namespace));
             }
             if symbol.is_none() {
                 self.b.free_idents.push((expr, scope));
@@ -2061,6 +2451,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.idents = idents;
+        self.b.has_signature_that_names_a_local = self.has_signature_that_names_a_local.get();
         let assigned = std::mem::take(&mut self.assigned);
         for &expr in &assigned {
             let symbol = self.b.expr_symbol[expr.idx()];
@@ -2070,13 +2461,21 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.assigned = assigned;
-        self.b.assignments.sort_unstable_by_key(|a| (a.0.0, a.1.0));
-        self.b.type_query_operands.as_mut_slice().sort_unstable();
-        self.b.unchecked_exprs.as_mut_slice().sort_unstable();
-        self.b.unchecked_types.as_mut_slice().sort_unstable();
-        self.b.free_idents.sort_unstable_by_key(|f| f.0);
-        self.b.alias_idents.sort_unstable_by_key(|a| a.0);
-        self.b.arguments_objects.as_mut_slice().sort_unstable();
+        self.b.assignments.sort_numbers();
+        self.b.type_query_operands.sort_numbers();
+        // A pattern with a default is gone through for its own assignment and for the pattern around it.
+        self.b.assignment_patterns.sort_numbers();
+        self.b.assignment_patterns.dedup();
+        self.b.lists_assignment_patterns = true;
+        self.b.unchecked_exprs.sort_numbers();
+        self.b.unchecked_types.sort_numbers();
+        self.b.resolved_on_demand.sort_numbers();
+        self.b.free_idents.sort_by_number(|f| f.0);
+        self.b.yields.sort_by_number(|it| it.0);
+        self.b.exits.sort_by_number(|it| it.0);
+        self.b.alias_idents.sort_by_number(|a| a.0);
+        (self.b.idents_out_of_namespaces).sort_by_number(|it| it.0);
+        self.b.arguments_objects.sort_numbers();
         // `checkUnmatchedJSDocParameters`: a function that refers to `arguments` is checked less
         // strictly.
         let f = self.f;
@@ -2096,7 +2495,7 @@ impl<'f, 's> Binder<'f, 's> {
         self.b
             .infer_positions
             .as_mut_slice()
-            .sort_unstable_by_key(|p| p.0);
+            .shared_sort_unstable_by_key(|p| p.0);
         self.bind_deferred_expando_assignments();
         // Flatten the tables.
         self.b.tables.reserve_exact(self.tables.len());
@@ -2104,19 +2503,14 @@ impl<'f, 's> Binder<'f, 's> {
             .entries
             .reserve_exact(self.tables.iter().map(|table| table.len()).sum());
         for table in &self.tables {
-            let start = self.b.entries.len();
-            self.b
-                .entries
-                .extend(table.iter().map(|(&name, &symbol)| (name, symbol)));
-            // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
-            // on the order in which a hash map yields its entries.
-            self.b.entries[start..].sort_unstable_by_key(|e| e.1);
-            debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
-            self.b.tables.push((start as u32, table.len() as u32));
+            self.b.entries.extend_from_slice(table.entries());
+            self.b.tables.push(self.b.entries.len() as u32);
         }
-        let large_entries = large_table_entries(&self.b.tables, &self.b.entries);
-        self.b.large_tables.extend(large_entries);
-        self.b.nested_names = nested_names_of(&self.b.scopes, &self.b.tables, &self.b.entries);
+        fill_name_slots(&self.b.tables, &self.b.entries, &mut self.b.name_slots);
+        debug_assert_eq!(
+            self.b.nested_names,
+            nested_names_of(&self.b.scopes, &self.b.tables, &self.b.entries)
+        );
         // Write out the labels' edges.
         let used_labels = self.label_edges.iter().filter(|it| it.node.is_some());
         let edge_count = used_labels.map(|it| it.edges.len()).sum();
@@ -2127,7 +2521,9 @@ impl<'f, 's> Binder<'f, 's> {
             };
             let edges = &self.label_edges[*start as usize].edges;
             (*start, *len) = (self.b.flow_edges.len() as u32, edges.len() as u32);
-            self.b.flow_edges.extend_from_slice(&edges[..]);
+            for &edge in edges.iter() {
+                self.b.flow_edges.push(edge);
+            }
         }
         (
             self.b.flow_depth,
@@ -2135,12 +2531,16 @@ impl<'f, 's> Binder<'f, 's> {
         ) = measure_flow(&self.b.flow, &self.b.flow_edges, &self.b.flow_shared);
         // `collectExternalModuleReferences`
         let uses = self.f.specifier_uses.iter();
-        let dynamic = uses.filter(|u| u.kind.is_dynamic() && u.spec.is_some());
+        let dynamic =
+            uses.filter(|u| u.kind.is_dynamic() && !u.kind.is_source_phase() && u.spec.is_some());
         let mut dynamic: Vec<(u32, Atom)> = dynamic.map(|u| (u.pos, u.spec)).collect();
-        dynamic.sort_by_key(|dynamic| dynamic.0);
+        dynamic.sort_by_number(|dynamic| dynamic.0);
         let dynamic = dynamic.iter().map(|dynamic| dynamic.1);
         self.b.specifiers.extend(dynamic);
-        let mut seen = crate::util::FxHashSet::default();
+        let mut seen = crate::util::FxHashSet::with_capacity_and_hasher(
+            self.b.specifiers.len(),
+            crate::util::FxBuild,
+        );
         self.b.specifiers.retain(|s| seen.insert(*s));
         if !self.b.ambient_specifiers.is_empty() {
             self.b.ambient_specifiers.retain(|s| seen.insert(*s));
@@ -2148,13 +2548,16 @@ impl<'f, 's> Binder<'f, 's> {
         if !self.b.module_augmentations.is_empty() {
             self.b.module_augmentations.retain(|s| seen.insert(*s));
         }
+        self.finish_runtime_bindings();
     }
 
     /// Moves `items[first..]` to the end of `ids`. Returns their start and length.
     fn list(ids: &mut Vec<u32>, items: &mut Vec<u32>, first: usize) -> (u32, u32) {
         let (start, len) = (ids.len() as u32, (items.len() - first) as u32);
-        ids.extend_from_slice(&items[first..]);
-        items.truncate(first);
+        if len != 0 {
+            ids.extend_from_slice(&items[first..]);
+            items.truncate(first);
+        }
         (start, len)
     }
 
@@ -2190,11 +2593,18 @@ impl<'f, 's> Binder<'f, 's> {
     /// module.
     fn is_implicitly_exported(&self, flags: Flags) -> bool {
         flags.contains(Flags::REPARSED)
-            && matches!(self.b.scopes[self.scope.idx()].kind, ScopeKind::File)
+            && matches!(
+                self.b.scopes[self.declaration_scope().idx()].kind,
+                ScopeKind::File
+            )
     }
 
     /// Binds the type that a `@type` tag assigns to `owner`, if any.
+    #[inline]
     fn jsdoc_type(&mut self, owner: JsDocTypeOwner) {
+        if self.f.jsdoc_types.is_empty() {
+            return;
+        }
         let ty = self.f.jsdoc_type(owner);
         if ty.is_some() {
             self.ty(ty);
@@ -2217,35 +2627,31 @@ impl<'f, 's> Binder<'f, 's> {
         let outer_is_reached = std::mem::replace(&mut self.is_reached, self.flow != UNREACHABLE);
         let me = Parent::Stmt(id);
         let counted = self.yields.len();
+        let kind = self.f[id].kind;
         // `checkDecorators` never reaches the decorators of a statement that isn't a class. A
         // class's decorators are bound with it.
-        for modifier in self.f.stmt_modifiers(id).iter() {
-            if let ModifierKind::Decorator(decorator) = self.f[modifier].kind
-                && !matches!(self.f[id].kind, StmtKind::Class(_))
-            {
-                self.unchecked_expr(decorator, me);
+        if self.has_decorated_statements {
+            cold_path();
+            for modifier in self.f.stmt_modifiers(id).iter() {
+                if let ModifierKind::Decorator(decorator) = self.f[modifier].kind
+                    && !matches!(kind, StmtKind::Class(_))
+                {
+                    self.unchecked_expr(decorator, me);
+                }
             }
         }
-        match self.f[id].kind {
+        match kind {
             StmtKind::Empty | StmtKind::Debugger => {}
             StmtKind::Expr(e) => {
                 self.expr(e, me);
-                // `bindForStatement` binds its initializer and `bindEachChild` the object of a
-                // `with` statement. Neither is an `ExpressionStatement`.
+                // `bindForStatement` binds its initializer, which is not an `ExpressionStatement`.
                 let is_part_of_parent = matches!(parent, Parent::Stmt(owner)
-                if match self.f[owner].kind {
-                    StmtKind::For { init, .. } => init == id,
-                    StmtKind::Block(parts) => {
-                        !self.f.with_bodies.is_empty()
-                            && self.f.is_with_statement(owner)
-                            && self.f.id_at(parts, 0) == id
-                    }
-                    _ => false,
-                });
+                    if matches!(self.f[owner].kind, StmtKind::For { init, .. } if init == id));
                 if !is_part_of_parent {
                     self.maybe_call_flow(e);
                 }
             }
+            StmtKind::Directive { expr, .. } => self.expr(expr, me),
             StmtKind::Var(decls) => {
                 for d in decls.iter() {
                     self.b.var_stmt[d.idx()] = id;
@@ -2258,7 +2664,9 @@ impl<'f, 's> Binder<'f, 's> {
                     SymFlags::FUNCTION,
                     SymFlags::FUNCTION_EXCLUDES,
                 );
+                let has_scope = self.push_implicit_block_scope(id, func);
                 self.func(func, FnOwner::Stmt(id));
+                self.pop_runtime_scope(has_scope);
             }
             StmtKind::Class(class) => {
                 self.bind_block_scoped_declaration(
@@ -2281,11 +2689,9 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.interface_scope[interface.idx()] =
                     self.push_scope(ScopeKind::Interface(interface), SymbolId::NONE);
                 self.type_params(i.type_params, FnId::NONE);
-                for t in self.f.ids(i.extends) {
-                    self.ty(t);
-                }
+                self.heritage_types(i.extends);
                 let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-                self.tys(i.other_heritage);
+                self.heritage_types(i.other_heritage);
                 self.is_unchecked = was_unchecked;
                 self.members(i.members, MemberOwner::Interface(interface));
                 self.pop_scope();
@@ -2333,7 +2739,7 @@ impl<'f, 's> Binder<'f, 's> {
                     );
                     self.b.enum_member_owner[m.idx()] = e;
                     if self.f[m].computed_name.is_some() {
-                        self.unchecked_expr(self.f[m].computed_name, Parent::EnumInit(m));
+                        self.expr(self.f[m].computed_name, Parent::EnumInit(m));
                     }
                     if self.f[m].init.is_some() {
                         self.expr(self.f[m].init, Parent::EnumInit(m));
@@ -2341,7 +2747,12 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Module(m) => self.module(m),
+            StmtKind::Module(m) => {
+                let outside = self.returns.len();
+                self.module(m, parent);
+                // `forEachReturnStatement` doesn't visit a namespace.
+                self.returns.truncate(outside);
+            }
             StmtKind::Return(e) => {
                 self.returns.push(id.0);
                 let is_reached = self.flow != UNREACHABLE;
@@ -2462,12 +2873,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // `GetContainerFlags` has no case for a `WithStatement`, so it has no locals, and
             // `bindEachChild` binds its object and then its statement.
-            StmtKind::Block(parts)
-                if !self.f.with_bodies.is_empty() && self.f.is_with_statement(id) =>
-            {
-                for part in self.f.ids(parts) {
-                    self.stmt(part, me);
-                }
+            StmtKind::With { object, body } => {
+                self.expr(object, me);
+                let has_scope = self.push_runtime_scope(ScopeKind::With(id));
+                self.stmt(body, me);
+                self.pop_runtime_scope(has_scope);
             }
             StmtKind::Block(list) => {
                 self.push_scope(ScopeKind::Block, SymbolId::NONE);
@@ -2481,8 +2891,8 @@ impl<'f, 's> Binder<'f, 's> {
                 handler,
                 finalizer,
             } => self.try_stmt(id, block, param, handler, finalizer),
-            StmtKind::Break(label) => self.jump(label, false),
-            StmtKind::Continue(label) => self.jump(label, true),
+            StmtKind::Break(label) => self.jump(label, Jump::Break),
+            StmtKind::Continue(label) => self.jump(label, Jump::Continue),
             StmtKind::Labeled { label, body } => {
                 // `bindChildren`: nothing is reported for an unreachable labeled statement.
                 let is_reached = self.flow != UNREACHABLE;
@@ -2498,7 +2908,16 @@ impl<'f, 's> Binder<'f, 's> {
             StmtKind::Import(import) => {
                 let i = &self.f[import];
                 self.b.import_scope[import.idx()] = self.scope;
-                self.statement_specifier(i.spec);
+                // `resolveImportsAndModuleAugmentations` skips the specifier of a source phase import.
+                if i.phase != ImportPhase::Source {
+                    self.statement_specifier(i.spec, parent);
+                } else if i.default.is_some() {
+                    let flags = SymFlags::FUNCTION_SCOPED_VARIABLE | SymFlags::TRANSIENT;
+                    let target = self.new_symbol(flags, i.default);
+                    let declarations = &mut self.b.symbols[target.idx()].decls;
+                    declarations.push(Decl::ImportDefault(import));
+                    self.b.source_phase_targets.push((import, target));
+                }
                 let (alias, excludes) = (SymFlags::ALIAS, SymFlags::ALIAS_EXCLUDES);
                 let default = i.default.is_some().then_some(Decl::ImportDefault(import));
                 let namespace = i
@@ -2513,7 +2932,7 @@ impl<'f, 's> Binder<'f, 's> {
             StmtKind::ImportEquals(import) => {
                 let i = &self.f[import];
                 if let ImportEqualsTarget::Require(spec) = i.target {
-                    self.statement_specifier(spec);
+                    self.statement_specifier(spec, parent);
                 }
                 // `checkExternalImportOrExportDeclaration` reports it (1141) and doesn't check it.
                 if i.expression.is_some() {
@@ -2528,7 +2947,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             StmtKind::ExportNamed(export) => {
                 let e = &self.f[export];
-                self.statement_specifier(e.spec);
+                self.statement_specifier(e.spec, parent);
                 self.b.export_scope[export.idx()] = self.scope;
                 for spec in e.items.iter() {
                     self.declare_symbol_and_add_to_symbol_table(
@@ -2540,7 +2959,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // `bindExportDeclaration`
             StmtKind::ExportStar { spec, alias, .. } => {
-                self.statement_specifier(spec);
+                self.statement_specifier(spec, parent);
                 let (decl, flags) = (
                     Decl::ExportStarAs(id),
                     SymFlags::ALIAS | SymFlags::EXPORT_ONLY,
@@ -2585,11 +3004,11 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.expr_scope.insert(e, self.scope);
             }
             StmtKind::ExportAsNamespace(name) => {
-                // `bindNamespaceExportDeclaration`: only at the top level of a declaration file
-                // that is a module.
+                // `bindNamespaceExportDeclaration`: only a statement of a declaration file that is
+                // a module.
                 if self.f.kind == FileKind::Declaration
                     && self.f.has_module_syntax
-                    && matches!(self.b.scopes[self.scope.idx()].kind, ScopeKind::File)
+                    && matches!(parent, Parent::File)
                 {
                     let flags = SymFlags::ALIAS | SymFlags::EXPORT_ONLY;
                     let symbol = self.bind_anonymous_declaration(Decl::UmdGlobal(id), flags, name);
@@ -2599,20 +3018,21 @@ impl<'f, 's> Binder<'f, 's> {
         }
         // `forEachYieldExpression` doesn't descend into any of these.
         if matches!(
-            self.f[id].kind,
+            kind,
             StmtKind::Enum(_)
                 | StmtKind::Interface(_)
                 | StmtKind::Module(_)
                 | StmtKind::TypeAlias(_)
                 | StmtKind::Fn(_)
         ) {
+            cold_path();
             self.yields.truncate(counted);
         }
         self.is_reached = outer_is_reached;
     }
 
     /// `bindBreakOrContinueStatement`
-    fn jump(&mut self, label: Atom, is_continue: bool) {
+    fn jump(&mut self, label: Atom, kind: Jump) {
         // `bindChildren`: an unreachable statement is ignored and doesn't count as a use of the
         // label.
         if self.flow == UNREACHABLE {
@@ -2625,9 +3045,12 @@ impl<'f, 's> Binder<'f, 's> {
                 .find(|l| l.0 == label)
                 .map_or(FlowId::NONE, |l| {
                     l.3 = true;
-                    if is_continue { l.2 } else { l.1 }
+                    match kind {
+                        Jump::Continue => l.2,
+                        Jump::Break => l.1,
+                    }
                 })
-        } else if is_continue {
+        } else if kind == Jump::Continue {
             self.continue_target
         } else {
             self.break_target
@@ -2681,6 +3104,12 @@ impl<'f, 's> Binder<'f, 's> {
                 self.flow_call(e);
             }
         }
+    }
+
+    fn call_flow_of_comma_operand(&mut self, e: ExprId) {
+        let before = self.flow;
+        self.maybe_call_flow(e);
+        self.b.has_calls_in_comma_expressions |= self.flow != before;
     }
 
     fn switch(&mut self, id: StmtId, expr: ExprId, cases: Span<CaseId>) {
@@ -2806,8 +3235,15 @@ impl<'f, 's> Binder<'f, 's> {
             // in two of the lists becomes an antecedent twice.
             let combined = self.edges_of(finally_label);
             for from in [normal_exit, exception_label, return_label] {
-                let edges = self.label_edges[self.edges_of(from)].edges.clone();
+                let Label {
+                    edges,
+                    highest_edge,
+                    ..
+                } = &self.label_edges[self.edges_of(from)];
+                let (edges, highest_edge) = (edges.clone(), *highest_edge);
                 self.label_edges[combined].edges.extend(edges);
+                let highest_of_combined = &mut self.label_edges[combined].highest_edge;
+                highest_of_combined.0 = highest_of_combined.0.max(highest_edge.0);
             }
             self.flow = if self.has_edges(finally_label) {
                 self.node_of(finally_label)
@@ -2853,18 +3289,17 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn module(&mut self, m: ModuleId) {
+    fn module(&mut self, m: ModuleId, parent: Parent) {
         let decl = &self.f[m];
         let ambient = decl.flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration;
         let state = self.module_instance_state(m);
         self.b.module_instance_state[m.idx()] = state;
         let instantiated = state != ModuleInstanceState::NonInstantiated;
-        let is_at_top = matches!(self.b.scopes[self.scope.idx()].kind, ScopeKind::File);
         // `IsModuleAugmentationExternal`: it augments a module that is declared elsewhere.
-        let is_augmentation = if is_at_top {
-            self.f.has_module_syntax
-        } else {
-            self.enclosing_ambient_module(self.scope).is_some()
+        let is_augmentation = match parent {
+            Parent::File => self.f.is_module_for(decl.name),
+            Parent::Module(enclosing) => self.is_ambient_module_of_script(enclosing),
+            _ => false,
         };
         // `bindModuleDeclaration`: a module that is declared here is a value regardless of its
         // contents.
@@ -2878,29 +3313,34 @@ impl<'f, 's> Binder<'f, 's> {
         // `b.container`. A declaration in a script, even inside a block, is global.
         let container = self.b.container_scope(self.scope);
         let is_in_file = matches!(self.b.scopes[container.idx()].kind, ScopeKind::File);
-        let is_global = is_in_file && !self.f.has_module_syntax;
+        let is_global = is_in_file && !self.f.is_module_for(decl.name);
+        // `TryParsePattern`
+        let is_pattern = matches!(decl.name, ModuleName::String(name) if name.is_some()
+            && bun_core::strings::count_char(self.atoms.bytes(name), b'*') == 1);
         let symbol = match decl.name {
+            // `getDeclarationName`: every pattern with import attributes has a name that nothing else has.
+            // `mergePatternAmbientModules` merges those whose attributes are the same.
+            ModuleName::String(name)
+                if is_pattern && decl.attributes.is_some() && !is_augmentation =>
+            {
+                self.bind_anonymous_declaration(Decl::Module(m), flags, name)
+            }
             ModuleName::String(name)
                 if is_in_file || self.enclosing_ambient_module(container).is_some() =>
             {
                 // `collectModuleReferences`: a module augmentation must resolve its module, like an
-                // import. At the top level of a script it declares the module itself.
-                if !is_at_top {
-                    self.statement_specifier(name);
-                } else if self.f.has_module_syntax && ambient && name.is_some() {
+                // import. A statement of a script declares the module itself.
+                if !matches!(parent, Parent::File) {
+                    self.statement_specifier(name, parent);
+                } else if self.f.is_module_for(decl.name) && ambient && name.is_some() {
                     self.b.module_augmentations.push(name);
                 }
                 // `declareSymbol(GetLocals(container), ..)`: one symbol in each container.
-                let b = &self.b;
-                let is_in_container = |symbol: SymbolId| {
-                    matches!(b.symbols[symbol.idx()].decls.first(), Some(&Decl::Module(first))
-                        if b.container_scope(b.scopes[b.module_scope[first.idx()].idx()].parent)
-                            == container)
-                };
-                let existing = (b.ambient_modules.iter())
-                    .find(|a| a.0 == name && is_in_container(a.1))
-                    .map(|a| a.1);
-                match existing {
+                match self
+                    .ambient_modules_by_name
+                    .get(&(container, name))
+                    .copied()
+                {
                     Some(symbol) => {
                         self.add_declaration_to_symbol(symbol, Decl::Module(m), flags);
                         symbol
@@ -2908,6 +3348,7 @@ impl<'f, 's> Binder<'f, 's> {
                     None => {
                         let symbol = self.bind_anonymous_declaration(Decl::Module(m), flags, name);
                         self.b.ambient_modules.push((name, symbol, is_global));
+                        (self.ambient_modules_by_name).insert((container, name), symbol);
                         symbol
                     }
                 }
@@ -2922,16 +3363,16 @@ impl<'f, 's> Binder<'f, 's> {
                 self.declare_symbol_and_add_to_symbol_table(Decl::Module(m), flags, excludes)
             }
         };
-        // `bindModuleDeclaration`, `TryParsePattern`
+        // `bindModuleDeclaration`
         if let ModuleName::String(name) = decl.name
             && !is_augmentation
-            && name.is_some()
-            && (self.atoms.bytes(name).iter())
-                .filter(|&&c| c == b'*')
-                .count()
-                == 1
+            && is_pattern
         {
             self.b.pattern_ambient_modules.push((name, symbol));
+        }
+        // Names in the attributes don't resolve to what the module declares.
+        if decl.attributes.is_some() {
+            self.ty(decl.attributes);
         }
         // `collectModuleReferences`: anywhere else it augments nothing. 2669
         if decl.name == ModuleName::Global
@@ -3193,6 +3634,9 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// `bindInitializedVariableFlow`
     fn initialized(&mut self, pat: PatId, decl: Option<VarDeclId>) {
+        if matches!(self.f[pat].kind, PatKind::Ident(_) | PatKind::Missing) {
+            return self.initialized_name(pat, decl);
+        }
         // An explicit stack of the patterns left to visit. Recursion would need a stack check.
         let mut open: SmallVec<[PatId; 8]> = SmallVec::new();
         open.push(pat);
@@ -3200,19 +3644,23 @@ impl<'f, 's> Binder<'f, 's> {
             match self.f[at].kind {
                 // Anything that isn't a pattern, like the unnamed element in `[,]`.
                 PatKind::Ident(_) | PatKind::Missing => {
-                    let target = match decl.filter(|_| at == pat) {
-                        Some(d) => FlowTarget::Var(d),
-                        None => FlowTarget::Pat(at),
-                    };
-                    self.flow_mutation(Flow::Assign {
-                        before: self.flow,
-                        target,
-                    });
+                    self.initialized_name(at, decl.filter(|_| at == pat));
                 }
                 PatKind::Object(props) => open.extend(props.iter().rev().map(|p| self.f[p].value)),
                 PatKind::Array(elems) => open.extend(elems.iter().rev().map(|e| self.f[e].pat)),
             }
         }
+    }
+
+    fn initialized_name(&mut self, at: PatId, decl: Option<VarDeclId>) {
+        let target = match decl {
+            Some(d) => FlowTarget::Var(d),
+            None => FlowTarget::Pat(at),
+        };
+        self.flow_mutation(Flow::Assign {
+            before: self.flow,
+            target,
+        });
     }
 
     fn pat(&mut self, pat: PatId, parent: PatParent, flags: SymFlags) {
@@ -3224,7 +3672,8 @@ impl<'f, 's> Binder<'f, 's> {
             PatKind::Missing => {}
             // `bindVariableDeclarationOrBindingElement`, `bindParameter`
             PatKind::Ident(_) => {
-                let (decl, flags, excludes) = if self.b.required_by(self.f, pat).is_some() {
+                let is_required = self.f.is_js() && self.b.required_by(self.f, pat).is_some();
+                let (decl, flags, excludes) = if is_required {
                     (
                         Decl::Require(pat),
                         SymFlags::ALIAS,
@@ -3237,11 +3686,12 @@ impl<'f, 's> Binder<'f, 's> {
                 } else if flags.contains(SymFlags::PARAMETER) {
                     (Decl::Param(pat), flags, SymFlags::PARAMETER_EXCLUDES)
                 } else {
-                    if self.b.container_scope(self.scope) != self.scope
-                        || matches!(self.b.scopes[self.scope.idx()].kind, ScopeKind::Fn(f)
+                    let scope = self.declaration_scope();
+                    if self.b.container_scope(scope) != scope
+                        || matches!(self.b.scopes[scope.idx()].kind, ScopeKind::Fn(f)
                             if self.f[f].kind == FnKind::StaticBlock)
                     {
-                        self.b.hoisted_vars.push((pat, self.scope));
+                        self.b.hoisted_vars.push((pat, scope));
                     }
                     (
                         Decl::Var(pat),
@@ -3270,7 +3720,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = prop.value;
                     }
                     let element = PatParent::Prop(pat, p);
-                    self.element_default(prop.value, element, Parent::PatPropDefault(p));
+                    self.element_default(prop.value, element);
                     self.pat(prop.value, element, flags);
                     self.associated_declaration = associated;
                     self.scope_change_of = scope_change_of;
@@ -3284,7 +3734,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = elem.pat;
                     }
                     let element = PatParent::Elem(pat, e);
-                    self.element_default(elem.pat, element, Parent::PatElemDefault(e));
+                    self.element_default(elem.pat, element);
                     self.pat(elem.pat, element, flags);
                     self.associated_declaration = associated;
                 }
@@ -3294,7 +3744,7 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// Binds the default of the binding element `element`, whose name is `name`.
     /// `checkVariableLikeDeclaration` returns before it reaches the default of an alias.
-    fn element_default(&mut self, name: PatId, element: PatParent, parent: Parent) {
+    fn element_default(&mut self, name: PatId, element: PatParent) {
         let default = element.initializer(self.f);
         if default.is_none() {
             return;
@@ -3303,7 +3753,7 @@ impl<'f, 's> Binder<'f, 's> {
         let was_unchecked = self.is_unchecked;
         self.is_unchecked |= matches!(self.f[name].kind, PatKind::Ident(_))
             && self.b.required_by(self.f, name).is_some();
-        self.conditional_default(default, parent);
+        self.conditional_default(default, element.parent_of_initializer());
         self.is_unchecked = was_unchecked;
     }
 
@@ -3499,7 +3949,9 @@ impl<'f, 's> Binder<'f, 's> {
         self.false_target = FlowId::NONE;
         self.cur_fn = id;
 
-        self.type_params(f.type_params, id);
+        if !f.type_params.is_empty() {
+            self.type_params(f.type_params, id);
+        }
         // Only a block body's declarations are hidden from the parameters and the return type.
         let has_body_locals = matches!(f.body, FnBody::Block(_));
         let this_ty = f.this_ty(self.f);
@@ -3521,9 +3973,15 @@ impl<'f, 's> Binder<'f, 's> {
         if this_ty.is_some() {
             self.ty(this_ty);
         }
+        let mut may_infer_parameter_types = false;
         for p in f.params.iter() {
             self.b.param_fn[p.idx()] = id;
             let param = &self.f[p];
+            may_infer_parameter_types |= param.flags.contains(Flags::REST)
+                && !matches!(f.body, FnBody::None)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || !matches!(self.f[param.pat].kind, PatKind::Ident(_) | PatKind::Missing));
             // `bindParameterFlow`: the modifiers come first.
             let modifiers = self.f.param_modifiers(p);
             if self.has_decorators(modifiers) {
@@ -3546,7 +4004,10 @@ impl<'f, 's> Binder<'f, 's> {
                 self.conditional_default(param.default, Parent::ParamDefault(p));
             }
             let flags = SymFlags::FUNCTION_SCOPED_VARIABLE | SymFlags::PARAMETER;
-            self.pat(param.pat, PatParent::Param(p), flags);
+            // A parameter of a Flow function type needs no name: `(A) => B`.
+            if param.pat.is_some() {
+                self.pat(param.pat, PatParent::Param(p), flags);
+            }
             // `bindParameter`: "If this is a property-parameter, then also declare the property symbol into the containing class."
             if param.flags.contains(Flags::PARAMETER_PROPERTY)
                 && f.kind == FnKind::Constructor
@@ -3573,14 +4034,19 @@ impl<'f, 's> Binder<'f, 's> {
                 self.pop_scope();
             }
         }
-        // `FullSignature`
-        if self.f.jsdoc_type(JsDocTypeOwner::Fn(id)).is_some() {
-            if has_body_locals {
-                self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
-            }
-            self.jsdoc_type(JsDocTypeOwner::Fn(id));
-            if has_body_locals {
-                self.pop_scope();
+        if !self.f.jsdoc_types.is_empty() {
+            // `FullSignature`, `checkUnmatchedJSDocParameters`
+            for owner in [JsDocTypeOwner::Fn(id), JsDocTypeOwner::Arguments(id)] {
+                if self.f.jsdoc_type(owner).is_none() {
+                    continue;
+                }
+                if has_body_locals {
+                    self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
+                }
+                self.jsdoc_type(owner);
+                if has_body_locals {
+                    self.pop_scope();
+                }
             }
         }
         match f.body {
@@ -3622,11 +4088,20 @@ impl<'f, 's> Binder<'f, 's> {
             scope,
             enclosing: saved.7,
             returns: IdList::new(rs, rl),
-            yields: IdList::new(ys, yl),
             end,
-            exit,
             contains_this: self.seen_this,
+            is_in_conditional_type: self.conditional_type_depth > 0,
+            is_context_sensitive: false,
+            may_infer_parameter_types,
         };
+        if yl != 0 {
+            self.b.yields.push((id, IdList::new(ys, yl)));
+        }
+        self.b.fns[id.idx()].is_context_sensitive = (self.b)
+            .is_context_sensitive_function_like_declaration(self.f, id, IdList::new(ys, yl));
+        if exit.is_some() {
+            self.b.exits.push((id, exit));
+        }
         // `ContainerFlagsPropagatesThisKeyword`. An index signature isn't a control flow container
         // at all.
         let propagates = match f.kind {
@@ -3670,6 +4145,11 @@ impl<'f, 's> Binder<'f, 's> {
         let c = &self.f[id];
         self.b.class_owner[id.idx()] = owner;
         self.containing_classes.push(id);
+        for member in c.members.iter() {
+            if let PropKey::Private(name) = self.f[member].key {
+                self.private_names_of_classes.insert((id, name));
+            }
+        }
         let in_class_decorator = std::mem::replace(&mut self.is_in_class_decorator, false);
         // `Resolve`, `KindDecorator`: the search only skips the class if it starts in a class
         // declaration's decorator. A class expression's decorator sees its name and type
@@ -3691,7 +4171,10 @@ impl<'f, 's> Binder<'f, 's> {
             if !has_own_name {
                 self.bind_anonymous_declaration(Decl::Class(id), SymFlags::CLASS, Atom::NONE);
             }
+            let has_scope = self.has_decorators(c.modifiers)
+                && self.push_runtime_scope(ScopeKind::ClassDecorators(id));
             self.decorators(c.modifiers, id, DecoratorOwner::Class(id));
+            self.pop_runtime_scope(has_scope);
         }
         // `bindClassLikeDeclaration`: "Every class automatically contains a static property member named 'prototype'".
         let symbol = self.b.class_symbol[id.idx()];
@@ -3711,8 +4194,6 @@ impl<'f, 's> Binder<'f, 's> {
         }
         self.type_params(c.type_params, FnId::NONE);
         if c.extends.is_some() {
-            // `requiresScopeChangeWorker` treats the `extends` expression as a type.
-            let scope_change_of = std::mem::replace(&mut self.scope_change_of, FnId::NONE);
             let base_expression = self.push_scope(ScopeKind::BaseExpression, SymbolId::NONE);
             self.b.expr_scope.insert(c.extends, base_expression);
             self.expr(c.extends, Parent::ClassExtends(id));
@@ -3721,18 +4202,20 @@ impl<'f, 's> Binder<'f, 's> {
                 self.unchecked_expr(other, Parent::ClassExtends(id));
             }
             self.pop_scope();
-            self.scope_change_of = scope_change_of;
         }
         for t in self.f.ids(c.extends_args) {
             self.ty(t);
         }
-        for t in self.f.ids(c.implements) {
-            self.ty(t);
+        self.heritage_types(c.implements);
+        for tag in self.f.augments_tags_of(id) {
+            self.ty(tag.class_name);
         }
         let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-        self.tys(c.other_implements);
+        self.heritage_types(c.other_implements);
         self.is_unchecked = was_unchecked;
+        self.enter_private_environment(id);
         self.members(c.members, MemberOwner::Class(id));
+        self.leave_private_environment();
         self.pop_scope();
         if has_own_name {
             self.pop_scope();
@@ -3777,6 +4260,7 @@ impl<'f, 's> Binder<'f, 's> {
         if self.is_static(m, MemberOwner::Class(class)) {
             self.push_scope(ScopeKind::StaticMember, SymbolId::NONE);
         }
+        self.push_scope_of_code_behind_class(class);
         // `forEachYieldExpression` visits only the computed name of a method, an accessor or a
         // constructor.
         let counted = self.yields.len();
@@ -4074,6 +4558,11 @@ impl<'f, 's> Binder<'f, 's> {
                 if !is_static {
                     self.associated_declaration = PatId::NONE;
                 }
+                let is_behind_class = is_static
+                    && decorator_metadata::is_field_moved_by_legacy_decorators(self.f, m)
+                    && self.push_scope_of_code_behind_class(class);
+                let has_unit = matches!(owner, MemberOwner::Class(_))
+                    && self.push_runtime_scope(ScopeKind::FieldInitializer(m));
                 if constructor.is_some() {
                     self.push_scope(
                         ScopeKind::PropertyDeclaration(m, constructor),
@@ -4084,6 +4573,8 @@ impl<'f, 's> Binder<'f, 's> {
                 if constructor.is_some() {
                     self.pop_scope();
                 }
+                self.pop_runtime_scope(has_unit);
+                self.pop_runtime_scope(is_behind_class);
                 self.scope_change_of = scope_change_of;
                 self.associated_declaration = associated;
             }
@@ -4137,8 +4628,23 @@ impl<'f, 's> Binder<'f, 's> {
 
     // ───────────────────────────── types ─────────────────────────────
 
+    #[inline]
     fn tys(&mut self, list: IdList<TypeNodeId>) {
         for t in self.f.ids(list) {
+            self.ty(t);
+        }
+    }
+
+    /// Binds the types that a class implements or an interface extends. `A?.B` there is an
+    /// `ExpressionWithTypeArguments`, not a type node: `requiresScopeChangeWorker` finds its `?.`.
+    fn heritage_types(&mut self, list: IdList<TypeNodeId>) {
+        for t in self.f.ids(list) {
+            if self.scope_change_of.is_some()
+                && let TypeNodeKind::Ref { name, .. } = self.f[t].kind
+                && self.f.is_optional_chain(name)
+            {
+                self.note_scope_change(self.options.before_es2020);
+            }
             self.ty(t);
         }
     }
@@ -4178,7 +4684,30 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn ty(&mut self, mut id: TypeNodeId) {
+    #[inline(never)]
+    fn ty(&mut self, id: TypeNodeId) {
+        let has_no_parts = match self.f[id].kind {
+            TypeNodeKind::Keyword(Keyword::This) => false,
+            TypeNodeKind::Error
+            | TypeNodeKind::Keyword(_)
+            | TypeNodeKind::StringLit(_)
+            | TypeNodeKind::NumberLit(_)
+            | TypeNodeKind::BigIntLit { .. }
+            | TypeNodeKind::BoolLit(_)
+            | TypeNodeKind::UniqueSymbol => true,
+            TypeNodeKind::Ref { args, .. } => args.is_empty(),
+            _ => false,
+        };
+        if has_no_parts && !self.is_unchecked {
+            self.b.type_scope[id.idx()] = self.scope;
+            self.b.type_by_alias[id.idx()] = self.by_alias;
+            return;
+        }
+        self.ty_with_parts(id)
+    }
+
+    #[inline(never)]
+    fn ty_with_parts(&mut self, mut id: TypeNodeId) {
         if self.is_out_of_stack() {
             return;
         }
@@ -4190,7 +4719,9 @@ impl<'f, 's> Binder<'f, 's> {
         }
         (self.by_alias, self.scope_change_of) = outer_state;
         // `forEachYieldExpression`: `IsPartOfTypeNode`
-        self.yields.truncate(counted);
+        if self.yields.len() > counted {
+            self.yields.truncate(counted);
+        }
     }
 
     /// Binds `id`. If `id` is a type operator, returns its operand unbound, with `by_alias` and `scope_change_of` set for it.
@@ -4198,6 +4729,17 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.type_scope[id.idx()] = self.scope;
         if self.is_unchecked {
             self.b.unchecked_types.push(id);
+        }
+        let node = &self.f[id];
+        if self.is_in_import_type_arguments
+            && matches!(
+                node.kind,
+                TypeNodeKind::Object(_) | TypeNodeKind::Fn(_) | TypeNodeKind::Mapped(_)
+            )
+            && !(self.b.resolved_on_demand.last())
+                .is_some_and(|it| (it.0..it.1).contains(&node.pos))
+        {
+            self.b.resolved_on_demand.push((node.pos, node.end));
         }
         // `requiresScopeChangeWorker` doesn't descend into types.
         let scope_change_of = std::mem::replace(&mut self.scope_change_of, FnId::NONE);
@@ -4237,13 +4779,16 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.tys(args)
             }
-            // The checker reports it (2499, 2500) and doesn't check the expression.
+            // The checker reports it (2499, 2500) and doesn't check the expression. It's an
+            // `ExpressionWithTypeArguments`, which `requiresScopeChangeWorker` descends into.
             TypeNodeKind::Heritage { expr, args } => {
                 let parent = self.parent_of_expression_in_type();
                 let saved = (self.true_target, self.false_target);
                 (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
                 self.b.expr_scope.insert(expr, self.scope);
+                self.scope_change_of = scope_change_of;
                 self.unchecked_expr(expr, parent);
+                self.scope_change_of = FnId::NONE;
                 (self.true_target, self.false_target) = saved;
                 self.tys(args)
             }
@@ -4260,25 +4805,27 @@ impl<'f, 's> Binder<'f, 's> {
                 let mut at = expr;
                 loop {
                     self.b.type_query_operands.push(at);
-                    let ExprKind::Dot { obj, .. } = self.f[at].kind else {
+                    let ExprKind::Dot { obj, .. } = self.f.checked_kind(at) else {
                         break;
                     };
                     at = obj;
                 }
                 self.tys(args)
             }
-            TypeNodeKind::Import { args, .. } => {
-                // `checkImportType` only reads `resolution-mode`.
+            TypeNodeKind::Import { spec, args, .. } => {
                 // In JavaScript, two copies of a JSDoc type share one.
                 if let Some(attributes) = self.f.attributes_of_import_type(id)
                     && matches!(self.b.parent_of_expr(attributes), Parent::None)
                 {
                     let saved = (self.true_target, self.false_target);
                     (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
-                    self.unchecked_expr(attributes, Parent::File);
+                    self.expr(attributes, Parent::File);
                     (self.true_target, self.false_target) = saved;
                 }
-                self.tys(args)
+                let is_outermost = spec.is_some() && !self.is_in_import_type_arguments;
+                self.is_in_import_type_arguments |= is_outermost;
+                self.tys(args);
+                self.is_in_import_type_arguments &= !is_outermost;
             }
             TypeNodeKind::Template { types, .. } => {
                 for t in self.f.ids(types) {
@@ -4298,13 +4845,13 @@ impl<'f, 's> Binder<'f, 's> {
                 for e in elems.iter() {
                     let elem = &self.f[e];
                     // A `RestType`, or a `NamedTupleMember` with a `DotDotDotToken`.
-                    if elem.has_dots || elem.member_type == TupleMemberType::Rest {
+                    if elem.has_dots() || elem.member_type == TupleMemberType::Rest {
                         self.note_infer(elem.written, InferPosition::Rest);
                     }
                     // `T?` and `...T` without a name are separate nodes, which
                     // `isResolvedByTypeAlias` doesn't look through.
                     self.by_alias =
-                        by_alias && (elem.name.is_some() || !elem.optional && !elem.rest);
+                        by_alias && (elem.name.is_some() || elem.form == TupleElemForm::Required);
                     // Whichever of `ty` and `written` contains the other.
                     self.ty(match elem.member_type {
                         TupleMemberType::Optional => elem.ty,
@@ -4353,6 +4900,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.note_infer(self.f[expected].ty, InferPosition::MappedTemplate(checked));
                 }
+                self.conditional_type_depth += 1;
                 self.ty(check);
                 // `Resolve`: the `infer` type parameters can only be referenced in the true branch.
                 // Types in the `extends` type are still generic in them (`getOuterTypeParameters`),
@@ -4366,6 +4914,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(yes);
                 self.pop_scope();
                 self.ty(no);
+                self.conditional_type_depth -= 1;
             }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless
@@ -4438,8 +4987,9 @@ impl<'f, 's> Binder<'f, 's> {
     // ───────────────────────────── expressions ─────────────────────────────
 
     fn exprs(&mut self, list: IdList<ExprId>, parent: Parent) {
+        let parent = PackedParent::from(parent);
         for e in self.f.ids(list) {
-            self.expr(e, parent);
+            self.expr_under(e, parent);
         }
     }
 
@@ -4448,10 +4998,7 @@ impl<'f, 's> Binder<'f, 's> {
     /// starts in a class's decorator skips that class.
     fn private_name(&mut self, id: ExprId, name: Atom) {
         let searched = self.containing_classes.len() - usize::from(self.is_in_class_decorator);
-        let declares = |class: &&ClassId| {
-            let mut members = self.f[**class].members.iter();
-            members.any(|m| self.f[m].key == PropKey::Private(name))
-        };
+        let declares = |class: &&ClassId| self.private_names_of_classes.contains(&(**class, name));
         if let Some(&class) = self.containing_classes[..searched]
             .iter()
             .rev()
@@ -4463,6 +5010,7 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// `bind` for `a.b` and `a[b]`: only a narrowable reference gets a flow node. Any other has its
     /// declared type.
+    #[inline]
     fn access_flow(&mut self, id: ExprId) {
         if self.is_narrowable_reference(id) {
             self.b.expr_flow[id.idx()] = self.flow;
@@ -4510,41 +5058,108 @@ impl<'f, 's> Binder<'f, 's> {
     /// The first part of `expr`, which doesn't depend on flow or on the enclosing expression.
     #[inline(always)]
     fn enter_expr(&mut self, id: ExprId, parent: Parent) {
-        self.b.expr_parent[id.idx()] = parent.into();
+        self.enter_expr_of_kind(id, parent.into(), self.f.checked_kind(id));
+    }
+
+    #[inline(always)]
+    fn enter_expr_of_kind(&mut self, id: ExprId, parent: PackedParent, kind: ExprKind) {
+        self.b.expr_parent[id.idx()] = parent;
         if self.is_unchecked {
             cold_path();
             self.b.unchecked_exprs.push(id);
         }
-        match self.f[id].kind {
-            // A declaration file's source text isn't available, so the names declared by the
-            // enclosing classes decide instead.
-            ExprKind::Dot { name, .. }
-                if self
-                    .f
-                    .text
-                    .get(self.f.name_pos(id) as usize)
-                    .is_none_or(|&c| c == b'#') =>
-            {
-                self.private_name(id, name)
+        match kind {
+            ExprKind::Dot { name, .. } => {
+                self.note_private_reference(id);
+                // A declaration file's source text isn't available, so the names declared by the
+                // enclosing classes decide instead.
+                let first = self.f.text.get(self.f.name_pos(id) as usize);
+                if first.is_none_or(|&c| c == b'#') {
+                    self.private_name(id, name)
+                }
             }
             // `getSymbolForPrivateIdentifierExpression`
-            ExprKind::PrivateIdentifier(name) => self.private_name(id, name),
+            ExprKind::PrivateIdentifier(name) => {
+                self.note_private_reference(id);
+                self.private_name(id, name)
+            }
             _ => {}
         }
     }
 
+    /// The last part of `expr`, after everything in `id` is bound. It isn't inlined so that it doesn't add to the stack
+    /// frame of `expr_of_kind`, which recurses.
+    #[inline(never)]
+    fn leave_expr(&mut self, id: ExprId) {
+        if self.b.is_context_sensitive_given_operands(self.f, id) {
+            self.b.context_sensitive[id.idx() / 64] |= 1 << (id.idx() % 64);
+        }
+    }
+
+    #[inline]
     fn expr(&mut self, id: ExprId, parent: Parent) {
+        self.expr_under(id, parent.into());
+    }
+
+    #[inline(never)]
+    fn expr_under(&mut self, id: ExprId, parent: PackedParent) {
+        let kind = self.f.checked_kind(id);
+        if self.is_unchecked {
+            return self.expr_of_kind(id, parent, kind);
+        }
+        match kind {
+            ExprKind::Missing
+            | ExprKind::Null
+            | ExprKind::True
+            | ExprKind::False
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Regex { .. }
+            | ExprKind::JsxText(_)
+            | ExprKind::NewTarget(_) => self.b.expr_parent[id.idx()] = parent,
+            ExprKind::Ident(_) => {
+                self.b.expr_parent[id.idx()] = parent;
+                self.ident(id)
+            }
+            ExprKind::This | ExprKind::Super => {
+                self.b.expr_parent[id.idx()] = parent;
+                self.this_or_super(id, kind)
+            }
+            _ => self.expr_of_kind(id, parent, kind),
+        }
+    }
+
+    #[inline(never)]
+    fn ident(&mut self, id: ExprId) {
+        self.b.expr_flow[id.idx()] = self.flow;
+        let name = self.associated_declaration;
+        if name.is_some() {
+            cold_path();
+            self.b.identifiers_in_parameters.push((id, name));
+        }
+        self.idents.push((id, self.scope));
+    }
+
+    #[inline]
+    fn this_or_super(&mut self, id: ExprId, kind: ExprKind) {
+        self.seen_this |= matches!(kind, ExprKind::This);
+        self.b.expr_flow[id.idx()] = self.flow;
+    }
+
+    #[inline(never)]
+    fn expr_of_kind(&mut self, id: ExprId, parent: PackedParent, kind: ExprKind) {
         if self.is_out_of_stack() {
             return;
         }
-        self.enter_expr(id, parent);
+        self.enter_expr_of_kind(id, parent, kind);
         let outer_is_reached = std::mem::replace(&mut self.is_reached, self.flow != UNREACHABLE);
         let me = Parent::Expr(id);
         // Only `!`, `&&`, `||`, `??` and expressions that leave the value unchanged pass the
         // condition targets on to their operands.
         let targets = (self.true_target, self.false_target);
         let passes_targets = matches!(
-            self.f[id].kind,
+            kind,
             ExprKind::Unary { op: UnOp::Not, .. }
                 | ExprKind::Binary {
                     op: BinOp::And | BinOp::Or | BinOp::Nullish,
@@ -4564,11 +5179,11 @@ impl<'f, 's> Binder<'f, 's> {
         let outer_in_pattern = std::mem::replace(&mut self.in_assignment_pattern, false);
         let in_pattern = outer_in_pattern && !is_parenthesized(self.f, id);
         // `requiresScopeChangeWorker`: `??` and an optional chain determine the result for
-        // everything inside them, and `f<T>` counts as a type.
+        // everything inside them.
         let scope_change_of = self.scope_change_of;
         if scope_change_of.is_some() {
             cold_path();
-            let answer = match self.f[id].kind {
+            let answer = match kind {
                 ExprKind::Binary {
                     op: BinOp::Nullish, ..
                 } => Some(self.options.before_es2020),
@@ -4580,7 +5195,6 @@ impl<'f, 's> Binder<'f, 's> {
                 ExprKind::Call(c) if self.f[c].chain != Chain::No => {
                     Some(self.options.before_es2020)
                 }
-                ExprKind::Instantiation { .. } => Some(false),
                 _ => None,
             };
             if let Some(yes) = answer {
@@ -4589,10 +5203,10 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         // `bind`, `KindCallExpression`: a call in an optional chain is a call expression too.
-        if self.f.is_js {
+        if self.f.is_js() && matches!(kind, ExprKind::Call(_)) {
             self.bind_define_property_call(id);
         }
-        match self.f[id].kind {
+        match kind {
             ExprKind::Missing
             | ExprKind::PrivateIdentifier(_)
             | ExprKind::Null
@@ -4601,24 +5215,17 @@ impl<'f, 's> Binder<'f, 's> {
             | ExprKind::Number(_)
             | ExprKind::String(_)
             | ExprKind::BigInt(_)
-            | ExprKind::Regex
-            | ExprKind::ImportMeta
+            | ExprKind::Regex { .. }
+            | ExprKind::JsxText(_)
             | ExprKind::NewTarget(_) => {}
-            ExprKind::Ident(_) => {
-                self.idents.push((id, self.scope));
-                let name = self.associated_declaration;
-                self.b.expr_flow[id.idx()] = self.flow;
-                if name.is_some() {
-                    self.b.identifiers_in_parameters.push((id, name));
+            ExprKind::ImportMeta => {
+                let is_root = |it: &PathInPlace<'_>| it.path.root == DefineRoot::ImportMeta;
+                if self.names_in_place.iter().any(is_root) {
+                    self.b.expr_scope.insert(id, self.scope);
                 }
             }
-            ExprKind::This => {
-                self.seen_this = true;
-                self.b.expr_flow[id.idx()] = self.flow;
-            }
-            ExprKind::Super => {
-                self.b.expr_flow[id.idx()] = self.flow;
-            }
+            ExprKind::Ident(_) => self.ident(id),
+            ExprKind::This | ExprKind::Super => self.this_or_super(id, kind),
             ExprKind::Template { exprs, .. } => self.exprs(exprs, me),
             ExprKind::TaggedTemplate(c) => {
                 let call = self.f[c];
@@ -4639,11 +5246,11 @@ impl<'f, 's> Binder<'f, 's> {
             ExprKind::Class(class) => self.class(class, ClassOwner::Expr(id)),
             ExprKind::Dot { chain, .. } | ExprKind::Index { chain, .. } if chain != Chain::No => {
                 self.access_flow(id);
-                self.optional_chain_flow(id, parent, targets);
+                self.optional_chain_flow(id, targets);
             }
             ExprKind::Call(c) if self.f[c].chain != Chain::No => {
-                self.optional_chain_flow(id, parent, targets);
-                if let ExprKind::Dot { obj, name, .. } = self.f[self.f[c].callee].kind
+                self.optional_chain_flow(id, targets);
+                if let ExprKind::Dot { obj, name, .. } = self.f.checked_kind(self.f[c].callee)
                     && (name == known::push || name == known::unshift)
                     && self.is_narrowable_operand(obj)
                 {
@@ -4665,23 +5272,26 @@ impl<'f, 's> Binder<'f, 's> {
             // `bindCallExpressionFlow`
             ExprKind::Call(c) => {
                 let call = &self.f[c];
+                let callee_kind = self.f.checked_kind(call.callee);
 
                 // The control flow seen by an immediately invoked function includes the evaluation
                 // of the arguments.
-                if matches!(self.f[call.callee].kind, ExprKind::Fn(_)) {
+                if matches!(callee_kind, ExprKind::Fn(_)) {
                     self.tys(self.f.list_at(call.type_args));
                     self.exprs(call.args, me);
                     self.expr(call.callee, me);
                 } else {
                     self.expr(call.callee, me);
-                    // `resolveCall` neither uses nor checks the type arguments of a `super` call.
-                    let was_unchecked = self.is_unchecked;
-                    self.is_unchecked |= matches!(self.f[call.callee].kind, ExprKind::Super);
-                    self.tys(self.f.list_at(call.type_args));
-                    self.is_unchecked = was_unchecked;
+                    if !call.type_args.is_empty() {
+                        // `resolveCall` neither uses nor checks the type arguments of a `super` call.
+                        let was_unchecked = self.is_unchecked;
+                        self.is_unchecked |= matches!(callee_kind, ExprKind::Super);
+                        self.tys(self.f.list_at(call.type_args));
+                        self.is_unchecked = was_unchecked;
+                    }
                     self.exprs(call.args, me);
                 }
-                if let ExprKind::Dot { obj, name, .. } = self.f[call.callee].kind
+                if let ExprKind::Dot { obj, name, .. } = callee_kind
                     && (name == known::push || name == known::unshift)
                     && self.is_narrowable_operand(obj)
                 {
@@ -4691,7 +5301,7 @@ impl<'f, 's> Binder<'f, 's> {
                     });
                 }
                 // `this` exists from here on.
-                if matches!(self.f[call.callee].kind, ExprKind::Super) {
+                if matches!(callee_kind, ExprKind::Super) {
                     self.flow_call(id);
                 }
             }
@@ -4713,7 +5323,7 @@ impl<'f, 's> Binder<'f, 's> {
                 // `bindDeleteExpressionFlow`: only `delete a.b`; not `delete a[b]`, `delete a`, `delete (a.b)`.
                 UnOp::Delete => {
                     self.expr(operand, me);
-                    if matches!(self.f[operand].kind, ExprKind::Dot { .. })
+                    if matches!(self.f.checked_kind(operand), ExprKind::Dot { .. })
                         && !is_parenthesized(self.f, operand)
                     {
                         self.assignment_target(operand);
@@ -4804,7 +5414,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.assignment_target(target);
                     if op.is_none()
-                        && let ExprKind::Index { obj, .. } = self.f[target].kind
+                        && let ExprKind::Index { obj, .. } = self.f.checked_kind(target)
                         && self.is_narrowable_operand(obj)
                     {
                         self.flow_mutation(Flow::ArrayMutation {
@@ -4842,18 +5452,18 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // `bindNonNullExpressionFlow`
             ExprKind::NonNull(_) if self.chain_of(id).is_some() => {
-                self.optional_chain_flow(id, parent, targets);
+                self.optional_chain_flow(id, targets);
             }
             ExprKind::Spread(e)
             | ExprKind::Await(e)
             | ExprKind::AsConst(e)
             | ExprKind::NonNull(e) => {
-                if matches!(self.f[id].kind, ExprKind::Spread(_)) {
+                if matches!(kind, ExprKind::Spread(_)) {
                     self.in_assignment_pattern = in_pattern;
                 }
                 self.expr(e, me);
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 // `checkImportCallExpression` never checks them.
                 let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
                 self.tys(self.f.type_args_of_import_call(args));
@@ -4897,6 +5507,7 @@ impl<'f, 's> Binder<'f, 's> {
                 }
             }
         }
+        self.leave_expr(id);
         (self.true_target, self.false_target) = targets;
         self.in_assignment_pattern = outer_in_pattern;
         self.scope_change_of = scope_change_of;
@@ -4962,7 +5573,7 @@ impl<'f, 's> Binder<'f, 's> {
         if self.this_member.is_none() && self.this_property.is_none()
             || assignment_declaration_kind(self.f, e) != JsDeclarationKind::ThisProperty
             || matches!(self.f[e].kind, ExprKind::Assign { target, .. }
-                if matches!(self.f[target].kind, ExprKind::Dot { .. } if is_private_name_at(self.f, self.f.name_pos(target))))
+                if matches!(self.f.checked_kind(target), ExprKind::Dot { .. } if is_private_name_at(self.f, self.f.name_pos(target))))
         {
             return;
         }
@@ -5016,22 +5627,27 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `IsOptionalChain`: returns the expression before the last link of the optional chain `e`,
-    /// and whether that link is a `?.` (`IsOptionalChainRoot`).
+    /// and that link.
     /// `tryReparseOptionalChain`: `x!` is a link if a link without `?.` follows it, which is
     /// visible from its parent. `enter_expr` records the parent.
-    fn chain_of(&self, e: ExprId) -> Option<(ExprId, bool)> {
-        let (inner, chain) = match self.f[e].kind {
+    fn chain_of(&self, e: ExprId) -> Option<(ExprId, ChainLink)> {
+        let (inner, chain) = match self.f.checked_kind(e) {
             ExprKind::Dot { obj, chain, .. } | ExprKind::Index { obj, chain, .. } => (obj, chain),
             ExprKind::Call(c) => (self.f[c].callee, self.f[c].chain),
             ExprKind::NonNull(x) => {
                 let Parent::Expr(parent) = self.b.parent_of_expr(e) else {
                     return None;
                 };
-                return (self.chain_of(parent) == Some((e, false))).then_some((x, false));
+                return (self.chain_of(parent) == Some((e, ChainLink::Continue)))
+                    .then_some((x, ChainLink::Continue));
             }
             _ => return None,
         };
-        (chain != Chain::No).then_some((inner, chain == Chain::Start))
+        match chain {
+            Chain::No => None,
+            Chain::Start => Some((inner, ChainLink::Start)),
+            Chain::Continue => Some((inner, ChainLink::Continue)),
+        }
     }
 
     /// `isTopLevelLogicalExpression`. `enter_expr` records the parents.
@@ -5066,13 +5682,13 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `bindOptionalChainFlow`
-    fn optional_chain_flow(&mut self, id: ExprId, parent: Parent, targets: (FlowId, FlowId)) {
+    fn optional_chain_flow(&mut self, id: ExprId, targets: (FlowId, FlowId)) {
         if !self.is_top_level_logical_expression(id) {
-            return self.optional_chain(id, parent, targets.0, targets.1);
+            return self.optional_chain(id, targets.0, targets.1);
         }
         let post = self.branch_label();
         let saved_flow = self.flow;
-        self.optional_chain(id, parent, post, post);
+        self.optional_chain(id, post, post);
         // Whether it short-circuited makes no difference afterwards, unless an assignment occurred
         // inside it or earlier, as far back as the start of the enclosing conditional or logical
         // expression. The flag isn't reset here.
@@ -5084,34 +5700,27 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `bindOptionalChain`: `a?.b.c` is bound like `a && a.b.c`, `a?.b?.c` like `a && a.b && a.b.c`.
-    fn optional_chain(&mut self, id: ExprId, parent: Parent, on_true: FlowId, on_false: FlowId) {
+    fn optional_chain(&mut self, id: ExprId, on_true: FlowId, on_false: FlowId) {
         let me = Parent::Expr(id);
-        let Some((inner, is_root)) = self.chain_of(id) else {
+        let Some((inner, link)) = self.chain_of(id) else {
             return;
         };
-        let pre_chain = if is_root {
-            self.branch_label()
-        } else {
-            FlowId::NONE
-        };
+        let pre_chain = (link == ChainLink::Start).then(|| self.branch_label());
         // `bindOptionalExpression`
-        let inner_true = if is_root { pre_chain } else { on_true };
+        let inner_true = pre_chain.unwrap_or(on_true);
         let saved = (self.true_target, self.false_target);
         (self.true_target, self.false_target) = (inner_true, on_false);
         self.expr(inner, me);
         (self.true_target, self.false_target) = saved;
-        if self.chain_of(inner).is_none() || is_root {
-            let t = self.flow_condition(true, self.flow, inner);
-            self.add_edge(inner_true, t);
-            let f = self.flow_condition(false, self.flow, inner);
-            self.add_edge(on_false, f);
+        if self.chain_of(inner).is_none() || pre_chain.is_some() {
+            self.flow_conditions(inner, inner_true, on_false);
         }
-        if is_root {
+        if let Some(pre_chain) = pre_chain {
             self.flow = self.finish_label(pre_chain);
         }
         // `bindOptionalChainRest`: only reached if the chain hasn't short-circuited.
         (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
-        match self.f[id].kind {
+        match self.f.checked_kind(id) {
             ExprKind::Index { index, .. } => self.expr(index, me),
             ExprKind::Call(c) => {
                 let call = self.f[c];
@@ -5122,17 +5731,14 @@ impl<'f, 's> Binder<'f, 's> {
         }
         (self.true_target, self.false_target) = saved;
         // `IsOutermostOptionalChain`
-        let is_outermost = match parent {
+        let is_outermost = match self.b.parent_of_expr(id) {
             Parent::Expr(p) => self
                 .chain_of(p)
-                .is_none_or(|(before, parent_is_root)| parent_is_root || before != id),
+                .is_none_or(|(before, link)| link == ChainLink::Start || before != id),
             _ => true,
         };
         if is_outermost {
-            let t = self.flow_condition(true, self.flow, id);
-            self.add_edge(on_true, t);
-            let f = self.flow_condition(false, self.flow, id);
-            self.add_edge(on_false, f);
+            self.flow_conditions(id, on_true, on_false);
         }
     }
 
@@ -5161,11 +5767,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // Each side of a comma may be a call that asserts something or never returns.
             if op == BinOp::Comma {
-                self.maybe_call_flow(left);
+                self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
             if op == BinOp::Comma {
-                self.maybe_call_flow(right);
+                self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {
                 Parent::Expr(parent) if node != root => node = parent,
@@ -5251,14 +5857,14 @@ impl<'f, 's> Binder<'f, 's> {
                 self.false_target = FlowId::NONE;
                 self.expr(right, me);
                 self.assignment_target(left);
-                let t = self.flow_condition(true, self.flow, id);
-                self.add_edge(on.0, t);
-                let f = self.flow_condition(false, self.flow, id);
-                self.add_edge(on.1, f);
+                self.flow_conditions(id, on.0, on.1);
             } else {
                 self.condition(right, me, on.0, on.1);
             }
             self.scope_change_of = scope_change_of;
+            if node != id {
+                self.leave_expr(node);
+            }
         }
         // `bindBinaryExpressionFlow`: the outcome makes no difference afterwards, unless an
         // assignment occurred along the way.
@@ -5292,11 +5898,21 @@ impl<'f, 's> Binder<'f, 's> {
         // The literal only gets symbols if a name occurs twice or is computed, or if
         // `symbol_of_enclosing_literal` requests them. Otherwise `PropSource::Literal` serves as each
         // member's symbol.
-        let names: SmallVec<[PropKey; 16]> = props.iter().map(|p| self.f[p].key).collect();
-        let plain_names = names.iter().filter_map(|key| key.name());
-        if names.iter().any(|key| matches!(key, PropKey::Computed(_)))
-            || !number_repeated(&plain_names.collect::<SmallVec<[Atom; 16]>>()).is_empty()
-        {
+        let mut has_computed_name = false;
+        let mut plain_names: SmallVec<[Atom; 16]> = SmallVec::new();
+        for prop in &self.f.props[props.range()] {
+            match prop.key {
+                PropKey::Name(name) | PropKey::Private(name) => plain_names.push(name),
+                PropKey::Computed(_) => has_computed_name = true,
+                PropKey::None => {}
+            }
+        }
+        let is_name_repeated = if plain_names.spilled() {
+            !number_repeated(&plain_names).is_empty()
+        } else {
+            has_repeated_name(&plain_names)
+        };
+        if has_computed_name || is_name_repeated {
             self.bind_object_literal(owner);
         }
         let in_pattern = self.in_assignment_pattern;

@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 
 const Markdown = Bun.markdown;
@@ -427,7 +428,48 @@ describe("Bun.markdown buffer input", () => {
     expect((input.buffer as ArrayBuffer).detached).toBe(true);
   });
 
+  test.each([
+    [
+      "a large view whose buffer was never read",
+      (bytes: Buffer) => {
+        const view = new Uint8Array(bytes);
+        return { view, release: () => view.buffer.transfer(0) };
+      },
+    ],
+    [
+      "a view of a WebAssembly.Memory",
+      (bytes: Buffer) => {
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        const view = new Uint8Array(memory.buffer, 0, bytes.length);
+        view.set(bytes);
+        return { view, release: () => (memory.grow(1), new Uint8Array(memory.buffer).fill(0x78)) };
+      },
+    ],
+  ])("renders what %s held when the call began", (_, create) => {
+    const source = "# a\n\n" + Buffer.alloc(40_000, "paragraph\n\n").toString();
+    const { view, release } = create(Buffer.from(source));
+    const result = Markdown.render(view, {
+      heading: (children: string) => {
+        release();
+        for (let i = 0; i < 8; i++) new Uint8Array(source.length).fill(0x78);
+        return children;
+      },
+    });
+    expect(result).toBe(Markdown.render(source, {}));
+  });
+
+  test("the copy of a WebAssembly.Memory does not bring the next collection closer", () => {
+    const view = new Uint8Array(new WebAssembly.Memory({ initial: 32 }).buffer).fill(0x0a);
+    view.set(Buffer.from("# a"));
+    Bun.gc(true);
+    const before = heapStats().extraMemorySize;
+    let during: number | undefined;
+    Markdown.render(view, { heading: () => ((during = heapStats().extraMemorySize), "") });
+    expect(during! - before).toBeLessThan(view.length / 2);
+  });
+
   // A pin prevents a detach but not a shrink, and `resize()` unmaps the trimmed pages.
+  // The options are read before the bytes, so a getter that shrinks the input leaves nothing to render.
   describe("survives a resizable input that shrinks during the call", () => {
     const source = "# Hello\n\nworld **bold**\n";
 
@@ -447,7 +489,7 @@ describe("Bun.markdown buffer input", () => {
           return true;
         },
       };
-      expect(Markdown.html(view, options)).toBe(Markdown.html(source, { autolinks: true }));
+      expect(Markdown.html(view, options)).toBe(Markdown.html("", { autolinks: true }));
       expect(buffer.byteLength).toBe(0);
     });
 
@@ -459,7 +501,7 @@ describe("Bun.markdown buffer input", () => {
           return false;
         },
       };
-      expect(Markdown.ansi(view, theme)).toBe(Markdown.ansi(source, { colors: false }));
+      expect(Markdown.ansi(view, theme)).toBe(Markdown.ansi("", { colors: false }));
       expect(buffer.byteLength).toBe(0);
     });
 
@@ -487,7 +529,7 @@ describe("Bun.markdown buffer input", () => {
         },
       };
       expect(Markdown.react(view, undefined, options)).toEqual(
-        Markdown.react(source, undefined, { reactVersion: 18, autolinks: true }),
+        Markdown.react("", undefined, { reactVersion: 18, autolinks: true }),
       );
       expect(buffer.byteLength).toBe(0);
     });

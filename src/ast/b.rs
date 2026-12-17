@@ -2,7 +2,7 @@ use crate::StoreRef;
 use crate::base::Ref;
 use crate::binding::Binding;
 use crate::expr::Expr;
-use crate::{ArrayBinding, ExprNodeIndex, flags};
+use crate::{ArrayBinding, ExprNodeIndex, Symbol, flags};
 
 /// B is for Binding! Bindings are on the left side of variable
 /// declarations (s_local), which is how destructuring assignments
@@ -118,30 +118,15 @@ impl Object {
 impl B {
     /// This hash function is currently only used for React Fast Refresh transform.
     /// This doesn't include the `is_single_line` properties, as they only affect whitespace.
-    pub fn write_to_hasher<H, S>(&self, hasher: &mut H, symbol_table: &mut S)
+    pub fn write_to_hasher<H>(&self, hasher: &mut H, symbol_table: &[Symbol])
     where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
-        // `symbol_table: anytype` — forwarded to `Ref::get_symbol` and
-        // `Expr::Data::write_to_hasher`; bound mirrors `Expr::Data::write_to_hasher`.
     {
-        // Local mirror of `bun.writeAnyToHasher`. Rust tuples have
-        // *uninitialized* padding bytes (e.g. `(Tag /*u8*/, usize)` has 7 on
-        // 64-bit), so forming a `&[u8]` over them is UB. Instead we feed each
-        // scalar field individually and bound on `NoUninit` so the compiler
-        // proves every byte is initialized — same pattern as
-        // `expr::Data::write_to_hasher`. The hash is only used in-process for
-        // React Fast Refresh.
-        #[inline(always)]
-        fn raw<H: bun_core::Hasher + ?Sized, T: bun_core::NoUninit>(h: &mut H, v: T) {
-            h.update(bun_core::bytes_of(&v));
-        }
+        // Each scalar is fed on its own: a tuple of them would have padding.
+        use bun_core::write_any_to_hasher as raw;
         match self {
             B::BIdentifier(id) => {
-                let ref_ = id.r#ref;
-                // `original_name` is an arena-owned slice valid for the
-                // parser/AST arena that `symbol_table` borrows from.
-                let original_name = ref_.get_symbol(symbol_table).original_name.slice();
+                let original_name = symbol_table[id.r#ref.inner_index() as usize].original_name;
                 raw(hasher, self.tag() as u8);
                 raw(hasher, original_name.len());
                 hasher.update(original_name);

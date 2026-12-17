@@ -33,10 +33,10 @@ enum Context {
     Prop,
 }
 
-const MISSING_PARENS: Message = Message::new("missingParens", "Missing parentheses around multilines JSX");
-const EXTRA_PARENS: Message = Message::new("extraParens", "Expected no parentheses around multilines JSX");
-const PARENS_ON_NEW_LINES: Message =
-    Message::new("parensOnNewLines", "Parentheses around JSX should be on separate lines");
+const MISSING_PARENS: &Message = &Message::new("missingParens", "Missing parentheses around multilines JSX");
+const EXTRA_PARENS: &Message = &Message::new("extraParens", "Expected no parentheses around multilines JSX");
+const PARENS_ON_NEW_LINES: &Message =
+    &Message::new("parensOnNewLines", "Parentheses around JSX should be on separate lines");
 
 impl Rule for JsxWrapMultilines {
     const META: Meta = Meta::plugin(Plugin::React, "jsx-wrap-multilines", Kind::None).fixable(Fixable::Code);
@@ -69,7 +69,8 @@ impl Rule for JsxWrapMultilines {
             return;
         };
         let (file, span) = (cx.file(), node.span());
-        let report = |message| cx.report(node, message).listened_on(node.parent()).on_exit(context == Context::Arrow);
+        let when = if context == Context::Arrow { When::Leaving } else { When::Entering };
+        let report = |message| cx.report(node, message).listened_on(node.parent()).when(when);
         match self.get_option(context) {
             Wrap::Ignore => {}
             Wrap::Parens => {

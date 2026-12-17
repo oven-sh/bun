@@ -661,6 +661,40 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test("import source binds the WebAssembly.Module of a file and does not evaluate a module that has none", async () => {
+      using dir = tempDir("repl-import-source", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.__depRan = (globalThis.__depRan ?? 0) + 1; export default "dep";`,
+      });
+      const url = (name: string) => JSON.stringify(Bun.pathToFileURL(path.join(String(dir), name)).href);
+      const { outputs, stderr, exitCode } = await runRepl([
+        `import source w from ${url("add.wasm")}`,
+        "[w instanceof WebAssembly.Module, new WebAssembly.Instance(w).exports.add(2, 3)]",
+        `w === await import.source(${url("add.wasm")})`,
+        `import source s from ${url("dep.mjs")}`,
+        "globalThis.__depRan",
+        // An evaluation phase import of the same module runs it, once.
+        `import d from ${url("dep.mjs")}`,
+        `import again from ${url("dep.mjs")}`,
+        "[d, again, globalThis.__depRan]",
+        ".exit",
+      ]);
+      expect(outputs).toEqual([
+        // The binding, which the next line looks at.
+        expect.any(String),
+        "[ true, 5 ]",
+        "true",
+        expect.stringMatching(/^SyntaxError: .*\n code: "ERR_SOURCE_PHASE_NOT_DEFINED"/),
+        "undefined",
+        '"dep"',
+        '"dep"',
+        '[ "dep", "dep", 1 ]',
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("require", () => {
@@ -803,6 +837,43 @@ describe.concurrent("Bun REPL", () => {
         ".exit",
       ]);
       expect(outputs).toEqual(["undefined", '"hi world"', "{\n  x: 1,\n  y: 2,\n}"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test('"use strict" still applies when another directive comes first', async () => {
+      // The second line is the sloppy control: `this` is the global object.
+      const { outputs, stderr, exitCode } = await runRepl([
+        `"use client"; "use strict"; (function () { return this === undefined; })()`,
+        `"use client"; (function () { return this === undefined; })()`,
+        ".exit",
+      ]);
+      expect(outputs).toEqual(["true", "false"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test('an escaped "use strict" is a directive without a meaning', async () => {
+      const { outputs, stderr, exitCode } = await runRepl([
+        // It does not end the prologue: the "use strict" after it applies.
+        `"use\\x20strict"; "use strict"; (function () { return typeof this; })()`,
+        // Alone, it does not make the line strict.
+        `"use\\x20strict"; (function () { return typeof this; })()`,
+        // As the last statement, its value is the result of the line.
+        `"use\\x20strict"`,
+        ".exit",
+      ]);
+      expect(outputs).toEqual(['"undefined"', '"object"', '"use strict"']);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test("a directive with both kinds of quotes does not end the prologue", async () => {
+      const { outputs, stderr, exitCode } = await runRepl([
+        `"it's \\"quoted\\""; "use strict"; (function () { return typeof this; })()`,
+        ".exit",
+      ]);
+      expect(outputs).toEqual(['"undefined"']);
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
@@ -1991,6 +2062,40 @@ describe.concurrent("--interactive", () => {
       expect(stdout).toContain("Welcome to Bun");
       expect(stdout + stderr).toMatch(/SyntaxError/);
       expect(exitCode).toBe(1);
+    },
+    interactiveTimeout,
+  );
+
+  // The REPL's import callback loads at the phase of the call, and a package name resolves from the working directory. A WebAssembly.Module is no vm.Module, which is what node:vm wants from a callback.
+  test(
+    "import.defer() gives a deferred namespace, and import.source() runs the loader",
+    async () => {
+      using dir = tempDir("interactive-import-phases", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.depRan = (globalThis.depRan ?? 0) + 1; export const value = 1;`,
+        "node_modules/pkg/package.json": `{ "name": "pkg", "type": "module", "main": "index.js" }`,
+        "node_modules/pkg/index.js": `export const value = "from pkg";`,
+      });
+      // The REPL's own parser for top-level await does not know the calls yet, as in Node.js, so they are in a line without await.
+      const { stdout, stderr, exitCode } = await runInteractive(
+        [],
+        [
+          `globalThis.results = Promise.all([` +
+            `import.defer("./dep.mjs").then(ns => [Object.prototype.toString.call(ns), globalThis.depRan, ns.value, globalThis.depRan]), ` +
+            `import.source("./missing.wasm").catch(error => error.code), ` +
+            `import.source("./add.wasm").catch(error => error.code), ` +
+            `import.defer("pkg").then(ns => ns.value, error => error.code)]); 0`,
+          `JSON.stringify(await globalThis.results)`,
+          "",
+        ].join("\n"),
+        { cwd: String(dir) },
+      );
+      expect(stdout).toContain(
+        `> '[["[object Deferred Module]",null,1,1],"ERR_MODULE_NOT_FOUND","ERR_VM_MODULE_NOT_MODULE","from pkg"]'\n`,
+      );
+      expect(stderr).not.toContain("error");
+      expect(exitCode).toBe(0);
     },
     interactiveTimeout,
   );

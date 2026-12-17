@@ -5,7 +5,6 @@
 #include "BunGlobalScope.h"
 
 #include <JavaScriptCore/JSFunction.h>
-#include <JavaScriptCore/JSGlobalProxy.h>
 #include <JavaScriptCore/VM.h>
 
 #include "headers-handwritten.h"
@@ -50,9 +49,23 @@ NodeVMGlobalObject* getGlobalObjectFromContext(JSGlobalObject* globalObject, JSV
 JSC::EncodedJSValue INVALID_ARG_VALUE_VM_VARIATION(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::ASCIILiteral name, JSC::JSValue value);
 // For vm.compileFunction we need to return an anonymous function expression. This code is adapted from/inspired by JSC::constructFunction, which is used for function declarations.
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope);
-JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin);
+JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSC::ModulePhase);
+// The name of the phase of an import: "source" and "evaluation" are the names of Node, which has none yet for a deferred import.
+inline ASCIILiteral importPhaseName(JSC::ModulePhase phase)
+{
+    switch (phase) {
+    case JSC::ModulePhase::Source:
+        return "source"_s;
+    case JSC::ModulePhase::Defer:
+        return "defer"_s;
+    case JSC::ModulePhase::Evaluation:
+        break;
+    }
+    return "evaluation"_s;
+}
 bool isContext(JSC::JSGlobalObject* globalObject, JSValue);
-bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue& contextArg);
+// Returns false for an invalid `contextArg`. `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
+bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject);
 bool isUseMainContextDefaultLoaderConstant(JSC::JSGlobalObject* globalObject, JSValue value);
 
 } // namespace NodeVM
@@ -91,7 +104,6 @@ class NodeVMContextOptions final {
 public:
     bool allowStrings = true;
     bool allowWasm = true;
-    bool notContextified = false;
     // microtaskMode: "afterEvaluate" — the context gets its own microtask
     // queue, drained only after each script/module evaluation (Node's
     // own_microtask_queue contextify behavior).
@@ -103,12 +115,14 @@ class NodeVMGlobalObject final : public Bun::GlobalScope {
 public:
     using Base = Bun::GlobalScope;
 
+    // ProhibitsPropertyCaching is needed even without a contextified object, since an inline cache calls accessors with the scope as `this`.
     static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetOwnPropertySlot | JSC::InterceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero | JSC::OverridesPut | JSC::OverridesGetOwnPropertyNames | JSC::GetOwnPropertySlotMayBeWrongAboutDontEnum | JSC::ProhibitsPropertyCaching;
     static constexpr JSC::DestructionMode needsDestruction = NeedsDestruction;
 
     template<typename, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm);
-    static NodeVMGlobalObject* create(JSC::VM& vm, JSC::Structure* structure, NodeVMContextOptions options, JSValue importer);
-    static Structure* createStructure(JSC::VM& vm, JSC::JSValue prototype);
+    // `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
+    static NodeVMGlobalObject* create(JSC::VM& vm, NodeVMContextOptions options, JSValue importer, JSObject* contextifiedObject);
+    static Structure* createStructure(JSC::VM& vm);
     static const JSC::GlobalObjectMethodTable& globalObjectMethodTable();
 
     DECLARE_INFO;
@@ -118,9 +132,9 @@ public:
 
     void finishCreation(JSC::VM&);
     static void destroy(JSCell* cell);
-    void setContextifiedObject(JSC::JSObject* contextifiedObject);
     JSObject* contextifiedObject() const { return m_sandbox.get(); }
-    bool isNotContextified() const { return m_contextOptions.notContextified; }
+    // The object vm.createContext() returns for this context.
+    JSObject* contextObject() const { return m_sandbox ? m_sandbox.get() : globalThis(); }
     bool hasOwnMicrotaskQueue() const { return m_contextOptions.ownMicrotaskQueue; }
     // Performs a microtask checkpoint on this context's own queue
     // (microtaskMode: "afterEvaluate" contexts only; no-op otherwise).
@@ -134,7 +148,8 @@ public:
     static void getOwnPropertyNames(JSObject*, JSGlobalObject*, JSC::PropertyNameArrayBuilder&, JSC::DontEnumPropertiesMode);
     static bool defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow);
     static bool deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSC::DeletePropertySlot& slot);
-    static JSC::JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin&, bool deferred);
+    static bool setPrototype(JSObject*, JSGlobalObject*, JSValue prototype, bool shouldThrowIfCantSet);
+    static JSC::JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin&, JSC::ModulePhase);
 
 private:
     // The contextified object that acts as the global proxy
@@ -143,39 +158,15 @@ private:
     NodeVMContextOptions m_contextOptions {};
 
     NodeVMGlobalObject(VM& vm, Structure* structure, NodeVMContextOptions contextOptions, JSValue importer);
-
-    bool putOwnOrInherited(JSGlobalObject*, JSC::PropertyName, JSC::JSValue, JSC::PutPropertySlot&);
-};
-
-// The `globalThis` of a vm context. JSC doesn't support a Proxy in the prototype chain of a global object,
-// so the global object has no prototype, and its proxy has the prototype that scripts see and set.
-class NodeVMGlobalProxy final : public JSC::JSGlobalProxy {
-public:
-    using Base = JSC::JSGlobalProxy;
-
-    static constexpr unsigned StructureFlags = Base::StructureFlags & ~JSC::OverridesGetPrototype;
-
-    DECLARE_INFO;
-
-    static NodeVMGlobalProxy* create(JSC::VM&, NodeVMGlobalObject* target);
-
-    using JSC::JSObject::getPrototype;
-    using JSC::JSObject::setPrototype;
-
-private:
-    NodeVMGlobalProxy(JSC::VM& vm, JSC::Structure* structure, JSC::JSGlobalObject* target)
-        : Base(vm, structure, target)
-    {
-    }
 };
 
 // Helper functions to create vm contexts and run code
 JSC::JSValue createNodeVMBinding(Zig::GlobalObject*);
-Structure* createNodeVMGlobalObjectStructure(JSC::VM&);
 void configureNodeVM(JSC::VM&, Zig::GlobalObject*);
 
 // VM module functions
 JSC_DECLARE_HOST_FUNCTION(vmModule_createContext);
 JSC_DECLARE_HOST_FUNCTION(vmModule_isContext);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetNewContextsHaveGC);
 
 } // namespace Bun

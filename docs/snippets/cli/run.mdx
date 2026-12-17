@@ -73,6 +73,14 @@ bun run <file or script>
   Use less memory, but run garbage collection more often
 </ParamField>
 
+<ParamField path="--aot" type="boolean">
+  Check the program like <code>bun compile</code> does, then run it with built-in objects read-only. Experimental
+</ParamField>
+
+<ParamField path="--aot-allow-code-from-disk" type="boolean">
+  With <code>--aot</code>: check the program like <code>bun compile --aot-allow-code-from-disk</code> does
+</ParamField>
+
 <ParamField path="--expose-gc" type="boolean">
   Expose <code>gc()</code> on the global object. Has no effect on <code>Bun.gc()</code>
 </ParamField>
@@ -115,6 +123,11 @@ bun run <file or script>
 
 <ParamField path="--check" type="boolean">
   Type check before running. Nothing runs if there are type errors. See <a href="/runtime/check">bun check</a>
+</ParamField>
+
+<ParamField path="--runExternalCode" type="boolean">
+  With <code>--check</code>: run the programs from <code>node_modules</code> that <code>contentMappers</code> in
+  tsconfig.json lists. See <a href="/runtime/check#vue-svelte-astro-and-other-file-types">content mappers</a>
 </ParamField>
 
 <ParamField path="--watch" type="boolean">

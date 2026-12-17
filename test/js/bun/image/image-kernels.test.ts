@@ -962,6 +962,10 @@ describe("Floyd–Steinberg dither", () => {
     const black: Px = [0, 0, 0, 255];
     const top = (x: number): Px => (x < 32 ? [255, 255, 255, 255] : [128, 128, 128, 255]);
     const data = await ditherBack(64, 64, (x, y) => (y < 32 ? top(x) : black), 2);
+    // The premise: no entry is white.
+    const seen = new Set<number>();
+    for (let i = 0; i < data.length; i += 4) seen.add(data[i]);
+    expect([...seen].sort((a, b) => a - b)).toEqual([0, 192]);
     // Rows 32 and 33 take the error of the last row above them.
     expect(displaced(data, 64, 34, black)).toBe(0);
   });

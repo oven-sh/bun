@@ -395,10 +395,13 @@ export async function startRawWssServer(
  * renegotiation) it sends "after renegotiation", then replies to the client's next
  * frame (its Close frame) with Close 1000. With "behind a message" it sends
  * "renegotiating" right before it asks for the renegotiation, and echoes one more
- * short frame after "after renegotiation". It runs in real node because a
- * BoringSSL server cannot renegotiate, so skip the test when `nodeExe()` is null.
+ * short frame after "after renegotiation". With "and ends" it sends its close_notify
+ * right behind the request. It runs in real node because a BoringSSL server cannot
+ * renegotiate, so skip the test when `nodeExe()` is null.
  */
-export async function startRenegotiatingWssServer(when: "before the 101" | "after the 101" | "behind a message") {
+export async function startRenegotiatingWssServer(
+  when: "before the 101" | "after the 101" | "behind a message" | "and ends",
+) {
   const server = Bun.spawn({
     cmd: [
       nodeExe()!,
@@ -412,7 +415,8 @@ export async function startRenegotiatingWssServer(when: "before the 101" | "afte
             socket.on("error", () => {});
             const renegotiate = then =>
               socket.renegotiate({ rejectUnauthorized: false }, err => (err ? socket.destroy(err) : then()));
-            const send = payload => socket.write(Buffer.concat([Buffer.from([0x81, payload.length]), Buffer.from(payload)]));
+            const send = (payload, sent) =>
+              socket.write(Buffer.concat([Buffer.from([0x81, payload.length]), Buffer.from(payload)]), sent);
             const closeOnNextFrame = () => socket.once("data", () => socket.end(Buffer.from([0x88, 0x02, 0x03, 0xe8])));
             const greet = () => {
               send("after renegotiation");
@@ -441,10 +445,11 @@ export async function startRenegotiatingWssServer(when: "before the 101" | "afte
                 socket.once("data", greet);
                 renegotiate(answer);
               } else if (process.env.WHEN === "behind a message") {
-                socket.once("data", () => {
-                  send("renegotiating");
-                  renegotiate(greetThenEcho);
-                });
+                // renegotiate() overtakes a write that waits behind the 101's, which may not have completed yet.
+                socket.once("data", () => send("renegotiating", () => renegotiate(greetThenEcho)));
+                answer();
+              } else if (process.env.WHEN === "and ends") {
+                socket.once("data", () => (renegotiate(greet), socket.end()));
                 answer();
               } else {
                 socket.once("data", () => renegotiate(greet));

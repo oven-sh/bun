@@ -47,6 +47,28 @@ pub mod api {
             __ComptimeStringMap_UNHANDLED_REJECTIONS_MAP(());
     }
 
+    /// `allowedHosts`: the dev server's `Host` check, from bunfig or `Bun.serve()`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub enum AllowedHosts {
+        /// Only `localhost`, `*.localhost`, IP literals, and the bound `hostname`.
+        #[default]
+        BuiltIn,
+        /// Hostnames without a port. A leading `.` also matches every subdomain.
+        List(Vec<Box<[u8]>>),
+        /// `allowedHosts = true`: every `Host` header is accepted.
+        Any,
+    }
+
+    impl AllowedHosts {
+        /// Rejects `""`, `"."`, and entries with a scheme, port, path, or glob. A `Host` header has the `xn--` form of a name that is not ASCII.
+        pub fn is_valid_entry(entry: &[u8]) -> bool {
+            !entry.is_empty()
+                && entry != b"."
+                && entry.is_ascii()
+                && bun_core::strings::index_of_any(entry, b":/?#*\t\r\n ").is_none()
+        }
+    }
+
     /// The CLI/bunfig-populated option bag that `BundleOptions::from_api`
     /// projects into bundler options.
     ///
@@ -59,8 +81,12 @@ pub mod api {
     pub struct TransformOptions {
         /// jsx
         pub jsx: Option<Jsx>,
+        /// `--jsx-side-effects`, which must not set `jsx`: that takes the place of the root tsconfig.json.
+        pub jsx_side_effects: bool,
         /// tsconfig_override
         pub tsconfig_override: Option<Box<[u8]>>,
+        /// The text of a tsconfig.json, in place of `tsconfig_override`.
+        pub tsconfig_raw: Option<Box<[u8]>>,
         /// origin
         pub origin: Option<Box<[u8]>>,
         /// absolute_working_dir
@@ -75,10 +101,6 @@ pub mod api {
         pub preserve_symlinks: Option<bool>,
         /// entry_points
         pub entry_points: Vec<Box<[u8]>>,
-        /// write
-        pub write: Option<bool>,
-        /// inject
-        pub inject: Vec<Box<[u8]>>,
         /// output_dir
         pub output_dir: Option<Box<[u8]>>,
         /// external
@@ -89,18 +111,12 @@ pub mod api {
         pub main_fields: Vec<Box<[u8]>>,
         /// target
         pub target: Option<Target>,
-        /// serve
-        pub serve: Option<bool>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order
         pub extension_order: Vec<Box<[u8]>>,
-        /// no_summary
-        pub no_summary: Option<bool>,
-        /// disable_hmr
-        pub disable_hmr: bool,
         /// port
         pub port: Option<u16>,
         /// logLevel
@@ -124,7 +140,10 @@ pub mod api {
         pub serve_splitting: bool,
         pub serve_public_path: Option<Box<[u8]>>,
         pub serve_hmr: Option<bool>,
+        /// `[serve.static] allowedHosts = ["mybox.local"]` or `= true`
+        pub serve_allowed_hosts: AllowedHosts,
         pub serve_define: Option<StringMap>,
+        pub serve_css_target: Vec<Box<[u8]>>,
         pub serve_sourcemap: Option<SourceMapMode>,
 
         /// from `--no-addons`. `None` == `true`.
@@ -133,6 +152,10 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--console-depth` or `console.depth` in bunfig.toml.
+        pub console_depth: Option<u16>,
+        /// from `--silent` or `run.silent` in bunfig.toml.
+        pub silent: bool,
 
         pub bunfig_path: Box<[u8]>,
     }
@@ -260,8 +283,6 @@ pub mod api {
         pub cache_directory: Option<Box<[u8]>>,
         /// dry_run
         pub dry_run: Option<bool>,
-        /// force
-        pub force: Option<bool>,
         /// save_dev
         pub save_dev: Option<bool>,
         /// save_optional
@@ -311,25 +332,28 @@ pub mod api {
         /// Resolves `path` against `dir`, the directory of the config file that sets it or the
         /// directory it was typed in. As in npm, `~` and `~/<rest>` expand to the home directory.
         pub fn resolve_path(dir: &[u8], path: &[u8]) -> Box<[u8]> {
-            use bun_paths::resolve_path::{join_abs_string_buf_checked, platform};
+            use bun_paths::portable;
 
             let home = bun_core::env_var::HOME.get_not_empty();
             if let ([b'~', rest @ ..], Some(home)) = (path, home)
-                && rest
-                    .first()
-                    .is_none_or(|&c| bun_core::path_sep::is_sep_any(c))
+                && rest.first().is_none_or(|&c| portable::is_sep(c))
             {
-                return [home, rest].concat().into();
+                return [home, &portable::from_portable_rooted(rest)]
+                    .concat()
+                    .into();
             }
             // An empty path means the option is unset, so it must stay empty.
             if path.is_empty() || bun_paths::is_absolute(path) || !bun_paths::is_absolute(dir) {
                 return path.into();
             }
-            let mut buf = bun_paths::path_buffer_pool::get();
-            // A joined path that does not fit in `buf` could not be opened anyway, so keep `path`.
-            join_abs_string_buf_checked::<platform::Auto>(dir, &mut buf[..], &[path])
-                .unwrap_or(path)
-                .into()
+            let mut resolved = bun_paths::Path::resolve(&[dir, path]);
+            // As an import, `./scanner/` is the directory and `./scanner` can be `scanner.ts`.
+            resolved.copy_trailing_sep_from(path);
+            // A path that is too long could not be opened anyway, so keep `path`.
+            if resolved.len() > bun_paths::MAX_PATH_BYTES {
+                return path.into();
+            }
+            resolved.as_bytes().into()
         }
     }
 
@@ -391,6 +415,11 @@ pub mod api {
         json5 = 20,
         md = 21,
         xml = 22,
+        binary = 23,
+        empty = 24,
+        copy = 25,
+        local_css = 26,
+        global_css = 27,
     }
 
     impl Loader {
@@ -422,6 +451,11 @@ pub mod api {
                 20 => Loader::json5,
                 21 => Loader::md,
                 22 => Loader::xml,
+                23 => Loader::binary,
+                24 => Loader::empty,
+                25 => Loader::copy,
+                26 => Loader::local_css,
+                27 => Loader::global_css,
                 _ => Loader::_none,
             }
         }
@@ -436,13 +470,21 @@ pub mod api {
         Classic = 2,
     }
 
-    /// JSX transform configuration (factory, fragment, runtime, …).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum JsxOrigin {
+        #[default]
+        Default,
+        Stated,
+    }
+
+    /// What bunfig.toml, the `--jsx-*` flags or `Bun.build({ jsx })` state. An empty name and `JsxRuntime::_none` are not stated.
     #[derive(Clone, Debug, Default)]
     pub struct Jsx {
         pub factory: Box<[u8]>,
         pub runtime: JsxRuntime,
         pub fragment: Box<[u8]>,
         pub development: bool,
+        pub development_origin: JsxOrigin,
         pub import_source: Box<[u8]>,
         pub side_effects: bool,
     }

@@ -17,21 +17,21 @@ pub struct NoRestrictedExports {
     namespace_from: bool,
 }
 
-const RESTRICTED_NAMED: Message = Message::new(
+const RESTRICTED_NAMED: &Message = &Message::new(
     "restrictedNamed",
     "'{{name}}' is restricted from being used as an exported name.",
 );
-const RESTRICTED_DEFAULT: Message =
-    Message::new("restrictedDefault", "Exporting 'default' is restricted.");
+const RESTRICTED_DEFAULT: &Message =
+    &Message::new("restrictedDefault", "Exporting 'default' is restricted.");
 /// oxlint's messages for the forms other than `export default`.
-const RESTRICTED_NAMED_AS_DEFAULT: Message =
-    Message::new("restrictedDefault", "Exporting named value as default is restricted.");
-const RESTRICTED_DEFAULT_FROM: Message =
-    Message::new("restrictedDefault", "Reexporting 'default' export is restricted.");
-const RESTRICTED_NAMED_FROM: Message =
-    Message::new("restrictedDefault", "Reexporting named export as default is restricted.");
-const RESTRICTED_NAMESPACE_FROM: Message =
-    Message::new("restrictedDefault", "Reexporting namespace as default is restricted.");
+const RESTRICTED_NAMED_AS_DEFAULT: &Message =
+    &Message::new("restrictedDefault", "Exporting named value as default is restricted.");
+const RESTRICTED_DEFAULT_FROM: &Message =
+    &Message::new("restrictedDefault", "Reexporting 'default' export is restricted.");
+const RESTRICTED_NAMED_FROM: &Message =
+    &Message::new("restrictedDefault", "Reexporting named export as default is restricted.");
+const RESTRICTED_NAMESPACE_FROM: &Message =
+    &Message::new("restrictedDefault", "Reexporting namespace as default is restricted.");
 
 impl NoRestrictedExports {
     fn is_restricted_name(&self, name: Name) -> bool {
@@ -44,7 +44,7 @@ impl NoRestrictedExports {
     /// statement.
     fn check_declared_name<'a>(&self, name: Name<'a>, at: Span, statement: Stmt<'a>, cx: &Cx<'a, Self>) {
         if self.is_restricted_name(name) {
-            let location = if cx.language().is_oxlint { statement.span() } else { at };
+            let location = if cx.language().is_oxlint() { statement.span() } else { at };
             cx.report(location, RESTRICTED_NAMED).data("name", name);
         }
     }
@@ -54,15 +54,15 @@ impl NoRestrictedExports {
     fn check_exported_name<'a>(
         &self,
         exported: Ident<'a>,
-        (restricts_default, oxlint_message): (bool, Message),
+        (restricts_default, oxlint_message): (bool, &'static Message),
         statement: Stmt<'a>,
         cx: &Cx<'a, Self>,
     ) {
-        let location = if cx.language().is_oxlint { statement.span() } else { exported.span() };
+        let location = if cx.language().is_oxlint() { statement.span() } else { exported.span() };
         if self.is_restricted_name(exported.name()) {
             cx.report(location, RESTRICTED_NAMED).data("name", exported);
         } else if restricts_default && exported.name().is("default") {
-            cx.report(location, if cx.language().is_oxlint { oxlint_message } else { RESTRICTED_DEFAULT });
+            cx.report(location, if cx.language().is_oxlint() { oxlint_message } else { RESTRICTED_DEFAULT });
         }
     }
 
@@ -132,7 +132,7 @@ impl NoRestrictedExports {
                             true => declaration.binding_span(),
                             false => binding.span(),
                         };
-                        let location = if cx.language().is_oxlint { statement.span() } else { at };
+                        let location = if cx.language().is_oxlint() { statement.span() } else { at };
                         cx.report(location, RESTRICTED_NAMED).data("name", name);
                     });
                 }

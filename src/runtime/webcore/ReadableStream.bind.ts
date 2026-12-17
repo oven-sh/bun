@@ -1,23 +1,30 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 
-const method = { returns: b.any, capability: "js", throws: true } as const;
+const js = { capability: "js", throws: true } as const;
+const read = { returns: b.any.returning("Promise"), ...js } as const;
 
 const members = {
   cancel: { capability: "js", length: 1, rustName: "cancel_from_js" },
-  drain: { ...method, length: 1 },
-  isClosed: { getter: b.bool },
-  pull: { ...method, args: { view: b.any, flags: b.any }, passThis: true, length: 1 },
-  start: { ...method, length: 1 },
+  drain: { returns: b.any.returning("Uint8Array", "undefined"), ...js, length: 1, rustName: "drain_from_js" },
+  isClosed: { getter: b.bool, pure: true },
+  pull: {
+    ...js,
+    args: { view: b.any, flags: b.any },
+    returns: b.any.returning("number", "boolean", "Promise", "Uint8Array", "undefined"),
+    passThis: true,
+    length: 1,
+  },
+  start: { returns: b.any.returning("number", "Uint8Array", "undefined"), ...js, length: 1 },
   updateRef: { args: { enable: b.bool.loose } },
 } as const;
 
 /** Reads the whole stream. */
 const buffered = {
-  arrayBuffer: method,
-  blob: method,
-  bytes: method,
-  json: method,
-  text: method,
+  arrayBuffer: read,
+  blob: read,
+  bytes: read,
+  json: read,
+  text: read,
 } as const;
 
 const bufferedSource = {
@@ -34,7 +41,7 @@ const bufferedSource = {
   updateRef: members.updateRef,
 } as const;
 
-const source = { refCounted: true, finalize: true, memoryCost: true } as const;
+const source = { refCounted: true, finalize: true, thisValue: "this_jsvalue", memoryCost: true } as const;
 
 /** `owner` roots the peer that produces into this source, `sinkOwner` the peer it pipes into. */
 const internalFields = ["pendingPromise", "closeAdapter", "owner", "sinkOwner"] as const;
@@ -50,15 +57,14 @@ export const BlobInternalReadableStreamSource = b.class({
 export const FileInternalReadableStreamSource = b.class({
   ...source,
   rustPath: "crate::webcore::file_reader::Source",
-  /** `lockedStream` is the stream `ReadableStream__lockNative` locked, which `NewSource::end_locked_stream` closes or errors. */
+  /** `lockedStream` is the stream `ReadableStream__tryLockNative` locked, which `NewSource::end_locked_stream` closes or errors. */
   internalFields: [...internalFields, "lockedStream"],
   proto: {
     cancel: members.cancel,
     drain: members.drain,
     isClosed: members.isClosed,
     pull: members.pull,
-    setFlowing: { args: { flag: b.any }, capability: "js" },
-    setRawMode: { args: { flag: b.any }, returns: b.any, capability: "js" },
+    setFlowing: { args: { flag: b.any }, capability: "js", rustName: "set_flowing_from_js" },
     start: members.start,
     updateRef: members.updateRef,
   },

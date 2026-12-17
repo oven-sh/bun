@@ -6,15 +6,11 @@
 //! entry. Mapping is nearest-entry by squared RGBA distance, optionally with
 //! Floyd–Steinberg error diffusion (`dither: true`).
 
-use bun_alloc::AllocError;
-
 pub(crate) struct QuantizeResult {
-    /// `[colors][4]u8` RGBA palette.
+    /// `[colors][4]u8` RGBA palette, of at most the requested `colors`.
     pub palette: Box<[u8]>,
     /// One palette index per input pixel.
     pub indices: Box<[u8]>,
-    /// Actual palette length (≤ requested `colors`).
-    pub colors: u16,
     /// True if any palette entry has alpha < 255 — caller writes a tRNS chunk.
     pub has_alpha: bool,
 }
@@ -27,6 +23,16 @@ unsafe extern "C" {
     -> u32;
 }
 
+/// The index of the RGBA entry of `palette` that is closest to the colour.
+fn nearest_palette(palette: &[u8], [r, g, b, a]: [u8; 4]) -> u8 {
+    let k = (palette.len() / 4) as u32;
+    // SAFETY: the kernel reads `k` entries of four bytes, and channels of 8 bits do not overflow its distance.
+    let index = unsafe {
+        bun_image_nearest_palette(palette.as_ptr(), k, r.into(), g.into(), b.into(), a.into())
+    };
+    u8::try_from(index).unwrap()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
     pub(crate) max_colors: u16,
@@ -37,39 +43,32 @@ pub(crate) struct Options {
     pub(crate) dither: bool,
 }
 
-pub(crate) fn quantize(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    opts: Options,
-) -> Result<QuantizeResult, AllocError> {
-    let (pixels, _) = rgba.as_chunks::<4>();
+pub(crate) fn quantize(rgba: &[u8], w: u32, h: u32, opts: Options) -> QuantizeResult {
+    let max_colors = opts.max_colors;
     // The sums and products below are exact for fewer than 2^32 pixels.
-    let n: usize = u32::try_from(pixels.len()).map_err(|_| AllocError)? as usize;
-    let want: usize = usize::from(opts.max_colors.clamp(1, 256));
+    let n: u32 = u32::try_from(rgba.len() / 4).expect("int cast");
+    let want: u16 = 1.max(max_colors.min(256));
+    let (pixels, _) = rgba.as_chunks::<4>();
 
-    let mut indices: Vec<u8> = try_filled(n)?;
-    let palette: Vec<u8> = match exact_palette(pixels, want, &mut indices) {
+    let mut indices = vec![0u8; n as usize];
+    let palette: Vec<u8> = match exact_palette(pixels, usize::from(want), &mut indices) {
         // Every pixel has its own entry, so there is no error to diffuse.
         Some(palette) => palette,
         None => {
             // At most `want` entries: fewer when transparent pixels hid the colours over the limit.
-            let palette = split_boxes(pixels, want)?;
-            let k: u16 = u16::try_from(palette.len() / 4).expect("int cast");
+            let palette = split_boxes(pixels, usize::from(want));
             if opts.dither {
-                map_floyd_steinberg(rgba, w, h, &palette, k, &mut indices)?;
+                map_floyd_steinberg(rgba, w, h, &palette, &mut indices);
             } else {
-                // Alpha is the top byte of a key: a transparent pixel is searched as `[0; 4]`.
-                map_runs(pixels, &mut indices, |key| {
-                    nearest(&palette, k, if key >> 24 == 0 { 0 } else { key })
+                map_runs(pixels, &mut indices, |pixel| {
+                    nearest_palette(&palette, shown(pixel))
                 });
             }
             palette
         }
     };
 
-    Ok(QuantizeResult {
-        colors: u16::try_from(palette.len() / 4).expect("int cast"),
+    QuantizeResult {
         has_alpha: palette
             .as_chunks::<4>()
             .0
@@ -77,15 +76,7 @@ pub(crate) fn quantize(
             .any(|entry| entry[3] < 255),
         palette: palette.into_boxed_slice(),
         indices: indices.into_boxed_slice(),
-    })
-}
-
-/// `len` default values, or `AllocError` when there is no memory for them.
-fn try_filled<T: Clone + Default>(len: usize) -> Result<Vec<T>, AllocError> {
-    let mut v: Vec<T> = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| AllocError)?;
-    v.resize(len, T::default());
-    Ok(v)
+    }
 }
 
 /// A fully transparent pixel shows no colour: in an image that does not fit, it is `[0; 4]`.
@@ -93,13 +84,13 @@ fn shown(pixel: [u8; 4]) -> [u8; 4] {
     if pixel[3] == 0 { [0; 4] } else { pixel }
 }
 
-/// One slot of an open-addressing table from a colour to its palette index plus 1.
+/// One slot of an open-addressing table from a colour to its palette index.
 #[derive(Clone, Copy, Default)]
 struct Slot {
     /// The pixel's four bytes, little-endian on every target.
     key: u32,
-    /// 0 marks an empty slot.
-    val: u32,
+    index: u8,
+    used: bool,
 }
 
 /// The palette when the image has at most `want` colours, in first-seen order. Fills `indices`.
@@ -116,21 +107,24 @@ fn exact_palette(pixels: &[[u8; 4]], want: usize, indices: &mut [u8]) -> Option<
             _ => {
                 // Multiplicative hash: the top 9 bits depend on every byte of the key.
                 let mut i = (key.wrapping_mul(0x9E37_79B1) >> 23) as usize;
-                while slots[i].val != 0 && slots[i].key != key {
+                while slots[i].used && slots[i].key != key {
                     i = (i + 1) & 511;
                 }
                 let slot = &mut slots[i];
-                if slot.val == 0 {
+                if !slot.used {
                     if seen.len() == want * 4 {
                         return None;
                     }
-                    seen.extend_from_slice(p);
+                    // Fewer than `want` ≤ 256 colours are in `seen`, so the next index fits a byte.
+                    let index = (seen.len() / 4) as u8;
                     *slot = Slot {
                         key,
-                        val: u32::try_from(seen.len() / 4).expect("int cast"),
+                        index,
+                        used: true,
                     };
+                    seen.extend_from_slice(p);
                 }
-                let idx = u8::try_from(slot.val - 1).expect("int cast");
+                let idx = slot.index;
                 last = Some((key, idx));
                 idx
             }
@@ -220,17 +214,11 @@ impl ColorBox {
 }
 
 /// Split the pixels into `want` boxes (fewer if each is one colour). Each box gives one entry.
-fn split_boxes(pixels: &[[u8; 4]], want: usize) -> Result<Vec<u8>, AllocError> {
+fn split_boxes(pixels: &[[u8; 4]], want: usize) -> Vec<u8> {
     // The boxes are ranges of a copy. A cut is a value of a channel: equal colours stay together.
-    let mut pixels: Vec<[u8; 4]> = {
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(pixels.len())
-            .map_err(|_| AllocError)?;
-        copy.extend(pixels.iter().map(|&pixel| shown(pixel)));
-        copy
-    };
+    let mut pixels: Vec<[u8; 4]> = pixels.iter().map(|&pixel| shown(pixel)).collect();
     // Sums per value of the split channel. `cut` leaves it zero.
-    let mut at_value: Vec<Sums> = try_filled(256)?;
+    let mut at_value = vec![Sums::default(); 256];
     let mut all = Moments::default();
     for &pixel in &pixels {
         all.add(pixel);
@@ -277,7 +265,7 @@ fn split_boxes(pixels: &[[u8; 4]], want: usize) -> Result<Vec<u8>, AllocError> {
         let entry = majority(&pixels[b.lo..b.hi]).unwrap_or_else(|| b.moments.mean());
         palette.extend_from_slice(&entry);
     }
-    Ok(palette)
+    palette
 }
 
 /// The colour that more than half of `pixels` have: a flat background stays exact.
@@ -354,25 +342,15 @@ fn cut(pixels: &[[u8; 4]], ch: usize, total: &Moments, at_value: &mut [Sums]) ->
     best.map(|(_, value)| value)
 }
 
-/// Index of the palette entry nearest to the colour `key`, the first one on a tie.
-#[inline]
-fn nearest(palette: &[u8], k: u16, key: u32) -> u8 {
-    let [r, g, b, a] = key.to_le_bytes().map(i32::from);
-    // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-    u8::try_from(unsafe { bun_image_nearest_palette(palette.as_ptr(), u32::from(k), r, g, b, a) })
-        .expect("int cast")
-}
-
 /// Write every pixel's palette index, asking `index_of` once per run of equal pixels.
-fn map_runs(pixels: &[[u8; 4]], indices: &mut [u8], mut index_of: impl FnMut(u32) -> u8) {
-    let mut last: Option<(u32, u8)> = None;
-    for (p, out) in pixels.iter().zip(indices.iter_mut()) {
-        let key = u32::from_le_bytes(*p);
+fn map_runs(pixels: &[[u8; 4]], indices: &mut [u8], mut index_of: impl FnMut([u8; 4]) -> u8) {
+    let mut last: Option<([u8; 4], u8)> = None;
+    for (&pixel, out) in pixels.iter().zip(indices.iter_mut()) {
         *out = match last {
-            Some((last_key, idx)) if last_key == key => idx,
+            Some((last_pixel, idx)) if last_pixel == pixel => idx,
             _ => {
-                let idx = index_of(key);
-                last = Some((key, idx));
+                let idx = index_of(pixel);
+                last = Some((pixel, idx));
                 idx
             }
         };
@@ -392,14 +370,7 @@ fn map_runs(pixels: &[[u8; 4]], indices: &mut [u8], mut index_of: impl FnMut(u32
 /// flips each row, avoiding the directional artefacts a fixed scan produces.
 /// The diffusion itself can't be vectorised (data dependence on the previous
 /// pixel), but the per-pixel palette search goes through the highway kernel.
-fn map_floyd_steinberg(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    palette: &[u8],
-    k: u16,
-    indices: &mut [u8],
-) -> Result<(), AllocError> {
+fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mut [u8]) {
     // Two rows of accumulated error in sixteenths of a level, ×4 channels.
     // `cur` carries error pushed *into* the current row from the row above;
     // `nxt` collects error for the row below.
@@ -411,59 +382,41 @@ fn map_floyd_steinberg(
     let mut y: u32 = 0;
     while y < h {
         let ltr = (y & 1) == 0;
-        let step: i64 = if ltr { 1 } else { -1 };
-        let mut x: i64 = if ltr { 0 } else { i64::from(w) - 1 };
-        while x >= 0 && x < i64::from(w) {
-            let px: usize = y as usize * w as usize + usize::try_from(x).expect("int cast");
-            let off: usize = usize::try_from(x).expect("int cast") * 4;
+        for visited in 0..w {
+            let x = if ltr { visited } else { w - 1 - visited };
+            let px: usize = y as usize * w as usize + x as usize;
+            let off: usize = x as usize * 4;
+            let (left, right) = (off.checked_sub(4), Some(off + 4).filter(|&it| it < stride));
+            let (ahead, behind) = if ltr { (right, left) } else { (left, right) };
 
             // Source + carried error, in sixteenths, kept inside 0..255. `cand`: nearest level.
             let source = shown(pixels[px]);
             let mut wanted: [i32; 4] = [0; 4];
-            let mut cand: [i32; 4] = [0; 4];
+            let mut cand: [u8; 4] = [0; 4];
             for c in 0..4usize {
                 wanted[c] = (16 * i32::from(source[c]) + cur[off + c]).clamp(0, 16 * 255);
-                cand[c] = (wanted[c] + 8) >> 4;
+                cand[c] = ((wanted[c] + 8) >> 4) as u8;
             }
 
-            // SAFETY: palette is a valid `[k*4]u8` buffer; FFI fn is pure.
-            let idx: u8 = u8::try_from(unsafe {
-                bun_image_nearest_palette(
-                    palette.as_ptr(),
-                    u32::from(k),
-                    clamp255(cand[0]),
-                    clamp255(cand[1]),
-                    clamp255(cand[2]),
-                    clamp255(cand[3]),
-                )
-            })
-            .unwrap();
+            let idx = nearest_palette(palette, cand);
             indices[px] = idx;
 
             for c in 0..4usize {
                 let err: i32 = wanted[c] - 16 * i32::from(palette[idx as usize * 4 + c]);
-                // Three shares round toward zero; `below` takes the rest, so they sum to `err`.
-                let ahead = err * 7 / 16;
-                let below_behind = err * 3 / 16;
-                let below_ahead = err / 16;
-                let below = err - ahead - below_behind - below_ahead;
-                // Push to the four neighbours. `dir` is +1 for L→R, −1 for R→L.
-                let dir = step;
-                let xr = x + dir;
-                let xl = x - dir;
-                if xr >= 0 && xr < i64::from(w) {
-                    cur[usize::try_from(xr).expect("int cast") * 4 + c] += ahead;
+                // Three shares round toward zero; the pixel below takes the rest, so they sum to `err`.
+                let to_ahead = err * 7 / 16;
+                let to_below_behind = err * 3 / 16;
+                let to_below_ahead = err / 16;
+                // Push to the four neighbours.
+                if let Some(ahead) = ahead {
+                    cur[ahead + c] += to_ahead;
+                    nxt[ahead + c] += to_below_ahead;
                 }
-                if xl >= 0 && xl < i64::from(w) {
-                    nxt[usize::try_from(xl).expect("int cast") * 4 + c] += below_behind;
+                if let Some(behind) = behind {
+                    nxt[behind + c] += to_below_behind;
                 }
-                nxt[off + c] += below;
-                if xr >= 0 && xr < i64::from(w) {
-                    nxt[usize::try_from(xr).expect("int cast") * 4 + c] += below_ahead;
-                }
+                nxt[off + c] += err - to_ahead - to_below_behind - to_below_ahead;
             }
-
-            x += step;
         }
         // Slide: next row's error becomes current; clear next.
         core::mem::swap(&mut cur, &mut nxt);
@@ -471,11 +424,4 @@ fn map_floyd_steinberg(
 
         y += 1;
     }
-
-    Ok(())
-}
-
-#[inline]
-fn clamp255(v: i32) -> i32 {
-    v.clamp(0, 255)
 }

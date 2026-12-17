@@ -1,18 +1,15 @@
 //! `bun pm fetch`: resolves like `bun install`, but only writes to the cache.
 
+use bun_collections::IdVec;
 use bun_core::{Output, ZBox};
 
 use super::add_remove_with_filter::root_package_json_path;
-use super::enqueue::{
-    enqueue_git_for_checkout, enqueue_package_for_download, enqueue_tarball_for_download,
-    enqueue_tarball_for_reading,
-};
+use super::enqueue::enqueue_install_task;
 use super::install_with_manager::{install_with_manager, wait_for_everything_except_peers};
 use super::package_manager_options::{Do, LogLevel};
 use super::{Command, PackageManager};
 use crate::network_task::ForTarballError;
-use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PreinstallState, TaskCallbackContext, invalid_dependency_id};
+use crate::{OptionalDependencyID, PackageID, PreinstallState, TaskCallbackContext};
 
 #[derive(Clone, Copy, Default)]
 pub struct Summary {
@@ -72,18 +69,19 @@ pub(crate) fn download_pinned_packages(
     let _ = manager.get_temporary_directory();
 
     // Enqueueing is keyed by dependency. Prefer a required one, so that failures are errors.
-    let dep_ids: Vec<DependencyID> = {
+    let dep_ids: IdVec<PackageID, OptionalDependencyID> = {
         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
-        let mut index = vec![invalid_dependency_id; manager.lockfile.packages.len()];
-        for (dep_id, &pkg_id) in manager.lockfile.buffers.resolutions.iter().enumerate() {
-            let Some(slot) = index.get_mut(pkg_id as usize) else {
+        let mut index =
+            IdVec::from_elem(OptionalDependencyID::NONE, manager.lockfile.packages.len());
+        for (dep_id, &pkg_id) in manager.lockfile.buffers.resolutions.iter_enumerated() {
+            let Some(slot) = index.get_mut(pkg_id) else {
                 continue;
             };
-            if *slot == invalid_dependency_id
-                || (!dependencies[*slot as usize].behavior.is_required()
-                    && dependencies[dep_id].behavior.is_required())
-            {
-                *slot = dep_id as DependencyID;
+            if slot.get().is_none_or(|chosen| {
+                !dependencies[chosen].behavior.is_required()
+                    && dependencies[dep_id].behavior.is_required()
+            }) {
+                *slot = dep_id.into();
             }
         }
         index
@@ -91,18 +89,17 @@ pub(crate) fn download_pinned_packages(
 
     let mut summary = Summary::default();
 
-    for (i, &dep_id) in dep_ids.iter().enumerate() {
+    for (pkg_id, &dep_id) in dep_ids.iter_enumerated() {
         // Nothing in the lockfile depends on this package.
-        if dep_id == invalid_dependency_id {
+        let Some(dep_id) = dep_id.get() else {
             continue;
-        }
-        let pkg_id = i as PackageID;
+        };
         if only.is_some_and(|only| only != pkg_id) {
             continue;
         }
-        let pkg = *manager.lockfile.packages.get(i);
+        let pkg = *manager.lockfile.packages.get(pkg_id.index());
         let resolution = pkg.resolution;
-        let behavior = manager.lockfile.buffers.dependencies[dep_id as usize].behavior;
+        let behavior = manager.lockfile.buffers.dependencies[dep_id].behavior;
 
         if !resolution.can_enqueue_install_task()
             || pkg.meta.is_disabled(cpu, os, libc.for_dependency(behavior))
@@ -140,37 +137,7 @@ pub(crate) fn download_pinned_packages(
         }
 
         let waiter = TaskCallbackContext::Dependency(dep_id);
-        // The callees copy these before `string_bytes` can grow.
-        let alias = manager.lockfile.buffers.dependencies[dep_id as usize].name;
-        let alias = manager.lockfile.str_detached(&alias);
-        let enqueued = match resolution.tag {
-            ResolutionTag::Npm => {
-                let name = manager.lockfile.str_detached(&pkg.name);
-                let url = manager.lockfile.str_detached(&resolution.npm().url);
-                let version = resolution.npm().version;
-                enqueue_package_for_download(manager, name, dep_id, pkg_id, version, url, waiter)
-            }
-            ResolutionTag::Github => {
-                let url = manager.alloc_github_url(resolution.github());
-                enqueue_tarball_for_download(manager, dep_id, pkg_id, &url, waiter)
-            }
-            ResolutionTag::RemoteTarball => {
-                let url = manager.lockfile.str_detached(resolution.remote_tarball());
-                enqueue_tarball_for_download(manager, dep_id, pkg_id, url, waiter)
-            }
-            ResolutionTag::LocalTarball => {
-                enqueue_tarball_for_reading(manager, dep_id, pkg_id, alias, &resolution, waiter)
-            }
-            ResolutionTag::Git => enqueue_git_for_checkout(
-                manager,
-                dep_id,
-                pkg_id,
-                alias,
-                waiter,
-                name_and_version_hash,
-            ),
-            _ => continue,
-        };
+        let enqueued = enqueue_install_task(manager, dep_id, pkg_id, waiter, name_and_version_hash);
         // Any other error is already in `manager.log`.
         if let Err(ForTarballError::OutOfMemory) = enqueued {
             bun_core::out_of_memory();

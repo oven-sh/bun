@@ -1,6 +1,7 @@
 //! Functions: declarations, expressions, arrow functions, parameters.
 
 use super::declared::Declares;
+use super::runtime_syntax::Prologue;
 use super::stmt::{ModifiersOf, Start};
 use super::{ListKind, Parser, ctx, oxc, take_span};
 use crate::Rejection;
@@ -37,7 +38,7 @@ fn signature_context(flags: Flags) -> u32 {
     context
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseFunctionDeclaration`
     pub(crate) fn function_declaration(
         &mut self,
@@ -50,6 +51,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             true => flags,
             false => flags - Flags::DEFAULT,
         };
+        let text_start = self.text_start_after_modifiers(base);
         self.next();
         let mut fn_flags = self.ambient() | flags & (Flags::EXPORT | Flags::DEFAULT | Flags::ASYNC);
         if self.eat(T::Asterisk) {
@@ -88,6 +90,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.declare(name, Declares::Function);
         }
         let func = self.function_rest(FnKind::Decl, fn_flags, name, name_pos, start.pos);
+        self.f[func].text_start = text_start;
         let modifiers = self.take_modifiers(base);
         self.add_stmt(StmtKind::Fn(func), start, modifiers)
     }
@@ -155,7 +158,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         // In oxc, `await` and `yield` inside a type mean what they mean around the type. So for oxc the type parameters
         // and the return type are parsed in the function's context.
         let outer = self.context;
-        if self.options.dialect.oxc {
+        if self.options.dialect.is_oxc() {
             let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL;
             self.context = outer & !cleared | signature_context(flags);
         }
@@ -181,7 +184,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let (body, open) = match self.token() {
             T::OpenBrace => {
                 self.note_parameters(type_params, params);
-                self.function_block(signature_context(flags))
+                self.function_block(signature_context(flags), Prologue::Directives)
             }
             // `parseBlock` without its `{`
             _ if kind == FnKind::Expr || self.recovers() && !self.can_parse_semicolon() => {
@@ -202,11 +205,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
         };
         // Without a body, the whole function is reported instead.
-        if self.options.is_javascript
+        if self.options.language.is_javascript()
             && (!matches!(body, FnBody::None) || flags.contains(Flags::MISSING_BODY))
         {
             self.js_error_at_type(ret, 8010);
         }
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind,
             flags,
@@ -219,6 +223,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             body,
             anchor,
             start,
+            text_start: start,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -230,20 +236,28 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseFunctionBlock`, at the `{`. Returns the body and the position of the `{`.
-    pub(crate) fn function_block(&mut self, context: u32) -> (FnBody, u32) {
+    pub(crate) fn function_block(&mut self, context: u32, prologue: Prologue) -> (FnBody, u32) {
         let open = self.pos();
         let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL | ctx::DECORATOR | ctx::CLASS_MEMBER;
         let cleared = cleared | ctx::IN_LOOP | ctx::IN_SWITCH | ctx::OUTSIDE_BODIES;
         let cleared = cleared | self.disallow_in_if_cleared_by_brackets();
         let saved = self.enter_context(context, cleared);
         let had_await_identifier = self.has_await_identifier;
+        if self.options.skips_function_blocks
+            && self.token() == T::OpenBrace
+            && let Some(close) =
+                super::skipped_blocks::find_end_of_block(self.lx.src, open as usize)
+        {
+            self.f.rare_syntax |= rare::LEFT_OUT;
+            self.lx.start_at(close as u32);
+        }
         // `None` only for a block that recovery parses without its `{`.
         let open_at = self.expect(T::OpenBrace).then_some(open);
         if self.token() == T::String {
             self.f.rare_syntax |= rare::DIRECTIVE_IN_FUNCTION;
         }
         self.open_function();
-        let list = self.statements_until_close_brace();
+        let list = self.statements_until_close_brace(prologue);
         self.close_scope();
         self.context = saved;
         self.has_await_identifier = had_await_identifier;
@@ -263,7 +277,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn empty_type_parameters(&mut self, less_than: u32) {
         if self.token() != T::GreaterThan || self.prev_end() != less_than + 1 {
             let list = (less_than, self.pos() + 1);
-            self.flag(DiagnosticKind::Grammar, 1098, list, &[]);
+            self.flag_early_error(1098, list, &[]);
         }
     }
 
@@ -303,6 +317,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
                 let (name, pos) = (self.lx.atom, self.pos());
                 self.note_identifier(name, pos);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 (name, pos, start)
             } else {
@@ -349,7 +366,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let list = (less_than, self.lx.end);
             oxc::empty_type_parameters(&mut self.f.diagnostics, list);
         }
-        if self.options.is_javascript
+        if self.options.language.is_javascript()
             && let [first, .., last] | [first @ last] = self.s.type_params[base..]
         {
             self.js_error((first.start, last.end), 8004, b"");
@@ -498,7 +515,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         // oxc parses the parameters of a signature inside a type in the context around the type. At the top level, an
         // `await` there is treated like one outside the type.
         let cleared = match self.has_context(ctx::TYPE) {
-            true if self.options.dialect.oxc => self.cleared_in_types,
+            true if self.options.dialect.is_oxc() => self.cleared_in_types,
             true => self.cleared_in_types | ctx::TOP_LEVEL,
             false => ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL,
         };
@@ -591,7 +608,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             if self.has_context(ctx::TYPE) {
                 flags |= modifier_flags;
             }
-            if self.options.is_javascript {
+            if self.options.language.is_javascript() {
                 self.check_js_parameter_modifiers(first, start.pos);
             }
             let list = self.take_modifiers(first);
@@ -753,7 +770,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     // ───────────────────────────── arrow functions ─────────────────────────────
 
     /// `tryParseParenthesizedArrowFunctionExpression` and
-    /// `tryParseAsyncSimpleArrowFunctionExpression`, at a `(`, a `<` or `async`.
+    /// `tryParseAsyncSimpleArrowFunctionExpression`, at a `(`, a `<` or `async`. Kept out of line because every nested
+    /// expression goes through the caller.
+    #[inline(never)]
     pub(crate) fn try_arrow_function(&mut self, allow_return_type: bool) -> Option<ExprId> {
         // For `() =>`, checking the text gives the same answer as scanning the tokens.
         let arrow_lookahead = match self.token() == T::OpenParen && self.is_followed_by(b") =>") {
@@ -767,8 +786,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
                 let at = self.pos();
-                // Outside a speculation the parser never goes back, so earlier positions can be dropped.
-                if self.speculations == 0 {
+                // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
+                if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
+                {
                     let read = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.drain(..read);
                 }
@@ -796,7 +816,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             p.next();
             // oxc accepts the arrow function and reports the line break.
-            p.token() == T::EqualsGreaterThan && (!p.newline_before() || p.options.dialect.oxc)
+            p.token() == T::EqualsGreaterThan && (!p.newline_before() || p.options.dialect.is_oxc())
         });
         if !is_arrow {
             return None;
@@ -806,6 +826,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let full = self.full_start();
         let (name, pos, end) = (self.lx.atom, self.lx.start, self.lx.end);
         self.note_identifier(name, pos);
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
     }
@@ -881,7 +904,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             if !self.is_identifier() && self.token() != T::Const {
                 return Tristate::False;
             }
-            if !self.options.is_jsx || self.is_flow() {
+            if !self.options.language.has_jsx() || self.is_flow() {
                 return Tristate::Unknown;
             }
             // "JSX overrides"
@@ -939,7 +962,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         // For oxc, an `async` arrow function's type parameters and return type are parsed in its context, as in
         // `function_rest_with_error_code`.
-        let type_context = match self.options.dialect.oxc && flags.contains(Flags::ASYNC) {
+        let type_context = match self.options.dialect.is_oxc() && flags.contains(Flags::ASYNC) {
             true => (ctx::AWAIT, ctx::TOP_LEVEL),
             false => (0, 0),
         };
@@ -951,7 +974,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => Ambiguity::Disallowed,
         };
         // oxc first parses the parameters as an expression, in the context around the arrow function.
-        let outer_context = match self.options.dialect.oxc {
+        let outer_context = match self.options.dialect.is_oxc() {
             true => self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL),
             false => 0,
         };
@@ -961,6 +984,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let parameters = (odd_parameters, this_param);
         let errors = self.f.diagnostics.len();
         let has_return_colon = self.token() == T::Colon;
+        // JavaScript has no return types. In `a ? b ? (c, d) : e => e : 5` the colon is the inner conditional's.
+        let is_colon_of_conditional = self.is_ecmascript && !self.is_flow() && !allow_return_type;
+        if has_return_colon && !allow_ambiguity && (self.lx.compiles() || is_colon_of_conditional) {
+            return None;
+        }
+        let mut return_type_start = u32::MAX;
         let ret = match has_return_colon {
             true if self.is_flow() => {
                 self.next();
@@ -968,6 +997,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             true => {
                 self.next();
+                return_type_start = self.lx.start;
                 let saved = self.enter_context(type_context.0, type_context.1);
                 let ret = self.type_or_type_predicate();
                 self.context = saved;
@@ -988,7 +1018,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         if last != T::EqualsGreaterThan && !self.recovers() {
             // Before a `{`, TypeScript treats it as an arrow function whose `=>` is missing.
-            if last == T::OpenBrace && !self.has_failed() && !self.is_ecmascript {
+            let may_end_at_brace = match self.lx.rejection {
+                None => last == T::OpenBrace,
+                // In `case (a): { f(); { } }` TypeScript recovers inside the type literal and ends it at the second `{`.
+                // Only the parse that recovers knows where the type ends.
+                Some(Rejection::Syntax) => {
+                    allow_return_type
+                        && !allow_ambiguity
+                        && !self.options.compiles
+                        && !self.is_for_oxc()
+                        && return_type_start < self.failed_at.1
+                }
+                Some(_) => false,
+            };
+            if may_end_at_brace && !self.is_ecmascript {
                 self.reject(Rejection::Reported);
             }
             if allow_ambiguity {
@@ -1013,6 +1056,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             // `parseIdentifier`
             _ if self.is_identifier() => {
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.take_as_name();
                 let name = self.note_identifier(self.lx.atom, self.lx.start);
                 (FnBody::Expr(self.token_expr(ExprKind::Ident(name))), 0)
@@ -1027,9 +1073,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.has_failed() {
             return None;
         }
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             self.js_error_at_type(ret, 8010);
         }
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1042,6 +1089,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             body,
             anchor,
             start,
+            text_start: start,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1083,7 +1132,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn arrow_function_body(&mut self, flags: Flags, allow_return_type: bool) -> (FnBody, u32) {
         let context = signature_context(flags);
         if self.token() == T::OpenBrace {
-            return self.function_block(context);
+            return self.function_block(context, Prologue::Directives);
         }
         // `@` starts a statement that isn't an expression statement, so this is a block whose `{` is missing.
         if self.token() == T::At {
@@ -1095,7 +1144,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             && self.is_start_of_statement()
             && (self.token() == T::At || !self.is_start_of_expression())
         {
-            return self.function_block(context);
+            return self.function_block(context, Prologue::Directives);
         }
         let cleared = ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL | ctx::OUTSIDE_BODIES;
         let saved = self.enter_context(context, cleared);
@@ -1106,6 +1155,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// `parseSimpleArrowFunctionExpression`, at the `=>`. `name` is the parameter's name, followed by its start, end
     /// and full start.
+    #[inline(never)]
     pub(crate) fn simple_arrow_function(
         &mut self,
         name: Atom,
@@ -1136,6 +1186,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.note_parameters(Span::EMPTY, Span::new(param.0, 1));
         }
         let (body, open) = self.arrow_function_body(flags, allow_return_type);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Arrow,
             flags,
@@ -1148,6 +1199,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             body,
             anchor,
             start,
+            text_start: start,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));

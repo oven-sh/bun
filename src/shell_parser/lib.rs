@@ -1,6 +1,6 @@
-#![feature(adt_const_params, generic_const_exprs, allocator_api)]
+#![forbid(unsafe_code)]
+#![feature(adt_const_params)]
 #![warn(unused_must_use)]
-#![allow(incomplete_features)]
 
 pub mod error;
 pub use error::{Error, Result};

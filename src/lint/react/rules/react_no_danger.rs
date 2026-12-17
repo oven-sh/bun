@@ -13,8 +13,8 @@ pub struct NoDanger {
     custom_component_names: Vec<Minimatch>,
 }
 
-const DANGEROUS_PROP: Message = Message::new("dangerousProp", "Dangerous property '{{name}}' found");
-const NO_DANGER: Message = Message::new("", "Do not use `dangerouslySetInnerHTML` prop");
+const DANGEROUS_PROP: &Message = &Message::new("dangerousProp", "Dangerous property '{{name}}' found");
+const NO_DANGER: &Message = &Message::new("", "Do not use `dangerouslySetInnerHTML` prop");
 
 impl Rule for NoDanger {
     const META: Meta = Meta::plugin(Plugin::React, "no-danger", Kind::None);
@@ -30,14 +30,14 @@ impl Rule for NoDanger {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // oxlint also checks the props passed to `createElement`.
-        if !file.language().is_oxlint || !file.mentions("createElement") {
+        if !file.language().is_oxlint() || !file.mentions("createElement") {
             return on;
         }
         on.calls_named(&["createElement"])
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        if (file.language().is_oxlint && !is_jsx(file)) || !file.mentions("dangerouslySetInnerHTML") {
+        if (file.language().is_oxlint() && !is_jsx(file)) || !file.mentions("dangerouslySetInnerHTML") {
             return None;
         }
         Some(())
@@ -55,7 +55,7 @@ impl Rule for NoDanger {
                     return;
                 };
                 // oxlint checks every element, and reports the first attribute's name.
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     cx.report(first.span(cx.file()), NO_DANGER);
                 } else if is_dom_component(jsx) || self.is_custom_component(jsx) {
                     for attribute in dangerous {

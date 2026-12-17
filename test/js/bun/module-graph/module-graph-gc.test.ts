@@ -2,10 +2,11 @@
 // records, CommonJS modules and its context) alive, and that nothing else does.
 import { heapStats } from "bun:jsc";
 import { afterAll, describe, expect, jest, test } from "bun:test";
-import { rmSync } from "fs";
+import { rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 import { collect, heapFromTimer, Lifetimes } from "./module-graph-lifetimes";
 
 const ModuleGraph = Bun.ModuleGraph;
@@ -42,7 +43,7 @@ const dir = String(
       import http from "node:http";
       import https from "node:https";
       export function serve() {
-        const server = Bun.serve({ port: 0, fetch: () => new Response("graph " + TAG) });
+        const server = Bun.serve({ hostname: "127.0.0.1", port: control.httpPort, fetch: () => new Response("graph " + TAG) });
         control.httpPort = server.port;
         const watch = setInterval(() => { if (control.stop) { clearInterval(watch); server.stop(true); } }, 1);
       }
@@ -58,7 +59,7 @@ const dir = String(
         Bun.cron("* * * * *", () => { control.ticks++; return promise; });
       }
       export async function connectToOwnServer() {
-        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, close() { control.heard.push("server socket close"); } } });
+        const server = Bun.listen({ hostname: "127.0.0.1", port: control.tcpPort, socket: { data() {}, close() { control.heard.push("server socket close"); } } });
         control.tcpPort = server.port;
         await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {}, close() { control.heard.push("client close"); } } });
       }
@@ -66,17 +67,27 @@ const dir = String(
         const w = new Worker("data:text/javascript,setInterval(() => {}, 1000); postMessage('up')");
         return new Promise(resolve => { w.onmessage = () => resolve(); w.addEventListener("close", () => control.heard.push("worker close")); });
       }
-      // node:http waits for the promise of its native server to emit 'close', and that reaction reaches the server.
+      // The native server of a node:http server calls it, and the server has its timer for the connections.
       export function listenWithNode(tls) {
         const server = tls ? https.createServer(tls, () => {}) : http.createServer(() => {});
         server.on("close", () => control.heard.push("close"));
-        return new Promise(resolve => server.listen(0, "127.0.0.1", () => { control.httpPort = server.address().port; resolve(); }));
+        return new Promise(resolve => server.listen(control.httpPort, "127.0.0.1", resolve));
+      }
+      // A close() that waits for a request nobody answers. node:http waits for the promise of its native server to emit
+      // 'close', and that reaction reaches the server.
+      export async function closeWithNodeThatWaitsForARequest(tls) {
+        const asked = Promise.withResolvers();
+        const server = tls ? https.createServer(tls, () => asked.resolve()) : http.createServer(() => asked.resolve());
+        server.on("close", () => control.heard.push("close"));
+        await new Promise(resolve => server.listen(control.httpPort, "127.0.0.1", resolve));
+        fetch((tls ? "https" : "http") + "://127.0.0.1:" + control.httpPort + "/", { tls: { ca: tls?.cert } }).catch(asked.reject);
+        await asked.promise;
+        server.close();
       }
       // A stop() that waits for a request nobody answers, with a reaction that reaches the server.
       export async function stopThatWaitsForARequest() {
         const asked = Promise.withResolvers();
-        const server = Bun.serve({ port: 0, fetch() { asked.resolve(); return new Promise(() => {}); } });
-        control.httpPort = server.port;
+        const server = Bun.serve({ hostname: "127.0.0.1", port: control.httpPort, fetch() { asked.resolve(); return new Promise(() => {}); } });
         fetch("http://127.0.0.1:" + server.port + "/").catch(asked.reject);
         await asked.promise;
         server.stop().then(() => control.heard.push("stopped " + server.id));
@@ -332,6 +343,36 @@ describe("ModuleGraph GC: cells a graph made go with it", () => {
     expect((await settle({ SymbolTable: baseline + 10 })).SymbolTable).toBeLessThanOrEqual(baseline + 10);
   });
 
+  test("the compiled code of a CommonJS module goes with the last graph that ran it", async () => {
+    // Many, because the count also has the code of whatever else ran before: up to 30 of those go away during this test.
+    const files = 160;
+    let all = "";
+    for (let i = 0; i < files; i++) {
+      writeFileSync(file(`only-in-graphs-${i}.cjs`), `module.exports = function f${i}() { return ${i}; };`);
+      all += `require("./only-in-graphs-${i}.cjs");\n`;
+    }
+    writeFileSync(file("only-in-graphs.cjs"), all);
+    writeFileSync(file("only-in-graphs-first.cjs"), "");
+    const load = async (entry = "only-in-graphs.cjs") => {
+      const graph = new ModuleGraph();
+      await graph.import(file(entry));
+      return graph;
+    };
+    // Another file, so the baseline has none of the code that is counted, whether or not this graph is collected by then.
+    await (async () => void (await load("only-in-graphs-first.cjs")))();
+    const { FunctionCodeBlock: baseline } = await baselineOf("FunctionCodeBlock");
+    await (async () => {
+      const held = [await load(), await load()];
+      held[0].dispose();
+      // The wrapper functions' code, once for both graphs, while either is held.
+      const { FunctionCodeBlock: whileHeld } = await baselineOf("FunctionCodeBlock");
+      expect(whileHeld - baseline).toBeWithin(files / 2 + 1, files * 2);
+      expect(held.length).toBe(2);
+    })();
+    const limit = baseline + files / 2;
+    expect((await settle({ FunctionCodeBlock: limit })).FunctionCodeBlock).toBeLessThanOrEqual(limit);
+  }, 30_000);
+
   test("the host's copy of a file a collected graph also loaded is untouched", async () => {
     const hostRequire = require("node:module").createRequire(import.meta.url);
     const before = hostRequire(file("cjs.cjs"));
@@ -352,10 +393,16 @@ describe("ModuleGraph GC: cells a graph made go with it", () => {
 
 describe("ModuleGraph GC: what the graph's context owns", () => {
   const control = () => ({ stop: false, ticks: 0, httpPort: 0, tcpPort: 0, heard: [] as string[] });
+  // For what checks that a port is closed again.
+  const controlWithPorts = async () => ({
+    ...control(),
+    httpPort: await reservedPort(),
+    tcpPort: await reservedPort(),
+  });
 
   test("a listening server keeps its graph alive and serving after the host dropped the graph; stopping it lets the graph go", async () => {
     const lifetimes = new Lifetimes();
-    const state = control();
+    const state = await controlWithPorts();
     await (async () => {
       const graph = lifetimes.track("graph", new ModuleGraph({ globals: { TAG: "served", control: state } }));
       const io = await graph.import(file("io.mjs"));
@@ -416,15 +463,18 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
     expect(await lifetimes.stillAlive("graph")).toEqual([]);
   });
 
-  // Nothing settles the promise that tells a server is closed once its graph is disposed, and its reactions reach the server.
+  // A server that listens is a GC root, and it reaches the graph. For a close() or a stop() that waits, nothing settles
+  // the promise that tells the server is closed once the graph is disposed, and its reactions reach the server.
   for (const [what, open] of [
     ["node:http server that is listening", io => io.listenWithNode()],
     ["node:https server that is listening", io => io.listenWithNode(tls)],
+    ["node:http server whose close() waits for a request", io => io.closeWithNodeThatWaitsForARequest()],
+    ["node:https server whose close() waits for a request", io => io.closeWithNodeThatWaitsForARequest(tls)],
     ["Bun.serve() server whose stop() is waited for", io => io.stopThatWaitsForARequest()],
   ] as [string, (io: any) => Promise<void>][]) {
     test(`a ${what} when its graph is disposed goes with the graph`, async () => {
       const lifetimes = new Lifetimes();
-      const state = control();
+      const state = await controlWithPorts();
       await (async () => {
         const graph = lifetimes.track("graph", new ModuleGraph({ globals: { control: state } }));
         const io = await graph.import(file("io.mjs"));
@@ -516,7 +566,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("dispose() and a collection in the same tick: no close handler is called, and the graph goes", async () => {
     const lifetimes = new Lifetimes();
-    const state = control();
+    const state = await controlWithPorts();
     await (async () => {
       const graph = lifetimes.track("graph", new ModuleGraph({ globals: { control: state } }));
       const io = await graph.import(file("io.mjs"));
@@ -533,7 +583,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("a graph dropped without dispose() while it has things open: closing them from inside lets it go, and nothing of it is left open", async () => {
     const lifetimes = new Lifetimes();
-    const states = Array.from({ length: 10 }, control);
+    const states = await Promise.all(Array.from({ length: 10 }, controlWithPorts));
     await (async () => {
       for (const [i, state] of states.entries()) {
         const graph = lifetimes.track("graph " + i, new ModuleGraph({ globals: { TAG: "n" + i, control: state } }));
@@ -550,7 +600,7 @@ describe("ModuleGraph GC: what the graph's context owns", () => {
 
   test("creating, using and disposing many graphs leaves no graph, no protected value and no open port behind", async () => {
     const round = async (graphs: number) => {
-      const states = Array.from({ length: graphs }, control);
+      const states = await Promise.all(Array.from({ length: graphs }, controlWithPorts));
       for (const [i, state] of states.entries()) {
         const graph = new ModuleGraph({ globals: { TAG: "c" + i, control: state } });
         const io = await graph.import(file("io.mjs"));

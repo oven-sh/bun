@@ -4,10 +4,10 @@ use bun_lint_oxlint::ast_util::get_inner_expression;
 /// Disallow `new` operators with the `String`, `Number`, and `Boolean` objects.
 pub struct NoNewWrappers;
 
-const NO_CONSTRUCTOR: Message =
-    Message::new("noConstructor", "Do not use {{fn}} as a constructor.");
+const NO_CONSTRUCTOR: &Message =
+    &Message::new("noConstructor", "Do not use {{fn}} as a constructor.");
 /// oxlint's message for `new Symbol()`.
-const NOT_A_CONSTRUCTOR: Message = Message::new("notAConstructor", "`{{fn}}` is not a constructor");
+const NOT_A_CONSTRUCTOR: &Message = &Message::new("notAConstructor", "`{{fn}}` is not a constructor");
 
 impl Rule for NoNewWrappers {
     const META: Meta = Meta::eslint("no-new-wrappers", Kind::Suggestion);
@@ -31,10 +31,10 @@ impl Rule for NoNewWrappers {
             return;
         };
         // oxc doesn't treat `(String)` as an identifier.
-        if cx.language().is_oxlint && call.callee().is_parenthesized() {
+        if cx.language().is_oxlint() && call.callee().is_parenthesized() {
             return;
         }
-        let is_symbol = name.is("Symbol") && cx.language().is_oxlint;
+        let is_symbol = name.is("Symbol") && cx.language().is_oxlint();
         if !name.is_any(&["String", "Number", "Boolean"]) && !is_symbol {
             return;
         }
@@ -42,14 +42,14 @@ impl Rule for NoNewWrappers {
             && Node::Expr(e).scope().resolve_name(name).is_none()
         {
             // For a long expression, oxlint points only at `new String`.
-            let location = match cx.language().is_oxlint && e.span().len() > 24 {
+            let location = match cx.language().is_oxlint() && e.span().len() > 24 {
                 true => e.span().to(call.callee().span()),
                 false => e.span(),
             };
             let message = if is_symbol { NOT_A_CONSTRUCTOR } else { NO_CONSTRUCTOR };
             let report = cx.report(location, message).data("fn", name);
             // oxlint's fix removes the `new`, or keeps only the argument if it's already a literal of that type.
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 report.fix(|fixer| {
                     let literal = call.args().first().map(get_inner_expression).filter(|it| match it.tag() {
                         ExprTag::True | ExprTag::False => name.is("Boolean"),

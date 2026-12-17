@@ -7,10 +7,10 @@ use std::cell::OnceCell;
 /// Forbid empty named import blocks.
 pub struct NoEmptyNamedBlocks;
 
-const UNEXPECTED: Message = Message::new("", "Unexpected empty named import block");
-const REMOVE_IMPORT: Message = Message::new("", "Remove unused import");
-const REMOVE_BLOCK: Message = Message::new("", "Remove empty import block");
-const NO_EMPTY_NAMED_BLOCKS: Message = Message::new("", "Unexpected empty named `import` block.");
+const UNEXPECTED: &Message = &Message::new("", "Unexpected empty named import block");
+const REMOVE_IMPORT: &Message = &Message::new("", "Remove unused import");
+const REMOVE_BLOCK: &Message = &Message::new("", "Remove empty import block");
+const NO_EMPTY_NAMED_BLOCKS: &Message = &Message::new("", "Unexpected empty named `import` block.");
 
 impl Rule for NoEmptyNamedBlocks {
     const META: Meta = Meta::plugin(Plugin::Import, "no-empty-named-blocks", Kind::Suggestion)
@@ -37,7 +37,7 @@ impl Rule for NoEmptyNamedBlocks {
             return;
         }
         // oxlint checks the AST. The plugin checks the tokens for any `{` followed by a `}`, including `with {}`.
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if import.has_named_imports() || import.attributes().is_some_and(|it| it.entries().is_empty()) {
                 check_tokens(stmt, cx);
             }

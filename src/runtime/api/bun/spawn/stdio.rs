@@ -1,6 +1,8 @@
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 use bun_sys::{self as sys, Fd};
 
+use crate::node::types::Flavor;
+
 // `bun.jsc.WebCore` lives in this crate (not `bun_jsc`); alias so the body can
 // say `webcore::ReadableStream` / `webcore::body::Value`.
 use crate::webcore;
@@ -9,15 +11,7 @@ use crate::webcore::node_types::{PathLike, PathOrFileDescriptor};
 
 // `bun.jsc.Subprocess.StdioKind` is owned by `process.rs` (defined there to
 // keep `process` leaf; `subprocess` re-exports it).
-use crate::api::bun_process::{self as process, Dup2 as ProcessDup2, StdioKind};
-
-// `SpawnOptions.Stdio` is platform-dependent: process.rs exposes `PosixStdio` /
-// `WindowsStdio`; alias the active one as `SpawnOptionsStdio` so the body stays
-// platform-neutral.
-#[cfg(not(windows))]
-pub(crate) type SpawnOptionsStdio = process::PosixStdio;
-#[cfg(windows)]
-pub(crate) type SpawnOptionsStdio = process::WindowsStdio;
+use crate::api::bun_process::{Dup2 as ProcessDup2, Stdio as SpawnOptionsStdio, StdioKind};
 
 // `bun.FD.Stdio` (the StdIn/StdOut/StdErr tag enum) is `bun_core::Stdio`,
 // re-exported through `bun_sys`.
@@ -225,12 +219,7 @@ impl Stdio {
                 to: d.to,
             }),
             Self::Capture | Self::Pipe | Self::ReadableStream(_) => SpawnOptionsStdio::Buffer,
-            #[cfg(not(windows))]
             Self::SocketFd => SpawnOptionsStdio::SocketFd,
-            // Windows extra-stdio is a libuv pipe handle (no raw-fd ownership
-            // to transfer), so `socket-fd` behaves identically to `pipe` there.
-            #[cfg(windows)]
-            Self::SocketFd => SpawnOptionsStdio::Buffer,
             Self::Ipc => SpawnOptionsStdio::Ipc,
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -257,7 +246,7 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         body: &mut webcore::body::Value,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         body.to_blob_if_possible();
 
@@ -265,77 +254,37 @@ impl Stdio {
             return out_stdio.extract_blob(cx.global(), blob, i);
         }
 
-        match body {
-            webcore::body::Value::Null | webcore::body::Value::Empty => {
-                *out_stdio = Stdio::Ignore;
-                return Ok(());
-            }
-            webcore::body::Value::Used => {
-                return Err(cx
-                    .global()
-                    .err(
-                        jsc::ErrorCode::BODY_ALREADY_USED,
-                        format_args!("Body already used"),
-                    )
-                    .throw());
-            }
-            webcore::body::Value::Error(err) => {
-                return Err(cx.global().throw_value(err.to_js(cx.global())));
+        if matches!(body, webcore::body::Value::Locked(_)) {
+            if flavor == Flavor::Sync {
+                return Err(cx.global().throw_invalid_arguments(format_args!(
+                    "ReadableStream cannot be used in sync mode"
+                )));
             }
 
-            // handled above.
-            webcore::body::Value::Blob(_)
-            | webcore::body::Value::WTFStringImpl(_)
-            | webcore::body::Value::InternalBlob(_) => unreachable!(),
-            webcore::body::Value::Locked(_) => {
-                if is_sync {
+            match i {
+                0 => {}
+                1 => {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
-                        "ReadableStream cannot be used in sync mode"
+                        "ReadableStream cannot be used for stdout yet. Use \"pipe\" and read subprocess.stdout instead"
                     )));
                 }
-
-                match i {
-                    0 => {}
-                    1 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdout yet. For now, do .stdout"
-                        )));
-                    }
-                    2 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stderr yet. For now, do .stderr"
-                        )));
-                    }
-                    _ => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdio[{i}] yet"
-                        )));
-                    }
+                2 => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stderr yet. Use \"pipe\" and read subprocess.stderr instead"
+                    )));
                 }
-
-                let stream_value = body.to_readable_stream(cx)?;
-
-                let Some(stream) = webcore::ReadableStream::from_js(stream_value, cx.global())?
-                else {
-                    return Err(cx
-                        .global()
-                        .throw_invalid_arguments(format_args!("Failed to create ReadableStream")));
-                };
-
-                if stream.is_disturbed(cx.global()) {
-                    return Err(cx
-                        .global()
-                        .err(
-                            jsc::ErrorCode::BODY_ALREADY_USED,
-                            format_args!("ReadableStream has already been used"),
-                        )
-                        .throw());
+                _ => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stdio[{i}] yet"
+                    )));
                 }
-
-                *out_stdio = Stdio::ReadableStream(stream);
             }
         }
 
+        *out_stdio = match body.stream_unless_at_hand(cx)? {
+            Some(stream) => Stdio::ReadableStream(stream),
+            None => Stdio::Ignore,
+        };
         Ok(())
     }
 
@@ -344,7 +293,7 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         value: JSValue,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         if value.is_empty() {
             return Ok(());
@@ -371,7 +320,7 @@ impl Stdio {
                         "stdio: 'socket-fd' is only supported at indices >= 3"
                     )));
                 }
-                if is_sync {
+                if flavor == Flavor::Sync {
                     // Bun.spawnSync's result has no .stdio, so the caller
                     // could never receive the fd it's supposed to own.
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -388,10 +337,8 @@ impl Stdio {
             }
             return Ok(());
         } else if value.is_number() {
-            // `bun.FD.fromUV(this.toInt32())` inlined here since the
-            // upstream `bun_jsc::JSValue` doesn't expose a wrapper.
-            let fd = Fd::from_uv(value.to_int32());
-            let file_fd = fd.uv();
+            let fd = Fd::from_crt(value.to_int32());
+            let file_fd = fd.crt();
             if file_fd < 0 {
                 return Err(cx.global().throw_invalid_arguments(format_args!(
                     "file descriptor must be a positive integer"
@@ -439,9 +386,9 @@ impl Stdio {
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
             return out_stdio.extract_blob(cx.global(), webcore::blob::Any::Blob(blob.dupe()), i);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
-            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
-            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
         }
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
@@ -461,14 +408,14 @@ impl Stdio {
                 }
             };
 
-            if is_sync {
+            if flavor == Flavor::Sync {
                 return Err(cx.global().throw_invalid_arguments(format_args!(
                     "'{}' ReadableStream cannot be used in sync mode",
                     bstr::BStr::new(name),
                 )));
             }
 
-            if stream.is_disturbed(cx.global()) {
+            if stream.is_disturbed(cx.global()) || stream.is_locked(cx.global()) {
                 return Err(cx
                     .global()
                     .err(

@@ -22,26 +22,15 @@ pub(crate) use crate::ipc::InternalMsgHolder;
 bun_output::declare_scope!(IPC, visible);
 
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
-// access via `child_singleton()`.
-// PORTING.md §Global mutable state: JS-thread-only singleton with `!Sync`
-// fields (`Strong`). RacyCell — single-thread access is the contract.
-pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
-    bun_core::RacyCell::new(None);
+// access via `with_child_singleton()`.
+// One for each JS thread: a `Strong` belongs to the VM that made it.
+#[thread_local]
+pub(crate) static CHILD_SINGLETON: bun_ptr::JsCell<Option<InternalMsgHolder>> =
+    bun_ptr::JsCell::new(None);
 
-/// `&mut` to the (lazily-initialized) JS-thread singleton.
-///
-/// Centralises the `RacyCell<Option<_>> → &mut InternalMsgHolder` deref so the
-/// three host-fn callers stay safe at the call site (PORTING.md §Global mutable
-/// state). Callers must be on the JS thread and
-/// must not hold the borrow across a re-entrant `child_singleton()` call.
 #[inline]
-fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
-    // SAFETY: only called on the single JS thread.
-    // `RacyCell::get` returns `*mut Option<_>`; the `Option` lives in
-    // `'static` storage so the returned `&mut` is valid for any caller-chosen
-    // `'a`. Aliasing: each of the three callers borrows for a single
-    // statement/block with no nested call to this fn.
-    unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
+fn with_child_singleton<R>(f: impl FnOnce(&mut InternalMsgHolder) -> R) -> R {
+    CHILD_SINGLETON.with_mut(|singleton| f(singleton.get_or_insert_default()))
 }
 
 pub(crate) fn on_internal_message_child<'a>(
@@ -51,11 +40,22 @@ pub(crate) fn on_internal_message_child<'a>(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
     let global = cx.global();
-    let singleton = child_singleton();
-    // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(worker.to_js(), global);
-    singleton.cb = StrongOptional::create(callback.to_js(), global);
-    singleton.flush(global)
+    let messages = with_child_singleton(|singleton| {
+        // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
+        singleton.worker = StrongOptional::create(worker.to_js(), global);
+        singleton.cb = StrongOptional::create(callback.to_js(), global);
+        core::mem::take(&mut singleton.messages)
+    });
+    for message in messages {
+        if let Some(message) = message.get() {
+            handle_internal_message_child(global, message, JSValue::NULL)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_child_listening() -> bool {
+    with_child_singleton(|singleton| singleton.is_ready())
 }
 
 pub(crate) fn handle_internal_message_child(
@@ -65,7 +65,31 @@ pub(crate) fn handle_internal_message_child(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "handleInternalMessageChild");
 
-    child_singleton().dispatch(message, handle, global)
+    // A worker that hasn't loaded node:cluster has no server to close first. If it loads later, it finds the message.
+    if !is_child_listening()
+        && message.is_object()
+        && let Some(act) = message.get(global, "act")?
+        && act.is_string()
+        && act.to_bun_string(global)?.eq_ascii(b"disconnect")
+    {
+        crate::hw_exports::close_child_ipc(global);
+    }
+
+    let listener = with_child_singleton(|it| it.cb.get().zip(it.worker.get()));
+    let Some((cb, worker)) = listener else {
+        // Queued messages drop their handle; the cluster listener is
+        // installed before any handle-bearing reply can arrive.
+        with_child_singleton(|singleton| singleton.enqueue(message, global));
+        return Ok(());
+    };
+    global.bun_vm().event_loop().run_callback(
+        bun_event_loop::ContextId::NONE,
+        cb,
+        global,
+        worker,
+        &[message, handle],
+    );
+    Ok(())
 }
 
 pub(crate) fn send_helper_primary<'a>(
@@ -105,7 +129,7 @@ pub(crate) fn send_helper_primary<'a>(
             if raw_fd < 0 {
                 return Ok(None);
             }
-            bun_sys::Fd::from_uv(raw_fd)
+            bun_sys::Fd::from_crt(raw_fd)
         };
         #[cfg(windows)]
         let native_fd = {
@@ -118,17 +142,14 @@ pub(crate) fn send_helper_primary<'a>(
         message.put(global, b"$hasHandle", JSValue::TRUE);
         #[cfg(windows)]
         {
-            let peer_pid = subprocess.pid() as u32;
-            let Some(hex) = crate::ipc_host::attach_windows_socket_payload(
-                global, message, native_fd, peer_pid,
-            )?
-            else {
+            if subprocess.has_exited() {
                 return Ok(None);
-            };
-            let mut h = crate::ipc::Handle::init(native_fd, handle);
-            h.win_export_hex = Some(hex);
-            h.peer_pid = peer_pid;
-            native_handle = Some(h);
+            }
+            let peer_pid = subprocess.pid() as u32;
+            native_handle = crate::ipc::Handle::init_export(native_fd, peer_pid, handle, false);
+            if native_handle.is_none() {
+                return Ok(None);
+            }
         }
         #[cfg(not(windows))]
         {
@@ -140,9 +161,10 @@ pub(crate) fn send_helper_primary<'a>(
     }
     let this_seq = ipc_data.internal_msg_queue.with_mut(|q| {
         let seq = q.seq;
-        if let Some(callback) = callback {
-            let _ = q
-                .callbacks
+        if let Some(callback) = callback
+            && !ipc_data.close_event_sent.get()
+        {
+            q.callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));
         }
         q.seq = seq.wrapping_add(1);
@@ -206,14 +228,14 @@ pub(crate) fn on_internal_message_primary<'a>(
 
 pub(crate) fn handle_internal_message_primary(
     global: &JSGlobalObject,
-    subprocess: &Subprocess<'_>,
+    subprocess: &Subprocess,
     message: JSValue,
 ) -> JsResult<()> {
     let Some(ipc_data) = subprocess.ipc() else {
         return Ok(());
     };
 
-    if !ipc_data.internal_msg_queue.get().is_ready() {
+    if !message.is_object() || !ipc_data.internal_msg_queue.get().is_ready() {
         return Ok(());
     }
 
@@ -221,13 +243,10 @@ pub(crate) fn handle_internal_message_primary(
 
     // TODO: investigate if "ack" and "seq" are observable and if they're not, remove them entirely.
     if let Some(p) = message.get(global, "ack")? {
-        if p.is_int32() {
-            let ack = p.as_int32();
+        if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
-                if q.callbacks.contains_key(&ack) {
-                    q.callbacks.swap_remove(&ack);
-                }
+                q.callbacks.swap_remove(&ack);
                 cb.zip(q.worker.get())
             });
             if let Some((cb, worker)) = entry {
@@ -306,7 +325,7 @@ pub(crate) fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObjec
 }
 
 pub(crate) fn cluster_raw_bind<'a>(
-    cx: &mut JsScope<'a>,
+    _cx: &mut JsScope<'a>,
     address_type: BindAddressType<'a>,
     address: BindAddress<'a>,
     port: f64,
@@ -316,7 +335,6 @@ pub(crate) fn cluster_raw_bind<'a>(
 
     #[cfg(windows)]
     {
-        let _ = cx;
         match address_type {
             BindAddressType::Udp(_) => return Ok(BindResult::Errno(-bun_sys::UV_E::NOTSUP)),
             BindAddressType::Family(family) if family == -1.0 => {
@@ -325,13 +343,9 @@ pub(crate) fn cluster_raw_bind<'a>(
             BindAddressType::Family(_) | BindAddressType::Ignored(_) => {}
         }
 
-        let (host_owned, fallback_host): (Vec<u8>, Option<&[u8]>) = match address {
-            BindAddress::Text(host) => {
-                let mut v = host.to_vec();
-                v.push(0);
-                (v, None)
-            }
-            BindAddress::Ignored(_) => (b"::\0".to_vec(), Some(b"0.0.0.0\0")),
+        let (host_owned, fallback_host) = match address {
+            BindAddress::Text(host) => (bun_core::ZBox::from_bytes(host), None),
+            BindAddress::Ignored(_) => (bun_core::ZBox::from_bytes(b"::"), Some(c"0.0.0.0")),
         };
 
         let options: core::ffi::c_int = if flags & 1 != 0 {
@@ -342,30 +356,24 @@ pub(crate) fn cluster_raw_bind<'a>(
 
         let mut out_port: core::ffi::c_int = 0;
         let mut err: core::ffi::c_int = 0;
-        // SAFETY: `host_owned` is NUL-terminated; out params are live locals.
-        let mut fd = unsafe {
-            bun_uws::socket_transfer::bsd_create_bound_socket(
-                host_owned.as_ptr().cast(),
-                if port >= 0 { port } else { 0 },
-                options,
-                &mut out_port,
-                &mut err,
-            )
-        };
+        let mut fd = bun_uws::socket_transfer::bsd_create_bound_socket(
+            host_owned.as_zstr().into(),
+            if port >= 0 { port } else { 0 },
+            options,
+            &mut out_port,
+            &mut err,
+        );
         const WSAEADDRINUSE: core::ffi::c_int = 10048;
         if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX && err != WSAEADDRINUSE {
             if let Some(v4) = fallback_host {
                 let mut err2: core::ffi::c_int = 0;
-                // SAFETY: as above.
-                let retry = unsafe {
-                    bun_uws::socket_transfer::bsd_create_bound_socket(
-                        v4.as_ptr().cast(),
-                        if port >= 0 { port } else { 0 },
-                        options,
-                        &mut out_port,
-                        &mut err2,
-                    )
-                };
+                let retry = bun_uws::socket_transfer::bsd_create_bound_socket(
+                    v4.into(),
+                    if port >= 0 { port } else { 0 },
+                    options,
+                    &mut out_port,
+                    &mut err2,
+                );
                 if retry != bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
                     err = 0;
                     fd = retry;
@@ -373,8 +381,10 @@ pub(crate) fn cluster_raw_bind<'a>(
             }
         }
         if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
-            let uv_err = bun_libuv_sys::uv_translate_sys_error(err);
-            return Ok(BindResult::Errno(if uv_err != 0 { uv_err } else { -4094 }));
+            return Ok(BindResult::Errno(match err {
+                0 => bun_errno::uv::UV_UNKNOWN,
+                err => bun_errno::uv_translate_sys_error(err),
+            }));
         }
 
         return Ok(BindResult::Handle(BoundHandle {
@@ -384,17 +394,12 @@ pub(crate) fn cluster_raw_bind<'a>(
     }
     #[cfg(not(windows))]
     {
-        use bun_sys::net::{Address, bind, getsockname, setsockopt_int, socket};
-        use bun_sys::{CloseOnDrop, Fd};
+        use bun_sys::Fd;
+        use bun_sys::net::{Address, bind, getsockname, setsockopt_int};
         use core::ffi::c_int;
         use core::net::{Ipv4Addr, Ipv6Addr};
 
-        let (is_udp, atype): (bool, i32) = match address_type {
-            BindAddressType::Udp(name) => (true, if name == b"udp6" { 6 } else { 4 }),
-            BindAddressType::Family(6.0) => (false, 6),
-            BindAddressType::Family(-1.0) => (false, -1),
-            BindAddressType::Family(_) | BindAddressType::Ignored(_) => (false, 4),
-        };
+        use bun_uws::udp::raw::{bsd_close_socket, bsd_create_socket};
 
         fn create_and_bind(
             family: c_int,
@@ -402,14 +407,15 @@ pub(crate) fn cluster_raw_bind<'a>(
             flags: i32,
             address: &[u8],
         ) -> Result<Fd, i32> {
-            let negated_errno = |err: bun_sys::Error| -i32::from(err.errno);
-            let socket = CloseOnDrop::new(socket(family, socktype).map_err(negated_errno)?);
-            let fd = socket.fd();
-            let _ = bun_sys::set_close_on_exec(fd);
-            let _ = bun_sys::set_nonblocking(fd);
+            let mut err: c_int = 0;
+            let fd = bsd_create_socket(family, socktype, 0, &mut err);
+            if fd < 0 {
+                return Err(-err);
+            }
+            let fd = Fd::from_native(fd);
 
             let is_udp = socktype == libc::SOCK_DGRAM;
-            if family != libc::AF_UNIX && (!is_udp || flags & 0x4 != 0) {
+            if !is_udp || flags & 0x4 != 0 {
                 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
                 if is_udp {
                     let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
@@ -420,56 +426,43 @@ pub(crate) fn cluster_raw_bind<'a>(
                 let _ = setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, flags & 0x1);
             }
 
-            bind(fd, address).map_err(negated_errno)?;
-            Ok(socket.into_raw())
+            if let Err(err) = bind(fd, address) {
+                bsd_close_socket(fd.native());
+                return Err(-i32::from(err.errno));
+            }
+            Ok(fd)
         }
 
-        if atype == -1 {
-            let path_bytes = match address {
-                BindAddress::Text(path) => path,
-                BindAddress::Ignored(value) => {
-                    return Err(cx.global().throw_invalid_argument_type_value(
-                        "address",
-                        "string",
-                        value.to_js(),
-                    ));
-                }
+        fn bind_pipe(address: BindAddress<'_>) -> BindResult {
+            let BindAddress::Text(path_bytes) = address else {
+                return BindResult::Errno(-(libc::EINVAL));
             };
-            let mut sun: libc::sockaddr_un = bun_core::ffi::zeroed();
-            sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            if path_bytes.len() >= sun.sun_path.len() {
-                return Ok(BindResult::Errno(-(libc::ENAMETOOLONG)));
-            }
-            for (i, b) in path_bytes.iter().enumerate() {
-                sun.sun_path[i] = *b as _;
-            }
-            // Abstract names (leading NUL) are length-delimited: a padded length binds a different name.
-            let len = if path_bytes.first() == Some(&0) {
-                core::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len()
-            } else {
-                core::mem::size_of::<libc::sockaddr_un>()
+            let mut err: c_int = 0;
+            // SAFETY: `path_bytes` is readable for its length, and `err` is a live local.
+            let fd = unsafe {
+                bun_uws::socket_transfer::bsd_create_bound_socket_unix(
+                    path_bytes.as_ptr().cast(),
+                    path_bytes.len(),
+                    &raw mut err,
+                )
             };
-            let sun = &bun_core::bytes_of(&sun)[..len];
-            return Ok(
-                match create_and_bind(libc::AF_UNIX, libc::SOCK_STREAM, flags, sun) {
-                    Ok(fd) => BindResult::Handle(BoundHandle {
-                        fd: fd.native() as u64,
-                        port: -1,
-                    }),
-                    Err(e) => BindResult::Errno(e),
-                },
-            );
+            if fd < 0 {
+                return BindResult::Errno(-err);
+            }
+            BindResult::Handle(BoundHandle {
+                fd: fd as u64,
+                port: -1,
+            })
         }
 
-        let family: c_int = if atype == 6 {
-            libc::AF_INET6
-        } else {
-            libc::AF_INET
-        };
-        let socktype: c_int = if is_udp {
-            libc::SOCK_DGRAM
-        } else {
-            libc::SOCK_STREAM
+        let (family, socktype) = match address_type {
+            BindAddressType::Udp(b"udp6") => (libc::AF_INET6, libc::SOCK_DGRAM),
+            BindAddressType::Udp(_) => (libc::AF_INET, libc::SOCK_DGRAM),
+            BindAddressType::Family(6.0) => (libc::AF_INET6, libc::SOCK_STREAM),
+            BindAddressType::Family(-1.0) => return Ok(bind_pipe(address)),
+            BindAddressType::Family(_) | BindAddressType::Ignored(_) => {
+                (libc::AF_INET, libc::SOCK_STREAM)
+            }
         };
 
         let bound = if let BindAddress::Text(addr_bytes) = address {
@@ -478,11 +471,8 @@ pub(crate) fn cluster_raw_bind<'a>(
                 return Ok(BindResult::Errno(-(libc::EINVAL)));
             };
 
-            let parsed = if family == libc::AF_INET6 {
-                bun_cares_sys::pton::<16>(host).map(Into::into)
-            } else {
-                bun_cares_sys::pton::<4>(host).map(Into::into)
-            };
+            let parsed = bun_core::ip_address::parse_strict(addr_bytes)
+                .filter(|ip| ip.is_ipv6() == (family == libc::AF_INET6));
             let address = if let Some(ip) = parsed {
                 Address::from_ip(ip, port as u16)
             } else {
@@ -521,7 +511,7 @@ pub(crate) fn cluster_raw_bind<'a>(
     }
 }
 
-/// Returns 0 if `fd` is an unconnected socket of the wanted type, or a negative errno.
+/// Returns 0 if `fd` is an unconnected socket of the wanted type that this thread doesn't listen on, or a negative errno.
 pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
     #[cfg(not(windows))]
     {
@@ -546,6 +536,9 @@ pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
         {
             return -bun_sys::UV_E::INVAL;
         }
+        if !want_dgram && VirtualMachine::get().uws_loop().listens_on(fd.native()) {
+            return -bun_sys::UV_E::EXIST;
+        }
         0
     }
     #[cfg(windows)]
@@ -556,19 +549,7 @@ pub(crate) fn cluster_validate_fd(fd: f64, want_dgram: bool) -> i32 {
 }
 
 pub(crate) fn cluster_close_handle(fd: f64) {
-    #[cfg(windows)]
-    {
-        if fd.is_finite() && fd >= 0.0 {
-            bun_uws::socket_transfer::bsd_close_socket(
-                fd as u64 as bun_uws::LIBUS_SOCKET_DESCRIPTOR,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let fd = fd as i32;
-        if fd >= 0 {
-            let _ = bun_sys::FdExt::close_allowing_standard_io(bun_sys::Fd::from_native(fd), None);
-        }
+    if fd.is_finite() && fd >= 0.0 {
+        bun_uws::socket_transfer::bsd_close_socket(fd as u64 as bun_uws::LIBUS_SOCKET_DESCRIPTOR);
     }
 }

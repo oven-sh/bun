@@ -75,7 +75,7 @@ describe("AbortController GC", () => {
           const controller = createAbortedController(errorMessage);
 
           // Force GC multiple times to trigger collection of signal.reason
-          // if it's not properly marked by JSAbortController::visitChildren
+          // if it's not properly marked
           for (let i = 0; i < 10; i++) {
             Bun.gc(true);
           }
@@ -99,9 +99,7 @@ describe("AbortController GC", () => {
     expect(exitCode).toBe(0);
   });
 
-  // JSAbortSignal::isReachableFromOpaqueRoots runs on JSC's parallel marker threads and
-  // must not prune the dependent signal's source set there: doing so destroys WeakPtrImpls
-  // owned by the JS thread once every source controller has been collected.
+  // JSC's parallel marker threads must not prune the dependent signal's source set.
   test("AbortSignal.any() dependent signals survive parallel GC after their sources are collected", async () => {
     await using proc = Bun.spawn({
       cmd: [

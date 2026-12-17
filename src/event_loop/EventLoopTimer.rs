@@ -5,9 +5,9 @@ use bun_io::heap::{HeapNode, IntrusiveField};
 
 const NS_PER_MS: i64 = bun_core::time::NS_PER_MS as i64;
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::jsc_hooks`.
-    safe fn __bun_remove_timer(timer: &EventLoopTimer);
+    fn __bun_remove_timer(timer: &EventLoopTimer);
 }
 
 // `repr(C)` keeps `next` at offset 0: its address is the node's.
@@ -120,7 +120,6 @@ pub enum Tag {
     TimeoutObject,
     ImmediateObject,
     StatWatcherScheduler,
-    UpgradedDuplex,
     DNSResolver,
     DnsSdConnection,
     WindowsNamedPipe,
@@ -140,10 +139,9 @@ pub enum Tag {
     EventLoopDelayMonitor,
     CronJob,
     GcRepeating,
-    QuicEndpoint,
     FakeTimersTick,
     ViWait,
-    /// An N-API addon's `uv_timer_t` (POSIX, where Bun emulates libuv).
+    /// An N-API addon's `uv_timer_t`.
     UvTimer,
     WorkerWaitsForRoom,
 }
@@ -171,7 +169,6 @@ impl Tag {
             Tag::TimeoutObject
             | Tag::ImmediateObject
             | Tag::StatWatcherScheduler
-            | Tag::UpgradedDuplex
             | Tag::DNSResolver
             | Tag::DnsSdConnection
             | Tag::WindowsNamedPipe
@@ -184,7 +181,6 @@ impl Tag {
             | Tag::SubprocessTimeout
             | Tag::AbortSignalTimeout
             | Tag::CronJob
-            | Tag::QuicEndpoint
             | Tag::FakeTimersTick
             | Tag::ViWait
             | Tag::UvTimer
@@ -197,12 +193,12 @@ impl Tag {
 /// `(method => field)` pair: each recovers the embedding owner from a pointer
 /// to the named intrusive [`EventLoopTimer`] slot (typed container_of).
 ///
-/// The accessor layer exists only as a cross-crate visibility shim: the
-/// `fire_timer` tag-dispatch in `bun_runtime` cannot name private timer
-/// fields on owners defined elsewhere, so each owner exports a named thunk per
-/// slot. The input is `*const` (so `*mut` / `&mut` / `&` all coerce at the
-/// call site); the field may be a bare `EventLoopTimer` or any
-/// wrapper that starts with one, and may be
+/// Add an accessor only for code that calls it. The `fire_timer` tag-dispatch
+/// in `bun_runtime` recovers an owner with `from_field_ptr!` where it can name
+/// the slot, and calls an accessor only for a slot that is private to another
+/// crate (the SQL connections). The input is `*const` (so `*mut` / `&mut` /
+/// `&` all coerce at the call site); the field may be a bare `EventLoopTimer`
+/// or any wrapper that starts with one, and may be
 /// a field of a field (`timers.timer`).
 ///
 /// ```ignore

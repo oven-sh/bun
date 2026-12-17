@@ -1,3 +1,4 @@
+import { dlopen } from "bun:ffi";
 import { mkfifo } from "mkfifo";
 import fs from "node:fs";
 import { join } from "node:path";
@@ -55,4 +56,20 @@ export async function untilWatched(fd: number) {
     await Bun.sleep(1);
   }
   throw new Error(`nothing waits for fd ${fd}`);
+}
+
+/** macOS: resolves when a kqueue of this process has `count` entries. */
+export async function untilKqueueHas(count: number) {
+  // Private to xnu. Without a buffer the call returns the number of entries.
+  const PROC_PIDFDKQUEUE_EXTINFO = 9;
+  const { proc_pidfdinfo } = dlopen("libc.dylib", {
+    proc_pidfdinfo: { args: ["i32", "i32", "i32", "ptr", "i32"], returns: "i32" },
+  }).symbols;
+  const entries = (fd: string) => proc_pidfdinfo(process.pid, Number(fd), PROC_PIDFDKQUEUE_EXTINFO, null, 0);
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (fs.readdirSync("/dev/fd").some(fd => entries(fd) >= count)) return;
+    await Bun.sleep(1);
+  }
+  throw new Error(`no kqueue has ${count} entries`);
 }

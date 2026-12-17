@@ -2,9 +2,22 @@
 // is only implemented by NTFS, so exFAT and FAT32 volumes need the legacy
 // `FileRenameInformation` fallback. https://github.com/oven-sh/bun/issues/10169
 
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 // `net session` exits non-zero with "Access is denied" unless the process is
@@ -20,6 +33,26 @@ function diskpart(root: string, name: string, lines: string[]) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return { exitCode, output: `${stdout}${stderr}` };
+}
+
+// From the volume itself: `Get-Volume` asks a service, which may not know of a new volume yet.
+function fileSystemOf(mount: string) {
+  const { symbols, close } = dlopen("kernel32.dll", {
+    GetVolumeInformationW: { args: ["ptr", "ptr", "u32", "ptr", "ptr", "ptr", "ptr", "u32"], returns: "i32" },
+  });
+  const name = Buffer.alloc(64);
+  symbols.GetVolumeInformationW(
+    Buffer.from(mount + "\\\0", "utf16le"),
+    null,
+    0,
+    null,
+    null,
+    null,
+    name,
+    name.length / 2,
+  );
+  close();
+  return name.toString("utf16le").replaceAll("\0", "");
 }
 
 describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", () => {
@@ -47,20 +80,8 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
       expect(created).toEqual({ exitCode: 0, output: expect.any(String) });
 
       // Locale-independent proof that diskpart created, formatted (FAT32, not
-      // NTFS), and mounted the volume; `FileSystemType` would be the parent's
-      // `NTFS` if any step silently failed. The path rides in an env var.
-      const fsinfo = Bun.spawnSync({
-        cmd: [
-          "powershell.exe",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "(Get-Volume -FilePath $env:BUN_TEST_MOUNT).FileSystemType",
-        ],
-        env: { ...bunEnv, BUN_TEST_MOUNT: mount },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      expect(fsinfo.stdout.toString().trim()).toBe("FAT32");
+      // NTFS), and mounted the volume.
+      expect(fileSystemOf(mount)).toBe("FAT32");
 
       // Match every report on the issue: install cache on NTFS, project (and
       // therefore bun.lock and node_modules) on the non-NTFS volume.
@@ -114,6 +135,18 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
         name: "bar",
         version: "0.0.2",
       });
+
+      // FAT32 supports neither POSIX delete semantics nor links.
+      const volumePath = (name: string) => join(mount, "files", name);
+      mkdirSync(volumePath("subdir"), { recursive: true });
+      writeFileSync(volumePath("read-only"), "abc", { mode: 0o444 });
+      expect(statSync(volumePath("read-only"))).toMatchObject({ size: 3, mode: 0o100444 });
+      expect(await Bun.write(volumePath("copy"), Bun.file(volumePath("read-only")), { mode: 0o666 })).toBe(3);
+      renameSync(volumePath("copy"), volumePath("renamed"));
+      expect(() => symlinkSync(volumePath("subdir"), volumePath("junction"), "junction")).toThrow();
+      unlinkSync(volumePath("read-only"));
+      rmdirSync(volumePath("subdir"));
+      expect(readdirSync(volumePath("."))).toEqual(["renamed"]);
     } finally {
       // The vdisk has to be detached before `dir`'s disposal can remove the
       // mount point and the backing .vhd; failures here are non-actionable.

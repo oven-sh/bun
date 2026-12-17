@@ -1,0 +1,43 @@
+# -- source: main.ts
+# declare function print(value: unknown): void;
+# const memory = new SharedArrayBuffer(8);
+# function notified(words: Int32Array, turns: number): number {
+#   let sum = 0;
+#   for (let turn = 0; turn < turns; turn++) { words[0] = 1; Atomics.notify(words, 1); sum += words[0]!; }
+#   return sum;
+# }
+# function paused(words: Int32Array, turns: number): number {
+#   let sum = 0;
+#   for (let turn = 0; turn < turns; turn++) { words[0] = 1; Atomics.pause(); sum += words[0]!; }
+#   return sum;
+# }
+# function measured(words: Int32Array, turns: number): number {
+#   let sum = 0;
+#   for (let turn = 0; turn < turns; turn++) { words[0] = 1; if (memory.byteLength !== 8) break; sum += words[0]!; }
+#   return sum;
+# }
+# function alone(words: Int32Array, turns: number): number {
+#   let sum = 0;
+#   for (let turn = 0; turn < turns; turn++) { words[0] = 1; sum += words[0]!; }
+#   return sum;
+# }
+# const words = new Int32Array(memory);
+# for (let turns = 1; turns < 3; turns++) print(notified(words, turns) + paused(words, turns) + measured(words, turns) + alone(words, turns));
+# -- end of source
+# The copy of each loop that knows the position to be inside the view reads the element behind the call. f4 calls nothing and takes the value of the store.
+# RUN: walk f1 f2 f3 f4 mechanisms=all-Inlining
+# CHECK-LABEL: code f1:Body
+# CHECK: = PutTypedArrayElement {{*}}isInsideView
+# CHECK: overload=AtomicsNotify/0
+# CHECK: = GetTypedArrayElement {{*}}isInsideView
+# CHECK-LABEL: code f2:Body
+# CHECK: = PutTypedArrayElement {{*}}isInsideView
+# CHECK: overload=AtomicsPause/0
+# CHECK: = GetTypedArrayElement {{*}}isInsideView
+# CHECK-LABEL: code f3:Body
+# CHECK: = PutTypedArrayElement {{*}}isInsideView
+# CHECK: overload=SharedArrayBufferPrototypeByteLength/0
+# CHECK: = GetTypedArrayElement {{*}}isInsideView
+# CHECK-LABEL: code f4:Body
+# CHECK: = PutTypedArrayElement {{*}}isInsideView
+# CHECK-NOT: = GetTypedArrayElement {{*}}isInsideView

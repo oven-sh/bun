@@ -1,18 +1,13 @@
-use crate::shell::builtin::{Builtin, IoKind, Sink, State};
-use crate::shell::interpreter::{EventLoopHandle, Interpreter, NodeId};
+use crate::shell::builtin::{Arg, Builtin, IoKind, Sink, State};
+use crate::shell::interpreter::{Interpreter, NodeId, ShellInterpreterPtr};
 use crate::shell::yield_::Yield;
 
-use bun_event_loop::{EventLoopTask, TaskTag, Taskable, task_tag};
+use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
+use bun_event_loop::{BoxedTask, TaskTag, task_tag};
 
-pub(crate) struct Yes {
-    /// The line, tiled out to ~BUFSIZ.
-    chunk: Vec<u8>,
-    task: YesTask,
-}
-
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
     let mut line = Vec::new();
-    for arg in Builtin::of(interp, cmd).args() {
+    for arg in args {
         line.extend_from_slice(arg);
         line.push(b' ');
     }
@@ -22,104 +17,66 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     }
 
     const BUFSIZ: usize = 8192;
-    let evtloop = interp.event_loop;
-    Builtin::of_mut(interp, cmd).state = State::Yes(Box::new(Yes {
-        chunk: line.repeat((BUFSIZ / line.len()).max(1)),
-        task: YesTask {
-            interp: interp.as_ctx_ptr(),
-            cmd,
-            evtloop,
-            concurrent_task: EventLoopTask::from_event_loop(evtloop),
-        },
-    }));
-    Yes::write(interp, cmd)
+    let chunk = line.repeat((BUFSIZ / line.len()).max(1));
+    if let (Sink::Fd(_), state) = Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
+        *state = State::Yes(chunk);
+        return write(interp, cmd);
+    }
+    let task = YesTask {
+        chunk,
+        interp: interp.owner(),
+        cmd,
+        mini_task: AnyTaskWithExtraContext::default(),
+    };
+    Box::new(task).write(interp)
 }
 
-impl Yes {
-    /// Four chunks to memory, then the event loop gets a turn.
-    pub(crate) fn write(interp: &Interpreter, cmd: NodeId) -> Yield {
-        let State::Yes(yes) = &mut Builtin::of_mut(interp, cmd).state else {
-            return Yield::suspended();
-        };
-        let (chunk, task) = (yes.chunk.as_slice(), &raw mut yes.task);
+pub(crate) fn write(interp: &mut Interpreter, cmd: NodeId) -> Yield {
+    match Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
+        (Sink::Fd(fd), State::Yes(chunk)) => fd.enqueue(chunk),
+        _ => Yield::suspended(),
+    }
+}
+
+/// `yes` to memory, where no write completes later.
+pub(crate) struct YesTask {
+    chunk: Vec<u8>,
+    /// Live when the task runs: the interpreter waits for `cmd`, which only this task can finish.
+    interp: ShellInterpreterPtr,
+    cmd: NodeId,
+    mini_task: AnyTaskWithExtraContext,
+}
+
+impl YesTask {
+    /// Writes four chunks, then yields to the event loop.
+    fn write(self: Box<Self>, interp: &mut Interpreter) -> Yield {
+        let cmd = self.cmd;
         for _ in 0..4 {
-            match Builtin::sink(interp, cmd, IoKind::Stdout) {
-                Sink::Fd(fd) => return fd.enqueue(chunk),
-                Sink::Memory(memory) => {
-                    if let Err(e) = memory.write(chunk) {
-                        let name = bstr::BStr::new(e.name());
-                        return Builtin::fail(interp, cmd, format_args!("{name}\n"));
-                    }
-                }
+            if let (Sink::Memory(memory), _) = Builtin::sink_and_state(interp, cmd, IoKind::Stdout)
+                && let Err(e) = memory.write(&self.chunk)
+            {
+                let name = bstr::BStr::new(e.name());
+                return Builtin::fail(interp, cmd, format_args!("{name}\n"));
             }
         }
-        // SAFETY: boxed, and only the callback can finish the command. No `&mut` spans the call, which can re-enter.
-        unsafe { YesTask::enqueue(task) };
+        interp.enqueue_task_after_yield(self, |this| &mut this.mini_task);
         Yield::suspended()
     }
 }
 
-/// Re-queues `yes` onto the event loop after a burst of writes to memory.
-#[repr(C)]
-pub(crate) struct YesTask {
-    /// Back-ref to the owning [`Interpreter`].
-    interp: *mut Interpreter,
-    cmd: NodeId,
-    evtloop: EventLoopHandle,
-    concurrent_task: EventLoopTask,
-}
-
-impl Taskable for YesTask {
+impl BoxedTask for YesTask {
     const TAG: TaskTag = task_tag::ShellYesTask;
-    /// Lives inside the builtin's `Box<Yes>` and took nothing for the bounce.
-    unsafe fn release_unrun(_: *mut Self) {}
-    /// See [`ShellTaskCtx`](crate::shell::interpreter::ShellTaskCtx): a step of a shell script always runs.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`](crate::shell::interpreter::ShellTask): a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
 
-impl YesTask {
-    /// # Safety
-    /// `this` must point to a live `YesTask` whose storage is stable until the
-    /// enqueued task fires (it lives inside `Box<Yes>` in the interpreter
-    /// arena).
-    unsafe fn enqueue(this: *mut Self) {
-        // SAFETY: caller contract — `this` is live and stable; `evtloop` /
-        // `concurrent_task` were initialised together by `start` so the
-        // Js/Mini discriminants agree. `owner`/`mini` are live event-loop
-        // backrefs (single-threaded shell).
-        unsafe {
-            match (*this).evtloop {
-                // Next loop iteration, after I/O has had a turn.
-                EventLoopHandle::Js { owner } => {
-                    owner.enqueue_task_after_yield(bun_jsc::Task::init(this));
-                }
-                EventLoopHandle::Mini(mini) => {
-                    mini.loop_.tick();
-                    let at =
-                        core::ptr::NonNull::new_unchecked(match &mut (*this).concurrent_task {
-                            EventLoopTask::Mini(at) => {
-                                at.from(this, Self::run_from_main_thread_mini)
-                            }
-                            EventLoopTask::Js(_) => unreachable!(),
-                        });
-                    mini.enqueue_task_concurrent(at);
-                }
-            }
-        }
-    }
-
-    /// # Safety
-    /// `this` was passed to [`enqueue`](Self::enqueue). The call can free it.
-    pub(crate) unsafe fn run_from_main_thread(this: *mut Self) {
-        // SAFETY: caller contract; `interp` was set in `start` and outlives the task.
-        let (interp, cmd) = unsafe { (&*(*this).interp, (*this).cmd) };
-        Yes::write(interp, cmd).run(interp);
-    }
-
-    fn run_from_main_thread_mini(this: *mut Self, _: *mut ()) {
-        // SAFETY: the callback `enqueue` installed.
-        unsafe { Self::run_from_main_thread(this) }
+impl MiniTask for YesTask {
+    fn run_from_main_thread(self: Box<Self>) {
+        // SAFETY: the interpreter is live (see `YesTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.interp.get() };
+        interp.resume(|interp| self.write(interp));
     }
 }

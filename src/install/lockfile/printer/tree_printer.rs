@@ -1,39 +1,56 @@
-use bun_collections::{DynamicBitSet, HashMap};
+use crate::OptionalPackageID;
+use bun_collections::{HashMap, IdSet, IdSlice};
 use bun_io::Write;
 use bun_semver as semver;
 
 use crate::lockfile_real::package::PackageColumns as _;
-use crate::package_manager_real::{PackageUpdateInfo, TrackInstalledBin};
+use crate::package_manager_real::{Importer, PackageUpdateInfo, TrackInstalledBin};
 use bun_core::fmt::{PathSep, escape_control_chars};
 use bun_install::lockfile::{Printer, package::Meta as PackageMeta, reachable};
 use bun_install::{
-    self as install, Bin, Dependency, DependencyID, INVALID_PACKAGE_ID, PackageID, PackageManager,
-    PackageNameHash, Resolution, Subcommand, bin, dependency, resolution,
+    self as install, Bin, Dependency, DependencyID, PackageID, PackageManager, PackageNameHash,
+    Resolution, Subcommand, bin, dependency, resolution,
 };
 use bun_sys::Fd;
 
-type Bitset = DynamicBitSet;
+/// For each update request, the dependency that it matches.
+type IdMap = [Option<(DependencyID, PackageID)>];
+
+enum Section<'a> {
+    /// The summary has no other sections, so `print_catalog_entry_updates` runs here.
+    Sole {
+        id_map: &'a mut IdMap,
+    },
+    Root,
+    /// Has a header.
+    Workspace,
+}
+
+impl Section<'_> {
+    fn id_map(&mut self) -> Option<&mut IdMap> {
+        match self {
+            Section::Sole { id_map } => Some(id_map),
+            Section::Root | Section::Workspace => None,
+        }
+    }
+}
 
 fn print_installed_workspace_section<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     writer: &mut W,
     workspace_package_id: PackageID,
-    installed: &Bitset,
+    installed: &IdSet<PackageID>,
     printed_new_install: &mut bool,
-    id_map: Option<&mut [DependencyID]>,
+    mut section: Section<'_>,
     update_owners: &[PackageID],
-    // The summary has no other sections, so `print_catalog_entry_updates` runs here.
-    sole_section: bool,
     enable_ansi_colors: bool,
-    print_section_header: bool,
 ) -> Result<(), crate::Error> {
     let lockfile = &this.lockfile;
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let packages = &lockfile.packages;
-    let resolutions = lockfile.buffers.resolutions.as_slice();
     let dependencies = lockfile.buffers.dependencies.as_slice();
-    let workspace_res = &packages.items_resolution()[workspace_package_id as usize];
+    let workspace_res = &packages.items_resolution()[workspace_package_id];
     let names = packages.items_name();
     let pkg_metas = packages.items_meta();
     debug_assert!(
@@ -50,7 +67,7 @@ fn print_installed_workspace_section<W: Write>(
     // `updating_packages` holds one original per name, so a name declared by several owners (or groups) is one row.
     let mut update_dedupe: HashMap<PackageNameHash, ()> = HashMap::new();
 
-    let mut id_map = id_map;
+    let print_section_header = matches!(section, Section::Workspace);
     macro_rules! print_section_header_once {
         () => {
             if print_section_header && !printed_section_header {
@@ -59,7 +76,7 @@ fn print_installed_workspace_section<W: Write>(
                     writer,
                     enable_ansi_colors,
                     "<r>\n<cyan>{s}<r><d>:<r>\n",
-                    bstr::BStr::new(names[workspace_package_id as usize].slice(string_buf)),
+                    bstr::BStr::new(names[workspace_package_id].slice(string_buf)),
                 )?;
             }
         };
@@ -67,28 +84,26 @@ fn print_installed_workspace_section<W: Write>(
 
     // find the updated packages
     for &owner in update_owners {
-        for dep_id in
-            resolutions_list[owner as usize].begin()..resolutions_list[owner as usize].end()
-        {
+        for dep_id in resolutions_list[owner].ids() {
             match should_print_package_install(
                 this,
                 manager,
                 dep_id,
                 installed,
                 if owner == workspace_package_id {
-                    id_map.as_deref_mut()
+                    section.id_map()
                 } else {
                     None
                 },
                 pkg_metas,
             ) {
-                ShouldPrintPackageInstallResult::Yes
+                ShouldPrintPackageInstallResult::Yes(_)
                 | ShouldPrintPackageInstallResult::No
                 | ShouldPrintPackageInstallResult::Return => {}
                 ShouldPrintPackageInstallResult::Update(update_info) => {
                     if update_dedupe
-                        .get_or_put(dependencies[dep_id as usize].name_hash)?
-                        .found_existing
+                        .insert(dependencies[dep_id].name_hash, ())
+                        .is_some()
                     {
                         continue;
                     }
@@ -103,7 +118,7 @@ fn print_installed_workspace_section<W: Write>(
     }
 
     if !print_section_header {
-        if sole_section
+        if matches!(section, Section::Sole { .. })
             && print_catalog_entry_updates(
                 this,
                 manager,
@@ -130,34 +145,30 @@ fn print_installed_workspace_section<W: Write>(
         }
         if manager.subcommand == Subcommand::Update && !manager.kept_patched_text.is_empty() {
             writer.write_all(&manager.kept_patched_text)?;
-            manager.kept_patched_text.clear();
             *printed_new_install = true;
             printed_update = true;
         }
     }
 
-    for dep_id in resolutions_list[workspace_package_id as usize].begin()
-        ..resolutions_list[workspace_package_id as usize].end()
-    {
-        match should_print_package_install(
+    for dep_id in resolutions_list[workspace_package_id].ids() {
+        let package_id = match should_print_package_install(
             this,
             manager,
             dep_id,
             installed,
-            id_map.as_deref_mut(),
+            section.id_map(),
             pkg_metas,
         ) {
             ShouldPrintPackageInstallResult::Return => return Ok(()),
-            ShouldPrintPackageInstallResult::Yes => {}
+            ShouldPrintPackageInstallResult::Yes(package_id) => package_id,
             ShouldPrintPackageInstallResult::No | ShouldPrintPackageInstallResult::Update(_) => {
                 continue;
             }
-        }
+        };
 
-        let dep = &dependencies[dep_id as usize];
-        let package_id = resolutions[dep_id as usize];
+        let dep = &dependencies[dep_id];
 
-        if dep_dedupe.get_or_put(dep.name_hash)?.found_existing {
+        if dep_dedupe.insert(dep.name_hash, ()).is_some() {
             continue;
         }
 
@@ -183,7 +194,7 @@ struct PackageUpdatePrintInfo {
 }
 
 enum ShouldPrintPackageInstallResult {
-    Yes,
+    Yes(PackageID),
     No,
     Return,
     Update(Box<PackageUpdatePrintInfo>),
@@ -193,32 +204,32 @@ fn should_print_package_install(
     this: &Printer,
     manager: &PackageManager,
     dep_id: DependencyID,
-    installed: &Bitset,
-    id_map: Option<&mut [DependencyID]>,
-    pkg_metas: &[PackageMeta],
+    installed: &IdSet<PackageID>,
+    id_map: Option<&mut IdMap>,
+    pkg_metas: &IdSlice<PackageID, PackageMeta>,
 ) -> ShouldPrintPackageInstallResult {
     let dependencies = this.lockfile.buffers.dependencies.as_slice();
     let resolutions = this.lockfile.buffers.resolutions.as_slice();
-    let dependency = &dependencies[dep_id as usize];
-    let package_id = resolutions[dep_id as usize];
+    let dependency = &dependencies[dep_id];
+    let Some(package_id) = resolutions[dep_id].within(pkg_metas) else {
+        return ShouldPrintPackageInstallResult::No;
+    };
 
-    if dependency.behavior.is_workspace() || (package_id as usize) >= this.lockfile.packages.len() {
+    if dependency.behavior.is_workspace() {
         return ShouldPrintPackageInstallResult::No;
     }
 
     if let Some(map) = id_map {
         debug_assert_eq!(this.updates.len(), map.len());
         let is_update = manager.subcommand == Subcommand::Update;
-        for (update, update_dependency_id) in this.updates.iter().zip(map.iter_mut()) {
+        for (update, matched) in this.updates.iter().zip(map.iter_mut()) {
             if update.failed {
                 return ShouldPrintPackageInstallResult::Return;
             }
             if !is_update
                 && update.matches(dependency, this.lockfile.buffers.string_bytes.as_slice())
             {
-                if *update_dependency_id == INVALID_PACKAGE_ID {
-                    *update_dependency_id = dep_id;
-                }
+                matched.get_or_insert((dep_id, package_id));
 
                 return ShouldPrintPackageInstallResult::No;
             }
@@ -226,7 +237,7 @@ fn should_print_package_install(
     }
 
     // `bun update` reports a row that moved onto a package that was already on disk, so its update check runs before the installed check.
-    let is_installed = installed.is_set(package_id as usize);
+    let is_installed = installed.is_set(package_id);
     if !is_installed && manager.subcommand != Subcommand::Update {
         return ShouldPrintPackageInstallResult::No;
     }
@@ -237,7 +248,7 @@ fn should_print_package_install(
     if this.lockfile.is_resolved_dependency_disabled(
         dep_id,
         this.options.local_package_features,
-        &pkg_metas[package_id as usize],
+        &pkg_metas[package_id],
         this.options.cpu,
         this.options.os,
         this.options.libc,
@@ -245,9 +256,9 @@ fn should_print_package_install(
         return ShouldPrintPackageInstallResult::No;
     }
 
-    let resolution = this.lockfile.packages.items_resolution()[package_id as usize];
-    if resolution.tag == resolution::Tag::Npm {
-        let npm_version = resolution.npm().version;
+    let resolution = this.lockfile.packages.items_resolution()[package_id];
+    if let resolution::Kind::Npm(npm) = resolution.kind() {
+        let npm_version = npm.version;
         let string_buf = this.lockfile.buffers.string_bytes.as_slice();
         if let Some(entry) = update_info_of(manager, dependency, string_buf) {
             if let Some(original_version) = entry.original_version {
@@ -269,7 +280,7 @@ fn should_print_package_install(
         return ShouldPrintPackageInstallResult::No;
     }
 
-    ShouldPrintPackageInstallResult::Yes
+    ShouldPrintPackageInstallResult::Yes(package_id)
 }
 
 /// The original of a `catalog:` row whose entry `record_catalog_originals` recorded.
@@ -306,23 +317,21 @@ fn update_info_of<'a>(
 
 fn print_updated_package<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     update_info: &PackageUpdatePrintInfo,
     writer: &mut W,
     enable_ansi_colors: bool,
 ) -> Result<(), crate::Error> {
     let string_buf = this.lockfile.buffers.string_bytes.as_slice();
     let packages = &this.lockfile.packages;
-    let package_id = update_info.package_id as usize;
-    let dependency =
-        &this.lockfile.buffers.dependencies.as_slice()[update_info.dependency_id as usize];
+    let package_id = update_info.package_id;
+    let dependency = &this.lockfile.buffers.dependencies.as_slice()[update_info.dependency_id];
     let dep_name = dependency.name.slice(string_buf);
-    let later = later_version_text(
-        manager,
+    let later = manager.format_later_version_in_cache(
         packages.items_name()[package_id].slice(string_buf),
         packages.items_name_hash()[package_id],
         &update_info.resolution,
-    )?;
+    );
     let Some(entry) = update_info_of(manager, dependency, string_buf) else {
         return Ok(());
     };
@@ -333,24 +342,9 @@ fn print_updated_package<W: Write>(
         &entry.original_version_string_buf,
         update_info.resolution.npm().version,
         string_buf,
-        later.as_deref(),
+        later.as_ref(),
         enable_ansi_colors,
     )
-}
-
-fn later_version_text(
-    manager: &mut PackageManager,
-    package_name: &[u8],
-    name_hash: PackageNameHash,
-    resolution: &Resolution,
-) -> Result<Option<Vec<u8>>, crate::Error> {
-    let Some(later) = manager.format_later_version_in_cache(package_name, name_hash, resolution)
-    else {
-        return Ok(None);
-    };
-    let mut text: Vec<u8> = Vec::new();
-    write!(text, "{later}")?;
-    Ok(Some(text))
 }
 
 fn write_updated_row<W: Write>(
@@ -360,7 +354,7 @@ fn write_updated_row<W: Write>(
     from_buf: &[u8],
     to: semver::Version,
     to_buf: &[u8],
-    later: Option<&[u8]>,
+    later: Option<&semver::version::Formatter<'_, u64>>,
     enable_ansi_colors: bool,
 ) -> Result<(), crate::Error> {
     if enable_ansi_colors {
@@ -385,8 +379,8 @@ fn write_updated_row<W: Write>(
         bun_core::write_pretty!(
             writer,
             enable_ansi_colors,
-            " <d>(<blue>v{s} available<r><d>)<r>",
-            bstr::BStr::new(later),
+            " <d>(<blue>v{f} available<r><d>)<r>",
+            later,
         )?;
     }
     writer.write_str("\n")?;
@@ -398,9 +392,9 @@ fn write_updated_row<W: Write>(
 /// catalog entries too.
 fn print_catalog_entry_updates<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
-    installed: &Bitset,
-    pkg_metas: &[PackageMeta],
+    manager: &PackageManager,
+    installed: &IdSet<PackageID>,
+    pkg_metas: &IdSlice<PackageID, PackageMeta>,
     update_dedupe: &mut HashMap<PackageNameHash, ()>,
     writer: &mut W,
     enable_ansi_colors: bool,
@@ -408,17 +402,16 @@ fn print_catalog_entry_updates<W: Write>(
     let string_buf = this.lockfile.buffers.string_bytes.as_slice();
     let dependencies = this.lockfile.buffers.dependencies.as_slice();
     let mut printed = false;
-    for (dep_id, dep) in dependencies.iter().enumerate() {
+    for (dep_id, dep) in dependencies.iter_enumerated() {
         if catalog_update_info(manager, dep, string_buf).is_none() {
             continue;
         }
-        let dep_id = dep_id as DependencyID;
         let ShouldPrintPackageInstallResult::Update(update_info) =
             should_print_package_install(this, manager, dep_id, installed, None, pkg_metas)
         else {
             continue;
         };
-        if update_dedupe.get_or_put(dep.name_hash)?.found_existing {
+        if update_dedupe.insert(dep.name_hash, ()).is_some() {
             continue;
         }
         print_updated_package(this, manager, &update_info, writer, enable_ansi_colors)?;
@@ -430,9 +423,9 @@ fn print_catalog_entry_updates<W: Write>(
 /// The transitive half of `bun update` registers packages that are rows of no walked workspace.
 fn print_transitive_updates<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     update_owners: &[PackageID],
-    installed: &Bitset,
+    installed: &IdSet<PackageID>,
     writer: &mut W,
     enable_ansi_colors: bool,
 ) -> Result<bool, crate::Error> {
@@ -450,35 +443,34 @@ fn print_transitive_updates<W: Write>(
     let names = packages.items_name();
     let name_hashes = packages.items_name_hash();
     let pkg_resolutions = packages.items_resolution();
-    let mut workspace_targets = Bitset::init_empty(pkg_resolutions.len())?;
+    let mut workspace_targets = IdSet::<PackageID>::init_empty(pkg_resolutions.len())?;
     for &owner in update_owners {
-        for &package_id in packages.items_resolutions()[owner as usize]
-            .get(lockfile.buffers.resolutions.as_slice())
+        for &package_id in
+            packages.items_resolutions()[owner].get(lockfile.buffers.resolutions.as_slice())
         {
-            if (package_id as usize) < pkg_resolutions.len() {
-                workspace_targets.set(package_id as usize);
+            if let Some(package_id) = package_id.within(pkg_resolutions) {
+                workspace_targets.set(package_id);
             }
         }
     }
     let rows = lockfile.buffers.dependencies.iter();
     for (dep, &package_id) in rows.zip(lockfile.buffers.resolutions.iter()) {
-        if (package_id as usize) < pkg_resolutions.len()
+        if let Some(package_id) = package_id.within(pkg_resolutions)
             && catalog_update_info(manager, dep, string_buf).is_some()
         {
-            workspace_targets.set(package_id as usize);
+            workspace_targets.set(package_id);
         }
     }
 
     let mut printed = false;
-    let mut installed_ids = installed.iterator::<true, true>();
-    while let Some(package_id) = installed_ids.next() {
-        if package_id >= pkg_resolutions.len() || workspace_targets.is_set(package_id) {
+    for package_id in installed.iter() {
+        if !pkg_resolutions.has(package_id) || workspace_targets.is_set(package_id) {
             continue;
         }
         let resolution = &pkg_resolutions[package_id];
-        if resolution.tag != resolution::Tag::Npm {
+        let resolution::Kind::Npm(npm) = resolution.kind() else {
             continue;
-        }
+        };
         let name = names[package_id].slice(string_buf);
         let Some(info) = manager.updating_packages.get(name) else {
             continue;
@@ -489,14 +481,12 @@ fn print_transitive_updates<W: Write>(
         let Some(original) = info.original_version else {
             continue;
         };
-        let version = resolution.npm().version;
+        let version = npm.version;
         if original.eql(version) {
             continue;
         }
-        let later = later_version_text(manager, name, name_hashes[package_id], resolution)?;
-        let Some(info) = manager.updating_packages.get(name) else {
-            continue;
-        };
+        let later =
+            manager.format_later_version_in_cache(name, name_hashes[package_id], resolution);
         write_updated_row(
             writer,
             name,
@@ -504,7 +494,7 @@ fn print_transitive_updates<W: Write>(
             &info.original_version_string_buf,
             version,
             string_buf,
-            later.as_deref(),
+            later.as_ref(),
             enable_ansi_colors,
         )?;
         printed = true;
@@ -514,7 +504,7 @@ fn print_transitive_updates<W: Write>(
 
 fn print_installed_package<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     dependency: &Dependency,
     package_id: PackageID,
     writer: &mut W,
@@ -522,11 +512,11 @@ fn print_installed_package<W: Write>(
 ) -> Result<(), crate::Error> {
     let string_buf = this.lockfile.buffers.string_bytes.as_slice();
     let packages = &this.lockfile.packages;
-    let resolution: Resolution = packages.items_resolution()[package_id as usize];
+    let resolution: Resolution = packages.items_resolution()[package_id];
     let name = dependency.name.slice(string_buf);
     let version = bun_core::fmt::for_terminal(resolution.fmt(string_buf, PathSep::Posix));
 
-    let package_name = packages.items_name()[package_id as usize].slice(string_buf);
+    let package_name = packages.items_name()[package_id].slice(string_buf);
     if let Some(later_version_fmt) =
         manager.format_later_version_in_cache(package_name, dependency.name_hash, &resolution)
     {
@@ -617,48 +607,48 @@ fn print_installed_update_request<W: Write>(
 #[inline(never)]
 pub(crate) fn print<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
+    track_installed_bin: &mut TrackInstalledBin,
     writer: &mut W,
     log_level: install::package_manager::Options::LogLevel,
     enable_ansi_colors: bool,
 ) -> Result<(), crate::Error> {
     writer.write_str("\n")?;
     let packages = &this.lockfile.packages;
-    let bins: &[Bin] = packages.items_bin();
-    let resolved: &[Resolution] = packages.items_resolution();
+    let bins: &IdSlice<PackageID, Bin> = packages.items_bin();
+    let resolved: &IdSlice<PackageID, Resolution> = packages.items_resolution();
     if resolved.is_empty() {
         return Ok(());
     }
     let string_buf = this.lockfile.buffers.string_bytes.as_slice();
     let resolutions_list = packages.items_resolutions();
     let pkg_metas = packages.items_meta();
-    let resolutions_buffer: &[PackageID] = this.lockfile.buffers.resolutions.as_slice();
-    let dependencies_buffer: &[Dependency] = this.lockfile.buffers.dependencies.as_slice();
+    let resolutions_buffer: &IdSlice<DependencyID, OptionalPackageID> =
+        this.lockfile.buffers.resolutions.as_slice();
+    let dependencies_buffer: &IdSlice<DependencyID, Dependency> =
+        this.lockfile.buffers.dependencies.as_slice();
     if dependencies_buffer.is_empty() {
         return Ok(());
     }
-    let mut id_map: Vec<DependencyID> = vec![INVALID_PACKAGE_ID; this.updates.len()];
-
-    let end = resolved.len() as PackageID;
+    let mut id_map = vec![None; this.updates.len()];
 
     let mut had_printed_new_install = false;
     if let Some(installed) = this.successfully_installed.as_ref() {
         if log_level.is_verbose() {
-            let mut workspaces_to_print: Vec<DependencyID> = Vec::new();
+            let mut workspaces_to_print: Vec<PackageID> = Vec::new();
 
-            for dep_id in resolutions_list[0].begin()..resolutions_list[0].end() {
-                let dep = &dependencies_buffer[dep_id as usize];
-                if dep.behavior.is_workspace() {
-                    workspaces_to_print.push(dep_id);
+            for dep_id in resolutions_list[PackageID::ROOT].ids() {
+                let dep = &dependencies_buffer[dep_id];
+                if dep.behavior.is_workspace()
+                    && let Some(member) = resolutions_buffer[dep_id].within(resolved)
+                {
+                    workspaces_to_print.push(member);
                 }
             }
 
             // Fills `id_map`.
-            for &workspace_dep_id in &workspaces_to_print {
-                let workspace_package_id = resolutions_buffer[workspace_dep_id as usize];
-                for dep_id in resolutions_list[workspace_package_id as usize].begin()
-                    ..resolutions_list[workspace_package_id as usize].end()
-                {
+            for &workspace_package_id in &workspaces_to_print {
+                for dep_id in resolutions_list[workspace_package_id].ids() {
                     let _ = should_print_package_install(
                         this,
                         manager,
@@ -674,18 +664,15 @@ pub(crate) fn print<W: Write>(
                 this,
                 manager,
                 writer,
-                0,
+                PackageID::ROOT,
                 installed,
                 &mut had_printed_new_install,
-                None,
-                &[0],
-                /* sole_section */ false,
+                Section::Root,
+                &[PackageID::ROOT],
                 enable_ansi_colors,
-                /* print_section_header */ false,
             )?;
 
-            for &workspace_dep_id in &workspaces_to_print {
-                let workspace_package_id = resolutions_buffer[workspace_dep_id as usize];
+            for &workspace_package_id in &workspaces_to_print {
                 print_installed_workspace_section(
                     this,
                     manager,
@@ -693,21 +680,22 @@ pub(crate) fn print<W: Write>(
                     workspace_package_id,
                     installed,
                     &mut had_printed_new_install,
-                    None,
+                    Section::Workspace,
                     &[workspace_package_id],
-                    /* sole_section */ false,
                     enable_ansi_colors,
-                    /* print_section_header */ true,
                 )?;
             }
         } else {
             // just print installed packages for the current workspace
-            let mut workspace_package_id: PackageID = 0;
+            let mut workspace_package_id = PackageID::ROOT;
             if let Some(workspace_name_hash) = manager.workspace_name_hash {
-                for dep_id in resolutions_list[0].begin()..resolutions_list[0].end() {
-                    let dep = &dependencies_buffer[dep_id as usize];
-                    if dep.behavior.is_workspace() && dep.name_hash == workspace_name_hash {
-                        workspace_package_id = resolutions_buffer[dep_id as usize];
+                for dep_id in resolutions_list[PackageID::ROOT].ids() {
+                    let dep = &dependencies_buffer[dep_id];
+                    if dep.behavior.is_workspace()
+                        && dep.name_hash == workspace_name_hash
+                        && let Some(member) = resolutions_buffer[dep_id].within(resolved)
+                    {
+                        workspace_package_id = member;
                         break;
                     }
                 }
@@ -719,22 +707,23 @@ pub(crate) fn print<W: Write>(
                 if let Some(targets) = manager.update_target_workspaces.as_deref() {
                     let names = packages.items_name();
                     let name_hashes = packages.items_name_hash();
-                    let members = (resolutions_list[0].begin()..resolutions_list[0].end())
-                        .filter(|&dep_id| {
-                            dependencies_buffer[dep_id as usize].behavior.is_workspace()
-                        })
-                        .map(|dep_id| resolutions_buffer[dep_id as usize]);
-                    update_owners = core::iter::once(0)
+                    let members = resolutions_list[PackageID::ROOT]
+                        .ids()
+                        .filter(|&dep_id| dependencies_buffer[dep_id].behavior.is_workspace())
+                        .filter_map(|dep_id| resolutions_buffer[dep_id].within(resolved));
+                    update_owners = core::iter::once(PackageID::ROOT)
                         .chain(members)
                         .filter(|&importer| {
-                            importer < end
-                                && targets.iter().any(|target| {
-                                    target.matches(
-                                        importer == 0,
-                                        name_hashes[importer as usize],
-                                        names[importer as usize].slice(string_buf),
-                                    )
+                            targets.iter().any(|target| {
+                                target.matches(if importer == PackageID::ROOT {
+                                    Importer::Root
+                                } else {
+                                    Importer::Member {
+                                        name_hash: name_hashes[importer],
+                                        name: names[importer].slice(string_buf),
+                                    }
                                 })
+                            })
                         })
                         .collect();
                 }
@@ -747,11 +736,11 @@ pub(crate) fn print<W: Write>(
                 workspace_package_id,
                 installed,
                 &mut had_printed_new_install,
-                Some(&mut id_map),
+                Section::Sole {
+                    id_map: &mut id_map,
+                },
                 &update_owners,
-                /* sole_section */ true,
                 enable_ansi_colors,
-                /* print_section_header */ false,
             )?;
         }
     } else {
@@ -766,42 +755,39 @@ pub(crate) fn print<W: Write>(
                 ..reachable::Options::install(manager)
             },
         );
-        let mut listed = Bitset::init_empty(resolved.len())?;
+        let mut listed = IdSet::<PackageID>::init_empty(resolved.len())?;
         // A package is printed under the name of the first edge that reaches it. Peer edges come
         // last, so a peer dependency's name is used only when no other edge reaches the package.
         let edges = || {
             dependencies_buffer
-                .iter()
+                .iter_enumerated()
                 .zip(resolutions_buffer)
-                .enumerate()
         };
-        'outer: for (dep_id, (dependency, &package_id)) in edges()
-            .filter(|(_, (dependency, _))| !dependency.behavior.is_peer())
-            .chain(edges().filter(|(_, (dependency, _))| dependency.behavior.is_peer()))
+        'outer: for ((dep_id, dependency), &package_id) in edges()
+            .filter(|((_, dependency), _)| !dependency.behavior.is_peer())
+            .chain(edges().filter(|((_, dependency), _)| dependency.behavior.is_peer()))
         {
-            if package_id >= end {
+            let Some(package_id) = package_id.within(resolved) else {
                 continue;
-            }
-            let listed_before = listed.is_set(package_id as usize);
-            listed.set(package_id as usize);
+            };
+            let listed_before = listed.is_set(package_id);
+            listed.set(package_id);
             let package_name = dependency.name.slice(string_buf);
 
             if !this.updates.is_empty() {
                 debug_assert_eq!(this.updates.len(), id_map.len());
-                for (update, dependency_id) in this.updates.iter().zip(id_map.iter_mut()) {
+                for (update, matched) in this.updates.iter().zip(id_map.iter_mut()) {
                     if update.failed {
                         return Ok(());
                     }
                     if !is_update && update.matches(dependency, string_buf) {
-                        if *dependency_id == INVALID_PACKAGE_ID {
-                            *dependency_id = dep_id as DependencyID;
-                        }
+                        matched.get_or_insert((dep_id, package_id));
 
                         continue 'outer;
                     }
                 }
             }
-            if listed_before || !wanted.is_set(package_id as usize) {
+            if listed_before || !wanted.is_set(package_id) {
                 continue;
             }
 
@@ -810,9 +796,7 @@ pub(crate) fn print<W: Write>(
                 enable_ansi_colors,
                 " <r><b>{s}<r><d>@<b>{f}<r>\n",
                 bun_core::fmt::escape_control_chars(package_name),
-                bun_core::fmt::for_terminal(
-                    resolved[package_id as usize].fmt(string_buf, PathSep::Auto)
-                ),
+                bun_core::fmt::for_terminal(resolved[package_id].fmt(string_buf, PathSep::Auto)),
             )?;
         }
     }
@@ -822,18 +806,14 @@ pub(crate) fn print<W: Write>(
     }
 
     let mut printed_installed_update_request = false;
-    for &dependency_id in &id_map {
-        if dependency_id == INVALID_PACKAGE_ID {
-            continue;
-        }
+    for &(dependency_id, package_id) in id_map.iter().flatten() {
         printed_installed_update_request = true;
 
-        let dependency = &dependencies_buffer[dependency_id as usize];
-        let package_id = resolutions_buffer[dependency_id as usize];
-        let bin = bins[package_id as usize];
-        let resolution = &resolved[package_id as usize];
+        let dependency = &dependencies_buffer[dependency_id];
+        let bin = bins[package_id];
+        let resolution = &resolved[package_id];
 
-        if pkg_metas[package_id as usize].is_disabled(
+        if pkg_metas[package_id].is_disabled(
             this.options.cpu,
             this.options.os,
             this.options.libc.for_dependency(dependency.behavior),
@@ -880,8 +860,8 @@ pub(crate) fn print<W: Write>(
                 "<r> <d>- <r><b>{s}<r>\n",
                 escape_control_chars(bin_name),
             )?;
-            if matches!(manager.track_installed_bin, TrackInstalledBin::Pending) {
-                manager.track_installed_bin = TrackInstalledBin::Basename(Box::from(bin_name));
+            if matches!(track_installed_bin, TrackInstalledBin::Pending) {
+                *track_installed_bin = TrackInstalledBin::Basename(Box::from(bin_name));
             }
         }
     }

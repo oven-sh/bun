@@ -112,6 +112,8 @@ pub(crate) struct Codegen<'h> {
     well_known: [Option<Ref>; WellKnown::COUNT],
     name_to_ref: HashMap<StoreStr, Ref>,
     label_to_ref: IdMap<BlockId, Ref>,
+    /// The temporaries holding an import that were printed once, which is the use `LoadGlobal` recorded.
+    printed_imports: HashSet<DeclarationId>,
 }
 
 impl<'h> Codegen<'h> {
@@ -123,6 +125,7 @@ impl<'h> Codegen<'h> {
             well_known: [None; WellKnown::COUNT],
             name_to_ref: HashMap::default(),
             label_to_ref: IdMap::new(),
+            printed_imports: HashSet::default(),
         }
     }
 
@@ -169,7 +172,7 @@ impl<'h> Codegen<'h> {
             r
         };
         self.host.record_usage(r);
-        Expr::init(E::ImportIdentifier::new(r, false), loc)
+        Expr::init(E::ImportIdentifier::new(r), loc)
     }
 
     fn well_known_global(&mut self, w: WellKnown, name: &[u8]) -> Ref {
@@ -198,7 +201,7 @@ impl<'h> Codegen<'h> {
         if ref_.is_symbol() {
             if let Some(sym) = self.host.symbols().get(ref_.inner_index() as usize) {
                 if sym.kind == bun_ast::symbol::Kind::Import {
-                    return Expr::init(E::ImportIdentifier::new(ref_, true), loc);
+                    return Expr::init(E::ImportIdentifier::new(ref_), loc);
                 }
             }
         }
@@ -260,7 +263,7 @@ pub(crate) fn codegen_function(
         cx.cg.host.record_usage(use_memo_cache_ref);
         // Synthesized AST is never re-visited by the parser's `EIdentifier→EImportIdentifier`
         // promotion, so emit `EImportIdentifier` directly.
-        let use_memo_cache = Expr::init(E::ImportIdentifier::new(use_memo_cache_ref, true), loc);
+        let use_memo_cache = Expr::init(E::ImportIdentifier::new(use_memo_cache_ref), loc);
         let call = Expr::init(
             E::Call {
                 target: use_memo_cache,
@@ -1918,7 +1921,12 @@ fn codegen_base_instruction_value(
                 None => Ok(cx.cg.ident_expr(StoreStr::new(binding.name()), loc)),
             }
         }
-        InstructionValue::CallExpression { callee, args, .. } => {
+        InstructionValue::CallExpression {
+            callee,
+            args,
+            bun_kind,
+            ..
+        } => {
             let callee_expr = codegen_place_to_expression(cx, callee)?;
             let arguments = codegen_arguments(cx, args)?;
             if let ExprData::EImport(orig) = callee_expr.data {
@@ -1933,8 +1941,10 @@ fn codegen_base_instruction_value(
                     loc,
                 ));
             }
+            note_call_target(cx, callee_expr);
             let call_expr = Expr::init(
                 E::Call {
+                    kind: *bun_kind,
                     target: callee_expr,
                     args: arguments,
                     ..Default::default()
@@ -1953,6 +1963,7 @@ fn codegen_base_instruction_value(
             if !matches!(member_expr.data, ExprData::EDot(_) | ExprData::EIndex(_)) {
                 return Err(method_call_property_err(property.loc, member_expr));
             }
+            note_call_target(cx, member_expr);
             let arguments = codegen_arguments(cx, args)?;
             let call_expr = Expr::init(
                 E::Call {
@@ -2005,7 +2016,21 @@ fn codegen_base_instruction_value(
             object, property, ..
         } => {
             let obj = codegen_place_to_expression(cx, object)?;
-            Ok(property_access_expr(obj, property, loc, None))
+            let access = property_access_expr(obj, property, loc, None);
+            // As the visit pass does, so that the linker can bind `X.name` to the export of a namespace.
+            if let ExprData::EDot(mut dot) = access.data
+                && let ExprData::EImportIdentifier(_) = obj.data
+                && cx
+                    .env
+                    .import_property_targets
+                    .contains(&cx.env.identifiers[object.identifier.0 as usize].declaration_id)
+            {
+                dot.is_import_property_use = cx
+                    .cg
+                    .host
+                    .record_import_property_use(&obj, dot.name.slice());
+            }
+            Ok(access)
         }
         InstructionValue::PropertyStore {
             object,
@@ -2153,7 +2178,7 @@ fn codegen_base_instruction_value(
             let arg = codegen_place_to_expression(cx, lvalue)?;
             Ok(Expr::init(
                 E::Unary {
-                    op: convert_update_operator(*operation, false),
+                    op: convert_postfix_update_operator(*operation),
                     value: arg,
                     flags: E::UnaryFlags::empty(),
                 },
@@ -2166,7 +2191,7 @@ fn codegen_base_instruction_value(
             let arg = codegen_place_to_expression(cx, lvalue)?;
             Ok(Expr::init(
                 E::Unary {
-                    op: convert_update_operator(*operation, true),
+                    op: convert_prefix_update_operator(*operation),
                     value: arg,
                     flags: E::UnaryFlags::empty(),
                 },
@@ -2215,11 +2240,21 @@ fn codegen_base_instruction_value(
             expr_type,
             ..
         } => codegen_function_expression(cx, name, name_hint, lowered_func, *expr_type, loc),
-        InstructionValue::TaggedTemplateExpression { tag, value, .. } => {
+        InstructionValue::TaggedTemplateExpression {
+            tag,
+            value,
+            bun_kind,
+            ..
+        } => {
             let tag_expr = codegen_place_to_expression(cx, tag)?;
+            note_call_target(cx, tag_expr);
             Ok(Expr::init(
                 E::Template {
-                    tag: Some(tag_expr),
+                    tag: Some(E::TemplateTag {
+                        kind: *bun_kind,
+                        expr: tag_expr,
+                        can_be_unwrapped_if_unused: false,
+                    }),
                     head: E::TemplateContents::Raw(value.raw),
                     parts: StoreSlice::EMPTY,
                 },
@@ -2277,7 +2312,7 @@ fn codegen_base_instruction_value(
             }
             let fragment_ref = cx.cg.host.jsx_import(JsxImportKind::Fragment);
             cx.cg.host.record_usage(fragment_ref);
-            let tag_value = Expr::init(E::ImportIdentifier::new(fragment_ref, true), loc);
+            let tag_value = Expr::init(E::ImportIdentifier::new(fragment_ref), loc);
             Ok(codegen_jsx_call(
                 cx,
                 tag_value,
@@ -2361,7 +2396,7 @@ fn codegen_function_expression(
                     is_async: fn_result.is_async,
                     has_rest_arg: fn_result.has_rest_arg,
                     prefer_expr: single_return,
-                    has_react_hooks_suppression: false,
+                    flags: Default::default(),
                 },
                 loc,
             )
@@ -2560,7 +2595,7 @@ fn name_matches_ref(cx: &Context, key: &E::EString, value: Expr) -> bool {
     let idx = id.ref_.inner_index() as usize;
     symbols
         .get(idx)
-        .is_some_and(|s| s.original_name.slice() == key.data.slice())
+        .is_some_and(|s| s.original_name == key.data.slice())
 }
 
 fn codegen_object_property_key(
@@ -2677,7 +2712,7 @@ fn codegen_create_element_call(
     } else {
         let target_ref = cx.cg.host.jsx_import(JsxImportKind::CreateElement);
         cx.cg.host.record_usage(target_ref);
-        Expr::init(E::ImportIdentifier::new(target_ref, true), loc)
+        Expr::init(E::ImportIdentifier::new(target_ref), loc)
     };
 
     let mut args: ExprNodeList = AstAlloc::vec_with_capacity(2 + children.len());
@@ -2793,7 +2828,7 @@ fn codegen_jsx_call(
 
     Expr::init(
         E::Call {
-            target: Expr::init(E::ImportIdentifier::new(target_ref, true), loc),
+            target: Expr::init(E::ImportIdentifier::new(target_ref), loc),
             args,
             can_be_unwrapped_if_unused: E::CallUnwrap::IfUnused,
             was_jsx_element: true,
@@ -3035,8 +3070,14 @@ fn codegen_object_pattern(
 fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, CompilerError> {
     let ident = &cx.env.identifiers[place.identifier.0 as usize];
     if let Some(tmp) = cx.temp.get(ident.declaration_id) {
-        if let Some(val) = tmp {
-            return Ok(*val);
+        if let Some(val) = *tmp {
+            // `X.n += 1` prints `X` twice, so it is two uses.
+            if let ExprData::EImportIdentifier(import) = val.data
+                && !cx.cg.printed_imports.insert(ident.declaration_id)
+            {
+                cx.cg.host.record_usage(import.ref_);
+            }
+            return Ok(val);
         }
     }
     if ident.name.is_none() && !cx.temp.contains_key(ident.declaration_id) {
@@ -3050,6 +3091,18 @@ fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, 
     }
     let (r, _ident_loc) = convert_identifier(cx, place.identifier)?;
     Ok(Expr::init_identifier(r, convert_loc(place.loc)))
+}
+
+/// `X.name` is about to be printed as the target of a call: the linker decides whether it keeps `X` as `this`.
+fn note_call_target(cx: &mut Context, target: Expr) {
+    if let ExprData::EDot(dot) = target.data
+        && dot.is_import_property_use
+        && let ExprData::EImportIdentifier(import) = dot.target.data
+    {
+        cx.cg
+            .host
+            .record_import_property_call(import.ref_, dot.name.slice());
+    }
 }
 
 fn convert_identifier(
@@ -3219,13 +3272,19 @@ fn convert_logical_operator(op: LogicalOperator) -> OpCode {
     }
 }
 
-fn convert_update_operator(op: crate::hir::UpdateOperator, prefix: bool) -> OpCode {
+fn convert_prefix_update_operator(op: crate::hir::UpdateOperator) -> OpCode {
     use crate::hir::UpdateOperator as U;
-    match (op, prefix) {
-        (U::Increment, true) => OpCode::UnPreInc,
-        (U::Increment, false) => OpCode::UnPostInc,
-        (U::Decrement, true) => OpCode::UnPreDec,
-        (U::Decrement, false) => OpCode::UnPostDec,
+    match op {
+        U::Increment => OpCode::UnPreInc,
+        U::Decrement => OpCode::UnPreDec,
+    }
+}
+
+fn convert_postfix_update_operator(op: crate::hir::UpdateOperator) -> OpCode {
+    use crate::hir::UpdateOperator as U;
+    match op {
+        U::Increment => OpCode::UnPostInc,
+        U::Decrement => OpCode::UnPostDec,
     }
 }
 

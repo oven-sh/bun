@@ -60,7 +60,10 @@ impl<'a> Decoder<'a> {
         let mut idat = Idat::new(reader, first_idat_len)?;
         Ok(Image {
             rgba: read_pixels(header, &expander, &mut idat)?,
-            icc_profile: chunks.icc_profile,
+            icc_profile: match chunks.iccp {
+                Iccp::Profile(profile) => Some(profile),
+                Iccp::NotSeen | Iccp::PassedOver => None,
+            },
         })
     }
 }
@@ -75,9 +78,14 @@ struct Chunks<'a> {
     palette: &'a [[u8; 3]],
     /// The data of a tRNS chunk of the right length for the color type.
     transparency: Option<&'a [u8]>,
-    /// Also set by an iCCP chunk that was passed over.
-    seen_iccp: bool,
-    icc_profile: Option<Vec<u8>>,
+    iccp: Iccp,
+}
+
+/// What became of the first iCCP chunk.
+enum Iccp {
+    NotSeen,
+    PassedOver,
+    Profile(Vec<u8>),
 }
 
 impl<'a> Chunks<'a> {
@@ -86,8 +94,7 @@ impl<'a> Chunks<'a> {
             header,
             palette: &[],
             transparency: None,
-            seen_iccp: false,
-            icc_profile: None,
+            iccp: Iccp::NotSeen,
         }
     }
 
@@ -147,15 +154,16 @@ impl<'a> Chunks<'a> {
 
     fn on_iccp(&mut self, data: &[u8]) -> Result<()> {
         // Only the first is inflated, or a file full of them would cost a thousand times its size in time.
-        if self.seen_iccp {
+        if !matches!(self.iccp, Iccp::NotSeen) {
             return Ok(());
         }
-        self.seen_iccp = true;
+        self.iccp = Iccp::PassedOver;
         // A name of 1 to 79 bytes, which is for people, its terminator, compression method 0.
         if let Some(name_len @ 1..) = index_of_char_usize(data.get(..80).unwrap_or(data), 0)
             && let Some([0, 0, compressed @ ..]) = data.get(name_len..)
+            && let Some(profile) = inflate_icc_profile(compressed)?
         {
-            self.icc_profile = inflate_icc_profile(compressed)?;
+            self.iccp = Iccp::Profile(profile);
         }
         Ok(())
     }
@@ -184,6 +192,7 @@ fn inflate_icc_profile(mut input: &[u8]) -> Result<Option<Vec<u8>>> {
 fn new_inflater() -> Inflater {
     let mut inflater = Inflater::new(Container::Zlib);
     inflater.ignore_adler32();
+    inflater.keep_to_window();
     inflater
 }
 

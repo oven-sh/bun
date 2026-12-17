@@ -7,6 +7,7 @@ use bun_core::{Global, Output, ZBox, ZStr, fmt as bun_fmt, strings};
 use bun_sys::{self as sys, Dir, E, Fd, File, O, walker_skippable};
 use bun_wyhash::Wyhash;
 
+use crate::PackageID;
 use crate::PackageManager;
 use crate::bun_fs::FileSystem;
 use crate::dependency;
@@ -108,27 +109,10 @@ impl fmt::Display for Error {
 
 /// Win32 drops trailing dots and spaces, and takes `NUL.txt` for a device and `a:b` for a stream.
 fn is_safe_windows_component(component: &[u8]) -> bool {
-    if strings::contains_any(component, b":<>\"|?*")
+    !(strings::contains_any(component, b":<>\"|?*")
         || dependency::contains_control_character(component)
         || matches!(component[component.len() - 1], b'.' | b' ')
-    {
-        return false;
-    }
-    let stem_len = strings::index_of_char_usize(component, b'.').unwrap_or(component.len());
-    let stem = strings::trim_right(&component[..stem_len], b" ");
-    let is = |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(stem, name);
-    if is(b"CON") || is(b"PRN") || is(b"AUX") || is(b"NUL") || is(b"CONIN$") || is(b"CONOUT$") {
-        return false;
-    }
-    // COM0-COM9, LPT0-LPT9 and their superscript forms (U+00B9, U+00B2, U+00B3)
-    let is_port = strings::has_prefix_case_insensitive(stem, b"COM")
-        || strings::has_prefix_case_insensitive(stem, b"LPT");
-    !(is_port
-        && match &stem[3..] {
-            [digit] => digit.is_ascii_digit(),
-            [0xC2, superscript] => matches!(superscript, 0xB9 | 0xB2 | 0xB3),
-            _ => false,
-        })
+        || bun_paths::portable::names_windows_device(component))
 }
 
 /// The check that every path in a pack goes through: joined to a directory, the path has to stay
@@ -228,7 +212,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
     // A bundled dependency ships inside its parent's entry and doesn't have its own.
     let anywhere = reachable::Options {
         bundled: false,
-        ..reachable::Options::all(0)
+        ..reachable::Options::all(PackageID::ROOT)
     };
     let here = reachable::Options {
         platform: Some((pm.options.cpu, pm.options.os, pm.options.libc)),
@@ -240,7 +224,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
 
     let mut entries: Vec<LockfileEntry> = Vec::new();
     let mut path_buf = bun_paths::path_buffer_pool::get();
-    for i in 0..pm.lockfile.packages.len() {
+    for i in pm.lockfile.packages.items_resolution().ids() {
         let resolution = pm.lockfile.packages.items_resolution()[i];
         if !wanted.is_set(i)
             || !matches!(
@@ -297,10 +281,9 @@ fn tmpname(prefix: &[u8]) -> ZBox {
 /// Written next to the destination and then renamed over it. Removed on drop if the rename didn't
 /// happen.
 struct TempOutput {
+    tmp: sys::Tmpfile<ZBox>,
+    /// After `tmp`, which is in it.
     dir: Dir,
-    name: ZBox,
-    file: Option<File>,
-    committed: bool,
 }
 
 impl TempOutput {
@@ -309,37 +292,19 @@ impl TempOutput {
             bun_paths::dirname(destination).unwrap_or(b"."),
             Default::default(),
         )?;
-        let name = tmpname(b"pack");
-        let file = sys::openat(
+        let tmp = sys::Tmpfile::open(
             dir.fd(),
-            &name,
+            tmpname(b"pack"),
             O::WRONLY | O::CREAT | O::EXCL | O::CLOEXEC,
             0o644,
         )?;
-        Ok(Self {
-            dir,
-            name,
-            file: Some(File::from_fd(file)),
-            committed: false,
-        })
+        Ok(Self { tmp, dir })
     }
 
-    fn commit(mut self, destination: &[u8]) -> sys::Maybe<()> {
-        // Windows requires the file to be closed before it's renamed.
-        self.file = None;
+    fn commit(self, destination: &[u8]) -> sys::Maybe<()> {
         let basename = ZBox::from_bytes(bun_paths::basename(destination));
-        sys::renameat(self.dir.fd(), &self.name, self.dir.fd(), &basename)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for TempOutput {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.file = None;
-            let _ = sys::unlinkat(self.dir.fd(), &self.name);
-        }
+        // Windows requires the file to be closed before it's renamed.
+        self.tmp.close().rename_to(&self.dir, &basename)
     }
 }
 
@@ -453,7 +418,7 @@ fn pack_entry(
     w.hasher = Wyhash::init(0);
     w.hasher.update(name.as_bytes());
 
-    let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
+    let mut walker = walker_skippable::walk(dir.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();
@@ -526,7 +491,7 @@ pub fn pack(pm: &mut PackageManager, destination: &[u8]) -> Result<PackSummary, 
     };
     let mut summary = PackSummary::default();
     {
-        let mut w = Writer::new(output.as_ref().and_then(|output| output.file.as_ref()));
+        let mut w = Writer::new(output.as_ref().map(|output| &*output.tmp.file));
         w.write(MAGIC)?;
         for entry in &entries {
             if entry_tag(entry.name.as_bytes()).is_none() {
@@ -678,40 +643,6 @@ impl Reader {
         }
         let mode = u32::from_le_bytes(mode);
         Ok((Header { kind, mode, size }, path))
-    }
-}
-
-/// A private directory inside the temporary directory. The `n`th new package is staged as
-/// `<name>/<n>`.
-struct Staging {
-    parent: Fd,
-    name: ZBox,
-    dir: Option<Dir>,
-}
-
-impl Staging {
-    fn create(parent: Fd) -> sys::Maybe<Self> {
-        let name = tmpname(b"unpack");
-        sys::mkdirat(parent, &name, 0o700)?;
-        let mut staging = Self {
-            parent,
-            name,
-            dir: None,
-        };
-        staging.dir = Some(Dir::borrow(&parent).open_at(staging.name.as_bytes())?);
-        Ok(staging)
-    }
-
-    fn fd(&self) -> Fd {
-        self.dir.as_ref().map_or(Fd::INVALID, Dir::fd)
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        // Windows requires the directory to be closed before it's removed.
-        self.dir = None;
-        let _ = Dir::borrow(&self.parent).delete_tree(self.name.as_bytes());
     }
 }
 
@@ -896,8 +827,14 @@ fn create_index_link(cache_dir: Fd, cache_dir_path: &[u8], entry: &ZStr) {
 /// Restore the entries of the pack at `pack_path` that the cache does not have.
 pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary, Error> {
     let mut r = Reader::open(pack_path)?;
-    let cache_dir = pm.get_cache_directory().handle.fd();
-    let staging = Staging::create(pm.get_temporary_directory().handle.fd())?;
+    let cache = pm.get_cache_directory();
+    let cache_dir = cache.handle.fd();
+    let tmpdir = &pm.get_temporary_directory().handle;
+    let staging_name = tmpname(b"unpack");
+    sys::mkdirat(tmpdir, &staging_name, 0o700)?;
+    let staging_name = sys::DeleteTreeOnDrop::new(tmpdir, staging_name);
+    // The `n`th new package is staged in it as `<n>`.
+    let staging = tmpdir.open_at(&staging_name)?;
     let mut summary = UnpackSummary::default();
     let mut staged: Vec<(ZBox, ResolutionTag)> = Vec::new();
     let mut staged_buf = [0u8; 21];
@@ -940,14 +877,11 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         }
     }
 
-    // The whole pack is verified by now and the cache is untouched. Dropping `staging` deletes it.
+    // The whole pack is verified by now and the cache is untouched.
     if pm.options.dry_run {
         summary.created = staged.len() as u32;
         return Ok(summary);
     }
-
-    let mut cache_dir_path_buf = bun_paths::path_buffer_pool::get();
-    let cache_dir_path: &[u8] = sys::get_fd_path(cache_dir, &mut cache_dir_path_buf)?;
 
     for (n, (name, tag)) in staged.iter().enumerate() {
         let from = staged_name(&mut staged_buf, n);
@@ -971,7 +905,7 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         }
         summary.created += 1;
         if *tag == ResolutionTag::Npm {
-            create_index_link(cache_dir, cache_dir_path, name);
+            create_index_link(cache_dir, &cache.path, name);
         }
     }
     Ok(summary)
@@ -983,11 +917,21 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheCommand {
+    Unpack,
+    Pack,
+}
+
 /// `positionals` is `["cache", "pack" | "unpack", ...]`. For `pack`, the lockfile is already
 /// loaded.
 pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let verb = bstr::BStr::new(pm.options.positionals[1]);
-    let is_pack = pm.options.positionals[1] == b"pack";
+    let command = if pm.options.positionals[1] == b"pack" {
+        CacheCommand::Pack
+    } else {
+        CacheCommand::Unpack
+    };
     let file: &[u8] = match pm.options.positionals[2..] {
         [file] if !file.is_empty() => file,
         _ => {
@@ -999,9 +943,11 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
         }
     };
     // `PackageManager::init` has changed directory since it was typed.
-    let spelling = match is_pack {
-        true => bun_sys::converted_spelling(file, bun_paths::from_portable),
-        false => bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable),
+    let spelling = match command {
+        CacheCommand::Pack => bun_sys::converted_spelling(file, bun_paths::from_portable),
+        CacheCommand::Unpack => {
+            bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable)
+        }
     };
     let mut abs_file = bun_paths::Path::resolve(&[original_cwd, &spelling]);
     abs_file.copy_trailing_sep_from(file);
@@ -1013,7 +959,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let quiet = pm.options.log_level == LogLevel::Silent;
     let dry_run = pm.options.dry_run;
     let timer = bun_core::time::Timer::start();
-    let result = if is_pack {
+    let result = if command == CacheCommand::Pack {
         pack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(

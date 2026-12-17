@@ -12,10 +12,12 @@ use bun_lint::language::{Global, LanguageOptions};
 use bun_lint::linter::globals::{
     InferredGlobal, InferredGlobals, ProgramGlobals, Tables as Whose, environment,
 };
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema::resolve::to_path;
 use bun_sema::util::{AppendVec, FxHashMap};
 use bun_sema_driver::host::{Provided, from_native, to_native};
 use bun_sema_driver::outline::{Outline, Outlines};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use std::sync::{Arc, OnceLock};
 
@@ -135,7 +137,7 @@ impl Program {
                     }),
             );
         }
-        chosen.sort_by(|a, b| a.name.cmp(&b.name));
+        chosen.shared_sort_by(|a, b| a.name.cmp(&b.name));
         chosen.dedup_by(|a, b| a.name == b.name);
         Program {
             outline,
@@ -146,7 +148,7 @@ impl Program {
 }
 
 struct Tables {
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     /// Maps a `tspath.Path` to its program's index in `lists`.
     list_by_file: FxHashMap<Vec<u8>, usize>,
     /// Each list comes with its `ProgramGlobals::checks_javascript`.
@@ -268,7 +270,7 @@ impl<'e> Inferred<'e> {
         };
         bun_sema_driver::check_provided_then(&request, Provided::default(), |report| {
             let mut tables = Tables {
-                is_case_sensitive: report.is_case_sensitive,
+                case_sensitivity: report.case_sensitivity,
                 list_by_file: FxHashMap::default(),
                 lists: Vec::with_capacity(report.globals.len()),
             };
@@ -317,7 +319,7 @@ impl InferredGlobals for Inferred<'_> {
         }
         let tables = self.tables.get_or_init(|| self.load_all());
         let path = from_native(&crate::paths::to_native(path.to_vec()));
-        let at = *(tables.list_by_file).get(&*to_path(&path, tables.is_case_sensitive))?;
+        let at = *(tables.list_by_file).get(&*to_path(&path, tables.case_sensitivity))?;
         let (names, checks_javascript) = &tables.lists[at];
         Some(ProgramGlobals {
             names,

@@ -1,12 +1,12 @@
 use core::cell::Cell;
 
 use bun_core::Utf8Bytes;
-use bun_jsc::JsCell;
 use bun_jsc::bindgen::{self, Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
-use bun_uws::{self as uws, AnyWebSocket, WebSocketBehavior};
-use bun_uws_sys::web_socket::{WebSocketHandler, WebSocketUpgradeServer, Wrap};
+use bun_uws::AnyWebSocket;
+use bun_uws_sys::web_socket::{Event, UserData, WebSocketHandler};
 use bun_uws_sys::{Opcode, SendStatus};
+use bun_websocket::frame::MAX_CONTROL_PAYLOAD;
 
 use crate::generated_bindgen::server::js_ServerWebSocket as js;
 use crate::server::WebSocketServerHandler;
@@ -28,24 +28,23 @@ use crate::generated_bindgen::server::BinaryType;
 // — `on_open` → `ws.cork(JS)` → `ws.close()` → `on_close` mutates `flags` /
 // `this_value` of the SAME socket. A `&mut Self` receiver would alias under
 // Stacked Borrows. Receivers therefore take `&self`; per-field interior
-// mutability (`Cell` for flags/signal, `JsCell` for the non-`Copy`
-// `JsRef`) carries the writes.
+// mutability carries the writes.
 pub(crate) struct ServerWebSocket {
     // Lives in `ServerConfig.websocket` for the server's lifetime.
     handler: bun_ptr::BackRef<WebSocketServerHandler>,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     flags: Cell<Flags>,
     signal: Cell<Option<PendingAbortSignal>>,
 }
 
 // We pack the per-socket data into this struct below:
-// ssl:1, closed:1, ws_package:1, binary_type:4, packed_websocket_ptr:57
+// unused:1, closed:1, ws_package:1, binary_type:4, packed_websocket_ptr:57
 #[repr(transparent)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 pub(crate) struct Flags(u64);
 
 impl Flags {
-    const SSL_BIT: u64 = 1 << 0;
+    pub(crate) const UNOPENED: Self = Self(Self::CLOSED_BIT);
     const CLOSED_BIT: u64 = 1 << 1;
     const WS_PACKAGE_BIT: u64 = 1 << 2;
     const BINARY_TYPE_SHIFT: u32 = 3;
@@ -54,23 +53,11 @@ impl Flags {
     const PTR_MASK: u64 = (1u64 << 57) - 1;
 
     #[inline]
-    pub(crate) fn ssl(self) -> bool {
-        self.0 & Self::SSL_BIT != 0
-    }
-    #[inline]
-    pub(crate) fn set_ssl(&mut self, v: bool) {
-        if v {
-            self.0 |= Self::SSL_BIT;
-        } else {
-            self.0 &= !Self::SSL_BIT;
-        }
-    }
-    #[inline]
     pub(crate) fn closed(self) -> bool {
         self.0 & Self::CLOSED_BIT != 0
     }
     #[inline]
-    pub(crate) fn set_closed(&mut self, v: bool) {
+    fn set_closed(&mut self, v: bool) {
         if v {
             self.0 |= Self::CLOSED_BIT;
         } else {
@@ -103,38 +90,23 @@ impl Flags {
             | (((v as u8 as u64) << Self::BINARY_TYPE_SHIFT) & Self::BINARY_TYPE_MASK);
     }
     #[inline]
-    pub(crate) fn packed_websocket_ptr(self) -> u64 {
+    fn packed_websocket_ptr(self) -> u64 {
         (self.0 >> Self::PTR_SHIFT) & Self::PTR_MASK
     }
     #[inline]
-    pub(crate) fn set_packed_websocket_ptr(&mut self, v: u64) {
+    fn set_packed_websocket_ptr(&mut self, v: u64) {
         self.0 = (self.0 & !(Self::PTR_MASK << Self::PTR_SHIFT))
             | ((v & Self::PTR_MASK) << Self::PTR_SHIFT);
     }
-
-    #[inline]
-    fn websocket(self) -> AnyWebSocket {
-        // Ensure those other bits are zeroed out
-        let ptr = self.packed_websocket_ptr() as usize as *mut uws::RawWebSocket;
-        if self.ssl() {
-            // SAFETY: packed_websocket_ptr was set from ws.raw() in on_open; non-null while !closed
-            AnyWebSocket::Ssl(ptr)
-        } else {
-            // SAFETY: same as above
-            AnyWebSocket::Tcp(ptr)
-        }
-    }
 }
 
-/// RFC 6455 §5.5: control frame payloads are at most 125 bytes.
-const MAX_CONTROL_FRAME_PAYLOAD: usize = 125;
 /// RFC 6455 §5.5.1: a Close frame's payload is a 2-byte code followed by the reason.
-const MAX_CLOSE_REASON: usize = MAX_CONTROL_FRAME_PAYLOAD - 2;
+const MAX_CLOSE_REASON: usize = MAX_CONTROL_PAYLOAD - 2;
 
 fn throw_control_frame_too_large(global: &JSGlobalObject, len: usize) -> JsError {
     let err = global.create_range_error_instance(format_args!(
         "The data size must not be greater than {} bytes. Received {} bytes.",
-        MAX_CONTROL_FRAME_PAYLOAD, len,
+        MAX_CONTROL_PAYLOAD, len,
     ));
     global.throw_value(err)
 }
@@ -286,14 +258,14 @@ fn compress_from_js(
     if value.is_undefined() {
         return Ok(false);
     }
-    if !value.is_boolean() {
+    let Some(compress) = value.get_boolean() else {
         return Err(global_this.throw(format_args!("{fn_name} expects compress to be a boolean")));
-    }
-    Ok(value.to_boolean())
+    };
+    Ok(compress)
 }
 
 /// Runs when `on_close` returns.
-struct DowngradeOnClose<'a>(Option<&'a JsCell<JsRef>>);
+struct DowngradeOnClose<'a>(Option<&'a JsRef>);
 
 impl Drop for DowngradeOnClose<'_> {
     fn drop(&mut self) {
@@ -301,20 +273,27 @@ impl Drop for DowngradeOnClose<'_> {
             // The `server` traced edge set in `init` must outlive this
             // wrapper: `self.handler` points into the server's allocation
             // and publish()/send() still work on closed sockets (#36788).
-            this_value.with_mut(|v| v.downgrade());
+            this_value.downgrade();
         }
     }
 }
 
 impl ServerWebSocket {
+    /// Returns `None` before `attach` and once the WebSocket is closed.
     #[inline]
-    fn websocket(&self) -> AnyWebSocket {
-        self.flags.get().websocket()
+    fn websocket(&self) -> Option<&AnyWebSocket> {
+        let flags = self.flags.get();
+        if flags.closed() {
+            return None;
+        }
+        let ptr = flags.packed_websocket_ptr() as usize as *mut bun_uws::us_socket_t;
+        // SAFETY: only `attach`, which stores `ptr`, clears `closed`, and the close handler sets it. A closed socket
+        // is freed when a tick ends, and no tick ends under a caller.
+        Some(unsafe { AnyWebSocket::from_us_socket(ptr) })
     }
 
-    /// `None` once closed.
     pub(crate) fn us_socket(&self) -> Option<*mut bun_uws::us_socket_t> {
-        (!self.is_closed()).then(|| self.websocket().us_socket())
+        self.websocket().map(AnyWebSocket::us_socket)
     }
 
     /// R-2 helper: read-modify-write the packed `Cell<Flags>` through `&self`.
@@ -329,7 +308,7 @@ impl ServerWebSocket {
 
     /// The handler lives in `ServerConfig.websocket` for the server's lifetime;
     /// non-null while any `ServerWebSocket` exists. All `ServerWebSocket` state
-    /// is interior-mutable (`Cell`/`JsCell`), so the borrow tied to `&self`
+    /// is interior-mutable (`Cell`), so the borrow tied to `&self`
     /// does not conflict with flag mutation.
     #[inline]
     fn handler(&self) -> &WebSocketServerHandler {
@@ -362,13 +341,12 @@ impl ServerWebSocket {
         let payload = payload_from_js(global_this, fn_name, message_value, accept)?;
         let bytes = payload.bytes();
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             bun_output::scoped_log!(WebSocketServer, "{}() closed", fn_name);
             return Ok(JSValue::js_number(0.0));
-        }
+        };
         Ok(send_status_to_js(
-            self.websocket()
-                .send(bytes.slice(), payload.opcode(), compress, true),
+            ws.send(bytes.slice(), payload.opcode(), compress),
             bytes.len(),
             fn_name,
         ))
@@ -387,11 +365,11 @@ impl ServerWebSocket {
         let payload = payload_from_js(global_this, "send", data, Accept::Any)?;
         let bytes = payload.bytes();
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return Ok(JSValue::js_number(0.0));
-        }
+        };
         Ok(send_status_to_js(
-            self.websocket().send(bytes.slice(), opcode, compress, fin),
+            ws.send_frame(bytes.slice(), opcode, compress, fin),
             bytes.len(),
             "send",
         ))
@@ -411,15 +389,15 @@ impl ServerWebSocket {
         }
         let payload = payload_from_js(global_this, fn_name, data, Accept::Control)?;
         let bytes = payload.bytes();
-        if bytes.len() > MAX_CONTROL_FRAME_PAYLOAD {
+        if bytes.len() > MAX_CONTROL_PAYLOAD {
             return Err(throw_control_frame_too_large(global_this, bytes.len()));
         }
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return Ok(JSValue::js_number(0.0));
-        }
+        };
         Ok(send_status_to_js(
-            self.websocket().send(bytes.slice(), opcode, false, true),
+            ws.send(bytes.slice(), opcode, false),
             bytes.len(),
             fn_name,
         ))
@@ -452,23 +430,16 @@ impl ServerWebSocket {
         }
 
         let handler = self.handler();
-        let Some(app) = handler.app else {
+        let Some(app) = handler.app.get() else {
             bun_output::scoped_log!(WebSocketServer, "{}() closed", fn_name);
             return Ok(JSValue::js_number(0.0));
         };
-        let status = if !handler.flags.contains(HandlerFlags::PUBLISH_TO_SELF) && !self.is_closed()
+        let status = if !handler.flags.contains(HandlerFlags::PUBLISH_TO_SELF)
+            && let Some(ws) = self.websocket()
         {
-            self.websocket()
-                .publish(topic.slice(), bytes.slice(), payload.opcode(), compress)
+            ws.publish(topic.slice(), bytes.slice(), payload.opcode(), compress)
         } else {
-            AnyWebSocket::publish_with_options(
-                handler.flags.contains(HandlerFlags::SSL),
-                app,
-                topic.slice(),
-                bytes.slice(),
-                payload.opcode(),
-                compress,
-            )
+            app.publish(topic.slice(), bytes.slice(), payload.opcode(), compress)
         };
         Ok(send_status_to_js(status, bytes.len(), fn_name))
     }
@@ -480,17 +451,17 @@ impl ServerWebSocket {
         global_this: &JSGlobalObject,
         topic: JSValue,
         fn_name: &'static str,
-        op: impl FnOnce(AnyWebSocket, &[u8]) -> bool,
+        op: impl FnOnce(&AnyWebSocket, &[u8]) -> bool,
     ) -> JsResult<bool> {
         if self.is_closed() {
             return Ok(false);
         }
         let topic = topic_from_js(global_this, fn_name, topic, EmptyTopic::Reject)?;
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return Ok(false);
-        }
-        Ok(op(self.websocket(), topic.to_utf8().slice()))
+        };
+        Ok(op(ws, topic.to_utf8().slice()))
     }
 
     /// Initialize a ServerWebSocket with the given handler, data value, signal, and flags.
@@ -499,11 +470,11 @@ impl ServerWebSocket {
         data_value: JSValue,
         signal: Option<PendingAbortSignal>,
         flags: Flags,
-    ) -> *mut ServerWebSocket {
+    ) -> JsWrapper<'_, Self> {
         let global_object = handler.global_object();
         let this_value = ServerWebSocket {
             handler: bun_ptr::BackRef::new(handler),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             flags: Cell::new(flags),
             signal: Cell::new(signal),
         }
@@ -515,12 +486,12 @@ impl ServerWebSocket {
         // so this is normally `Some`; keep the `and_then` as
         // defense-in-depth (option getters between that guard and here can
         // re-enter JS and `stop(true)`, and `js_value_for_dispatch` returns
-        // `None` once the wrapper is `Finalized` or the VM's script gate has
+        // `None` once the wrapper is finalized or the VM's script gate has
         // closed).
-        if let Some(server_js) = handler.server.and_then(|s| s.js_value_for_dispatch()) {
+        if let Some(server_js) = handler.server.get().and_then(|s| s.js_value_for_dispatch()) {
             js::server_set_cached(js_value, global_object, server_js);
         }
-        this_value.payload_ptr().as_ptr()
+        this_value
     }
 
     /// `init` for a `ws` package socket. `handler` holds the package's callbacks, which are
@@ -528,42 +499,40 @@ impl ServerWebSocket {
     pub(crate) fn init_for_ws_package(
         handler: &WebSocketServerHandler,
         websocket: JSValue,
-    ) -> *mut ServerWebSocket {
-        let mut flags = Flags::default();
+    ) -> JsWrapper<'_, Self> {
+        let mut flags = Flags::UNOPENED;
         flags.set_ws_package();
         Self::init(handler, websocket, None, flags)
     }
 
     /// The JS wrapper. `None` once the socket has closed and the wrapper was collected.
     pub(crate) fn js_value(&self) -> Option<JSValue> {
-        self.this_value.get().try_get()
+        self.this_value.try_get()
     }
 
     /// Undoes `init` when uWS rejects the upgrade. Neither `on_open` nor `on_close` runs for
     /// such a socket.
     pub(crate) fn discard_unopened(&self) {
-        self.update_flags(|f| f.set_closed(true));
         self.signal.set(None);
-        self.this_value.with_mut(|v| v.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        if self.flags.get().closed() {
+        let Some(ws) = self.websocket() else {
             return 0;
-        }
-        self.websocket().memory_cost()
+        };
+        ws.memory_cost()
     }
 
     /// Stores the uWS socket pointer and increments the server's open WebSocket count.
-    fn attach(&self, ws: AnyWebSocket) {
+    fn attach(&self, ws: &AnyWebSocket) {
         self.update_flags(|f| {
-            f.set_packed_websocket_ptr(ws.raw() as usize as u64);
+            f.set_packed_websocket_ptr(ws.us_socket() as usize as u64);
             f.set_closed(false);
-            f.set_ssl(matches!(ws, AnyWebSocket::Ssl(_)));
         });
         // Live-socket accounting lives on the server (`Cell`), reached
         // through the type-erased backref so the shared `&Handler` suffices.
-        if let Some(server) = self.handler().server {
+        if let Some(server) = self.handler().server.get() {
             server.on_websocket_opened();
         }
     }
@@ -571,17 +540,17 @@ impl ServerWebSocket {
     /// R-2 (noalias re-entrancy): `&self`, NOT `&mut self`. `ws.cork(...)`
     /// re-enters JS which can `ws.close()` / `ws.send()` on this same socket
     /// via the JS wrapper, flipping `flags.closed`. All state lives
-    /// behind `Cell`/`JsCell`, so the re-entrant frame's writes are visible
+    /// behind `Cell`, so the re-entrant frame's writes are visible
     /// here without aliasing a `noalias` borrow. `handler`/`vm`/`global_object`
     /// are detached `&'a` borrows of the server config (a separate allocation),
     /// so they may legally span the call.
-    pub(crate) fn on_open(&self, ws: AnyWebSocket) -> JsResult<()> {
+    fn on_open(&self, ws: &AnyWebSocket) -> JsResult<()> {
         bun_output::scoped_log!(WebSocketServer, "OnOpen");
         self.attach(ws);
 
         let handler = self.handler();
         let vm = handler.vm();
-        let server = handler.server;
+        let server = handler.server.get();
         let global_object = handler.global_object();
         let on_open_handler = handler.on_open;
         let on_error = handler.on_error;
@@ -606,14 +575,14 @@ impl ServerWebSocket {
             bun_output::scoped_log!(WebSocketServer, "onOpen exception");
 
             let mut closed_here = false;
-            if !self.flags.get().closed() {
+            if let Some(ws) = self.websocket() {
                 self.update_flags(|f| f.set_closed(true));
                 // we un-gracefully close the connection if there was an exception
                 // we don't want any event handlers to fire after this for anything other than error()
                 // https://github.com/oven-sh/bun/issues/1480
                 // (`close()` re-enters `on_close`, which skips its own
                 // accounting because the closed flag is already set.)
-                self.websocket().close();
+                ws.close();
                 closed_here = true;
             }
 
@@ -631,16 +600,11 @@ impl ServerWebSocket {
     }
 
     /// `&self` for the same noalias-reentry reason as `on_open` (R-2).
-    pub(crate) fn on_message(
-        &self,
-        ws: AnyWebSocket,
-        message: &[u8],
-        opcode: Opcode,
-    ) -> JsResult<()> {
+    fn on_message(&self, ws: &AnyWebSocket, message: &[u8], opcode: Opcode) -> JsResult<()> {
         bun_output::scoped_log!(
             WebSocketServer,
             "onMessage({}): {}",
-            opcode.0,
+            opcode as u8,
             bstr::BStr::new(message)
         );
         let on_message_handler = self.handler().on_message;
@@ -729,7 +693,7 @@ impl ServerWebSocket {
     }
 
     /// `&self` for the same noalias-reentry reason as `on_open` (R-2).
-    pub(crate) fn on_drain(&self, _ws: AnyWebSocket) -> JsResult<()> {
+    fn on_drain(&self, ws: &AnyWebSocket) -> JsResult<()> {
         bun_output::scoped_log!(WebSocketServer, "onDrain");
         let handler = self.handler();
         let vm = handler.vm();
@@ -744,13 +708,7 @@ impl ServerWebSocket {
 
             let args = [self.js_value().unwrap_or(JSValue::UNDEFINED)];
             let _loop_guard = vm.enter_event_loop_scope();
-            if let Err(e) = call_corked(
-                self.websocket(),
-                global_object,
-                on_drain,
-                JSValue::UNDEFINED,
-                &args,
-            ) {
+            if let Err(e) = call_corked(ws, global_object, on_drain, JSValue::UNDEFINED, &args) {
                 let err_value = global_object.take_error(e);
                 handler.run_error_callback(on_error, global_object, args[0], err_value)?;
             }
@@ -773,16 +731,16 @@ impl ServerWebSocket {
                     return Err(bun_jsc::JsError::OutOfMemory);
                 }
                 bytes.extend_from_slice(data);
-                Ok(Blob::init(bytes, global_this).into_js(global_this))
+                Ok(Blob::init(bytes).into_js(global_this))
             }
         }
     }
 
-    pub(crate) fn on_ping(&self, _ws: AnyWebSocket, data: &[u8]) -> JsResult<()> {
+    fn on_ping(&self, _ws: &AnyWebSocket, data: &[u8]) -> JsResult<()> {
         self.on_ping_or_pong("onPing", self.handler().on_ping, data)
     }
 
-    pub(crate) fn on_pong(&self, _ws: AnyWebSocket, data: &[u8]) -> JsResult<()> {
+    fn on_pong(&self, _ws: &AnyWebSocket, data: &[u8]) -> JsResult<()> {
         self.on_ping_or_pong("onPong", self.handler().on_pong, data)
     }
 
@@ -811,8 +769,8 @@ impl ServerWebSocket {
 
     /// `&self` for the same noalias-reentry reason as `on_open` (R-2).
     /// Re-entrant `ws.close()` from the close handler routes through the same
-    /// `Cell<Flags>` / `JsCell<JsRef>`, so no `noalias` view is invalidated.
-    pub(crate) fn on_close(&self, _ws: AnyWebSocket, code: i32, message: &[u8]) -> JsResult<()> {
+    /// `Cell<Flags>` / `JsRef`, so no `noalias` view is invalidated.
+    fn on_close(&self, _ws: &AnyWebSocket, code: i32, message: &[u8]) -> JsResult<()> {
         bun_output::scoped_log!(WebSocketServer, "onClose");
         // TODO: Can this called inside finalize?
         let handler = self.handler();
@@ -820,7 +778,7 @@ impl ServerWebSocket {
         // every `handler` borrow has expired, and `on_websocket_closed` may
         // form `&mut NewServer` (which owns the handler storage) to run the
         // idle pass when this was the last live socket.
-        let server = handler.server;
+        let server = handler.server.get();
         let was_closed = self.is_closed();
         self.update_flags(|f| f.set_closed(true));
         // Whoever set the closed flag owns the decrement; close()/terminate()
@@ -833,7 +791,7 @@ impl ServerWebSocket {
             }
         }
 
-        let was_not_empty = self.this_value.get().is_not_empty();
+        let was_not_empty = self.this_value.is_not_empty();
         let cached_this = self.js_value().unwrap_or(JSValue::UNDEFINED);
         let _downgrade = DowngradeOnClose(was_not_empty.then_some(&self.this_value));
         let signal = self.signal.take();
@@ -844,6 +802,11 @@ impl ServerWebSocket {
         // the termination from its handler still pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
         if handler.global_object().has_exception() {
+            if let Some(sig) = &signal
+                && handler.global_object().has_pending_termination_exception()
+            {
+                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+            }
             return Ok(());
         }
 
@@ -860,6 +823,9 @@ impl ServerWebSocket {
                 if !sig.aborted() {
                     sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
                 }
+            }
+            if global_object.has_exception() {
+                return Ok(());
             }
 
             let message_js = match bun_string_jsc::create_utf8_for_js(global_object, message) {
@@ -889,15 +855,6 @@ impl ServerWebSocket {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn behavior<ServerType, const SSL: bool>(
-        opts: &WebSocketBehavior,
-    ) -> WebSocketBehavior
-    where
-        ServerType: WebSocketUpgradeServer<SSL>,
-    {
-        Wrap::<ServerType, Self, SSL>::apply(opts)
     }
 
     pub(crate) fn constructor<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, Self> {
@@ -965,16 +922,10 @@ impl ServerWebSocket {
         let this_value = this_value.to_js();
         let callback = callback.to_js();
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return callback.call(global_this, this_value, &[this_value]);
-        }
-        call_corked(
-            self.websocket(),
-            global_this,
-            callback,
-            this_value,
-            &[this_value],
-        )
+        };
+        call_corked(ws, global_this, callback, this_value, &[this_value])
     }
 
     pub(crate) fn send(
@@ -1066,21 +1017,21 @@ impl ServerWebSocket {
         };
         let reason = bun_core::strings::truncate_to_char_boundary(reason.slice(), MAX_CLOSE_REASON);
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return Ok(());
-        }
+        };
 
         if self.flags.get().ws_package() {
             // Only send the Close frame. The socket stays open until `on_close`.
-            self.websocket().end(code, reason);
+            ws.end(code, reason);
             return Ok(());
         }
 
         // Copy the server backref BEFORE end(): on_close re-enters and the
         // user's close handler may call stop(true), which clears handler.server.
-        let server = self.handler().server;
+        let server = self.handler().server.get();
         self.update_flags(|f| f.set_closed(true));
-        self.websocket().end(code, reason);
+        ws.end(code, reason);
         // on_close re-entered with was_closed=true so it skipped the
         // accounting; balance the count here.
         if let Some(server) = server {
@@ -1093,15 +1044,15 @@ impl ServerWebSocket {
     pub(crate) fn terminate(&self, _: &mut JsScope<'_>) {
         bun_output::scoped_log!(WebSocketServer, "terminate()");
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return;
-        }
+        };
 
         // Copy the server backref BEFORE close(): on_close re-enters and the
         // user's close handler may call stop(true), which clears handler.server.
-        let server = self.handler().server;
+        let server = self.handler().server.get();
         self.update_flags(|f| f.set_closed(true));
-        self.websocket().close();
+        ws.close();
         // on_close re-entered with was_closed=true so it skipped the
         // accounting; balance the count here.
         if let Some(server) = server {
@@ -1124,11 +1075,11 @@ impl ServerWebSocket {
     pub(crate) fn get_buffered_amount(&self) -> usize {
         bun_output::scoped_log!(WebSocketServer, "getBufferedAmount()");
 
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return 0;
-        }
+        };
 
-        self.websocket().get_buffered_amount()
+        ws.get_buffered_amount()
     }
 
     pub(crate) fn subscribe(&self, cx: &mut JsScope<'_>, topic: JsLocal<'_>) -> JsResult<bool> {
@@ -1160,62 +1111,54 @@ impl ServerWebSocket {
 
     pub(crate) fn get_subscriptions(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return JSValue::create_empty_array(global_this, 0);
-        }
+        };
 
-        // Get the JSValue directly from C++
-        Ok(
-            crate::socket::uws_jsc::any_web_socket_get_topics_as_js_array(
-                self.websocket(),
-                global_this,
-            ),
-        )
+        ws.subscriptions(|topics| {
+            JSValue::create_array_from_iter(global_this, topics, |topic| {
+                bun_string_jsc::create_utf8_for_js(global_this, topic)
+            })
+        })
     }
 
     pub(crate) fn pause(&self) {
-        if !self.is_closed() {
-            self.websocket().pause();
+        if let Some(ws) = self.websocket() {
+            ws.pause();
         }
     }
 
     pub(crate) fn resume(&self) {
-        if !self.is_closed() {
-            self.websocket().resume();
+        if let Some(ws) = self.websocket() {
+            ws.resume();
         }
     }
 
     pub(crate) fn get_is_paused(&self) -> bool {
-        !self.is_closed() && self.websocket().is_paused()
+        self.websocket().is_some_and(AnyWebSocket::is_paused)
     }
 
     pub(crate) fn get_remote_address(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        if self.is_closed() {
+        let Some(ws) = self.websocket() else {
             return Ok(JSValue::UNDEFINED);
-        }
+        };
 
         let mut buf = [0u8; 64];
         let mut text_buf = [0u8; 512];
 
-        let address_bytes = self.websocket().get_remote_address(&mut buf);
+        let Some(address_bytes) = ws.get_remote_address(&mut buf) else {
+            return Ok(JSValue::UNDEFINED);
+        };
         // `format_ip` strips trailing `:port` and `[..]`. Use `SocketAddr{V4,V6}` so
         // `format_ip`'s strip logic sees the expected `addr:port` / `[addr]:port`
         // shape — passing a bare `IpAddr` would corrupt IPv6 (no brackets/port,
         // so the rfind(':') strip eats the last hextet).
-        let address: std::net::SocketAddr = match address_bytes.len() {
-            4 => std::net::SocketAddrV4::new(
-                std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&address_bytes[0..4]).unwrap()),
-                0,
-            )
-            .into(),
-            16 => std::net::SocketAddrV6::new(
-                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&address_bytes[0..16]).unwrap()),
-                0,
-                0,
-                0,
-            )
-            .into(),
-            _ => return Ok(JSValue::UNDEFINED),
+        let address: std::net::SocketAddr = if let Some(&v4) = address_bytes.as_array::<4>() {
+            std::net::SocketAddrV4::new(v4.into(), 0).into()
+        } else if let Some(&v6) = address_bytes.as_array::<16>() {
+            std::net::SocketAddrV6::new(v6.into(), 0, 0, 0).into()
+        } else {
+            return Ok(JSValue::UNDEFINED);
         };
         let text = bun_core::fmt::format_ip(&address, &mut text_buf).expect("unreachable");
         bun_string_jsc::create_utf8_for_js(cx.global(), text)
@@ -1224,52 +1167,18 @@ impl ServerWebSocket {
 
 // Delegate straight to the inherent methods above.
 impl WebSocketHandler for ServerWebSocket {
-    // R-2: trait keeps `*mut Self` (FFI userdata round-trip needs raw write
-    // provenance); the single `&*this` reborrow here is the ONE audited unsafe
-    // boundary. Inherent `on_*` take `&self`, so the re-entrant JS dispatch
-    // never stacks a `noalias` `&mut ServerWebSocket`. These are the uWS
-    // callbacks' landing frames: what a handler left pending is folded here.
+    // `fold` reports an exception that a handler left pending.
     #[inline(always)]
-    unsafe fn on_open(this: *mut Self, ws: AnyWebSocket) {
-        // SAFETY: per trait contract — `this` is the live user-data slot.
-        let this = unsafe { &*this };
+    fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket, event: Event<'_>) {
         let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_open(ws));
-    }
-    #[inline(always)]
-    unsafe fn on_message(this: *mut Self, ws: AnyWebSocket, message: &[u8], opcode: Opcode) {
-        // SAFETY: per trait contract.
-        let this = unsafe { &*this };
-        let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_message(ws, message, opcode));
-    }
-    #[inline(always)]
-    unsafe fn on_drain(this: *mut Self, ws: AnyWebSocket) {
-        // SAFETY: per trait contract.
-        let this = unsafe { &*this };
-        let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_drain(ws));
-    }
-    #[inline(always)]
-    unsafe fn on_ping(this: *mut Self, ws: AnyWebSocket, message: &[u8]) {
-        // SAFETY: per trait contract.
-        let this = unsafe { &*this };
-        let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_ping(ws, message));
-    }
-    #[inline(always)]
-    unsafe fn on_pong(this: *mut Self, ws: AnyWebSocket, message: &[u8]) {
-        // SAFETY: per trait contract.
-        let this = unsafe { &*this };
-        let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_pong(ws, message));
-    }
-    #[inline(always)]
-    unsafe fn on_close(this: *mut Self, ws: AnyWebSocket, code: i32, message: &[u8]) {
-        // SAFETY: per trait contract.
-        let this = unsafe { &*this };
-        let _context = this.enter_handlers_context();
-        crate::dispatch::fold(this.on_close(ws, code, message));
+        crate::dispatch::fold(match event {
+            Event::Open => this.on_open(ws),
+            Event::Message(message, opcode) => this.on_message(ws, message, opcode),
+            Event::Drain => this.on_drain(ws),
+            Event::Ping(message) => this.on_ping(ws, message),
+            Event::Pong(message) => this.on_pong(ws, message),
+            Event::Close(code, message) => this.on_close(ws, code, message),
+        });
     }
 }
 
@@ -1280,20 +1189,6 @@ impl WebSocketHandler for ServerWebSocket {
 pub(crate) struct WsPackageSocket(ServerWebSocket);
 
 impl WsPackageSocket {
-    pub(crate) fn behavior<const SSL: bool>(
-        max_payload_length: u32,
-        auto_pong: bool,
-        skip_utf8_validation: bool,
-        compression: bool,
-    ) -> WebSocketBehavior {
-        Wrap::<(), Self, SSL>::ws_package(
-            max_payload_length,
-            auto_pong,
-            skip_utf8_validation,
-            compression,
-        )
-    }
-
     /// Anything `callback` throws becomes an uncaught exception.
     fn call<const N: usize>(
         &self,
@@ -1315,16 +1210,9 @@ impl WsPackageSocket {
 
         let args = args(global_object)?;
         let websocket = js::data_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
-        let result = if socket.is_closed() {
-            callback.call(global_object, websocket, &args)
-        } else {
-            call_corked(
-                socket.websocket(),
-                global_object,
-                callback,
-                websocket,
-                &args,
-            )
+        let result = match socket.websocket() {
+            None => callback.call(global_object, websocket, &args),
+            Some(ws) => call_corked(ws, global_object, callback, websocket, &args),
         };
         if let Err(e) = result {
             let err = global_object.take_error(e);
@@ -1334,13 +1222,13 @@ impl WsPackageSocket {
     }
 
     /// `code` is the peer's close code (1005 for an empty Close frame), 1006 if the connection
-    /// ended without a Close frame, or a negated `uWS::WebSocketFailureKind` with details in
+    /// ended without a Close frame, or a negated `Failure::for_ws_package` with details in
     /// `message`.
     fn on_close(&self, code: i32, message: &[u8]) -> JsResult<()> {
         let socket = &self.0;
         let handler = socket.handler();
         // `on_websocket_closed` may run the idle pass, which clears `handler.server`.
-        let server = handler.server;
+        let server = handler.server.get();
         let was_closed = socket.is_closed();
         socket.update_flags(|f| f.set_closed(true));
 
@@ -1355,9 +1243,7 @@ impl WsPackageSocket {
             })
         };
 
-        if socket.this_value.get().is_not_empty() {
-            socket.this_value.with_mut(|v| v.downgrade());
-        }
+        socket.this_value.downgrade();
         // If `terminate()` already set the flag, it does its own accounting.
         if !was_closed && let Some(server) = server {
             server.on_websocket_closed();
@@ -1365,105 +1251,74 @@ impl WsPackageSocket {
         result
     }
 
-    /// Entry point for every uWS callback. Folds any exception the handler left pending.
+    #[inline(always)]
+    fn on_message(&self, ws: &AnyWebSocket, message: &[u8], opcode: Opcode) -> JsResult<()> {
+        let global = self.0.handler().global_object();
+        let buffer = match ArrayBuffer::create_buffer(global, message) {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                // Same as `ServerWebSocket::on_message`. `ws.ts` turns the close into the socket's 'error' event.
+                if global.take_error(e).is_termination_exception() {
+                    return Err(e);
+                }
+                ws.fail_out_of_memory();
+                return Ok(());
+            }
+        };
+        self.call(self.0.handler().on_message, |_| {
+            Ok([buffer, JSValue::js_boolean(opcode == Opcode::Binary)])
+        })
+    }
+
+    /// Runs `callback` for an event and folds any exception the handler left pending.
     ///
     /// Runs in the context of the script that created the server, like every other `http.Server`
     /// connection event. It doesn't use the handlers' own context, because each server has one
     /// set of handlers and they come from the first upgrade.
-    ///
-    /// # Safety
-    /// `this` is the socket's live user-data slot.
     #[inline(always)]
-    unsafe fn dispatch(this: *mut Self, callback: impl FnOnce(&Self) -> JsResult<()>) {
-        // SAFETY: per this function's contract.
-        let this = unsafe { &*this };
-        let handler = this.0.handler();
+    fn dispatch(&self, callback: impl FnOnce() -> JsResult<()>) {
+        let handler = self.0.handler();
         // `server` is only cleared when the server drains, and an open socket prevents that.
         let _context = handler
             .server
+            .get()
             .map(|server| handler.vm().enter_context(server.context_id()));
-        crate::dispatch::fold(callback(this));
+        crate::dispatch::fold(callback());
     }
 }
 
 impl WebSocketHandler for WsPackageSocket {
     #[inline(always)]
-    unsafe fn on_open(this: *mut Self, ws: AnyWebSocket) {
-        // SAFETY: per trait contract — `this` is the live user-data slot.
-        unsafe { &*this }.0.attach(ws);
-    }
-    #[inline(always)]
-    unsafe fn on_message(this: *mut Self, ws: AnyWebSocket, message: &[u8], opcode: Opcode) {
-        // SAFETY: per trait contract.
-        unsafe {
-            Self::dispatch(this, |this| {
-                let global = this.0.handler().global_object();
-                let buffer = match ArrayBuffer::create_buffer(global, message) {
-                    Ok(buffer) => buffer,
-                    Err(e) => {
-                        // Same as `ServerWebSocket::on_message`. `ws.ts` turns the close into the
-                        // socket's 'error' event.
-                        if global.take_error(e).is_termination_exception() {
-                            return Err(e);
-                        }
-                        ws.fail_out_of_memory();
-                        return Ok(());
-                    }
-                };
-                this.call(this.0.handler().on_message, |_| {
-                    Ok([buffer, JSValue::js_boolean(opcode == Opcode::Binary)])
-                })
-            })
-        };
-    }
-    #[inline(always)]
-    unsafe fn on_drain(this: *mut Self, _ws: AnyWebSocket) {
-        // SAFETY: per trait contract.
-        unsafe {
-            Self::dispatch(this, |this| {
-                this.call(this.0.handler().on_drain, |_| Ok([]))
-            })
-        };
-    }
-    #[inline(always)]
-    unsafe fn on_ping(this: *mut Self, _ws: AnyWebSocket, message: &[u8]) {
-        // SAFETY: per trait contract.
-        unsafe {
-            Self::dispatch(this, |this| {
+    fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket, event: Event<'_>) {
+        match event {
+            Event::Open => this.0.attach(ws),
+            Event::Message(message, opcode) => {
+                this.dispatch(|| this.on_message(ws, message, opcode))
+            }
+            Event::Drain => this.dispatch(|| this.call(this.0.handler().on_drain, |_| Ok([]))),
+            Event::Ping(message) => this.dispatch(|| {
                 this.call(this.0.handler().on_ping, |global| {
                     Ok([ArrayBuffer::create_buffer(global, message)?])
                 })
-            })
-        };
-    }
-    #[inline(always)]
-    unsafe fn on_pong(this: *mut Self, _ws: AnyWebSocket, message: &[u8]) {
-        // SAFETY: per trait contract.
-        unsafe {
-            Self::dispatch(this, |this| {
+            }),
+            Event::Pong(message) => this.dispatch(|| {
                 this.call(this.0.handler().on_pong, |global| {
                     Ok([ArrayBuffer::create_buffer(global, message)?])
                 })
-            })
-        };
-    }
-    #[inline(always)]
-    unsafe fn on_close(this: *mut Self, _ws: AnyWebSocket, code: i32, message: &[u8]) {
-        // SAFETY: per trait contract.
-        unsafe { Self::dispatch(this, |this| this.on_close(code, message)) };
+            }),
+            Event::Close(code, message) => this.dispatch(|| this.on_close(code, message)),
+        }
     }
 }
 
 /// Calls `callback` inside `ws.cork()`, so everything it sends goes out in one write.
 #[inline]
 fn call_corked(
-    ws: AnyWebSocket,
+    ws: &AnyWebSocket,
     global_object: &JSGlobalObject,
     callback: JSValue,
     this_value: JSValue,
     args: &[JSValue],
 ) -> JsResult<JSValue> {
-    let mut result = Ok(JSValue::ZERO);
-    ws.cork(|| result = callback.call(global_object, this_value, args));
-    result
+    ws.cork(|| callback.call(global_object, this_value, args))
 }

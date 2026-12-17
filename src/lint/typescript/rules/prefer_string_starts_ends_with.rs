@@ -64,16 +64,16 @@ fn is_null(node: Expr) -> bool {
 }
 
 fn is_number(node: Expr, value: f64) -> bool {
-    let evaluated = match node.file().language().is_oxlint {
-        true => tsgolint_static_number(node),
-        false => static_value(node).and_then(|evaluated| evaluated.as_number()),
+    let evaluated = match node.file().language().tool() {
+        Tool::Oxlint => tsgolint_static_number(node),
+        Tool::Eslint => static_value(node).and_then(|evaluated| evaluated.as_number()),
     };
     evaluated == Some(value)
 }
 
 /// True if `node` is a string of one UTF-16 code unit.
 fn is_character(node: Expr) -> bool {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         return tsgolint_static_string(node, true).is_some_and(|it| strings::utf8_lossy_len_utf16(it) == 1);
     }
     static_value(node).is_some_and(|evaluated| evaluated.as_str().is_some_and(|it| strings::wtf8_len_utf16(it) == 1))
@@ -192,7 +192,7 @@ fn tsgolint_is_length_expression<'a>(node: Expr<'a>, expected_object: Expr<'a>, 
 /// True if `node` is the length of the string `expected_object_node`: its `length` property or, for a string with a
 /// known value, the number. `for_fix` excludes what tsgolint only reports because the text matches.
 fn is_length_expression<'a>(node: Expr<'a>, expected_object_node: Expr<'a>, for_fix: bool) -> bool {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         return tsgolint_is_length_expression(node, expected_object_node, for_fix);
     }
     if let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = node.kind()
@@ -344,7 +344,7 @@ fn tsgolint_parse_reg_exp<'a>(mut node: Expr<'a>, for_fix: bool) -> Option<(Side
 
 /// Returns what `node` matches, if it's a `RegExp` for a string at the start or the end.
 fn parse_reg_exp(node: Expr) -> Option<(Side, Vec<u8>)> {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         return tsgolint_parse_reg_exp(node, false);
     }
     let evaluated = static_value(node)?;
@@ -379,9 +379,9 @@ impl<'a> Comparison<'a> {
     /// The span of the operator and the right side. tsgolint and typescript-eslint also remove the `)` of
     /// `(foo.indexOf(bar)) === 0`, which leaves code that doesn't parse.
     fn after_left(self) -> Span {
-        let left = match self.node.file().language().is_oxlint {
-            true => self.left.outer_span(),
-            false => self.left.span(),
+        let left = match self.node.file().language().tool() {
+            Tool::Oxlint => self.left.outer_span(),
+            Tool::Eslint => self.left.span(),
         };
         Span::new(left.end, self.node.span().end)
     }
@@ -396,7 +396,7 @@ impl<'a> Comparison<'a> {
         if is_negative(self.op) {
             fixes.push(fixer.insert_before(node, "!"));
         }
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             // `(a, b)` is only one argument if it keeps its parentheses.
             if matches!(self.right.kind(), ExprKind::Binary { op: BinOp::Comma, .. }) {
                 right = self.right.outer_span();
@@ -500,12 +500,12 @@ impl PreferStringStartsEndsWith {
         let Some(argument) = call.args().first().filter(|_| call.args().len() == 1) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let is_loose = matches!(it.op, BinOp::EqEq | BinOp::NotEq);
-        let is_nullish = match is_oxlint {
+        let is_nullish = match tool {
             // `match` never returns `undefined`, so tsgolint skips `=== undefined`.
-            true => tsgolint_is_nullish(it.right, is_loose, false),
-            false => is_null(it.right),
+            Tool::Oxlint => tsgolint_is_nullish(it.right, is_loose, false),
+            Tool::Eslint => is_null(it.right),
         };
         if !is_nullish || !is_string_type(it.object) {
             return;
@@ -514,10 +514,10 @@ impl PreferStringStartsEndsWith {
             return;
         };
         // typescript-eslint reports the call, tsgolint the comparison.
-        let reported = if is_oxlint { it.node } else { it.left };
+        let reported = if tool == Tool::Oxlint { it.node } else { it.left };
         cx.report(reported, side.message()).fix(|fixer| {
             let mut argument_range = argument.span();
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 // tsgolint also fixes what only looks like `null` and like a `RegExp`.
                 if !tsgolint_is_nullish(it.right, is_loose, true) || tsgolint_parse_reg_exp(argument, true).is_none() {
                     return None;
@@ -571,7 +571,7 @@ impl PreferStringStartsEndsWith {
                 return None;
             }
             // tsgolint also fixes what only looks like the lengths, and `foo.slice(-bar.length, 0)`, which is empty.
-            if it.node.file().language().is_oxlint
+            if it.node.file().language().is_oxlint()
                 && (side_of(true) != Some(side)
                     || (side == Side::End
                         && args.get(1).is_some_and(|end| !is_length_expression(end, it.object, true))))
@@ -601,7 +601,7 @@ impl PreferStringStartsEndsWith {
             return;
         };
         let (left, right) = (left.with_jsdoc_cast(), right.with_jsdoc_cast());
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // A `LogicalExpression` or a `SequenceExpression`. tsgolint only listens to the four equality operators.
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma)
             || (is_oxlint && !is_equality_comparison(op))
@@ -665,7 +665,7 @@ impl PreferStringStartsEndsWith {
             return;
         };
         let callee = call.callee();
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let obj = if is_oxlint {
             // tsgolint's `callMemberCallee` and `getPropertyName`: also `/a/["test"]` and `(/a/?.test)`, not `#test`.
             match (callee.object(), tsgolint_property_name(callee)) {

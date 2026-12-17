@@ -86,7 +86,7 @@ test.skipIf(!isASAN)(
             serverRegisterClientReferenceExport: "registerClientReference",
           },
         };
-        const start = () => Bun.serve({ port: 0, app: { framework } });
+        const start = () => Bun.serve({ port: 0, development: true, app: { framework } });
 
         async function collect(isDone) {
           for (let i = 0; i < 200 && !isDone(); i++) {
@@ -168,7 +168,7 @@ test.skipIf(!isASAN)(
             serverRegisterClientReferenceExport: "registerClientReference",
           },
         };
-        using server = Bun.serve({ port: 0, app: { framework } });
+        using server = Bun.serve({ port: 0, development: true, app: { framework } });
         for (const name of ${JSON.stringify(names)}) console.log(await (await fetch(server.url + name)).text());
       `,
     });
@@ -271,7 +271,7 @@ test.skipIf(isWindows)("a dev server that fails to start leaves no descriptor op
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
-  expect(stdout).toBe("ParserError while initializing development server\nclosed\n");
+  expect(stdout).toBe("Failed to start the development server: ParserError\nclosed\n");
   expect(exitCode).toBe(0);
 });
 
@@ -609,5 +609,48 @@ test.skipIf(isWindows)("a client that leaves while the page of a failed bundle i
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
   expect(JSON.parse(stdout)).toEqual({ status: "HTTP/1.1 500 Internal Server Error", during: 1, after: 0 });
+  expect(exitCode).toBe(0);
+});
+
+test("route parameters are made without running script", async () => {
+  using dir = tempDir("bake-route-params", {
+    "routes/one/[slug].ts": `export default (req, meta) => Response.json(meta.params);`,
+    "routes/two/[constructor].ts": `export default (req, meta) => Response.json(meta.params);`,
+    "routes/all/[...rest].ts": `export default (req, meta) => Response.json(meta.params);`,
+    "fixture.ts": `
+      const serverEntryPoint = ${JSON.stringify(path.join(import.meta.dir, "minimal.server.ts"))};
+      const framework = {
+        fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint }],
+        serverComponents: {
+          separateSSRGraph: false,
+          serverRuntimeImportSource: serverEntryPoint,
+          serverRegisterClientReferenceExport: "registerClientReference",
+        },
+      };
+      using server = Bun.serve({ port: 0, development: true, app: { framework } });
+      const print = async route => console.log(await (await fetch(server.url + route)).text());
+      await print("two/a");
+      await print("all/a/b/c");
+      await print("one/a");
+      Object.defineProperty(Object.prototype, "slug", { get: () => void server.stop(true) });
+      await print("one/b");
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.ts"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+
+  expect(stdout.trim().split("\n")).toEqual([
+    `{"constructor":"a"}`,
+    `{"rest":["a","b","c"]}`,
+    `{"slug":"a"}`,
+    `{"slug":"b"}`,
+  ]);
   expect(exitCode).toBe(0);
 });

@@ -1,12 +1,13 @@
-use std::io::Write as _;
-
-use bun_collections::DynamicBitSet;
+use bun_collections::{IdSet, IdVec};
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_core::{ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_paths::{OSPath, ParentEqual, Path, dirname_or_root, is_parent_or_equal, to_portable};
-use bun_sys::{self as sys, Dir, Fd, FdDirExt as _, FdExt as _, existing_spelling};
+use bun_sys::{
+    self as sys, DeleteTreeOnDrop, Dir, Fd, FdDirExt as _, FdExt as _, existing_spelling,
+};
 
 use crate::bin;
 use crate::bun_fs::FileSystem;
@@ -16,6 +17,7 @@ use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry 
 use crate::isolated_install::{FileCopier, build_whole_store};
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{self as lockfile, Lockfile, reachable, tree};
+use crate::migration::ManifestSource;
 use crate::package_install::{StagingPath, rename_staging_into_place};
 use crate::package_installer::alias_is_safe_install_target;
 use crate::package_manager_real::PackageManager;
@@ -40,8 +42,10 @@ fn print_resolution_label<'a>(
     string_buf: &[u8],
 ) -> &'a [u8] {
     label.clear();
-    write!(label, "{}", resolution.fmt(string_buf, PathSep::Posix))
-        .expect("formatting into a Vec is infallible");
+    label.push_fmt(format_args!(
+        "{}",
+        resolution.fmt(string_buf, PathSep::Posix)
+    ));
     label
 }
 
@@ -49,13 +53,11 @@ fn print_resolution_label<'a>(
 fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let mut key = Vec::new();
-    write!(
-        key,
+    key.push_fmt(format_args!(
         "{}@{}",
         bstr::BStr::new(pkg.name.slice(string_buf)),
         pkg.resolution.fmt(string_buf, PathSep::Posix)
-    )
-    .expect("formatting into a Vec is infallible");
+    ));
     key
 }
 
@@ -74,10 +76,10 @@ impl PatchCommitResult {
         &self,
         manager: &mut PackageManager,
         package_json: &mut bun_ast::Expr,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if self.removes_patch {
             remove_entry(package_json, b"patchedDependencies", &self.patch_key);
-            return Ok(());
+            return;
         }
         edit_patched_dependencies(manager, package_json, &self.patch_key, &self.patchfile_path)
     }
@@ -160,21 +162,17 @@ pub(crate) fn write_pending_patch(
     let mut tmpname_buf = [0u8; 1024];
     let tempfile_name =
         bun_paths::fs::FileSystem::tmpname(b"tmp", &mut tmpname_buf, bun_core::fast_random())?;
-    let tmpdir = get_temporary_directory(manager).handle.fd();
-    if let Err(e) = sys::File::write_file(tmpdir, tempfile_name, &patch.contents) {
-        Output::err(e, "failed to write patch to temp file", ());
-        Global::crash();
-    }
-    if let Err(e) = sys::renameat_concurrently(
-        tmpdir,
-        tempfile_name,
-        Fd::cwd(),
-        &patch.path,
-        sys::RenameOptions {
-            move_fallback: true,
-        },
-    ) {
-        Output::err(e, "failed renaming patch file to patches dir", ());
+    let tmpdir = &get_temporary_directory(manager).handle;
+    let flags = sys::O::RDWR | sys::O::CREAT | sys::O::TRUNC;
+    let moved = sys::Tmpfile::open(tmpdir, tempfile_name, flags, 0o664)
+        .and_then(|tmp| tmp.file.write_all(&patch.contents).map(|()| tmp))
+        .map_err(|e| (e, "failed to write patch to temp file"))
+        .and_then(|tmp| {
+            tmp.finish_at(Fd::cwd(), &patch.path)
+                .map_err(|(e, _)| (e, "failed renaming patch file to patches dir"))
+        });
+    if let Err((e, what)) = moved {
+        Output::err(e, what, ());
         Global::crash();
     }
     Ok(Some(patch.path))
@@ -216,11 +214,8 @@ struct Target {
     not_in_workspace_root: bool,
 }
 
-fn resolve_target(
-    manager: &mut PackageManager,
-    lockfile: &Lockfile,
-    command: &'static str,
-) -> Target {
+fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target {
+    let lockfile = &*manager.lockfile;
     let argument: &'static [u8] = manager.options.positionals[1];
     let workspace_name_hash = manager.workspace_name_hash;
     let workspace_package_id = manager.root_package_id.get(lockfile, workspace_name_hash);
@@ -231,7 +226,7 @@ fn resolve_target(
         lockfile.buffers.resolutions.as_slice(),
         reachable::Options {
             bundled: false,
-            ..reachable::Options::all(0)
+            ..reachable::Options::all(PackageID::ROOT)
         },
     );
 
@@ -245,7 +240,7 @@ fn resolve_target(
             Ok(pkg) => pkg,
             Err(err) => folder_lookup_error(err, command, &folder, &name, &version),
         };
-        if !installed.is_set(pkg.meta.id as usize) {
+        if !installed.is_set(pkg.meta.id) {
             crash_bundled(&name);
         }
         (pkg, folder, Vec::new())
@@ -259,7 +254,7 @@ fn resolve_target(
             workspace_package_id,
             hoisted_folder,
         );
-        let pkg = *lockfile.packages.get(pkg_id as usize);
+        let pkg = *lockfile.packages.get(pkg_id.index());
         (pkg, folder, other_folders)
     };
 
@@ -283,7 +278,7 @@ fn resolve_target(
         pkg,
         folder,
         other_folders,
-        not_in_workspace_root: workspace_package_id != 0,
+        not_in_workspace_root: workspace_package_id != PackageID::ROOT,
     }
 }
 
@@ -305,9 +300,8 @@ fn path_argument_from_root(
     workspace_package_id: PackageID,
     argument: &[u8],
 ) -> Vec<u8> {
-    if workspace_package_id != 0 && !bun_paths::is_absolute(argument) {
-        let workspace =
-            *lockfile.packages.items_resolution()[workspace_package_id as usize].workspace();
+    if workspace_package_id != PackageID::ROOT && !bun_paths::is_absolute(argument) {
+        let workspace = *lockfile.packages.items_resolution()[workspace_package_id].workspace();
         let from_root = Path::join(&[lockfile.str(&workspace), argument])
             .into_portable()
             .to_vec();
@@ -335,7 +329,7 @@ fn read_name_and_version(manager: &PackageManager, folder: &[u8]) -> (Vec<u8>, V
         };
 
     initialize_store();
-    let log = manager.log_mut();
+    let log = manager.log;
     let parsed = match JSON::ParsedJson::parse_package_json(&package_json_source, log) {
         Ok(p) => p,
         Err(err) => {
@@ -387,7 +381,7 @@ pub(crate) fn package_for_folder(
     let mut has_npm = false;
     let mut has_other = false;
     for &id in entry.as_slice() {
-        let pkg = *lockfile.packages.get(id as usize);
+        let pkg = *lockfile.packages.get(id.index());
         if pkg.resolution.tag != ResolutionTag::Npm {
             has_other = true;
             continue;
@@ -399,7 +393,7 @@ pub(crate) fn package_for_folder(
         }
     }
     match (has_npm, has_other, entry.as_slice()) {
-        (false, true, [id]) => Ok(*lockfile.packages.get(*id as usize)),
+        (false, true, [id]) => Ok(*lockfile.packages.get(id.index())),
         (_, true, _) => Err(FolderLookupError::NeedsLabel),
         (_, false, _) => Err(FolderLookupError::NotInLockfile),
     }
@@ -448,15 +442,18 @@ fn folder_lookup_error(
 pub fn do_patch_commit(
     manager: &mut PackageManager,
     log_level: LogLevel,
-) -> Result<Option<PatchCommitResult>, crate::Error> {
-    let mut lockfile: Box<Lockfile> = Box::default();
-    let log = manager.log_mut();
-    let load_result = lockfile.load_from_cwd::<true>(Some(manager), log);
-    let linker = load_result.node_linker(&lockfile, manager.options.node_linker);
+) -> Option<PatchCommitResult> {
+    let cwd = FileSystem::get().top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    let load_result = manager.load_lockfile_from_dir(Fd::cwd(), cwd, manager.log, migrate);
+    let linker = load_result.node_linker(&manager.lockfile, manager.options.node_linker);
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
-                "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them."
+                ),
                 (),
             );
             Global::crash();
@@ -487,11 +484,9 @@ pub fn do_patch_commit(
         lockfile::LoadResult::Ok(_) => {}
     }
 
-    let target = resolve_target(manager, &lockfile, "bun patch --commit");
+    let target = resolve_target(manager, "bun patch --commit");
     let pkg = target.pkg;
 
-    // `compute_cache_dir_and_subpath` resolves `pkg.resolution`'s strings against `manager.lockfile`.
-    manager.lockfile = lockfile;
     download_if_not_cached(manager, &pkg);
     let name = manager.lockfile.str(&pkg.name).to_vec();
     let patch_key = patch_key_of(&manager.lockfile, &pkg);
@@ -514,12 +509,12 @@ pub fn do_patch_commit(
     make_bins_executable(
         &manager.lockfile,
         &pkg,
-        cache_dir,
+        &cache_path,
         cache_dir_subpath,
         &new_folder,
     );
 
-    let Some(patchfile_contents) = diff_against_cache(manager, &old_folder, &new_folder) else {
+    let Some(patchfile_contents) = diff_against_cache(&old_folder, &new_folder) else {
         Global::crash();
     };
 
@@ -538,12 +533,12 @@ pub fn do_patch_commit(
                 Global::exit(0);
             }
             manager.pending_patch_commit.stale_folder = copy_at_link_position(linker, new_folder);
-            return Ok(Some(PatchCommitResult {
+            return Some(PatchCommitResult {
                 patch_key: patch_key.into_boxed_slice(),
                 patchfile_path,
                 not_in_workspace_root: target.not_in_workspace_root,
                 removes_patch: true,
-            }));
+            });
         }
         bun_core::pretty!(
             "\n<r>No changes detected, comparing <red>{}<r> to <green>{}<r>\n",
@@ -570,7 +565,7 @@ pub fn do_patch_commit(
         if !manager.options.dry_run && has_trusted_scripts(manager, &pkg, &name, &new_folder) {
             manager.pending_patch_commit.stale_folder = Some(new_folder);
         }
-        return Ok(None);
+        return None;
     }
 
     // A "Binary files ... differ" line does not contain the change itself, so an install would skip
@@ -601,6 +596,7 @@ pub fn do_patch_commit(
     // install fail.
     if !patch_applies(
         cache_dir,
+        &cache_path,
         cache_dir_subpath,
         &new_folder,
         &bun_ast::Source::init_path_string(&patch_filename[..], &patchfile_contents[..]),
@@ -658,12 +654,12 @@ pub fn do_patch_commit(
         stale_folder: copy_at_link_position(linker, new_folder),
     };
 
-    Ok(Some(PatchCommitResult {
+    Some(PatchCommitResult {
         patch_key: patch_key.into_boxed_slice(),
         patchfile_path,
         not_in_workspace_root: target.not_in_workspace_root,
         removes_patch: false,
-    }))
+    })
 }
 
 /// Returns `folder` if it is a copy that `bun patch` made where the isolated linker puts a symlink.
@@ -676,20 +672,21 @@ fn copy_at_link_position(linker: NodeLinker, folder: Vec<u8>) -> Option<Vec<u8>>
 /// an error and returns `false`.
 fn patch_applies(
     cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     folder: &[u8],
     patch: &bun_ast::Source,
 ) -> bool {
-    let mut log = bun_ast::Log::init();
-    let patchfile = crate::patch_install::parse_patch_source(patch, &mut log);
+    let log = bun_ast::Log::init();
+    let patchfile = crate::patch_install::parse_patch_source(patch, &log);
     let _ = log.print(Output::error_writer());
     // An install only warns about the sections it skips, because older versions of Bun wrote patch
     // files that have them. A new patch must not have any.
     let Some(patchfile) = patchfile.filter(|patchfile| patchfile.skipped.is_empty()) else {
         return false;
     };
-    let scratch = TempTree(temp_sibling(folder));
-    if let Err(e) = copy_cache_entry(cache_dir, cache_dir_subpath, &scratch.0) {
+    let scratch = DeleteTreeOnDrop::new(Fd::cwd(), temp_sibling(folder));
+    if let Err(e) = copy_cache_entry(cache_dir, cache_path, cache_dir_subpath, &scratch) {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: failed to copy package to test the patch: {}",
             e.name(),
@@ -697,11 +694,11 @@ fn patch_applies(
         return false;
     }
     let applied = Dir::cwd()
-        .open_dir(&scratch.0, Default::default())
+        .open_dir(&scratch, Default::default())
         .map_err(bun_patch::ApplyError::Sys)
         .and_then(|dir| patchfile.apply(dir.fd));
     if let Err(e) = applied {
-        bun_core::pretty_errorln!("<r><red>error<r>: failed applying patch file: {}", e);
+        bun_core::pretty_errorln!("<r><red>error<r>: failed to apply the patch file: {}", e);
         return false;
     }
     true
@@ -709,16 +706,15 @@ fn patch_applies(
 
 /// Returns `None` after printing an error. Calling `Global::crash()` in here would skip
 /// `HiddenFromDiff`'s drop.
-fn diff_against_cache(
-    manager: &PackageManager,
-    old_folder: &[u8],
-    new_folder: &[u8],
-) -> Option<Vec<u8>> {
+fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     let mut cwdbuf = bun_paths::path_buffer_pool::get();
     let cwd = match sys::getcwd_z(&mut cwdbuf) {
         Ok(fd) => fd,
         Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to get cwd path {}<r>\n", e);
+            bun_core::pretty_error!(
+                "<r><red>error<r>: could not get the path of the current directory: {}<r>\n",
+                e
+            );
             return None;
         }
     };
@@ -738,53 +734,51 @@ fn diff_against_cache(
         Err(e) => {
             Output::err(
                 e,
-                "failed to prepare <b>{s}<r> for the diff",
+                bun_core::pretty_str!(stderr, "failed to prepare <b>{s}<r> for the diff"),
                 (bstr::BStr::new(new_folder),),
             );
             return None;
         }
     };
 
-    let symlinks_dir = TempTree(temp_path_in(b"node_modules"));
+    let symlinks_dir = DeleteTreeOnDrop::new(Fd::cwd(), temp_path_in(b"node_modules"));
     // The `./` that `from_cwd` adds puts a `/./` in the folder prefixes that are stripped from the
     // diff afterwards, which no path inside the package can match.
-    let old = git_diff_path(cwd, old_folder, &symlinks_dir.0, b"old");
-    let new = git_diff_path(cwd, new_folder, &symlinks_dir.0, b"new");
+    let old = git_diff_path(cwd, old_folder, &symlinks_dir, b"old");
+    let new = git_diff_path(cwd, new_folder, &symlinks_dir, b"new");
     let paths = match (old, new) {
         (Ok(old), Ok(new)) => bun_patch::git_diff_preprocess_paths(&old, &new),
         (Err(e), _) | (_, Err(e)) => {
-            Output::err(e, "failed to make diff", ());
+            Output::err(e, "failed to create the diff", ());
             return None;
         }
     };
-    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git, manager.event_loop);
+    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git);
     let mut spawn_result = match spawned {
         Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
+            bun_core::pretty_error!(
+                "<r><red>error<r>: failed to create the diff: {}<r>\n",
+                e.name(),
+            );
             return None;
         }
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e);
+            bun_core::pretty_error!("<r><red>error<r>: failed to create the diff: {}<r>\n", e);
             return None;
         }
     };
 
     match bun_patch::diff_post_process(&mut spawn_result, &paths[0], &paths[1]) {
-        Err(e) => {
-            bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
-            None
-        }
-        Ok(Ok(stdout)) => Some(stdout),
-        Ok(Err(mut stderr)) => {
+        Ok(stdout) => Some(stdout),
+        Err(mut stderr) => {
             if stderr.len() > 256 {
                 let more = stderr.len() - 256;
                 stderr.truncate(256);
-                write!(stderr, "... ({} more bytes)", more)
-                    .expect("formatting into a Vec is infallible");
+                stderr.push_fmt(format_args!("... ({} more bytes)", more));
             }
             bun_core::pretty_error!(
-                "<r><red>error<r>: failed to make diff {}<r>\n",
+                "<r><red>error<r>: failed to create the diff: {}<r>\n",
                 bun_fmt::escape_control_chars_multiline(&stderr)
             );
             None
@@ -802,7 +796,7 @@ const ITERATE: sys::OpenDirOptions = sys::OpenDirOptions {
 struct HiddenFromDiff {
     folder: Dir,
     stash: Dir,
-    stash_path: Vec<u8>,
+    stash_path: Path,
 }
 
 impl HiddenFromDiff {
@@ -823,7 +817,7 @@ impl HiddenFromDiff {
         // bun.lock does not record the hash, so the names come from the folder.
         let mut iter = sys::iterate_dir(self.folder.fd);
         while let Some(entry) = iter.next()? {
-            if entry.kind != sys::EntryKind::Directory
+            if entry.kind() != sys::EntryKind::Directory
                 && strings::has_prefix(entry.name.slice_u8(), crate::bun_hash_tag)
             {
                 let name = entry.name.as_zstr();
@@ -868,7 +862,7 @@ impl Drop for HiddenFromDiff {
             }
             Err(e) => bun_core::warn!(
                 "failed to move {} back into package folder: {}",
-                bstr::BStr::new(&self.stash_path),
+                bstr::BStr::new(self.stash_path.as_bytes()),
                 e
             ),
         }
@@ -947,10 +941,7 @@ fn escape_patch_filename(name: &[u8]) -> Vec<u8> {
 /// 3. Overwrite the input package with the one from the cache (cuz it could be hardlinked)
 /// 4. Print to user
 pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
-    // Moved out so that `resolve_target` can borrow it next to `&mut PackageManager`.
-    let lockfile: Box<Lockfile> = core::mem::take(&mut manager.lockfile);
-    let target = resolve_target(manager, &lockfile, "bun patch");
-    manager.lockfile = lockfile;
+    let target = resolve_target(manager, "bun patch");
 
     let pkg = target.pkg;
     let pkg_name = manager.lockfile.str(&pkg.name).to_vec();
@@ -993,7 +984,7 @@ pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
     make_bins_executable(
         &manager.lockfile,
         &pkg,
-        cache_result.cache_dir,
+        &cache_path,
         cache_result.cache_dir_subpath.as_bytes(),
         &folder,
     );
@@ -1009,7 +1000,7 @@ pub fn prepare_patch(manager: &mut PackageManager) -> Result<(), crate::Error> {
         &folder,
     ) {
         bun_core::pretty_error!(
-            "<r><red>error<r>: error overwriting folder in node_modules: {}\n<r>",
+            "<r><red>error<r>: could not overwrite the package folder in node_modules: {}\n<r>",
             e.name(),
         );
         Global::crash();
@@ -1060,13 +1051,7 @@ fn has_trusted_scripts(
     }
     // bun.lock does not record a dependency's scripts, so they are read from its package.json.
     let mut scripts = pkg.scripts;
-    let list = scripts.get_list(
-        &mut bun_ast::Log::init(),
-        folder,
-        name,
-        &pkg.resolution,
-        true,
-    );
+    let list = scripts.get_list(&bun_ast::Log::init(), folder, name, &pkg.resolution, true);
     matches!(list, Ok(Some(list)) if list.total > 0)
 }
 
@@ -1090,7 +1075,7 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
         return;
     }
     if download_pinned_packages(manager, Some(pkg.meta.id), false).is_err() || !is_cached(manager) {
-        let _ = manager.log_mut().print(Output::error_writer());
+        let _ = manager.log.print(Output::error_writer());
         bun_core::pretty_errorln!(
             "<r><red>error<r>: <b>{}<r> not in cache, re-download failed",
             bstr::BStr::new(&name),
@@ -1104,7 +1089,7 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
 fn make_bins_executable(
     lockfile: &Lockfile,
     pkg: &Package,
-    cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     folder: &[u8],
 ) {
@@ -1113,16 +1098,13 @@ fn make_bins_executable(
     }
     // `bin::Linker` sets the mode of the files it links to. The links themselves are not needed, so
     // they go in a temporary folder.
-    let links = TempTree(temp_sibling(folder));
-    let Ok(cache_path) = sys::get_fd_path_owned(cache_dir) else {
-        return;
-    };
+    let links = DeleteTreeOnDrop::new(Fd::cwd(), temp_sibling(folder));
     bin::Linker {
         bin: pkg.bin,
-        target_node_modules_path: Some(&cache_path),
+        target_node_modules_path: Some(cache_path),
         target_package_name: cache_dir_subpath,
         seen: None,
-        node_modules_path: &Path::from(&links.0),
+        node_modules_path: &links,
         package_name: cache_dir_subpath,
         global_bin_path: ZStr::EMPTY,
         string_buf: lockfile.buffers.string_bytes.as_slice(),
@@ -1148,7 +1130,7 @@ fn apply_patch_if_not_cached(
     if sys::directory_exists_at(apply.cache_dir, patched_entry).unwrap_or(false) {
         return Ok(());
     }
-    handle_oom(task.apply());
+    task.apply();
     let log_level = manager.options.log_level;
     task.run_from_main_thread(manager, log_level)?;
     if task.callback.apply_mut().logger.has_errors() {
@@ -1240,7 +1222,11 @@ fn real_folder(
     let resolve = |path: &[u8]| match resolve_links(path) {
         Ok(real) => real,
         Err(e) => {
-            Output::err(e, "failed to resolve <b>{s}<r>", (bstr::BStr::new(folder),));
+            Output::err(
+                e,
+                bun_core::pretty_str!(stderr, "failed to resolve <b>{s}<r>"),
+                (bstr::BStr::new(folder),),
+            );
             Global::crash();
         }
     };
@@ -1322,35 +1308,18 @@ fn is_link_position(folder: &[u8]) -> bool {
 
 /// Uses the same naming as an install's staging folder, so that `bun prune` removes it if a crash
 /// leaves it behind.
-fn temp_path_in(dir: &[u8]) -> Vec<u8> {
+fn temp_path_in(dir: &[u8]) -> Path {
     let mut path = Path::from(dir);
     path.push_fmt(format_args!(
         "{}{:016x}",
         StagingPath::PREFIX,
         bun_core::fast_random()
     ));
-    path.to_vec()
+    path
 }
 
-fn temp_sibling(folder: &[u8]) -> Vec<u8> {
+fn temp_sibling(folder: &[u8]) -> Path {
     temp_path_in(bun_paths::dirname(folder).unwrap_or_default())
-}
-
-/// Deleted on drop, unless it was renamed away or kept.
-struct TempTree(Vec<u8>);
-
-impl TempTree {
-    fn keep(mut self) -> Vec<u8> {
-        core::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for TempTree {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let _ = Fd::cwd().delete_tree(&self.0);
-        }
-    }
 }
 
 /// `folder` is never left half-written: the copy is created next to it and then renamed into place.
@@ -1361,47 +1330,46 @@ fn replace_with_cache_copy(
     folder: &[u8],
 ) -> Result<(), crate::Error> {
     let cwd = Fd::cwd();
-    let staging = TempTree(temp_sibling(folder));
-    copy_cache_entry(cache_dir, cache_dir_subpath, &staging.0)?;
+    let staging = DeleteTreeOnDrop::new(cwd, temp_sibling(folder));
+    copy_cache_entry(cache_dir, cache_path, cache_dir_subpath, &staging)?;
 
     let old_path = temp_sibling(folder);
     let folder_z = ZBox::from_bytes(folder);
-    let staging_z = ZBox::from_bytes(&staging.0);
-    let old_z = ZBox::from_bytes(&old_path);
 
-    let has_old = match move_aside(&folder_z, &old_z) {
+    let has_old = match move_aside(&folder_z, &old_path) {
         Ok(()) => true,
         Err(e) if e.get_errno() == sys::E::ENOENT => false,
         Err(e) => return Err(e.into()),
     };
     // `old_path` is only marked for deletion now. After a failed `move_aside` it can hold entries
     // that could not be moved back.
-    let old = TempTree(old_path);
+    let old = DeleteTreeOnDrop::new(cwd, old_path);
 
-    if let Err(e) = rename_staging_into_place(cwd, &staging_z, &folder_z) {
-        if has_old && let Err(restore_err) = move_aside(&old_z, &folder_z) {
+    if let Err(e) = rename_staging_into_place(cwd, &staging, &folder_z) {
+        if has_old && let Err(restore_err) = move_aside(&old, &folder_z) {
             bun_core::warn!(
                 "failed to restore previous package folder (now at {}): {}",
-                bstr::BStr::new(&old.keep()),
+                bstr::BStr::new(old.keep().as_bytes()),
                 restore_err
             );
         }
         return Err(e.into());
     }
+    staging.keep();
 
     if has_old {
         // If the old folder was a symlink, its target is not the project's to change, so only the
         // symlink itself is removed.
-        if is_link(&old.0) {
-            if let Err(e) = link_store_siblings(cache_path, &old.0, folder) {
+        if is_link(&old) {
+            if let Err(e) = link_store_siblings(cache_path, &old, folder) {
                 bun_core::warn!(
                     "failed to link package dependencies into {}: {}",
                     bstr::BStr::new(folder),
                     e
                 );
             }
-            let _ = crate::isolated_install::installer::remove_link(&old_z);
-        } else if let Err(e) = keep_nested_packages(&old.0, folder) {
+            let _ = crate::isolated_install::installer::remove_link(&old);
+        } else if let Err(e) = keep_nested_packages(&old, folder) {
             bun_core::warn!(
                 "failed to keep packages under {}, run bun install to restore them: {}",
                 bstr::BStr::new(folder),
@@ -1449,7 +1417,7 @@ fn move_entries(from: &Dir, to: &Dir) -> sys::Result<()> {
         let Err(refused) = sys::renameat(from.fd, name, to.fd, name) else {
             continue;
         };
-        let kind = crate::prune::entry_kind(from, name.as_bytes(), entry.kind);
+        let kind = crate::prune::entry_kind(from, name.as_bytes(), entry.kind());
         if kind != sys::EntryKind::Directory {
             return Err(refused);
         }
@@ -1489,7 +1457,7 @@ fn link_entries(from: &[u8], to: &[u8], except: &[u8]) -> sys::Result<()> {
         if target.as_bytes() == except {
             continue;
         }
-        if entry.kind == sys::EntryKind::Directory && strings::starts_with_char(name, b'@') {
+        if entry.kind() == sys::EntryKind::Directory && strings::starts_with_char(name, b'@') {
             link_entries(target.as_bytes(), link.as_bytes(), except)?;
             continue;
         }
@@ -1538,6 +1506,7 @@ fn git_diff_path(
 /// that the cache entry has and the copy lacks as deleted.
 fn copy_cache_entry(
     cache_dir: Fd,
+    cache_path: &[u8],
     cache_dir_subpath: &[u8],
     to: &[u8],
 ) -> Result<(), crate::Error> {
@@ -1546,19 +1515,9 @@ fn copy_cache_entry(
 
     // `from_parts` writes native separators.
     let dest_subpath = OSPath::from_parts(&[to]);
+    let src_path = OSPath::from_parts(&[cache_path, cache_dir_subpath]);
 
-    // unused if not windows
-    #[cfg(not(windows))]
-    let src_path = OSPath::new();
-    #[cfg(windows)]
-    let src_path = {
-        let mut path_buf = bun_paths::w_path_buffer_pool::get();
-        let mut path = OSPath::from(sys::get_fd_path_w(cache_dir, &mut path_buf)?);
-        path.push(cache_dir_subpath);
-        path
-    };
-
-    FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[])?.copy()?;
+    FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[]).copy()?;
     Ok(())
 }
 
@@ -1612,23 +1571,23 @@ pub(crate) fn isolated_store_folders(
     workspace_package_id: PackageID,
 ) -> Vec<Vec<u8>> {
     let store = handle_oom(build_whole_store(manager, lockfile));
-    let name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
+    let name = lockfile.str(&lockfile.packages.items_name()[pkg_id]);
     let resolutions = lockfile.packages.items_resolution();
     let entry_dependencies = store.entries.items_dependencies();
     let node_pkg_ids = store.nodes.items_pkg_id();
-    let entry_pkgs: Vec<PackageID> = store
+    let entry_pkgs: IdVec<store_entry::Id, PackageID> = store
         .entries
         .items_node_id()
         .iter()
-        .map(|node_id| node_pkg_ids[node_id.get() as usize])
+        .map(|&node_id| node_pkg_ids[node_id])
         .collect();
 
-    let project_folder = |entry: usize| -> Option<Vec<u8>> {
+    let project_folder = |entry: store_entry::Id| -> Option<Vec<u8>> {
         let mut folder = bun_paths::Path::new();
         write!(
             folder,
             "node_modules/.bun/{}",
-            store_entry::fmt_store_path(store_entry::Id::from(entry as u32), &store, lockfile),
+            store_entry::fmt_store_path(entry, &store, lockfile),
         );
         // It's a link into the global store, so the project has no folder for the package.
         if is_link(&folder) {
@@ -1640,43 +1599,38 @@ pub(crate) fn isolated_store_folders(
     };
 
     // Walk breadth-first from the current package, then add the entries that it doesn't load.
-    let mut seen = vec![false; entry_pkgs.len()];
-    let mut queue: Vec<usize> = Vec::with_capacity(entry_pkgs.len());
-    let mut enqueue = |entry: usize, queue: &mut Vec<usize>| {
+    let mut seen = IdVec::from_elem(false, entry_pkgs.len());
+    let mut queue: Vec<store_entry::Id> = Vec::with_capacity(entry_pkgs.len());
+    let mut enqueue = |entry: store_entry::Id, queue: &mut Vec<store_entry::Id>| {
         let pkg = entry_pkgs[entry];
         // Only one of a workspace's entries has its dependencies. A `workspace:` range links to a
         // different one.
         let same_package = matches!(
-            resolutions[pkg as usize].tag,
+            resolutions[pkg].tag,
             ResolutionTag::Root | ResolutionTag::Workspace
         );
         let entries = if same_package {
             0..entry_pkgs.len()
         } else {
-            entry..entry + 1
+            entry.index()..entry.index() + 1
         };
-        for entry in entries {
+        for entry in store_entry::Id::range(entries) {
             if entry_pkgs[entry] == pkg && !core::mem::replace(&mut seen[entry], true) {
                 queue.push(entry);
             }
         }
     };
-    if let Some(start) = entry_pkgs
-        .iter()
-        .position(|&pkg| pkg == workspace_package_id)
-    {
+    if let Some(start) = entry_pkgs.find_id(|&pkg| pkg == workspace_package_id) {
         enqueue(start, &mut queue);
     }
     let mut next = 0;
     while let Some(&entry) = queue.get(next) {
         next += 1;
         for dependency in entry_dependencies[entry].slice() {
-            if let Some(dependency_entry) = dependency.entry_id.try_get() {
-                enqueue(dependency_entry as usize, &mut queue);
-            }
+            enqueue(dependency.entry_id, &mut queue);
         }
     }
-    queue.extend((0..entry_pkgs.len()).filter(|&entry| !seen[entry]));
+    queue.extend(entry_pkgs.ids().filter(|&entry| !seen[entry]));
 
     queue
         .into_iter()
@@ -1693,7 +1647,7 @@ type IdPair = (DependencyID, PackageID);
 /// node_modules.
 fn pkg_info_for_name_and_version(
     lockfile: &Lockfile,
-    installed: &DynamicBitSet,
+    installed: &IdSet<PackageID>,
     pkg_maybe_version_to_patch: &[u8],
 ) -> (PackageID, Vec<u8>) {
     let (name, version) = Dependency::split_name_and_maybe_version(pkg_maybe_version_to_patch);
@@ -1710,20 +1664,19 @@ fn pkg_info_for_name_and_version(
     let mut is_bundled = false;
     let mut resolution_label = Vec::new();
 
-    for (dep_id, (dep, &pkg_id)) in dependencies.iter().zip(resolutions).enumerate() {
-        // `invalid_package_id` and any other id past the end: the dependency did not resolve.
-        let Some(&pkg_name_hash) = pkg_name_hashes.get(pkg_id as usize) else {
+    for ((dep_id, dep), &pkg_id) in dependencies.iter_enumerated().zip(resolutions) {
+        let Some(pkg_id) = pkg_id.within(pkg_name_hashes) else {
             continue;
         };
         let matches = if dep.name_hash == name_hash {
             &mut pairs
-        } else if pkg_name_hash == name_hash {
+        } else if pkg_name_hashes[pkg_id] == name_hash {
             &mut aliased
         } else {
             continue;
         };
         if let Some(v) = version {
-            let resolution = &pkg_resolutions[pkg_id as usize];
+            let resolution = &pkg_resolutions[pkg_id];
             let label = print_resolution_label(&mut resolution_label, resolution, strbuf);
             // Also accept the redacted label, which is what the list of versions below prints for
             // the user to copy.
@@ -1736,11 +1689,11 @@ fn pkg_info_for_name_and_version(
                 continue;
             }
         }
-        if dep.behavior.is_bundled() || !installed.is_set(pkg_id as usize) {
+        if dep.behavior.is_bundled() || !installed.is_set(pkg_id) {
             is_bundled = true;
             continue;
         }
-        matches.push((dep_id as DependencyID, pkg_id));
+        matches.push((dep_id, pkg_id));
     }
 
     // Not a union: an alias of another version must not make a dependency's name ambiguous.
@@ -1768,14 +1721,14 @@ fn pkg_info_for_name_and_version(
         );
         let mut printed: Vec<PackageID> = Vec::new();
         for &(_, pkg_id) in &pairs {
-            if printed.contains(&pkg_id) {
+            if pkg_id.is_in(&printed) {
                 continue;
             }
             printed.push(pkg_id);
             bun_core::pretty_error!(
                 "  {}@<blue>{}<r>\n",
-                bstr::BStr::new(lockfile.str(&lockfile.packages.items_name()[pkg_id as usize])),
-                bun_fmt::for_terminal(pkg_resolutions[pkg_id as usize].fmt(strbuf, PathSep::Posix))
+                bstr::BStr::new(lockfile.str(&lockfile.packages.items_name()[pkg_id])),
+                bun_fmt::for_terminal(pkg_resolutions[pkg_id].fmt(strbuf, PathSep::Posix))
             );
         }
         Global::crash();
@@ -1784,20 +1737,20 @@ fn pkg_info_for_name_and_version(
     // The package may be hoisted, so this takes the first dependent whose node_modules has it.
     let mut iterator = NodeModulesIterator::init(lockfile);
     let ((dep_id, pkg_id), node_modules) = loop {
-        let Some(node_modules) = iterator.next(None) else {
+        let Some(node_modules) = iterator.next() else {
             bun_core::pretty_error!(
                 "<r><red>error<r>: could not find the folder for <b>{}<r> in node_modules<r>\n<r>",
                 bun_fmt::for_terminal(bstr::BStr::new(pkg_maybe_version_to_patch)),
             );
             Global::crash();
         };
-        if let Some(&id) = (pairs.iter()).find(|id| node_modules.dependencies.contains(&id.0)) {
+        if let Some(&id) = (pairs.iter()).find(|id| id.0.is_in(node_modules.dependencies)) {
             break (id, node_modules.relative_path.as_bytes().to_vec());
         }
     };
 
     // An alias is installed under the dependency's name, which becomes a path.
-    let folder_name = dependencies[dep_id as usize].name.slice(strbuf);
+    let folder_name = dependencies[dep_id].name.slice(strbuf);
     if !alias_is_safe_install_target(folder_name) {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: refusing to patch dependency with unsafe name {}",

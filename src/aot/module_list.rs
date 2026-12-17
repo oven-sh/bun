@@ -1,3 +1,5 @@
+use bun_ast::ImportKind;
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ModuleList {
     pub inputs: Vec<ModuleInput>,
@@ -27,29 +29,14 @@ pub enum ModuleFormat {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ModuleImport {
     pub target: ImportTarget,
-    pub kind: ModuleImportKind,
+    pub kind: ImportKind,
     pub original: Vec<u8>,
-    pub data_type: Option<DataType>,
+    /// Only of the imports of a page: the trees of the program are freed before the list is made.
+    pub attributes: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ImportTarget {
-    Input(u32),
+    Input(u32, bun_ast::Loader),
     External(Vec<u8>),
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum ModuleImportKind {
-    ImportStatement,
-    RequireCall,
-    DynamicImport,
-    RequireResolve,
-    HtmlManifest,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum DataType {
-    Json,
-    Toml,
-    Text,
 }

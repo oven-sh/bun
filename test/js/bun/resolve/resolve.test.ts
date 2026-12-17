@@ -482,6 +482,34 @@ describe("NODE_PATH test", () => {
     expect(exitCode).toBe(0);
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
+
+  it.concurrent('should follow "exports"', async () => {
+    using dir = tempDir("node-path-exports", {
+      "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,
+      "modules/pkg/package.json": `{ "main": "main.js", "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } }`,
+      "modules/pkg/main.js": `module.exports = "main";`,
+      "modules/pkg/sub.js": `module.exports = "sub";`,
+      "modules/pkg/dist/index.js": `module.exports = "dist/index";`,
+      "modules/pkg/dist/sub.js": `module.exports = "dist/sub";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "dist/index dist/sub main", stderr: "", exitCode: 0 });
+  });
+});
+
+it.concurrent.each([
+  ["#/a.js", { "#/*": "./src/*" }],
+  ["#/a", { "#/a": { browser: "./missing.js", default: "./src/a.js" } }],
+  ["#null", { "#null": [null, "./src/a.js"] }],
+  ["#invalid", { "#invalid": ["../outside.js", "./src/a.js"] }],
+])('finds %s in "imports": %j', async (specifier, imports) => {
+  using dir = tempDir("package-imports", {
+    "package.json": JSON.stringify({ imports }),
+    "index.cjs": `import("${specifier}").then(a => console.log(a.default, require("${specifier}")));`,
+    "src/a.js": `module.exports = "a";`,
+  });
+  expect(await bunRun(join(String(dir), "index.cjs"))).toMatchObject({ stdout: "a a", stderr: "", exitCode: 0 });
 });
 
 it("can resolve with source directories that do not exist", () => {
@@ -873,7 +901,7 @@ describe.concurrent("an absolute specifier about as long as a path buffer", () =
         ${specifiers}
         const { success, logs } = await Bun.build({ entrypoints: specifiers, throw: false });
         const notFound = specifiers.filter(specifier =>
-          logs.some(log => log.message === 'ModuleNotFound resolving "' + specifier + '" (entry point)'),
+          logs.some(log => log.message === 'Could not find the entry point "' + specifier + '"'),
         );
         console.log(success, notFound.length === specifiers.length);
       `,
@@ -2272,7 +2300,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
         () => require(folder),
         () => new Bun.FileSystemRouter({ dir: root, style: "nextjs" }),
       ]) {
-        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(0, 27)); }
+        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(e.message.lastIndexOf(": ") + 2)); }
       }`,
     ],
     env: bunEnv,
@@ -2281,7 +2309,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nENAMETOOLONG opening route:\n");
+  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthe path is too long (ENAMETOOLONG)\n");
   expect(exitCode).toBe(0);
 });
 
@@ -3092,6 +3120,15 @@ test.concurrent('an alias to a package with "extends" in its tsconfig.json loads
   expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("main main");
 });
 
+test.skipIf(!isWindows)("resolving a missing name below a device path creates nothing", () => {
+  using dir = tempDir("resolve-device-path", { "a.js": "" });
+  expect(() => require.resolve(`\\\\.\\${dir}\\missing`)).toThrow(
+    expect.objectContaining({ code: "MODULE_NOT_FOUND" }),
+  );
+  expect(require.resolve(`\\\\.\\${dir}\\a`)).toEndWith("\\a.js");
+  expect(readdirSync(String(dir))).toEqual(["a.js"]);
+});
+
 test.concurrent.each(["/./", "//"])("finds a worker that is created later and written with %s", async separator => {
   using dir = tempDir("resolve-worker-spelling", {
     "w/old.js": `postMessage("old");`,
@@ -3132,3 +3169,42 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+test("workers concurrently resolve the same files through a symlinked directory", async () => {
+  const symlinkCount = isDebug || isASAN ? 5 : 150;
+  const fileCount = 200;
+  using dir = tempDir("resolve-workers-symlink", {
+    ...Object.fromEntries(Array.from({ length: fileCount }, (_, file) => [`real/${file}.js`, ""])),
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      const workerCount = 4;
+      if (isMainThread) {
+        const arrivals = new SharedArrayBuffer(4);
+        for (let i = 0; i < workerCount; i++) new Worker(__filename, { workerData: arrivals });
+        process.on("exit", () => console.log(new Int32Array(arrivals)[0] / workerCount));
+      } else {
+        const arrivals = new Int32Array(workerData);
+        let round = 0;
+        // Only the first resolve of a file writes its real path, so the workers have to reach it together.
+        function waitForAllWorkers() {
+          const expected = workerCount * ++round;
+          if (Atomics.add(arrivals, 0, 1) + 1 === expected) return Atomics.notify(arrivals, 0);
+          for (let spins = 0, current; (current = Atomics.load(arrivals, 0)) < expected; spins++) {
+            if (spins > 2000) Atomics.wait(arrivals, 0, current);
+          }
+        }
+        for (let symlink = 0; symlink < ${symlinkCount}; symlink++) {
+          for (let file = 0; file < ${fileCount}; file++) {
+            if (file % 2 === 0) waitForAllWorkers();
+            const resolved = Bun.resolveSync("./symlink" + symlink + "/" + file + ".js", __dirname);
+            if (resolved !== require("node:path").join(__dirname, "real", file + ".js")) console.log(resolved);
+          }
+        }
+      }
+    `,
+  });
+  for (let symlink = 0; symlink < symlinkCount; symlink++) {
+    symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
+  }
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});

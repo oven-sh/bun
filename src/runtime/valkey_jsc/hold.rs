@@ -1,11 +1,12 @@
 //! Who keeps the client's JS object alive.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
-use std::rc::Rc;
+use core::ptr::NonNull;
 
 use bun_jsc::bindgen::JsWrapper;
-use bun_jsc::{JSValue, JsCell, Strong, WrapperGuard};
-use bun_ptr::RefPtr;
+use bun_jsc::{JSValue, Strong, WrapperGuard};
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_valkey::client::Attempt;
 
 use super::JSValkeyClient;
@@ -33,7 +34,9 @@ impl<'a> From<&'a WrapperGuard<'_, JSValkeyClient>> for Object<'a> {
 }
 
 /// Keeps the client and its object alive. Whatever will call back owns one.
+#[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct Hold {
+    ref_count: Cell<u32>,
     /// The VM's teardown finalizes rooted objects too.
     pub(crate) client: RefPtr<JSValkeyClient>,
     object: Strong,
@@ -42,6 +45,7 @@ pub(crate) struct Hold {
 impl Hold {
     pub(crate) fn new(client: &RefPtr<JSValkeyClient>, object: Object<'_>) -> Self {
         Self {
+            ref_count: Cell::new(1),
             client: client.clone(),
             object: Strong::create(object.0, &client.global_object),
         }
@@ -52,9 +56,10 @@ impl Hold {
     }
 }
 
-/// From a dial until its close event.
+/// From a dial until its close event. The socket has the [`Hold`].
 pub(crate) struct Dial {
-    pub(crate) hold: Rc<Hold>,
+    /// Only compared.
+    pub(crate) hold: NonNull<Hold>,
     pub(crate) attempt: Attempt,
     /// The error it failed with; none if it was only closed, by either side.
     pub(crate) failure: Option<Strong>,
@@ -62,19 +67,19 @@ pub(crate) struct Dial {
 
 /// The [`Dial`] of the open socket. It lends nothing: script can close the socket under an event.
 #[derive(Default)]
-pub(crate) struct SocketDial(JsCell<Option<Dial>>);
+pub(crate) struct SocketDial(Cell<Option<Dial>>);
 
 impl SocketDial {
     pub(crate) fn set(&self, dial: Dial) {
         self.0.set(Some(dial));
     }
 
-    pub(crate) fn hold(&self) -> Option<Rc<Hold>> {
-        Some(Rc::clone(&self.0.get().as_ref()?.hold))
+    pub(crate) fn hold(&self) -> Option<NonNull<Hold>> {
+        self.0.read(|dial| Some(dial.as_ref()?.hold))
     }
 
     pub(crate) fn fail(&self, error: Strong) {
-        self.0.with_mut(|dial| {
+        self.0.with_taken(|dial| {
             if let Some(dial) = dial {
                 dial.failure = Some(error);
             }

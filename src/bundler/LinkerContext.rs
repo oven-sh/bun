@@ -1,15 +1,14 @@
 use crate::mal_prelude::*;
+use bun_sort::SortByNumber;
 use core::sync::atomic::Ordering;
 
 use crate::Error as BunError;
 use bun_alloc::{AllocError, Arena as Bump};
 use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
-use bun_core::{self as bun, FeatureFlags, Output};
-use bun_core::{MutableString, string_joiner::StringJoiner, strings};
-use bun_sourcemap::{
-    self as SourceMap, DebugIDFormatter, LineOffsetTable, SourceMapPieces, SourceMapState,
-};
+use bun_core::{self as bun, FeatureFlags};
+use bun_core::{string_joiner::StringJoiner, strings};
+use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMapPieces};
 // Note: alias the *module* (not the `ThreadPool` struct) so
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
 use crate::bake_types as bake;
@@ -28,26 +27,22 @@ use crate::Index;
 use bun_ast::{E, G, S};
 use bun_js_parser::lexer as lex;
 use bun_js_parser::parse::parse_entry::{ModuleSyntax, parse_only_text};
-use bun_js_printer::{self as js_printer, renamer};
+use bun_js_printer::{self as js_printer, keep_names, renamer};
 
 use crate::bun_node_fallbacks as NodeFallbackModules;
 use bun_ast::SideEffects;
 use bun_resolver::Resolver;
 
 use crate::Graph::{CssAsts, Graph};
+use crate::bun_renamer::ChunkRenamer;
+use crate::chunk::ChunkOutput;
 use crate::linker_graph::{is_external_dynamic_import, top_level_symbol_to_parts};
 use crate::options::{BundleOptions, CompileMode, Format, Loader, SourceMapOption, Target};
+use crate::source_map::{CompileResultsForSourceMap, DataForSourceMap, SourceMapOptions};
 use crate::{
-    AdditionalFile, BundleV2, Chunk, CompileResultForSourceMap, ContentHasher, ImportTracker,
-    LinkerGraph, MangledProps, StableRef, WrapKind,
+    AdditionalFile, BundleV2, Chunk, ContentHasher, ImportTracker, LinkerGraph, MangledProps,
+    StableRef, WrapKind,
 };
-
-/// `bun_event_loop` is a
-/// lower-tier crate, so the bundler can name the real enum (the `Js` arm
-/// holds an erased `*mut jsc::EventLoop` driven through a vtable). Stored as
-/// a pointer because the bundle borrows the loop owned by the
-/// runtime.
-pub type EventLoop = Option<core::ptr::NonNull<bun_event_loop::AnyEventLoop>>;
 
 bun_core::declare_scope!(LinkerCtx, visible);
 bun_core::declare_scope!(TreeShake, hidden);
@@ -67,9 +62,6 @@ pub use crate::linker_context::metafile_builder as MetafileBuilder;
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
-pub(crate) use crate::linker_context::post_process_css_chunk::post_process_css_chunk;
-pub(crate) use crate::linker_context::post_process_html_chunk::post_process_html_chunk;
-pub(crate) use crate::linker_context::post_process_js_chunk::post_process_js_chunk;
 pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
 
 pub(crate) struct LinkerContext<'l, 'a> {
@@ -110,6 +102,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) cross_chunk_names: bun_js_printer::renamer::CrossChunkNames<'a>,
     /// `renamer_rows`, for every chunk's `NumberRenamer`. `None`: a file is in several chunks.
     pub(crate) renamer_rows: Option<&'a [u32]>,
+    /// What `generate_chunks_in_parallel` printed, in chunk order. Empty without `options.metafile`.
+    pub(crate) compile_results: Vec<crate::CompileResult>,
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
@@ -122,8 +116,9 @@ pub(crate) struct LinkerContext<'l, 'a> {
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
-// framework, and get their `Worker` from the pool, which locks its map. What the rows of
-// `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
+// framework, and get their `Worker` from the pool, which locks its map. `bundle.graph.ast` is empty,
+// or what its rows point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
+// Workers do not access the transpilers' log, and only test whether `dev_server` is `Some`.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
@@ -145,6 +140,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         } else {
             &self.bundle.transpiler.options
         }
+    }
+
+    /// The targets that the file is minified for, if it is a style sheet.
+    pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
+        let target = self.graph.ast.items_target()[source_index as usize];
+        self.bundle.transpiler.options.css_targets(target)
     }
 
     #[inline]
@@ -199,6 +200,51 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Some(other)
     }
 
+    /// The CSS file that `source_index` is the JavaScript stub of.
+    pub(crate) fn css_source_index(&self, source_index: u32) -> Option<Index> {
+        self.parse_graph().input_files.items_css_source_index()[source_index as usize]
+    }
+
+    /// How many of the next `files` (out of `total`) one task takes, and at least one. Thousands of
+    /// tiny tasks contend for the queue and for neighboring rows, but a large file gets its own.
+    #[inline(never)]
+    pub(crate) fn files_in_task(
+        &self,
+        total: usize,
+        files: &mut dyn Iterator<Item = Index>,
+    ) -> usize {
+        const MAX_BYTES: usize = 16 * 1024;
+        // A short `export *` can stand for thousands of them.
+        const BYTES_PER_EXPORT: usize = 32;
+
+        let mut bytes = 0;
+        let fitting = files.take((total / 512).min(16)).take_while(|&file| {
+            let input = self.css_source_index(file.get()).unwrap_or(file);
+            let exports = &self.graph.meta.items_resolved_exports()[file.get() as usize];
+            bytes +=
+                self.get_source(input.get()).contents.len() + exports.count() * BYTES_PER_EXPORT;
+            bytes <= MAX_BYTES
+        });
+        fitting.count().max(1)
+    }
+
+    /// The file of a page's `record`, if that is a script that is bundled in a function.
+    pub(crate) fn wrapped_script(&self, record: &ImportRecord) -> Option<u32> {
+        if record.kind != ImportKind::Stmt
+            || !record.source_index.is_valid()
+            || record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::IS_PRELOADED_WORKER)
+        {
+            return None;
+        }
+        let script = record.source_index.get();
+        let is_wrapped = self.graph.meta.items_flags()[script as usize].wrap != WrapKind::None
+            && self.graph.ast.items_wrapper_ref()[script as usize].is_valid()
+            && self.parse_graph().css_asts[script as usize].is_none();
+        is_wrapped.then_some(script)
+    }
+
     /// Calls `each` with every other file that loading `source_index` loads first:
     /// what the import records of its live parts load
     /// (`file_loaded_by_import`) and the files declaring the bindings those
@@ -214,6 +260,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
             }
             return;
+        }
+        if let Some(css) = self.css_source_index(source_index) {
+            each(css.get());
         }
         let parts_live = &self.graph.parts_live[source_index as usize];
         for (part_index, part) in self.graph.ast.items_parts()[source_index as usize]
@@ -263,9 +312,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 }
 
-// Local re-exports for the tree-shaking impl below. `EntryPoint::Kind`
-// and `SideEffects` live in sibling modules. Re-export so `EntryPoint::Kind` here is the
-// *same type* `items_entry_point_kind()` returns.
 #[allow(non_snake_case)]
 pub mod EntryPoint {
     pub(crate) use crate::entry_point::Kind;
@@ -283,8 +329,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // an internal non-wrapped file. These will be ignored anyway and it's a
         // performance hit to include the part only to discover it's unnecessary later.
         let stmts: &[Stmt] = part.stmts.slice();
-        if stmts.len() == 1 {
-            if let Some(s_import) = stmts[0].data.s_import() {
+        if let [only] = stmts {
+            if let Some(s_import) = only.data.s_import() {
                 let record = &self.graph.ast.items_import_records()[source_index as usize]
                     [s_import.import_record_index as usize];
                 if record.source_index.is_valid()
@@ -339,12 +385,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             source_maps: SourceMapData {
                 line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
                 quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
+                loaded_maps: SourceMapTasks::new(&bundle.line_offset_wait_group),
+                late_quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
+                input_source_maps: HashMap::default(),
             },
             dev_server: bundle.dev_server,
             framework: bundle.framework.as_deref(),
             mangled_props: Default::default(),
             cross_chunk_names: Default::default(),
             renamer_rows: None,
+            compile_results: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
@@ -375,10 +425,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 // Entry points with ES6 exports must generate an exports object when
-                // targeting non-ES6 formats. Note that the IIFE format only needs this
-                // when the global name is present, since that's the only way the exports
-                // can actually be observed externally.
-                if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD) {
+                // targeting CommonJS. Nothing can observe the exports of an IIFE.
+                if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD)
+                    && this.options.output_format == Format::Cjs
+                {
                     ast_flags_list[entry_point.get() as usize].insert(AstFlags::USES_EXPORTS_REF);
                     meta_flags_list[entry_point.get() as usize]
                         .force_include_exports_for_entry_point = true;
@@ -393,16 +443,83 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         debug_assert!(self.options.source_maps != SourceMapOption::None);
         let reachable: &[Index] = &self.graph.reachable_files;
         // line offsets block sooner and are faster to compute, so we should schedule those first
-        let mut batch = self
-            .source_maps
-            .line_offsets
-            .create_batch(self.bundle, reachable);
-        batch.push(
+        let mut batch =
             self.source_maps
-                .quoted_contents
-                .create_batch(self.bundle, reachable),
+                .line_offsets
+                .create_batch(self.bundle, &self.graph, reachable);
+        let mut files = reachable.to_vec();
+        files.retain(|index| !self.expects_contents_from_map(index.get()));
+        batch.push((self.source_maps.quoted_contents).create_batch(
+            self.bundle,
+            &self.graph,
+            &files,
+        ));
+        self.worker_pool().schedule(batch);
+    }
+
+    /// Not for a stylesheet, which can be printed without being live.
+    fn expects_contents_from_map(&self, index: crate::IndexInt) -> bool {
+        self.options.input_source_maps
+            && self.parse_graph().css_asts[index as usize].is_none()
+            && source_map_comment(self.parse_graph(), index).is_some()
+    }
+
+    /// Runs after tree shaking, so that the map of an unused file is not read.
+    #[optimize(size)]
+    fn start_loading_input_source_maps(&mut self) {
+        let mut files = self.graph.reachable_files.clone();
+        files.retain(|index| {
+            self.graph.files_live.is_set(index.get() as usize)
+                && source_map_comment(self.parse_graph(), index.get()).is_some()
+        });
+        let batch = (self.source_maps.loaded_maps).create_batch(self.bundle, &self.graph, &files);
+        self.worker_pool().schedule(batch);
+    }
+
+    #[optimize(size)]
+    pub(crate) fn finish_loading_input_source_maps(&mut self, log: &Log) {
+        let mut without_map = Vec::new();
+        for task in self.source_maps.loaded_maps.wait() {
+            let index = task.source_index;
+            match task.result {
+                None => {}
+                Some(Ok(map)) => {
+                    self.source_maps.input_source_maps.insert(index, map);
+                    continue;
+                }
+                Some(Err((comment, reason))) => {
+                    let source = self.get_source(index);
+                    crate::input_source_map::warn_about_invalid_map(log, source, comment, reason);
+                }
+            }
+            if self.expects_contents_from_map(index) {
+                without_map.push(Index::init(index));
+            }
+        }
+        let batch = (self.source_maps.late_quoted_contents).create_batch(
+            self.bundle,
+            &self.graph,
+            &without_map,
         );
         self.worker_pool().schedule(batch);
+    }
+
+    pub(crate) fn input_source_map(
+        &self,
+        source_index: crate::IndexInt,
+    ) -> Option<&InputSourceMap> {
+        self.source_maps.input_source_maps.get(&source_index)
+    }
+
+    /// JavaScript imports the stub of a stylesheet instead. Making the exports also checks `composes`.
+    pub(crate) fn is_css_without_exports(&self, source_index: crate::IndexInt) -> bool {
+        let sheet = self.parse_graph().css_asts[source_index as usize].as_deref();
+        let is_unread_stub = self.parse_graph().input_files.items_flags()[source_index as usize]
+            .contains(crate::Graph::InputFileFlags::IS_UNREAD_CSS_STUB)
+            && self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::None;
+        (is_unread_stub || sheet.is_some_and(|sheet| sheet.composes.count() == 0))
+            && self.options.output_format != Format::InternalBakeDev
+            && !self.graph.files.items_entry_point_kind()[source_index as usize].is_entry_point()
     }
 
     /// Ends the borrow of the bundle.
@@ -410,7 +527,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         self.graph
     }
 
-    fn process_html_import_files(&mut self, log: &mut Log) -> Result<(), LinkError> {
+    fn process_html_import_files(&mut self, log: &Log) -> Result<(), LinkError> {
         let parse_graph = self.parse_graph();
         let server_source_indices = &parse_graph.html_imports;
         let mut is_page_missing = false;
@@ -426,7 +543,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         Some(&sources[html_import as usize]),
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} is imported as an HTML page, but the build has no page of it",
+                            "{} is imported as an HTML page, but the browser build did not bundle it",
                             bun_core::fmt::quote(path.pretty)
                         ),
                     );
@@ -455,15 +572,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 self.graph.symbol(original_ref).link.set(actual_ref);
 
                 // When --splitting is enabled, we have to make sure we import the __jsonParse function.
-                self.graph
-                    .generate_symbol_import_and_use(
-                        html_import,
-                        Index::part(1u32).get(),
-                        actual_ref,
-                        1,
-                        Index::RUNTIME,
-                    )
-                    .expect("OOM");
+                self.graph.generate_symbol_import_and_use(
+                    html_import,
+                    Index::part(1u32).get(),
+                    actual_ref,
+                    1,
+                    Index::RUNTIME,
+                );
             }
         }
         match is_page_missing {
@@ -514,7 +629,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn link(&mut self, log: &mut Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
+    pub(crate) fn link(&mut self, log: &Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
         if self.options.source_maps != SourceMapOption::None {
             self.compute_data_for_source_map();
         }
@@ -574,6 +689,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         scan_imports_and_exports(self, log)?;
+        if self.bundle.has_any_top_level_await_modules {
+            crate::source_phase_imports::report_sources_awaited_in_commonjs(self, log);
+        }
 
         // Stop now if there were errors
         if log.has_errors() {
@@ -585,6 +703,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.tree_shaking_and_code_splitting()?;
+        if self.options.input_source_maps {
+            self.start_loading_input_source_maps();
+        }
+        self.warn_about_ignored_bare_imports(log);
+        if self.options.keep_names {
+            self.check_for_pinned_naming_globals();
+        }
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();
@@ -611,6 +736,64 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Ok(chunks)
     }
 
+    #[cold]
+    fn check_for_pinned_naming_globals(&mut self) {
+        let graph = &self.graph;
+        // Files without a CommonJS wrapper share their top-level scope.
+        self.options.keep_names = !(graph.ast.items_module_scope().iter())
+            .zip(graph.meta.items_flags())
+            .enumerate()
+            .any(|(index, (scope, flags))| {
+                flags.wrap != WrapKind::Cjs
+                    && keep_names::pins_naming_global(scope, &graph.symbols)
+                    && graph.files_live.is_set(index)
+            });
+    }
+
+    fn warn_about_ignored_bare_imports(&self, log: &Log) {
+        let side_effects = self.parse_graph().input_files.items_side_effects();
+        for (index, records) in self.graph.ast.items_import_records().iter().enumerate() {
+            if !self.graph.files_live.is_set(index) {
+                continue;
+            }
+            for record in records.iter() {
+                if !record
+                    .flags
+                    .contains(bun_ast::ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT)
+                    || !record.source_index.is_valid()
+                {
+                    continue;
+                }
+                let other = record.source_index.get();
+                let note: &[u8] = match side_effects.get(other as usize) {
+                    Some(SideEffects::NoSideEffectsPackageJson) => {
+                        b"\"sideEffects\" is false in the enclosing \"package.json\" file"
+                    }
+                    Some(SideEffects::NoSideEffectsPlugin) => {
+                        b"A plugin returned \"sideEffects: false\" for it"
+                    }
+                    Some(SideEffects::NoSideEffectsPackageJsonArray) => {
+                        b"It was excluded from the \"sideEffects\" array in the enclosing \"package.json\" file"
+                    }
+                    _ => continue,
+                };
+                let source = self.get_source(index as u32);
+                if self.graph.files_live.is_set(other as usize) || source.path.is_node_module() {
+                    continue;
+                }
+                log.add_range_warning_fmt_with_notes(
+                    Some(source),
+                    record.range,
+                    Box::new([bun_ast::range_data(None, bun_ast::Range::NONE, note)]),
+                    format_args!(
+                        "Ignoring this import because \"{}\" was marked as having no side effects",
+                        bstr::BStr::new(&self.get_source(other).path.pretty),
+                    ),
+                );
+            }
+        }
+    }
+
     pub(crate) fn tree_shaking_and_code_splitting(&mut self) -> Result<(), AllocError> {
         let _trace = bun::perf::trace("Bundler.treeShakingAndCodeSplitting");
 
@@ -623,13 +806,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 Vec::with_capacity(parts_col.len());
             for (i, parts) in parts_col.iter().enumerate() {
                 let mut bits = bun_collections::AutoBitSet::init_empty(parts.len())?;
-                // The HTML loader's `ParseTask` builds its synthetic part 1 already
-                // live (so the JS-chunk visitor follows every embedded import record).
                 // `mark_file_live_for_tree_shaking` short-circuits for HTML and never
-                // walks its parts, so seed the bit here to preserve the old
-                // `Part::is_live = true` initializer.
-                if loaders.get(i).is_some_and(|l| *l == Loader::Html) && parts.len() > 1 {
-                    bits.set(1);
+                // walks its parts, so seed the parts of the HTML loader's `ParseTask` here
+                // (so the JS-chunk visitor follows every embedded import record).
+                if loaders.get(i).is_some_and(|l| *l == Loader::Html) {
+                    for (index, part) in parts.as_slice().iter().enumerate() {
+                        if index == 1 || !part.import_record_indices.is_empty() {
+                            bits.set(index);
+                        }
+                    }
                 }
                 parts_live.push(bits);
             }
@@ -672,9 +857,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 for bits in file_entry_bits.iter_mut() {
                     *bits = AutoBitSet::init_empty(entry_points_len)?;
                 }
-            } else if !file_entry_bits.is_empty() {
+            } else if let Some(first) = file_entry_bits.first() {
                 // assert that the tag is correct
-                debug_assert!(matches!(&file_entry_bits[0], AutoBitSet::Static(_)));
+                debug_assert!(matches!(first, AutoBitSet::Static(_)));
             }
 
             let mut queue = std::collections::VecDeque::new();
@@ -699,37 +884,26 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     // CONCURRENCY: `each_ptr` callback — runs on worker threads, one task per
-    // `chunk_index`. Writes: `chunk.intermediate_output`, `chunk.isolated_hash`,
-    // `chunk.output_source_map` (per-chunk, disjoint by `&mut Chunk`). Reads
-    // `ctx.chunks` shared.
-    pub(crate) fn generate_chunk(ctx: &GenerateChunkCtx, chunk: &mut Chunk, chunk_index: usize) {
-        let mut worker = crate::thread_pool::Worker::get(ctx.c.bundle);
-        // Note: dispatch on a discriminant copy so `chunk` isn't borrowed
-        // across the post-process call (which takes `&mut Chunk`).
-        let result = match chunk.content {
-            crate::chunk::Content::Javascript(_) => {
-                post_process_js_chunk(*ctx, &mut worker, chunk, chunk_index)
-            }
-            crate::chunk::Content::Css(_) => post_process_css_chunk(*ctx, &mut worker, chunk),
-            crate::chunk::Content::Html => post_process_html_chunk(*ctx, &mut worker, chunk),
-        };
-        if let Err(err) = result {
-            Output::panic(format_args!("TODO: handle error: {}", err.name()));
-        }
-    }
-
-    // CONCURRENCY: `each_ptr` callback — runs on worker threads, one task per
-    // `chunk_index`. Writes only to `chunk`.
-    pub(crate) fn generate_js_renamer(&self, chunk: &mut Chunk<'a>) {
+    // `chunk_index`. Writes only to `output`.
+    pub(crate) fn generate_js_renamer(&self, chunk: &Chunk, output: &mut ChunkOutput<'_, 'a>) {
         let _worker = crate::thread_pool::Worker::get(self.bundle);
         if let crate::chunk::Content::Javascript(_) = chunk.content {
-            chunk.renamer = rename_symbols_in_chunk(self, chunk).expect("TODO: handle error");
+            output.renamer = rename_symbols_in_chunk(self, chunk, output);
         }
     }
 
-    pub(crate) fn renamer_for_chunk<'r>(&'r self, chunk: &'r Chunk) -> renamer::Renamer<'r> {
-        use crate::bun_renamer::ChunkRenamer;
-        match &chunk.renamer {
+    /// Each chunk with its share of `compile_results`.
+    pub(crate) fn printed_chunks<'c, 'k>(
+        &'c self,
+        chunks: &'c [Chunk<'k>],
+    ) -> impl Iterator<Item = (&'c Chunk<'k>, &'c [crate::CompileResult])> {
+        let mut rest = &self.compile_results[..];
+        (chunks.iter())
+            .map_while(move |it| Some((it, rest.split_off(..it.content.compile_result_count())?)))
+    }
+
+    pub(crate) fn renamer<'r>(&'r self, chunk_renamer: &'r ChunkRenamer) -> renamer::Renamer<'r> {
+        match chunk_renamer {
             ChunkRenamer::None => unreachable!("ChunkRenamer not initialized"),
             ChunkRenamer::Number(r) => r.as_renamer(&self.graph.symbols, &self.cross_chunk_names),
             ChunkRenamer::Minify(r) => r.as_renamer(&self.graph.symbols),
@@ -737,198 +911,70 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     /// Second half of the minifying renamer under code splitting: names every
-    /// slot `assign_cross_chunk_names` did not pin. Writes `chunk.renamer` only.
-    pub(crate) fn finish_js_renamer(chunk: &mut Chunk) {
-        if let crate::bun_renamer::ChunkRenamer::Minify(r) = &mut chunk.renamer {
+    /// slot `assign_cross_chunk_names` did not pin.
+    pub(crate) fn finish_js_renamer(chunk_renamer: &mut ChunkRenamer) {
+        if let ChunkRenamer::Minify(r) = chunk_renamer {
             // Only allocation can fail here.
-            bun_core::handle_oom(r.finish());
+            r.finish();
         }
     }
 
-    /// The relative path from the chunk directory to a file source, as written
-    /// into the source map's `sources` array. `sources` entries are URLs, so the
-    /// host separator is normalized to `/` (the invariant `Path::pretty` holds).
-    fn source_map_relative_path(chunk_abs_dir: &[u8], source_abs_path: &[u8]) -> Path {
-        Path::relative(chunk_abs_dir, source_abs_path).into_portable()
+    /// See [`BundleOptions::destination_dir`].
+    pub(crate) fn destination_dir(&self, chunks: &[Chunk]) -> Option<&'l [u8]> {
+        let has_map_file =
+            |chunk: &Chunk| chunk.content.sourcemap(&self.options).has_external_files();
+        (self.bundle.transpiler().options).destination_dir(chunks.iter().any(has_map_file))
+    }
+
+    /// An executable is made from buffers, and the development server serves them.
+    pub(crate) fn writes_to_disk(&self) -> bool {
+        !self.resolver.opts.output_dir.is_empty()
+            && !self.options.compile_mode.is_executable()
+            && self.dev_server.is_none()
+    }
+
+    pub(crate) fn data_for_source_map(&self, index: crate::IndexInt) -> DataForSourceMap<'_> {
+        let quoted_contents = self.graph.files.items_quoted_source_contents();
+        DataForSourceMap {
+            path: &self.get_source(index).path,
+            quoted_contents: quoted_contents[index as usize].as_deref(),
+            input_source_map: self.input_source_map(index),
+        }
     }
 
     pub(crate) fn generate_source_map_for_chunk(
         &self,
-        isolated_hash: u64,
-        _worker: &mut crate::thread_pool::Worker,
-        results: &MultiArrayList<CompileResultForSourceMap<'_>>,
-        chunk_abs_dir: &[u8],
-        can_have_shifts: bool,
+        chunk: &Chunk,
+        output: &ChunkOutput,
+        results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
-        let _trace = bun::perf::trace("Bundler.generateSourceMapForChunk");
-
-        let mut j = StringJoiner::default();
-
-        let sources = self.parse_graph().input_files.items_source();
-        let quoted_source_map_contents = self.graph.files.items_quoted_source_contents();
-
-        // Entries in `results` do not 1:1 map to source files, the mapping
-        // is actually many to one, where a source file can have multiple chunks
-        // in the sourcemap.
-        //
-        // This hashmap is going to map:
-        //    `source_index` (per compilation) in a chunk
-        //   -->
-        //    Which source index in the generated sourcemap, referred to
-        //    as the "mapping source index" within this function to be distinct.
-        let mut source_id_map: ArrayHashMap<u32, i32> = ArrayHashMap::new();
-
-        let source_indices = results.items_source_index();
-
-        j.push_static(b"{\n  \"version\": 3,\n  \"sources\": [");
-        if !source_indices.is_empty() {
-            {
-                let index = source_indices[0];
-                let path = &sources[index as usize].path;
-                source_id_map.put_no_clobber(index, 0)?;
-
-                // Note: the relative path lives in a local owned buffer
-                // (drops at scope exit).
-                let rel_path_storage;
-                let pretty: &[u8] = if path.is_file() {
-                    rel_path_storage = Self::source_map_relative_path(chunk_abs_dir, path.text);
-                    &rel_path_storage
-                } else {
-                    path.pretty
-                };
-
-                let mut quote_buf = MutableString::init(pretty.len() + 2)?;
-                js_printer::quote_for_json(pretty, &mut quote_buf, false)?;
-                // `to_default_owned` moves the buffer into the joiner
-                // (joiner owns it until `done`).
-                j.push_owned(quote_buf.to_default_owned());
-            }
-
-            let mut next_mapping_source_index: i32 = 1;
-            for &index in &source_indices[1..] {
-                let gop = source_id_map.get_or_put(index)?;
-                if gop.found_existing {
-                    continue;
-                }
-
-                *gop.value_ptr = next_mapping_source_index;
-                next_mapping_source_index += 1;
-
-                let path = &sources[index as usize].path;
-
-                let rel_path_storage;
-                let pretty: &[u8] = if path.is_file() {
-                    rel_path_storage = Self::source_map_relative_path(chunk_abs_dir, path.text);
-                    &rel_path_storage
-                } else {
-                    path.pretty
-                };
-
-                let mut quote_buf = MutableString::init(pretty.len() + ", ".len() + 2)?;
-                quote_buf.append_assume_capacity(b", ");
-                js_printer::quote_for_json(pretty, &mut quote_buf, false)?;
-                j.push_owned(quote_buf.to_default_owned());
-            }
+        // An output that is not written anywhere has `sources` relative to the working directory.
+        let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
+        if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
+            chunk_abs_dir.set(dir);
+            // The final hash is not known yet, but any hash gives as many directories.
+            let mut template = chunk.template.clone();
+            template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
+            let mut rel_path = Vec::new();
+            let _ = template.print(&mut rel_path, true);
+            chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
         }
 
-        j.push_static(b"],\n  \"sourcesContent\": [");
-
-        let source_indices_for_contents = source_id_map.keys();
-        if !source_indices_for_contents.is_empty() {
-            j.push_static(b"\n    ");
-            j.push_static(
-                quoted_source_map_contents[source_indices_for_contents[0] as usize]
-                    .as_deref()
-                    .unwrap_or(b""),
-            );
-
-            for &index in &source_indices_for_contents[1..] {
-                j.push_static(b",\n    ");
-                j.push_static(
-                    quoted_source_map_contents[index as usize]
-                        .as_deref()
-                        .unwrap_or(b""),
-                );
-            }
-        }
-        j.push_static(b"\n  ],\n  \"mappings\": \"");
-
-        let mapping_start = j.len;
-        let mut prev_end_state = SourceMapState::default();
-        let mut prev_column_offset: i32 = 0;
-        let source_map_chunks = results.items_source_map_chunk();
-        let offsets = results.items_generated_offset();
-        debug_assert_eq!(source_map_chunks.len(), offsets.len());
-        debug_assert_eq!(source_map_chunks.len(), source_indices.len());
-        for ((&chunk, offset), &current_source_index) in source_map_chunks
-            .iter()
-            .zip(offsets.iter())
-            .zip(source_indices.iter())
-        {
-            let mapping_source_index = *source_id_map
-                .get(&current_source_index)
-                .expect("unreachable"); // the pass above during printing of "sources" must add the index
-
-            let mut start_state = SourceMapState {
-                source_index: mapping_source_index,
-                generated_line: offset.lines.zero_based(),
-                generated_column: offset.columns.zero_based(),
-                ..Default::default()
-            };
-
-            if offset.lines.zero_based() == 0 {
-                start_state.generated_column += prev_column_offset;
-            }
-
-            SourceMap::append_source_map_chunk(
-                &mut j,
-                prev_end_state,
-                start_state,
-                &chunk.buffer.list,
-            )?;
-
-            prev_end_state = chunk.end_state;
-            prev_end_state.source_index = mapping_source_index;
-            prev_column_offset = chunk.final_generated_column;
-
-            if prev_end_state.generated_line == 0 {
-                prev_end_state.generated_column += start_state.generated_column;
-                prev_column_offset += start_state.generated_column;
-            }
-        }
-        let mapping_end = j.len;
-
-        if FeatureFlags::SOURCE_MAP_DEBUG_ID {
-            j.push_static(b"\",\n  \"debugId\": \"");
-            let mut buf = Vec::<u8>::new();
-            use std::io::Write;
-            write!(&mut buf, "{}", DebugIDFormatter { id: isolated_hash })
-                .expect("infallible: in-memory write");
-            j.push_owned(buf.into_boxed_slice());
-            j.push_static(b"\",\n  \"names\": []\n}");
-        } else {
-            j.push_static(b"\",\n  \"names\": []\n}");
-        }
-
-        let done = j.done()?;
-        debug_assert!(done[0] == b'{');
-
-        let mut pieces = SourceMapPieces::init();
-        if can_have_shifts {
-            pieces.prefix.extend_from_slice(&done[0..mapping_start]);
-            pieces
-                .mappings
-                .extend_from_slice(&done[mapping_start..mapping_end]);
-            pieces.suffix.extend_from_slice(&done[mapping_end..]);
-        } else {
-            // No shifts → `finalize()` returns `prefix` verbatim. Move the
-            // joined buffer instead of allocating a fresh `Vec` and memcpying
-            // it; for the bundled three.js x100 case the source map JSON is
-            // ~300 MB, so this alloc+copy was ~20% of the build.
-            pieces.prefix = done.into_vec();
-        }
-
-        Ok(pieces)
+        results.generate_source_map(
+            &|source_index| self.data_for_source_map(source_index),
+            SourceMapOptions {
+                omit_contents: self.writes_to_disk()
+                    && !self.options.compile_mode.is_standalone_html()
+                    && chunk.content.sourcemap(&self.options).has_external_files(),
+                chunk_abs_dir: &chunk_abs_dir,
+                sources_are_urls: self.options.full_source_maps,
+                debug_id: output.debug_id(chunk),
+                can_have_shifts: matches!(
+                    output.intermediate_output,
+                    crate::chunk::IntermediateOutput::Pieces(_)
+                ),
+            },
+        )
     }
 }
 
@@ -974,11 +1020,16 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) output_format: Format,
     pub(crate) ignore_dce_annotations: bool,
     pub(crate) emit_dce_annotations: bool,
+    pub(crate) jsx_preserve: bool,
     pub(crate) deprecated_namespace_object_setters: bool,
     pub(crate) tree_shaking: bool,
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
+    pub(crate) keep_names: bool,
+    hides_plugin_frames: std::sync::OnceLock<bool>,
     pub(crate) minify_identifiers: bool,
+    pub(crate) is_library: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
     pub(crate) css_chunking: bool,
@@ -990,6 +1041,13 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) entry_naming_has_hash: bool,
     pub(crate) module_preload: bool,
     pub(crate) source_maps: SourceMapOption,
+    pub(crate) css_source_maps: SourceMapOption,
+    pub(crate) line_limit: u32,
+    pub(crate) abs_paths: crate::options::AbsPaths,
+    pub(crate) legal_comments: crate::options::LegalComments,
+    /// See [`BundleOptions::full_source_maps`].
+    pub(crate) full_source_maps: bool,
+    pub(crate) input_source_maps: bool,
     pub(crate) target: Target,
     pub(crate) compile_mode: CompileMode,
     pub(crate) metafile: bool,
@@ -1015,11 +1073,16 @@ impl<'l> LinkerOptions<'l> {
             output_format: options.output_format,
             ignore_dce_annotations: options.ignore_dce_annotations,
             emit_dce_annotations: options.emit_dce_annotations,
+            jsx_preserve: options.jsx_preserve,
             deprecated_namespace_object_setters: options.deprecated_namespace_object_setters,
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
+            minify_restructure: options.minify_restructure,
+            keep_names: options.keep_names,
+            hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,
+            is_library: options.is_library,
             banner: &options.banner,
             footer: &options.footer,
             css_chunking: options.css_chunking,
@@ -1033,11 +1096,26 @@ impl<'l> LinkerOptions<'l> {
             ),
             module_preload: options.module_preload,
             source_maps: options.source_map,
+            css_source_maps: options.source_map_that_fits_destination(),
+            full_source_maps: options.full_source_maps(),
+            input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
+            legal_comments: options.legal_comments(),
+            line_limit: options.output.line_limit,
+            abs_paths: options.output.abs_paths,
             target: options.target,
             compile_mode: options.compile_mode,
             metafile: options.metafile,
             mode: LinkerOptionsMode::Bundle,
             public_path: &options.public_path,
+        }
+    }
+
+    /// The name of a file in the generated code.
+    pub(crate) fn code_path<'p>(&self, path: &bun_paths::fs::Path<'p>) -> &'p [u8] {
+        if self.abs_paths.code && path.is_file() {
+            path.text
+        } else {
+            path.pretty
         }
     }
 
@@ -1076,10 +1154,15 @@ pub enum LinkerOptionsMode {
 pub(crate) struct SourceMapData<'l, 'a> {
     pub(crate) line_offsets: SourceMapTasks<'l, 'a, LineOffsets>,
     pub(crate) quoted_contents: SourceMapTasks<'l, 'a, QuotedContents>,
+    loaded_maps: SourceMapTasks<'l, 'a, LoadedMap>,
+    /// For the files that turn out not to have the map that they link to.
+    pub(crate) late_quoted_contents: SourceMapTasks<'l, 'a, QuotedContents>,
+    input_source_maps: HashMap<crate::IndexInt, InputSourceMap>,
 }
 
 type LineOffsets = SourceMap::line_offset_table::List<bun_alloc::AstAlloc>;
 type QuotedContents = Option<bun_alloc::AstVec<u8>>;
+type LoadedMap = Option<Result<InputSourceMap, (Range, &'static str)>>;
 
 /// One task per file. They run while the link goes on, so each keeps its result to itself.
 pub(crate) struct SourceMapTasks<'l, 'a, T> {
@@ -1091,6 +1174,7 @@ struct SourceMapTask<'l, 'a, T> {
     task: ThreadPoolLib::CountedTask,
     bundle: &'l BundleV2<'a>,
     source_index: crate::IndexInt,
+    approximate_line_count: u32,
     result: T,
 }
 
@@ -1108,11 +1192,14 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
         }
     }
 
+    #[optimize(size)]
     fn create_batch(
         &mut self,
         bundle: &'l BundleV2<'a>,
+        graph: &LinkerGraph<'a>,
         reachable: &[Index],
     ) -> ThreadPoolLib::Batch {
+        let line_counts = graph.ast.items_approximate_newline_count();
         assert!(self.tasks.is_empty());
         self.wait_group.add(reachable.len());
         self.tasks = reachable
@@ -1121,12 +1208,14 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
                 task: ThreadPoolLib::CountedTask::new(Self::run, self.wait_group),
                 bundle,
                 source_index: source_index.get(),
+                approximate_line_count: line_counts[source_index.get() as usize],
                 result: T::default(),
             })
             .collect();
         let mut batch = ThreadPoolLib::Batch::default();
         for task in &mut self.tasks {
-            batch.push(ThreadPoolLib::Batch::from(&raw mut task.task.task));
+            // SAFETY: `tasks` is left alone until the wait group is done, which `drop` waits for.
+            batch.push(unsafe { ThreadPoolLib::Batch::from(&raw mut task.task.task) });
         }
         batch
     }
@@ -1137,28 +1226,44 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
         let task = unsafe { &mut *bun_core::from_field_ptr!(SourceMapTask<'l, 'a, T>, task, task) };
         // What `compute` allocates with `AstAlloc` lands in this worker's heap, which dropping the pool frees.
         let _worker = crate::thread_pool::Worker::get(task.bundle);
-        task.result = T::compute(&task.bundle.graph, task.source_index);
+        task.result = T::compute(
+            &task.bundle.graph,
+            task.source_index,
+            task.approximate_line_count,
+        );
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
 
+    fn wait(&mut self) -> Vec<SourceMapTask<'l, 'a, T>> {
+        self.wait_group.wait();
+        core::mem::take(&mut self.tasks)
+    }
+
     /// Waits for the tasks and moves their results to `column`, which is indexed by source index.
     pub(crate) fn finish(&mut self, column: &mut [T]) {
-        self.wait_group.wait();
-        for task in core::mem::take(&mut self.tasks) {
+        for task in self.wait() {
             column[task.source_index as usize] = task.result;
         }
     }
 }
 
 pub(crate) trait SourceMapColumn: Default {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self;
+    fn compute(
+        parse_graph: &Graph<'_>,
+        source_index: crate::IndexInt,
+        approximate_line_count: u32,
+    ) -> Self;
 }
 
 impl SourceMapColumn for LineOffsets {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+    fn compute(
+        parse_graph: &Graph<'_>,
+        source_index: crate::IndexInt,
+        approximate_line_count: u32,
+    ) -> Self {
         debug!("Computing LineOffsetTable: {}", source_index);
         let source: &Source = &parse_graph.input_files.items_source()[source_index as usize];
         let loader: Loader = parse_graph.input_files.items_loader()[source_index as usize];
@@ -1168,23 +1273,42 @@ impl SourceMapColumn for LineOffsets {
             return Self::default();
         }
 
-        let approximate_line_count =
-            parse_graph.ast.items_approximate_newline_count()[source_index as usize];
-
         LineOffsetTable::generate_in::<bun_alloc::AstAlloc>(
             &source.contents,
             // We don't support sourcemaps for source files with more than 2^31 lines
-            (approximate_line_count as u32 & 0x7FFF_FFFF) as i32,
+            (approximate_line_count & 0x7FFF_FFFF) as i32,
         )
         .expect("OOM")
     }
 }
 
+fn source_map_comment(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Option<Range> {
+    let (files, index) = (&parse_graph.input_files, source_index as usize);
+    let comment = match &parse_graph.css_asts[index] {
+        Some(sheet) => sheet.comments.source_map_comment,
+        None => parse_graph.ast.items_trivia()[index].source_map_comment,
+    };
+    // A map file is for the text on disk, not for what a plugin made of it.
+    comment.filter(|&comment| {
+        !files.items_flags()[index].contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+            || (files.items_source()[index].text_for_range(comment)).starts_with(b"data:")
+    })
+}
+
+impl SourceMapColumn for LoadedMap {
+    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt, _: u32) -> Self {
+        let source = &parse_graph.input_files.items_source()[source_index as usize];
+        let comment = source_map_comment(parse_graph, source_index)?;
+        let loaded = crate::input_source_map::load(source, comment);
+        loaded.map_err(|reason| (comment, reason)).transpose()
+    }
+}
+
 impl SourceMapColumn for QuotedContents {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt, _: u32) -> Self {
         debug!("Computing Quoted Source Contents: {}", source_index);
         let loader: Loader = parse_graph.input_files.items_loader()[source_index as usize];
-        if !loader.can_have_source_map() {
+        if !loader.can_have_source_map() && !loader.is_css() {
             return None;
         }
 
@@ -1199,10 +1323,7 @@ impl SourceMapColumn for QuotedContents {
             contents.len() + (contents.len() >> 3) + 8,
         );
         buf.push(b'"');
-        js_printer::write_pre_quoted_string_inner::<_, { js_printer::Encoding::Utf8 }>(
-            contents, &mut buf, b'"', false, true,
-        )
-        .expect("OOM");
+        crate::source_map::escape_contents(contents, &mut buf).expect("OOM");
         buf.push(b'"');
         Some(buf)
     }
@@ -1264,21 +1385,8 @@ pub(crate) struct ChunkMeta {
 
 pub(crate) type ChunkMetaMap = ArrayHashMap<Ref, ()>;
 
-/// The same context is observed from every worker thread. Each task only writes to its own `Chunk`.
-#[derive(Clone, Copy)]
-pub(crate) struct GenerateChunkCtx<'c, 'a> {
-    pub(crate) c: &'c LinkerContext<'c, 'a>,
-    /// Backref to the full `chunks: &mut [Chunk]` slice owned by
-    /// `generate_chunks_in_parallel`. The slice outlives every
-    /// `GenerateChunkCtx` (`each_ptr` joins the tasks), so [`bun_ptr::BackRef`]'s
-    /// owner-outlives-holder invariant holds and per-task reads go through
-    /// safe `Deref`. Read-only: each task writes only through its own
-    /// `&mut Chunk`.
-    pub(crate) chunks: bun_ptr::BackRef<[Chunk<'a>]>,
-}
-
 impl<'a> LinkerContext<'_, 'a> {
-    pub(crate) fn generate_isolated_hash(&self, chunk: &Chunk) -> u64 {
+    pub(crate) fn generate_isolated_hash(&self, chunk: &Chunk, output: &ChunkOutput) -> u64 {
         let _trace = bun::perf::trace("Bundler.generateIsolatedHash");
 
         let mut hasher = ContentHasher::default();
@@ -1328,10 +1436,10 @@ impl<'a> LinkerContext<'_, 'a> {
         // Include the generated output content in the hash. This excludes the
         // randomly-generated import paths (the unique keys) and only includes the
         // data in the spans between them.
-        match &chunk.intermediate_output {
+        match &output.intermediate_output {
             crate::chunk::IntermediateOutput::Pieces(pieces) => {
                 for piece in pieces.slice() {
-                    hasher.write(piece.data());
+                    hasher.write(pieces.data(piece));
                 }
             }
             crate::chunk::IntermediateOutput::Joiner(joiner) => {
@@ -1358,15 +1466,19 @@ impl<'a> LinkerContext<'_, 'a> {
         // However, I think this shouldn't cause issues because a) the unique key
         // values are all always the same length so the offsets are deterministic
         // and b) the final paths will be folded into the final hash later.
-        hasher.write(&chunk.output_source_map.prefix);
-        hasher.write(&chunk.output_source_map.mappings);
-        hasher.write(&chunk.output_source_map.suffix);
+        hasher.write(&output.source_map.prefix);
+        hasher.write(&output.source_map.mappings);
+        hasher.write(&output.source_map.suffix);
+
+        if !output.external_legal_comments.is_empty() {
+            hasher.write(&output.external_legal_comments);
+        }
 
         hasher.digest()
     }
 
     fn validate_tla(
-        log: &mut Log,
+        log: &Log,
         source_index: crate::IndexInt,
         tla_keywords: &[Range],
         tla_checks: &mut [TlaCheck],
@@ -1555,6 +1667,7 @@ impl<'a> LinkerContext<'_, 'a> {
         }
     }
 
+    #[must_use]
     pub(crate) fn should_remove_import_export_stmt(
         &self,
         stmts: &mut StmtList,
@@ -1563,17 +1676,17 @@ impl<'a> LinkerContext<'_, 'a> {
         import_record_index: u32,
         alloc: &Bump,
         ast: &JSAst<'_>,
-    ) -> Result<bool, BunError> {
+    ) -> bool {
         let record = &ast.import_records[import_record_index as usize];
         // Barrel optimization: deferred import records should be dropped
         if record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED) {
-            return Ok(true);
+            return true;
         }
         // Is this an external import?
         if !record.source_index.is_valid() {
             // Keep the "import" statement if import statements are supported
             if self.options.output_format.keep_es6_import_export_syntax() {
-                return Ok(false);
+                return false;
             }
 
             // Otherwise, replace this statement with a call to "require()"
@@ -1600,9 +1713,8 @@ impl<'a> LinkerContext<'_, 'a> {
                         ..Default::default()
                     },
                     record.range.loc,
-                ))
-                .expect("unreachable");
-            return Ok(true);
+                ));
+            return true;
         }
 
         // We don't need a call to "require()" if this is a self-import inside a
@@ -1614,7 +1726,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 .follow(namespace_ref)
                 .eql(ast.exports_ref)
         {
-            return Ok(true);
+            return true;
         }
 
         let other_flags = self.graph.meta.items_flags()[record.source_index.get() as usize];
@@ -1645,7 +1757,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             ..Default::default()
                         },
                         loc,
-                    ))?;
+                    ));
             }
             WrapKind::Esm => {
                 // Ignore this file if it's not included in the bundle. This can happen for
@@ -1656,13 +1768,13 @@ impl<'a> LinkerContext<'_, 'a> {
                     .files_live
                     .is_set(record.source_index.get() as usize)
                 {
-                    return Ok(true);
+                    return true;
                 }
 
                 let wrapper_ref =
                     self.graph.ast.items_wrapper_ref()[record.source_index.get() as usize];
                 if wrapper_ref.is_empty() {
-                    return Ok(true);
+                    return true;
                 }
 
                 // Replace the statement with a call to "init()"
@@ -1677,16 +1789,23 @@ impl<'a> LinkerContext<'_, 'a> {
                 if other_flags.is_async_or_has_async_dependency {
                     stmts
                         .inside_wrapper_prefix
-                        .append_async_dependency(init_call, self.promise_all_runtime_ref)?;
+                        .append_async_dependency(init_call, self.promise_all_runtime_ref);
                 } else {
                     stmts
                         .inside_wrapper_prefix
-                        .append_sync_dependency(init_call)?;
+                        .append_sync_dependency(init_call);
                 }
             }
         }
 
-        Ok(true)
+        true
+    }
+
+    pub(crate) fn line_limit(&self) -> js_printer::LineLimit<'_> {
+        js_printer::LineLimit {
+            bytes: self.options.line_limit,
+            unique_key_prefix: self.unique_key_prefix,
+        }
     }
 
     pub(crate) fn print_code_for_file_in_chunk_js(
@@ -1709,6 +1828,18 @@ impl<'a> LinkerContext<'_, 'a> {
             ..Default::default()
         }];
 
+        let hides_plugin_frames = || {
+            *self.options.hides_plugin_frames.get_or_init(|| {
+                let files = &self.parse_graph().input_files;
+                (files.items_source().iter())
+                    .zip(files.items_loader())
+                    .any(|(source, loader)| {
+                        loader.is_javascript_like()
+                            && keep_names::searches_for_plugin_frame(source.contents())
+                    })
+            })
+        };
+
         let print_options = js_printer::Options {
             bundling: true,
             // TODO: IIFE
@@ -1724,7 +1855,18 @@ impl<'a> LinkerContext<'_, 'a> {
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags
                 .contains(AstFlags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED),
-            // .const_values = c.graph.const_values,
+            const_values: (self.options.minify_restructure
+                && flags.needs_late_fold
+                && self.options.output_format != Format::InternalBakeDev)
+                .then_some(&self.graph.const_values),
+            keep_names: self.options.keep_names
+                && !source_index.is_runtime()
+                && !keep_names::may_capture_naming_global(
+                    &ast.module_scope,
+                    &self.graph.symbols,
+                    self.options.output_format == Format::Esm,
+                ),
+            hides_plugin_frames: Some(&hides_plugin_frames),
             ts_enums: Some(&self.graph.ts_enums),
             import_member_bindings: Some(&self.graph.import_member_bindings),
             has_dynamic_import_items: ast
@@ -1735,10 +1877,18 @@ impl<'a> LinkerContext<'_, 'a> {
 
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
+            minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
+            input_loader: Some(
+                self.parse_graph().input_files.items_loader()[source_index.get() as usize],
+            ),
             module_type: self.options.output_format,
+            import_meta_ref: ast.import_meta_ref,
+            import_meta_is_empty: self.options.is_library
+                && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
+            inline_script: ast.target == Target::Browser,
 
             to_esm_ref,
             to_commonjs_ref,
@@ -1752,6 +1902,10 @@ impl<'a> LinkerContext<'_, 'a> {
                 _ => runtime_require_ref,
             },
             require_or_import_meta_source: Some(self),
+            full_source_map: self.options.full_source_maps,
+            input_source_map: self.input_source_map(source_index.get()),
+            trivia: ast.trivia,
+            line_limit: self.line_limit(),
             line_offset_tables: Some(
                 &self.graph.files.items_line_offset_table()[source_index.get() as usize],
             ),
@@ -1763,6 +1917,12 @@ impl<'a> LinkerContext<'_, 'a> {
                 Ref::NONE
             },
 
+            wasm_file_for_dev_server: match self.options.output_format {
+                Format::InternalBakeDev => self
+                    .bundle
+                    .wasm_file_for_dev_server(source_index.get() as usize, ast.target),
+                _ => None,
+            },
             input_files_for_dev_server: if self.options.output_format == Format::InternalBakeDev {
                 Some(self.parse_graph().input_files.items_source())
             } else {
@@ -1785,31 +1945,18 @@ impl<'a> LinkerContext<'_, 'a> {
 
         let enable_source_maps =
             self.options.source_maps != SourceMapOption::None && !source_index.is_runtime();
-        let result = if enable_source_maps {
-            js_printer::print_with_writer::<&mut js_printer::BufferPrinter, true>(
-                &mut printer,
-                alloc,
-                ast.target,
-                &printer_ast,
-                source,
-                print_options,
-                ast.import_records.as_slice(),
-                parts_to_print,
-                r,
-            )
-        } else {
-            js_printer::print_with_writer::<&mut js_printer::BufferPrinter, false>(
-                &mut printer,
-                alloc,
-                ast.target,
-                &printer_ast,
-                source,
-                print_options,
-                ast.import_records.as_slice(),
-                parts_to_print,
-                r,
-            )
-        };
+        let result = js_printer::print_with_writer(
+            &mut printer,
+            alloc,
+            ast.target,
+            &printer_ast,
+            source,
+            print_options,
+            ast.import_records.as_slice(),
+            parts_to_print,
+            r,
+            enable_source_maps,
+        );
 
         // `defer writer.* = printer.ctx;`
         *writer = printer.ctx;
@@ -1827,6 +1974,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
         // Collect all local css names
         let mut local_css_names: HashMap<Ref, ()> = HashMap::new();
+        let scratch = ::bun_alloc::Arena::new();
 
         for (source_index, maybe_css_ast) in all_css_asts.iter().enumerate() {
             if let Some(css_ast) = maybe_css_ast.as_deref() {
@@ -1851,27 +1999,20 @@ impl<'a> LinkerContext<'_, 'a> {
                             break 'follow r#ref;
                         };
 
-                        let entry = local_css_names.get_or_put(r#ref).expect("OOM");
-                        if entry.found_existing {
+                        if local_css_names.insert(r#ref, ()).is_some() {
                             continue;
                         }
 
                         let source = &all_sources[r#ref.source_index() as usize];
 
-                        // SAFETY: `Symbol.original_name` is a `*const [u8]` arena
-                        // pointer; valid for the link step.
-                        let original_name: &[u8] = symbol.original_name.slice();
-                        // The hash itself is short-lived; use a scratch bump.
-                        let scratch = ::bun_alloc::Arena::new();
+                        let original_name = symbol.original_name;
                         let final_generated_name = crate::bun_css::css_modules::scoped_name(
                             &scratch,
                             source.path.pretty,
                             original_name,
                         );
                         // The map owns its boxed values (freed with `mangled_props`).
-                        self.mangled_props
-                            .put(r#ref, final_generated_name)
-                            .expect("OOM");
+                        self.mangled_props.put(r#ref, final_generated_name);
                     }
                 }
             }
@@ -1894,11 +2035,12 @@ impl<'a> LinkerContext<'_, 'a> {
     pub(crate) fn final_chunk_hashes(
         &self,
         chunks: &[Chunk],
+        outputs: &[ChunkOutput],
     ) -> Result<Vec<bun_core::fmt::ContentHash>, AllocError> {
         let n = chunks.len();
         let mut own: Vec<u64> = Vec::with_capacity(n);
         let mut edges: Vec<Vec<u32>> = Vec::with_capacity(n);
-        for chunk in chunks {
+        for (chunk, output) in chunks.iter().zip(outputs) {
             let mut hash = ContentHasher::default();
             let mut out: Vec<u32> = chunk
                 .cross_chunk_imports
@@ -1906,10 +2048,10 @@ impl<'a> LinkerContext<'_, 'a> {
                 .iter()
                 .map(|import| import.chunk_index)
                 .collect();
-            if let crate::chunk::IntermediateOutput::Pieces(pieces) = &chunk.intermediate_output {
+            if let crate::chunk::IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
                 for piece in pieces.slice() {
                     match piece.query.kind() {
-                        crate::chunk::QueryKind::Asset => {
+                        crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::ModuleSource => {
                             let from_chunk_dir = bun_paths::dirname_or_root(&chunk.final_rel_path);
                             let parse_graph = self.parse_graph();
                             let additional_files: &[AdditionalFile] =
@@ -1917,7 +2059,8 @@ impl<'a> LinkerContext<'_, 'a> {
                                     [piece.query.index() as usize]
                                     .slice();
                             debug_assert!(!additional_files.is_empty());
-                            if let AdditionalFile::OutputFile(output_file_id) = &additional_files[0]
+                            if let Some(AdditionalFile::OutputFile(output_file_id)) =
+                                additional_files.last()
                             {
                                 let path = &self.graph.additional_output_files
                                     [*output_file_id as usize]
@@ -1931,16 +2074,32 @@ impl<'a> LinkerContext<'_, 'a> {
                         crate::chunk::QueryKind::Scb => {
                             out.push(
                                 self.graph.files.items_entry_point_chunk_index()
-                                    [piece.query.index() as usize],
+                                    [piece.query.index() as usize]
+                                    .load(Ordering::Relaxed),
                             );
                         }
                         crate::chunk::QueryKind::None | crate::chunk::QueryKind::HtmlImport => {}
                     }
                 }
             }
-            hash.write(&chunk.isolated_hash.to_ne_bytes());
+            hash.write(&output.isolated_hash.to_ne_bytes());
             own.push(hash.digest());
             edges.push(out);
+        }
+
+        // Different CSS files can minify to the same text, and each chunk needs a path of its own.
+        let mut chunks_with_hash: HashMap<u64, u32> = HashMap::default();
+        for &own in &own {
+            *chunks_with_hash.entry(own).or_default() += 1;
+        }
+        for (chunk, own) in chunks.iter().zip(&mut own) {
+            if self.framework.is_none()
+                && matches!(chunk.content, crate::chunk::Content::Css(_))
+                && chunks_with_hash.get(own) > Some(&1)
+            {
+                let entry_point = self.get_source(chunk.entry_point.source_index());
+                *own = bun_wyhash::hash_with_seed(*own, entry_point.path.pretty);
+            }
         }
 
         let mut reach: Vec<AutoBitSet> = Vec::with_capacity(n);
@@ -2049,7 +2208,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 let sym = self.graph.symbol(export_ref);
                 debug_tree_shake!(
                     "Export name: {} (in {})",
-                    bstr::BStr::new(sym.original_name.slice()),
+                    bstr::BStr::new(sym.original_name),
                     bstr::BStr::new(
                         &self.parse_graph().input_files.items_source()
                             [export_ref.source_index() as usize]
@@ -2170,7 +2329,7 @@ impl LinkerContext<'_, '_> {
                 asked @ LoadedFiles::AskedOnce => {
                     let mut files = Vec::new();
                     self.for_each_file_loaded_by(source_index, |other| files.push(other));
-                    files.sort_unstable();
+                    files.sort_numbers();
                     files.dedup();
                     files.iter().copied().for_each(&mut load);
                     *asked = LoadedFiles::Listed(files.into_boxed_slice());
@@ -2240,7 +2399,7 @@ impl LinkerContext<'_, '_> {
                 self.chunks_runtime_ref,
                 1,
                 Index::RUNTIME,
-            )?;
+            );
             if self.graph.parts_live[id].is_set(part_index as usize) {
                 for dependency in self.graph.ast.items_parts()[id].as_slice()[part_index as usize]
                     .dependencies
@@ -2307,7 +2466,7 @@ impl LinkerContext<'_, '_> {
                 // Note: `bake_graph()` lives in `bun_bake` (tier-6 — would back-edge).
                 // The debug log only needs a stable label, so print the `Target`
                 // tag directly via its `IntoStaticStr` derive.
-                <&'static str>::from(parse_graph.ast.items_target()[source_index as usize]),
+                <&'static str>::from(self.graph.ast.items_target()[source_index as usize]),
                 if self.graph.files_live.is_set(source_index as usize) {
                     "already seen"
                 } else {
@@ -2324,6 +2483,10 @@ impl LinkerContext<'_, '_> {
         if source_index as usize >= self.graph.ast.len() {
             debug_assert!(false);
             return;
+        }
+
+        if let Some(css) = self.css_source_index(source_index) {
+            worklist.push(TreeShakeWork::File(css.get()));
         }
 
         if self.parse_graph().css_asts[source_index as usize].is_some() {
@@ -2488,13 +2651,13 @@ impl LinkerContext<'_, '_> {
                         .pretty
                 ),
                 part_index,
-                if !stmts.is_empty() {
-                    stmts[0].loc.start
+                if let Some(first) = stmts.first() {
+                    first.loc.start
                 } else {
                     Loc::EMPTY.start
                 },
-                if !stmts.is_empty() {
-                    <&'static str>::from(stmts[0].data.tag())
+                if let Some(first) = stmts.first() {
+                    <&'static str>::from(first.data.tag())
                 } else {
                     "s_empty"
                 },
@@ -2604,7 +2767,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         css_asts: &CssAsts,
         sources: &[Source],
         loaders: &[Loader],
-        log: &mut Log,
+        log: &Log,
     ) -> ScanCssImportsResult {
         for record in file_import_records.iter() {
             if record.source_index.is_valid() {
@@ -2638,21 +2801,35 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                             );
                         }
                         Loader::Css
+                        | Loader::LocalCss
+                        | Loader::GlobalCss
                         | Loader::File
                         | Loader::Toml
                         | Loader::Wasm
                         | Loader::Base64
                         | Loader::Dataurl
+                        | Loader::Binary
+                        | Loader::Empty
+                        | Loader::Copy
                         | Loader::Text
                         | Loader::Bunsh => {}
                     }
                 }
             }
         }
-        if log.errors > 0 {
+        if log.has_errors() {
             ScanCssImportsResult::Errors
         } else {
             ScanCssImportsResult::Ok
+        }
+    }
+
+    /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
+    pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
+        if self.graph.meta.items_flags()[source_index].is_required_in_try {
+            self.runtime_function(b"__commonJSRetry")
+        } else {
+            self.cjs_runtime_ref
         }
     }
 
@@ -2680,22 +2857,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // dependencies and let the general-purpose reachability analysis take care
             // of it.
             WrapKind::Cjs => {
-                let common_js_parts =
-                    self.top_level_symbols_to_parts_for_runtime(self.cjs_runtime_ref);
-
-                // Note: the inner loop is intentionally a no-op
-                // (`if r#ref.eql(...) continue;` only).
-                for &part_id in common_js_parts {
-                    let runtime_parts =
-                        self.graph.ast.items_parts()[Index::RUNTIME.get() as usize].as_slice();
-                    let part: &Part = &runtime_parts[part_id as usize];
-                    let symbol_refs = part.symbol_uses.keys();
-                    for r#ref in symbol_refs {
-                        if *r#ref == self.cjs_runtime_ref {
-                            continue;
-                        }
-                    }
-                }
+                let cjs_runtime_ref = self.cjs_runtime_ref_for(source_index as usize);
+                let common_js_parts = self.top_level_symbols_to_parts_for_runtime(cjs_runtime_ref);
 
                 // generate a dummy part that depends on the "__commonJS" symbol.
                 let dependencies: DependencyList =
@@ -2712,53 +2875,46 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         DependencyList::new_in(bun_alloc::AstAlloc)
                     };
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses
-                    .put(wrapper_ref, SymbolUse::unscoped(1))
-                    .expect("OOM");
+                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
                 let exports_ref = self.graph.ast.items_exports_ref()[source_index as usize];
                 let module_ref = self.graph.ast.items_module_ref()[source_index as usize];
                 let wrap_ref = self.graph.ast.items_wrapper_ref()[source_index as usize];
-                let part_index = self
-                    .graph
-                    .add_part_to_file(
-                        source_index,
-                        Part {
-                            symbol_uses,
-                            declared_symbols: DeclaredSymbolList::from_slice(&[
-                                DeclaredSymbol {
-                                    ref_: exports_ref,
-                                    is_top_level: true,
-                                },
-                                DeclaredSymbol {
-                                    ref_: module_ref,
-                                    is_top_level: true,
-                                },
-                                DeclaredSymbol {
-                                    ref_: wrap_ref,
-                                    is_top_level: true,
-                                },
-                            ])
-                            .expect("unreachable"),
-                            dependencies,
-                            ..Default::default()
-                        },
-                    )
-                    .expect("unreachable");
+                let part_index = self.graph.add_part_to_file(
+                    source_index,
+                    Part {
+                        symbol_uses,
+                        declared_symbols: DeclaredSymbolList::from_slice(&[
+                            DeclaredSymbol {
+                                ref_: exports_ref,
+                                is_top_level: true,
+                            },
+                            DeclaredSymbol {
+                                ref_: module_ref,
+                                is_top_level: true,
+                            },
+                            DeclaredSymbol {
+                                ref_: wrap_ref,
+                                is_top_level: true,
+                            },
+                        ])
+                        .expect("unreachable"),
+                        dependencies,
+                        ..Default::default()
+                    },
+                );
                 debug_assert!(part_index != bun_ast::NAMESPACE_EXPORT_PART_INDEX);
                 self.graph.meta.items_wrapper_part_index_mut()[source_index as usize] =
                     crate::Index::part(part_index);
 
                 // Bake uses a wrapping approach that does not use __commonJS
                 if self.options.output_format != Format::InternalBakeDev {
-                    self.graph
-                        .generate_symbol_import_and_use(
-                            source_index,
-                            part_index,
-                            self.cjs_runtime_ref,
-                            1,
-                            crate::Index::RUNTIME,
-                        )
-                        .expect("unreachable");
+                    self.graph.generate_symbol_import_and_use(
+                        source_index,
+                        part_index,
+                        cjs_runtime_ref,
+                        1,
+                        crate::Index::RUNTIME,
+                    );
                 }
             }
 
@@ -2795,7 +2951,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     }
                 }
 
-                let needs_promise_all = async_import_count >= 2;
+                let calls_wrapper_beside = || {
+                    let records =
+                        self.graph.ast.items_import_records()[source_index as usize].as_slice();
+                    let stars =
+                        &self.graph.ast.items_export_star_import_records()[source_index as usize];
+                    stars.iter().any(|&star| {
+                        let other = records[star as usize].source_index;
+                        other.is_valid() && {
+                            let other_flags = self.graph.meta.items_flags()[other.get() as usize];
+                            other_flags.wrap == WrapKind::Esm
+                                && !other_flags.is_async_or_has_async_dependency
+                        }
+                    })
+                };
+                let needs_promise_all =
+                    async_import_count >= 2 || (async_import_count == 1 && calls_wrapper_beside());
 
                 let esm_parts: &[u32] = if wrapper_ref.is_valid()
                     && self.options.output_format != Format::InternalBakeDev
@@ -2831,50 +3002,41 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses
-                    .put(wrapper_ref, SymbolUse::unscoped(1))
-                    .expect("OOM");
-                let part_index = self
-                    .graph
-                    .add_part_to_file(
-                        source_index,
-                        Part {
-                            symbol_uses,
-                            declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
-                                ref_: wrapper_ref,
-                                is_top_level: true,
-                            }])
-                            .expect("unreachable"),
-                            dependencies,
-                            ..Default::default()
-                        },
-                    )
-                    .expect("unreachable");
+                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
+                let part_index = self.graph.add_part_to_file(
+                    source_index,
+                    Part {
+                        symbol_uses,
+                        declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
+                            ref_: wrapper_ref,
+                            is_top_level: true,
+                        }])
+                        .expect("unreachable"),
+                        dependencies,
+                        ..Default::default()
+                    },
+                );
                 debug_assert!(part_index != bun_ast::NAMESPACE_EXPORT_PART_INDEX);
                 self.graph.meta.items_wrapper_part_index_mut()[source_index as usize] =
                     crate::Index::part(part_index);
                 if wrapper_ref.is_valid() && self.options.output_format != Format::InternalBakeDev {
-                    self.graph
-                        .generate_symbol_import_and_use(
-                            source_index,
-                            part_index,
-                            self.esm_runtime_ref,
-                            1,
-                            crate::Index::RUNTIME,
-                        )
-                        .expect("OOM");
+                    self.graph.generate_symbol_import_and_use(
+                        source_index,
+                        part_index,
+                        self.esm_runtime_ref,
+                        1,
+                        crate::Index::RUNTIME,
+                    );
 
                     // Only mark __promiseAll as used if we have multiple async dependencies
                     if needs_promise_all {
-                        self.graph
-                            .generate_symbol_import_and_use(
-                                source_index,
-                                part_index,
-                                self.promise_all_runtime_ref,
-                                1,
-                                crate::Index::RUNTIME,
-                            )
-                            .expect("OOM");
+                        self.graph.generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            self.promise_all_runtime_ref,
+                            1,
+                            crate::Index::RUNTIME,
+                        );
                     }
                 }
             }
@@ -2884,9 +3046,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
         if self.options.deprecated_namespace_object_setters {
-            b"__export"
+            b"__exportSetters"
         } else {
-            b"__exportGetters"
+            b"__export"
         }
     }
 }
@@ -2912,9 +3074,9 @@ struct ImportMatcher<'m, 'a> {
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
     output_format: Format,
-    symbols: &'m mut bun_ast::symbol::Map,
+    symbols: &'m mut bun_ast::symbol::Map<'a>,
     cycle_detector: &'m mut Vec<ImportTracker>,
-    log: &'m mut Log,
+    log: &'m Log,
 }
 
 impl<'m, 'a> ImportMatcher<'m, 'a> {
@@ -2922,7 +3084,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         &self.bundle.graph.input_files.items_source()[index as usize]
     }
 
-    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol {
+    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol<'a> {
         let symbol = self.symbols.get_mut(ref_);
         symbol.expect("infallible: ref in symbol table")
     }
@@ -2991,24 +3153,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             }
         };
 
-        // Is this a disabled file?
         let other_id = other_source_index;
-
-        if other_id as usize > self.ast.len()
-            || self.bundle.graph.input_files.items_source()[other_source_index as usize]
-                .path
-                .is_disabled
-        {
-            return ImportTrackerIterator {
-                value: ImportTracker {
-                    source_index: crate::Index::init(other_source_index),
-                    ..Default::default()
-                },
-                status: ImportTrackerStatus::Disabled,
-                ..Default::default()
-            };
-        }
-
         let flags = ast_flags[other_id as usize];
 
         // Is this a named import of a file without any exports?
@@ -3017,10 +3162,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             // ESM exports
             && !flags.contains(AstFlags::USES_EXPORT_KEYWORD)
             // SAFETY: `alias` is an arena `*const [u8]` valid for the link pass.
-            && alias.map(|a| a.slice() != b"default").unwrap_or(true)
+            && (alias.is_none_or(|a| a.slice() != b"default")
+                || self.get_source(other_id).path.namespace == crate::resolve_import::DISABLED_NAMESPACE)
             // CommonJS exports
-            && !flags.contains(AstFlags::USES_EXPORTS_REF)
-            && !flags.contains(AstFlags::USES_MODULE_REF)
+            && (!flags.intersects(AstFlags::USES_EXPORTS_REF | AstFlags::USES_MODULE_REF)
+                || self.bundle.graph.input_files.items_loader()[other_id as usize] == Loader::Empty)
         {
             // Just warn about it and replace the import with "undefined"
             return ImportTrackerIterator {
@@ -3117,6 +3263,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     .potentially_ambiguous_export_star_refs
                     .slice(),
                 default_alias_of,
+                initialized_by: matching_export.initialized_by,
             };
         }
 
@@ -3139,8 +3286,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
 
         // Missing re-exports in TypeScript files are indistinguishable from types
-        let other_loader = self.bundle.graph.input_files.items_loader()[other_id as usize];
-        if is_exported && other_loader.is_typescript() {
+        let loaders = self.bundle.graph.input_files.items_loader();
+        if is_exported
+            && (loaders[other_id as usize].is_typescript()
+                || (loaders[id as usize].is_typescript() && self.is_matching_unread_import()))
+        {
             return ImportTrackerIterator {
                 value: Default::default(),
                 status: ImportTrackerStatus::ProbablyTypescriptType,
@@ -3148,14 +3298,51 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
         }
 
+        let (source_index, status) = match self.disabled_file_behind_export_star(other_id) {
+            Some(disabled) => (disabled, ImportTrackerStatus::CjsWithoutExports),
+            None => (other_id, ImportTrackerStatus::NoMatch),
+        };
         ImportTrackerIterator {
             value: ImportTracker {
-                source_index: crate::Index::init(other_source_index),
+                source_index: crate::Index::init(source_index),
                 ..Default::default()
             },
-            status: ImportTrackerStatus::NoMatch,
+            status,
             ..Default::default()
         }
+    }
+
+    /// Any name could be an export of a file that a "browser" map disables.
+    fn disabled_file_behind_export_star(&self, start: crate::IndexInt) -> Option<crate::IndexInt> {
+        let mut visited = bun_hash::FxHashSet::default();
+        let mut pending = vec![start];
+        while let Some(file) = pending.pop() {
+            if self.get_source(file).path.namespace == crate::resolve_import::DISABLED_NAMESPACE {
+                return Some(file);
+            }
+            let records = &self.ast.items_import_records()[file as usize];
+            for &star in self.ast.items_export_star_import_records()[file as usize].iter() {
+                let other = records[star as usize].source_index;
+                if other.is_valid() && visited.insert(other.get()) {
+                    pending.push(other.get());
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the chain that is being matched starts at an import that no code reads as a value.
+    fn is_matching_unread_import(&self) -> bool {
+        if let Some(start) = self.cycle_detector.first()
+            && let Some(import) = self.ast.items_named_imports()[start.source_index.get() as usize]
+                .get(&start.import_ref)
+            && let Some(symbol) = self.symbols.get_const(start.import_ref)
+        {
+            // "export { name }" counts as a use
+            return symbol.use_count_estimate <= u32::from(import.is_exported)
+                || symbol.import_item_status == ImportItemStatus::MaybeType;
+        }
+        false
     }
 
     /// Walks an import chain (through re-exports) to its final target and
@@ -3229,6 +3416,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             let next_tracker = advanced.value;
             let status = advanced.status;
             let default_alias_of = advanced.default_alias_of;
+            re_exports.extend(advanced.initialized_by);
             // The override hop has no `NamedImport` for the branches below to
             // report against; the caller pre-checked that the export exists.
             if is_first_hop_override && status != ImportTrackerStatus::Found {
@@ -3245,7 +3433,6 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             match status {
                 ImportTrackerStatus::Cjs
                 | ImportTrackerStatus::CjsWithoutExports
-                | ImportTrackerStatus::Disabled
                 | ImportTrackerStatus::External => {
                     if status == ImportTrackerStatus::External
                         && self.output_format.keep_es6_import_export_syntax()
@@ -3289,15 +3476,20 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             .alias
                             .expect("infallible: alias present")
                             .slice();
-                        self.log.add_range_warning_fmt(
-                            Some(source),
-                            source.range_of_identifier(named_import.alias_loc),
-                            format_args!(
-                                "Import \"{}\" will always be undefined because the file \"{}\" has no exports",
-                                bstr::BStr::new(alias),
-                                bstr::BStr::new(&source.path.pretty),
-                            ),
-                        );
+                        let imported = self.get_source(next_tracker.source_index.get()).path;
+                        if imported.namespace != crate::resolve_import::DISABLED_NAMESPACE {
+                            self.log.add_range_warning_fmt(
+                                Some(source),
+                                source.range_of_identifier(named_import.alias_loc),
+                                format_args!(
+                                    "Import \"{}\" will always be undefined because the file \"{}\" has no exports",
+                                    bstr::BStr::new(alias),
+                                    bstr::BStr::new(imported.pretty),
+                                ),
+                            );
+                        }
+                        self.symbol_mut(tracker.import_ref).import_item_status =
+                            ImportItemStatus::Missing;
                     }
                 }
 
@@ -3359,7 +3551,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
                     // Report mismatched imports and exports
                     let symbol = self.symbol_mut(tracker.import_ref);
-                    if symbol.import_item_status == ImportItemStatus::Generated {
+                    if symbol.import_item_status == ImportItemStatus::MaybeType {
+                        symbol.import_item_status = ImportItemStatus::Missing;
+                    } else if symbol.import_item_status == ImportItemStatus::Generated {
                         // This is a debug message instead of an error because although it
                         // appears to be a named import, it's actually an automatically-
                         // generated named import that was originally a property access on an
@@ -3369,9 +3563,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         // "undefined" instead of emitting an error.
                         symbol.import_item_status = ImportItemStatus::Missing;
 
+                        // Such as the type in TypeScript's `import Type = ns.Type`.
+                        let is_unused = symbol.use_count_estimate == 0;
+
                         // A name read off `import()` / `require()` is `undefined`
                         // at run time too, so there is nothing to say.
-                        if self.is_call_record(prev_source_index, named_import.import_record_index)
+                        if is_unused
+                            || self
+                                .is_call_record(prev_source_index, named_import.import_record_index)
                         {
                         } else if self.bundle.transpiler.resolver.opts.target == Target::Browser
                             && bun_resolve_builtins::Alias::has(
@@ -3444,6 +3643,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         if self.ast.items_named_imports()
                             [ambiguous_tracker.data.source_index.get() as usize]
                             .contains(&ambiguous_tracker.data.import_ref)
+                            && !self
+                                .bundle
+                                .graph
+                                .files_of_source_bindings
+                                .contains(&ambiguous_tracker.data.import_ref)
                         {
                             let ambig =
                                 self.match_import_with_export(ambiguous_tracker.data, re_exports);
@@ -3533,7 +3737,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // If there is a potential ambiguity, all results must be the same
         for ambig in &ambiguous_results {
-            if *ambig != result {
+            if *ambig != result && !self.bundle.bind_the_same_source(ambig.r#ref, result.r#ref) {
                 if result.kind == ambig.kind
                     && ambig.kind == MatchImportKind::Normal
                     && ambig.name_loc.start != 0
@@ -3660,19 +3864,17 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         result: &MatchImport,
         re_exports: bun_alloc::AstVec<Dependency>,
     ) {
-        imports_to_bind
-            .put(
-                import_ref,
-                crate::ImportData {
-                    re_exports,
-                    data: ImportTracker {
-                        source_index: crate::Index::init(result.source_index),
-                        import_ref: result.r#ref,
-                        ..Default::default()
-                    },
+        imports_to_bind.put(
+            import_ref,
+            crate::ImportData {
+                re_exports,
+                data: ImportTracker {
+                    source_index: crate::Index::init(result.source_index),
+                    import_ref: result.r#ref,
+                    ..Default::default()
                 },
-            )
-            .expect("unreachable");
+            },
+        );
         if result.kind == MatchImportKind::NormalAndNamespace {
             self.symbol_mut(import_ref).namespace_alias =
                 Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -3941,7 +4143,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// recording the bindings in its `imports_to_bind`.
     pub(crate) fn match_imports_with_exports_for_file(
         &mut self,
-        log: &mut Log,
+        log: &Log,
         cycle_detector: &mut Vec<ImportTracker>,
         source_index: crate::IndexInt,
         member_resolutions: &mut ImportMemberResolutions,
@@ -4046,9 +4248,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     );
                 }
                 MatchImportKind::ProbablyTypescriptType => {
-                    meta.probably_typescript_type[source_index as usize]
-                        .put(import_ref, ())
-                        .expect("unreachable");
+                    let symbol = matcher.symbol_mut(import_ref);
+                    if symbol.import_item_status == ImportItemStatus::MaybeType {
+                        symbol.import_item_status = ImportItemStatus::Missing;
+                    }
+                    meta.probably_typescript_type[source_index as usize].put(import_ref, ());
                 }
                 MatchImportKind::Ambiguous => {
                     let source = matcher.get_source(source_index);
@@ -4112,9 +4316,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
                 for &(namespace_ref, count) in &namespace_uses {
                     part.symbol_uses
-                        .get_or_put_value(namespace_ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(namespace_ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
             }
@@ -4191,11 +4394,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
                     .import_member_bindings
-                    .get_or_put_value(base, Default::default())
-                    .expect("OOM")
-                    .value_ptr
-                    .put_static_key(name.slice(), resolved.r#ref)
-                    .expect("OOM");
+                    .entry(base)
+                    .or_default()
+                    .put_static_key(name.slice(), resolved.r#ref);
 
                 // From here on this is an ordinary use of the target's symbol by this
                 // part: move the use count over, record it as an import of this file
@@ -4207,27 +4408,24 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
                     let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
-                        .get_or_put_value(resolved.r#ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(resolved.r#ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
                 if resolved.source_index != source_index
                     && !imports_to_bind.contains(&resolved.r#ref)
                 {
-                    imports_to_bind
-                        .put(
-                            resolved.r#ref,
-                            crate::ImportData {
-                                data: ImportTracker {
-                                    source_index: crate::Index::init(resolved.source_index),
-                                    import_ref: resolved.r#ref,
-                                    ..Default::default()
-                                },
+                    imports_to_bind.put(
+                        resolved.r#ref,
+                        crate::ImportData {
+                            data: ImportTracker {
+                                source_index: crate::Index::init(resolved.source_index),
+                                import_ref: resolved.r#ref,
                                 ..Default::default()
                             },
-                        )
-                        .expect("OOM");
+                            ..Default::default()
+                        },
+                    );
                 }
                 for &part in parts_declaring(resolved.source_index, resolved.r#ref) {
                     dependencies.push(Dependency {
@@ -4253,7 +4451,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     #[inline]
     pub(crate) fn generate_code_for_lazy_export(
         &mut self,
-        log: &mut Log,
+        log: &Log,
         source_index: crate::IndexInt,
     ) -> Result<(), AllocError> {
         crate::linker_context::generate_code_for_lazy_export::generate_code_for_lazy_export(
@@ -4269,7 +4467,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &mut self,
         source_index: crate::IndexInt,
         module_ref: Ref,
-        name: &[u8],
+        name: &'a [u8],
         alias: &[u8],
     ) -> Result<(Ref, u32), AllocError> {
         let r#ref =
@@ -4285,7 +4483,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 can_be_removed_if_unused: true,
                 ..Default::default()
             },
-        )?;
+        );
 
         self.graph.generate_symbol_import_and_use(
             source_index,
@@ -4293,12 +4491,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             module_ref,
             1,
             crate::Index::init(source_index),
-        )?;
-        let top_level = &mut self
-            .graph
-            .meta
-            .items_top_level_symbol_to_parts_overlay_mut()[source_index as usize];
-        top_level.put(r#ref, bun_alloc::AstAlloc::vec_from_slice(&[part_index]))?;
+        );
 
         let resolved_exports =
             &mut self.graph.meta.items_resolved_exports_mut()[source_index as usize];
@@ -4312,16 +4505,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 },
                 ..Default::default()
             },
-        )?;
+        );
         Ok((r#ref, part_index))
     }
 
-    pub(crate) fn break_output_into_pieces(
+    pub(crate) fn break_output_into_pieces<'r>(
         &self,
-        _alloc: *const Bump,
-        j: &mut StringJoiner<'static>,
+        mut j: StringJoiner<'r>,
         count: u32,
-    ) -> Result<crate::chunk::IntermediateOutput, BunError> {
+    ) -> crate::chunk::IntermediateOutput<'r> {
         let _trace = bun::perf::trace("Bundler.breakOutputIntoPieces");
 
         type OutputPiece = crate::chunk::OutputPiece;
@@ -4332,15 +4524,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // 2. require()
             // 3. require.resolve()
             // 4. externals
-            return Ok(crate::chunk::IntermediateOutput::Joiner(core::mem::take(j)));
+            return crate::chunk::IntermediateOutput::Joiner(j);
         }
 
         let mut pieces: Vec<OutputPiece> = Vec::new();
-        // Note: `StringJoiner::done()`
-        // returns a `Box<[u8]>`; we must keep it alive alongside the pieces
-        // (each `OutputPiece` stores a raw `*const u8` into it). It is moved
-        // into the returned `OutputPieces` below.
-        let complete_output: Box<[u8]> = j.done()?;
+        let complete_output: Box<[u8]> = j.done();
         let mut output: &[u8] = &complete_output;
 
         let prefix = self.unique_key_prefix;
@@ -4383,7 +4571,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
             // Validate the boundary
             match kind {
-                crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::Scb => {
+                crate::chunk::QueryKind::Asset
+                | crate::chunk::QueryKind::ModuleSource
+                | crate::chunk::QueryKind::Scb => {
                     if index >= self.graph.files.len() {
                         if cfg!(debug_assertions) {
                             bun_core::debug_warn!("Invalid output piece boundary");
@@ -4410,19 +4600,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 _ => unreachable!(),
             }
 
-            // Note: `Query` is a packed `u32` (`index: u29`, `kind: u3`);
-            // construct via `new` rather than field-init.
-            pieces.push(OutputPiece::init(
-                &output[0..boundary],
-                crate::chunk::Query::new(u32::try_from(index).expect("int cast"), kind),
-            ));
+            let offset = complete_output.len() - output.len();
+            pieces.push(OutputPiece {
+                range: offset..offset + boundary,
+                query: crate::chunk::Query::new(u32::try_from(index).expect("int cast"), kind),
+            });
             output = &output[boundary + prefix.len() + 9..];
         }
 
-        pieces.push(OutputPiece::init(output, crate::chunk::Query::NONE));
+        pieces.push(OutputPiece {
+            range: complete_output.len() - output.len()..complete_output.len(),
+            query: crate::chunk::Query::NONE,
+        });
 
-        Ok(crate::chunk::IntermediateOutput::Pieces(
-            crate::chunk::OutputPieces::new(pieces, complete_output),
+        crate::chunk::IntermediateOutput::Pieces(crate::chunk::OutputPieces::new(
+            pieces,
+            complete_output,
         ))
     }
 }
@@ -4489,17 +4682,19 @@ impl InsideWrapperPrefix {
         self.sync_dependencies_end += 1;
     }
 
-    pub(crate) fn append_non_dependency(&mut self, stmt: Stmt) -> Result<(), AllocError> {
-        self.stmts.push(stmt);
-        Ok(())
+    pub(crate) fn append_non_dependency(&mut self, stmt: Stmt) {
+        self.append_non_dependency_slice(&[stmt])
     }
 
-    pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) -> Result<(), AllocError> {
+    pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) {
         self.stmts.extend_from_slice(stmts);
-        Ok(())
+        // Up to the first async dependency, everything runs in the order of the imports
+        if !self.has_async_dependency {
+            self.sync_dependencies_end = self.stmts.len();
+        }
     }
 
-    fn append_sync_dependency(&mut self, call_expr: Expr) -> Result<(), AllocError> {
+    fn append_sync_dependency(&mut self, call_expr: Expr) {
         self.stmts.insert(
             self.sync_dependencies_end,
             Stmt::alloc(
@@ -4511,14 +4706,39 @@ impl InsideWrapperPrefix {
             ),
         );
         self.sync_dependencies_end += 1;
-        Ok(())
     }
 
-    fn append_async_dependency(
+    /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
+    pub(crate) fn append_dependency_in_order(
         &mut self,
         call_expr: Expr,
+        is_async: bool,
         promise_all_ref: Ref,
-    ) -> Result<(), AllocError> {
+    ) {
+        let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
+        if self.stmts.len() == dependencies {
+            return if is_async || self.has_async_dependency {
+                self.append_async_dependency(call_expr, promise_all_ref)
+            } else {
+                self.append_sync_dependency(call_expr)
+            };
+        }
+        let loc = call_expr.loc;
+        let value = if is_async {
+            Expr::init(E::Await { value: call_expr }, loc)
+        } else {
+            call_expr
+        };
+        self.append_non_dependency(Stmt::alloc(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            loc,
+        ))
+    }
+
+    fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4531,7 +4751,7 @@ impl InsideWrapperPrefix {
                     Loc::EMPTY,
                 ),
             );
-            return Ok(());
+            return;
         }
 
         // Note: deep AST mutation chain — `s_expr_mut`/`e_await_mut`/
@@ -4613,7 +4833,6 @@ impl InsideWrapperPrefix {
                 Loc::EMPTY,
             );
         }
-        Ok(())
     }
 }
 

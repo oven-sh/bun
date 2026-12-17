@@ -46,7 +46,7 @@ impl NoRequireImports {
             && let Some(reference) = import.require_span()
         {
             // oxlint points at the declaration.
-            let report_span = if cx.language().is_oxlint { statement.span_without_export() } else { reference };
+            let report_span = if cx.language().is_oxlint() { statement.span_without_export() } else { reference };
             cx.report(report_span, NO_REQUIRE_IMPORTS).hint("Use import.");
         }
     }

@@ -14,7 +14,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use self::config::{JsxRuntime, JsxSettings, TranspileSettings};
+pub use self::config::{JsxRuntime, JsxSettings, JsxStated, TranspileSettings};
 pub use self::options::{AOT_CONDITION, CodeOptions, ExtensionOrders};
 pub use self::search::{find_file_plainly, join_unrooted};
 
@@ -74,6 +74,8 @@ pub struct CodeRequest<'a> {
     pub directory: &'a [u8],
     pub kind: CodeImportKind,
     pub form: CodeImportForm,
+    /// The keys and values of `with { ... }`.
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -137,6 +139,7 @@ pub enum ExternalKind {
 pub struct CodeFile<'h> {
     pub path: &'h [u8],
     pub host_module: Option<HostModuleId>,
+    pub required: Option<&'h [u8]>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -201,7 +204,7 @@ pub(super) struct CodeState<'h> {
     aot_package_directories: Memo<&'h [u8], Option<&'h [u8]>>,
     /// `package_module_type` of the files of a directory.
     package_module_types: Memo<&'h [u8], DeclaredModuleType>,
-    required_files: bun_threading::Guarded<FxHashMap<&'h [u8], &'h [u8]>>,
+    required_files: bun_threading::Guarded<FxHashSet<&'h [u8]>>,
     files_found_with_side_effects: bun_threading::Guarded<FxHashSet<&'h [u8]>>,
     configs: ConfigCaches<'h>,
 }
@@ -214,25 +217,25 @@ impl<'h> Resolver<'h> {
         code: &'h CodeOptions,
     ) -> Resolver<'h> {
         let caches = Caches {
-            manifest_texts: Some(Memo::new(false)),
-            ..Caches::new(false)
+            manifest_texts: Some(Memo::new(MemoKind::Sharded)),
+            ..Caches::new(MemoKind::Sharded)
         };
         let state = CodeState {
             host,
             options: code,
-            resolutions: Memo::new(false),
-            manifests: Memo::new(false),
-            named_manifests: Memo::new(false),
-            aot_package_directories: Memo::new(false),
-            package_module_types: Memo::new(false),
+            resolutions: Memo::new(MemoKind::Sharded),
+            manifests: Memo::new(MemoKind::Sharded),
+            named_manifests: Memo::new(MemoKind::Sharded),
+            aot_package_directories: Memo::new(MemoKind::Sharded),
+            package_module_types: Memo::new(MemoKind::Sharded),
             required_files: Default::default(),
             files_found_with_side_effects: Default::default(),
-            configs: ConfigCaches::new(false),
+            configs: ConfigCaches::new(MemoKind::Sharded),
         };
         Resolver {
             caches: std::sync::Arc::new(caches),
             code: Some(Box::new(state)),
-            ..Self::with_tables(session, host, options, false)
+            ..Self::with_tables(session, host, options, MemoKind::Sharded)
         }
     }
 
@@ -242,18 +245,9 @@ impl<'h> Resolver<'h> {
             .expect("the code question needs `Resolver::for_compile`")
     }
 
-    #[cfg(test)]
-    fn file_required_in_place_of(&self, path: &[u8]) -> Option<&'h [u8]> {
+    pub fn files_required_in_place_of_others(&self) -> Vec<&'h [u8]> {
         let required_files = self.code_state().required_files.lock();
-        required_files.get(path).copied()
-    }
-
-    pub fn files_required_in_place_of_others(&self) -> Vec<(&'h [u8], &'h [u8])> {
-        let required_files = self.code_state().required_files.lock();
-        let entries = required_files.iter();
-        entries
-            .map(|(&imported, &required)| (imported, required))
-            .collect()
+        required_files.iter().copied().collect()
     }
 
     pub fn is_found_with_side_effects(&self, path: &[u8]) -> bool {

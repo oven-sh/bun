@@ -117,13 +117,9 @@ impl<'bump> DashedIdentReference<'bump> {
                 }
                 _ => None,
             };
-            let name = dest.css_module.as_ref().unwrap().reference_dashed(
-                bump,
-                self.ident.v,
-                self.from,
-                specifier_path,
-                source_index,
-            );
+            let name = dest.css_module.as_ref().and_then(|module| {
+                module.reference_dashed(bump, self.ident.v, self.from, specifier_path, source_index)
+            });
             if let Some(name) = name {
                 dest.write_str(b"--")?;
                 return dest.serialize_name(name);
@@ -197,10 +193,10 @@ impl<'bump> IdentOrRef<'bump> {
         }
     }
 
-    pub(crate) fn as_original_string(self, symbols: &'bump [bun_ast::Symbol]) -> &'bump [u8] {
+    pub(crate) fn as_original_string(self, symbols: &[bun_ast::Symbol<'bump>]) -> &'bump [u8] {
         match self {
             Self::Ident(ident) => ident.v,
-            Self::Ref(r) => symbols[r.inner_index() as usize].original_name.slice(),
+            Self::Ref(r) => symbols[r.inner_index() as usize].original_name,
         }
     }
 

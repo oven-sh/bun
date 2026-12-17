@@ -81,6 +81,76 @@ function writeSidesOfUnion(order: "union first" | "union last", weight: "Grams" 
   };
 }
 
+function writeRingOfVariances() {
+  const files: Record<string, string> = {
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "preserve", "moduleResolution": "bundler", "noEmit": true, "skipLibCheck": true }, "files": ["entry.ts"] }`,
+    "ring.ts": `export type Peel<X> = X extends Wrap<number> ? { n: number } : { n: string };
+export abstract class Schema<O> { private made: ((x: O) => void) | null = null; readonly out!: O; check(x: O): boolean { return this.made === null; } opt(): Wrap<this["out"]> { return new Wrap<this["out"]>(null); } }
+export class Wrap<T> extends Schema<T | undefined> { private own: T | null = null; readonly kind: Peel<Wrap<string>>; set: ((x: T) => void) | null = null; constructor(k: any) { super(); this.kind = k; } }
+export class Text extends Schema<string> { private n = 1; }
+`,
+    "entry.ts": "",
+  };
+  for (let index = 0; index < 16; index++) {
+    files[`alias${index}.ts`] =
+      `import type { Peel, Wrap } from "./ring";\nexport const alias: { n: string } | undefined = null as unknown as Peel<Wrap<string>>;\nconsole.log("alias${index}");\n`;
+    files[`member${index}.ts`] =
+      `import { Wrap } from "./ring";\nfunction sum${index}(x: Wrap<string>) { const list = []; for (let i = 0; i < 4; i++) list.push({ v: x.kind.n }); let o: any = 0; for (const e of list) o += e.v; return o; }\nconsole.log(sum${index}(new Wrap<string>({ n: 2 })), sum${index}(new Wrap<string>({ n: "z" })));\n`;
+    files[`assigned${index}.ts`] =
+      `import { Text, type Schema } from "./ring";\nexport const wide: Schema<any> = new Text().opt();\nexport const own: Schema<string | undefined> = new Text().opt();\nconsole.log(typeof Text);\n`;
+    files["entry.ts"] += ["alias", "member", "assigned"].map(name => `import "./${name}${index}";\n`).join("");
+  }
+  return files;
+}
+
+// What a function reads off a value tells which record it expects. A function that a comparator calls looks for that record in the files that import its own too, one in a loop does not.
+// A thread once kept one answer for both, the one that it was asked for first.
+function writeComparators() {
+  const library: string[] = [];
+  const makers: string[] = [];
+  const names = ["makers"];
+  const uses: string[] = [];
+  // Long enough that no function with it is inlined.
+  const rest = Array.from({ length: 40 }, (_, i) => `if (sum === ${1000 + i}) sum += ${i} + text.length;`).join(" ");
+  for (let i = 0; i < 24; i++) {
+    const read = `sum += item.first${i} * 3; sum += item.second${i}; ${rest}`;
+    library.push(
+      `function rank${i}(item, text) { let sum = 0; ${read} return sum; }`,
+      `export function sort${i}(list) { return [...list].sort((a, b) => rank${i}(a, "a") - rank${i}(b, "b")); }`,
+    );
+    names.push(`sort${i}`);
+    uses.push(`const list${i} = hide(sort${i}(hide([4, 2, 3].map(n => ({ first${i}: n, second${i}: -n })))));`);
+    for (let k = 0; k < 3; k++) {
+      library.push(
+        `export function add${i}_${k}(list, text) { let sum = ${k}; for (let at = 0; at < list.length; at++) { const item = list[at]; ${read} } return sum; }`,
+      );
+      names.push(`add${i}_${k}`);
+      uses.push(`total += add${i}_${k}(list${i}, "c");`);
+    }
+    // An answer is kept where more than four records hold each name.
+    for (let k = 0; k < 5; k++)
+      makers.push(`n => ({ first${i}: n, a${i}_${k}: n })`, `n => ({ second${i}: n, b${i}_${k}: n })`);
+  }
+  return {
+    "library.js": `${library.join("\n")}\nexport const makers = [${makers.join(", ")}];\n`,
+    "entry.js": `import { ${names.join(", ")} } from "./library.js";
+function hide(value) {
+  const name = "hidden" + process.argv.length;
+  globalThis[name] = [];
+  globalThis[name].push(value);
+  return globalThis[name].pop();
+}
+function run() {
+  let total = 0;
+  for (const make of makers) total += Object.keys(hide(make(1))).length;
+  ${uses.join("\n  ")}
+  return total;
+}
+console.log(run());
+`,
+  };
+}
+
 describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-give-the-same-bytes", () => {
   const folder = String(tempDir("aot-same-bytes-by-threads", sources));
   const folderOfNamedTypes = String(tempDir("aot-same-bytes-by-threads-named-types", sourcesOfNamedTypes));
@@ -93,8 +163,18 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
   const folderOfOwnAlias = String(
     tempDir("aot-same-bytes-by-threads-own-alias", writeSidesOfUnion("union first", "number")),
   );
+  const folderOfVariances = String(tempDir("aot-same-bytes-by-threads-variances", writeRingOfVariances()));
+  const folderOfComparators = String(tempDir("aot-same-bytes-by-threads-comparators", writeComparators()));
   afterAll(() => {
-    for (const each of [folder, folderOfNamedTypes, folderOfUnionFirst, folderOfUnionLast, folderOfOwnAlias])
+    for (const each of [
+      folder,
+      folderOfNamedTypes,
+      folderOfUnionFirst,
+      folderOfUnionLast,
+      folderOfOwnAlias,
+      folderOfVariances,
+      folderOfComparators,
+    ])
       rmSync(each, { recursive: true, force: true });
   });
 
@@ -177,6 +257,20 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
     await slot(async () => {
       const hashes = await hashBuilds(folderOfNamedTypes, "./entry.ts", [1, 4, 16, 32]);
       expect(hashes).toEqual(hashes.map(() => hashes[0]));
+    });
+  }, 600_000);
+
+  test("builds of a type that asks for the variances measured around it are equal on one thread and on many", async () => {
+    await slot(async () => {
+      const hashes = await hashBuilds(folderOfVariances, "./entry.ts", [1, 8, 16, 32]);
+      expect(hashes).toEqual(hashes.map(() => hashes[0]));
+    });
+  }, 600_000);
+
+  test("builds of functions called by comparators are equal on one thread and on eight", async () => {
+    await slot(async () => {
+      const hashes = await hashBuilds(folderOfComparators, "./entry.js", [1, 8]);
+      expect(hashes[1]).toBe(hashes[0]);
     });
   }, 600_000);
 

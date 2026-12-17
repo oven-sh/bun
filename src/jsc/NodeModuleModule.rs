@@ -4,6 +4,7 @@ use crate::{
 };
 use bun_ast::Loader;
 use bun_bundler::options::DEFAULT_LOADERS;
+use bun_collections::MapEntry;
 use bun_core::{String as BunString, strings};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
@@ -37,12 +38,8 @@ impl ApiLoader {
 extern "C" fn NodeModuleModule__findPath(
     global: &JSGlobalObject,
     request_bun_str: &BunString,
-    paths_maybe: *mut JSArray,
+    paths_maybe: Option<&JSArray>,
 ) -> JSValue {
-    // `JSArray` is an `opaque_ffi!` ZST handle; `opaque_ref` is the centralised
-    // non-null-ZST deref proof. Nullable per the C++ caller contract.
-    let paths_maybe: Option<&JSArray> =
-        (!paths_maybe.is_null()).then(|| JSArray::opaque_ref(paths_maybe));
     jsc::host_fn::to_js_host_call(global, || find_path(global, request_bun_str, paths_maybe))
 }
 
@@ -118,58 +115,44 @@ pub enum CustomLoader {
     Custom(Strong),
 }
 
-impl Default for CustomLoader {
-    /// Placeholder for `StringArrayHashMap::get_or_put` — overwritten
-    /// immediately when `!found_existing`.
-    fn default() -> Self {
-        CustomLoader::Loader(Loader::default())
-    }
-}
-
 fn on_require_extension_modify(
     global: &JSGlobalObject,
     str: &[u8],
     loader: ApiLoader,
     value: JSValue,
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
-    vm.commonjs_custom_extensions.with_mut(|extensions| {
-        let gop = extensions.get_or_put(str)?;
-        if !gop.found_existing {
-            // The map boxed the key on insert.
-            if is_built_in {
-                vm.has_mutated_built_in_extensions.update(|n| n + 1);
-            }
+    vm.commonjs_custom_extensions
+        .with_mut(|extensions| match extensions.entry_ref(str) {
+            MapEntry::Vacant(entry) => {
+                if is_built_in {
+                    vm.has_mutated_built_in_extensions.update(|n| n + 1);
+                }
 
-            *gop.value_ptr = if loader != ApiLoader::NONE {
-                CustomLoader::Loader(Loader::from_api(loader.to_schema()))
-            } else {
-                CustomLoader::Custom(Strong::create(value, global))
-            };
-        } else if loader != ApiLoader::NONE {
-            // Replacing with a built-in loader: drop any held Strong via assignment.
-            *gop.value_ptr = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
-        } else {
-            match gop.value_ptr {
+                entry.insert(if loader != ApiLoader::NONE {
+                    CustomLoader::Loader(Loader::from_api(loader.to_schema()))
+                } else {
+                    CustomLoader::Custom(Strong::create(value, global))
+                });
+            }
+            MapEntry::Occupied(mut entry) if loader != ApiLoader::NONE => {
+                // Replacing with a built-in loader: drop any held Strong via assignment.
+                *entry.get_mut() = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
+            }
+            MapEntry::Occupied(mut entry) => match entry.get_mut() {
                 CustomLoader::Loader(_) => {
-                    *gop.value_ptr = CustomLoader::Custom(Strong::create(value, global));
+                    *entry.get_mut() = CustomLoader::Custom(Strong::create(value, global));
                 }
                 CustomLoader::Custom(strong) => strong.set(global, value),
-            }
-        }
-        Ok::<_, bun_alloc::AllocError>(())
-    })?;
+            },
+        });
 
     tell_resolver_the_extensions(vm);
-    Ok(())
 }
 
-fn on_require_extension_modify_non_function(
-    global: &JSGlobalObject,
-    str: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+fn on_require_extension_modify_non_function(global: &JSGlobalObject, str: &[u8]) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
@@ -183,12 +166,17 @@ fn on_require_extension_modify_non_function(
     }
 
     tell_resolver_the_extensions(vm);
-    Ok(())
+}
+
+pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
+    drop(vm.commonjs_custom_extensions.take());
+    vm.has_mutated_built_in_extensions.set(0);
+    tell_resolver_the_extensions(vm);
 }
 
 fn tell_resolver_the_extensions(vm: &VirtualMachine) {
     let extensions = vm.commonjs_custom_extensions.get().keys().into();
-    (vm.transpiler).with_mut(|t| t.resolver.opts.extra_cjs_extensions = extensions);
+    (vm.transpiler).configure(move |t| t.resolver.opts.extra_cjs_extensions = extensions);
 }
 
 pub fn find_longest_registered_extension<'a>(
@@ -218,9 +206,7 @@ extern "C" fn NodeModuleModule__onRequireExtensionModify(
     value: JSValue,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify(global, str_slice.slice(), loader, value).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify(global, str_slice.slice(), loader, value);
 }
 
 #[unsafe(no_mangle)]
@@ -229,7 +215,5 @@ extern "C" fn NodeModuleModule__onRequireExtensionModifyNonFunction(
     str: &BunString,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify_non_function(global, str_slice.slice()).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify_non_function(global, str_slice.slice());
 }

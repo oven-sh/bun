@@ -20,7 +20,8 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
-import { join, sep } from "path";
+import { basename, dirname, join, sep } from "path";
+import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -548,6 +549,202 @@ describe("bunshell", () => {
     }
     const stream = new Response("hello from a stream\n").body!;
     expect(await $`cat < ${await new Response(stream).blob()}`.text()).toBe("hello from a stream\n");
+  });
+
+  describe.each([
+    ["cat", "cat"],
+    ["an external command", `${BUN} -e "process.stdin.pipe(process.stdout)"`],
+  ])("redirect stdin of %s from a Response", (_, command) => {
+    const cat = { raw: command };
+    const thrown = (promise: Promise<unknown>) =>
+      promise.then(
+        () => undefined,
+        e => e,
+      );
+
+    test("whose body has not arrived", async () => {
+      const gate = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch: () =>
+          new Response(async function* () {
+            yield "first ";
+            await gate.promise;
+            yield "second";
+          }),
+      });
+      const response = await fetch(server.url);
+      const output = $`${cat} < ${response} | cat`.env(bunEnv).text();
+      gate.resolve();
+      expect(await output).toBe("first second");
+      expect(response.bodyUsed).toBe(true);
+    });
+
+    test("larger than a pipe's buffer", async () => {
+      const body = Buffer.alloc(3 * 1024 * 1024, "0123456789abcdef");
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(body) });
+      const { stdout } = await $`${cat} < ${await fetch(server.url)}`.env(bunEnv).quiet();
+      expect(stdout.equals(body)).toBe(true);
+    });
+
+    test("over a stream, only if the command runs", async () => {
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("from a ");
+            await Bun.sleep(1);
+            controller.enqueue("stream\n");
+            controller.close();
+          },
+        }),
+      );
+      expect(await $`echo start; false && ${cat} < ${response}; echo end`.env(bunEnv).nothrow().text()).toBe(
+        "start\nend\n",
+      );
+      expect(response.bodyUsed).toBe(false);
+      expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("from a stream\n");
+    });
+
+    test("over a file", async () => {
+      using dir = tempDir("shell-response-file", { "body.txt": "from a file\n" });
+      const path = join(String(dir), "body.txt");
+      expect(await $`${cat} < ${new Response(Bun.file(path))}`.env(bunEnv).text()).toBe("from a file\n");
+    });
+
+    test("whose body failed before", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ pull: () => new Promise(() => {}) })),
+      });
+      const controller = new AbortController();
+      const response = await fetch(server.url, { signal: controller.signal });
+      controller.abort(new RangeError("the body failed"));
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(controller.signal.reason);
+    });
+
+    test("whose body fails halfway", async () => {
+      const reason = new RangeError("the body failed");
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("partial");
+            await Bun.sleep(1);
+            controller.error(reason);
+          },
+        }),
+      );
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(reason);
+    });
+
+    test("whose body was used", async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue("once");
+          controller.close();
+        },
+      });
+      for (const response of [new Response("once"), new Response(stream)]) {
+        expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("once");
+        const error = await thrown($`${cat} < ${response}`.env(bunEnv).quiet());
+        expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      }
+    });
+
+    test("that another command of the pipeline fails without", async () => {
+      const cancelled = Promise.withResolvers<void>();
+      const endless = new Response(
+        new ReadableStream({ pull: () => new Promise(() => {}), cancel: () => cancelled.resolve() }),
+      );
+      const used = new Response("used");
+      await used.text();
+      const error = await thrown($`${cat} < ${endless} | ${cat} < ${used}`.env(bunEnv).quiet());
+      expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      await cancelled.promise;
+    });
+  });
+
+  // Elsewhere the rows above run the system's `cat`.
+  test("redirect stdin of the builtin cat from a Response", async () => {
+    using dir = tempDir("shell-builtin-cat-response", { "body.txt": "from a file\n" });
+    const script = /* js */ `
+      import { $ } from "bun";
+      const stream = fail =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue("from a ");
+              await Bun.sleep(1);
+              if (fail) return controller.error(new RangeError("the body failed"));
+              controller.enqueue("stream");
+              controller.close();
+            },
+          }),
+        );
+      const large = new Response(async function* () {
+        for (let i = 0; i < 32; i++) yield Buffer.alloc(64 * 1024, "x");
+      });
+      const { promise: cancelled, resolve: cancel } = Promise.withResolvers();
+      const endless = new Response(new ReadableStream({ pull: () => new Promise(() => {}), cancel }));
+      const used = new Response("used");
+      await used.text();
+      const error = promise => promise.then(() => "no error", e => e.message);
+      const results = [
+        await $\`cat < \${stream(false)}\`.text(),
+        await $\`cat < \${new Response(Bun.file("body.txt"))}\`.text(),
+        (await $\`cat < \${large}\`.quiet()).stdout.length,
+        await error($\`cat < \${stream(true)}\`.quiet()),
+        await error($\`cat < \${endless} | cat < \${used}\`.quiet()),
+      ];
+      const missing = Bun.file("missing.txt");
+      for (const body of [() => missing, () => missing.slice(1, 3), () => missing.stream()]) {
+        const { stdout, stderr, exitCode } = await $\`cat < \${new Response(body())}; echo next\`.nothrow().quiet();
+        results.push([stdout.toString(), stderr.toString(), exitCode]);
+        results.push((await $\`cat < \${new Response(body())}\`.nothrow().quiet()).exitCode);
+      }
+      await cancelled;
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "from a stream",
+      "from a file\n",
+      32 * 64 * 1024,
+      "the body failed",
+      "Body already used",
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["does not read stdin", "echo true"],
+    ["stops reading early", `${BUN} -e "process.stdin.once('data', d => (console.log(d.length > 0), process.exit()))"`],
+  ])("a Response redirected to a command that %s is cancelled", async (_, command) => {
+    const cancelled = Promise.withResolvers<void>();
+    const response = new Response(
+      new ReadableStream({
+        async pull(controller) {
+          await Bun.sleep(1);
+          controller.enqueue(Buffer.alloc(64 * 1024, "x"));
+        },
+        cancel: () => cancelled.resolve(),
+      }),
+    );
+    expect(await $`${{ raw: command }} < ${response}`.env(bunEnv).text()).toBe("true\n");
+    await cancelled.promise;
   });
 
   // TODO This sometimes fails
@@ -1304,9 +1501,51 @@ booga"
       procEnv = JSON.parse(str2);
       expect(procEnv).toEqual({
         ...bunEnv,
-        BAZ: "1",
         FOO: "bar",
         BUN_TEST_VAR: "1",
+      });
+    });
+
+    test("a variable of one command takes the place of the exported one, for that command alone", async () => {
+      // Every entry that the child got, also the second for one name.
+      const entries = `${BUN} -e ${$.escape(`
+        const { readFileSync } = require("fs");
+        const entries = process.platform === "linux"
+          ? readFileSync("/proc/self/environ", "utf8").split("\\0")
+          : Object.entries(process.env).map(entry => entry.join("="));
+        console.log(JSON.stringify(entries.filter(entry => /^(SET|UNSET)=/.test(entry)).sort()));
+      `)}`;
+      const cmd = { raw: entries };
+      const { stdout, stderr, exitCode } =
+        await $`SET=new UNSET=new ${cmd}; ${cmd}; SET=newer ${cmd}; (UNSET=new ${cmd}; ${cmd}); UNSET=$(UNSET=inner ${cmd}) true; ${cmd}`
+          .env({ ...bunEnv, SET: "old" })
+          .quiet()
+          .nothrow();
+      expect({ stdout: stdout.toString().trim().split("\n"), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: [
+          `["SET=new","UNSET=new"]`,
+          `["SET=old"]`,
+          `["SET=newer"]`,
+          `["SET=old","UNSET=new"]`,
+          `["SET=old"]`,
+          `["SET=old"]`,
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("export NAME takes the value that its own command gives to NAME", async () => {
+      const print = { raw: `${$.escape(BUN)} -p 'process.env.VAR'` };
+      const { stdout, stderr, exitCode } =
+        await $`VAR=1 export VAR; ${print}; echo $VAR; VAR=2 export VAR; ${print}; VAR=3 export VAR=4; ${print}`
+          .env(bunEnv)
+          .quiet()
+          .nothrow();
+      expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: "1\n1\n2\n4\n",
+        stderr: "",
+        exitCode: 0,
       });
     });
 
@@ -1656,6 +1895,53 @@ describe("deno_task", () => {
     TestBuilder.command`export VAR=1 VAR2=testing VAR3="test this out" && echo $VAR $VAR2 $VAR3`
       .stdout("1 testing test this out\n")
       .runAsTest("exported vars 2");
+
+    const print = { raw: `${$.escape(BUN)} -p '[process.env.VAR, process.env.OTHER].join()'` };
+
+    TestBuilder.command`VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of a variable that has a value");
+
+    TestBuilder.command`export VAR=1 && export VAR && ${print} && echo $VAR`
+      .env(bunEnv)
+      .stdout("1,\n1\n")
+      .runAsTest("export of an exported variable keeps its value");
+
+    TestBuilder.command`export VAR=1; VAR=2; ${print}; echo $VAR; OTHER=3; ${print}`
+      .env({ ...bunEnv, OTHER: "0" })
+      .stdout("2,0\n2\n2,3\n")
+      .runAsTest("an assignment to an exported variable is exported");
+
+    TestBuilder.command`VAR=1; export VAR=2; echo $VAR; ${print}; VAR=3; echo $VAR; ${print}`
+      .env(bunEnv)
+      .stdout("2\n2,\n3\n3,\n")
+      .runAsTest("export with a value replaces the variable's value");
+
+    TestBuilder.command`export VAR; VAR=1; ${print}; (VAR=2; ${print}); ${print}`
+      .env(bunEnv)
+      .stdout("1,\n2,\n1,\n")
+      .runAsTest("a variable that is exported before it has a value");
+
+    test("cd sets PWD and OLDPWD after an assignment to them", async () => {
+      using dir = tempDir("shell-cd-assigned", { "sub/.keep": "" });
+      const { PWD, OLDPWD, ...env } = bunEnv as Record<string, string>;
+      const { stdout, stderr, exitCode } =
+        await $`PWD=x; OLDPWD=y; echo $PWD $OLDPWD; pwd; cd sub; pwd; echo $OLDPWD; echo $PWD`
+          .cwd(String(dir))
+          .env(env)
+          .quiet()
+          .nothrow();
+      const [assigned, before, after, oldpwd, pwd] = stdout.toString().split(/\r?\n/);
+      expect({ assigned, oldpwd, pwd, stderr: stderr.toString(), exitCode }).toEqual({
+        assigned: "x y",
+        oldpwd: before,
+        pwd: after,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(after).not.toBe(before);
+    });
 
     // `export` is a declaration utility: a `NAME=value` operand expands like
     // an assignment, with no field splitting of the substitution output.
@@ -3000,27 +3286,30 @@ if [[ "123abc" == *?(a)bc ]]; then echo ok 43; else echo bad 43; fi
 });
 
 describe("subshell", () => {
-  const sharppkgjson = /* json */ `{
-    "name": "sharp-test",
+  const registry = new TestRegistry().start();
+  afterAll(() => registry.stop());
+
+  const pkgjson = /* json */ `{
+    "name": "install-test",
     "module": "index.ts",
     "type": "module",
     "dependencies": {
-      "sharp": "0.33.3"
+      "no-deps": "1.0.0"
     }
   }`;
 
   TestBuilder.command /* sh */ `
-  mkdir sharp-test
-  cd sharp-test
-  echo ${sharppkgjson} > package.json
+  mkdir install-test
+  cd install-test
+  echo ${pkgjson} > package.json
   ${BUN} i
   `
     .ensureTempDir()
-    .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
+    .stdout(out => expect(out).toInclude("+ no-deps@1.0.0"))
     .stderr(() => {})
     .exitCode(0)
-    .env(bunEnv)
-    .runAsTest("sharp");
+    .env({ ...bunEnv, BUN_CONFIG_REGISTRY: registry.url })
+    .runAsTest("install");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");
   TestBuilder.command /* sh */ `(
@@ -3636,8 +3925,12 @@ test("output redirect buffer for an external command stays attached until the co
   // owns. (The builtin equivalent of this test is directly above; this one
   // spawns a real subprocess so it goes through the subprocess output path.)
   const buffer = new Uint8Array(new ArrayBuffer(1 << 16));
-  const childCode = "console.log('external-redirect-output')";
-  const promise = $`${BUN} -e ${childCode} > ${buffer}`.env(bunEnv).nothrow();
+  using dir = tempDir("redirect-buffer-external", {});
+  const childCode = `
+    while (!require("fs").existsSync("go")) Bun.sleepSync(1);
+    console.log("external-redirect-output");
+  `;
+  const promise = $`${BUN} -e ${childCode} > ${buffer}`.cwd(String(dir)).env(bunEnv).nothrow();
   // Calling .then() starts the interpreter synchronously, so the redirect
   // slot already holds the buffer while the child process is still running.
   const running = promise.then(o => o);
@@ -3648,6 +3941,7 @@ test("output redirect buffer for an external command stays attached until the co
   try {
     buffer.buffer.transfer();
   } catch {}
+  await Bun.write(join(String(dir), "go"), "");
   expect(buffer.buffer.detached).toBe(false);
 
   const result = await running;
@@ -3765,6 +4059,56 @@ test.skipIf(isWindows)("external command resolution uses the PATH from the shell
     expect(stdout.toString()).toBe("from-onlyintool\n");
     expect(exitCode).toBe(0);
   }
+});
+
+// On Windows the variable is usually spelled `Path`.
+describe.each(isWindows ? ["PATH", "Path"] : ["PATH"])("with an inherited %s", inherited => {
+  const { PATH, Path, ...rest } = bunEnv as Record<string, string>;
+  const env = { ...rest, [inherited]: process.env.PATH! };
+  const scripts = [
+    "PATH=$VALUE; onlyintool",
+    "PATH=$VALUE onlyintool",
+    "export PATH=$VALUE; onlyintool",
+    ...(isWindows ? ["path=$VALUE onlyintool"] : []),
+  ];
+  test.concurrent.each(scripts.flatMap(script => [["$", script] as const, ["bun exec", script] as const]))(
+    "commands are looked up where PATH says: %s %s",
+    async (api, script) => {
+      using dir = tempDir(
+        "shell-assigned-path",
+        isWindows
+          ? { "onlyintool.cmd": "@echo from-onlyintool\r\n" }
+          : { "onlyintool": "#!/bin/sh\necho from-onlyintool\n" },
+      );
+      if (!isWindows) chmodSync(join(String(dir), "onlyintool"), 0o755);
+      // A .cmd file is run by cmd.exe, which the rest of PATH has.
+      const VALUE = isWindows ? `${dir};${process.env.PATH}` : String(dir);
+      const command = api === "$" ? { raw: script } : { raw: `${$.escape(BUN)} exec ${$.escape(script)}` };
+      const { stdout, stderr, exitCode } = await $`${command}`
+        .env({ ...env, VALUE })
+        .quiet()
+        .nothrow();
+      expect({ stdout: stdout.toString().trim(), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: "from-onlyintool",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.each(["", "export PATH;", "export PATH=$VALUE;"])("a variable named path is not PATH: %s", async raw => {
+    const print = { raw: `${$.escape(basename(BUN))} -p 'process.env.PATH.includes("not-a-folder")'` };
+    const VALUE = dirname(BUN);
+    const { stdout, stderr, exitCode } = await $`path=not-a-folder; ${{ raw }} echo $path; ${print}`
+      .env({ ...env, [inherited]: VALUE, VALUE })
+      .quiet()
+      .nothrow();
+    expect({ stdout: stdout.toString().split(/\r?\n/), stderr: stderr.toString(), exitCode }).toEqual({
+      stdout: ["not-a-folder", "false", ""],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 test.if(isWindows)("an operand that starts with // is on the drive of the shell's cwd", async () => {

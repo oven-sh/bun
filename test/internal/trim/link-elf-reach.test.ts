@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { isMusl, tempDir } from "harness";
+import { isCI, isMusl, tempDir } from "harness";
 import {
   canLink,
   compileFeatureCodeOnce,
@@ -17,7 +17,8 @@ import {
 } from "./link-elf-support.ts";
 import { entryCalling, equalFunction, expectCleanRuns, Extra, skipNotice, start } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-elf-reach.test.ts";
 if (!canLink) skipNotice(testFile, linkSkipReason);

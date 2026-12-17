@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 
@@ -9,6 +10,7 @@ use bun_ast::{Loc, Log, Range, Source};
 use bun_core::strings;
 use bun_paths::Path;
 use bun_paths::fs::Path as FsPath;
+use bun_ptr::CellExt as _;
 use bun_sys as sys;
 
 /// The single `lol_html::OutputSink` type every Bun `HtmlRewriter` is built
@@ -19,21 +21,44 @@ pub enum OutputSink<'a> {
     /// buffer (statically dispatched — this is the throughput-sensitive user).
     /// The pipe owns the rewriter that owns this sink, so the back-reference
     /// invariant holds structurally.
-    Buffer(bun_ptr::BackRef<bun_ptr::JsCell<Vec<u8>>>),
+    Buffer(bun_ptr::BackRef<OutputBuffer>),
     /// The bundler's HTML scanner.
     Callback(Box<dyn FnMut(&[u8]) + 'a>),
+}
+
+#[derive(Default)]
+pub struct OutputBuffer {
+    pub bytes: bun_ptr::JsCell<Vec<u8>>,
+    /// There was no memory for a chunk. What was held and what follows is dropped.
+    pub is_incomplete: core::cell::Cell<bool>,
+}
+
+impl OutputBuffer {
+    #[inline]
+    fn append(&self, chunk: &[u8]) {
+        self.bytes.with_mut(|bytes| {
+            if chunk.len() <= bytes.capacity() - bytes.len() || self.grow(bytes, chunk.len()) {
+                bytes.extend_from_slice(chunk);
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&self, bytes: &mut Vec<u8>, additional: usize) -> bool {
+        if self.is_incomplete.get() || bytes.try_reserve(additional).is_err() {
+            *bytes = Vec::new();
+            self.is_incomplete.set(true);
+        }
+        !self.is_incomplete.get()
+    }
 }
 
 impl lol_html::OutputSink for OutputSink<'_> {
     #[inline]
     fn handle_chunk(&mut self, chunk: &[u8]) {
         match self {
-            // lol-html signals end-of-document with one zero-length chunk.
-            OutputSink::Buffer(buffer) => {
-                if !chunk.is_empty() {
-                    buffer.with_mut(|buffer| buffer.extend_from_slice(chunk));
-                }
-            }
+            OutputSink::Buffer(buffer) => buffer.append(chunk),
             OutputSink::Callback(callback) => Self::call(callback, chunk),
         }
     }
@@ -53,15 +78,15 @@ bun_core::declare_scope!(HTMLScanner, hidden);
 
 pub(crate) struct HTMLScanner<'a> {
     // arena field dropped — global mimalloc (see PORTING.md §Allocators).
-    pub import_records: Vec<ImportRecord<'static>>,
-    pub log: &'a mut Log,
+    pub import_records: Cell<Vec<ImportRecord<'static>>>,
+    pub log: &'a Log,
     pub source: &'a Source<'a>,
 }
 
 impl<'a> HTMLScanner<'a> {
-    pub(crate) fn init(log: &'a mut Log, source: &'a Source<'a>) -> HTMLScanner<'a> {
+    pub(crate) fn init(log: &'a Log, source: &'a Source<'a>) -> HTMLScanner<'a> {
         HTMLScanner {
-            import_records: Vec::new(),
+            import_records: Cell::default(),
             log,
             source,
         }
@@ -69,14 +94,16 @@ impl<'a> HTMLScanner<'a> {
 }
 
 impl<'a> HTMLScanner<'a> {
-    fn create_import_record(&mut self, written: &[u8], kind: ImportKind) -> Result<(), Error> {
+    fn create_import_record(&self, written: &[u8], kind: ImportKind, flags: ImportRecordFlags) {
         // In the path of a URL `\` is a separator.
         let end = strings::index_of_any(written, b"?#").unwrap_or(written.len());
         let (url_path, rest) = written.split_at(end);
         let has_scheme =
             strings::index_of_any(url_path, b":/\\").is_some_and(|at| url_path[at] == b':');
         let with_slashes = match strings::replace_char(url_path, b'\\', b'/') {
-            Cow::Owned(converted) if !has_scheme => Cow::Owned([&converted, rest].concat()),
+            Cow::Owned(converted) if !has_scheme && bun_paths::volume(written).is_empty() => {
+                Cow::Owned([&converted, rest].concat())
+            }
             _ => Cow::Borrowed(written),
         };
         let input_path: &[u8] = &with_slashes;
@@ -123,21 +150,23 @@ impl<'a> HTMLScanner<'a> {
             kind,
             range: Range::NONE,
             tag: ImportRecordTag::default(),
+            phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: AstIndex::default(),
             original_path: b"",
-            flags: ImportRecordFlags::default(),
+            flags,
         };
 
-        self.import_records.push(record);
-        Ok(())
+        self.import_records
+            .with_taken(|records| records.push(record));
     }
 
-    fn on_write_html(&mut self, bytes: &[u8]) {
+    fn on_write_html(&self, bytes: &[u8]) {
         let _ = bytes; // bytes are not written in scan phase
     }
 
-    fn on_html_parse_error(&mut self, message: &[u8]) {
+    fn on_html_parse_error(&self, message: &[u8]) {
         // Vec/Box allocations abort on OOM; just call. `IntoText for
         // Vec<u8>` → `Cow::Owned`, so the Log owns and drops the copy.
         let _ = self
@@ -146,29 +175,33 @@ impl<'a> HTMLScanner<'a> {
     }
 
     fn on_tag(
-        &mut self,
+        &self,
         _element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     ) {
-        let _ = url_attribute;
-        let _ = self.create_import_record(path, kind);
+        // `<script>` has `src`.
+        let flags = match kind == ImportKind::Stmt && url_attribute == UrlAttribute::Href {
+            true => ImportRecordFlags::IS_PRELOADED_WORKER,
+            false => ImportRecordFlags::default(),
+        };
+        self.create_import_record(path, kind, flags);
     }
 
-    pub(crate) fn scan(&mut self, input: &[u8]) -> Result<(), Error> {
+    pub(crate) fn scan(&self, input: &[u8]) -> Result<(), Error> {
         Processor::run(self, input)
     }
 }
 
 /// The import records of the HTML file `source`: one per `<script src>`, `<link href>` and other tag the bundler follows.
 pub fn scan_import_records(
-    log: &mut Log,
+    log: &Log,
     source: &Source,
 ) -> Result<Vec<ImportRecord<'static>>, Error> {
-    let mut scanner = HTMLScanner::init(log, source);
+    let scanner = HTMLScanner::init(log, source);
     scanner.scan(&source.contents)?;
-    Ok(scanner.import_records)
+    Ok(scanner.import_records.into_inner())
 }
 
 type Processor<'a> = HTMLProcessor<HTMLScanner<'a>, false>;
@@ -180,61 +213,70 @@ type Processor<'a> = HTMLProcessor<HTMLScanner<'a>, false>;
 /// Trait capturing the methods `HTMLProcessor` calls on `T`.
 pub(crate) trait HTMLProcessorHandler {
     fn on_tag(
-        &mut self,
+        &self,
         element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     );
-    fn on_write_html(&mut self, bytes: &[u8]);
-    fn on_html_parse_error(&mut self, message: &[u8]);
+    fn on_write_html(&self, bytes: &[u8]);
+    fn on_html_parse_error(&self, message: &[u8]);
 
     // Only required when VISIT_DOCUMENT_TAGS == true; `run` only calls
     // these when visiting document tags, so the defaults are never
     // reached for handlers that don't visit document tags.
-    fn on_body_tag(&mut self, _element: &mut Element<'_, '_>) -> bool {
+    fn on_body_tag(&self, _element: &mut Element<'_, '_>) -> bool {
         unreachable!()
     }
-    fn on_head_tag(&mut self, _element: &mut Element<'_, '_>) -> bool {
+    fn on_head_tag(&self, _element: &mut Element<'_, '_>) -> bool {
         unreachable!()
     }
-    fn on_html_tag(&mut self, _element: &mut Element<'_, '_>) -> bool {
+    fn on_html_tag(&self, _element: &mut Element<'_, '_>) -> bool {
         unreachable!()
     }
 }
 
 impl<'a> HTMLProcessorHandler for HTMLScanner<'a> {
     fn on_tag(
-        &mut self,
+        &self,
         element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     ) {
         HTMLScanner::on_tag(self, element, path, url_attribute, kind)
     }
-    fn on_write_html(&mut self, bytes: &[u8]) {
+    fn on_write_html(&self, bytes: &[u8]) {
         HTMLScanner::on_write_html(self, bytes)
     }
-    fn on_html_parse_error(&mut self, message: &[u8]) {
+    fn on_html_parse_error(&self, message: &[u8]) {
         HTMLScanner::on_html_parse_error(self, message)
     }
 }
 
 pub(crate) struct HTMLProcessor<T, const VISIT_DOCUMENT_TAGS: bool>(PhantomData<T>);
 
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum UrlAttribute {
+    Href,
+    Poster,
+    Src,
+    Srcset,
+}
+
 #[derive(Clone, Copy)]
 struct TagHandler {
     /// CSS selector to match elements
     pub(crate) selector: &'static str,
     /// The attribute to extract the URL from
-    pub(crate) url_attribute: &'static str,
+    pub(crate) url_attribute: UrlAttribute,
     /// The kind of import to create
     pub(crate) kind: ImportKind,
 }
 
 impl TagHandler {
-    const fn new(selector: &'static str, url_attribute: &'static str, kind: ImportKind) -> Self {
+    const fn new(selector: &'static str, url_attribute: UrlAttribute, kind: ImportKind) -> Self {
         Self {
             selector,
             url_attribute,
@@ -243,53 +285,54 @@ impl TagHandler {
     }
 }
 
+use UrlAttribute::{Href, Poster, Src, Srcset};
 const TAG_HANDLERS: [TagHandler; 16] = [
     // Module scripts with src
-    TagHandler::new("script[src]", "src", ImportKind::Stmt),
+    TagHandler::new("script[src]", Src, ImportKind::Stmt),
     // CSS Stylesheets
-    TagHandler::new("link[rel='stylesheet'][href]", "href", ImportKind::At),
+    TagHandler::new("link[rel='stylesheet'][href]", Href, ImportKind::At),
     // CSS Assets
-    TagHandler::new("link[as='style'][href]", "href", ImportKind::At),
+    TagHandler::new("link[as='style'][href]", Href, ImportKind::At),
     // Font files
     TagHandler::new(
         "link[as='font'][href], link[type^='font/'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Image assets
-    TagHandler::new("link[as='image'][href]", "href", ImportKind::Url),
+    TagHandler::new("link[as='image'][href]", Href, ImportKind::Url),
     // Audio/Video assets
     TagHandler::new(
         "link[as='video'][href], link[as='audio'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Web Workers
-    TagHandler::new("link[as='worker'][href]", "href", ImportKind::Stmt),
+    TagHandler::new("link[as='worker'][href]", Href, ImportKind::Stmt),
     // Manifest files
-    TagHandler::new("link[rel='manifest'][href]", "href", ImportKind::Url),
+    TagHandler::new("link[rel='manifest'][href]", Href, ImportKind::Url),
     // Icons
     TagHandler::new(
         "link[rel='icon'][href], link[rel='apple-touch-icon'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Images with src
-    TagHandler::new("img[src]", "src", ImportKind::Url),
+    TagHandler::new("img[src]", Src, ImportKind::Url),
     // Images with srcset
-    TagHandler::new("img[srcset]", "srcset", ImportKind::Url),
+    TagHandler::new("img[srcset]", Srcset, ImportKind::Url),
     // Videos with src
-    TagHandler::new("video[src]", "src", ImportKind::Url),
+    TagHandler::new("video[src]", Src, ImportKind::Url),
     // Videos with poster
-    TagHandler::new("video[poster]", "poster", ImportKind::Url),
+    TagHandler::new("video[poster]", Poster, ImportKind::Url),
     // Audio with src
-    TagHandler::new("audio[src]", "src", ImportKind::Url),
+    TagHandler::new("audio[src]", Src, ImportKind::Url),
     // Source elements with src
-    TagHandler::new("source[src]", "src", ImportKind::Url),
+    TagHandler::new("source[src]", Src, ImportKind::Url),
     // Source elements with srcset
-    TagHandler::new("source[srcset]", "srcset", ImportKind::Url),
+    TagHandler::new("source[srcset]", Srcset, ImportKind::Url),
     //     // Iframes
-    //     TagHandler::new("iframe[src]", "src", ImportKind::Url),
+    //     TagHandler::new("iframe[src]", Src, ImportKind::Url),
 ];
 
 const SELECTOR_CAP: usize = TAG_HANDLERS.len() + 3;
@@ -325,36 +368,24 @@ fn element_entry<'h>(
 impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
     HTMLProcessor<T, VISIT_DOCUMENT_TAGS>
 {
-    pub(crate) fn run(this: &mut T, input: &[u8]) -> Result<(), Error> {
-        // Every handler closure and the output sink capture this raw pointer
-        // so one `&mut T` can service them all; `this` is not reborrowed
-        // until the rewriter holding those closures is gone.
-        let this_ptr: *mut T = this;
-
+    pub(crate) fn run(this: &T, input: &[u8]) -> Result<(), Error> {
         let mut element_content_handlers = Vec::with_capacity(SELECTOR_CAP);
 
         for tag_info in TAG_HANDLERS {
             let on_element: lol_html::ElementHandler<'_> = Box::new(
                 move |element: &mut Element<'_, '_>| -> lol_html::HandlerResult {
-                    if !tag_info.url_attribute.is_empty()
-                        && element.has_attribute(tag_info.url_attribute)
-                    {
+                    if element.has_attribute(tag_info.url_attribute.into()) {
                         let value = element
-                            .get_attribute(tag_info.url_attribute)
+                            .get_attribute(tag_info.url_attribute.into())
                             .unwrap_or_default();
                         if !value.is_empty() {
                             bun_core::scoped_log!(HTMLScanner, "{} {}", tag_info.selector, value);
-                            // SAFETY: `this_ptr` was derived from `run`'s `&mut T`,
-                            // which is not reborrowed while the rewriter — the only
-                            // holder of these closures — is alive.
-                            unsafe {
-                                (*this_ptr).on_tag(
-                                    element,
-                                    value.as_bytes(),
-                                    tag_info.url_attribute.as_bytes(),
-                                    tag_info.kind,
-                                );
-                            }
+                            this.on_tag(
+                                element,
+                                value.as_bytes(),
+                                tag_info.url_attribute,
+                                tag_info.kind,
+                            );
                         }
                     }
                     Ok(())
@@ -367,13 +398,10 @@ impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
             for (which, tag) in ["body", "head", "html"].into_iter().enumerate() {
                 let on_element: lol_html::ElementHandler<'_> = Box::new(
                     move |element: &mut Element<'_, '_>| -> lol_html::HandlerResult {
-                        // SAFETY: see `on_tag` above.
-                        let stop = unsafe {
-                            match which {
-                                0 => (*this_ptr).on_body_tag(element),
-                                1 => (*this_ptr).on_head_tag(element),
-                                _ => (*this_ptr).on_html_tag(element),
-                            }
+                        let stop = match which {
+                            0 => this.on_body_tag(element),
+                            1 => this.on_head_tag(element),
+                            _ => this.on_html_tag(element),
                         };
                         if stop {
                             // The exact text lol-html's C API attached to a
@@ -404,14 +432,10 @@ impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
         // C-API sink routed that to a no-op `done()`, never to `on_write_html`.
         let output_sink = OutputSink::Callback(Box::new(move |chunk: &[u8]| {
             if !chunk.is_empty() {
-                // SAFETY: see `on_tag` above.
-                unsafe { (*this_ptr).on_write_html(chunk) }
+                this.on_write_html(chunk)
             }
         }));
 
-        // The rewriter — the sole holder of `this_ptr`-derived aliases — is
-        // consumed (or dropped on a failed `write`) inside this closure, so
-        // reasserting the original `&mut T` borrow afterward is sound.
         let res: Result<(), lol_html::errors::RewritingError> = (|| {
             let mut rewriter = lol_html::HtmlRewriter::new(settings, output_sink);
             rewriter.write(input)?;

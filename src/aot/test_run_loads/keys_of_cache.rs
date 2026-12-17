@@ -300,27 +300,32 @@ fn find_module_stored_under(key: &[u8]) -> Option<RuntimeModule> {
     (looked_under == key).then_some(module)
 }
 
+#[derive(Copy, Clone)]
+pub(super) enum KeysStored<'a> {
+    Any,
+    Listed(&'a [(Atom, Option<Atom>)]),
+}
+
 pub(super) fn find_library_modules_that_entries_may_answer(
     atoms: &Interner<'_>,
-    keys: &[(Atom, Option<Atom>)],
-    is_any_key_stored: bool,
+    keys: KeysStored<'_>,
 ) -> Vec<RuntimeModule> {
-    if keys.is_empty() && !is_any_key_stored {
+    if let KeysStored::Listed([]) = keys {
         return Vec::new();
     }
-    let may_be = |name: &[u8]| {
-        is_any_key_stored
-            || keys.iter().any(|&(start, end)| {
-                let (start, end) = (atoms.bytes(start), end.map(|end| atoms.bytes(end)));
-                match end {
-                    None => name == start,
-                    Some(end) => {
-                        name.len() >= start.len() + end.len()
-                            && name.starts_with(start)
-                            && name.ends_with(end)
-                    }
+    let may_be = |name: &[u8]| match keys {
+        KeysStored::Any => true,
+        KeysStored::Listed(keys) => keys.iter().any(|&(start, end)| {
+            let (start, end) = (atoms.bytes(start), end.map(|end| atoms.bytes(end)));
+            match end {
+                None => name == start,
+                Some(end) => {
+                    name.len() >= start.len() + end.len()
+                        && name.starts_with(start)
+                        && name.ends_with(end)
                 }
-            })
+            }
+        }),
     };
     let names = BUN_ALIASES.iter().copied().flatten().map(|entry| entry.0);
     let mut modules: Vec<RuntimeModule> = names

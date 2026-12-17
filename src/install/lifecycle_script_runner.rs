@@ -7,19 +7,14 @@ use crate::lockfile_real::Scripts as LockfileScripts;
 use crate::lockfile_real::package::scripts::List as ScriptsList;
 use crate::package_manager_real::ProgressStrings;
 use bun_core::{Global, Output};
-#[cfg(unix)]
-use bun_io::PosixFlags;
+use bun_io::ReaderFlags;
 use bun_io::heap as io_heap;
 use bun_io::max_buf::Kind;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
 
 use bun_core::{CStrList, CStrRef, CStringList, ZStr};
-#[cfg(unix)]
 use bun_spawn::SpawnResultExt as _;
-use bun_spawn::{
-    ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, SpawnProcessResult, Status,
-};
-#[cfg(unix)]
+use bun_spawn::{ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, SpawnResult, Status};
 use bun_sys::Fd;
 
 bun_output::declare_scope!(Script, visible);
@@ -135,10 +130,7 @@ pub fn strip_bin_dirs(path: &[u8]) -> Vec<u8> {
 /// fault-around windows the startup/dot benches page in (belt-and-suspenders
 /// alongside `startup.order` regen — survives mangling-hash drift).
 #[cold]
-pub fn replace_package_manager_run(
-    copy_script: &mut Vec<u8>,
-    script: &[u8],
-) -> Result<(), crate::Error> {
+pub fn replace_package_manager_run(copy_script: &mut Vec<u8>, script: &[u8]) {
     use bun_core::strings;
 
     #[inline]
@@ -162,8 +154,7 @@ pub fn replace_package_manager_run(
             b'y' => {
                 if delimiter > 0 {
                     let remainder = &script[start..];
-                    if strings::has_prefix_comptime(remainder, b"yarn ") {
-                        let next = &remainder[b"yarn ".len()..];
+                    if let Some(next) = remainder.strip_prefix(b"yarn ") {
                         // We have yarn
                         // Find the next space
                         if let Some(space) = strings::index_of_char(next, b' ') {
@@ -262,8 +253,6 @@ pub fn replace_package_manager_run(
         copy_script.push(script[entry_i]);
         entry_i += 1;
     }
-
-    Ok(())
 }
 
 /// npm takes `-w` / `--workspaces` anywhere, `bun run` only in front. Returns the `args` consumed.
@@ -313,8 +302,7 @@ fn append_npm_run_in_workspaces(out: &mut Vec<u8>, args: &[u8]) -> usize {
         };
         // It must not be the next flag, or a word with a redirect attached to it.
         let Some(workspace) = workspace.filter(|workspace| {
-            !workspace.is_empty()
-                && workspace[0] != b'-'
+            workspace.first().is_some_and(|&it| it != b'-')
                 && strings::index_of_any(workspace, b"<>").is_none()
         }) else {
             return 0;
@@ -366,7 +354,7 @@ pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) package_name: Box<[u8]>,
 
     pub(crate) scripts: ScriptsList,
-    pub(crate) current_script_index: u8,
+    pub(crate) current_script_index: usize,
 
     pub(crate) remaining_fds: i8,
     /// `None` between scripts (`reset_polls`).
@@ -471,8 +459,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     pub(crate) fn script_name(&self) -> &'static [u8] {
-        debug_assert!((self.current_script_index as usize) < LockfileScripts::NAMES.len());
-        LockfileScripts::NAMES[self.current_script_index as usize].as_bytes()
+        debug_assert!(self.current_script_index < LockfileScripts::NAMES.len());
+        LockfileScripts::NAMES[self.current_script_index].as_bytes()
     }
 
     fn event_loop(&self) -> bun_event_loop::EventLoopHandle {
@@ -486,7 +474,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             ReadResult::Done => {}
             ReadResult::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to read <b>{}<r> script output from \"<b>{}<r>\" due to error <b>{} {}<r>",
+                    "<r><red>error<r>: Failed to read the output of the <b>{}<r> script of \"<b>{}<r>\": <b>{} {}<r>",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err.errno,
@@ -546,19 +534,18 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         this.handle_exit(status);
     }
 
-    /// Posix-only: re-prime a recycled `PosixBufferedReader` for a fresh socket fd.
-    /// Only called from the `#[cfg(unix)]` branch of [`Self::start_readers`]; on Windows
-    /// the `OutputReader` is a `WindowsBufferedReader` (libuv-pipe-backed) and this fn is dead.
-    #[cfg(unix)]
+    /// Re-prime a recycled reader for a fresh socket fd.
     fn reset_output_flags(output: &OutputReader, fd: Fd) {
         output.update_flags(|f| {
-            f.insert(PosixFlags::NONBLOCKING | PosixFlags::SOCKET);
+            f.insert(ReaderFlags::NONBLOCKING | ReaderFlags::SOCKET);
             f.remove(
-                PosixFlags::MEMFD | PosixFlags::RECEIVED_EOF | PosixFlags::CLOSED_WITHOUT_REPORTING,
+                ReaderFlags::MEMFD
+                    | ReaderFlags::RECEIVED_EOF
+                    | ReaderFlags::CLOSED_WITHOUT_REPORTING,
             );
         });
 
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, unix))]
         {
             let flags = bun_sys::get_fcntl_flags(fd).expect("Failed to get fcntl flags");
             debug_assert!(flags & bun_sys::O::NONBLOCK as isize != 0);
@@ -571,7 +558,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
-    fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
+    fn spawn_next_script(mut self: Box<Self>, next_script_index: usize) {
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -585,20 +572,20 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     fn exit_with_error(&self, err: crate::Error) -> ! {
         Output::err_generic(
-            "Failed to run script <b>{}<r> due to error <b>{}<r>",
+            bun_core::pretty_str!(stderr, "Failed to run script <b>{}<r>: <b>{}<r>"),
             (bstr::BStr::new(self.script_name()), err.name()),
         );
         self.discard_packages_with_unfinished_scripts();
         Global::exit(1);
     }
 
-    fn spawn(&mut self) -> Result<SpawnProcessResult, crate::Error> {
-        let original_script = self.scripts.items[self.current_script_index as usize]
+    fn spawn(&mut self) -> Result<SpawnResult, crate::Error> {
+        let original_script = self.scripts.items[self.current_script_index]
             .as_ref()
             .expect("script present");
 
         let mut copy_script: Vec<u8> = Vec::with_capacity(original_script.len() + 1);
-        replace_package_manager_run(&mut copy_script, original_script)?;
+        replace_package_manager_run(&mut copy_script, original_script);
         copy_script.push(0);
 
         let combined_script: &ZStr = ZStr::from_slice_with_nul(&copy_script);
@@ -645,12 +632,6 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             stderr: output(),
             cwd: Box::<[u8]>::from(self.scripts.cwd.as_bytes()),
 
-            #[cfg(windows)]
-            windows: bun_spawn::WindowsOptions {
-                loop_: self.event_loop(),
-                ..Default::default()
-            },
-
             stream: false,
             // The kernel kills the child when bun dies, so no script outlives the install.
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -683,39 +664,31 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         )??)
     }
 
-    fn start_readers(&mut self, spawned: &mut SpawnProcessResult) {
+    fn start_readers(&mut self, spawned: &mut SpawnResult) {
         for (kind, stdio) in [
             (Kind::Stdout, spawned.stdout.take()),
             (Kind::Stderr, spawned.stderr.take()),
         ] {
+            let Some(pipe) = stdio else { continue };
             #[cfg(unix)]
-            if let Some(file) = stdio {
-                if spawned.memfds[kind as usize + 1] {
-                    self.reader(kind).start_memfd(file);
-                    continue;
-                }
-                let _ = bun_sys::set_nonblocking(file.fd());
-                self.remaining_fds += 1;
-
-                Self::reset_output_flags(self.reader(kind), file.fd());
-                let event_loop = self.event_loop().as_event_loop_ctx();
-                match self.reader(kind).start(event_loop, file.into(), true) {
-                    Ok(result) => _ = self.note_read_result(result),
-                    Err(err) => self.exit_with_error(err.into()),
-                }
+            if spawned.memfds[kind as usize + 1] {
+                self.reader(kind).start_memfd(pipe);
+                continue;
             }
-            #[cfg(windows)]
-            if let bun_spawn::SpawnedStdio::Buffer(pipe) = stdio {
-                self.remaining_fds += 1;
-                if let Err(err) = self.reader(kind).start_with_pipe(pipe) {
-                    self.exit_with_error(err.into());
-                }
+            let _ = bun_sys::set_nonblocking(pipe.fd());
+            self.remaining_fds += 1;
+
+            Self::reset_output_flags(self.reader(kind), pipe.fd());
+            let event_loop = self.event_loop().as_event_loop_ctx();
+            match self.reader(kind).start_exclusive_pipe(event_loop, pipe) {
+                Ok(result) => _ = self.note_read_result(result),
+                Err(err) => self.exit_with_error(err.into()),
             }
         }
     }
 
     /// Leaves `self` to the process and the readers until [`Self::maybe_finished`].
-    fn watch(self: Box<Self>, mut spawned: SpawnProcessResult) {
+    fn watch(self: Box<Self>, mut spawned: SpawnResult) {
         debug_assert!(self.process.is_none(), "forgot to call `reset_polls`");
         let this = bun_core::heap::into_raw(self);
         // SAFETY: `this` is live until the process has reported, which only the last statement can
@@ -773,16 +746,16 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             if stdout_len > 0 {
                 let stdout = self.stdout.final_buffer();
                 // Write the raw bytes. Formatting them would replace invalid UTF-8 with U+FFFD.
-                let _ = Output::error_writer().write_all(stdout.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stdout.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stdout.clear();
                 stdout.shrink_to_fit();
             }
 
             if stderr_len > 0 {
                 let stderr = self.stderr.final_buffer();
-                let _ = Output::error_writer().write_all(stderr.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stderr.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stderr.clear();
                 stderr.shrink_to_fit();
             }
@@ -847,8 +820,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 {
                     // preinstall
                     if self.current_script_index == 0 {
-                        let previous_step = installer.store.entries.items_step()
-                            [entry_id.get() as usize]
+                        let previous_step = installer.store.entries.items_step()[entry_id]
                             .swap(Step::Binaries as u32, Ordering::Release);
                         debug_assert!(previous_step == Step::RunPreinstall as u32);
                         installer.start_task(entry_id);
@@ -857,11 +829,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 for new_script_index in
-                    (self.current_script_index as usize + 1)..LockfileScripts::NAMES.len()
+                    (self.current_script_index + 1)..LockfileScripts::NAMES.len()
                 {
                     if self.scripts.items[new_script_index].is_some() {
                         self.reset_polls();
-                        self.spawn_next_script(u8::try_from(new_script_index).expect("int cast"));
+                        self.spawn_next_script(new_script_index);
                         return;
                     }
                 }
@@ -876,8 +848,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 if let Some((entry_id, installer)) =
                     self.ctx.as_ref().and_then(InstallCtx::isolated)
                 {
-                    let previous_step = installer.store.entries.items_step()
-                        [entry_id.get() as usize]
+                    let previous_step = installer.store.entries.items_step()[entry_id]
                         .swap(Step::Done as u32, Ordering::Release);
                     if bun_core::Environment::CI_ASSERT {
                         debug_assert!(self.current_script_index != 0);
@@ -912,7 +883,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to run <b>{}<r> script from \"<b>{}<r>\" due to\n{}",
+                    "<r><red>error<r>: Failed to run the <b>{}<r> script of \"<b>{}<r>\":\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err,
@@ -924,7 +895,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             }
             _ => {
                 Output::panic(format_args!(
-                    "error: Failed to run {} script from \"{}\" due to unexpected status\n{}",
+                    "error: Failed to run the {} script of \"{}\": unexpected status\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     status,

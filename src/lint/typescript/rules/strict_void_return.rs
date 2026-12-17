@@ -1,6 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::types::utils::get_base_types_of_class_member;
-use bun_lint::types::{Signature, Type, TypeFlags, tsutils};
+use bun_lint::types::{Signature, SignatureKind, Type, TypeFlags, tsutils};
 use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use bun_lint::utils::ts_utils::{WrappingFixerParams, get_function_head_loc, get_wrapping_fixer};
 use smallvec::SmallVec;
@@ -115,7 +115,7 @@ fn is_void_returning_function_type(ty: Type) -> bool {
     };
     // tsgolint gets the signatures of each union constituent. An intersection has the signatures of all its
     // constituents.
-    if ty.file().language().is_oxlint {
+    if ty.file().language().is_oxlint() {
         let mut signatures = tsutils::union_constituents(ty)
             .iter()
             .flat_map(|type_part| type_part.get_call_signatures())
@@ -215,9 +215,9 @@ impl StrictVoidReturn {
                 .all(|ty| self.is_allowed_return_type(ty))
         };
         // tsgolint uses the type's own signatures, and a union with `undefined` has none: `a ? () => 1 : undefined`.
-        match apparent_type.file().language().is_oxlint {
-            true => apparent_type.get_call_signatures().iter().any(returns_a_value),
-            false => tsutils::get_call_signatures_of_type(apparent_type).iter().any(|it| returns_a_value(*it)),
+        match apparent_type.file().language().tool() {
+            Tool::Oxlint => apparent_type.get_call_signatures().iter().any(returns_a_value),
+            Tool::Eslint => tsutils::get_call_signatures_of_type(apparent_type).iter().any(|it| returns_a_value(*it)),
         }
     }
 
@@ -234,9 +234,9 @@ impl StrictVoidReturn {
 
     /// `checkFunctionCallNode`
     fn check_function_call_node<'a>(&self, call_node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let (call, is_new) = match call_node.kind() {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
+        let (call, kind) = match call_node.kind() {
+            ExprKind::Call(call) => (call, SignatureKind::Call),
+            ExprKind::New(call) => (call, SignatureKind::Construct),
             _ => return,
         };
         let mut callee: Option<SmallVec<[Signature<'a>; 4]>> = None;
@@ -245,13 +245,9 @@ impl StrictVoidReturn {
                 continue;
             }
             let func_signatures = callee.get_or_insert_with(|| {
-                let signatures_of = |ty: Type<'a>| match is_new {
-                    true => ty.get_construct_signatures(),
-                    false => ty.get_call_signatures(),
-                };
                 tsutils::union_constituents(call.callee().ts_node_with_parentheses().get_type_at_location())
                     .iter()
-                    .flat_map(signatures_of)
+                    .flat_map(|ty| ty.get_signatures(kind))
                     .collect()
             });
 
@@ -321,7 +317,7 @@ impl StrictVoidReturn {
         if member.is_signature() || member.flags().contains(Flags::ABSTRACT) {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let func_node = match member.kind() {
             // An auto-accessor is a `PropertyDeclaration` in tsgolint.
             MemberKind::Property if is_oxlint || !member.flags().contains(Flags::ACCESSOR) => {
@@ -361,7 +357,7 @@ impl StrictVoidReturn {
             FuncNode::Expr(e) => match e.kind() {
                 // In tsgolint a parenthesized function is a `ParenthesizedExpression`, not a function, and it's
                 // reported whole.
-                _ if cx.language().is_oxlint && e.is_parenthesized() => {
+                _ if cx.language().is_oxlint() && e.is_parenthesized() => {
                     cx.report(e.outer_span(), NON_VOID_FUNC);
                     return;
                 }
@@ -374,7 +370,7 @@ impl StrictVoidReturn {
         };
 
         // oxlint reports the whole function.
-        let head = if cx.language().is_oxlint {
+        let head = if cx.language().is_oxlint() {
             func.span()
         } else {
             get_function_head_loc(func)
@@ -399,7 +395,7 @@ impl StrictVoidReturn {
 
         if let FnBody::Expr(body) = func.body() {
             cx.report(
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     body.outer_span()
                 } else {
                     body.span()
@@ -421,17 +417,17 @@ impl StrictVoidReturn {
 
         for statement in func.returns() {
             if let StmtKind::Return(Some(argument)) = statement.kind()
-                && !match cx.language().is_oxlint {
+                && !match cx.language().tool() {
                     // tsgolint checks each constituent of a union.
-                    true => tsutils::union_constituents(argument.ty())
+                    Tool::Oxlint => tsutils::union_constituents(argument.ty())
                         .iter()
                         .all(|ty| self.is_allowed_return_type(ty)),
-                    false => self.is_allowed_return_type(argument.ty()),
+                    Tool::Eslint => self.is_allowed_return_type(argument.ty()),
                 }
             {
                 // oxlint reports the statement.
                 let Span { start, end } = statement.span();
-                let end = if cx.language().is_oxlint {
+                let end = if cx.language().is_oxlint() {
                     end
                 } else {
                     start + "return".len() as u32
@@ -480,7 +476,7 @@ impl Rule for StrictVoidReturn {
             ExprKind::Assign { value, .. } => {
                 // A default value is in an `AssignmentPattern`. In tsgolint every default except a shorthand property's
                 // is a `BinaryExpression`.
-                let is_oxlint = cx.language().is_oxlint;
+                let is_oxlint = cx.language().is_oxlint();
                 let is_assignment_pattern = || {
                     !is_oxlint && node.is_assignment_target()
                         || matches!(node.parent(), Node::Prop(prop) if prop.kind() == PropKind::Shorthand)

@@ -10,8 +10,8 @@ pub(crate) trait MapString {
     /// True if `text`, or a string that contains it, might change.
     fn changes(&self, text: &[u8]) -> bool;
 
-    /// Writes the replacement for `text`. For `is_one_string`, see `TextWidth::multiline_string`.
-    fn write(&mut self, text: &[u8], is_one_string: bool, f: &mut Formatter<'_>);
+    /// Writes the replacement for `text`.
+    fn write(&mut self, text: &[u8], line_breaks: LineBreaks, f: &mut Formatter<'_>);
 }
 
 fn text_of<'t>(element: &'t FormatElement, source: &'t [u8], owned: &'t [u8]) -> Option<&'t [u8]> {
@@ -69,7 +69,7 @@ pub(crate) fn ends_with_line_suffix(content: Interned, f: &Formatter<'_>) -> boo
 
 /// How the line breaks in strings are printed.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum LineBreaks {
+pub(crate) enum LineBreaks {
     /// The strings have none.
     None,
     /// As plain characters. See `TextWidth::multiline_string`.
@@ -111,9 +111,7 @@ impl<M: MapString> Mapper<'_, M> {
             return;
         }
         match self.map.changes(&self.text) {
-            true => self
-                .map
-                .write(&self.text, self.line_breaks == LineBreaks::Characters, f),
+            true => self.map.write(&self.text, self.line_breaks, f),
             false => self
                 .strings
                 .iter()

@@ -7,8 +7,10 @@ use smallvec::SmallVec;
 
 use super::variables::{BodyForm, WRAPPER_PARAMETERS, emit_entry_value};
 use crate::builtins::resolve::reads_what_wrapper_hands_in;
-use crate::ir::generated::{ECMAMode, Function, FunctionFlags, FunctionKind, FunctionSyntax};
-use crate::ir::{DeclaredType, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId};
+use crate::ir::generated::{Function, FunctionFlags, FunctionKind, FunctionSyntax};
+use crate::ir::{
+    DeclaredType, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId, VariableKey,
+};
 use crate::lower::function::{self, EntryArguments};
 use crate::lower::member::PropertyName;
 use crate::lower::scope::{BindingForm, BindingRef, ScopeSlot};
@@ -156,7 +158,7 @@ impl FileLowering<'_, '_, '_, '_> {
             let value = match (is_exports, first_exports) {
                 (true, Some(first_exports)) => first_exports,
                 (true, None) => lowering.builder.boolean(true),
-                (false, _) => lowering.builder.undefined(),
+                (false, _) => lowering.builder.null(),
             };
             entry_values.push((BindingRef::Symbol(symbol), value));
         }
@@ -278,17 +280,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .modules
             .wrapped()
             .module_object(self.file.file);
-        let Some((form, mark)) = form.and_then(|form| Some((form, form.mark?))) else {
+        let Some((mark, mode)) = form.and_then(|form| form.mark) else {
             return;
         };
         let Some(variable) = self.file.ensure_whole_exports_variable(module) else {
             return;
         };
         let object = self.builder.get_module_variable(variable);
-        let mode = match form.is_mark_strict {
-            true => ECMAMode::Strict,
-            false => ECMAMode::Sloppy,
-        };
         let name = PropertyName::Constant(self.file.name_key(mark));
         let value = self.builder.boolean(true);
         self.emit_set_in_mode(object, name, value, mode);
@@ -382,6 +380,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             entry_values.push((binding, value));
         }
         self.allocate_scope(scope, &entry_values);
+        if self.file.keeps_requires_of_runs() {
+            let require = emit_entry_value(self, CommonJsVariable::Require);
+            let kept = VariableKey::RequiresMadeForOwnFile(self.file.file);
+            self.add_to_set_of_requires(kept, require);
+        }
         self.instantiate_functions(scope);
     }
 }
@@ -392,7 +395,7 @@ fn create_wrapped_header(file: &mut FileLowering<'_, '_, '_, '_>) -> Function {
     header.flags |= file.scopes.entry_flags(FunctionKey::ModuleBody(file.file));
     header.flags |= FunctionFlags::HAS_THIS;
     header.syntax |= FunctionSyntax::IS_WRAPPED_MODULE_BODY;
-    if !file.hir.is_strict {
+    if !file.hir.is_strict() {
         header.flags |= FunctionFlags::IS_SLOPPY;
     }
     header.length = WRAPPER_PARAMETERS.len() as u32;

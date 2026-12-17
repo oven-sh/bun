@@ -1,7 +1,7 @@
 //! What a build asks so that an executable finds its entry points by the names of their packages.
 
+use bun_sort::SharedSort;
 use core::ops::DerefMut;
-use core::ptr::NonNull;
 
 use bun_ast::{ImportKind, Log};
 use bun_core::scoped::SetForScope;
@@ -9,8 +9,8 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
-    public_path_from_root,
+    AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
+    compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -38,7 +38,7 @@ pub struct PackageName {
 pub struct RefusedName {
     pub directory: Vec<u8>,
     pub specifier: Vec<u8>,
-    pub is_require: bool,
+    pub load_kind: LoadKind,
 }
 
 /// `compiled_program::CompiledPathAlias`
@@ -47,10 +47,11 @@ pub struct PathAlias {
     pub folder: Vec<u8>,
     pub key: Vec<u8>,
     pub target: Vec<u8>,
-    pub is_base_url: bool,
+    pub kind: AliasKind,
 }
 
-/// A name that code from disk may ask for and that leads to a file of the program, which need not be an entry point: public paths.
+/// A name that leads to a file of the program, which need not be an entry point: public paths. Code from disk may ask for it, or
+/// the program for a folder by a path that it makes as it runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FurtherPackageName {
     pub path: Vec<u8>,
@@ -116,7 +117,7 @@ fn list_places<'a>(folders: &[BuildPaths<'a>]) -> Vec<BuildPaths<'a>> {
         .flat_map(with_folders_above)
         .collect();
     places.retain(|place| last_component(place.source_path) != NODE_MODULES);
-    places.sort_unstable();
+    places.shared_sort();
     places.dedup();
     places
 }
@@ -161,7 +162,7 @@ pub fn add_written_names(
             is_hidden_from_import: false,
         });
     }
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
     names
 }
@@ -189,7 +190,7 @@ fn list_other_names(base: &[u8]) -> Vec<Vec<u8>> {
 /// `names` and `hidden`, each name once.
 pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -> Vec<PackageName> {
     names.extend(hidden);
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| {
         let is_same = later.public_path == earlier.public_path;
         earlier.is_hidden_from_require |= is_same && later.is_hidden_from_require;
@@ -200,11 +201,6 @@ pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -
 }
 
 impl Resolver<'_> {
-    #[must_use]
-    fn logging_to<'r>(&'r mut self, log: &'r mut Log) -> impl DerefMut<Target = Self> {
-        SetForScope::new(self, |this| &mut this.log, NonNull::from(log))
-    }
-
     /// A bundler takes `module` where it can. `bun run`, whose answers these are, takes `main`.
     #[must_use]
     fn preferring_main_field(&mut self) -> impl DerefMut<Target = Self> {
@@ -236,27 +232,26 @@ impl Resolver<'_> {
             .iter()
             .map(|file| (file.source_path, file.public_path))
             .collect();
-        public_paths.sort_unstable_by(|a, b| compare_source_paths(a.0, b.0));
+        public_paths.shared_sort_by(|a, b| compare_source_paths(a.0, b.0));
         let mut packages: Vec<Vec<u8>> = files
             .iter()
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         // The build may spell the root directory with forward slashes, and `parent()` goes by those of the host.
         let folder = bun_paths::to_native(root.source_path);
         let folder = bun_paths::without_trailing_sep(&folder);
         let public_root = bun_paths::without_trailing_sep(root.public_path);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let separator = &[bun_paths::SEP][..];
         let written_subpaths = |resolver: &mut Self, directory: &[u8]| {
             let manifest = resolver
                 .read_dir_info_ignore_error(directory)
-                .and_then(|directory| directory.package_json());
+                .and_then(|directory| directory.package_json);
             let exports = manifest.and_then(|manifest| manifest.exports.as_ref());
             exports.map(|exports| -> Vec<Vec<u8>> {
                 let subpaths = exports.written_subpaths().into_iter();
@@ -269,7 +264,7 @@ impl Resolver<'_> {
                    specifier: &[u8],
                    hides_other_paths: bool| {
             // The resolver keeps what it is asked for.
-            let store = &resolver.fs_ref().dirname_store;
+            let store = &resolver.fs().dirname_store;
             let Ok(specifier) = store.append_parts(&[specifier]) else {
                 return;
             };
@@ -306,7 +301,7 @@ impl Resolver<'_> {
         while let Some(place) = own_folder {
             let manifest = this
                 .read_dir_info_ignore_error(place)
-                .and_then(|directory| directory.package_json());
+                .and_then(|directory| directory.package_json);
             if let Some(manifest) = manifest {
                 let own = manifest.name.to_vec();
                 if !own.is_empty() {
@@ -327,8 +322,58 @@ impl Resolver<'_> {
             }
             own_folder = parent(place);
         }
-        names.sort_by(|a, b| a.path.cmp(&b.path));
+        names.shared_sort_by(|a, b| a.path.cmp(&b.path));
         names.dedup_by(|later, earlier| later.path == earlier.path);
+        names
+    }
+
+    /// The folders of the program whose package.json names their main file.
+    pub fn find_main_files_of_folders(
+        &mut self,
+        files: &[BuildPaths<'_>],
+    ) -> Vec<FurtherPackageName> {
+        let mut folders: Vec<BuildPaths<'_>> = files
+            .iter()
+            .filter_map(|file| {
+                Some(BuildPaths {
+                    source_path: parent(file.source_path)?,
+                    public_path: parent(file.public_path)?,
+                })
+            })
+            .flat_map(with_folders_above)
+            .filter(|folder| !is_inside_node_modules(folder.source_path))
+            .collect();
+        folders.shared_sort();
+        folders.dedup();
+
+        // A name that leads nowhere is no error of the build.
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
+        let this = &mut *this;
+        let mut names = Vec::new();
+        for folder in folders {
+            let names_main_file = this
+                .read_dir_info_ignore_error(folder.source_path)
+                .and_then(|directory| directory.package_json)
+                .is_some_and(|manifest| manifest.main_fields.count() > 0);
+            if !names_main_file {
+                continue;
+            }
+            let mut find = |kind: ImportKind| {
+                let file = this.find_entry_point_named(folder.source_path, b"./", kind, files)?;
+                Some(files[file as usize].public_path.to_vec())
+            };
+            let required = find(ImportKind::Require);
+            let imported = find(ImportKind::Dynamic);
+            if required.is_some() || imported.is_some() {
+                names.push(FurtherPackageName {
+                    path: to_portable(&[folder.public_path, b"/"].concat()).into_owned(),
+                    required,
+                    imported,
+                    hides_other_paths: false,
+                });
+            }
+        }
         names
     }
 
@@ -337,15 +382,12 @@ impl Resolver<'_> {
         let Some(directory) = self.read_dir_info_ignore_error(folder) else {
             return Vec::new();
         };
-        let _lock = crate::fs::FileSystem::instance()
-            .fs
-            .entries_mutex
-            .lock_guard();
-        let entries = directory.get_entries_ref_locked(self.generation);
+        let mut entries_map = self.rfs().entries.lock();
+        let entries = directory.get_entries(&mut entries_map, self.generation);
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()
         });
-        names.sort_unstable();
+        names.shared_sort();
         names
     }
 
@@ -362,7 +404,7 @@ impl Resolver<'_> {
 
     /// What an earlier build left at `path`, where this build writes its executable, is no file of the program: `app` beside `app.ts`. No name finds it.
     pub fn pass_over_outfile(&mut self, path: &[u8]) {
-        self.outfile_of_build = self.fs_ref().dirname_store.append_slice(path).ok();
+        self.outfile_of_build = self.fs().dirname_store.append_slice(path).ok();
     }
 
     pub fn outfile_of_build(&self) -> Option<&'static [u8]> {
@@ -377,11 +419,10 @@ impl Resolver<'_> {
             .filter_map(|it| find_name_of_package(&[it.source_path, separator, b"."].concat()))
             .map(|name| (name.to_ascii_lowercase(), name))
             .collect();
-        compiled.sort_unstable();
+        compiled.shared_sort();
         compiled.dedup();
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut places = list_places(folders);
         places.retain(|place| {
@@ -415,7 +456,7 @@ impl Resolver<'_> {
                     .take_while(|(lower, _)| lower.starts_with(&start_of_names))
                     .map(|(_, written)| &written[..scope.len()])
                     .collect();
-                scopes_as_written.sort_unstable();
+                scopes_as_written.shared_sort();
                 scopes_as_written.dedup();
                 for written in scopes_as_written {
                     let inside = this.list_names_in(&Path::from_parts(&[&node_modules, written]));
@@ -444,7 +485,7 @@ impl Resolver<'_> {
                     continue;
                 }
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package]) else {
                     continue;
                 };
@@ -479,14 +520,14 @@ impl Resolver<'_> {
         entry_points: &[BuildPaths<'_>],
     ) -> Vec<PackageName> {
         let mut compiled: Vec<&[u8]> = files.iter().map(|file| file.source_path).collect();
-        compiled.sort_unstable_by(|a, b| compare_source_paths(a, b));
+        compiled.shared_sort_by(|a, b| compare_source_paths(a, b));
         let without_extension = |path: &'_ [u8]| path.len() - bun_paths::extension(path).len();
         let mut stems_of_entry_points: Vec<&[u8]> = entry_points
             .iter()
             .map(|it| &it.source_path[..without_extension(it.source_path)])
             .collect();
-        stems_of_entry_points.sort_unstable_by(|a, b| compare_source_paths(a, b));
-        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, bool)> = Vec::new();
+        stems_of_entry_points.shared_sort_by(|a, b| compare_source_paths(a, b));
+        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, PathKind)> = Vec::new();
         for file in files {
             let (Some(source_path), Some(public_path)) =
                 (parent(file.source_path), parent(file.public_path))
@@ -505,17 +546,17 @@ impl Resolver<'_> {
                     source_path,
                     public_path,
                 };
-                asked.push((above, last_component(folder.source_path).to_vec(), true));
+                let name = last_component(folder.source_path).to_vec();
+                asked.push((above, name, PathKind::Folder));
             }
-            asked.extend(names.into_iter().map(|name| (folder, name, false)));
+            asked.extend(names.into_iter().map(|name| (folder, name, PathKind::File)));
         }
-        asked.sort_unstable();
+        asked.shared_sort();
         asked.dedup();
         let separator = &[bun_paths::SEP][..];
         let generation = self.generation;
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let is_compiled = |path: &[u8]| {
@@ -524,11 +565,11 @@ impl Resolver<'_> {
                 .is_ok()
         };
         let mut listed: (&[u8], Vec<Vec<u8>>) = (b"", Vec::new());
-        for (folder, name, is_folder) in &asked {
+        for (folder, name, kind) in &asked {
             if listed.0 != folder.source_path {
                 listed = (folder.source_path, this.list_names_in(folder.source_path));
             }
-            let names_main_file = *is_folder
+            let names_main_file = *kind == PathKind::Folder
                 && this
                     .read_dir_info_ignore_error(&Path::from_parts(&[folder.source_path, name]))
                     .is_some_and(|it| it.get_entry(generation, b"package.json").is_some());
@@ -539,7 +580,7 @@ impl Resolver<'_> {
                 .take_while(|entry| entry.starts_with(&lower))
                 .map(|entry| &entry[lower.len()..]);
             let outside = spellings.filter(|spelling| {
-                SPELLINGS[usize::from(*is_folder)..].contains(spelling)
+                SPELLINGS[usize::from(*kind == PathKind::Folder)..].contains(spelling)
                     && !is_compiled(&[folder.source_path, separator, &name[..], spelling].concat())
             });
             let mark = |written: &[&[u8]], for_require: bool, for_import: bool| PackageName {
@@ -556,7 +597,7 @@ impl Resolver<'_> {
                 is_hidden_from_import: for_import,
             };
             // An entry point is embedded under a `.js` name, and the executable finds it under every extension of a source.
-            let is_stem_of_entry_point = !*is_folder
+            let is_stem_of_entry_point = *kind == PathKind::File
                 && stems_of_entry_points
                     .binary_search_by(|stem| {
                         let asked = [folder.source_path, separator, &name[..]].concat();
@@ -572,7 +613,7 @@ impl Resolver<'_> {
             }
             // `./lib.js` is lib.ts where no file is called lib.js, also where a folder is, and so is `./lib.js/`.
             let extension = bun_paths::extension(name);
-            let is_written_for_typescript_file = *is_folder
+            let is_written_for_typescript_file = *kind == PathKind::Folder
                 && rewritten_file_extensions(extension, || false)
                     .iter()
                     .any(|rewritten| {
@@ -590,7 +631,7 @@ impl Resolver<'_> {
             };
             for &(end, written) in forms {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[b"./", &name[..], end]) else {
                     continue;
                 };
@@ -617,7 +658,7 @@ impl Resolver<'_> {
             .iter()
             .filter_map(|&place| {
                 let directory = self.read_dir_info_ignore_error(place.source_path)?;
-                Some((place, self.enclosing_tsconfig_json(&directory)?))
+                Some((place, self.enclosing_tsconfig_json(directory)?))
             })
             .collect();
         let mut aliases: Vec<PathAlias> = Vec::new();
@@ -637,8 +678,8 @@ impl Resolver<'_> {
                 true => &tsconfig.base_url,
                 false => &tsconfig.base_url_for_paths,
             };
-            let mut add = |resolver: &Self, key: &[u8], target: &[u8], is_base_url: bool| {
-                let parts = [resolver.fs_ref().top_level_dir(), base_url, target];
+            let mut add = |resolver: &Self, key: &[u8], target: &[u8], kind: AliasKind| {
+                let parts = [resolver.fs().top_level_dir(), base_url, target];
                 let target = crate::resolve_keeping_sep(&parts);
                 let names_folder = bun_paths::has_trailing_sep(&target);
                 let mut target = to_relative_specifier(place.source_path, &target);
@@ -652,19 +693,19 @@ impl Resolver<'_> {
                     folder: folder.clone(),
                     key: key.to_vec(),
                     target,
-                    is_base_url,
+                    kind,
                 }));
             };
             let paths = tsconfig.paths.keys().iter().zip(tsconfig.paths.values());
             for (key, targets) in paths {
                 for target in targets.iter() {
                     if !self.is_type_only_tsconfig_path(target) {
-                        add(self, key, target, false);
+                        add(self, key, target, AliasKind::Paths);
                     }
                 }
             }
             if tsconfig.has_base_url() {
-                add(self, b"*", b"*", true);
+                add(self, b"*", b"*", AliasKind::BaseUrl);
             }
             // Below a folder with aliases, a tsconfig.json without any hides them.
             let hides_aliases = aliases.len() == count_before
@@ -676,7 +717,7 @@ impl Resolver<'_> {
                     folder,
                     key: Vec::new(),
                     target: Vec::new(),
-                    is_base_url: false,
+                    kind: AliasKind::Paths,
                 });
             }
         }
@@ -693,14 +734,13 @@ impl Resolver<'_> {
         let mut packages: Vec<Vec<u8>> = files
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         let places = list_places(folders);
 
         // A name that leads nowhere is no error of the build.
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         // Only a folder above an entry point can lead to one.
@@ -714,12 +754,12 @@ impl Resolver<'_> {
             })
             .flat_map(with_folders_above)
             .collect();
-        folders_of_entry_points.sort_unstable();
+        folders_of_entry_points.shared_sort();
         folders_of_entry_points.dedup();
         for place in &folders_of_entry_points {
             let names_main_file = this
                 .read_dir_info_ignore_error(place.source_path)
-                .and_then(|directory| directory.package_json())
+                .and_then(|directory| directory.package_json)
                 .is_some_and(|manifest| manifest.main_fields.count() > 0);
             if !names_main_file {
                 continue;
@@ -753,7 +793,7 @@ impl Resolver<'_> {
                 continue;
             };
             let exports = directory
-                .package_json()
+                .package_json
                 .and_then(|manifest| manifest.exports.as_ref());
             let real_directory = match directory.abs_real_path {
                 b"" => directory.abs_path,
@@ -774,12 +814,12 @@ impl Resolver<'_> {
                     subpaths.extend(exports.subpaths_by_pattern(&path));
                     subpaths.push(path);
                 }
-                subpaths.sort_unstable();
+                subpaths.shared_sort();
                 subpaths.dedup();
             }
             for subpath in &subpaths {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package, &subpath[..]]) else {
                     continue;
                 };
@@ -813,7 +853,7 @@ impl Resolver<'_> {
                 }
             }
         }
-        names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+        names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
         names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
         names
     }
@@ -827,8 +867,7 @@ impl Resolver<'_> {
     ) -> Vec<PackageName> {
         let root_directory = bun_paths::to_native(root.source_path);
         let root_directory = bun_paths::without_trailing_sep(&root_directory);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
+        let _unread_log = self.log.set_for_scope(Log::default());
         let mut names = Vec::new();
         for name in refused {
             let Some(package) = Package::parse_name(&name.specifier) else {
@@ -839,7 +878,7 @@ impl Resolver<'_> {
                 .filter(|folder| last_component(folder) != NODE_MODULES)
                 .find(|&folder| {
                     let installed = Path::from_parts(&[folder, NODE_MODULES, package]);
-                    this.read_dir_info_ignore_error(&installed).is_some()
+                    self.read_dir_info_ignore_error(&installed).is_some()
                 });
             let Some(relative) = place.and_then(|it| to_relative_specifier(root_directory, it))
             else {
@@ -854,8 +893,8 @@ impl Resolver<'_> {
                 required: None,
                 imported: None,
                 hides_other_paths: false,
-                is_hidden_from_require: name.is_require,
-                is_hidden_from_import: !name.is_require,
+                is_hidden_from_require: name.load_kind == LoadKind::Require,
+                is_hidden_from_import: name.load_kind == LoadKind::Import,
             });
         }
         names

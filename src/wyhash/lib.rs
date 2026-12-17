@@ -11,6 +11,7 @@
 // Wyhash11 (legacy, 32-byte rounds, 5 primes)
 // ════════════════════════════════════════════════════════════════════════════
 
+#![forbid(unsafe_code)]
 #![feature(hasher_prefixfree_extras)]
 const PRIMES: [u64; 5] = [
     0xa0761d6478bd642f,
@@ -322,7 +323,7 @@ impl Wyhash11 {
         self.state.update(blocks);
 
         self.buf[self.buf_len..self.buf_len + tail.len()].copy_from_slice(tail);
-        self.buf_len += usize::from(u8::try_from(tail.len()).expect("int cast"));
+        self.buf_len += tail.len();
     }
 
     // Force-inline so no out-of-line copy of `WyhashStateless::final_`'s

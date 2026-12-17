@@ -1,11 +1,16 @@
 use super::namespace_members::find_outermost_type_assertion;
 use crate::builtins::{Platforms, ResolvedBuiltins};
+use crate::ir::generated::ECMAMode;
 use crate::ir::{InParallel, for_each_mut};
-use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Quiet, Shape};
+use crate::known_helpers::{
+    AfterThrow, Helper, KnownFunction, KnownHelpers, Quiet, Shape, WrapperArgument, WrapperKind,
+    is_host_call_with_plain_arguments,
+};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, Bound, CodeUnit, Decl, FunctionFlags, Parent, PatParent, SymbolId,
+    Binding, BindingInitializer, Bound, CodeUnit, Decl, FnOwner, FunctionFlags, Parent, PatParent,
+    SymbolId, collect_exports_stored_by_calls,
 };
 use bun_sema::fold::{Constant, Decisions};
 use bun_sema::hir::{
@@ -16,6 +21,7 @@ use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
@@ -57,9 +63,8 @@ pub struct ModuleObject {
     pub literal: ExprId,
     /// The variable in the literal that holds the module's name.
     pub id: SymbolId,
-    /// The name that is set to true behind the body.
-    pub mark: Option<Atom>,
-    pub is_mark_strict: bool,
+    /// The name that is set to true behind the body, and the mode of that store.
+    pub mark: Option<(Atom, ECMAMode)>,
 }
 
 impl InnerModule {
@@ -79,6 +84,7 @@ enum ThisOfBody {
 enum Role {
     Holder,
     ExportsParameter,
+    OtherExports,
     ModuleParameter,
     Require,
     BootstrapState,
@@ -116,6 +122,7 @@ struct ExportStores {
 #[derive(Default)]
 struct FileModules {
     modules: Box<[InnerModule]>,
+    statements: Box<[StmtId]>,
     by_callback: Box<[(FnId, u32)]>,
     calls: Box<[(ExprId, u32)]>,
     requests: Box<[(ExprId, u32)]>,
@@ -135,33 +142,26 @@ pub struct WrappedModules {
 
 struct WrapperShape {
     kind: InnerModuleKind,
-    caches_evaluation_error: bool,
     takes_literal: bool,
+    after_throw: AfterThrow,
+    arguments: [WrapperArgument; 3],
 }
 
 fn classify(shape: Shape) -> Option<WrapperShape> {
-    let (kind, caches_evaluation_error, takes_literal) = match shape {
-        Shape::CommonJsRunsCallbackOnce | Shape::CommonJsRunsCallbackOnceThenDropsIt => {
-            (InnerModuleKind::CommonJs, false, false)
-        }
-        Shape::CommonJsRunsFirstKeyOnce
-        | Shape::CommonJsRunsFirstOwnNameOnce
-        | Shape::CommonJsRunsFirstOwnNameOnceThenDropsIt => {
-            (InnerModuleKind::CommonJs, false, true)
-        }
-        Shape::EsmRunsFunctionOnce => (InnerModuleKind::Esm, false, false),
-        Shape::EsmRunsFunctionOnceRethrows => (InnerModuleKind::Esm, true, false),
-        Shape::EsmRunsFirstKeyOnce | Shape::EsmRunsFirstOwnNameOnce => {
-            (InnerModuleKind::Esm, false, true)
-        }
-        Shape::EsmRunsFirstOwnNameOnceRethrows => (InnerModuleKind::Esm, true, true),
-        Shape::CommonJsRunsFirstOwnNameAgainAfterThrow => return None,
-        _ => return None,
+    let Shape::Wrapper(wrapper) = shape else {
+        return None;
     };
+    if !matches!(wrapper.exports, None | Some(known::exports)) {
+        return None;
+    }
     Some(WrapperShape {
-        kind,
-        caches_evaluation_error,
-        takes_literal,
+        kind: match wrapper.kind {
+            WrapperKind::CommonJs => InnerModuleKind::CommonJs,
+            WrapperKind::Esm => InnerModuleKind::Esm,
+        },
+        takes_literal: wrapper.takes_literal,
+        after_throw: wrapper.after_throw,
+        arguments: wrapper.arguments,
     })
 }
 
@@ -179,6 +179,57 @@ struct Candidate {
     requests: Vec<ExprId>,
     is_refused: bool,
     exposes_module_object: bool,
+    runs_again_after_throw: bool,
+    /// Another parameter for the exports.
+    other_exports: Option<SymbolId>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CallingCode {
+    TopLevel,
+    BodyOf(usize),
+}
+
+impl CallingCode {
+    fn is_among(self, bodies: &[bool]) -> bool {
+        match self {
+            CallingCode::TopLevel => true,
+            CallingCode::BodyOf(body) => bodies[body],
+        }
+    }
+}
+
+struct PlaceOfCall {
+    code: CallingCode,
+    is_in_try: bool,
+    is_in_loop: bool,
+}
+
+/// `holds` takes the calls of a body, its number, and what is still true of the bodies.
+fn drop_unless(
+    calls: &[Vec<Option<PlaceOfCall>>],
+    is_true: &mut [bool],
+    holds: &dyn Fn(&[Option<PlaceOfCall>], usize, &[bool]) -> bool,
+) {
+    let mut called_in: Vec<Vec<usize>> = vec![Vec::new(); calls.len()];
+    for (index, calls) in calls.iter().enumerate() {
+        for call in calls.iter().flatten() {
+            if let CallingCode::BodyOf(body) = call.code {
+                called_in[body].push(index);
+            }
+        }
+    }
+    let mut is_settled = vec![false; calls.len()];
+    let mut pending: Vec<usize> = (0..calls.len()).collect();
+    while let Some(index) = pending.pop() {
+        if is_true[index] && holds(&calls[index], index, is_true) {
+            continue;
+        }
+        is_true[index] = false;
+        if !core::mem::replace(&mut is_settled[index], true) {
+            pending.extend(&called_in[index]);
+        }
+    }
 }
 
 impl Candidate {
@@ -221,7 +272,7 @@ fn find_by_key<K: Ord + Copy, T: Copy>(
     Some(entries[at])
 }
 
-fn parent_of_pattern(bound: &Bound<'_>, mut pattern: PatId) -> Parent {
+pub(crate) fn parent_of_pattern(bound: &Bound<'_>, mut pattern: PatId) -> Parent {
     loop {
         match bound.pat_parent[pattern.idx()] {
             PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => pattern = outer,
@@ -284,6 +335,27 @@ fn find_functions_around(
     }
     debug_assert!(functions.len() <= hir.fns.len());
     Some(functions)
+}
+
+pub(super) fn is_operand_of_typeof(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    expression: ExprId,
+) -> bool {
+    let operand = find_outermost_type_assertion(hir, bound, expression);
+    match bound.parent_of_expr(operand) {
+        Parent::Expr(user) => {
+            user.is_some()
+                && matches!(
+                    hir[user].kind,
+                    ExprKind::Unary {
+                        op: UnOp::Typeof,
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    }
 }
 
 fn find_plain_call_of(hir: &hir::File<'_>, bound: &Bound<'_>, name: ExprId) -> Option<ExprId> {
@@ -376,7 +448,8 @@ impl Finder<'_, '_> {
         {
             return false;
         }
-        if record.kind == FnKind::Arrow && bound.file_uses_arguments() {
+        // In a sloppy file `require` then lives in the arguments object, and a direct eval, which counts as a use, may declare any name. A body reaches neither.
+        if (record.kind == FnKind::Arrow || !hir.is_strict()) && bound.file_uses_arguments() {
             return false;
         }
         match kind {
@@ -426,22 +499,23 @@ impl Finder<'_, '_> {
         }
         let known = self
             .helpers
-            .certain_callee(self.files, self.file, site.callee)?;
+            .known_callee_in_any_file(self.files, self.file, site.callee)?;
         let shape = classify(known.shape)?;
         let callback = self.find_callback(hir.id_at(site.args, 0), shape.takes_literal)?;
         if !self.can_be_body(callback, shape.kind, ThisOfBody::Unknown) {
             return None;
         }
-        let parameter_count = hir[callback].params.len();
-        let (exports_parameter, module_parameter) = match (shape.kind, parameter_count) {
-            (_, 0) => (None, None),
-            (InnerModuleKind::CommonJs, 1) => (Some(self.find_plain_parameter(callback, 0)?), None),
-            (InnerModuleKind::CommonJs, 2) => (
-                Some(self.find_plain_parameter(callback, 0)?),
-                Some(self.find_plain_parameter(callback, 1)?),
-            ),
-            (InnerModuleKind::CommonJs | InnerModuleKind::Esm, _) => return None,
-        };
+        let (mut exports_parameter, mut module_parameter, mut other_exports) = (None, None, None);
+        for (index, _) in hir[callback].params.iter().enumerate() {
+            let parameter = Some(self.find_plain_parameter(callback, index)?);
+            let taken = match shape.arguments.get(index)? {
+                WrapperArgument::Exports if exports_parameter.is_none() => &mut exports_parameter,
+                WrapperArgument::Exports if other_exports.is_none() => &mut other_exports,
+                WrapperArgument::Module if module_parameter.is_none() => &mut module_parameter,
+                _ => return None,
+            };
+            *taken = parameter;
+        }
         let holder = bound.declared_symbol(Decl::Var(record.pat)).some()?;
         let is_only_seen_here = bound.is_stable_binding(holder)
             && !bound.is_visible_to_eval(holder)
@@ -455,7 +529,7 @@ impl Finder<'_, '_> {
                 kind: shape.kind,
                 holder,
                 statement,
-                caches_evaluation_error: shape.caches_evaluation_error,
+                caches_evaluation_error: shape.after_throw == AfterThrow::ThrowsAgain,
                 exports_parameter,
                 module_parameter,
                 require_parameter: None,
@@ -470,6 +544,8 @@ impl Finder<'_, '_> {
             requests: Vec::new(),
             is_refused: false,
             exposes_module_object: false,
+            runs_again_after_throw: shape.after_throw == AfterThrow::RunsBodyAgain,
+            other_exports,
         })
     }
 
@@ -514,6 +590,9 @@ impl Finder<'_, '_> {
                 self.by_symbol
                     .push((parameter, Role::ExportsParameter, index));
             }
+            if let Some(parameter) = candidate.other_exports {
+                self.by_symbol.push((parameter, Role::OtherExports, index));
+            }
             if let Some(parameter) = module.module_parameter {
                 self.by_symbol
                     .push((parameter, Role::ModuleParameter, index));
@@ -546,7 +625,13 @@ impl Finder<'_, '_> {
             let shape = self
                 .helpers
                 .only_callee(self.files, self.file, site.callee)
-                .and_then(|known| classify(known.shape));
+                .and_then(|known| classify(known.shape))
+                .filter(|shape| {
+                    let [first, second, _] = shape.arguments;
+                    shape.after_throw != AfterThrow::RunsBodyAgain
+                        && first != WrapperArgument::Module
+                        && second != WrapperArgument::Exports
+                });
             let callback = shape
                 .and_then(|shape| self.find_callback(hir.id_at(site.args, 0), shape.takes_literal));
             if let Some(callback) = callback
@@ -556,7 +641,7 @@ impl Finder<'_, '_> {
                 callbacks.push(OnceCallback { callback, holder });
             }
         }
-        callbacks.sort_unstable_by_key(|it| it.callback);
+        callbacks.sort_by_number(|it| it.callback);
         callbacks
     }
 
@@ -623,6 +708,9 @@ impl Finder<'_, '_> {
 
     fn runs_nothing(&self, call: CallId) -> bool {
         let hir = self.hir;
+        if is_host_call_with_plain_arguments(hir, self.bound, self.builtins, call) {
+            return true;
+        }
         let site = hir[call];
         if let ExprKind::Fn(factory) = hir[hir.skip_type_assertions(site.callee)].kind {
             let known = self.helpers.function(self.file, factory);
@@ -630,7 +718,7 @@ impl Finder<'_, '_> {
         }
         let Some(known) = self
             .helpers
-            .certain_callee(self.files, self.file, site.callee)
+            .known_callee_in_any_file(self.files, self.file, site.callee)
         else {
             return false;
         };
@@ -654,6 +742,7 @@ impl Finder<'_, '_> {
             builtins: self.builtins,
             allows_reads_of_open_globals: helpers
                 .is_some_and(|helpers| helpers.head_allows_reads_of_open_globals()),
+            exports_parameter: None,
             runs_nothing: &|call| self.runs_nothing(call),
         };
         quiet.find_end_of_head()
@@ -669,7 +758,10 @@ impl Finder<'_, '_> {
         if let Some(around) = outermost_first.find_map(|&it| self.candidate_of_callback(it)) {
             return Some(SiteTime::WithBodyOf(around));
         }
+        let helpers = self.helpers.file(self.file);
+        let may_run_early = helpers.is_some_and(|helpers| helpers.functions_may_run_early());
         Some(SiteTime::At(match hir[outermost].kind {
+            FnKind::Decl if may_run_early => 0,
             FnKind::Decl => end_of_head,
             _ => end_of_head.max(hir[outermost].start),
         }))
@@ -784,8 +876,14 @@ impl Finder<'_, '_> {
                     }
                 }
                 Role::ExportsParameter => {}
+                Role::OtherExports => {
+                    let candidate = &mut self.candidates[index];
+                    candidate.module.exports_variable = candidate.other_exports;
+                }
                 Role::ModuleParameter => {
-                    if !self.is_exports_of(expression) {
+                    if !self.is_exports_of(expression)
+                        && !is_operand_of_typeof(hir, bound, expression)
+                    {
                         let can_escape = self.can_expose_module_object(index);
                         self.candidates[index].exposes_module_object |= can_escape;
                         self.candidates[index].is_refused |= !can_escape;
@@ -1024,6 +1122,15 @@ impl Finder<'_, '_> {
                 _ => {}
             }
         }
+        let find_owner = |expression: ExprId| self.find_owner_of_exports(&parameters, expression);
+        for ((body, name), value) in collect_exports_stored_by_calls(hir, self.bound, &find_owner) {
+            let key = (body, Some(name));
+            if let Some(value) = value
+                && !stores.contains_key(&key)
+            {
+                found.entry(key).or_insert(value);
+            }
+        }
         for (key, store) in stores {
             if store.is_last_in_body || store.is_only {
                 found.insert(key, store.last);
@@ -1051,9 +1158,124 @@ impl Finder<'_, '_> {
         }
     }
 
+    fn is_called_where_written(&self, function: FnId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let is_suspended = hir[function]
+            .flags
+            .intersects(Flags::ASYNC | Flags::GENERATOR);
+        let FnOwner::Expr(written) = bound.fns[function.idx()].owner else {
+            return false;
+        };
+        let Parent::Expr(user) = bound.parent_of_expr(written) else {
+            return false;
+        };
+        let callee = match hir.member_key(user) {
+            Some((object, MemberKey::Name(known::call))) if object == written => user,
+            _ => written,
+        };
+        let Parent::Expr(call) = bound.parent_of_expr(callee) else {
+            return false;
+        };
+        !is_suspended
+            && !bound.finds_itself(hir, function)
+            && matches!(hir[call].kind, ExprKind::Call(site) if hir[site].callee == callee)
+    }
+
+    fn find_place_of_call(&self, call: ExprId) -> Option<PlaceOfCall> {
+        let (hir, bound) = (self.hir, self.bound);
+        let (mut is_in_try, mut is_in_loop) = (false, false);
+        let mut parent = bound.parent_of_expr(call);
+        let code = loop {
+            parent = match parent {
+                Parent::Expr(outer) => bound.parent_of_expr(outer.some()?),
+                Parent::Prop(property) | Parent::PropKey(property) => {
+                    Parent::Expr(bound.prop_owner[property.idx()])
+                }
+                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                Parent::Stmt(statement) => {
+                    let statement = statement.some()?;
+                    match hir[statement].kind {
+                        StmtKind::Try { .. } => is_in_try = true,
+                        StmtKind::For { .. }
+                        | StmtKind::ForIn { .. }
+                        | StmtKind::ForOf { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::DoWhile { .. } => is_in_loop = true,
+                        _ => {}
+                    }
+                    bound.parent_of_stmt(statement)
+                }
+                Parent::File => break CallingCode::TopLevel,
+                Parent::FnBody(function) => {
+                    if let Some(body) = self.candidate_of_callback(function) {
+                        break CallingCode::BodyOf(body);
+                    }
+                    let FnOwner::Expr(written) = bound.fns[function.idx()].owner else {
+                        return None;
+                    };
+                    if !self.is_called_where_written(function) {
+                        return None;
+                    }
+                    bound.parent_of_expr(written)
+                }
+                _ => return None,
+            };
+        };
+        Some(PlaceOfCall {
+            code,
+            is_in_try,
+            is_in_loop,
+        })
+    }
+
+    /// Such a body runs again only if somebody catches what it throws and another call follows.
+    fn refuse_bodies_that_may_run_again(&mut self) {
+        let mut candidates = self.candidates.iter();
+        if !candidates.any(|candidate| candidate.runs_again_after_throw) {
+            return;
+        }
+        let find_places = |candidate: &Candidate| -> Vec<Option<PlaceOfCall>> {
+            let calls = candidate.calls.iter();
+            calls.map(|&call| self.find_place_of_call(call)).collect()
+        };
+        let places: Vec<_> = self.candidates.iter().map(find_places).collect();
+        let runs_again: Vec<bool> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.runs_again_after_throw)
+            .collect();
+        let is_known =
+            |candidate: &Candidate| !candidate.is_refused && candidate.module.holder.is_some();
+        let mut is_uncaught: Vec<bool> = self.candidates.iter().map(is_known).collect();
+        drop_unless(&places, &mut is_uncaught, &|calls, _, is_uncaught| {
+            calls.iter().flatten().count() == calls.len()
+                && calls
+                    .iter()
+                    .flatten()
+                    .all(|call| !call.is_in_try && call.code.is_among(is_uncaught))
+        });
+        let may_run_once =
+            |candidate: &Candidate| !candidate.runs_again_after_throw || is_known(candidate);
+        let mut runs_once: Vec<bool> = self.candidates.iter().map(may_run_once).collect();
+        drop_unless(&places, &mut runs_once, &|calls, index, runs_once| {
+            let is_only_call = matches!(
+                calls,
+                [Some(call)] if !call.is_in_loop && call.code.is_among(runs_once)
+            );
+            !runs_again[index] || is_uncaught[index] || is_only_call
+        });
+        for (candidate, runs_once) in self.candidates.iter_mut().zip(runs_once) {
+            candidate.is_refused |= candidate.runs_again_after_throw && !runs_once;
+        }
+    }
+
     fn refuse_misfits(&mut self) {
         let first_calls = self.find_first_calls();
         for (candidate, first_call) in self.candidates.iter_mut().zip(first_calls) {
+            let names_exports_twice = candidate.other_exports.is_some()
+                && candidate.module.exports_variable == candidate.other_exports;
+            candidate.is_refused |= names_exports_twice && candidate.exposes_module_object;
             candidate.is_refused |= first_call < candidate.defined_at;
         }
         self.refuse_bodies_naming_outer_scope();
@@ -1086,13 +1308,16 @@ impl Finder<'_, '_> {
             by_callback.push((candidate.module.callback, index));
             calls.extend(candidate.calls.iter().map(|&call| (call, index)));
         }
-        by_callback.sort_unstable_by_key(|entry: &(FnId, u32)| entry.0);
-        calls.sort_unstable_by_key(|entry: &(ExprId, u32)| entry.0);
-        requests.sort_unstable_by_key(|entry: &(ExprId, u32)| entry.0);
+        by_callback.sort_by_number(|entry: &(FnId, u32)| entry.0);
+        calls.sort_by_number(|entry: &(ExprId, u32)| entry.0);
+        requests.sort_by_number(|entry: &(ExprId, u32)| entry.0);
         let mut nested = once_callbacks.to_vec();
         nested.retain(|it| find_by_key(&by_callback, it.callback, |entry| entry.0).is_none());
+        let mut statements: Vec<StmtId> = modules.iter().map(|it| it.statement).collect();
+        statements.shared_sort_unstable();
         FileModules {
             modules,
+            statements: statements.into_boxed_slice(),
             stored_exports: self.collect_stored_exports(&nested),
             nested_bodies: list_nested_bodies(&nested),
             once_callbacks: nested.iter().map(|it| it.callback).collect(),
@@ -1117,7 +1342,7 @@ fn list_nested_bodies(nested: &[OnceCallback]) -> Box<[(SymbolId, FnId)]> {
         .iter()
         .filter_map(|it| Some((it.holder?, it.callback)));
     let mut bodies: Vec<(SymbolId, FnId)> = bodies.collect();
-    bodies.sort_unstable();
+    bodies.sort_numbers();
     bodies.into_boxed_slice()
 }
 
@@ -1168,7 +1393,7 @@ pub(super) fn is_closed_bundle(
         return false;
     };
     finder.collect_exported_symbols();
-    finder.collect_candidates(helpers.has_functions(file));
+    finder.collect_candidates(helpers.may_call_helpers(file));
     let end_of_head = finder.find_end_of_head();
     finder.read_mentions(end_of_head);
     finder.refuse_misfits();
@@ -1195,7 +1420,7 @@ fn find_in_file(
         return FileModules::default();
     };
     finder.collect_exported_symbols();
-    finder.collect_candidates(helpers.has_functions(file));
+    finder.collect_candidates(helpers.may_call_helpers(file));
     let once_callbacks = finder.find_once_callbacks();
     if finder.candidates.is_empty() {
         return FileModules {
@@ -1207,6 +1432,7 @@ fn find_in_file(
     }
     let end_of_head = finder.find_end_of_head();
     finder.read_mentions(end_of_head);
+    finder.refuse_bodies_that_may_run_again();
     finder.refuse_misfits();
     finder.finish(&once_callbacks)
 }
@@ -1246,6 +1472,12 @@ impl WrappedModules {
             Some(found) => &found.modules,
             None => &[],
         }
+    }
+
+    /// Whether the statement declares variables that hold modules.
+    pub fn holds_modules(&self, file: FileId, statement: StmtId) -> bool {
+        let found = self.files.get(file.idx());
+        found.is_some_and(|found| found.statements.binary_search(&statement).is_ok())
     }
 
     pub fn of_callback(&self, file: FileId, callback: FnId) -> Option<&InnerModule> {
@@ -1472,6 +1704,36 @@ var __esmRethrows = (fn, res, err) => () => {
     }
 
     #[test]
+    fn a_host_call_with_plain_arguments_may_stand_in_front_of_the_wrapper() {
+        let helpers = r#"
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __commonJS = (cb, mod) => function __require() {
+  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var require_a = __commonJS({ "a.js"(exports) { exports.a = 1; } });
+require_a();
+export {};
+"#;
+        let found = |head: &str| {
+            let main = format!("{head}{helpers}");
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs").len()
+        };
+        assert_eq!(found("const folder = process.cwd();"), 1);
+        assert_eq!(found("process.chdir('/');"), 1);
+        assert_eq!(
+            found("const folder = import.meta.dir; process.chdir(folder);"),
+            1
+        );
+        assert_eq!(found("process.on('exit', () => {});"), 0);
+        assert_eq!(found("process.chdir({ toString() { return '/'; } });"), 0);
+        assert_eq!(found("process.chdir(globalThis.start());"), 0);
+        assert_eq!(
+            found("let path = '/'; path = globalThis.start; process.chdir(path);"),
+            0
+        );
+    }
+
+    #[test]
     fn a_chain_of_wrapped_modules_is_found() {
         let body = r#"var require_a = __commonJS((exports) => { exports.a = 1; });
 var require_b = __commonJS((exports, module) => { var a = require_a(); module.exports = a; });
@@ -1485,6 +1747,43 @@ export default require_b();
             holders_in(body),
             ["require_a", "require_b", "init_c", "init_d!"]
         );
+    }
+
+    #[test]
+    fn a_body_that_runs_again_after_it_throws_is_found_where_nobody_catches() {
+        let helpers = r#"var __getOwnPropNames = Object.getOwnPropertyNames;
+var __commonJS = (cb, mod) => function __require() {
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
+};
+var require_a = __commonJS({ "a.js"(exports) { exports.a = 1; } });
+var require_b = __commonJS({ "b.js"(exports, module) { (function() { module.exports = require_a(); })(); } });
+"#;
+        let found = |calls: &str| {
+            let main = format!("{helpers}{calls}");
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs").len()
+        };
+        assert_eq!(found("require_b();"), 2);
+        assert_eq!(found("var a = require_a(); var b = require_b();"), 2);
+        assert_eq!(found("if (globalThis.x) { require_b(); }"), 2);
+        assert_eq!(found("try { require_b(); } catch {}"), 2);
+        assert_eq!(found("try { require_b(); } catch {} require_b();"), 0);
+        assert_eq!(found("try { require_a(); } catch {} require_b();"), 1);
+        assert_eq!(
+            found("for (var i = 0; i < 2; i++) try { require_b(); } catch {}"),
+            0
+        );
+        assert_eq!(found("function f() { return require_b(); } f();"), 0);
+        assert_eq!(
+            found("async function f() { require_a(); } f(); require_b();"),
+            1
+        );
+        assert_eq!(found("(async () => { require_b(); })();"), 0);
+        assert_eq!(found("class C { x = require_b(); } new C();"), 0);
+        assert_eq!(found("export { require_a }; require_b();"), 1);
     }
 
     #[test]
@@ -1523,6 +1822,21 @@ var __esm = (fn, res) => function __init() {
     }
 
     #[test]
+    fn the_wrappers_that_the_bundler_writes_are_found() {
+        let body = r#"var require_a = __commonJS(function (exports) { exports.a = 1; });
+var require_b = __commonJS(function (exports) { exports.b = require_a(); });
+var init_c = __esm(() => { require_b(); });
+var init_d = __esm(() => { init_c(); });
+init_d();
+"#;
+        let main = include_str!("../../runtime.js").replace("export var", "var") + body;
+        assert_eq!(
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs"),
+            ["require_a", "require_b", "init_c!", "init_d!"]
+        );
+    }
+
+    #[test]
     fn the_helpers_behind_the_alias_of_require_are_certain() {
         let main = r#"var __getOwnPropNames = Object.getOwnPropertyNames;
 var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {
@@ -1539,6 +1853,48 @@ var require_a = __commonJS({ "src/a.js"(exports) { exports.a = 1; } });
 lazy();
 "#;
         assert_eq!(holders_of(&[("main.mjs", main)], "main.mjs"), ["require_a"]);
+    }
+
+    #[test]
+    fn a_wrapper_that_another_file_defines_is_known() {
+        let shared = "var e = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);\nexport { e };";
+        let chunk = r#"import { e } from "./shared.mjs";
+var a = e((exports) => { exports.a = 1; }), b = e((exports, module) => { module.exports = a(); });
+export function run() { return b(); }
+"#;
+        let load = "const chunk = await import('./chunk.mjs'); chunk.run();";
+        let holders = |shared: &str, chunk: &str, load: &str| {
+            let files = [
+                ("main.mjs", load),
+                ("chunk.mjs", chunk),
+                ("shared.mjs", shared),
+            ];
+            holders_of(&files, "chunk.mjs")
+        };
+        assert_eq!(holders(shared, chunk, load), ["a", "b"]);
+        assert_eq!(
+            holders(shared, chunk, "import { run } from './chunk.mjs'; run();"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            holders(shared, &chunk.replace("{ e }", "{ e as e2 }"), load),
+            [""; 0]
+        );
+        let stored_again = format!("{shared}\nexport function change() {{ e = null; }}");
+        assert_eq!(holders(&stored_again, chunk, load), [""; 0]);
+        let behind_code = format!("globalThis.start();\n{shared}");
+        assert_eq!(holders(&behind_code, chunk, load), [""; 0]);
+        let ring = format!("import './chunk.mjs';\n{shared}");
+        assert_eq!(holders(&ring, chunk, load), [""; 0]);
+        let required = "export const load = () => import.meta.require('./chunk.mjs');";
+        assert_eq!(holders(shared, chunk, required), [""; 0]);
+        let called_by_the_body = chunk.replace(
+            "export function run() { return b(); }",
+            "export function run() { return value; } export const value = b();",
+        );
+        assert_eq!(holders(shared, &called_by_the_body, required), ["a", "b"]);
+        let in_two_statements = chunk.replace("), b = e(", ");\nvar b = e(");
+        assert_eq!(holders(shared, &in_two_statements, required), ["a"]);
     }
 
     #[test]
@@ -1576,6 +1932,13 @@ lazy();
             );
             assert_eq!(holders_in(&body), [""; 0], "{other_use}");
         }
+    }
+
+    #[test]
+    fn a_body_that_asks_for_the_type_of_the_module_is_wrapped() {
+        let body = "var require_a = __commonJS((exports, module) => { if (typeof module !== 'undefined') module.exports = 1; });
+require_a();";
+        assert_eq!(holders_in(body), ["require_a"]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub struct Dir {
 }
 
 impl Drop for Dir {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         if self.fd != Fd::cwd() {
             let _ = close(self.fd);
@@ -145,7 +145,7 @@ impl Dir {
         'process_stack: while let Some(top) = stack.last_mut() {
             let dir = top.iter.dir();
             while let Some(entry) = top.iter.next()? {
-                let mut treat_as_dir = matches!(entry.kind, EntryKind::Directory);
+                let mut treat_as_dir = matches!(entry.kind(), EntryKind::Directory);
                 // Set on EPERM, returned on ENOTDIR: the entry is a file that cannot be deleted.
                 let mut unlink_err: Option<Error> = None;
                 'handle_entry: loop {
@@ -325,8 +325,7 @@ impl Dir {
 
     /// `symlinkat(target, self.fd, link)`. The
     /// `is_directory` flag is a no-op on POSIX;
-    /// on Windows it selects junction vs. file-symlink and
-    /// callers route through `sys_uv::symlink_uv` instead.
+    /// on Windows callers use `windows::create_junction` instead.
     pub fn sym_link(&self, target: &[u8], link_name: &[u8], _is_directory: bool) -> Maybe<()> {
         let target = Path::from(target);
         let link_name = Path::from(link_name);

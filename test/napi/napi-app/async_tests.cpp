@@ -483,8 +483,10 @@ static napi_value completion_statuses(const Napi::CallbackInfo &info) {
 }
 
 std::atomic<bool> cancel_flag(false);
+std::atomic<int> threads_blocked_for_cancel(0);
 
 void blocking_execute_for_cancel(napi_env env, void *data) {
+  threads_blocked_for_cancel++;
   while (!cancel_flag) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -517,6 +519,11 @@ napi_value test_cancel_async_work(const Napi::CallbackInfo &info) {
                          &blocking_work_2);
   napi_queue_async_work(env, blocking_work_2);
 
+  // The pool doesn't have to start the work in the order in which it was queued.
+  while (threads_blocked_for_cancel < 2) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
   struct CancelData *data = new CancelData;
   data->callback = callback;
 
@@ -528,15 +535,11 @@ napi_value test_cancel_async_work(const Napi::CallbackInfo &info) {
   napi_queue_async_work(env, data->work);
 
   status = napi_cancel_async_work(env, data->work);
-  if (status != napi_ok) {
-    napi_get_boolean(env, false, &result);
-    return result;
-  }
 
   // cancel the blocking work
   cancel_flag = true;
 
-  napi_get_boolean(env, true, &result);
+  napi_get_boolean(env, status == napi_ok, &result);
   return result;
 }
 

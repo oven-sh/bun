@@ -5,16 +5,17 @@
 //! TODO: add a inspect method (under `Symbol.for("nodejs.util.inspect.custom")`).
 //! Requires updating bindgen.
 
+use core::cell::OnceCell;
 use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr};
 
-use bun_cares_sys::c_ares as ares;
-use bun_core::{String as BunString, ZStr, strings};
+use bun_core::ip_address::{self, IpText};
+use bun_core::{CStrRef, String as BunString, strings};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
-use bun_ptr::JsCell;
+use bun_uws::AddressFamily;
 
 pub(crate) struct SocketAddress {
     // NOTE: not C.sockaddr_storage b/c it's _huge_. we need >= 28 bytes for sockaddr_in6,
@@ -24,15 +25,14 @@ pub(crate) struct SocketAddress {
     /// Cached address in presentation format. Prevents repeated conversion between
     /// strings and bytes.
     ///
-    /// - `.Dead` is used as an alternative to `null`
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
-    _presentation: JsCell<BunString>,
+    _presentation: OnceCell<BunString>,
 }
 
 pub(crate) struct Options {
-    pub(crate) family: AF,
+    pub(crate) family: AddressFamily,
     /// When `None`, default is determined by address family.
     /// - `127.0.0.1` for IPv4
     /// - `::1` for IPv6
@@ -45,7 +45,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            family: AF::INET,
+            family: AddressFamily::Ipv4,
             address: None,
             port: 0,
             flowlabel: None,
@@ -73,39 +73,35 @@ impl Options {
             None
         };
 
-        let _family: AF = if let Some(fam) = obj.get(global, "family")? {
+        let _family: AddressFamily = if let Some(fam) = obj.get(global, "family")? {
             // "ipv4" or "ipv6", ignoring case
-            AF::from_js(global, fam)?
+            family_from_js(global, fam)?
         } else {
-            AF::INET
+            AddressFamily::Ipv4
         };
 
         // required. Validated by `validatePort`.
         let _port: u16 = if let Some(p) = obj.get(global, "port")? {
             // Note: shim until `JSValue::is_finite` lands in bun_jsc.
-            if !(p.is_number() && p.as_number().is_finite()) {
+            if !p.get_number().is_some_and(f64::is_finite) {
                 return Err(Self::throw_bad_port(global, p));
             }
-            let port32 = p.to_int32();
-            if port32 < 0 || port32 > i32::from(u16::MAX) {
-                return Err(Self::throw_bad_port(global, p));
-            }
-            u16::try_from(port32).expect("int cast")
+            u16::try_from(p.to_int32()).map_err(|_| Self::throw_bad_port(global, p))?
         } else {
             0
         };
 
         let _flowlabel = if let Some(fl) = obj.get(global, "flowlabel")? {
-            if !fl.is_number() {
+            let Some(number) = fl.get_number() else {
                 return Err(global.throw_invalid_argument_type_value(
                     b"options.flowlabel",
                     b"number",
                     fl,
                 ));
-            }
+            };
             if !fl.is_uint32_as_any_int() {
                 return Err(global.throw_range_error(
-                    fl.as_number(),
+                    number,
                     bun_jsc::RangeErrorOptions {
                         field_name: b"options.flowlabel",
                         min: 0,
@@ -161,6 +157,9 @@ impl SocketAddress {
             let from_chars = input.latin1();
             let (str, to_chars) =
                 BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
+            if str.is_dead() {
+                return None;
+            }
             to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
             to_chars[PREFIX.len()..].copy_from_slice(from_chars);
             str
@@ -168,6 +167,9 @@ impl SocketAddress {
             let from_chars = input.utf16();
             let (str, to_chars) =
                 BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
+            if str.is_dead() {
+                return None;
+            }
             // bun.strings.literal(u16, "http://")
             to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
             to_chars[PREFIX.len()..].copy_from_slice(from_chars);
@@ -176,39 +178,15 @@ impl SocketAddress {
 
         let url = bun_jsc::url::Parsed::from_string(&url_str)?;
         let host = url.host().to_utf8();
-        let port_: u16 = {
-            let port32 = url.port();
-            if port32 > u32::from(u16::MAX) {
-                0
-            } else {
-                u16::try_from(port32).expect("int cast")
-            }
-        };
+        let port_ = u16::try_from(url.port()).unwrap_or(0);
 
         // NOTE: parsed host cannot be used as presentation string. e.g.
         // - "[::1]" -> "::1"
         // - "0x.0x.0" -> "0.0.0.0"
         let paddr = host.slice(); // presentation address
-        let mut buf = [0; inet::INET6_ADDRSTRLEN + 1];
-        // A `%scope` suffix populates `scope_id`, but
-        // `ares_inet_pton` does not accept it, so we strip and parse it here.
-        // (WHATWG URL host parsing rejects zone identifiers, so in practice
-        // `URL::host_()` should not yield one — handled defensively.)
-        let addr = if paddr.len() >= 2 && paddr[0] == b'[' && paddr[paddr.len() - 1] == b']' {
-            let mut inner = &paddr[1..paddr.len() - 1];
-            let mut scope_id: u32 = 0;
-            if let Some(pct) = strings::index_of_char_usize(inner, b'%') {
-                let zone = &inner[pct + 1..];
-                inner = &inner[..pct];
-                // Numeric zone → scope_id directly.
-                // Non-numeric zone would require if_nametoindex; treat as invalid here.
-                scope_id = bun_core::fmt::parse_int::<u32>(zone, 10).ok()?;
-            }
-            let octets = bun_cares_sys::pton(strings::copy_z(&mut buf, inner)?)?;
-            Self::init_ipv6(octets, port_, 0, scope_id)
-        } else {
-            let octets = bun_cares_sys::pton(strings::copy_z(&mut buf, paddr)?)?;
-            Self::init_ipv4(octets, port_)
+        let addr = match ip_address::parse_strict(ip_address::strip_ipv6_brackets(paddr))? {
+            IpAddr::V4(ip) => Self::init_ipv4(ip.octets(), port_),
+            IpAddr::V6(ip) => Self::init_ipv6(ip.octets(), port_, 0, 0),
         };
 
         Some(addr.into_js(heap))
@@ -240,7 +218,7 @@ impl SocketAddress {
         if options.is_undefined() {
             return Ok(SocketAddress {
                 _addr: sockaddr::LOOPBACK_V4,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceCell::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::loopback_v4(),
             });
         }
@@ -248,14 +226,14 @@ impl SocketAddress {
         let options = Options::from_js(global, options.to_js())?;
 
         // fast path for { family: 'ipv6' }
-        if options.family == AF::INET6
+        if options.family == AddressFamily::Ipv6
             && options.address.is_none()
             && options.flowlabel.is_none()
             && options.port == 0
         {
             return Ok(SocketAddress {
                 _addr: sockaddr::ANY_V6,
-                _presentation: JsCell::new(BunString::EMPTY),
+                _presentation: OnceCell::from(BunString::EMPTY),
                 // ._presentation = WellKnownAddress::any_v6(),
             });
         }
@@ -276,7 +254,7 @@ impl SocketAddress {
             ));
         }
         let address_: BunString = BunString::from_js(address_js, global)?;
-        let family_: AF = AF::from_js(global, family_js)?;
+        let family_: AddressFamily = family_from_js(global, family_js)?;
         Self::init_js(
             global,
             Options {
@@ -290,44 +268,36 @@ impl SocketAddress {
     /// Semi-structured JS api for creating a `SocketAddress`. If you have raw
     /// socket address data, prefer `SocketAddress::init`.
     pub(crate) fn init_js(global: &JSGlobalObject, options: Options) -> JsResult<SocketAddress> {
-        let mut presentation: BunString = BunString::EMPTY;
-
-        // We need a zero-terminated cstring for `ares_inet_pton`, which forces us to
-        // copy the string.
-        // PERF: could use a small stack buffer with heap fallback.
-
-        let addr: sockaddr = match options.family {
-            AF::INET => {
-                let octets = if let Some(address_str) = options.address {
-                    presentation = address_str;
-                    let slice = presentation.to_owned_slice_z();
-                    bun_cares_sys::pton(&slice).ok_or_else(|| throw_invalid_ip_address(global))?
-                } else {
-                    Ipv4Addr::LOCALHOST.octets()
-                };
-                sockaddr::v4(options.port.to_be(), u32::from_ne_bytes(octets))
+        let (ip, presentation) = match (options.address, options.family) {
+            (Some(address), _) => {
+                let text = address.to_utf8();
+                let ip = ip_address::parse_uv_inet_pton(&text);
+                let goes_on = strings::index_of_any(&text, b"%\0").is_some();
+                drop(text);
+                (ip, (!goes_on).then_some(address))
             }
-            AF::INET6 => {
-                let octets = if let Some(address_str) = options.address {
-                    presentation = address_str;
-                    let mut slice = presentation.to_owned_slice_z();
-                    // As in libuv's `uv_inet_pton`, the address ends at a zone id.
-                    if let Some((address, _)) = strings::split_once_char(slice.as_bytes(), b'%') {
-                        slice = bun_core::ZBox::from_bytes(address);
-                        presentation = BunString::DEAD;
-                    }
-                    bun_cares_sys::pton(&slice).ok_or_else(|| throw_invalid_ip_address(global))?
-                } else {
-                    inet::IN6ADDR_ANY_INIT
-                };
-                let flowinfo = options.flowlabel.unwrap_or(0);
-                sockaddr::v6(options.port.to_be(), octets, flowinfo, 0)
+            (None, AddressFamily::Ipv4) => {
+                (Some(Ipv4Addr::LOCALHOST.into()), Some(BunString::EMPTY))
             }
+            (None, AddressFamily::Ipv6) => {
+                (Some(inet::IN6ADDR_ANY_INIT.into()), Some(BunString::EMPTY))
+            }
+        };
+
+        let port = options.port.to_be();
+        let addr = match (options.family, ip) {
+            (AddressFamily::Ipv4, Some(IpAddr::V4(ip))) => {
+                sockaddr::v4(port, u32::from_ne_bytes(ip.octets()))
+            }
+            (AddressFamily::Ipv6, Some(IpAddr::V6(ip))) => {
+                sockaddr::v6(port, ip.octets(), options.flowlabel.unwrap_or(0), 0)
+            }
+            _ => return Err(throw_invalid_address(global)),
         };
 
         Ok(SocketAddress {
             _addr: addr,
-            _presentation: JsCell::new(presentation),
+            _presentation: presentation.map_or_default(OnceCell::from),
         })
     }
 }
@@ -346,18 +316,12 @@ impl SocketAddress {
     /// ## Errors
     /// - If `addr` is not 4 or 16 bytes long.
     pub(crate) fn init(addr: &[u8], port_: u16) -> Result<SocketAddress, AddressError> {
-        match addr.len() {
-            4 => Ok(Self::init_ipv4(
-                <[u8; 4]>::try_from(&addr[..4]).unwrap(),
-                port_,
-            )),
-            16 => Ok(Self::init_ipv6(
-                <[u8; 16]>::try_from(&addr[..16]).unwrap(),
-                port_,
-                0,
-                0,
-            )),
-            _ => Err(AddressError::InvalidLength),
+        if let Some(&v4) = addr.as_array() {
+            Ok(Self::init_ipv4(v4, port_))
+        } else if let Some(&v6) = addr.as_array() {
+            Ok(Self::init_ipv6(v6, port_, 0, 0))
+        } else {
+            Err(AddressError::InvalidLength)
         }
     }
 
@@ -366,7 +330,7 @@ impl SocketAddress {
         // TODO: make sure casting doesn't swap byte order on us.
         SocketAddress {
             _addr: sockaddr::v4(port_.to_be(), u32::from_ne_bytes(addr)),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceCell::new(),
         }
     }
 
@@ -383,7 +347,7 @@ impl SocketAddress {
     ) -> SocketAddress {
         SocketAddress {
             _addr: sockaddr::v6(port_.to_be(), addr, flowinfo, scope_id),
-            _presentation: JsCell::new(BunString::DEAD),
+            _presentation: OnceCell::new(),
         }
     }
 }
@@ -405,16 +369,16 @@ impl SocketAddress {
     /// This method is slightly faster if you are creating a lot of socket addresses
     /// that will not be around for very long. `createDTO` is even faster, but
     /// requires callers to already have a presentation-formatted address.
-    pub(crate) fn into_dto(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let address = match self._presentation.take() {
-            cached if cached.tag() != bun_core::Tag::Dead => cached,
-            _ => self.fmt_presentation(),
-        };
+    pub(crate) fn into_dto(mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let address = self
+            ._presentation
+            .take()
+            .unwrap_or_else(|| self.fmt_presentation());
         Ok(JSSocketAddressDTO__create(
             global,
             address.into_js(global)?,
             self.port(),
-            self.family() == AF::INET6,
+            self.family() == AddressFamily::Ipv6,
         ))
     }
 
@@ -428,7 +392,7 @@ impl SocketAddress {
         global_object: &JSGlobalObject,
         addr_: &[u8],
         port_: u16,
-        is_ipv6: bool,
+        family: AddressFamily,
     ) -> JsResult<JSValue> {
         debug_assert!(!addr_.is_empty());
 
@@ -436,7 +400,7 @@ impl SocketAddress {
             global_object,
             bun_string_jsc::create_utf8_for_js(global_object, addr_)?,
             port_,
-            is_ipv6,
+            family == AddressFamily::Ipv6,
         ))
     }
 }
@@ -458,10 +422,9 @@ impl SocketAddress {
         // toJS increments ref count
         let addr_ = self.address();
         Ok(match addr_.tag() {
-            bun_core::Tag::Dead => unreachable!(),
             bun_core::Tag::Empty => match self.family() {
-                AF::INET => global.common_strings().in4_loopback(),
-                AF::INET6 => global.common_strings().in6_any(),
+                AddressFamily::Ipv4 => global.common_strings().in4_loopback(),
+                AddressFamily::Ipv6 => global.common_strings().in6_any(),
             },
             _ => addr_.to_js(global)?,
         })
@@ -476,17 +439,12 @@ impl SocketAddress {
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
     pub(crate) fn address(&self) -> &BunString {
-        if self._presentation.get().tag() == bun_core::Tag::Dead {
-            self._presentation.set(self.fmt_presentation());
-        }
-        self._presentation.get()
+        self._presentation.get_or_init(|| self.fmt_presentation())
     }
 
     fn fmt_presentation(&self) -> BunString {
-        let mut buf = [0u8; inet::INET6_ADDRSTRLEN as usize];
-        let formatted = self._addr.fmt(&mut buf);
         let presentation = crate::webcore::encoding::to_bun_string(
-            formatted.as_bytes(),
+            &self._addr.text(),
             crate::node::types::Encoding::Latin1,
         );
         debug_assert!(presentation.tag() != bun_core::Tag::Dead);
@@ -502,28 +460,29 @@ impl SocketAddress {
     /// use `"IPv4"` and `"IPv6"`. This is annoying.
     pub(crate) fn get_family<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {
         heap.common_string(match self.family() {
-            AF::INET => CommonString::Ipv4Lower,
-            AF::INET6 => CommonString::Ipv6Lower,
+            AddressFamily::Ipv4 => CommonString::Ipv4Lower,
+            AddressFamily::Ipv6 => CommonString::Ipv6Lower,
         })
     }
 
-    /// `sockaddr.addrfamily`
+    /// `sockaddr.addrfamily`, whose values differ across platforms.
     pub(crate) fn get_addrfamily(&self) -> u16 {
-        self.family() as u16
+        match self.family() {
+            AddressFamily::Ipv4 => inet::AF_INET as u16,
+            AddressFamily::Ipv6 => inet::AF_INET6 as u16,
+        }
     }
 
-    /// NOTE: this returns whatever address-family value the system uses,
-    /// which may differ across platforms.
-    pub(crate) fn family(&self) -> AF {
+    pub(crate) fn family(&self) -> AddressFamily {
         // NOTE: sockaddr_in and sockaddr_in6 have the same layout for family.
         // `sa_family_t` width varies (u8 on Darwin/the BSDs, u16 on Linux/
-        // Windows); widen to u16 and compare. `family` is always one of the
-        // AF discriminants we constructed.
+        // Windows); widen to u16 and compare. `family` is always `AF_INET`
+        // or `AF_INET6`.
         let raw = self._addr.family_raw() as u16;
         if raw == inet::AF_INET6 as u16 {
-            AF::INET6
+            AddressFamily::Ipv6
         } else {
-            AF::INET
+            AddressFamily::Ipv4
         }
     }
 
@@ -547,13 +506,6 @@ impl SocketAddress {
     /// - [RFC 6437](https://tools.ietf.org/html/rfc6437)
     pub(crate) fn flow_label(&self) -> Option<u32> {
         self._addr.as_sin6().map(|s| s.flowinfo)
-    }
-
-    pub(crate) fn socklen(&self) -> inet::socklen_t {
-        match self._addr.family() {
-            AF::INET => mem::size_of::<inet::sockaddr_in>() as inet::socklen_t,
-            AF::INET6 => mem::size_of::<inet::sockaddr_in6>() as inet::socklen_t,
-        }
     }
 
     pub(crate) fn to_json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -588,95 +540,74 @@ impl SocketAddress {
             port: JSValue::js_number(f64::from(self.port())),
             flowlabel: JSValue::js_number(f64::from(self.get_flowlabel())),
         };
-        Ok(bun_jsc::JSObject::create(&pojo, global)?.to_js())
+        bun_jsc::JSObject::create(&pojo, global)
     }
 }
 
-fn throw_invalid_ip_address(global: &JSGlobalObject) -> JsError {
+fn throw_invalid_address(global: &JSGlobalObject) -> JsError {
     global.throw_sys_error(
-        bun_jsc::ErrorCode::ERR_INVALID_IP_ADDRESS,
+        bun_jsc::ErrorCode::ERR_INVALID_ADDRESS,
         format_args!("Invalid socket address"),
     )
 }
 
 // =============================================================================
 
-#[repr(u16)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum AF {
-    INET = inet::AF_INET as u16,
-    INET6 = inet::AF_INET6 as u16,
-}
+fn family_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AddressFamily> {
+    if value.is_string() {
+        let fam_str = BunString::from_js(value, global)?;
+        if fam_str.length() != 4 {
+            return Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("'ipv4' or 'ipv6'"),
+                value,
+            ));
+        }
 
-impl AF {
-    #[inline]
-    fn int(self) -> inet::sa_family_t {
-        self as inet::sa_family_t
-    }
-
-    fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AF> {
-        if value.is_string() {
-            let fam_str = BunString::from_js(value, global)?;
-            if fam_str.length() != 4 {
-                return Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ));
+        if fam_str.is_8bit() {
+            let slice = fam_str.latin1();
+            if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv4") {
+                return Ok(AddressFamily::Ipv4);
             }
-
-            if fam_str.is_8bit() {
-                let slice = fam_str.latin1();
-                if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv4") {
-                    return Ok(AF::INET);
-                }
-                if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv6") {
-                    return Ok(AF::INET6);
-                }
-                Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ))
-            } else {
-                // not full ignore-case since that would require converting
-                // utf16 -> latin1 and the allocation isn't worth it.
-                if fam_str.eq_ascii(b"ipv4") || fam_str.eq_ascii(b"IPv4") {
-                    return Ok(AF::INET);
-                }
-                if fam_str.eq_ascii(b"ipv6") || fam_str.eq_ascii(b"IPv6") {
-                    return Ok(AF::INET6);
-                }
-                Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ))
+            if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv6") {
+                return Ok(AddressFamily::Ipv6);
             }
-        } else if value.is_uint32_as_any_int() {
-            match value.to_u32() {
-                v if v == AF::INET.int() as u32 => Ok(AF::INET),
-                v if v == AF::INET6.int() as u32 => Ok(AF::INET6),
-                _ => Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("AF_INET or AF_INET6"),
-                    value,
-                )),
-            }
-        } else {
             Err(global.throw_invalid_argument_property_value(
                 b"options.family",
-                Some("a string or number"),
+                Some("'ipv4' or 'ipv6'"),
+                value,
+            ))
+        } else {
+            // not full ignore-case since that would require converting
+            // utf16 -> latin1 and the allocation isn't worth it.
+            if fam_str.eq_ascii(b"ipv4") || fam_str.eq_ascii(b"IPv4") {
+                return Ok(AddressFamily::Ipv4);
+            }
+            if fam_str.eq_ascii(b"ipv6") || fam_str.eq_ascii(b"IPv6") {
+                return Ok(AddressFamily::Ipv6);
+            }
+            Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("'ipv4' or 'ipv6'"),
                 value,
             ))
         }
-    }
-
-    pub(crate) fn upper(self) -> &'static ZStr {
-        match self {
-            AF::INET => bun_core::zstr!("IPv4"),
-            AF::INET6 => bun_core::zstr!("IPv6"),
+    } else if value.is_uint32_as_any_int() {
+        match value.to_u32() {
+            v if v == inet::AF_INET as u32 => Ok(AddressFamily::Ipv4),
+            v if v == inet::AF_INET6 as u32 => Ok(AddressFamily::Ipv6),
+            _ => Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("AF_INET or AF_INET6"),
+                value,
+            )),
         }
+    } else {
+        Err(global.throw_invalid_argument_property_value(
+            b"options.family",
+            Some("a string or number"),
+            value,
+        ))
     }
 }
 
@@ -784,31 +715,24 @@ impl sockaddr {
             if sin6_addr[11] != 255 {
                 return None;
             }
-            return Some(u32::from_ne_bytes(
-                <[u8; 4]>::try_from(&sin6_addr[12..16]).unwrap(),
-            ));
+            return Some(u32::from_ne_bytes(bun_core::bytes_at(sin6_addr, 12)));
         }
         None
     }
 
-    pub(crate) fn family(&self) -> AF {
+    pub(crate) fn family(&self) -> AddressFamily {
         match self.family_raw() {
-            v if v == inet::AF_INET as inet::sa_family_t => AF::INET,
-            v if v == inet::AF_INET6 as inet::sa_family_t => AF::INET6,
+            v if v == inet::AF_INET as inet::sa_family_t => AddressFamily::Ipv4,
+            v if v == inet::AF_INET6 as inet::sa_family_t => AddressFamily::Ipv6,
             _ => unreachable!(),
         }
     }
 
-    pub(crate) fn fmt<'a>(&self, buf: &'a mut [u8; inet::INET6_ADDRSTRLEN as usize]) -> &'a ZStr {
-        let len = match self.as_sin6() {
-            Some(sin6) => bun_cares_sys::ntop(&sin6.addr, buf),
-            None => bun_cares_sys::ntop(&self.sin.addr.to_ne_bytes(), buf),
-        }
-        .expect("Invariant violation: SocketAddress created with invalid IPv6 address")
-        .len();
-        let formatted = ZStr::from_buf(&buf[..], len);
-        debug_assert!(bun_core::is_all_ascii(formatted.as_bytes()));
-        formatted
+    pub(crate) fn text(&self) -> IpText {
+        IpText::new(match self.as_sin6() {
+            Some(sin6) => sin6.addr.into(),
+            None => self.sin.addr.to_ne_bytes().into(),
+        })
     }
 
     // I'd bet money endianness is going to screw us here.
@@ -825,37 +749,25 @@ impl sockaddr {
 // =============================================================================
 
 // The same types are defined in a bunch of different places. We should probably unify them.
-// Compile-time checks: socklen_t shape parity + layout of `sockaddr` + AF constant parity with c-ares.
-#[cfg(not(windows))]
-const _: () = {
-    assert!(mem::size_of::<inet::socklen_t>() == mem::size_of::<libc::socklen_t>());
-    assert!(mem::align_of::<inet::socklen_t>() == mem::align_of::<libc::socklen_t>());
-};
 const _: () = {
     use inet::{sockaddr_in, sockaddr_in6};
     assert!(mem::size_of::<sockaddr>() == mem::size_of::<sockaddr_in6>());
     assert!(mem::align_of::<sockaddr>() == mem::align_of::<sockaddr_in6>());
     assert!(mem::offset_of!(sockaddr_in, family) == mem::offset_of!(sockaddr_in6, family));
     assert!(mem::offset_of!(sockaddr_in, port) == mem::offset_of!(sockaddr_in6, port));
-    assert!(AF::INET as c_int == ares::AF::INET);
-    assert!(AF::INET6 as c_int == ares::AF::INET6);
 };
 
-/// Fills `out` with `host`:`port` when `host` is numeric (inet_aton shorthand and `%zone` included) and returns 1, or 0 when it is a name — the one parse behind uSockets' connect paths, so a literal never reaches the resolver; `host` must be NUL-terminated and `out` writable.
+/// Fills `out` with `host`:`port` when `host` is numeric (inet_aton shorthand and `%zone` included) and returns 1, or 0 when it is a name — the one parse behind uSockets' connect paths, so a literal never reaches the resolver.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__parseIpAddress(
-    host: *const core::ffi::c_char,
+pub(crate) extern "C" fn Bun__parseIpAddress(
+    host: Option<CStrRef<'_>>,
     port: u16,
     out: Option<&mut MaybeUninit<bun_sys::posix::sockaddr_storage>>,
 ) -> c_int {
-    if host.is_null() {
-        return 0;
-    }
-    let Some(out) = out else {
+    let (Some(host), Some(out)) = (host, out) else {
         return 0;
     };
-    // SAFETY: caller contract — `host` is a NUL-terminated C string.
-    let bytes = unsafe { core::ffi::CStr::from_ptr(host) }.to_bytes();
+    let bytes = host.to_cstr().to_bytes();
     let Some(ip) = bun_core::ip_address::to_ip_address(bytes) else {
         return 0;
     };
@@ -870,7 +782,7 @@ pub(crate) unsafe extern "C" fn Bun__parseIpAddress(
 }
 
 /// A `%zone` is an interface name (`en0`) everywhere but Windows, where it is already the index.
-fn scope_index(zone: &[u8]) -> u32 {
+pub(crate) fn scope_index(zone: &[u8]) -> u32 {
     #[cfg(not(windows))]
     {
         let mut buf = [0u8; 64];
@@ -892,30 +804,10 @@ fn scope_index(zone: &[u8]) -> u32 {
     idx
 }
 
-#[cfg(windows)]
 pub(crate) mod inet {
     #![allow(non_camel_case_types)]
-    use bun_sys::windows::ws2_32 as ws2;
-    // Note: `bun_windows_sys::ws2_32` does not currently surface
-    // `INET6_ADDRSTRLEN` / `ADDRESS_FAMILY` / `USHORT`; mirror the
-    // `ws2ipdef.h` / `ws2def.h` values locally so the Windows build
-    // resolves without widening the leaf crate.
-    /// `ws2ipdef.h`: `INET6_ADDRSTRLEN == 65` on Windows (vs 46 on POSIX).
-    pub(crate) use bun_sys::posix::INET6_ADDRSTRLEN;
-    pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
-    pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
-    pub(crate) use ws2::AF_INET;
-    pub(crate) use ws2::AF_INET6;
-    pub(crate) type socklen_t = super::ares::ares_socklen_t;
-}
-
-#[cfg(not(windows))]
-pub(crate) mod inet {
-    #![allow(non_camel_case_types)]
-    pub(crate) use bun_sys::posix::INET6_ADDRSTRLEN;
     // Make sure this is in line with IN6ADDR_ANY_INIT in `netinet/in.h` on all platforms.
     pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
     pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
     pub(crate) use bun_sys::posix::AF::{INET as AF_INET, INET6 as AF_INET6};
-    pub(crate) type socklen_t = super::ares::ares_socklen_t;
 }

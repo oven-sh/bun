@@ -10,7 +10,7 @@ use bun_sema::fold::{FoldInputs, FoldOptions};
 use bun_sema::import_sites::JsxMode;
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{
     Directive, LibraryFunctionForm, LibraryItem, LibrarySource, LibraryStatement,
@@ -18,7 +18,8 @@ use super::{
 };
 use crate::builtins::id::RuntimeFunction;
 use crate::builtins::{
-    BuiltinNames, ImportTargets, Platforms, ResolveInput, SourceDialect, resolve_file, table,
+    BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput, SourceDialect,
+    resolve_file, table,
 };
 use crate::compile::testing::lower_program;
 use crate::diagnostic_codes::Code;
@@ -42,7 +43,8 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
@@ -78,8 +80,7 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         dialect: SourceDialect::Runtime,
         replaced: &[],
         runs_tests: false,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     });
     then(&LibrarySource {
         hir: &hir,
@@ -137,7 +138,9 @@ fn lower_library_file_for(
         reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,

@@ -11,16 +11,21 @@
  * check every target once its std is installed.
  *
  * Usage:
- *   bun run rust:mordant               # lint; exits 101 when a crate is over the baseline
+ *   bun run rust:mordant               # lint; exits 101 when the baseline is too low or too high
+ *   bun run rust:mordant --lower-baseline  # take fixed findings out of mordant-baseline
  *   bun run rust:mordant -p bun_paths  # extra args go to `cargo mordant`
- *   bun run rust:mordant:baseline      # regenerate mordant-baseline.toml
+ *   bun run rust:mordant:baseline      # regenerate mordant-baseline
+ *   bun run rust:mordant:test          # mordant's own tests and lints
+ *   bun run rust:mordant --build       # only build mordant
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "..");
+const source = join(repo, "tools/mordant");
 
 // Once any `--target` is given, cargo checks only the targets listed, so the
 // Linux one is named too. One target per OS: a second Windows or macOS
@@ -32,40 +37,87 @@ const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-
 // lints added since then are unknown to it.
 const RUSTFLAGS = "-A unknown_lints";
 
-/** The nightly mordant is built with, which is the pin next to `MORDANT_REV` in the job. */
-const toolchain =
-  process.env.MORDANT_TOOLCHAIN ??
-  /^\s*MORDANT_TOOLCHAIN: (\S+)/m.exec(readFileSync(join(repo, ".github/workflows/rust-lints.yml"), "utf8"))?.[1];
-if (toolchain === undefined) {
-  console.error("rust-mordant: no MORDANT_TOOLCHAIN in .github/workflows/rust-lints.yml");
-  process.exit(1);
+const toolchain: string = (Bun.TOML.parse(readFileSync(join(source, "rust-toolchain"), "utf8")) as any).toolchain
+  .channel;
+
+function run(cmd: string, args: string[], env: Record<string, string> = {}, cwd = repo): number {
+  console.log(`\x1b[36m[mordant]\x1b[0m ${cmd} ${args.join(" ")}`);
+  const all = { ...process.env, RUSTUP_TOOLCHAIN: toolchain, ...env };
+  const { status, error } = spawnSync(cmd, args, { stdio: "inherit", cwd, env: all });
+  if (error) console.error(`rust-mordant: ${error.message}`);
+  return status ?? 1;
 }
 
-function run(cmd: string, args: string[], env: Record<string, string> = {}): number {
-  console.log(`\x1b[36m[mordant]\x1b[0m ${cmd} ${args.join(" ")}`);
-  return spawnSync(cmd, args, { stdio: "inherit", cwd: repo, env: { ...process.env, ...env } }).status ?? 1;
+function must(status: number) {
+  if (status !== 0) process.exit(status);
 }
 
 function mordant(targets: string[], extra: string[], env: Record<string, string> = {}): number {
-  const args = [`+${toolchain}`, "mordant", "--workspace", ...targets.flatMap(t => ["--target", t]), ...extra];
-  return run("cargo", args, { MORDANT_RUSTFLAGS: RUSTFLAGS, ...env });
+  const args = ["mordant", "--workspace", ...targets.flatMap(t => ["--target", t]), ...extra];
+  return run(join(bin, "cargo-mordant"), args, { MORDANT_RUSTFLAGS: RUSTFLAGS, ...env });
 }
 
-// Idempotent, and a fraction of a second once they are there.
-if (run("rustup", ["target", "add", "--toolchain", toolchain, ...TARGETS]) !== 0) process.exit(1);
-
 const args = process.argv.slice(2);
+const isTest = args.includes("--test");
+
+// Idempotent, and a fraction of a second once they are there.
+const components = ["rustc-dev", "llvm-tools-preview", ...(isTest ? ["rust-src", "rustfmt", "clippy"] : [])];
+if (spawnSync("rustup", ["run", toolchain, "rustc", "-V"]).status !== 0) {
+  must(run("rustup", ["toolchain", "install", toolchain, "--profile", "minimal"]));
+}
+must(run("rustup", ["component", "add", ...components]));
+must(run("rustup", ["target", "add", ...TARGETS]));
+
+// Named, so that a `build.target` in a cargo config moves neither the platform nor the directory of the binaries.
+const host = spawnSync("rustup", ["run", toolchain, "rustc", "--print", "host-tuple"], {
+  encoding: "utf8",
+}).stdout.trim();
+
+if (isTest) {
+  // Outside the repository: the tests write workspaces under the target directory, and
+  // mordant looks for a baseline upward from there, where it would find this repository's.
+  const env = { CARGO_TARGET_DIR: join(homedir(), ".cache/bun-mordant-test"), CARGO_BUILD_TARGET: host };
+  must(run("cargo", ["fmt", "--all", "--check"], env, source));
+  must(run("cargo", ["test", "--workspace", "--locked"], env, source));
+  must(run("cargo", ["clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
+  const itself = join(env.CARGO_TARGET_DIR, host, "debug/cargo-mordant");
+  process.exit(
+    run(itself, ["mordant", "--workspace", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source),
+  );
+}
+
+// CI caches the two binaries and names their directory.
+const bin = resolve(repo, process.env.MORDANT_BIN_DIR ?? join(source, "target", host, "release"));
+if (process.env.MORDANT_BIN_DIR === undefined) {
+  must(run("cargo", ["build", "--release", "--locked", "--target-dir", "target", "--target", host], {}, source));
+}
+if (args.includes("--build")) process.exit(0);
+
 if (!args.includes("--baseline")) {
-  process.exit(mordant(TARGETS, ["--keep-going", ...args]));
+  const harmless =
+    /^([^-]|-[qvj]|--(fix|lower-baseline|deny-stale-baseline|color|message-format|quiet|verbose|jobs|locked|offline)(=|$))/;
+  const given = args.filter(arg => arg !== "--keep-going");
+  const other = given.find(arg => !harmless.test(arg));
+  if (other !== undefined && args.includes("--lower-baseline")) {
+    console.error(`rust-mordant: with ${other} the run does not build what the baseline covers`);
+    process.exit(1);
+  }
+  process.exit(mordant(TARGETS, ["--keep-going", ...(other === undefined ? ["--deny-stale-baseline"] : []), ...given]));
 }
 
 // Write mode replaces a crate's section from every rustc process, and a run
 // over several targets has one process per crate per target: the last one to
 // finish wins, and an entry only another target has is lost. So each target
 // writes a baseline of its own, and a count is the largest any target
-// recorded, which is what every process of a later run is held to. `unused_pub`
-// is the other way round: only a run over all the targets sees every use, and
-// `cargo mordant` writes its entries itself, once, after the build.
+// recorded, which is what every process of a later run is held to. The workspace
+// lints are the other way round: only a run over all the targets sees everything,
+// and `cargo mordant` writes their entries itself, once, after the build.
+const listed = spawnSync(join(bin, "cargo-mordant"), ["--list-workspace-lints"], { encoding: "utf8" });
+if (listed.status !== 0) {
+  console.error(`rust-mordant: --list-workspace-lints failed: ${listed.error?.message ?? listed.stderr}`);
+  process.exit(1);
+}
+const isOfWorkspace = (key: string) => listed.stdout.split("\n").includes(key.split(":")[0]);
 type Doc = Record<string, Record<string, number>>;
 const config = readFileSync(join(repo, "mordant.toml"), "utf8");
 const scratch = "target/mordant/baseline";
@@ -91,28 +143,39 @@ const record = (section: string, key: string, count: number) => {
 for (const target of TARGETS) {
   for (const [section, entries] of Object.entries(write(target, [target]))) {
     for (const [key, count] of Object.entries(entries)) {
-      if (!key.startsWith("unused_pub:")) record(section, key, count);
+      if (!isOfWorkspace(key)) record(section, key, count);
     }
   }
 }
 for (const [section, entries] of Object.entries(write("all", TARGETS))) {
   for (const [key, count] of Object.entries(entries)) {
-    if (key.startsWith("unused_pub:")) record(section, key, count);
+    if (isOfWorkspace(key)) record(section, key, count);
   }
 }
 
-// As mordant writes it: sections and keys in byte order, a blank line between sections.
-const text = Object.keys(merged)
-  .sort()
-  .map(section => {
-    const entries = merged[section];
-    const lines = Object.keys(entries)
-      .sort()
-      .map(key => `${JSON.stringify(key)} = ${entries[key]}`);
+// As mordant writes it: a file for each key, with sections and keys in byte order.
+const parts: Record<string, Doc> = {};
+for (const section of Object.keys(merged).sort()) {
+  for (const key of Object.keys(merged[section]).sort()) {
+    const colon = key.indexOf(":");
+    const part = join(key.slice(0, colon), `${key.slice(colon + 1).replace(/[/\\:]/g, ".")}.toml`);
+    ((parts[part] ??= {})[section] ??= {})[key] = merged[section][key];
+  }
+}
+const baseline = join(repo, "mordant-baseline");
+mkdirSync(baseline, { recursive: true });
+writeFileSync(join(baseline, ".keep"), "");
+for (const entry of readdirSync(baseline, { withFileTypes: true })) {
+  if (entry.isDirectory()) rmSync(join(baseline, entry.name), { recursive: true });
+}
+for (const [part, doc] of Object.entries(parts)) {
+  const tables = Object.entries(doc).map(([section, entries]) => {
     // A binary's section is `crate (bin name)`, which is not a bare key.
     const header = /^[A-Za-z0-9_-]+$/.test(section) ? section : JSON.stringify(section);
-    return `[${header}]\n${lines.join("\n")}\n`;
-  })
-  .join("\n");
-writeFileSync(join(repo, "mordant-baseline.toml"), text);
-console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline.toml (${Object.keys(merged).length} sections)`);
+    const lines = Object.entries(entries).map(([key, count]) => `${JSON.stringify(key)} = ${count}\n`);
+    return `[${header}]\n${lines.join("")}`;
+  });
+  mkdirSync(dirname(join(baseline, part)), { recursive: true });
+  writeFileSync(join(baseline, part), tables.join("\n"));
+}
+console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline (${Object.keys(parts).length} files)`);

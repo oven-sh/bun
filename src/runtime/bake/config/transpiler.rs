@@ -11,11 +11,12 @@ impl Framework {
     pub(crate) fn init_transpiler<'a>(
         &self,
         arena: &'a Arena,
-        log: &mut bun_ast::Log,
+        log: &'a bun_ast::Log,
         mode: Mode,
         renderer: Graph,
         bundler_view: &Arc<bun_bundler::bake_types::Framework>,
         bundler_options: &BuildConfigSubset,
+        cli_args: &Arc<bun_schema::api::TransformOptions>,
     ) -> crate::Result<bun_bundler::Transpiler<'a>> {
         // `ASTMemoryAllocator::enter` returns an RAII `Scope` whose `Drop`
         // runs `exit()` at end-of-fn.
@@ -31,6 +32,7 @@ impl Framework {
             None,
         )?;
 
+        out.options.cli_args = Some(Arc::clone(cli_args));
         out.options.target = match renderer {
             Graph::Client => bun_ast::Target::Browser,
             Graph::Server | Graph::Ssr => bun_ast::Target::Bun,
@@ -40,7 +42,6 @@ impl Framework {
             Graph::Server | Graph::Ssr => Box::default(),
         };
         out.options.entry_points = Box::default();
-        out.options.log = log;
         out.options.output_format = mode.output_format();
         out.options.out_extensions = bun_collections::StringHashMap::new();
         out.options.hot_module_reloading = mode == Mode::Development;
@@ -60,18 +61,18 @@ impl Framework {
             out.options.target.default_conditions(),
             out.options.target.is_server_side(),
             &[],
-        )?;
+        );
         if renderer == Graph::Server && self.server_components.is_some() {
-            out.options.conditions.append_slice(&[b"react-server"])?;
+            out.options.conditions.append_slice(&[b"react-server"]);
         }
         if mode == Mode::Development {
             // Support `esm-env` package using this condition.
-            out.options.conditions.append_slice(&[b"development"])?;
+            out.options.conditions.append_slice(&[b"development"]);
         }
         // Ensure "node" condition is included for server-side rendering
         // This helps with package.json imports field resolution
         if renderer == Graph::Server || renderer == Graph::Ssr {
-            out.options.conditions.append_slice(&[b"node"])?;
+            out.options.conditions.append_slice(&[b"node"]);
         }
 
         out.options.production = mode != Mode::Development;
@@ -82,6 +83,9 @@ impl Framework {
         out.options.minify_identifiers = minify(bundler_options.minify_identifiers);
         out.options.minify_whitespace = minify(bundler_options.minify_whitespace);
         out.options.css_chunking = true;
+        if mode == Mode::Development {
+            out.options.css_target = crate::cli::arguments::css_target(&cli_args.serve_css_target);
+        }
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;
 
@@ -96,15 +100,23 @@ impl Framework {
             out.options.env.behavior = bundler_options.env;
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
+        out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.node_env = match mode {
+            Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
+            Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
+        };
         // The resolver crate carries a FORWARD_DECL subset of
         // `BundleOptions`, so re-project via the dedicated helper rather than
         // `Clone`.
         out.sync_resolver_opts();
 
-        out.configure_linker();
+        out.configure_from_tsconfig();
+        if let Some(jsx) = &cli_args.jsx
+            && cli_args.tsconfig_override.is_none()
+        {
+            out.inherit_stated_jsx(jsx);
+        }
         out.configure_defines()?;
-
-        out.options.jsx.development = mode == Mode::Development;
 
         add_import_meta_defines(
             &mut out.options.define,
@@ -113,23 +125,26 @@ impl Framework {
                 Graph::Client => Side::Client,
                 Graph::Server | Graph::Ssr => Side::Server,
             },
-        )?;
+        );
 
         if !bundler_options.define.keys.is_empty() {
             debug_assert_eq!(
                 bundler_options.define.keys.len(),
                 bundler_options.define.values.len()
             );
-            use bun_bundler::DefineDataExt;
+            use bun_bundler::defines::{insert_define, parse_define_expr};
             for (k, v) in bundler_options
                 .define
                 .keys
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                let parsed =
-                    bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
-                out.options.define.insert(k, parsed)?;
+                insert_define(
+                    &mut out.options.define,
+                    k,
+                    parse_define_expr(v, log, arena)?,
+                    log,
+                );
             }
         }
 
@@ -151,7 +166,7 @@ pub(crate) fn add_import_meta_defines(
     define: &mut bun_bundler::options::Define,
     mode: Mode,
     side: Side,
-) -> crate::Result<()> {
+) {
     use bun_ast::E::EString;
 
     use bun_bundler::defines::DefineData;
@@ -166,30 +181,28 @@ pub(crate) fn add_import_meta_defines(
     // NOTE: `HTMLBundle::on_plugins_resolved` (the `Bun.serve` path without the
     // HMR dev server) mirrors this key list; add new keys in both places.
     define.insert(
-        b"import.meta.env.DEV",
+        &[b"import", b"meta", b"env", b"DEV"],
         DefineData::init_boolean(mode == Mode::Development),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.PROD",
+        &[b"import", b"meta", b"env", b"PROD"],
         DefineData::init_boolean(mode != Mode::Development),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.MODE",
+        &[b"import", b"meta", b"env", b"MODE"],
         DefineData::init_static_string(match mode {
             Mode::Development => &MODE_DEVELOPMENT,
             Mode::ProductionStatic => &MODE_PRODUCTION,
         }),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.SSR",
+        &[b"import", b"meta", b"env", b"SSR"],
         DefineData::init_boolean(side == Side::Server),
-    )?;
+    );
 
     // To indicate a static build, `STATIC` is set to true then.
     define.insert(
-        b"import.meta.env.STATIC",
+        &[b"import", b"meta", b"env", b"STATIC"],
         DefineData::init_boolean(mode == Mode::ProductionStatic),
-    )?;
-
-    Ok(())
+    );
 }

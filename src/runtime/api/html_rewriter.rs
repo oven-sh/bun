@@ -1,23 +1,26 @@
 //! HTMLRewriter API — wraps lol-html for JS.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, CommonAbortReason, CommonAbortReasonExt as _, GlobalRef, JSGlobalObject,
-    JSPromise, JSValue, JsCell, JsCellRefExt as _, JsRef, JsResult, SystemError, bun_string_jsc,
+    JSPromise, JSValue, JsCell, JsRef, JsResult, SystemError, bun_string_jsc,
 };
 
+use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
 use bun_collections::ByteVecExt;
 use bun_collections::smallvec::SmallVec;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
-use bun_ptr::{AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, RefPtr};
+use bun_ptr::{
+    AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, OptionCellExt as _, RefPtr,
+    VecCellExt as _,
+};
 use bun_sys::Error as SysError;
 
-use crate::api::native_promise_context;
+use crate::api::native_promise_context::{self, Claim, DeferredDerefTask};
 use crate::generated_bindgen::html_rewriter::{
     AttributeIteratorResult, ContentOptions, js_AttributeIterator, js_Comment, js_DocEnd,
     js_DocType, js_Element, js_EndTag, js_HTMLRewriter, js_HTMLRewriterTransform, js_TextChunk,
@@ -27,15 +30,15 @@ use crate::generated_bindgen::html_rewriter_internals::{
     Bun__HTMLRewriter__onRejectInputStream, Bun__HTMLRewriter__onResolveInputStream,
 };
 use crate::generated_bindgen::response::js_Response;
-use crate::webcore::blob::SizeType as BlobSizeType;
+use crate::webcore::blob::{BodyFacts, SizeType as BlobSizeType};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::streams::{
-    self, SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
+    SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
 };
 use crate::webcore::{self, ByteStream, DrainResult, ReadableStream, Response, SinkHandle};
 use bun_core::{EncodedSlice, String as BunString};
 use bun_jsc::EncodedSliceJsc as _;
-use lol_html::errors::RewritingError;
+use lol_html::errors::{MemoryLimitExceededError, RewritingError};
 use lol_html::html_content::{self as lol, UserData as _};
 
 // Lifetime-erased so a wrapper's `DetachablePtr` can hold the unit while a [`LentUnit`] lives.
@@ -215,7 +218,7 @@ impl HTMLRewriter {
                 enable_esi_tags: false,
                 adjust_charset_on_meta_tag: false,
             },
-            bun_bundler::HTMLScanner::OutputSink::Buffer(BackRef::new(&pipe.output_buffer)),
+            OutputSink::Buffer(BackRef::new(&pipe.output_buffer)),
         ))
     }
 
@@ -257,12 +260,12 @@ impl HTMLRewriter {
             BunString::EMPTY,
             false,
         ));
-        let noun = if is_string {
-            "a string"
+        let return_type = if is_string {
+            SyncReturnType::String
         } else {
-            "an ArrayBuffer"
+            SyncReturnType::ArrayBuffer
         };
-        let out = RewriterPipe::init(self, this_value, &cx, &response, Some(noun))?;
+        let out = RewriterPipe::init(self, this_value, &cx, &response, Some(return_type))?;
         let Some(out_response) = js_Response::from_js(&out) else {
             return Ok(out);
         };
@@ -280,7 +283,15 @@ impl HTMLRewriter {
 
 // ─────────────────────────── RewriterPipe ────────────────────────────────
 
-type LolRewriter = lol_html::HtmlRewriter<'static, bun_bundler::HTMLScanner::OutputSink<'static>>;
+type LolRewriter = lol_html::HtmlRewriter<'static, OutputSink<'static>>;
+
+#[derive(Clone, Copy, strum::IntoStaticStr)]
+enum SyncReturnType {
+    #[strum(serialize = "a string")]
+    String,
+    #[strum(serialize = "an ArrayBuffer")]
+    ArrayBuffer,
+}
 
 enum State {
     Idle(Box<LolRewriter>),
@@ -324,7 +335,7 @@ enum Output {
     /// The pending body, which `.text()`, `Bun.write` or the like wants whole.
     Buffering,
     /// Kept alive by the cell's `outputStream` slot.
-    Stream(BackRef<ByteStream>),
+    Stream(BackRef<webcore::byte_stream::Source>),
     /// It has ended, failed or been cancelled. A handler can still settle.
     Over,
 }
@@ -346,14 +357,14 @@ enum PullPacing {
 
 /// [`RewriterPipe::schedule_background_pull`]'s task.
 pub(crate) struct RewriterPipeBackgroundPull;
-impl bun_event_loop::RefTask for RewriterPipeBackgroundPull {
+impl bun_event_loop::Taskable for RewriterPipeBackgroundPull {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::HTMLRewriterBackgroundPull;
-    type Ref = RefPtr<RewriterPipe>;
-    fn release_unrun(pipe: Self::Ref) {
+    type Payload = RefPtr<RewriterPipe>;
+    fn release_unrun(pipe: Self::Payload) {
         pipe.background_pull_root.set(None);
     }
     /// See [`RewriterPipe::run_background_pull`].
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -364,31 +375,31 @@ impl bun_event_loop::RefTask for RewriterPipeBackgroundPull {
 pub struct RewriterPipe {
     global: GlobalRef,
     /// Its slots root the response, both streams and the handlers. Weak: other owners of the pipe outlive it.
-    pub(crate) cell: JsCell<JsRef>,
+    pub(crate) cell: JsRef,
     /// The context of the script that called `transform()`.
     script_context: bun_jsc::ContextId,
-    /// What `transform()` has to return synchronously ("a string"), so no handler may suspend.
-    sync_only_noun: Option<&'static str>,
+    /// What `transform()` has to return synchronously, so no handler may suspend.
+    sync_return_type: Option<SyncReturnType>,
     state: JsCell<State>,
 
     input_source: Cell<SourceHandle>,
     input_end: Cell<InputEnd>,
     /// Bytes accepted from the input that lol-html has not been given yet.
-    pending_input: JsCell<Vec<u8>>,
+    pending_input: Cell<Vec<u8>>,
     /// The cell, while a [`Self::run_background_pull`] task is in the event-loop queue.
-    background_pull_root: JsCell<Option<jsc::ProtectedJSValue>>,
+    background_pull_root: Cell<Option<jsc::ProtectedJSValue>>,
     /// Cleared when a reader drives the input before that task runs.
     background_pull_armed: Cell<bool>,
 
     output: Cell<Output>,
     /// What lol-html has emitted and `output` has not been given yet.
-    output_buffer: JsCell<Vec<u8>>,
+    output_buffer: OutputBuffer,
     /// Reaches the output body after the `Response` wrapper is swept along with the cell.
-    response: JsCell<Option<RefPtr<Response>>>,
+    response: RefPtr<Response>,
     /// Slots whose callback has run. Reused, so the array grows with the open elements only.
     free_end_tag_slots: JsCell<Vec<EndTagSlot>>,
     /// The `flush(true)` promise of a JS source.
-    pending_flush: JsCell<WritablePending>,
+    pending_flush: WritablePending,
 
     ref_count: Cell<u32>,
     /// The JS-pump controller's ref, until it detaches.
@@ -444,12 +455,11 @@ impl RewriterPipe {
 
     /// With `cancel`, the source is told that its consumer is gone. That re-enters: call [`Self::stop`] first.
     fn detach_input_source(&self, cancel: Option<JSValue>) -> SourceHandle {
-        let mut src = self.input_source.replace(SourceHandle::None);
-        let mut upstream = src;
+        let upstream = self.input_source.take();
         if let (Some(reason), SourceHandle::JSController(_)) = (cancel, upstream) {
             upstream.cancel(reason);
         }
-        src.detach(&self.global);
+        upstream.detach(&self.global);
         if cancel.is_some() {
             match upstream {
                 SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) => {
@@ -468,8 +478,8 @@ impl RewriterPipe {
             return;
         };
         match src {
-            SourceHandle::ByteStream(bs) => bs.parent_const().set_sink_owner(JSValue::UNDEFINED),
-            SourceHandle::FileReader(fr) => fr.parent_const().set_sink_owner(JSValue::UNDEFINED),
+            SourceHandle::ByteStream(bs) => bs.set_sink_owner(JSValue::UNDEFINED),
+            SourceHandle::FileReader(fr) => fr.set_sink_owner(JSValue::UNDEFINED),
             _ => {}
         }
         js_HTMLRewriterTransform::input_stream_set_cached(cell, &self.global, JSValue::UNDEFINED);
@@ -478,8 +488,8 @@ impl RewriterPipe {
     fn detach_output(&self) {
         if let Output::Stream(out) = self.output.get() {
             self.output.set(Output::Over);
-            out.parent_const().set_owner(JSValue::UNDEFINED);
-            out.parent_const().producer.set(SourceHandle::None);
+            out.set_owner(JSValue::UNDEFINED);
+            out.producer.set(SourceHandle::None);
         }
     }
 
@@ -501,7 +511,7 @@ impl RewriterPipe {
     }
 
     fn demand(&self) -> Demand {
-        let staged = self.output_buffer.get().len() as BlobSizeType;
+        let staged = self.output_buffer.bytes.get().len() as BlobSizeType;
         let out = match self.output.get() {
             Output::Stream(out) => out,
             Output::Unread if staged > Self::HIGH_WATER_MARK => return Demand::Unobserved,
@@ -512,7 +522,7 @@ impl RewriterPipe {
         }
         // A body-mixin collector grows `buffered` deliberately until Done.
         if staged + out.buffered.held_len() as BlobSizeType <= Self::HIGH_WATER_MARK
-            || out.buffer_action.get().is_some()
+            || out.buffer_action.is_some()
         {
             return Demand::More;
         }
@@ -538,52 +548,44 @@ impl RewriterPipe {
         rewriter_value: JSValue,
         cx: &bun_jsc::JsThread<'_>,
         original: &Response,
-        sync_only_noun: Option<&'static str>,
+        sync_return_type: Option<SyncReturnType>,
     ) -> JsResult<JSValue> {
         // https://github.com/oven-sh/bun/issues/3334
-        let headers = original.clone_init_headers(cx.global())?;
+        let headers = original.clone_init_headers();
 
+        let result = RefPtr::new(Response::default());
         let pipe = RefPtr::new(RewriterPipe {
             global: GlobalRef::from(cx.global()),
-            cell: JsCell::new(JsRef::empty()),
+            cell: JsRef::empty(),
             script_context: cx.context().id(),
-            sync_only_noun,
+            sync_return_type,
             state: JsCell::new(State::Done),
             input_source: Cell::new(SourceHandle::None),
             input_end: Cell::new(InputEnd::Open),
-            pending_input: JsCell::new(Vec::new()),
-            background_pull_root: JsCell::new(None),
+            pending_input: Cell::new(Vec::new()),
+            background_pull_root: Cell::new(None),
             background_pull_armed: Cell::new(false),
             output: Cell::new(Output::Unread),
-            output_buffer: JsCell::new(Vec::new()),
-            response: JsCell::new(None),
+            output_buffer: OutputBuffer::default(),
+            response: result.clone(),
             free_end_tag_slots: JsCell::new(Vec::new()),
-            pending_flush: JsCell::new(WritablePending::default()),
+            pending_flush: WritablePending::default(),
             ref_count: Cell::new(1),
             pump_ref: Cell::new(None),
         });
-        let this = BackRef::from(pipe.as_non_null());
+        let this = BackRef::new(&*pipe);
         this.state.set(State::Idle(rewriter.lol_rewriter(this)));
 
         // The output stream is created when something reads `.body`.
-        let result = RefPtr::new(Response::init(
-            webcore::response::Init {
-                status_code: 200,
-                ..Default::default()
-            },
-            webcore::Body::new({
-                let mut pv = webcore::body::PendingValue::new(cx.global());
-                pv.task = Some(pipe.as_non_null().cast::<c_void>());
-                pv.on_start_buffering = Some(RewriterPipe::on_start_buffering);
-                pv.on_start_streaming = Some(RewriterPipe::on_start_streaming);
-                pv.on_readable_stream_available = Some(RewriterPipe::on_readable_stream_available);
-                pv.producer = SourceHandle::HTMLRewriter(this);
-                webcore::body::Value::Locked(pv)
-            }),
-            BunString::EMPTY,
-            false,
-        ));
-        this.response.set(Some(result.clone()));
+        let mut pv = webcore::body::PendingValue::new(cx.global());
+        pv.body_source = Some(webcore::body::BodySourceHandle::HTMLRewriter(this));
+        // The output is as decoded as the input. It isn't the string the input may have been.
+        pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
+        // An input without a header list still has its type with its body.
+        if original.get_init_headers().is_none() {
+            pv.set_content_type(original.get_body_value().content_type().clone());
+        }
+        *result.get_body_value() = webcore::body::Value::Locked(pv);
 
         result.set_init(
             original.get_method(),
@@ -613,7 +615,7 @@ impl RewriterPipe {
 
         Self::wire_input(this, cell, cx, value, owned_readable_stream)?;
 
-        // Only a `sync_only_noun` rewrite leaves its error here.
+        // Only a `sync_return_type` rewrite leaves its error here.
         if let Some(err) = this.take_handler_error() {
             return Err(cx.global().throw_value(err));
         }
@@ -639,7 +641,7 @@ impl RewriterPipe {
             }
         }
 
-        // The bytes are in memory. `sync_only_noun` always lands here.
+        // The bytes are in memory. `sync_return_type` always lands here.
         let Some(stream) = stream else {
             // Encodes a string body as UTF-8.
             let any_blob = value.use_as_any_blob();
@@ -661,7 +663,7 @@ impl RewriterPipe {
             return Err(cx.global().throw_value(err.to_error_instance(cx.global())));
         }
 
-        js_HTMLRewriterTransform::input_stream_set_cached(cell, cx.global(), stream.value);
+        js_HTMLRewriterTransform::input_stream_set_cached(cell, cx.global(), stream.value());
         *value = webcore::body::Value::Used;
 
         let sink_handle = SinkHandle::HTMLRewriter(this);
@@ -677,7 +679,15 @@ impl RewriterPipe {
         }
 
         this.pump_ref.set(Some(this.pin()));
-        let pump = ReadableSinkController::assign_to_stream(cx.global(), stream.value, this.into());
+        // SAFETY: `pump_ref` keeps the pipe alive until the controller detaches, and frees it inline only in the
+        // heap's last sweep, when no call follows.
+        let controller = unsafe { ReadableSinkController::create(cx.global(), this.into()) };
+        let pump = ReadableSinkController::assign_to_stream(
+            cx.global(),
+            stream.value(),
+            controller,
+            &this.input_source,
+        );
 
         // Neither an error nor a promise: the stream drained inside `assign_to_stream`.
         let mut err = pump.to_error();
@@ -715,16 +725,14 @@ impl RewriterPipe {
         );
     }
 
-    fn on_start_buffering(ctx: NonNull<c_void>) {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        this.output.set(Output::Buffering);
-        this.resume();
+    pub(crate) fn on_start_buffering(&self) {
+        self.output.set(Output::Buffering);
+        self.resume();
     }
 
     /// For an entry point that runs JS, which can get the cell swept mid-call.
     fn pin(&self) -> PipePin {
-        self.ref_();
-        PipePin(BackRef::new(self))
+        PipePin(self.ref_guard())
     }
 
     /// Continues from the event loop, so an unread rewrite still runs its handlers, one chunk per turn.
@@ -735,7 +743,7 @@ impl RewriterPipe {
 
     #[inline(never)]
     fn queue_background_pull(&self) {
-        if self.background_pull_root.get().is_some() {
+        if self.background_pull_root.is_some() {
             return;
         }
         let vm = self.global.bun_vm();
@@ -745,9 +753,9 @@ impl RewriterPipe {
         // Nothing else may reach the cell until then.
         self.background_pull_root
             .set(Some(self.cell.get_or_undefined().protected()));
-        vm.enqueue_task(
-            bun_event_loop::Task::from_ref::<RewriterPipeBackgroundPull>(self.ref_guard()),
-        );
+        vm.enqueue_task(bun_event_loop::Task::new::<RewriterPipeBackgroundPull>(
+            self.ref_guard(),
+        ));
     }
 
     pub(crate) fn run_background_pull(&self) {
@@ -765,9 +773,8 @@ impl RewriterPipe {
         }
     }
 
-    fn on_start_streaming(ctx: NonNull<c_void>) -> DrainResult {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        let list = this.output_buffer.replace(Vec::new());
+    pub(crate) fn on_start_streaming(&self) -> DrainResult {
+        let list = self.output_buffer.bytes.replace(Vec::new());
         if list.is_empty() {
             return DrainResult::EstimatedSize(0);
         }
@@ -778,24 +785,22 @@ impl RewriterPipe {
         }
     }
 
-    fn on_readable_stream_available(
-        ctx: NonNull<c_void>,
+    pub(crate) fn on_readable_stream_available(
+        &self,
         global_this: &JSGlobalObject,
         readable: ReadableStream,
+        source: &jsc::WrapperGuard<'_, webcore::byte_stream::Source>,
     ) {
-        let this = BackRef::from(ctx.cast::<RewriterPipe>());
-        let Some(cell) = this.cell.try_get() else {
+        let Some(cell) = self.cell.try_get() else {
             return;
         };
-        if let Some(bytes) = readable.ptr.bytes() {
-            // The stream roots the cell, so its `producer` cannot outlive the pipe.
-            bytes.parent_const().set_owner(cell);
-            this.output.set(Output::Stream(bytes));
-        }
-        js_HTMLRewriterTransform::output_stream_set_cached(cell, global_this, readable.value);
+        // The stream roots the cell, so its `producer` cannot outlive the pipe.
+        source.set_owner(cell);
+        self.output.set(Output::Stream(BackRef::new(source)));
+        js_HTMLRewriterTransform::output_stream_set_cached(cell, global_this, readable.value());
     }
 
-    pub fn write(&self, data: &StreamResult<'_>) -> Writable {
+    pub fn write(&self, data: &StreamResult<'_>) -> Writable<'static> {
         let _pin = self.pin();
         let bytes = data.slice();
         let len = bytes.len() as BlobSizeType;
@@ -811,13 +816,13 @@ impl RewriterPipe {
             return Writable::Done;
         }
         if self.is_blocked() {
-            self.pending_input.with_mut(|v| v.extend_from_slice(bytes));
+            self.pending_input.extend_from_slice(bytes);
             return held();
         }
-        let fed = if self.pending_input.get().is_empty() {
+        let fed = if self.pending_input.is_empty() {
             self.feed(bytes)
         } else {
-            self.pending_input.with_mut(|v| v.extend_from_slice(bytes));
+            self.pending_input.extend_from_slice(bytes);
             self.feed_held()
         };
         if self.is_over() {
@@ -835,7 +840,7 @@ impl RewriterPipe {
 
     /// For a chunk that script holds: a handler can shrink or transfer its buffer while lol-html reads it.
     #[inline(never)]
-    pub(crate) fn write_copy(&self, bytes: &[u8]) -> Writable {
+    fn write_copy(&self, bytes: &[u8]) -> Writable<'static> {
         let copy = SmallVec::<[u8; 1024]>::from_slice(bytes);
         self.write(&StreamResult::Temporary(&copy))
     }
@@ -859,7 +864,7 @@ impl RewriterPipe {
                 StreamError::AbortReason(r) => webcore::body::ValueError::AbortReason(r),
             };
             self.fail(value_error);
-        } else if !self.is_idle() || !self.pending_input.get().is_empty() {
+        } else if !self.is_idle() || !self.pending_input.is_empty() {
             self.input_end.set(InputEnd::Ended);
         } else {
             self.end_rewrite();
@@ -873,6 +878,10 @@ impl RewriterPipe {
             let _pin = self.pin();
             self.advance(PullPacing::YieldIfUnobserved);
         }
+    }
+
+    pub(crate) fn has_all_input(&self) -> bool {
+        self.input_end.get() == InputEnd::Ended
     }
 
     pub fn cancel_from_output(&self, _err: Option<SysError>) {
@@ -897,7 +906,7 @@ impl RewriterPipe {
 
     /// Something waits for [`Self::advance`], and the consumer has nothing to drain: it will not signal.
     fn is_stalled(&self) -> bool {
-        (!self.pending_input.get().is_empty()
+        (!self.pending_input.is_empty()
             || self.input_end.get() == InputEnd::Ended
             || self.flush_waits())
             && match self.output.get() {
@@ -905,22 +914,19 @@ impl RewriterPipe {
                 Output::Unread | Output::Over => false,
                 Output::Buffering => true,
                 Output::Stream(out) => {
-                    out.buffer_action.get().is_some()
+                    out.buffer_action.is_some()
                         || (out.buffered.is_empty() && self.has_reader(&out))
                 }
             }
     }
 
     fn flush_waits(&self) -> bool {
-        self.pending_flush.get().state == streams::PendingState::Pending
+        self.pending_flush.is_pending()
     }
 
     /// Lets go of a direct stream's `pull()` that waits in `flush(true)`, so the pump promise can settle.
     fn release_flush(&self) {
-        self.pending_flush.with_mut(|p| {
-            p.result = Writable::Done;
-            p.run();
-        });
+        self.pending_flush.end();
     }
 
     /// `true`: idle again, ready for input. Inline: one frame less per link in a chain of rewriters.
@@ -990,6 +996,11 @@ impl RewriterPipe {
     /// Out of line: the frame of `drive` repeats down a chain of rewriters.
     #[inline(never)]
     fn leave_completed(&self, rewriter: Box<LolRewriter>) -> Option<Then> {
+        if self.output_buffer.is_incomplete.get() {
+            let e = RewritingError::MemoryLimitExceeded(MemoryLimitExceededError);
+            self.leave_interrupted(rewriter, e);
+            return None;
+        }
         let State::Running { then, .. } = self.state.replace(State::Done) else {
             return None;
         };
@@ -1040,6 +1051,12 @@ impl RewriterPipe {
                     rewriter,
                 });
                 self.begin_suspension();
+                if self.output_buffer.is_incomplete.get() {
+                    let message = MemoryLimitExceededError.to_string();
+                    self.fail(webcore::body::ValueError::Message(BunString::clone_utf8(
+                        message.as_bytes(),
+                    )));
+                }
             }
             (e, _) => self.on_rewriting_error(&e),
         }
@@ -1117,23 +1134,26 @@ impl RewriterPipe {
 
     fn flush_output(&self) {
         if let Output::Stream(out) = self.output.get()
-            && !self.output_buffer.get().is_empty()
+            && !self.output_buffer.bytes.get().is_empty()
         {
-            out.on_data(StreamResult::Owned(self.output_buffer.take()));
+            let chunk = StreamResult::Owned(self.output_buffer.bytes.take());
+            if out.try_on_data(chunk).is_err() {
+                self.output_buffer.is_incomplete.set(true);
+            }
         }
     }
 
     /// `None`: a late end or error must not bring a used body back.
     fn response_to_settle(&self) -> Option<&Response> {
         let late = matches!(self.output.replace(Output::Over), Output::Over);
-        (self.response.get().as_deref()).filter(|response| {
-            !late || !matches!(response.get_body_value(), webcore::body::Value::Used)
-        })
+        let response = &*self.response;
+        (!late || !matches!(response.get_body_value(), webcore::body::Value::Used))
+            .then_some(response)
     }
 
     fn finish(&self) {
         self.release_when_over();
-        self.pending_flush.with_mut(|p| p.run());
+        self.pending_flush.run();
         if let Output::Stream(out) = self.output.get() {
             out.on_data(StreamResult::Done);
             return self.detach_output();
@@ -1141,24 +1161,11 @@ impl RewriterPipe {
         let Some(response) = self.response_to_settle() else {
             return;
         };
-        // For a waiting `.blob()`'s content type.
-        let headers = response.get_fetch_headers().map(NonNull::from);
-        let body_value = response.get_body_value();
-        let bytes = self.output_buffer.replace(Vec::new());
-        let mut prev_value = core::mem::replace(
-            body_value,
-            webcore::body::Value::InternalBlob(webcore::InternalBlob {
-                bytes,
-                was_string: false,
-            }),
-        );
+        let bytes = self.output_buffer.bytes.replace(Vec::new());
         let context = self.global.bun_vm().context_of(self.script_context);
-        let _ = webcore::body::Value::resolve(
-            &mut prev_value,
-            body_value,
-            &self.global.js_thread(context),
-            headers,
-        );
+        let _ = response
+            .get_body_value()
+            .fulfill(bytes, &self.global.js_thread(context));
     }
 
     /// `false`: the reader's drain signal or the background pull takes over.
@@ -1175,7 +1182,7 @@ impl RewriterPipe {
 
     /// The rewriter is idle and nothing holds it back: feeds what is held, then ends or pulls.
     fn advance(&self, pacing: PullPacing) {
-        let drain = || self.pending_input.get().is_empty() || self.feed_held();
+        let drain = || self.pending_input.is_empty() || self.feed_held();
         if !drain() {
             return;
         }
@@ -1191,11 +1198,11 @@ impl RewriterPipe {
             return;
         }
         self.background_pull_armed.set(false);
-        if !self.pending_input.get().is_empty() && self.is_stalled() {
+        if !self.pending_input.is_empty() && self.is_stalled() {
             self.queue_background_pull();
         }
         self.input_source.get().ready(None, None);
-        self.pending_flush.with_mut(|p| p.run());
+        self.pending_flush.run();
     }
 
     #[cold]
@@ -1203,7 +1210,7 @@ impl RewriterPipe {
         let captured = self.take_handler_error();
         // The call can hit the memory limit after a handler suspended. lol-html parks nothing then.
         self.take_suspension_promise();
-        if self.sync_only_noun.is_some() {
+        if self.sync_return_type.is_some() {
             // `init()` is still on the stack; make `transform()` throw.
             return self.set_handler_error(
                 captured.unwrap_or_else(|| create_lolhtml_error(&self.global, e)),
@@ -1227,6 +1234,9 @@ impl RewriterPipe {
 
     #[inline(never)]
     fn begin_suspension(&self) {
+        if self.global.has_pending_termination_exception() {
+            return;
+        }
         // The context roots the cell, and queues `abandon_suspension` if it is collected with the promise.
         let Some(promise) = self.take_suspension_promise() else {
             return self.abandon_suspension();
@@ -1282,19 +1292,13 @@ impl RewriterPipe {
 
 /// A ref that leaves the free to the event loop: whoever is on the stack may still dispatch into the pipe.
 #[must_use = "dropping immediately releases the ref"]
-struct PipePin(BackRef<RewriterPipe>);
+struct PipePin(RefPtr<RewriterPipe>);
 
 impl Drop for PipePin {
     fn drop(&mut self) {
-        let refs = self.0.ref_count.get();
-        if refs > 1 {
-            self.0.ref_count.set(refs - 1);
-            return;
+        if self.0.ref_count.get() == 1 {
+            DeferredDerefTask::schedule(Claim::HTMLRewriterPipeFree(self.0.clone()));
         }
-        native_promise_context::DeferredDerefTask::schedule(
-            self.0.as_const_ptr().cast_mut().cast(),
-            native_promise_context::Tag::HTMLRewriterPipeFree,
-        );
     }
 }
 
@@ -1303,56 +1307,41 @@ impl Drop for PipePin {
 impl crate::webcore::sink::JsSinkType for RewriterPipe {
     const NAME: &'static str = "HTMLRewriterSink";
 
-    type Entered<'a> = &'a Self;
-    unsafe fn enter<'a>(this: NonNull<Self>) -> &'a Self {
-        // SAFETY: trait contract.
-        unsafe { this.as_ref() }
-    }
-
     fn memory_cost(&self) -> usize {
-        self.pending_input.get().capacity() + self.output_buffer.get().capacity()
+        self.pending_input.capacity() + self.output_buffer.bytes.get().capacity()
     }
-    fn write_bytes(this: &mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable {
-        this.write_copy(data.slice())
+    fn write_bytes(&self, data: &StreamResult<'_>) -> Writable<'_> {
+        self.write_copy(data.slice())
     }
-    fn write_utf16(this: &mut Self::Entered<'_>, text: &[u16]) -> Writable {
+    fn write_utf16(&self, text: &[u16]) -> Writable<'_> {
         let mut buf = Vec::new();
         let _ = buf.write_utf16(text);
-        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+        self.write(&StreamResult::Temporary(&buf))
     }
-    fn write_latin1(this: &mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable {
+    fn write_latin1(&self, data: &StreamResult<'_>) -> Writable<'_> {
         let bytes = data.slice();
         if bun_core::strings::is_all_ascii(bytes) {
-            return RewriterPipe::write(this, data);
+            return self.write(data);
         }
         let mut buf = Vec::new();
         let _ = buf.write_latin1(bytes);
-        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+        self.write(&StreamResult::Temporary(&buf))
     }
-    fn end(this: &mut Self::Entered<'_>, err: Option<SysError>) -> bun_sys::Result<()> {
-        this.end_from_stream(err.map(StreamError::Error));
+    fn end(&self, err: Option<SysError>) -> bun_sys::Result<()> {
+        self.end_from_stream(err.map(StreamError::Error));
         bun_sys::Result::Ok(())
     }
-    fn end_from_js(
-        this: &mut Self::Entered<'_>,
-        _cx: &bun_jsc::JsThread<'_>,
-    ) -> bun_sys::Result<JSValue> {
-        this.end_from_stream(None);
+    fn end_from_js(&self, _cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+        self.end_from_stream(None);
         bun_sys::Result::Ok(JSValue::js_number(0.0))
     }
-    fn flush_from_js(
-        this: &mut Self::Entered<'_>,
-        cx: &bun_jsc::JsThread<'_>,
-        wait: bool,
-    ) -> bun_sys::Result<JSValue> {
-        if this.flush_waits() {
-            return bun_sys::Result::Ok(this.pending_flush.with_mut(|p| p.promise(cx)));
+    fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, wait: bool) -> bun_sys::Result<JSValue> {
+        if self.flush_waits() {
+            return bun_sys::Result::Ok(self.pending_flush.promise(cx));
         }
-        if wait && !this.is_over() && this.is_blocked() {
-            return bun_sys::Result::Ok(this.pending_flush.with_mut(|p| {
-                p.result = Writable::Owned(0);
-                p.promise(cx)
-            }));
+        if wait && !self.is_over() && self.is_blocked() {
+            self.pending_flush.set_result(Ok(0));
+            return bun_sys::Result::Ok(self.pending_flush.promise(cx));
         }
         bun_sys::Result::Ok(JSPromise::resolved_promise_value(
             cx.global(),
@@ -1360,7 +1349,7 @@ impl crate::webcore::sink::JsSinkType for RewriterPipe {
         ))
     }
     fn start(
-        _this: &mut Self::Entered<'_>,
+        &self,
         _config: Start,
         _context: &bun_jsc::ScriptExecutionContext,
     ) -> bun_sys::Result<()> {
@@ -1377,22 +1366,13 @@ impl crate::webcore::sink::ControlledSink for RewriterPipe {
         self.pump_ref.set(None);
     }
 
-    /// `controller_detached` released the controller's ref: `_this` may already be freed.
-    unsafe fn controller_finalize(_this: *mut Self) {}
-
-    unsafe fn close_with_error(
-        this: *mut Self,
-        global: &JSGlobalObject,
-        reason: JSValue,
-    ) -> bun_sys::Result<()> {
-        // SAFETY: caller contract; `end_from_stream` pins the pipe itself.
-        unsafe { &*this }.end_from_stream(Some(StreamError::JSValue(
-            jsc::strong::Optional::create(reason, global),
-        )));
+    fn close_with_error(&self, global: &JSGlobalObject, reason: JSValue) -> bun_sys::Result<()> {
+        let reason = jsc::strong::Optional::create(reason, global);
+        self.end_from_stream(Some(StreamError::JSValue(reason)));
         bun_sys::Result::Ok(())
     }
-    fn source<'a>(this: &'a mut Self::Entered<'_>) -> &'a Cell<SourceHandle> {
-        &this.input_source
+    fn source(&self) -> &Cell<SourceHandle> {
+        &self.input_source
     }
 }
 
@@ -1473,7 +1453,9 @@ impl DocumentHandler {
         this_object: JSValue,
     ) -> JsResult<DocumentHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.onDocument() expects an object of handlers"
+            )));
         }
 
         let doctype = callback_property(global, this_object, "doctype")?;
@@ -1525,7 +1507,9 @@ impl ElementHandler {
         this_object: JSValue,
     ) -> JsResult<ElementHandler> {
         if !this_object.is_object() {
-            return Err(global.throw_invalid_arguments(format_args!("Expected object")));
+            return Err(global.throw_invalid_arguments(format_args!(
+                "HTMLRewriter.on() expects an object of handlers as its second argument"
+            )));
         }
 
         let element = callback_property(global, this_object, "element")?;
@@ -1669,9 +1653,12 @@ impl RewriterPipe {
         let Ok(Some(callback)) = callback else {
             return stopped();
         };
+        if self.output_buffer.is_incomplete.get() {
+            return Err(MemoryLimitExceededError.into());
+        }
 
         // `call` returns `undefined` without calling, as if the handler had nothing to change.
-        let caller_is_listening = self.sync_only_noun.is_some();
+        let caller_is_listening = self.sync_return_type.is_some();
         if !caller_is_listening && callback.function.call_may_have_been_dropped(global) {
             return stopped();
         }
@@ -1731,7 +1718,7 @@ impl RewriterPipe {
                 fail(promise.result(global.vm()))
             }
             jsc::js_promise::Status::Pending => {
-                if let Some(noun) = self.sync_only_noun {
+                if let Some(noun) = self.sync_return_type.map(<&str>::from) {
                     return fail(global.create_type_error_instance(format_args!(
                         "HTMLRewriter.transform() cannot synchronously return {noun} because a \
                          content handler returned a Promise that did not resolve within a microtask. \
@@ -2064,7 +2051,7 @@ impl Element {
         };
         if function.is_undefined_or_null() || !function.is_callable() {
             return Err(global_object
-                .throw_type_error(format_args!("Expected a function"))
+                .throw_type_error(format_args!("element.onEndTag() expects a function"))
                 .into());
         }
 

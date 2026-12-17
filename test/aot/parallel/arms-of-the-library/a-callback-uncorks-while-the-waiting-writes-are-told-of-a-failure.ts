@@ -42,7 +42,7 @@ for (const kind of ["at once", "many at a time", "later"]) {
   });
   stream.write("c", told("c"));
   stream.write("d", told("d"));
-  await new Promise(resolve => setTimeout(resolve, 100));
+  for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve));
   lines.push(kind + ": " + said.join(" | ") + " | length " + stream.writableLength + " destroyed " + stream.destroyed);
 }
 console.log(lines.join("\n"));

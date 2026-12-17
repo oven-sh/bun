@@ -325,24 +325,6 @@ describe("fs.promises async stack through finally()", () => {
     });
   });
 
-  // FileHandle.prototype.close() awaits the native close through finally() itself. Node lists no frame here.
-  test("inside FileHandle.close()", async () => {
-    const script = `
-      const { closeSync } = require("fs");
-      const { open } = require("fs/promises");
-      async function closer() {
-        const handle = await open(process.execPath, "r");
-        closeSync(handle.fd);
-        await handle.close();
-      }
-      closer().catch(e => console.log(e.syscall, (${asyncFrameNames})(e).join(" ")));
-    `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // A build with debug assertions warns on stderr when a closed descriptor is closed.
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "close closer\n", stderr: expect.any(String), exitCode: 0 });
-  });
-
   // These reactions have no promise and no record to read the next promise from.
   test("a Promise subclass still rejects with the error", async () => {
     class MyPromise extends Promise {}
@@ -372,34 +354,54 @@ describe.each(["compileStreaming", "instantiateStreaming"])(
   },
 );
 
-// This child makes no AsyncLocalStorage, so it never tracks async contexts.
-test("fs.promises async stack through finally() and WebAssembly streaming without async context tracking", async () => {
-  const script = `
-    const { readFile } = require("fs/promises");
-    const missing = ${JSON.stringify(missingUnderThisFile)};
-    async function viaFinally() {
-      await readFile(missing).finally(() => {});
-    }
-    async function viaCompileStreaming() {
-      await WebAssembly.compileStreaming(readFile(missing));
-    }
-    async function viaInstantiateStreaming() {
-      await WebAssembly.instantiateStreaming(readFile(missing), {});
-    }
-    async function main() {
-      for (const shape of [viaFinally, viaCompileStreaming, viaInstantiateStreaming]) {
-        const e = await shape().catch(e => e);
-        console.log(e.syscall, (${asyncFrameNames})(e).join(" "));
+describe("fs.promises async stack in a child process", () => {
+  // FileHandle.prototype.close() awaits the native close through finally() itself. Node lists no frame here.
+  test.concurrent("through FileHandle.close()", async () => {
+    const script = `
+      const { closeSync } = require("fs");
+      const { open } = require("fs/promises");
+      async function closer() {
+        const handle = await open(process.execPath, "r");
+        closeSync(handle.fd);
+        await handle.close();
       }
-    }
-    main();
-  `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "open viaFinally main\nopen viaCompileStreaming main\nopen viaInstantiateStreaming main\n",
-    stderr: "",
-    exitCode: 0,
+      closer().catch(e => console.log(e.syscall, (${asyncFrameNames})(e).join(" ")));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // A build with debug assertions warns on stderr when a closed descriptor is closed.
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "close closer\n", stderr: expect.any(String), exitCode: 0 });
+  });
+
+  // This child makes no AsyncLocalStorage, so it never tracks async contexts.
+  test.concurrent("through finally() and WebAssembly streaming without async context tracking", async () => {
+    const script = `
+      const { readFile } = require("fs/promises");
+      const missing = ${JSON.stringify(missingUnderThisFile)};
+      async function viaFinally() {
+        await readFile(missing).finally(() => {});
+      }
+      async function viaCompileStreaming() {
+        await WebAssembly.compileStreaming(readFile(missing));
+      }
+      async function viaInstantiateStreaming() {
+        await WebAssembly.instantiateStreaming(readFile(missing), {});
+      }
+      async function main() {
+        for (const shape of [viaFinally, viaCompileStreaming, viaInstantiateStreaming]) {
+          const e = await shape().catch(e => e);
+          console.log(e.syscall, (${asyncFrameNames})(e).join(" "));
+        }
+      }
+      main();
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "open viaFinally main\nopen viaCompileStreaming main\nopen viaInstantiateStreaming main\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

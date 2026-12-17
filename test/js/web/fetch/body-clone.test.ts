@@ -1845,7 +1845,7 @@ describe("the bytes that a Blob, a Request and a Response share are reported onc
   };
 
   describe.concurrent("the GC counts a body that only a copy still holds", () => {
-    it.each([
+    test.each([
       ["Response.clone()", "[new Response(bytes()).clone()]"],
       ["Request.clone()", "[request().clone()]"],
       ["new Request(request)", "[new Request(request())]"],
@@ -1864,13 +1864,13 @@ describe("the bytes that a Blob, a Request and a Response share are reported onc
       expect(shallow[0]).toBeGreaterThanOrEqual(size);
     });
 
-    it("a small slice of a Blob", async () => {
+    test("a small slice of a Blob", async () => {
       once(
         (await measure("(blob => Array.from({ length: 100 }, () => blob.slice(0, 10)))(new Blob([bytes()]))")).reported,
       );
     });
 
-    it("the clone of a body that was read", async () => {
+    test("the clone of a body that was read", async () => {
       const kept =
         "(async response => { const clone = response.clone(); await response.bytes(); return [clone, response]; })(new Response(bytes()))";
       const { reported, shallow } = await measure(kept);
@@ -1881,7 +1881,7 @@ describe("the bytes that a Blob, a Request and a Response share are reported onc
   });
 
   describe.concurrent("the GC counts the bytes once for all that hold them", () => {
-    it.each([
+    test.each([
       [
         "a Response and 100 clones",
         "(response => [response, ...Array.from({ length: 100 }, () => response.clone())])(new Response(bytes()))",
@@ -1910,7 +1910,7 @@ describe("the bytes that a Blob, a Request and a Response share are reported onc
   });
 
   describe.concurrent("the GC counts nothing", () => {
-    it.each([
+    test.each([
       [
         "for a body and its clone once both are read",
         "(async response => { const clone = response.clone(); await response.bytes(); await clone.bytes(); return [response, clone]; })(new Response(bytes()))",

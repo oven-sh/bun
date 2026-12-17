@@ -1162,7 +1162,17 @@ where
                     4 => [text[i], text[i + 1], text[i + 2], text[i + 3]],
                     _ => unreachable!(),
                 };
-                strings::decode_wtf8_rune_t::<i32>(bytes, width, 0)
+                let c = strings::decode_wtf8_rune_t::<i32>(bytes, width, -1);
+                if c < 0 || (c > 0x7F && width == 1) {
+                    // Not UTF-8. As many bytes as `TextDecoder` takes for one replacement.
+                    writer.write_all(match ascii_only {
+                        true => b"\\uFFFD",
+                        false => "\u{FFFD}".as_bytes(),
+                    })?;
+                    i += usize::from(strings::utf8_codepoint_with_fffd(&text[i..]).len);
+                    continue;
+                }
+                c
             }
             Encoding::Ascii => {
                 debug_assert!(text[i] <= 0x7F);

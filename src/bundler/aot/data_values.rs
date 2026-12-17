@@ -138,7 +138,7 @@ impl<'e, S: ValueSink> ExprWriter<'e, '_, S> {
                     self.sink.temporal(kind.temporal_class(), text);
                 }
                 None => {
-                    let text = string_text(text.get(), self.scratch);
+                    let text = text.get().wtf8();
                     self.sink.string(&text);
                 }
             },
@@ -262,7 +262,7 @@ fn property_key_text<'t>(
     scratch: &'t Arena,
 ) -> Result<Cow<'t, [u8]>, NotData> {
     let keyword: &[u8] = match key {
-        PropertyKey::String(text) => return Ok(string_text(text, scratch)),
+        PropertyKey::String(text) => return Ok(text.wtf8()),
         PropertyKey::Number(value) => return Ok(Cow::Owned(number_to_string(value))),
         PropertyKey::Boolean(true) => b"true",
         PropertyKey::Boolean(false) => b"false",
@@ -303,13 +303,6 @@ fn join_items(
     }
     open.pop();
     Ok(())
-}
-
-fn string_text<'t>(string: &'t E::EString, scratch: &'t Arena) -> Cow<'t, [u8]> {
-    if string.is_utf16() {
-        return Cow::Owned(wtf16_to_wtf8(string.slice16()));
-    }
-    to_canonical_wtf8(string.flattened(scratch).data.slice())
 }
 
 fn to_canonical_wtf8(text: &[u8]) -> Cow<'_, [u8]> {

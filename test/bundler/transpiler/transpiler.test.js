@@ -2897,8 +2897,21 @@ export default <>hi</>
     [{ "a.b": "c.d", e: "c.e" }, "f(a.b = 1, a['b']++, delete a.b, { e = 1 } = g, { e })", "f(c.d = 1, c.d++, delete c.d, { e: c.e = 1 } = g, { e: c.e })"],
     [{ q: "a.b" }, "f(q(), q``, q?.(), (0, q)(), new q(1))", "f(a.b(), a.b``, a.b?.(), (0, a.b)(), new a.b(1))"],
     [{ a: "b.c", b: "d", "b.c": "a" }, "f(a, b, b.c)", "f(b.c, d, a)"],
+    [{ a: '"éa"', b: '"aé"' }, "f(a.charCodeAt(2), b.charCodeAt(0), b.charCodeAt(1))", `f("éa".charCodeAt(2), 97, "aé".charCodeAt(1))`],
   ])("define %j", (define, code, expected) => {
     expect(new Bun.Transpiler({ define }).transformSync(code)).toBe(expected + ";\n");
+  });
+
+  it("counts the code units of a define and of a replaced export", () => {
+    const transpiler = new Bun.Transpiler({
+      define: { a: '"é😀"' },
+      exports: { replace: { b: "日本" } },
+      minify: { syntax: true },
+      inline: true,
+    });
+    expect(transpiler.transformSync("export const b = 1;\nf(`${a}!`.length, (b + b).length);")).toBe(
+      'export const b = "日本";\nf(4, 4);\n',
+    );
   });
 
   it.concurrent.each(["a[b]", "a[0]", 'a["b"', "a.", "a b"])("the define key %s is an error", async key => {

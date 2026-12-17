@@ -102,7 +102,9 @@ bun_core::declare_scope!(cache, visible);
 /// A call of `module.require` makes a file CommonJS, and "type": "commonjs" in package.json is not for `.mjs` and `.mts` files.
 /// Version 64: `module.require()` stays next to another variable named `require`.
 /// Version 65: A `require()` in dead code is printed as `null`.
-const EXPECTED_VERSION: u32 = 65;
+/// Version 66: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
+/// and bytes that are not UTF-8 are printed as U+FFFD.
+const EXPECTED_VERSION: u32 = 66;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

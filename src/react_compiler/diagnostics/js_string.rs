@@ -12,8 +12,8 @@ use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::{E, StoreRef, expr};
 use bun_core::{BStr, strings};
 
-/// Invariant: the wrapped `EString` is never roped (`next.is_none()`).
-/// Lowering flattens the rare rope case so every consumer here can ignore it.
+/// Invariant: the wrapped `EString` is never roped (`next.is_none()`), and its bytes are UTF-8.
+/// Lowering converts the rare other cases so every consumer here can ignore them.
 #[derive(Clone, Copy)]
 pub struct JsString(StoreRef<E::EString>);
 
@@ -73,16 +73,6 @@ impl JsString {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.get().data.is_empty()
-    }
-
-    /// JS `String.prototype.length` (UTF-16 code-unit count).
-    pub fn len_utf16(&self) -> usize {
-        let s = self.0.get();
-        if let Some(n) = s.javascript_length() {
-            return n as usize;
-        }
-        // 8-bit non-ASCII WTF-8
-        strings::element_length_utf8_into_utf16(s.slice8())
     }
 }
 

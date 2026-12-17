@@ -401,6 +401,18 @@ test.concurrent("the JSON of a Blob or Response is still inlined after a later m
   expect(result).toEqual({ lines: ["4096a,4096b,4096c,4096d,4096e,4096f"], stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a string in the JSON of a Response is folded by its code units", async () => {
+  const result = await run({
+    "m.ts": `export const parts = () => Response.json({ e: "éa", lead: "\\ud83d", trail: "\\ude00" });`,
+    "index.ts": `
+      import { parts } from "./m.ts" with { type: "macro" };
+      const { e, lead, trail } = parts();
+      console.log((e + "!").length, e.charCodeAt(2), lead + trail === "😀");
+    `,
+  });
+  expect(result).toEqual({ lines: ["3 NaN true"], stderr: "", exitCode: 0 });
+});
+
 // Both parse an empty JSON document. A Worker parses the defines again.
 test.concurrent("a macro that returns an empty JSON Blob doesn't change what an empty --define is", async () => {
   using dir = tempDir("macro-empty-json", {

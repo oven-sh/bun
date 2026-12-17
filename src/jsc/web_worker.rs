@@ -982,7 +982,6 @@ impl WebWorker {
         let report_rejections = || {
             if vm.js_thread_group().is_some() && vm.script_allowed() {
                 let _ = vm.global().handle_rejected_promises();
-                vm.judge_deferred_errors();
             }
         };
         report_rejections();

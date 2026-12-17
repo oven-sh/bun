@@ -755,7 +755,7 @@ const cases = {
     throws(() => new Thread(() => deferred().promise).join(), deadlock);
   },
 
-  "is handled: a promise that is awaited after one that another thread has cached": () =>
+  "a handler that is added in time: for a promise that is awaited after one that another thread has cached": () =>
     everywhere(async () => {
       for (const run of [setImmediate, reject => new Thread(reject)]) {
         const [source, cache] = [deferred(), deferred()];
@@ -765,13 +765,14 @@ const cases = {
           return cached.catch(id);
         });
         const promises = [...(await cache.promise), source.promise.then(id)];
+        promises[1].catch(id);
         run(() => source.reject(new RangeError()));
         for (const promise of promises) await rejects(promise, RangeError);
         await done;
       }
     }),
 
-  "is handled: a batch that is settled in another order than it is awaited in": () =>
+  "a handler that is added in time: for a batch that is settled in another order than it is awaited in": () =>
     everywhere(async () => {
       for (const [length, pause] of [
         [2, compute],
@@ -780,17 +781,18 @@ const cases = {
       ]) {
         const batch = Array.from({ length }, deferred);
         const results = batch.map(it => it.promise.then(id));
+        for (const result of results) result.catch(id);
         new Thread(() => (batch.slice(1).forEach(it => it.reject(1)), pause(5), batch[0].reject(1)));
         for (const result of results) eq(await result.catch(Number), 1);
       }
     }),
 
-  "is handled: the failure of a Thread that is handed to a supervisor": () =>
+  "a handler that is added in time: for a Thread that is handed to a supervisor": () =>
     everywhere(async () => {
       for (const fail of [() => JSON.parse("{"), async () => JSON.parse("{")]) {
         for (const start of [
-          hand => hand(new Thread(fail)),
-          hand => new Thread(() => (hand(Thread.current), fail())),
+          (hand, thread = new Thread(fail)) => (thread.asyncJoin().catch(id), hand(thread)),
+          hand => new Thread(() => (hand(Thread.current), fail())).asyncJoin().catch(id),
         ]) {
           const [handed, added] = [deferred(), createGate()];
           const done = onThread(async () => {
@@ -806,22 +808,7 @@ const cases = {
       }
     }),
 
-  async "is handled: the same if its starter has ended"() {
-    const [handed, added, failing] = [deferred(), createGate(), { isDue: 0 }];
-    const done = onThread(async () => {
-      queueMicrotask(added.open);
-      const thread = await handed.promise;
-      while (!Atomics.load(failing, "isDue")) Bun.sleepSync(1);
-      compute(20);
-      await rejects(thread.asyncJoin(), SyntaxError);
-    });
-    added.wait();
-    const fail = starter => (starter.join(), Atomics.store(failing, "isDue", 1), JSON.parse("{"));
-    new Thread(() => handed.resolve(new Thread(fail, Thread.current)));
-    await done;
-  },
-
-  async "is reported without the deadline: beside a reaction that joins"() {
+  async "is reported: beside a reaction that joins"() {
     const [source, added, reported] = [deferred(), createGate(), createGate()];
     process.on("unhandledRejection", reported.open);
     const done = onThread(() => [source.promise.then(() => new Thread(reported.wait).join()), added.open()][0]);
@@ -831,7 +818,7 @@ const cases = {
     await done;
   },
 
-  "is handled: a promise that another thread awaits next": () =>
+  "a handler that is added in time: for a promise that another thread awaits next": () =>
     everywhere(async () => {
       for (const settle of [
         (first, second) => (first(), second()),
@@ -840,6 +827,7 @@ const cases = {
       ]) {
         for (const past of pasts) {
           const [first, second, added] = [deferred(), deferred(), createGate()];
+          second.promise.catch(id);
           const done = onThread(async () => {
             await past();
             queueMicrotask(added.open);
@@ -855,20 +843,22 @@ const cases = {
       }
     }),
 
-  async "is handled: rejected promises that two threads hand each other"() {
+  async "a handler that is added in time: for rejected promises that two threads hand each other"() {
     const [boxes, added] = [[deferred(), deferred()], { count: 0 }];
     await times(2, i =>
       onThread(() => {
         const caught = boxes[i].promise.then(([rejected]) => (compute(5), rejected.catch(id)));
         Atomics.add(added, "count", 1);
         while (Atomics.load(added, "count") < 2) Bun.sleepSync(1);
-        boxes[1 - i].resolve([Promise.reject(i)]);
+        const rejected = Promise.reject(i);
+        rejected.catch(id);
+        boxes[1 - i].resolve([rejected]);
         return caught;
       }),
     );
   },
 
-  "is reported without the deadline: after the reactions of its turn": () =>
+  "is reported: after it has settled a promise for others": () =>
     everywhere(async () => {
       const [source, state, reported] = [deferred(), { added: 0, ran: 0 }, once(process, "unhandledRejection")];
       const react = () => (compute(5), Atomics.add(state, "ran", 1));
@@ -876,18 +866,19 @@ const cases = {
       while (Atomics.load(state, "added") < 4) await nextTask();
       source.resolve();
       Promise.reject("lost");
-      eq([(await reported)[0], state.ran], ["lost", 4]);
+      eq((await reported)[0], "lost");
       await done;
+      eq(state.ran, 4);
     }),
 
-  "is reported without the deadline: after a result of a worker that blocks": () =>
+  "is reported: after a result of a worker that blocks": () =>
     everywhere(async () => {
       const [source, reported] = [deferred(), once(process, "unhandledRejection")];
       source.promise.then(id);
       eq((await whileSettlerBlocks(reported, () => source.reject("lost")))[0], "lost");
     }),
 
-  async "is reported without the deadline: after a result of an event loop that goes to sleep"() {
+  async "is reported: after a result of an event loop that goes to sleep"() {
     for (const later of [setImmediate, setTimeout, queueMicrotask]) {
       const [source, reported] = [deferred(), once(process, "unhandledRejection")];
       source.promise.then(id);
@@ -900,7 +891,7 @@ const cases = {
     }
   },
 
-  async "is reported without the deadline: amid steady traffic, beside a Thread that computes"() {
+  async "is reported: amid steady traffic, beside a Thread that computes"() {
     const state = { reports: 0, next: deferred() };
     process.on("unhandledRejection", () => Atomics.add(state, "reports", 1));
     new Thread(() => {
@@ -926,7 +917,7 @@ const cases = {
     }
   },
 
-  "is reported without the deadline: beside a reaction that is stuck": () =>
+  "is reported: beside a reaction that is stuck": () =>
     everywhere(async () => {
       // Into a task. After an immediate or a timer, a busy event loop can sleep before the listener's jobs.
       await new Promise(resolve => setImmediate(() => new Thread(resolve)));

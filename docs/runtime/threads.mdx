@@ -490,12 +490,13 @@ A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or
 
 Register a bundler plugin's callbacks from one thread at a time, or one can be lost. The thread of the build copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with. What `share()` and `broadcast()` of `node:stream/iter` return is kept to its thread. `shareSync()` has no such check: use it on one thread at a time.
 
-A callback on another thread may be about to handle an error. So if your thread has just settled a promise for other threads, or is running callbacks for one that they settled, Bun puts off reporting an unhandled rejection or a failed `Thread`. It reports the error once those threads have finished that turn of their event loops or begun to wait, and after 1 second at the latest. Your thread keeps running meanwhile, and later errors can be reported first.
+A callback on another thread may be too late to handle an error. Bun reports an unhandled rejection or a failed `Thread` at the end of the turn in which its thread comes to it, and doesn't wait for the threads whose promises that turn has settled, or for one that you have handed the promise or the `Thread` to. Add a handler before you share it:
 
-- A handler is still too late if it's added after that second, after its thread or the settling thread has waited in `join()`, `Atomics.wait()` or a `Condition`, or only after the result has been passed on to yet another thread. To be safe, add one before you share a promise: `promise.catch(() => {})`. Awaiting the promise still throws.
-- If your thread is blocked or busy when the second is over, Bun prints a warning with the error, or only with the `id` of a failed `Thread` that another `Thread` started. Listeners run, or the process exits, once your thread is back in its event loop.
-- `process.exit()` gives the other threads up to 250 ms, and then reports such errors first. Those of a blocked thread only get the warning. Another fatal error, `worker.terminate()`, a signal or the exit of a `Worker`'s parent can drop them.
-- Under `bun test`, the end of a test or hook waits in the same way, so that the error fails the right test. If a thread lets a test end and then keeps computing, the test takes up to 1 second longer, which doesn't count toward its timeout. It doesn't wait for a thread that calls `done()` itself.
+- `promise.catch(() => {})` for a promise, and for each result that you derive with `then()` and await later. Awaiting the promise still throws.
+- `Promise.allSettled(results)` for a batch that can settle in another order than you await it in.
+- `thread.asyncJoin().catch(() => {})` before you hand a `Thread` to a supervisor. The supervisor's `join()` or `asyncJoin()` still throws.
+
+Under `bun test`, an error that a `Thread` throws after it has let a test end can fail the next test, or be lost if no test is left. End a test with `await thread.asyncJoin()`.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
 

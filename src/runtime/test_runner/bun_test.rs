@@ -931,33 +931,6 @@ impl BunTest {
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
     }
 
-    /// A Thread that has let an entry end can fail later in the same turn. If true, this adds the result again after that.
-    pub(crate) fn waits_for_threads(this: &BunTestPtr, global_this: &JSGlobalObject, sequence: &Execution::ExecutionSequence, data: RefDataValue) -> bool {
-        extern "C" fn add_result(global_this: &JSGlobalObject, key: *const core::ffi::c_void) {
-            if let Some(refdata) = Jest::runner().and_then(|runner| runner.bun_test_root.take_pending_then_ref(key.cast()))
-                && let Some(this) = refdata.buntest_weak.upgrade()
-                && let Some((sequence, _)) = this.execution.get_current_and_valid_execution_sequence(&refdata.phase)
-            {
-                sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Over));
-                this.add_result(refdata.phase);
-                BunTest::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
-            }
-        }
-        if !jsc::js_threads::enabled() {
-            return false;
-        }
-        let refdata = Self::ref_(this, data);
-        let waits = jsc::js_threads::runner::Bun__JSThreads__tryCallWhenErrorsAreJudged(global_this, add_result, refdata.as_ptr().cast());
-        if waits {
-            sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Begun));
-            this.reporter.jest.bun_test_root.pending_then_refs.with_taken(|pending| pending.push(refdata));
-        } else {
-            // A Thread can have judged one since the last look.
-            jsc::js_threads::runner::report_errors_to_test_runner(global_this);
-        }
-        waits
-    }
-
     pub(crate) fn bun_test_then(
         cx: &mut JsScope<'_>,
         value: JsLocal<'_>,
@@ -1147,9 +1120,6 @@ impl BunTest {
                     min_timeout = min_timeout.min_ignore_epoch(timeout);
                 }
                 StepResult::Complete => {
-                    if this.phase.get() == Phase::Collection {
-                        global_this.bun_vm().judge_deferred_errors_between_tests();
-                    }
                     if this.advance(global_this)? == Advance::Exit {
                         return Ok(());
                     }

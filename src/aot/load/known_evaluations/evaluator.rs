@@ -72,9 +72,7 @@ pub(super) struct Evaluator<'a, 's> {
     calls_of_function: FxHashSet<CallId>,
     indirect_evals: FxHashSet<CallId>,
     texts: Vec<FoundText>,
-    pub(super) times_found: FxHashMap<FoundText, u32>,
-    /// Files whose contents it may not know.
-    pub(super) withheld: FxHashSet<Rc<[u8]>>,
+    noted: FxHashSet<FoundText>,
     text_allowance: usize,
     environments: Vec<Environment>,
     current: EnvironmentId,
@@ -124,8 +122,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             calls_of_function: calls_of(EvaluatingKind::Function),
             indirect_evals: calls_of(EvaluatingKind::IndirectEval),
             texts: Vec::new(),
-            times_found: FxHashMap::default(),
-            withheld: FxHashSet::default(),
+            noted: FxHashSet::default(),
             text_allowance,
             environments: vec![
                 Environment {
@@ -246,11 +243,6 @@ impl<'a, 's> Evaluator<'a, 's> {
 
     pub(super) fn into_unknown_imports(self) -> FxHashSet<ImportedName> {
         self.unknown_imports.into_inner()
-    }
-
-    pub(super) fn list_files_read(&self) -> Vec<Rc<[u8]>> {
-        let read = self.files.iter().filter(|(_, contents)| contents.is_some());
-        read.map(|(path, _)| Rc::clone(path)).collect()
     }
 
     pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
@@ -895,6 +887,11 @@ impl<'a, 's> Evaluator<'a, 's> {
                     true => (self.beside.read_file_at_whole_path)(path),
                     false => (self.beside.read_file)(path),
                 };
+                if contents.is_some()
+                    && let Some(note) = self.beside.note_file_read
+                {
+                    note(path);
+                }
                 let contents = contents.filter(|it| std::str::from_utf8(it).is_ok());
                 let contents: Option<Rc<[u8]>> = contents.map(Rc::from);
                 let length = contents.as_ref().map_or(0, |it| it.len());
@@ -905,7 +902,7 @@ impl<'a, 's> Evaluator<'a, 's> {
                 contents
             }
         };
-        match contents.filter(|_| !self.withheld.contains(path)) {
+        match contents {
             Some(contents) if is_text => Value::String(contents),
             Some(contents) => Value::Contents(contents),
             None => Value::Unknown,
@@ -1976,13 +1973,8 @@ impl<'a, 's> Evaluator<'a, 's> {
 
     fn note_texts(&mut self, call: CallId, arguments: Vec<Rc<[u8]>>) {
         let length = arguments.iter().map(|it| it.len()).sum::<usize>();
-        if call.0 < self.first_call.0 {
-            return;
-        }
-        let times = self.times_found.entry((call, arguments.clone()));
-        let times = times.or_insert(0);
-        *times += 1;
-        if *times == 1
+        if call.0 >= self.first_call.0
+            && self.noted.insert((call, arguments.clone()))
             && self.pays_for_text(length * 16)
             && let Some(left) = self.text_allowance.checked_sub(length)
         {

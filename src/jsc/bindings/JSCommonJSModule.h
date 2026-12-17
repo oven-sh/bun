@@ -42,6 +42,19 @@ void populateESMExports(
     // See SyntheticSourceProvider::createWithLazyExports.
     bool mayBeLazy = false);
 
+// Node's relativeResolveCache, but only for what a module asks for more than once.
+struct RepeatedRequests {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(RepeatedRequests);
+
+    struct Entry {
+        WTF::String from;
+        JSC::Weak<JSString> key;
+        JSC::Weak<JSCommonJSModule> module;
+    };
+    WTF::HashMap<WTF::String, Entry> entries;
+    uint32_t seenRequireCacheDeletions { 0 };
+};
+
 class JSCommonJSModule final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
@@ -99,12 +112,16 @@ public:
     // wrapper closes over are the graph's. Null: the global object's.
     JSC::WriteBarrier<JSModuleGraph> m_moduleGraph;
 
-    bool ignoreESModuleAnnotation { false };
-    // require(file, { type }) has put data here in place of what the file exports. A later require() of the file gets it too, but an import() runs the file.
-    bool holdsDataOfTypedRequire { false };
-    // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
-    bool hasBeenAddedAsChild { false };
+    // Where this module was last found in the m_children of any parent. Only a hint.
+    uint16_t lastIndexAsChild { 0 };
     bool hasEvaluated { false };
+    bool ignoreESModuleAnnotation : 1 { false };
+    // require(file, { type }) has put data here in place of what the file exports. A later require() of the file gets it too, but an import() runs the file.
+    bool holdsDataOfTypedRequire : 1 { false };
+    // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
+    bool hasBeenAddedAsChild : 1 { false };
+    // They are in JSVMClientData::repeatedRequests.
+    bool hasRepeatedRequests : 1 { false };
     bool isExecuting : 1 { false };
     bool wasRequiredInCycle : 1 { false };
     bool isPreload : 1 { false };

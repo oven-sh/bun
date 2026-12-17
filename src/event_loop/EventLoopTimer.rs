@@ -336,6 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn appended_timers_pop_in_order_whichever_is_armed_again() {
+        let nodes: Vec<_> = (0..12).map(|_| armed_first(Tag::TimeoutObject)).collect();
+        let heap = Intrusive::<EventLoopTimer>::default();
+        let mut epochs = 0..;
+        // SAFETY: `nodes` outlives `heap`, and each round ends with none of them linked.
+        unsafe {
+            for again in &nodes {
+                let mut arm = |node: &EventLoopTimer| {
+                    node.epoch.set(epochs.next().unwrap());
+                    heap.append(core::ptr::from_ref(node).cast_mut());
+                };
+                nodes.iter().for_each(&mut arm);
+                heap.remove_appended(core::ptr::from_ref(again).cast_mut());
+                let extra = armed_first(Tag::TimeoutObject);
+                arm(&extra);
+                arm(again);
+                let popped: Vec<_> = core::iter::from_fn(|| heap.delete_min().as_ref()).collect();
+                assert_eq!(popped.len(), nodes.len() + 1);
+                assert!(popped.is_sorted_by(|a, b| a.less(b)));
+            }
+        }
+    }
+
+    #[test]
     fn iter_visits_what_is_linked_and_pops_are_ordered() {
         let mut seed = 1u32;
         let mut random = move |below: usize| {

@@ -680,7 +680,12 @@ fn graph_may_answer_for(path: &[u8]) -> bool {
 
 /// The disk has failed `stat` or `lstat` with `err`; `path` is what the system call was given.
 #[allow(clippy::needless_pass_by_value)] // handed on as the answer
-fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
+fn stat_failure(
+    mut err: sys::Error,
+    path: &[u8],
+    args: &args::Stat,
+    flavor: Flavor,
+) -> Maybe<StatOrNotFound> {
     let written = args.path.slice();
     report_as_missing(&mut err, path);
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
@@ -693,10 +698,10 @@ fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<St
             return Ok(stats);
         }
     }
-    // As in Node, `throwIfNoEntry` does not cover the ENOTDIR of `lstat`. Below an embedded file, `error_for_caller` reports it.
+    // As in Node, `throwIfNoEntry` covers neither an asynchronous `lstat` nor the ENOTDIR of `lstatSync`. Below an embedded file, `error_for_caller` reports it.
     let is_absent = || match err.get_errno() {
         E::ENOENT | E::ENOTDIR if err.syscall != sys::Tag::lstat => true,
-        E::ENOENT => cfg!(windows) || !lies_below_embedded_file(written),
+        E::ENOENT if flavor == Flavor::Sync => cfg!(windows) || !lies_below_embedded_file(written),
         _ => false,
     };
     if !args.throw_if_no_entry && is_absent() {
@@ -3185,8 +3190,8 @@ pub(crate) mod args {
                             break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
-                            throw_if_no_entry = v;
+                        if let Some(v) = next_val.get(ctx, "throwIfNoEntry")? {
+                            throw_if_no_entry = v.get_boolean() != Some(false);
                         }
                         break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
@@ -6065,8 +6070,8 @@ impl NodeFS {
             .map_err(|err| err.with_path_dest(args.old_path.slice(), args.new_path.slice()))
     }
 
-    pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
-        self.stat_path(args, FollowSymlink::No)
+    pub(crate) fn lstat(&mut self, args: &args::Lstat, flavor: Flavor) -> Maybe<ret::Lstat> {
+        self.stat_path(args, FollowSymlink::No, flavor)
     }
 
     pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
@@ -8010,12 +8015,17 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
-        self.stat_path(args, FollowSymlink::Yes)
+    pub(crate) fn stat(&mut self, args: &args::Stat, flavor: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes, flavor)
     }
 
     #[inline(always)]
-    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
+    fn stat_path(
+        &mut self,
+        args: &args::Stat,
+        follow: FollowSymlink,
+        flavor: Flavor,
+    ) -> Maybe<StatOrNotFound> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
         if let Some(graph) = graph_before_disk(path.as_bytes()) {
             if let Some(result) = graph.stat(path.as_bytes()) {
@@ -8038,7 +8048,7 @@ impl NodeFS {
                     &result,
                     args.stats_kind,
                 )))),
-                Err(err) => stat_failure(err, path.as_bytes(), args),
+                Err(err) => stat_failure(err, path.as_bytes(), args, flavor),
             };
         }
         let result = match follow {
@@ -8050,7 +8060,7 @@ impl NodeFS {
                 &PosixStat::init(&result),
                 args.stats_kind,
             )))),
-            Err(err) => stat_failure(err, path.as_bytes(), args),
+            Err(err) => stat_failure(err, path.as_bytes(), args, flavor),
         }
     }
 

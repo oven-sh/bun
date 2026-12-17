@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 705c4a6b378c48e43cf0feada8fe8935fd072bf2226e99fdcf9cd66405c64563.
+// Written against that file with the SHA-256 db18208f94f0ab3edb07f8e825436eb3ded42654b3022aa1da20d67d786cd88f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -188,7 +188,12 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
-  this.close().then(() => cb(), cb);
+  try {
+    this.close().then(() => cb(), cb);
+  } catch (err) {
+    // From a 'close' listener of the handle.
+    cb(err as Error);
+  }
 }
 
 function copyObject<T extends object>(source: T): T {

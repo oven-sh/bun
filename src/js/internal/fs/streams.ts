@@ -97,7 +97,12 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
-  this.close().then(() => cb(), cb);
+  try {
+    this.close().then(() => cb(), cb);
+  } catch (err) {
+    // From a 'close' listener of the handle.
+    cb(err as Error);
+  }
 }
 
 function copyObject(source) {

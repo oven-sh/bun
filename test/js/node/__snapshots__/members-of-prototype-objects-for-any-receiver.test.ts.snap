@@ -1620,7 +1620,9 @@ node:net.Socket.prototype _writeGeneric()
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype _writeGeneric("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "list" argument must be an instance of Array. Received type number (1) <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "list[0]" argument must be an instance of Buffer or Uint8Array. Received undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:net.Socket.prototype [kAttach]()
   throws TypeError: undefined is not an object <- every receiver
 node:net.Socket.prototype [kAttach]("a", 1)

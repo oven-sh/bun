@@ -40,7 +40,6 @@ const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ObjectKeys = Object.keys;
 const SymbolAsyncIterator = Symbol.asyncIterator;
 const TypedArrayPrototypeSet = Uint8Array.prototype.set;
-// Each read of `Buffer` in a built-in module calls a native getter.
 const BufferConstructor = Buffer;
 
 const { errorOrDestroy } = destroyImpl;

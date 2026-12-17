@@ -1902,13 +1902,6 @@ extern "C" void JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(JSGlobalObj
 
 extern "C" EncodedJSValue Zig__GlobalObject__utilInspectFunction(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->utilInspectFunction()); }
 
-JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
-{
-    return JSC::JSValue::encode(uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->JSBufferConstructor());
-}
-
 JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
         JSC::PropertyName))
@@ -3730,6 +3723,11 @@ JSC_DEFINE_CUSTOM_GETTER(getPrivateArrayBuffer, (JSC::JSGlobalObject * globalObj
     return materializePrivateGlobal(globalObject, name, globalObject->arrayBufferConstructor());
 }
 
+JSC_DEFINE_CUSTOM_GETTER(getPrivateBuffer, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->JSBufferConstructor());
+}
+
 JSC_DEFINE_CUSTOM_GETTER(getPrivateRequireMap, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
 {
     return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireMap());
@@ -3788,7 +3786,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
             putDirectNativeFunction(vm, this, builtinNames.privateName(entry.name), entry.length, entry.function, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     }
 
-    putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, JSBuffer_getter, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
+    putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateBuffer, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamPrivateName(), CustomGetterSetter::create(vm, TransformStream_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamDefaultControllerPrivateName(), CustomGetterSetter::create(vm, TransformStreamDefaultController_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.ReadableByteStreamControllerPrivateName(), CustomGetterSetter::create(vm, ReadableByteStreamController_getter, nullptr), attributesForStructure(PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly) | PropertyAttribute::CustomValue);

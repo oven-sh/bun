@@ -19,6 +19,8 @@ namespace JSC {
 class TopExceptionScope;
 }
 namespace Bun {
+class JSCommonJSModule;
+struct RepeatedRequests;
 // A TerminationException that has unwound past the outermost script frame (!vm.isEntered()) is the VM's stop arriving
 // at native code that keeps running: take it off the VM, reset JSC's request flag as an entry-scope exit would, forbid
 // execution (WebCore's forbidExecution() at the same point). Beneath script it stays pending for JSC to unwind. True if
@@ -304,6 +306,8 @@ public:
 
     // Counts `delete require.cache[key]`, also of a key that is not there.
     uint32_t requireCacheDeletions { 0 };
+    // Boxed, because a sweep can remove one module's record while another's is in use.
+    WTF::HashMap<const Bun::JSCommonJSModule*, std::unique_ptr<Bun::RepeatedRequests>> repeatedRequests;
 
     // Linked list of StrongRootBlock cells backing bun_jsc::Strong handles
     // (see StrongRootBlock.h). Raw pointers into the GC heap: they are rooted

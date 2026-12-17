@@ -1295,7 +1295,16 @@ bool JSCommonJSModule::hasChild(JSCommonJSModule* child) const
 {
     // The search takes no lock: only the JS thread writes m_children, and the GC marker thread only reads it.
     JSValue value = child;
-    return child->hasBeenAddedAsChild && m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; }) != WTF::notFound;
+    if (!child->hasBeenAddedAsChild)
+        return false;
+    size_t index = child->lastIndexAsChild;
+    if (index < m_children.size() && m_children[index].get() == value)
+        return true;
+    index = m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; });
+    if (index == WTF::notFound)
+        return false;
+    child->lastIndexAsChild = static_cast<uint16_t>(index);
+    return true;
 }
 
 void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
@@ -1341,20 +1350,9 @@ void JSCommonJSModule::destroy(JSC::JSCell* cell)
     static_cast<JSCommonJSModule*>(cell)->JSCommonJSModule::~JSCommonJSModule();
 }
 
-// Node's relativeResolveCache, but only for what a module asks for more than once.
-struct RepeatedRequest {
-    WTF::String from;
-    JSC::Weak<JSString> key;
-    JSC::Weak<JSCommonJSModule> module;
-};
-using RepeatedRequests = WTF::HashMap<WTF::String, RepeatedRequest>;
-
 struct RecordBesideModuleObject {
     uint32_t requestingCompiledModule { JSCommonJSModule::noCompiledModule };
     WTF::HashSet<uint32_t, WTF::IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> compiledModulesAmongChildren;
-    // The module's thread uses them without the lock, while another thread can move the record.
-    std::unique_ptr<RepeatedRequests> repeatedRequests;
-    uint32_t seenRequireCacheDeletions { 0 };
 };
 
 static WTF::Lock recordsBesideModuleObjectsLock;
@@ -1395,23 +1393,21 @@ void JSCommonJSModule::forgetCompiledModulesAmongChildren()
 
 static RepeatedRequests& ensureRepeatedRequests(JSCommonJSModule* requirer)
 {
-    uint32_t deletions = WebCore::clientData(requirer->vm())->requireCacheDeletions;
-    WTF::Locker locker { recordsBesideModuleObjectsLock };
-    requirer->hasRecordBesideCell = true;
-    auto& record = recordsBesideModuleObjects().ensure(requirer, [] { return RecordBesideModuleObject {}; }).iterator->value;
-    if (!record.repeatedRequests)
-        record.repeatedRequests = makeUnique<RepeatedRequests>();
+    auto* clientData = WebCore::clientData(requirer->vm());
+    uint32_t deletions = clientData->requireCacheDeletions;
+    requirer->hasRepeatedRequests = true;
+    auto& record = *clientData->repeatedRequests.ensure(requirer, [] { return makeUnique<RepeatedRequests>(); }).iterator->value;
     // `delete require.cache[require.resolve(request)]` leaves the old key in place if the request now names another file.
     if (std::exchange(record.seenRequireCacheDeletions, deletions) != deletions) [[unlikely]]
-        record.repeatedRequests->clear();
-    return *record.repeatedRequests;
+        record.entries.clear();
+    return record;
 }
 
 JSString* JSCommonJSModule::findRepeatedRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from)
 {
-    if (!hasRecordBesideCell)
+    if (!hasRepeatedRequests)
         return nullptr;
-    auto& requests = ensureRepeatedRequests(this);
+    auto& requests = ensureRepeatedRequests(this).entries;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto requestString = request->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1458,11 +1454,13 @@ void JSCommonJSModule::didResolveRequest(Zig::GlobalObject* globalObject, JSStri
     auto* filename = dynamicDowncast<JSString>(module->filename());
     if (filename && WTF::equal(filename->tryGetValueImpl(), keyString->impl()))
         key = filename;
-    ensureRepeatedRequests(this).set(requestString.data, RepeatedRequest { fromString.data, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
+    ensureRepeatedRequests(this).entries.set(requestString.data, RepeatedRequests::Entry { fromString.data, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
 }
 
 JSCommonJSModule::~JSCommonJSModule()
 {
+    if (hasRepeatedRequests)
+        WebCore::clientData(vm())->repeatedRequests.remove(this);
     if (!hasRecordBesideCell) [[likely]]
         return;
     WTF::Locker locker { recordsBesideModuleObjectsLock };

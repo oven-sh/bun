@@ -1577,6 +1577,15 @@ it("promises.readdir on a large folder withFileTypes", async () => {
   rmSync(huge, { force: true, recursive: true });
 });
 
+it.each([0, 1, null, "", "false"])("a non-boolean throwIfNoEntry counts as true: %p", async throwIfNoEntry => {
+  using dir = tempDir("stat-no-entry", {});
+  for (const fn of [statSync, lstatSync, promises.stat, promises.lstat, promisify(fs.stat), promisify(fs.lstat)]) {
+    const stat = async (name: string) => (fn as Function)(join(String(dir), name), { throwIfNoEntry });
+    expect((await stat(".")).isDirectory()).toBe(true);
+    await expect(stat("missing")).rejects.toMatchObject({ code: "ENOENT" });
+  }
+});
+
 it("statSync throwIfNoEntry", () => {
   const path = join(tmpdirSync(), "does", "not", "exist");
   expect(statSync(path, { throwIfNoEntry: false })).toBeUndefined();
@@ -1592,6 +1601,18 @@ it.skipIf(isWindows)("throwIfNoEntry: false covers ENOTDIR for stat, and not for
   expect(await promisify(fs.stat)(path, options)).toBeUndefined();
   expect(() => statSync(path)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
   expect(() => lstatSync(path, options)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
+});
+
+it.each([false, true])("only the asynchronous lstat ignores throwIfNoEntry (bigint: %p)", async bigint => {
+  using dir = tempDir("lstat-no-entry", {});
+  const path = join(String(dir), "missing");
+  const options = { throwIfNoEntry: false, bigint };
+  const error = { code: "ENOENT", syscall: "lstat", path };
+  await expect(promises.lstat(path, options)).rejects.toMatchObject(error);
+  await expect(promisify(fs.lstat)(path, options)).rejects.toMatchObject(error);
+  expect(lstatSync(path, options)).toBeUndefined();
+  expect(await promises.stat(path, options)).toBeUndefined();
+  expect(await promisify(fs.stat)(path, options)).toBeUndefined();
 });
 
 it("statSync throwIfNoEntry: true", () => {

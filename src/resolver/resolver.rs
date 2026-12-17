@@ -2549,7 +2549,7 @@ impl<'a> Resolver<'a> {
         DirInfo::hash_map_instance().expire(path) || had_entries
     }
 
-    /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
+    /// [`Self::expire_dir_cache`], unless the folder has the same entries as at the last call.
     pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
         let version = FolderVersion::read(path);
@@ -2560,11 +2560,11 @@ impl<'a> Resolver<'a> {
             Some(version) => self.folder_versions.put(path, version),
             None => _ = self.folder_versions.remove(path),
         }
-        self.bust_dir_cache(path)
+        self.expire_dir_cache(path)
     }
 
     /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
-    /// Then their listings are thrown away, and so is each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
+    /// Then their listings expire, and so does each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
     pub fn bust_dir_cache_of_new_package(
         &mut self,
         source_dir: &[u8],
@@ -2594,14 +2594,14 @@ impl<'a> Resolver<'a> {
         }
         let mut busted = false;
         for source in bun_paths::ancestors(source_dir).take_while(|it| it.len() >= folder.len()) {
-            busted |= self.bust_dir_cache(source);
+            busted |= self.expire_dir_cache(source);
         }
         let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
         for wanted in
             bun_paths::ancestors(requested.as_bytes()).take_while(|it| it.len() >= modules.len())
         {
-            busted |= self.bust_dir_cache(wanted);
+            busted |= self.expire_dir_cache(wanted);
         }
         busted
     }

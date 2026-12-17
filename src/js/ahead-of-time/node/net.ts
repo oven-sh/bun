@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 025ddf51ac41ab775407728f5af3df615440e608986824484632f29940cfb340.
+// Written against that file with the SHA-256 becd0ebd6520686d1f1b0fdd60a528860e87f9d556055f372bc413b4ff3acd0b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3559,16 +3559,18 @@ function joinChunks(data, goesToHandle: boolean): { chunk: Chunk | Uint8Array[];
     if (length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1 && typeof only.chunk === "string") return only;
+  // As in Node, whoever wraps _writeGeneric() can still read a batch that has a string or has to wait.
+  const buffers = goesToHandle && data.allBuffers ? data : $newArrayWithSize(data.length);
   // The handle's join costs more for each chunk than Buffer.concat(), and less for each byte.
-  let joinsNatively = goesToHandle && total >= 4096 + 256 * data.length && $isJSArray(data);
+  let joinsNatively = goesToHandle && total >= 4096 + 256 * data.length && $isJSArray(buffers);
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
-    data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    buffers[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
     // Buffer.concat() has the errors for anything else, and for a buffer that was detached.
     joinsNatively &&= typeof chunk === "string" || (isUint8Array(chunk) && chunk.length !== 0);
   }
-  if (joinsNatively) return { chunk: data, encoding: "buffers" };
-  return { chunk: Buffer.concat(data), encoding: "buffer" };
+  if (joinsNatively) return { chunk: buffers, encoding: "buffers" };
+  return { chunk: Buffer.concat(buffers), encoding: "buffer" };
 }
 
 // Node writes through this, and @mswjs/interceptors replaces it to read what a connection that it takes over is sent.

@@ -681,6 +681,8 @@ function formatWhatwgURL(url: URL, fragment: boolean, unicode: boolean, search: 
 Url.prototype.format = function format(this: $Node.Url) {
   var auth: string = this.auth || "";
   if (auth) {
+    // An array or a Buffer.
+    if (typeof auth !== "string" && (auth as ArrayLike<unknown>).length) auth = "" + auth;
     auth = encodeStr(auth, noEscapeAuth, getHexTable());
     auth += "@";
   }

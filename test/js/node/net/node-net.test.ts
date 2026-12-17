@@ -228,6 +228,31 @@ describe.concurrent("large writes and reads", () => {
     expect(received.compare(Buffer.concat([bytes, bytes]))).toBe(0);
   });
 
+  it.each([1, 5000])("_writeGeneric() leaves a batch of strings of length %d as it is", async length => {
+    const chunks = ["a", "b"].map(it => Buffer.alloc(length, it).toString());
+    let seen: unknown;
+    const received = await transfer((socket: any) => {
+      const original = socket._writeGeneric;
+      socket._writeGeneric = (writev, data, ...rest) => {
+        original.call(socket, writev, data, ...rest);
+        if (writev) seen = data.map(it => it.chunk);
+      };
+      socket.cork();
+      for (const chunk of chunks) socket.write(chunk);
+    });
+    expect({ seen, received: received.toString() }).toEqual({ seen: chunks, received: chunks.join("") });
+  });
+
+  it("_writeGeneric() leaves a batch of Buffers as it is while connecting", () => {
+    const socket: any = new Socket();
+    socket.connecting = true;
+    const entry = { chunk: Buffer.from("a"), encoding: "buffer" };
+    const batch = Object.assign([entry, entry], { allBuffers: true });
+    socket._writeGeneric(true, batch, "", () => {});
+    socket.destroy();
+    expect([...batch]).toEqual([entry, entry]);
+  });
+
   it("a replaced _writeGeneric() gets corked chunks before they are joined", async () => {
     const seen: unknown[] = [];
     await transfer(socket => {

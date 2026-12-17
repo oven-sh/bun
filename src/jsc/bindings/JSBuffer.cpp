@@ -323,19 +323,8 @@ static WebCore::BufferEncodingType parseEncoding(JSC::ThrowScope& scope, JSC::JS
     const auto& view = argString->view(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, WebCore::BufferEncodingType::utf8);
 
-    if (view->is8Bit()) [[likely]] {
-        std::string_view name { reinterpret_cast<const char*>(view->span8().data()), view->length() };
-        if (name == "utf8" || name == "utf-8")
-            return BufferEncodingType::utf8;
-        if (name == "hex")
-            return BufferEncodingType::hex;
-        if (name == "base64")
-            return BufferEncodingType::base64;
-        if (name == "latin1")
-            return BufferEncodingType::latin1;
-        if (name == "ascii")
-            return BufferEncodingType::ascii;
-    }
+    if (auto common = parseCommonEncodingName(view)) [[likely]]
+        return *common;
 
     std::optional<BufferEncodingType> encoded = parseEnumerationFromView<BufferEncodingType>(view);
     if (!encoded) [[unlikely]] {
@@ -385,7 +374,7 @@ static NEVER_INLINE size_t validateOffsetSlow(JSC::ThrowScope& scope, JSC::JSGlo
     if (!value.isNumber()) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
     auto value_num = value.asNumber();
-    if (std::fmod(value_num, 1.0) != 0) [[unlikely]]
+    if (!JSC::isInteger(value_num)) [[unlikely]]
         return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, "an integer"_s, value);
     if (value_num < min || value_num > max) [[unlikely]]
         return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, makeString(">= "_s, min, " && <= "_s, max), value);

@@ -54,11 +54,27 @@ impl TimerHeap {
     }
 
     /// # Safety
+    /// As [`Self::insert`].
+    #[inline]
+    unsafe fn append(&self, v: *const EventLoopTimer) {
+        // SAFETY: forwarded — see fn contract.
+        unsafe { self.0.append(v.cast_mut()) };
+    }
+
+    /// # Safety
     /// `v` is a node currently in *this* heap.
     #[inline]
     unsafe fn remove(&self, v: *const EventLoopTimer) {
         // SAFETY: forwarded — see fn contract.
         unsafe { self.0.remove(v.cast_mut()) };
+    }
+
+    /// # Safety
+    /// As [`Self::remove`].
+    #[inline]
+    unsafe fn remove_appended(&self, v: *const EventLoopTimer) {
+        // SAFETY: forwarded — see fn contract.
+        unsafe { self.0.remove_appended(v.cast_mut()) };
     }
 
     #[inline]
@@ -438,7 +454,7 @@ impl All {
             });
         } else {
             // SAFETY: see fn contract
-            unsafe { self.timers.insert(timer) };
+            unsafe { self.timers.append(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
             self.delay_next_drain();
         }
@@ -463,7 +479,7 @@ impl All {
         }
         match timer.clock.get() {
             // SAFETY: linked, in the heap of its clock.
-            Clock::Real => unsafe { self.timers.remove(timer) },
+            Clock::Real => unsafe { self.timers.remove_appended(timer) },
             // SAFETY: as above.
             Clock::Fake => unsafe { self.fake_timers.timers.remove(timer) },
         }

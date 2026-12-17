@@ -49,13 +49,13 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
     }
 
     JSValue lineOffsetValue = args.at(3);
-    if (!lineOffsetValue.isUInt32AsAnyInt()) {
+    if (!lineOffsetValue.isNumber()) {
         throwArgumentTypeError(*globalObject, scope, 3, "lineOffset"_s, "Module"_s, "Module"_s, "number"_s);
         return nullptr;
     }
 
     JSValue columnOffsetValue = args.at(4);
-    if (!columnOffsetValue.isUInt32AsAnyInt()) {
+    if (!columnOffsetValue.isNumber()) {
         throwArgumentTypeError(*globalObject, scope, 4, "columnOffset"_s, "Module"_s, "Module"_s, "number"_s);
         return nullptr;
     }
@@ -85,9 +85,9 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
         return nullptr;
     }
 
-    uint32_t lineOffset = lineOffsetValue.toUInt32(globalObject);
+    int32_t lineOffset = lineOffsetValue.toInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    uint32_t columnOffset = columnOffsetValue.toUInt32(globalObject);
+    int32_t columnOffset = columnOffsetValue.toInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, dynamicImportCallback, moduleWrapper));

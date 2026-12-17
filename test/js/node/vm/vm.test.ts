@@ -3739,6 +3739,57 @@ test("SourceTextModule applies lineOffset and columnOffset to reported positions
   }
 });
 
+describe.each(["lineOffset", "columnOffset"])("%s", name => {
+  // In each, `Error` is at line 1, column 16.
+  const code = (start: string) => start.padEnd(15) + "Error().stack";
+  describe.each([
+    ["Script", options => new Script(code(""), options).runInThisContext()],
+    ["runInNewContext", options => runInNewContext(code(""), {}, options)],
+    ["compileFunction", options => compileFunction(code("return"), [], options)()],
+    [
+      "SourceTextModule",
+      async options => {
+        const module = new SourceTextModule(code("export default"), options);
+        await module.link(() => expect.unreachable());
+        await module.evaluate();
+        return (module.namespace as any).default;
+      },
+    ],
+  ])("of %s", (_, stackOf) => {
+    async function position(offset: number) {
+      const stack = await stackOf({ [name]: offset, filename: "offset.js", identifier: "offset.js" });
+      return /offset\.js:(-?\d+:-?\d+)/.exec(stack)![1];
+    }
+    const asDouble = (value: number) => new Float64Array([value])[0];
+
+    test("takes an integer stored as a double", async () => {
+      expect(await position(asDouble(0))).toBe("1:16");
+      expect(await position(asDouble(5))).toBe(name === "lineOffset" ? "6:16" : "1:21");
+    });
+
+    test.each([-5, -(2 ** 31)])("accepts %d", async offset => {
+      expect(await position(asDouble(offset))).toMatch(name === "lineOffset" ? /:16$/ : /^1:/);
+    });
+
+    // Reports 1:16, because JSC's positions are unsigned and providerStartPosition() clamps at zero.
+    test.todo("applies a negative offset", async () => {
+      expect(await position(-5)).toBe(name === "lineOffset" ? "-4:16" : "1:11");
+    });
+
+    test.each([
+      [2 ** 31, ">= -2147483648 && <= 2147483647"],
+      [-(2 ** 31) - 1, ">= -2147483648 && <= 2147483647"],
+      [1.5, "an integer"],
+      [NaN, "an integer"],
+    ])("rejects %p", async (offset, range) => {
+      await expect(position(offset)).rejects.toMatchObject({
+        code: "ERR_OUT_OF_RANGE",
+        message: `The value of "options.${name}" is out of range. It must be ${range}. Received ${offset}`,
+      });
+    });
+  });
+});
+
 describe("node:vm lineOffset/columnOffset at the edge of int32", () => {
   // Node's validator accepts any int32 here. JSC stores positions as ints,
   // converts the offset to one-based and counts the source's own lines on top

@@ -3333,6 +3333,34 @@ describe.concurrent("after a failed require()", () => {
     expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
   });
 
+  test.each(["index.js", "gone/index.js"])("nor is that of a package that lacks what %s asks for", async importer => {
+    const prefix = "node_modules/pkg/" + Buffer.alloc(100, "X").toString();
+    const source = `const from = require("node:module").createRequire(process.cwd() + "/${importer}");
+    find = name => {
+      fs.utimesSync("node_modules/pkg", 1e9, 1e9);
+      try {
+        from.resolve("pkg/" + name);
+      } catch {}
+    };
+    ${printGrowth}`;
+    const growth = await run(Object.fromEntries(Array.from({ length: 400 }, (_, i) => [prefix + i, ""])), source);
+    expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test("a package that is installed later is found from a folder that does not exist", async () => {
+    const source = `const from = require("node:module").createRequire(process.cwd() + "/gone/index.js");
+    const names = ["pkg", "pkg/lib/x"];
+    for (const name of names) {
+      try {
+        from.resolve(name);
+      } catch {}
+    }
+    fs.mkdirSync("node_modules/pkg/lib", { recursive: true });
+    for (const file of ["index.js", "lib/x.js"]) fs.writeFileSync("node_modules/pkg/" + file, "");
+    console.log(names.map(name => require("node:path").basename(from.resolve(name))).join());`;
+    expect(await run({}, source)).toBe("index.js,x.js");
+  });
+
   const long = Buffer.alloc(200_000, "x").toString();
   const aliasTo = (target: string, name = "alias") =>
     JSON.stringify({ compilerOptions: { paths: { [name]: [target] } } });

@@ -32,7 +32,6 @@ const SymbolHasInstance = Symbol.hasInstance;
 const FunctionPrototypeSymbolHasInstance = Function.prototype[Symbol.hasInstance];
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
 const SymbolAsyncDispose = Symbol.asyncDispose;
-// Each read of `Buffer` in a built-in module calls a native getter.
 const BufferConstructor = Buffer;
 
 const { errorOrDestroy } = destroyImpl;

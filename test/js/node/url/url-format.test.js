@@ -292,6 +292,18 @@ describe("url.format", () => {
     assert.strictEqual(url.format(parts), expected);
   });
 
+  test.each([
+    [5, "5"],
+    [[], ""],
+    [["a"], "a"],
+    [Buffer.from("user:p w@"), "user:p%20w%40"],
+    // These two differ from Node.js on purpose.
+    [["a b"], "a%20b"],
+    [["a", "b"], "a%2Cb"],
+  ])("converts the auth %j to a string", (auth, expected) => {
+    assert.strictEqual(url.format({ protocol: "http", host: "h", auth }), `http://${expected}@h`);
+  });
+
   test("leaves RegExp's static properties alone", () => {
     /before/.test("before");
     const formatted = url.format({ pathname: "?a#?#", search: "#" });

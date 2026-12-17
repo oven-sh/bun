@@ -1961,8 +1961,14 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
     }
     JSObject* exports = esmExportsBeforePatches(globalObject, mock);
     RETURN_IF_EXCEPTION(scope, {});
-    if (exports)
+    if (exports) {
+        // As overridableRequire() does.
+        if (JSValue moduleExports = exports->getDirect(vm, JSC::Identifier::fromString(vm, "module.exports"_s)); moduleExports && !moduleExports.isUndefinedOrNull())
+            return moduleExports;
+        if (!exports->getDirect(vm, vm.propertyNames->__esModule))
+            exports->putDirect(vm, vm.propertyNames->__esModule, jsBoolean(true), static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
         return exports;
+    }
     String specifier = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 #if ENABLE(AOT)
@@ -7315,6 +7321,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     }
 #endif
 
+    globalObject->onLoadPlugins.moduleMocksBeingRegistered.append(JSC::Strong<JSC::JSObject> { vm, mock });
+    auto endsRegistration = makeScopeExit([&] {
+        globalObject->onLoadPlugins.moduleMocksBeingRegistered.removeLast();
+    });
+
     JSC::JSPromise* pendingFactory = nullptr;
 #if ENABLE(AOT)
     // `bun test` puts such a package aside as the preload's mock has patched it, and calls the factory when the package is loaded again.
@@ -7815,6 +7826,28 @@ static JSModuleMock* moduleMockForTest(Zig::GlobalObject* globalObject, const St
     return mock;
 }
 
+static JSModuleMock* moduleMockBeingRegistered(Zig::GlobalObject* globalObject, const String& specifier)
+{
+    auto& mocks = globalObject->onLoadPlugins.moduleMocksBeingRegistered;
+    size_t index = mocks.reverseFindIf([&](auto& mock) { return uncheckedDowncast<JSModuleMock>(mock.get())->specifier->tryGetValue().data == specifier; });
+    // Only `bun test` loads a builtin under another key.
+    if (index == notFound || (!Bun::isBunTest && isBuiltinModuleKey(specifier)))
+        return nullptr;
+#if ENABLE(AOT)
+    // Its original would be a second run of the file.
+    if (auto file = globalObject->vm().hasCompiledCode() ? Bun::compiledModuleForPath(specifier) : std::nullopt; file && JSC::AOT::isBeingEvaluated(globalObject, *file))
+        return nullptr;
+#endif
+    return uncheckedDowncast<JSModuleMock>(mocks[index].get());
+}
+
+// As keyOfImportWhileModuleMocksRun() does: no load waits for the factory, so what its file loads meanwhile is not the factory's.
+static void detachUnawaitedModuleMock(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+{
+    if (findRunningModuleMock(globalObject, mock))
+        mock->detach(globalObject);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -7831,6 +7864,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
             mock = restored;
     }
 #endif
+    if (auto* unregistered = mock ? nullptr : moduleMockBeingRegistered(globalObject, specifier.key)) {
+        mock = unregistered;
+        detachUnawaitedModuleMock(globalObject, mock);
+    }
     if (mock) {
 #if ENABLE(AOT)
         bool mayBeKept = isKeptUnderMockOfHook(globalObject, mock, specifier.key);
@@ -7912,7 +7949,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * l
     auto specifier = moduleMockSpecifierArgument(globalObject, callframe, "requireActual(module)"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (JSModuleMock* mock = moduleMockForTest(globalObject, specifier.key))
+    JSModuleMock* mock = moduleMockForTest(globalObject, specifier.key);
+    if (auto* unregistered = mock ? nullptr : moduleMockBeingRegistered(globalObject, specifier.key); unregistered && !patchesModuleBeingEvaluated(globalObject, unregistered, specifier.key)) {
+        mock = unregistered;
+        detachUnawaitedModuleMock(globalObject, mock);
+    }
+    if (mock)
         RELEASE_AND_RETURN(scope, JSValue::encode(requireOriginalModule(globalObject, mock)));
     RELEASE_AND_RETURN(scope, JSValue::encode(requireModuleKey(globalObject, callerPath(vm, callframe), specifier.key)));
 }
@@ -9673,6 +9715,8 @@ Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObj
 JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad)
 {
     auto fallback = [&]() -> JSC::JSValue {
+        if (auto builtin = isBunTest ? Zig::builtinModuleOfOriginalKey(specifier->toWTFString(BunString::ZeroCopy)) : std::nullopt)
+            *specifier = Bun::toStringView(*builtin);
         return globalObject->onLoadPlugins.run(globalObject, specifier->toWTFString(BunString::ZeroCopy), onLoad);
     };
 
@@ -9755,9 +9799,6 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
 
         return result;
     }
-
-    if (auto builtin = Zig::builtinModuleOfOriginalKey(specifierString))
-        *specifier = Bun::toStringView(*builtin);
 
     if (Zig::isModuleMockEvaluatorKey(specifierString)) {
         auto& vm = JSC::getVM(globalObject);

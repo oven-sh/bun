@@ -8,6 +8,7 @@
 import { describe, expect, jest, mock, spyOn, test, vi } from "bun:test";
 import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readdirSync } from "node:fs";
+import { type } from "node:os";
 import { join } from "node:path";
 import { default as defaultValue, fn, iCallFn, rexported, rexportedAs, variable } from "./mock-module-fixture";
 import * as spyFixture from "./spymodule-fixture";
@@ -1013,6 +1014,188 @@ describe.concurrent("the original of a mocked module", () => {
         `,
       },
       2,
+    );
+  });
+
+  // The factory of such a mock is called before the mock is registered.
+  describe("that the mock patches in place", () => {
+    const wrap = (name: string) => `({ ...real, ${name}: () => "mocked " + real.${name}() })`;
+    const factories = (specifier: string, name: string) => ({
+      "importOriginal()": `vi.mock("${specifier}", async importOriginal => { const real = await importOriginal(); return ${wrap(name)}; });`,
+      "vi.importActual()": `vi.mock("${specifier}", async () => { const real = await vi.importActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual()": `jest.mock("${specifier}", () => { const real = jest.requireActual("${specifier}"); return ${wrap(name)}; });`,
+      "vi.importActual() after require()": `vi.mock("${specifier}", async () => { require("./dep"); const real = await vi.importActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual() after require()": `jest.mock("${specifier}", () => { require("./dep"); const real = jest.requireActual("${specifier}"); return ${wrap(name)}; });`,
+      "jest.requireActual() in a getter": `jest.mock("${specifier}", () => ({ get ${name}() { const real = jest.requireActual("${specifier}"); return ${wrap(name)}.${name}; } }));`,
+    });
+    const files = [
+      ["os", "type", type()],
+      ["./mod", "fn", "real-fn"],
+      ["esm-pkg", "hello", "real-hello"],
+      ["cjs-pkg", "hello", "real-hello"],
+    ].flatMap(([specifier, name, real]) =>
+      Object.entries(factories(specifier, name)).map(([how, mock]) =>
+        [mock, ""].map(
+          mock => `
+            import { expect, jest, test, vi } from "bun:test";
+            import { ${name} } from "${specifier}";
+            ${mock}
+            test("${how} of ${specifier}", () => expect(${name}()).toBe("${mock && "mocked "}${real}"));
+          `,
+        ),
+      ),
+    );
+
+    test.each([
+      ["an earlier test file", files.flatMap(([mocked, real]) => [real, mocked, real]), []],
+      ["a preload", files.flat(), ["--preload=./preload.ts"]],
+    ])("after %s loaded it", async (_, texts, flags) => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "preload.ts": `import "os"; import "./mod"; import "esm-pkg"; import "cjs-pkg";`,
+          ...Object.fromEntries(texts.map((text, index) => [`${index}.test.ts`, text])),
+        },
+        texts.length,
+        [...flags, ...texts.map((_, index) => `./${index}.test.ts`)],
+      );
+    });
+
+    test("a builtin, with an export that is made on first use", async () => {
+      await expectFixturesToPass(
+        {
+          "builtin.test.ts": `
+            import { expect, test, vi } from "vitest";
+            import fs from "node:fs";
+            test("fs", async () => {
+              let originals;
+              await vi.doMock("node:fs", async importOriginal => {
+                originals = await Promise.all([vi.importActual("node:fs"), importOriginal()]);
+                return { ReadStream: "mocked" };
+              });
+              expect(Object.getOwnPropertyDescriptor(fs, "ReadStream").get).toBeTypeOf("function");
+              expect((await import("node:fs")).ReadStream).toBe("mocked");
+              expect(originals[0]).toBe(originals[1]);
+              expect(originals[0]).toBe(await vi.importActual("node:fs"));
+              expect(originals[0].ReadStream).toBe(fs.ReadStream);
+            });
+          `,
+        },
+        1,
+      );
+    });
+
+    test.each(["await vi.importActual", "jest.requireActual"])(
+      "require() does not run it again while the factory that called %s() is pending",
+      async load => {
+        await expectFixturesToPass(
+          {
+            ...modules,
+            "pending.test.ts": `
+              import { expect, jest, mock, test, vi } from "bun:test";
+              import * as mod from "./mod";
+              test("pending", async () => {
+                const patched = mock.module("./mod", async () => {
+                  const real = ${load}("./mod");
+                  await 1;
+                  return { ...real, value: "mocked" };
+                });
+                expect(() => require("./mod")).toThrow("require() async module");
+                await patched;
+                expect([mod.value, globalThis.loads]).toEqual(["mocked", 1]);
+              });
+            `,
+          },
+          1,
+        );
+      },
+    );
+
+    test("jest.requireActual() gives what require() gives", async () => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "named.mjs": `const value = ["real"]; export { value as "module.exports" };`,
+          "shape.test.ts": `
+            import { expect, jest, mock, test } from "bun:test";
+            import "./dep";
+            import "./named.mjs";
+            test("shape", () => {
+              const shapes = () => [jest.requireActual("./dep").__esModule, Object.keys(jest.requireActual("./dep"))];
+              let inside, named;
+              mock.module("./dep", () => ((inside = shapes()), { dep: "mocked" }));
+              mock.module("./named.mjs", () => ((named = jest.requireActual("./named.mjs")), { "module.exports": "mocked" }));
+              expect([inside, shapes()]).toEqual([[true, ["dep"]], [true, ["dep"]]]);
+              expect([named, jest.requireActual("./named.mjs")]).toEqual([["real"], ["real"]]);
+            });
+          `,
+        },
+        1,
+      );
+    });
+
+    test("a builtin outside of bun test", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            import { mock, vi } from "bun:test";
+            import * as os from "node:os";
+            await mock.module("node:os", async () => ({ ...(await vi.importActual("node:os")), type: () => "mocked" }));
+            console.log(os.type());
+          `,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "mocked\n", stderr: "", exitCode: 0 });
+    });
+
+    test("jest.requireActual() of a module that is at a top-level await says so", async () => {
+      await expectFixturesToPass(
+        {
+          "waits.ts": `await 1; export const value = "real";`,
+          "mocks.ts": `
+            import { jest, mock } from "bun:test";
+            export let message;
+            try {
+              mock.module("./waits", () => ({ ...jest.requireActual("./waits") }));
+            } catch (error) {
+              message = error.message;
+            }
+          `,
+          "await.test.ts": `
+            import { expect, test } from "bun:test";
+            import { message } from "./mocks";
+            import "./waits";
+            test("message", () => expect(message).toStartWith("require() async module"));
+          `,
+        },
+        1,
+      );
+    });
+  });
+
+  test("of a builtin, after Bun.plugin.clearAll()", async () => {
+    await expectFixturesToPass(
+      {
+        "builtin.test.ts": `
+          import { expect, test, vi } from "vitest";
+          test("os", async () => {
+            let original;
+            vi.doMock("node:os", async importOriginal => {
+              Bun.plugin.clearAll();
+              original = await importOriginal();
+              return {};
+            });
+            await import("node:os");
+            expect(original.type).toBe(require("node:os").type);
+          });
+        `,
+      },
+      1,
     );
   });
 

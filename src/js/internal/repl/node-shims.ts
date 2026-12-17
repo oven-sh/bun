@@ -63,7 +63,7 @@ function addCodeToStack(err: object, stack: string) {
 }
 
 /** Node's `overrideStackTrace`: a custom formatter does not get the frames of the REPL itself. */
-function prepareStackWithoutReplFrames(err: { stack?: unknown }, context?: object) {
+function prepareStackWithoutReplFrames(err: { stack?: unknown }, context: unknown) {
   const { prepareStackTrace } = Error;
   if (typeof prepareStackTrace !== "function" || isNativeFunction(prepareStackTrace)) return;
   const prepare = (error: Error, frames: NodeJS.CallSite[]) => {
@@ -75,7 +75,7 @@ function prepareStackWithoutReplFrames(err: { stack?: unknown }, context?: objec
     return prepareStackTrace(error, end < 0 ? frames : ArrayPrototypeSlice(frames, 0, end));
   };
   // The engine asks the Error of the realm that made `err`.
-  const ContextError = context && Object.getOwnPropertyDescriptor(context, "Error")?.value;
+  const ContextError = context ? Object.getOwnPropertyDescriptor(context, "Error")?.value : undefined;
   const isLentToContext =
     typeof ContextError === "function" &&
     !isProxy(ContextError) &&

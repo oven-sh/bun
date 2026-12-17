@@ -1205,6 +1205,71 @@ throw error;`,
     expect(await node(files, ["a.js"])).toEqual({ stdout: letters + "\n", stderr: "", exitCode: 0 });
   });
 
+  describe("a collection before a stack is read", () => {
+    test.each([
+      ["in a context", `errors.push(require("vm").runInNewContext("(() => new Error('e'))()"))`, ""],
+      [
+        "in a microtask, before Error gets a property",
+        `setImmediate(() => queueMicrotask(new Function("errors.push(new Error('e'))")))`,
+        "Error.custom = 1",
+      ],
+      [
+        "in a timer, before Error is frozen",
+        `setImmediate(new Function("errors.push(new Error('e'))"))`,
+        "Object.freeze(Error)",
+      ],
+    ])("formats an error made %s", async (_, make, change) => {
+      const source = `
+        globalThis.errors = [];
+        for (let i = 0; i < 4; i++) ${make};
+        setImmediate(() => setImmediate(() => {
+          ${change};
+          Bun.gc(true);
+          console.log(errors.filter(error => error.stack.startsWith("Error: e\\n    at ")).length);
+        }));
+      `;
+      expect(await node({ "a.js": source }, ["a.js"])).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["no collection", ""],
+      ["a collection", "Bun.gc(true)"],
+      ["a collection under a limit of 0", "Error.stackTraceLimit = 0; Bun.gc(true); Error.stackTraceLimit = 10"],
+      ["a limit of 0", "Error.stackTraceLimit = 0"],
+    ])("the frame of the timers follows the limit at capture, after %s", async (_, between) => {
+      const source = `
+        globalThis.errors = [];
+        globalThis.callbacks = [];
+        (async () => {
+          for (const schedule of [setTimeout, setImmediate])
+            for (const limit of [1, 2])
+              for (const recapture of ["", "Error.captureStackTrace(errors.at(-1));"])
+                for (const outlivesTimer of [false, true])
+                  await new Promise(resolve => {
+                    globalThis.done = resolve;
+                    const callback = new Function("errors.push(new Error());" + recapture + "done()");
+                    if (outlivesTimer) callbacks.push(callback);
+                    Error.stackTraceLimit = limit;
+                    schedule(callback);
+                  });
+          Error.stackTraceLimit = 10;
+          await new Promise(setImmediate);
+          ${between};
+          for (const { stack } of errors) console.log(stack.split("\\n    at ").slice(2).join() || "none");
+        })();
+      `;
+      const stdout = [
+        "none",
+        "listOnTimeout (node:internal/timers:685:17)",
+        "none",
+        "process.processImmediate (node:internal/timers:574:21)",
+      ]
+        .map(line => `${line}\n`.repeat(4))
+        .join("");
+      expect(await node({ "a.js": source }, ["a.js"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+  });
+
   test("call sites answer like those of V8", async () => {
     const files = {
       "a.js": `

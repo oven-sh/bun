@@ -281,4 +281,10 @@ FrameNames frameNames(JSC::VM&, const JSC::StackFrame&);
 // Frames that the same call does not have in Node.js.
 bool isFrameOmittedByV8(JSC::VM&, const WTF::Vector<JSC::StackFrame>&, size_t index);
 
+// Node.js calls timers from JavaScript. Here the caller is native, so a frame that holds no cell stands in for it. It is added
+// at capture, because a collection may format the stack: by then the limit can differ, and reading it can allocate.
+void appendTimerDispatchFrame(JSC::VM&, JSC::JSCell* owner, WTF::Vector<JSC::StackFrame>&, size_t maxToAppend);
+inline bool isTimerDispatchFrame(const JSC::StackFrame& frame) { return !frame.callee() && !frame.codeBlock() && frame.thisValue(); }
+ASCIILiteral timerDispatchLine(const JSC::StackFrame&);
+
 }

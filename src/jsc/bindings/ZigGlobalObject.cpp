@@ -859,6 +859,8 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
     vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
     vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
     vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
+    if (JSC::Options::useV8StackTraces()) [[unlikely]]
+        vm.setOnAppendStackTrace(Zig::appendTimerDispatchFrame);
 
     // Ensure that the TerminationException singleton is constructed. Workers need this so
     // that we can request their termination from another thread. For the main thread, we

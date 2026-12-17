@@ -835,6 +835,10 @@ describe.concurrent("output files", () => {
 
   test.each([
     ["m.ts m.js --loader=.js:copy --outdir=out", `have different contents: "m.js"`],
+    ["m.js m.js.map --loader=.map:copy --sourcemap=external --outdir=out", `have different contents: "m.js.map"`],
+    ["m.js m.js.map --loader=.map:copy --sourcemap=inline --outdir=out", null],
+    ["m.js m.js.jsc --loader=.jsc:copy --bytecode --outdir=out", `have different contents: "m.js.jsc"`],
+    ["m.js m.js.jsc --loader=.jsc:copy --outdir=out", null],
     ["a/x.txt b/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", `have different contents: "x.txt"`],
     ["a/x.txt c/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", null],
     ["a/x.txt m.ts --loader=.txt:copy --entry-naming=[name].[ext] --outdir=b", `overwrite input file "b/x.txt"`],
@@ -844,6 +848,8 @@ describe.concurrent("output files", () => {
     const inputs = {
       "m.ts": `import x from "./b/x.txt" with { type: "text" }; f(x)`,
       "m.js": "g()",
+      "m.js.map": "map",
+      "m.js.jsc": "bytecode",
       "n.ts": "",
       "a/x.txt": "a",
       "b/x.txt": "b",

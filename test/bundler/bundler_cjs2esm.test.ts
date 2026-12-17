@@ -1255,27 +1255,298 @@ describe("bundler", () => {
       stdout: "true true",
     },
   });
+  // A lifted module that assigns `exports.default`: `default` of `import * as
+  // ns` is `module.exports`, as in Node and `bun run`, not that export. A
+  // member read off `ns.default` binds to the export, so the module stays lifted.
+  const ownDefault = {
+    "/lib.js": /* js */ `
+      exports.default = function def() { return "def"; };
+      exports.foo = 1;
+    `,
+  };
   itBundled("cjs2esm/DefaultImportDotDefaultOfExportsDefault", {
     files: {
       "/entry.js": /* js */ `
         import lib from "./lib.js";
         import * as ns from "./lib.js";
-        console.log(lib.default(), ns.default(), ns.default === lib.default, lib.foo);
+        console.log(lib.default(), ns.default.default(), ns["default"].foo, ns.foo, lib.foo);
       `,
-      "/lib.js": /* js */ `
-        exports.default = function def() { return "def"; };
-        exports.foo = 1;
-      `,
+      ...ownDefault,
     },
     cjs2esm: true,
     onAfterBundle(api) {
-      // `lib.default` and `ns.default` bind to the lifted export
-      api.expectFile("/out.js").toContain("$default()");
+      // `lib.default` and `ns.default.default` bind to the lifted export
+      api.expectFile("/out.js").toContain("console.log($default(), $default(), $foo, $foo, $foo)");
     },
     run: {
-      // without `__esModule`, the default import is the whole `module.exports`,
-      // and `ns.default` is its own `default` key
-      stdout: "def def true 1",
+      stdout: "def def 1 1 1",
+    },
+  });
+  for (const backend of ["api", "cli"] as const) {
+    itBundled(`cjs2esm/StarImportDotDefaultOfExportsDefault#51040-${backend}`, {
+      files: {
+        "/package.json": /* json */ `{ "type": "module" }`,
+        "/cjs-mod.cjs": /* js */ `exports.default = () => 42;`,
+        "/index.mjs": /* js */ `
+          import * as mod from "./cjs-mod.cjs";
+          console.log(mod.default.default());
+        `,
+      },
+      entryPoints: ["/index.mjs"],
+      target: "node",
+      backend,
+      cjs2esm: true,
+      run: {
+        stdout: "42",
+      },
+    });
+  }
+  itBundled("cjs2esm/StarImportDotDefaultOfExportsDefaultSplitting", {
+    files: {
+      "/a.js": /* js */ `
+        import * as ns from "./lib.js";
+        console.log("a", ns.default.default(), ns.default.foo);
+      `,
+      "/b.js": /* js */ `
+        import * as ns from "./lib.js";
+        console.log("b", ns.default.default(), ns.foo);
+      `,
+      ...ownDefault,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    outdir: "/out",
+    splitting: true,
+    onAfterBundle(api) {
+      for (const file of readdirSync(api.outdir)) expect(api.readFile("/out/" + file)).not.toContain("__commonJS");
+    },
+    run: [
+      { file: "/out/a.js", stdout: "a def 1" },
+      { file: "/out/b.js", stdout: "b def 1" },
+    ],
+  });
+  itBundled("cjs2esm/StarImportDotDefaultOfOtherSpellingsOfExportsDefault", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as a from "./a.js";
+        import * as b from "./b.js";
+        console.log(a.default.default(), b.default.default(), a.default.foo, b["default"]["foo"]);
+      `,
+      "/a.js": /* js */ `
+        module.exports.default = () => "a";
+        module.exports.foo = 1;
+      `,
+      "/b.js": /* js */ `
+        exports["default"] = () => "b";
+        exports["foo"] = 2;
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "a b 1 2",
+    },
+  });
+  // Anything but a member read of `ns.default`, and any use of `ns` itself,
+  // needs an object whose `default` is `module.exports`: the module keeps its
+  // CommonJS wrapper, as it does for a held default import.
+  const show = /* js */ `const show = d => console.log(typeof d, d.default(), d.foo);`;
+  for (const [name, use] of Object.entries({
+    ItemAsValue: `show(ns.default);`,
+    ItemTypeof: `console.log(typeof ns.default, ns.default.default(), ns.default.foo);`,
+    ItemOptionalChain: `show(ns?.default);`,
+    StarAlias: `const held = ns; show(held.default);`,
+    StarArgument: `(held => show(held.default))(ns);`,
+    StarComputedKey: `const key = " default ".trim(); show(ns[key]);`,
+    StarSpread: `show({ ...ns }.default);`,
+    StarDestructuring: `const { default: d } = ns; show(d);`,
+    StarObjectKeys: `show(ns[Object.keys(ns).find(key => key === "default")]);`,
+  })) {
+    itBundled(`cjs2esm/StarImportHeldOfExportsDefault${name}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from "./lib.js";
+          ${show}
+          ${use}
+        `,
+        ...ownDefault,
+      },
+      cjs2esm: { unhandled: ["/lib.js"] },
+      run: {
+        stdout: "object def 1",
+      },
+    });
+  }
+  for (const [name, mid] of Object.entries({
+    ExportStarAs: `export * as ns from "./lib.js";`,
+    ExportClause: `import * as ns from "./lib.js"; export { ns };`,
+    ExportDefault: `import * as star from "./lib.js"; export default star; export const ns = star;`,
+  })) {
+    itBundled(`cjs2esm/StarImportOfExportsDefault${name}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { ns } from "./mid.js";
+          console.log(typeof ns.default, ns.default.default(), ns.foo);
+        `,
+        "/mid.js": mid,
+        ...ownDefault,
+      },
+      cjs2esm: { unhandled: ["/lib.js"] },
+      run: {
+        stdout: "object def 1",
+      },
+    });
+  }
+  itBundled("cjs2esm/StarImportOfExportsDefaultExportStarAsSplitting", {
+    files: {
+      "/reexport.js": /* js */ `
+        export * as mod from "./lib.js";
+      `,
+      "/index.js": /* js */ `
+        import { mod } from "./reexport.js";
+        console.log(typeof mod.default, mod.default.default(), mod.foo);
+      `,
+      ...ownDefault,
+    },
+    entryPoints: ["/reexport.js", "/index.js"],
+    outdir: "/out",
+    splitting: true,
+    run: {
+      file: "/out/index.js",
+      stdout: "object def 1",
+    },
+  });
+  itBundled("cjs2esm/StarImportDotDefaultOfExportsDefaultIsNotCallable", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.js";
+        try {
+          ns.default();
+        } catch (e) {
+          console.log(e instanceof TypeError, ns.default.default());
+        }
+      `,
+      ...ownDefault,
+    },
+    cjs2esm: { unhandled: ["/lib.js"] },
+    run: {
+      stdout: "true def",
+    },
+  });
+  itBundled("cjs2esm/StarImportDotDefaultOfExportsDefaultIsTheDefaultImport", {
+    files: {
+      "/entry.js": /* js */ `
+        import lib from "./lib.js";
+        import * as ns from "./lib.js";
+        Object.freeze(ns.default);
+        console.log(ns.default === lib, Object.isFrozen(lib), ns.default.default === lib.default);
+      `,
+      ...ownDefault,
+    },
+    cjs2esm: { unhandled: ["/lib.js"] },
+    run: {
+      stdout: "true true true",
+    },
+  });
+  // One importer that holds the namespace is enough. An importer that only
+  // reads members of `ns.default` sees the same values.
+  itBundled("cjs2esm/StarImportHeldOfExportsDefaultInOneImporter", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.js";
+        import { foo } from "./lib.js";
+        import { held } from "./holder.js";
+        console.log(ns.default.default(), ns.default.foo, foo, held.default.default === ns.default.default, typeof held.default);
+      `,
+      "/holder.js": /* js */ `
+        import * as ns from "./lib.js";
+        export const held = ns;
+      `,
+      ...ownDefault,
+    },
+    cjs2esm: { unhandled: ["/lib.js"] },
+    run: {
+      stdout: "def 1 1 true object",
+    },
+  });
+  // Reads of other members do not need the `default` key.
+  itBundled("cjs2esm/StarImportOfExportsDefaultOtherMembersStayLifted", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.js";
+        import { foo } from "./lib.js";
+        console.log(ns.foo, ns["foo"], foo);
+      `,
+      ...ownDefault,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "1 1 1",
+    },
+  });
+  // An ES module importer ignores `__esModule`, as in Node.
+  const ownDefaultWithEsModule = /* js */ `
+    exports.__esModule = true;
+    exports.default = () => 42;
+  `;
+  itBundled("cjs2esm/StarImportDotDefaultWithEsModuleFromEsmImporter", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.js";
+        console.log(ns.default.default(), ns.default.__esModule);
+      `,
+      "/lib.js": ownDefaultWithEsModule,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "42 true",
+    },
+  });
+  itBundled("cjs2esm/StarImportHeldWithEsModuleFromEsmImporter", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.js";
+        const held = ns;
+        console.log(typeof held.default, typeof ns.default, held.default.default());
+      `,
+      "/lib.js": ownDefaultWithEsModule,
+    },
+    cjs2esm: { unhandled: ["/lib.js"] },
+    run: {
+      stdout: "object object 42",
+    },
+  });
+  // For any other importer `__esModule` makes `exports.default` the `default`,
+  // as `__toESM` does, so the one object of the lifted module serves.
+  itBundled("cjs2esm/StarImportDotDefaultWithEsModuleFromCjsImporter", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.js";
+        const held = ns;
+        console.log(typeof held.default, typeof ns.default, ns.default());
+      `,
+      "/lib.js": ownDefaultWithEsModule,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "function function 42",
+    },
+  });
+  // `require()` returns `module.exports`, so `.default` of the `import *` that
+  // it becomes is the `default` export.
+  itBundled("cjs2esm/ReactSpecificUnwrappingRequireDotDefaultOfExportsDefault", {
+    files: {
+      "/entry.js": /* js */ `
+        const React = require("react");
+        const held = React;
+        console.log(typeof React.default, React.default(), typeof held.default, Object.keys(held).join(","));
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react/index.js": ownDefault["/lib.js"],
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "function def function default,foo",
     },
   });
   itBundled("cjs2esm/DefaultImportWithEsModuleKeepsWrapper", {

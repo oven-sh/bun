@@ -381,6 +381,26 @@ pub(crate) fn top_level_symbol_to_parts<'a>(
     &[]
 }
 
+/// Whether `namespace_ref` is the `import *` that the parser made out of a
+/// `require()` call, so it stands for `module.exports` and not for a namespace.
+pub(crate) fn import_star_was_require_call(
+    top_level_symbol_to_parts_overlay: &[TopLevelSymbolToParts],
+    top_level_symbols_to_parts: &[bundled_ast::TopLevelSymbolToParts],
+    parts: &[part::List<'_>],
+    id: u32,
+    namespace_ref: Ref,
+) -> bool {
+    let parts = parts[id as usize].as_slice();
+    top_level_symbol_to_parts(
+        top_level_symbol_to_parts_overlay,
+        top_level_symbols_to_parts,
+        id,
+        namespace_ref,
+    )
+    .iter()
+    .any(|&part| parts[part as usize].tag == bun_ast::PartTag::ImportToConvertFromRequire)
+}
+
 pub(crate) fn add_part_to_file(
     parts: &mut [part::List<'_>],
     top_level_symbol_to_parts_overlay: &mut [TopLevelSymbolToParts],

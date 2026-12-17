@@ -19,7 +19,8 @@ use bun_ast::{Dependency, ExportsKind, Ref};
 
 use crate::linker_context_mod::LinkerCtx;
 use crate::linker_graph::{
-    SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
+    SymbolUseColumns, add_part_to_file, import_star_was_require_call, is_external_dynamic_import,
+    top_level_symbol_to_parts,
 };
 
 type AstFlags = bundled_ast::Flags;
@@ -141,21 +142,40 @@ pub(crate) fn scan_imports_and_exports(
                     continue;
                 }
                 // `Object.freeze`, `defineProperty` and `delete` on a held default import need the real `module.exports`.
+                // So does a held `ns.default` of `import * as ns`, and a held `ns` has to have that `default` key.
                 if ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-                    && !ni.alias_is_star
-                    && ni.alias.is_some_and(|alias| alias.slice() == b"default")
-                    && this
-                        .graph
-                        .symbols
-                        .get_const(*import_ref)
-                        .is_some_and(|symbol| {
-                            // `ns.default` can be the module's own `default` export, which only step 3 resolves.
-                            symbol.import_item_status != bun_ast::ImportItemStatus::Generated
-                                && (ni.is_exported || symbol.import_used_as_value())
+                    && (ni.alias_is_star
+                        || ni.alias.is_some_and(|alias| alias.slice() == b"default"))
+                    && let Some(symbol) = this.graph.symbols.get_const(*import_ref)
+                    && (ni.is_exported
+                        || match ni.alias_is_star {
+                            // `ns.a` is not a use of `ns`.
+                            true => symbol.use_count_estimate > 0,
+                            false => symbol.import_used_as_value(),
                         })
                 {
-                    ast.exports_kind[other] = ExportsKind::Cjs;
-                    meta.flags[other].wrap = WrapKind::Cjs;
+                    let star = match ni.alias_is_star {
+                        true => Some(*import_ref),
+                        false => (symbol.import_item_status
+                            == bun_ast::ImportItemStatus::Generated)
+                            .then_some(ni.namespace_ref),
+                    };
+                    // A lifted module without a `default` of its own keeps one object for both.
+                    if star.is_none_or(|star| {
+                        LinkerContext::lifted_star_default_is_module_exports(
+                            ast.module_type[id],
+                            &ast.named_exports[other],
+                        ) && !import_star_was_require_call(
+                            meta.top_level_symbol_to_parts_overlay,
+                            ast.top_level_symbols_to_parts,
+                            ast.parts,
+                            id as u32,
+                            star,
+                        )
+                    }) {
+                        ast.exports_kind[other] = ExportsKind::Cjs;
+                        meta.flags[other].wrap = WrapKind::Cjs;
+                    }
                 }
                 if ast.flags[other].contains(AstFlags::HAS_LAZY_EXPORT) {
                     meta.flags[other].needs_string_exports |= if ni.alias_is_star {

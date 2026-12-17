@@ -1190,7 +1190,7 @@ pub(super) fn is_thisless(hir: &hir::File, m: MemberId) -> bool {
     };
     f.ret.is_some()
         && is_thisless_type(hir, f.ret)
-        && (f.this_ty(hir).is_none() || is_thisless_type(hir, f.this_ty(hir)))
+        && (f.this_ty(hir).some()).is_none_or(|ty| is_thisless_type(hir, ty))
         && f.params.iter().all(is_thisless_parameter)
         && f.type_params
             .iter()

@@ -503,6 +503,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) labeled_functions: Vec<Ref>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
@@ -510,6 +511,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+
+    /// The labels around the statement being visited, those of outer functions included.
+    pub(crate) open_labels: HashMap<&'a [u8], ()>,
     /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
     /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
     pub(crate) may_be_commonjs_with_imports: bool,
@@ -1419,6 +1423,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // escaped unless exactly the consumer of this expression (`s_local`,
             // `maybe_rewrite_property_access`, `.then`, …) notes a tracked use.
             let namespace_ref = if self.options.bundle
+                && state.import_phase != bun_ast::ImportPhase::Source
                 && self.options.output_format != options::Format::InternalBakeDev
             {
                 let path_name = fs::PathName::init(str_.slice(self.arena));
@@ -1473,6 +1478,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.check_dynamic_specifier(arg, arg.loc, "import()");
         self.reject_phase_import_without_record_in_dev_server(state.import_phase, state.loc);
+        if state.import_phase == bun_ast::ImportPhase::Source
+            && let Some(call) =
+                self.lower_source_import_without_record(arg, state.import_options, state.loc)
+        {
+            return call;
+        }
 
         self.new_expr(
             E::Import {
@@ -1485,29 +1496,55 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
-    /// The dev server lowers only `import()` to its own loader. The printer would write another phase as the syntax itself, which a browser may not parse.
+    /// `import.source(a, b)` to `__importSource(a, import.meta, b)`, for a browser.
+    pub(crate) fn lower_source_import_without_record(
+        &mut self,
+        specifier: Expr,
+        import_options: Expr,
+        loc: bun_ast::Loc,
+    ) -> Option<Expr> {
+        let format = self.options.output_format;
+        if !self.options.features.lower_import_source || format == options::Format::InternalBakeDev
+        {
+            return None;
+        }
+        let warn = |text: &'static [u8]| {
+            if !self.is_control_flow_dead {
+                let range = js_lexer::range_of_identifier(self.source, loc);
+                self.log().add_range_warning(Some(self.source), range, text);
+            }
+        };
+        if format != options::Format::Esm {
+            warn(b"import.source() stays as written unless the output format is \"esm\", and a browser may not parse it");
+            return None;
+        }
+        if specifier.data.as_e_string().is_some() {
+            warn(b"This import.source() is not bundled because its options may have side effects");
+        }
+        let args = [
+            specifier,
+            self.new_expr(E::ImportMeta {}, loc),
+            import_options,
+        ];
+        let args = &args[..args.len() - usize::from(import_options.is_missing())];
+        Some(self.call_runtime(loc, b"__importSource", ExprNodeList::from_slice(args)))
+    }
+
+    /// The dev server has no loader for `import.defer()`, and a browser may not parse the syntax itself.
     pub(crate) fn reject_phase_import_without_record_in_dev_server(
         &mut self,
         phase: bun_ast::ImportPhase,
         loc: bun_ast::Loc,
     ) {
-        if self.options.output_format != options::Format::InternalBakeDev {
-            return;
+        if self.options.output_format == options::Format::InternalBakeDev
+            && phase == bun_ast::ImportPhase::Defer
+        {
+            self.log().add_range_error(
+                Some(self.source),
+                js_lexer::range_of_identifier(self.source, loc),
+                b"Bundling deferred imports is not supported in the development server",
+            );
         }
-        let text: &[u8] = match phase {
-            bun_ast::ImportPhase::Evaluation => return,
-            bun_ast::ImportPhase::Defer => {
-                b"Bundling deferred imports is not supported in the development server"
-            }
-            bun_ast::ImportPhase::Source => {
-                b"Bundling source phase imports is not supported in the development server"
-            }
-        };
-        self.log().add_range_error(
-            Some(self.source),
-            js_lexer::range_of_identifier(self.source, loc),
-            text,
-        );
     }
 
     pub(crate) fn transpose_require_resolve(
@@ -1945,13 +1982,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
             self.span_uses.push(ScopeUseSpan::whole_file(symbol));
-        } else if scope.kind == js_ast::scope::Kind::ClassBody {
-            // A field initializer is visited in the class body scope but may
-            // be printed inside the constructor.
-            let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
-            }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],
@@ -2767,7 +2797,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
-        core::mem::take(&mut self.reassignments)
+        self.reassignments
             .unmark_annotated_functions(&mut self.symbols, self.define);
 
         let mut generated_symbols_count: u32 = 3;
@@ -3055,8 +3085,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Is this unbound (i.e. a global access) or also hoisted?
                             if existing_kind == js_ast::symbol::Kind::Unbound
                                 || existing_kind == js_ast::symbol::Kind::Hoisted
-                                || (existing_kind == js_ast::symbol::Kind::Arguments
-                                    && is_sloppy_mode_block_level_fn_stmt)
+                                || existing_kind == js_ast::symbol::Kind::Arguments
                                 || (Symbol::is_kind_function(existing_kind)
                                     && (scope_kind == js_ast::scope::Kind::Entry
                                         || scope_kind == js_ast::scope::Kind::FunctionBody))
@@ -3081,9 +3110,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             // Otherwise if this isn't a catch identifier, it's a collision
-                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier
-                                && existing_kind != js_ast::symbol::Kind::Arguments
-                            {
+                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier {
                                 let r = js_lexer::range_of_identifier(self.source, value.loc);
                                 let mut msg = Vec::<u8>::new();
                                 let _ = write!(
@@ -4434,6 +4461,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ref_ = existing.ref_;
                 }
                 MR::ReplaceWithNew => {
+                    if kind.is_function() {
+                        for &labeled in &self.labeled_functions {
+                            if js_ast::symbol::follow_symbols(&self.symbols, labeled)
+                                == existing.ref_
+                            {
+                                self.symbols[labeled.inner_index() as usize]
+                                    .set_remove_overwritten_function_declaration(true);
+                            }
+                        }
+                    }
                     self.symbols[symbol_idx].link.set(ref_);
 
                     let existing_kind = self.symbols[symbol_idx].kind;
@@ -5372,10 +5409,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             debug_assert!(!self.runtime_imports.__require.is_empty());
             let r = self.runtime_identifier_ref(b"__require");
             self.ignore_usage(r);
-            self.symbols[self.require_ref.inner_index() as usize].use_count_estimate = self.symbols
-                [self.require_ref.inner_index() as usize]
-                .use_count_estimate
-                .saturating_sub(1);
+            // Only an ES module bundle and an entry point may treat the file as an ES module after this.
+            if self.options.output_format == options::Format::Esm
+                || self.options.import_meta_main_value.is_none()
+            {
+                let require = &mut self.symbols[self.require_ref.inner_index() as usize];
+                require.use_count_estimate = require.use_count_estimate.saturating_sub(1);
+            }
         }
     }
 
@@ -6925,6 +6965,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    pub(crate) fn is_labeled_function_beside_variable(&self, name: Ref) -> bool {
+        if !self.labeled_functions.contains(&name)
+            || self.symbols[name.inner_index() as usize].remove_overwritten_function_declaration()
+        {
+            return false;
+        }
+        let function = js_ast::symbol::follow_symbols(&self.symbols, name);
+        self.symbols.iter().enumerate().any(|(index, symbol)| {
+            let link = symbol.link.get();
+            let variable = match link.is_valid() {
+                true => js_ast::symbol::follow_symbols(&self.symbols, link).inner_index(),
+                false => index as u32,
+            };
+            symbol.kind == js_ast::symbol::Kind::Hoisted && variable == function.inner_index()
+        })
+    }
+
     pub(crate) fn wrap_identifier_hoisting(&mut self, loc: bun_ast::Loc, r#ref: Ref) -> Expr {
         self.relocated_top_level_vars
             .push(LocRef { loc, ref_: r#ref });
@@ -7347,6 +7404,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .add_error(Some(self.source), loc, Self::IMPORT_META_HOT_ACCEPT_ERR);
             return None;
         };
+
+        if !self.is_control_flow_dead {
+            self.import_records.items_mut()[import_record_index].flags |=
+                bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
+        }
 
         Some(js_ast::ExprData::ESpecial(
             E::Special::ResolvedSpecifierString(
@@ -7772,11 +7834,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .expect("hot_module_reloading parse always has at least one part");
             let mut hmr_transform_ctx = ConvertESMExportsForHmr {
                 last_part,
-                is_in_node_modules: self.source.path.is_node_module(),
                 imports_seen: Default::default(),
-                export_star_props: Vec::new(),
-                export_props: Vec::new(),
+                exports: Vec::new(),
                 stmts: Vec::new(),
+                namespace_ref: Ref::NONE,
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be
@@ -8083,6 +8144,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .push(ctx.part_index);
                     },
                 );
+            }
+
+            for part in parts.iter() {
+                for &used in part.symbol_uses.keys() {
+                    if !used.is_symbol() || !self.symbols[used.inner_index() as usize].has_link() {
+                        continue;
+                    }
+                    let declared = js_ast::symbol::follow_symbols(&self.symbols, used);
+                    let Some(declaring_parts) = top_level_symbols_to_parts.get(&declared) else {
+                        continue;
+                    };
+                    let mut copy = bun_alloc::AstAlloc::vec();
+                    copy.extend_from_slice(declaring_parts);
+                    top_level_symbols_to_parts
+                        .entry(used)
+                        .or_insert_with(|| copy);
+                }
             }
 
             // Pulling in the exports of this module always pulls in the export part
@@ -8470,6 +8548,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,
@@ -8607,6 +8686,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),

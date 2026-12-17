@@ -736,36 +736,8 @@ impl Number {
         }
     }
 
-    #[inline]
-    pub fn to_usize(self) -> usize {
-        self.to::<usize>()
-    }
-
-    pub(crate) fn to<T: NumberCast>(self) -> T {
-        let clamped = self.value().trunc().max(0.0).min(T::MAX_AS_F64);
-        T::from_f64(clamped)
-    }
-
     // `toJS` alias deleted — lives in `js_parser_jsc` extension trait.
 }
-
-/// Helper trait for `Number::to<T>()`.
-pub trait NumberCast: Copy {
-    const MAX_AS_F64: f64;
-    fn from_f64(v: f64) -> Self;
-}
-macro_rules! impl_number_cast {
-    ($($t:ty),*) => {$(
-        impl NumberCast for $t {
-            const MAX_AS_F64: f64 = {
-                let max = <$t>::MAX as f64;
-                if max > f64::MAX { f64::MAX } else { max }
-            };
-            #[inline] fn from_f64(v: f64) -> Self { v as $t }
-        }
-    )*};
-}
-impl_number_cast!(usize);
 
 pub struct BigInt {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
@@ -1026,16 +998,14 @@ impl<'a> JsonTape<'a> {
     /// [`alloc_str`](Self::alloc_str) of the concatenation `a ++ b`.
     pub fn alloc_str_join(&mut self, a: &[u8], b: &[u8]) -> Str {
         let len = a.len() + b.len();
-        let fits = self
-            .str_chunks
-            .last()
-            .is_some_and(|c| c.capacity() - c.len() >= len);
-        if !fits {
-            let cap = len.max(Self::STR_CHUNK);
-            let chunk = Vec::with_capacity_in(cap, self.alloc());
-            self.str_chunks.push(chunk);
-        }
-        let chunk = self.str_chunks.last_mut().expect("chunk pushed above");
+        let chunk = match self.str_chunks.last_mut() {
+            Some(c) if c.capacity() - c.len() >= len => c,
+            _ => {
+                let cap = len.max(Self::STR_CHUNK);
+                let chunk = Vec::with_capacity_in(cap, self.alloc());
+                self.str_chunks.push_mut(chunk)
+            }
+        };
         let start = chunk.len();
         if len <= 32 {
             chunk.extend(a.iter().chain(b));

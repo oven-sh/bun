@@ -10,3 +10,8 @@ export const psiFilter = b.fn({
   throws: true,
 });
 export const watcherHasOsBackend = b.fn({ returns: b.bool, capability: "heap" });
+export const watchEvents = b.fn({
+  args: { lowMemory: b.usize, highCommit: b.usize },
+  returns: b.bool,
+  capability: "heap",
+});

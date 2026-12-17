@@ -1735,7 +1735,7 @@ describe("bundler", () => {
     onAfterBundle(api) {
       const out = api.readFile("/out.js");
       expect(out).not.toContain("__export(");
-      expect(out).toMatch(/var require_lib = __commonJS\(\{\s*"[^"]+"\(exports\) \{/);
+      expect(out).toContain("var require_lib = __commonJS(function(exports) {");
     },
     run: {
       stdout: "function function enc:x",
@@ -2558,6 +2558,21 @@ describe("bundler", () => {
       stdout: "1 2 false",
     },
   });
+  for (const format of ["iife", "cjs"] as const) {
+    itBundled(`cjs2esm/RemovedUseOfRequireKeepsCommonJS-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./is-main.js";
+          import b from "./typeof.js";
+          console.log(a, b);
+        `,
+        "/is-main.js": `if (require.main === module) console.log("main");`,
+        "/typeof.js": `if (typeof require === "function") console.log("require");`,
+      },
+      format,
+      run: { stdout: "require\n{} {}" },
+    });
+  }
   // Module code makes a top-level function declaration lexical, so a `var`
   // with the same name is a SyntaxError there. A function body allows it, so
   // these files keep their `__commonJS` wrapper. In sloppy mode the bundler

@@ -138,16 +138,6 @@ impl<T: ?Sized, P> core::ops::Deref for ParentRef<T, P> {
     }
 }
 
-impl<T: ?Sized> From<NonNull<T>> for ParentRef<T, crate::Shared> {
-    #[inline]
-    fn from(p: NonNull<T>) -> Self {
-        Self {
-            ptr: p,
-            _provenance: core::marker::PhantomData,
-        }
-    }
-}
-
 impl<T: ?Sized, P> core::fmt::Debug for ParentRef<T, P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "ParentRef({:p})", self.ptr)

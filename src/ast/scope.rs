@@ -249,9 +249,6 @@ impl<'a> Members<'a> {
                 Members::Small(inline) => {
                     let found = inline.find(hash, name);
                     if found.is_some() || (inline.len as usize) < 4 {
-                        let Members::Small(inline) = self else {
-                            unreachable!()
-                        };
                         let i = match found {
                             Some(i) => i,
                             None => inline.push(hash, name),
@@ -266,9 +263,6 @@ impl<'a> Members<'a> {
                 Members::Inline(inline) => {
                     let found = inline.find(hash, name);
                     if found.is_some() || (inline.len as usize) < Self::INLINE_MAX {
-                        let Members::Inline(inline) = self else {
-                            unreachable!()
-                        };
                         let i = match found {
                             Some(i) => i,
                             None => inline.push(hash, name),
@@ -499,7 +493,8 @@ impl<'a> Scope<'a> {
         }
 
         // "function() { var arguments }"
-        if existing == Sk::Arguments && new == Sk::Hoisted {
+        // "function() { function arguments() {} }"
+        if existing == Sk::Arguments && (new == Sk::Hoisted || new.is_function()) {
             return SymbolMergeResult::KeepExisting;
         }
 

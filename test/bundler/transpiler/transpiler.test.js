@@ -2419,6 +2419,14 @@ export default class {
       }
     });
 
+    it.each([false, true])("imports no helper for an eliminated class (experimentalDecorators: %p)", legacy => {
+      const tsconfig = { compilerOptions: { experimentalDecorators: legacy } };
+      const elim = new Bun.Transpiler({ loader: "ts", tsconfig, exports: { eliminate: ["default", "B"] } });
+      expect(
+        elim.transformSync(`@d export default class A { @d a = 1 } @d export class B {} export const c = 1;`),
+      ).toBe("export const c = 1;\n");
+    });
+
     it("drops the import of a statement that only re-exports eliminated exports", () => {
       const drop = [
         "export { loader } from './db';",
@@ -2437,6 +2445,15 @@ export default class {
         for (const [code, output] of keep) {
           expect([elim.transformSync(code), elim.scan(code).imports.map(i => i.path)]).toEqual([output, ["./db"]]);
         }
+      }
+    });
+
+    it.each(["source x", "defer * as x"])("drops `import %s` only where eliminated exports alone used it", clause => {
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const code = `import ${clause} from "./db"; export const loader = () => x.y;`;
+        expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        expect(elim.transformSync(`${code} use(x);`)).toBe(`import ${clause} from "./db";\nuse(x);\n`);
       }
     });
 
@@ -3555,6 +3572,7 @@ console.log(<div {...obj} key="after" />);`),
       expect(print("a / /b/;")).toBe("a/ /b/;");
       expect(print("/a/ in b;")).toBe("/a/ in b;");
       expect(print("x = 1..toString();")).toBe("x=1 .toString();");
+      expect(print("class A { #a; b = [1..#a, 1.5.#a, 1?.#a] }")).toBe("class A{#a;b=[1 .#a,1.5.#a,1?.#a]}");
     });
 
     it("await", () => {
@@ -6511,6 +6529,8 @@ describe("printer", () => {
     ["x = [+void 0, void 0]", "x = [NaN, undefined]"],
     ["x = (NaN) => [+void 0, a % +void 0]", "x = (NaN) => [0 / 0, a % (0 / 0)]"],
     ["x = (undefined) => [void 0, (void 0).a]", "x = (undefined) => [void 0, (void 0).a]"],
+    ["x = (undefined) => NaN", "x = (undefined) => NaN"],
+    ["x = (NaN) => [undefined]", "x = (NaN) => [undefined]"],
     ["with (a) x = [+void 0, void 0]; x = void 0", "with (a) x = [0 / 0, void 0]; x = undefined"],
   ])("only names a constant that nothing can shadow in %s", (code, expected) => {
     expect(print(code, { deadCodeElimination: true })).toBe(expected);

@@ -146,6 +146,7 @@ pub(crate) mod js_bundler {
         /// Path to write markdown metafile (if specified via metafile object) - TEST: moved here
         pub(crate) metafile_markdown_path: OwnedString,
         pub(crate) css_chunking: bool,
+        pub(crate) css_target: Option<bun_css::Browsers>,
         /// `minChunkSize`: see `BundleOptions::min_chunk_size`.
         pub(crate) min_chunk_size: Option<u64>,
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
@@ -194,7 +195,7 @@ pub(crate) mod js_bundler {
                 jsx: api::Jsx {
                     factory: Box::default(),
                     fragment: Box::default(),
-                    runtime: api::JsxRuntime::Automatic,
+                    runtime: api::JsxRuntime::_none,
                     import_source: Box::default(),
                     development: true, // Default to development mode like old Pragma
                     ..Default::default()
@@ -208,7 +209,7 @@ pub(crate) mod js_bundler {
                 ignore_dce_annotations: false,
                 preserve_symlinks: false,
                 emit_dce_annotations: None,
-                deprecated_namespace_object_setters: true,
+                deprecated_namespace_object_setters: false,
                 tree_shaking: options::TreeShaking::WhenBundling,
                 names: Names::default(),
                 external: StringSet::default(),
@@ -227,6 +228,7 @@ pub(crate) mod js_bundler {
                 metafile_json_path: OwnedString::default(),
                 metafile_markdown_path: OwnedString::default(),
                 css_chunking: false,
+                css_target: None,
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
@@ -1305,6 +1307,7 @@ pub(crate) mod js_bundler {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
                         if let Some(dev) = runtime.development {
                             this.jsx.development = dev;
+                            this.jsx.development_origin = api::JsxOrigin::Stated;
                         }
                     } else if slice.slice().eq_ignore_ascii_case(b"preserve") {
                         this.jsx_preserve = true;
@@ -1334,6 +1337,7 @@ pub(crate) mod js_bundler {
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
                     this.jsx.development = dev;
+                    this.jsx.development_origin = api::JsxOrigin::Stated;
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {
@@ -1512,6 +1516,39 @@ pub(crate) mod js_bundler {
                 }
             }
 
+            if let Some(css_target) = config.get(global_this, "cssTarget")? {
+                let mut browsers = bun_css::Browsers::default();
+                let mut add = |value: JSValue| -> JsResult<()> {
+                    if !value.is_string() {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to be a string or an array of strings"
+                        )));
+                    }
+                    let value = value.to_utf8(global_this)?;
+                    browsers.add_targets(value.slice()).map_err(|target| {
+                        global_this.throw_invalid_arguments(format_args!(
+                            "Invalid cssTarget {}. {}",
+                            bun_core::fmt::quote(target),
+                            bun_css::targets::EXPECTED_TARGET
+                        ))
+                    })
+                };
+                if css_target.js_type().is_array() {
+                    let mut iter = css_target.array_iterator(global_this)?;
+                    if iter.len == 0 {
+                        return Err(global_this.throw_invalid_arguments(format_args!(
+                            "Expected cssTarget to have at least one target"
+                        )));
+                    }
+                    while let Some(value) = iter.next()? {
+                        add(value)?;
+                    }
+                } else {
+                    add(css_target)?;
+                }
+                this.css_target = Some(browsers);
+            }
+
             // `compile.aot`, which is read further down, derives the root from the expanded entry points.
             let mut is_root_written = false;
             let mut derived_root_error: Option<String> = None;
@@ -1519,7 +1556,10 @@ pub(crate) mod js_bundler {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
                         is_root_written = true;
-                        break 'brk slice;
+                        break 'brk match slice.slice() {
+                            b"" => Utf8Bytes::Borrowed(b"."),
+                            _ => slice,
+                        };
                     }
 
                     let entry_points = this.entry_points.keys();
@@ -1901,10 +1941,8 @@ pub(crate) mod js_bundler {
                         this.define.insert(key, value);
                     }
 
-                    let base_public_path = StandaloneModuleGraph::target_base_public_path(
-                        compile.compile_target.os,
-                        b"root/",
-                    );
+                    let base_public_path =
+                        StandaloneModuleGraph::target_base_public_path(compile.compile_target.os);
                     this.public_path.append(base_public_path);
 
                     // When using --compile, only `external` sourcemaps work, as we do not
@@ -2313,8 +2351,8 @@ pub(crate) mod js_bundler {
 
     /// `plugins` is `Some` whenever the plugin chain is dispatched (asserted by `js_loop_for_plugins`).
     #[inline]
-    fn bv2_plugin(bv2: *mut BundleV2<'static>) -> bun_ptr::BackRef<Plugin> {
-        bun_ptr::BackRef::from(bv2_ref(bv2).plugins.unwrap())
+    fn bv2_plugin<'a>(bv2: *mut BundleV2<'static>) -> &'a Plugin {
+        bv2_ref(bv2).plugins().unwrap()
     }
 
     #[unsafe(no_mangle)]
@@ -2351,7 +2389,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = global.take_exception(err);
                     ResolveValue::Err(plugin_msg_from_js(
-                        &plugin,
+                        plugin,
                         resolve.import_record.source_file,
                         exception,
                     ))
@@ -2446,6 +2484,7 @@ pub(crate) mod js_bundler {
         mut this: Box<Load>,
         source_code_value: JSValue,
         loader_as_int: JSValue,
+        resolve_dir_value: JSValue,
     ) {
         jsc::mark_binding();
         // As `onResolveAsync`: the request's one answer.
@@ -2456,19 +2495,22 @@ pub(crate) mod js_bundler {
         } else {
             let loader = api::Loader::from_raw(loader_as_int.as_int32() as u8);
             let plugin = bv2_plugin(this.bv2);
-            this.value = match crate::node::StringOrBuffer::from_js_to_owned_slice(
-                plugin.global_object(),
-                source_code_value,
-            ) {
-                Ok(source_code) => LoadValue::Success(LoadSuccess {
+            let global = plugin.global_object();
+            let contents =
+                crate::node::StringOrBuffer::from_js_to_owned_slice(global, source_code_value);
+            let loaded = contents
+                .and_then(|contents| Ok((contents, resolve_dir_value.to_bun_string(global)?)));
+            this.value = match loaded {
+                Ok((source_code, resolve_dir)) => LoadValue::Success(LoadSuccess {
                     loader: bun_ast::Loader::from_api(loader),
                     source_code: source_code.into(),
+                    resolve_dir: resolve_dir.to_owned_slice().into_boxed_slice(),
                 }),
-                // Flattening a `contents` string can still throw.
+                // Flattening a `contents` or `resolveDir` string can still throw.
                 Err(err) => {
                     let exception = plugin.global_object().take_exception(err);
                     LoadValue::Err(plugin_msg_from_js(
-                        &plugin,
+                        plugin,
                         this.owner.path().text,
                         exception,
                     ))
@@ -2480,7 +2522,7 @@ pub(crate) mod js_bundler {
     }
 
     /// Opaque FFI handle for the C++ `JSBundlerPlugin`. The opaque type and
-    /// `has_any_matches` (the one method `bun_bundler` needs) live in the
+    /// filter matchers (`has_load_matches`, `has_resolve_matches`) that `bun_bundler` needs live in the
     /// lower-tier crate; JSC-aware methods are added here via `PluginJscExt`.
     pub(crate) use bun_bundler::bundle_v2::api::JSBundler::Plugin;
 

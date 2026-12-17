@@ -370,6 +370,8 @@ impl Route {
             }
         }
 
+        config.css_target = crate::cli::arguments::css_target(&args.serve_css_target);
+
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
@@ -407,14 +409,27 @@ impl Route {
             // `StringMap` exposes only put/insert (no bulk re-index);
             // profile if hot.
             for (k, v) in define.keys.iter().zip(define.values.iter()) {
-                config.define.put(k, v);
+                if is_development || !bun_bundler::defines::is_node_env_key(k) {
+                    config.define.put(k, v);
+                }
             }
+        }
+
+        // `--tsconfig-override` wins over these on the server, and a page doesn't read it.
+        if let Some(jsx) = &args.jsx
+            && args.tsconfig_override.is_none()
+        {
+            config.jsx = bun_options_types::schema::api::Jsx {
+                side_effects: config.jsx.side_effects,
+                ..jsx.clone()
+            };
         }
 
         if !is_development {
             config
                 .define
                 .put(b"process.env.NODE_ENV", b"\"production\"");
+            config.force_node_env = bundler_options::ForceNodeEnv::Production;
             config.jsx.development = false;
         } else {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;

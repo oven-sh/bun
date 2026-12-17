@@ -665,3 +665,87 @@ fn used_under_attribute(map: &HashMap<u8, u8>) -> u8 {
 }
 
 fn main() {}
+
+struct Counted {
+    rows: Table<u8, u8>,
+    pulls: u8,
+}
+impl Counted {
+    fn has(&self, key: &u8) -> bool {
+        self.rows.locate(key).is_some()
+    }
+    fn count(&mut self) {
+        self.pulls += 1;
+    }
+    fn pull_and_write(&mut self, key: &u8) -> Option<u8> {
+        let at = self.rows.locate(key);
+        self.pulls += 1;
+        Some(self.rows.rows.remove(at?).1)
+    }
+    fn pull_and_call(&mut self, key: &u8) -> Option<u8> {
+        let Some(at) = self.rows.locate(key) else {
+            self.count();
+            return None;
+        };
+        Some(self.rows.rows.remove(at).1)
+    }
+    fn clear_and_call(&mut self, key: &u8) -> bool {
+        if self.rows.lacks(key) {
+            self.count();
+            return false;
+        }
+        true
+    }
+    fn clear_if_found(&mut self, key: &u8) -> bool {
+        if self.rows.lacks(key) {
+            return false;
+        }
+        self.count();
+        true
+    }
+    fn insert(&mut self, key: &u8, value: u8) -> Option<u8> {
+        let Some(at) = self.rows.locate(key) else {
+            self.rows.rows.push((*key, value));
+            return None;
+        };
+        Some(std::mem::replace(&mut self.rows.rows[at].1, value))
+    }
+    fn entry(&mut self, key: &u8) -> Slot<'_, u8, u8> {
+        self.rows.slot(*key)
+    }
+    fn pull_if_found(&mut self, key: &u8) -> Option<u8> {
+        let at = self.rows.locate(key)?;
+        self.pulls += 1;
+        Some(self.rows.rows.remove(at).1)
+    }
+    fn pull_by_closure(&mut self, key: &u8) -> Option<u8> {
+        self.rows.locate(key).map(|at| self.rows.rows.remove(at).1)
+    }
+}
+
+// Fine: the call does something even if it finds nothing.
+fn writes_anyway(it: &mut Counted) -> u8 {
+    if it.has(&1) { it.pull_and_write(&1).unwrap() } else { 0 }
+}
+fn calls_anyway(it: &mut Counted) -> u8 {
+    if it.has(&1) { it.pull_and_call(&1).unwrap() } else { 0 }
+}
+fn says_and_calls_anyway(it: &mut Counted) -> bool {
+    it.has(&1) && it.clear_and_call(&1)
+}
+
+// Flagged: it does not, or it is called for that.
+fn adds_if_missed(it: &mut Counted) {
+    if !it.has(&1) {
+        it.insert(&1, 1);
+    }
+}
+fn says_and_calls_if_found(it: &mut Counted) -> bool {
+    it.has(&1) && it.clear_if_found(&1)
+}
+fn writes_if_found(it: &mut Counted) -> u8 {
+    if it.has(&1) { it.pull_if_found(&1).unwrap() } else { 0 }
+}
+fn calls_if_found(it: &mut Counted) -> u8 {
+    if it.has(&1) { it.pull_by_closure(&1).unwrap() } else { 0 }
+}

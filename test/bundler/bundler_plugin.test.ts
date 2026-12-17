@@ -2238,6 +2238,35 @@ describe("bundler", () => {
         expect(result).toMatchObject({ success: true, code: expect.not.stringContaining("serverOnly") });
       });
 
+      test("uses the target of the importer outside of a callback", async () => {
+        const resolved: Record<string, string> = {};
+        const server = `import page from "./index.html"; import "pkg"; console.log(page)`;
+        await build(
+          {
+            ...files,
+            "entry.js": server,
+            "index.html": `<script src="./client.js"></script>`,
+            "client.js": `import "pkg"`,
+          },
+          build => {
+            const both = Promise.withResolvers<void>();
+            const requests: Bun.OnResolveArgs[] = [];
+            const done = both.promise.then(async () => {
+              for (const { importer, resolveDir } of requests) {
+                const result = await build.resolve("pkg", { importer, resolveDir, kind });
+                resolved[path.basename(importer)] = path.basename(result.path);
+              }
+            });
+            build.onResolve({ filter: /^pkg$/, namespace: "file" }, async args => {
+              if (requests.push(args) === 2) both.resolve();
+              await done;
+            });
+          },
+          { target: "bun" },
+        );
+        expect(resolved).toEqual({ "entry.js": "other.js", "client.js": "browser.js" });
+      });
+
       test("does not guess between the server and the browser", async () => {
         const files = {
           "entry.js": `import page from "./index.html"; import "./shared.js"; console.log(page)`,

@@ -43,10 +43,11 @@ export function releaseOf(options: Options, runtime: Runtime) {
   };
 }
 
+/** The URL of a mirror can have credentials in any part, so no message has it. */
 async function download(url: string, { proxy, noproxy, cafile }: Options) {
   if (noproxy) throw new Unsupported("--noproxy");
   const tls = cafile ? { ca: readFileSync(cafile, "utf8") } : undefined;
-  console.error(`Downloading ${url}`);
+  console.error(`Downloading ${basename(url)}`);
   for (let retriesLeft = 3; ; retriesLeft--) {
     let reason: string;
     try {
@@ -55,14 +56,17 @@ async function download(url: string, { proxy, noproxy, cafile }: Options) {
       reason = `status ${response.status}`;
       if (response.status < 500) retriesLeft = 0;
     } catch (error) {
-      reason = (error as Error).message;
+      reason = (error as NodeJS.ErrnoException).code ?? (error as Error).name;
     }
-    if (retriesLeft === 0) throw new GypError(`Could not download ${url}: ${reason}`);
+    if (retriesLeft === 0) throw new GypError(`Could not download ${basename(url)}: ${reason}`);
     await Bun.sleep(600 / retriesLeft ** 2);
   }
 }
 
 async function downloadVerified(tarballUrl: string, options: Options) {
+  if (!/^https?:$/.test(URL.parse(tarballUrl)?.protocol ?? "")) {
+    throw new GypError("The URL to download the headers from is not a valid http: or https: URL");
+  }
   const [tarball, shasums] = await Promise.all([
     download(tarballUrl, options),
     download(new URL("SHASUMS256.txt", tarballUrl).href, options),

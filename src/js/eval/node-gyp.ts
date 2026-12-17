@@ -337,7 +337,9 @@ try {
   }
   process.exitCode = 0;
 } catch (error) {
-  const reason = error instanceof Unsupported ? `${error.message} is not supported` : (error as Error).message;
+  const message = error instanceof Unsupported ? `${error.message} is not supported` : (error as Error).message;
+  // The value in `--disturl <url>` is an argument for gyp or make.
+  const reason = message.replace(/(?<=:\/\/)\S*@/g, "***@");
   if (error instanceof GypError || hasStartedCompiling) {
     console.error(`error: ${reason}`);
   } else if (commands.some(({ name }) => name === "configure" || name === "rebuild")) {

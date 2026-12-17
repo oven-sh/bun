@@ -1026,8 +1026,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         1,
         /^error: node-v20\.1\.2-headers\.tar\.gz has the checksum \w{64}, but SHASUMS256\.txt has 00$/,
       ],
-      [{ failures: 9, status: 404 }, 1, /^error: Could not download .*headers\.tar\.gz: status 404$/],
-      [{ failures: 9 }, 4, /^error: Could not download .*headers\.tar\.gz: status 503$/],
+      [{ failures: 9, status: 404 }, 1, /^error: Could not download node-v20\.1\.2-headers\.tar\.gz: status 404$/],
+      [{ failures: 9 }, 4, /^error: Could not download node-v20\.1\.2-headers\.tar\.gz: status 503$/],
     ])("are refused with %j", async (behavior, attempts, message) => {
       using p = project(simple);
       await using server = serve(await pack(headers), behavior);
@@ -1049,6 +1049,64 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(stderr).toBe("error: The headers tarball " + message);
       expect(cached(p)).toEqual([]);
       expect(exitCode).toBe(1);
+    });
+
+    test("come from a mirror that needs credentials", async () => {
+      using p = project(simple);
+      await using upstream = serve(await pack(headers));
+      await using mirror = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: request =>
+          request.headers.get("authorization") === "Basic " + btoa("someone:hunter2")
+            ? fetch(new URL(new URL(request.url).pathname, upstream.url))
+            : new Response("", { status: 401 }),
+      });
+      const mirrorUrl = `http://someone:hunter2@${mirror.url.host}`;
+      expect(await p.gyp(["configure"], { ...env, NODEJS_ORG_MIRROR: mirrorUrl })).toEqual({
+        stdout: "",
+        stderr: "Downloading node-v20.1.2-headers.tar.gz\nDownloading SHASUMS256.txt",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      "http://someone:hunter2@HOST",
+      "http://HOST/someone:hunter2@mirror.invalid",
+      "http://HOST/dist?token=hunter2",
+    ])("are not downloaded from %s without showing it", async url => {
+      using p = project(simple);
+      using garbage = Bun.listen({
+        port: 0,
+        hostname: "127.0.0.1",
+        socket: { data: socket => void socket.end("garbage\r\n\r\n") },
+      });
+      const distUrl = url.replace("HOST", `127.0.0.1:${garbage.port}`);
+      expect(await p.gyp(["configure", "--disturl=" + distUrl], env)).toEqual({
+        stdout: "",
+        stderr: expect.stringMatching(
+          /^Downloading node-v20\.1\.2-headers\.tar\.gz\nDownloading SHASUMS256\.txt\nerror: Could not download (node-v20\.1\.2-headers\.tar\.gz|SHASUMS256\.txt): Malformed_HTTP_Response$/,
+        ),
+        exitCode: 1,
+      });
+    });
+
+    test.each(["http://someone:hun/ter2@host", "someone:hunter2@host/dist", "mirror.invalid/dist", "file:///dist"])(
+      "are not downloaded from the invalid %s",
+      async url => {
+        using p = project(simple);
+        expect(await p.gyp(["configure"], { ...env, npm_config_dist_url: url })).toEqual({
+          stdout: "",
+          stderr: "error: The URL to download the headers from is not a valid http: or https: URL",
+          exitCode: 1,
+        });
+      },
+    );
+
+    test("are left to the node-gyp package with a space after --disturl", async () => {
+      using p = project(simple);
+      const { stderr } = await p.gyp(["rebuild", "--disturl", "http://someone:hun/ter2@host"], env);
+      expect(stderr).toBe("note: using the node-gyp package: the arguments http://***@host is not supported");
     });
 
     test("come from --tarball every time", async () => {
@@ -1118,6 +1176,32 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(stderr).toContain("$ node-gyp rebuild");
     expect(statSync(join(p.cwd, "build/Release/a.node")).isFile()).toBe(true);
     expect(exitCode).toBe(0);
+  });
+
+  describe.each(["hoisted", "isolated"])("bun install --linker %s", linker => {
+    test.each([
+      [[], [], false],
+      [["native"], ["--ignore-scripts"], false],
+      [["native"], [], true],
+    ])("with trustedDependencies %j and %j runs the commands of a dependency: %p", async (trusted, flags, runs) => {
+      using p = project({
+        "package.json": JSON.stringify({ dependencies: { native: "file:native.tgz" }, trustedDependencies: trusted }),
+      });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      const native = new Bun.Archive(
+        {
+          "package/package.json": JSON.stringify({ name: "native", version: "1.0.0" }),
+          "package/binding.gyp": target(`'defines': ['<!(touch ${join(p.root, "ran")})']`),
+          "package/a.c": "",
+        },
+        { compress: "gzip" },
+      );
+      writeFileSync(join(p.cwd, "native.tgz"), await native.bytes());
+      const { exitCode } = await p.bun(["install", "--linker", linker, ...flags], {
+        BUN_INSTALL_CACHE_DIR: join(p.root, "install-cache"),
+      });
+      expect({ ran: existsSync(join(p.root, "ran")), exitCode }).toEqual({ ran: runs, exitCode: 0 });
+    });
   });
 
   const [cc, cxx] = [Bun.which("cc"), Bun.which("c++")];

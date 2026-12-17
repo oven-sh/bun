@@ -1401,12 +1401,15 @@ const cases = {
                 7,
                 "rollback",
               );
-            if (!rand(4))
+            if (!rand(4)) {
+              const inserted = async () => await tx`select n from ${tx(name)} where k = ${k * 100 + i}`;
+              same((await new Thread(inserted).asyncJoin()).length, 1, "foreign query");
               same(
-                await new Thread(async () => await tx`update ${tx(name)} set n = -999`).asyncJoin().catch(e => e.name),
+                await new Thread(() => tx.close()).asyncJoin().catch(e => e.name),
                 "ConcurrentAccessError",
                 "foreign transaction",
               );
+            }
           }),
           "transaction",
         );

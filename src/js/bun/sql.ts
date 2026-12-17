@@ -2,12 +2,14 @@ import type { DefinedOptions } from "internal/sql/options";
 import type { PooledConnection as ServerConnection } from "internal/sql/pool";
 import type { BaseQueryHandle } from "internal/sql/query";
 import type { DatabaseAdapter, TransactionCommands } from "internal/sql/shared";
+import type { CallQueue } from "internal/threads";
 
 type Query = import("internal/sql/query").Query<any, any>;
 type Adapter = DatabaseAdapter<any, any, any>;
 type Pool = Adapter | (Adapter & Pick<InstanceType<typeof PostgresAdapter>, "listen">);
 type QueryHandle = BaseQueryHandle<any>;
-type QueryHandler = (query: Query, handle: QueryHandle) => void;
+/// `callQueue`: with threads, the queries that other threads have started in its transaction
+type QueryHandler = ((query: Query, handle: QueryHandle) => void) & { callQueue?: CallQueue };
 type TransactionCallback = (sql: Bun.SQL) => unknown;
 type CloseOptions = { timeout?: number };
 
@@ -133,6 +135,8 @@ class Scope implements Target {
     if (USES_THREADS) {
       require("internal/threads").markAsOfThisThread(this);
       this.keepAlive = undefined;
+      this.handler.callQueue =
+        kind === Kind.transaction ? require("internal/threads").createCallQueue(this) : parent?.handler.callQueue;
     }
   }
 }
@@ -195,7 +199,9 @@ function readFileThenDispatch(this: Target, query: Query) {
 }
 
 function file(this: Target, path: string, values?: unknown) {
-  return unsafeQuery(this, path, values, SQLQueryFlags.deferredText, readFileThenDispatch.bind(this));
+  const handler: QueryHandler = readFileThenDispatch.bind(this);
+  if (USES_THREADS) handler.callQueue = $getByIdDirect(this.handler, "callQueue");
+  return unsafeQuery(this, path, values, SQLQueryFlags.deferredText, handler);
 }
 
 function runOn(pool: Pool, pooledConnection: PooledConnection | null, query: Query, handle: QueryHandle) {
@@ -593,6 +599,7 @@ async function run(scope: Scope, callback: TransactionCallback) {
   if (USES_THREADS && require("internal/threads").isOfAnotherThread(scope)) {
     await { then: (resolve: () => void) => require("internal/threads").callOnThreadOf(scope, resolve) };
   }
+  if (USES_THREADS) scope.handler.callQueue!.drain();
   if (!isIdle(scope)) {
     const copies = abandonCopies(scope, scope);
     if (copies.length > 0) {
@@ -743,7 +750,18 @@ function beginInsideTransaction(this: Scope, method: string) {
 
 /// savepoint(fn), savepoint(name, fn), and the untyped savepoint(fn, name).
 function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(this.pool)) {
+    const context = AsyncContextFrame.current();
+    return new Promise((resolve, reject) =>
+      this.handler.callQueue!.add(() => {
+        try {
+          resolve(AsyncContextFrame.run(context, savepoint, this, nameOrFn, fnOrName));
+        } catch (err) {
+          reject(err);
+        }
+      }),
+    );
+  }
   let name: unknown;
   let callback: unknown;
   if ($isCallable(fnOrName)) {

@@ -1,3 +1,4 @@
+import type { CallQueue } from "internal/threads";
 import type { DatabaseAdapter, SQLHelper } from "./shared.ts";
 
 const _resolve = Symbol("resolve");
@@ -13,8 +14,11 @@ const _adapter = Symbol("adapter");
 const _waiter = Symbol("waiter");
 const _settled = Symbol("settled");
 const _copy = Symbol("copy");
+const _isHandedOver = Symbol("isHandedOver");
 
 const PublicPromise = Promise;
+const ObjectKeys = Object.keys;
+const typedArraySlice = Uint8Array.prototype.slice;
 
 export interface BaseQueryHandle<Connection> {
   cancel?(): void;
@@ -38,6 +42,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   public [_settled]: Promise<void> | null;
   /// What is behind the stream of a query with SQLQueryFlags.copy. No other query has the property.
   declare public [_copy]: { attach(handle: Handle): void; abandon(why: string): void };
+  /// Not in the status, which only the thread of the client writes.
+  declare public [_isHandedOver]: boolean;
 
   public readonly [_adapter]: DatabaseAdapter<any, any, Handle>;
 
@@ -53,11 +59,11 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     return `Query { ${query.trimEnd()} }`;
   }
 
-  #createHandle(): Handle | null {
+  #createHandle(normalized?: [string, unknown[]]): Handle | null {
     try {
       const adapter = this[_adapter];
       const flags = this[_flags];
-      const [sql, values] = adapter.normalizeQuery(this[_strings], this[_values]);
+      const [sql, values] = (USES_THREADS && normalized) || adapter.normalizeQuery(this[_strings], this[_values]);
       const handle = adapter.createQueryHandle(sql, values, flags);
       const mode = (flags >> resultModeShift) & 3;
       if (mode !== SQLQueryResultMode.objects) {
@@ -94,7 +100,10 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     });
 
     this[_adapter] = adapter;
-    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
+    if (USES_THREADS) {
+      (this as any).$owningThread = require("internal/threads").becomeOwner();
+      this[_isHandedOver] = false;
+    }
 
     if (typeof strings === "string" && !(flags & SQLQueryFlags.unsafe)) {
       // identifier (cannot be executed in safe mode); the adapter that runs the statement quotes it
@@ -118,7 +127,40 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     this[_results] = null;
   }
 
-  #run() {
+  /// The callback of a transaction continues on whichever thread settles what it awaits.
+  #tryHandOver() {
+    const { [_handler]: handler, [_adapter]: adapter } = this;
+    const queue: CallQueue | undefined = handler && $getByIdDirect(handler as any, "callQueue");
+    if (!queue) {
+      return false;
+    }
+    if (!require("internal/threads").isOfAnotherThread(adapter)) {
+      queue.drain();
+      return false;
+    }
+    if (this[_isHandedOver]) {
+      return true;
+    }
+    if (this[_queryStatus] !== SQLQueryStatus.none || this[_flags] & (SQLQueryFlags.copy | SQLQueryFlags.notTagged)) {
+      return false;
+    }
+    this[_isHandedOver] = true;
+    try {
+      // The caller can change its objects as soon as this returns.
+      const [sql, values] = adapter.normalizeQuery(this[_strings], this[_values]);
+      const copies = copyParameters(values);
+      queue.add(() => this.#run([sql, copies]));
+    } catch (err) {
+      queue.add(() => this.reject(err as Error));
+    }
+    return true;
+  }
+
+  #run(normalized?: [string, unknown[]]) {
+    if (USES_THREADS && normalized === undefined && this.#tryHandOver()) {
+      return;
+    }
+
     const { [_handler]: handler, [_queryStatus]: status, [_flags]: flags } = this;
 
     if (status & (SQLQueryStatus.executed | SQLQueryStatus.error)) {
@@ -142,7 +184,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     this[_queryStatus] |= SQLQueryStatus.executed;
     let handle: Handle | null = null;
     if (!(flags & SQLQueryFlags.deferredText)) {
-      handle = this.#createHandle();
+      handle = this.#createHandle(normalized);
       if (handle === null) {
         return;
       }
@@ -316,6 +358,30 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     const result = super.finally(() => PublicPromise.$resolve(onFinally()).$then(() => $pokePromiseAsHandled(result)));
     return result;
   }
+}
+
+function tryCopyBytes(value: any) {
+  // The slice() of a Buffer does not copy.
+  if ($isTypedArrayView(value)) return typedArraySlice.$call(value);
+  const { isAnyArrayBuffer, isDataView } = require("node:util/types");
+  if (isAnyArrayBuffer(value)) return typedArraySlice.$call(new Uint8Array(value)).buffer;
+  if (!isDataView(value)) return undefined;
+  return new DataView(typedArraySlice.$call(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)).buffer);
+}
+
+/// As deep as SQLite reads them, which binds at once. The other adapters may wait for the server first.
+/// The second argument of unsafe() can also be one value, or an object of named parameters.
+function copyParameters(values: any) {
+  if (!$isObject(values)) return values;
+  const bytes = tryCopyBytes(values);
+  if (bytes !== undefined) return bytes;
+  const copies: any = $isArray(values) ? $newArrayWithSize(values.length) : { __proto__: null };
+  const keys = ObjectKeys(values);
+  for (let i = 0; i < keys.length; i++) {
+    const value = values[keys[i]];
+    copies[keys[i]] = tryCopyBytes(value) ?? value;
+  }
+  return copies;
 }
 
 /// Calls `callback` in a microtask once the query has settled, before the reactions of the caller.

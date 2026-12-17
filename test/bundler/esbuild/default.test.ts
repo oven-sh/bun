@@ -1532,6 +1532,32 @@ describe.concurrent("bundler", () => {
       stdout: "123 object",
     },
   });
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled(`default/FunctionInCaseRenamesNothing-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./before.js";
+          import { User } from "./user.js";
+          import { User as make } from "./user.js";
+          import "./after.js";
+          function g(x) { switch (x) { case 1: function User() {} } return make(); }
+          function f(x) {
+            switch (x) { case 1: async function load() {} }
+            { const load = () => {}; return load.name; }
+          }
+          console.log(User.name, User(), f(), g());
+        `,
+        "/before.js": `switch (Date) { default: function User() {} console.log(User.name); } export {}`,
+        "/user.js": `export function User() { return 1; }`,
+        "/after.js": `switch (Date) { default: function User() {} } export {}`,
+      },
+      format,
+      onAfterBundle(api) {
+        api.writeFile("/sloppy.cjs", `(0, eval)(${JSON.stringify(api.readFile("/out.js"))})`);
+      },
+      run: ["/out.js", "/sloppy.cjs"].map(file => ({ file, stdout: "User\nUser 1 load 1" })),
+    });
+  }
   itBundled("default/TopLevelReturnForbiddenImport", {
     files: {
       "/entry.js": /* js */ `
@@ -3676,6 +3702,23 @@ describe.concurrent("bundler", () => {
       format,
       onAfterBundle: api => api.expectFile("/out.js").not.toContain("await"),
       run: { stdout: "undefined" },
+    });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}AsNameBeforeUpdate`, {
+      files: {
+        "/entry.js": `require("./global.cjs"); require("./hoisted.js"); require("./operand.js");`,
+        "/global.cjs": /* js */ `
+          globalThis.await = 1;
+          await++;
+          await--
+          for (var i = 0; i < 2; i++, await++);
+          console.log([await++], await++ * 2, await-- - 1, await);
+        `,
+        "/hoisted.js": `await++; var await; console.log(await);`,
+        "/operand.js": `let x = 1; if (false) await ++x; if (false) await --x; console.log(x);`,
+      },
+      format,
+      runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
+      run: { file: "/test.js", stdout: "[ 3 ] 8 4 4\nNaN\n1" },
     });
     itBundled(`default/TopLevelAwait${format.toUpperCase()}AsIdentifier`, {
       files: {

@@ -1240,6 +1240,39 @@ describe("bundler", () => {
     outfile: "/out.mjs",
     run: { runtime: "node", stdout: "disposed" },
   });
+  itBundled("ts/ConstructorParameterDoesNotCaptureNameInKey", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (...args: any[]) => {};
+        function make(name: string) {
+          class A {
+            // @ts-ignore
+            @dec [["on"].map(it => it + name)[0]] = 1;
+            constructor(name: string) {}
+          }
+          return new A("Inner");
+        }
+        console.log(JSON.stringify(make("Outer")));
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: `{"onOuter":1}` },
+  });
+  itBundled("ts/DecoratorsRenameNothingInMethods", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (...args: any[]) => (...args: any[]) => {};
+        const config = {};
+        @dec() class Model {
+          constructor(config: any) {}
+          static scoped(@dec(config) id?: string) { return class Model {}; }
+        }
+        console.log(String(Model).match(/constructor\\((\\w+)/)![1], Model.scoped().name);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "config Model" },
+  });
   itBundled("ts/TypeScriptDecoratorScopeESBuildIssue2147", {
     files: {
       "/entry.ts": /* ts */ `

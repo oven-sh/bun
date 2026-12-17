@@ -157,6 +157,8 @@ impl<'a> ImportScanner<'a> {
                     let minifies_names = !is_typescript_enabled
                         && p.options.bundle
                         && p.should_mangle()
+                        // The uses of "$RefreshReg$" and "$RefreshSig$" are not counted
+                        && !p.options.features.react_fast_refresh
                         && !p.module_scope().contains_direct_eval;
 
                     let import_record_index = st.import_record_index;

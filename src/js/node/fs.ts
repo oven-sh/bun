@@ -1039,12 +1039,15 @@ function opendirSync(path, options) {
   return new Dir(1, path, options);
 }
 
-// The file path of a `file:` URL. A URL that does not convert stays a URL: the native call then throws for it.
+// The file path of a `file:` URL. A `URL` that does not convert stays a `URL`: the native call then throws for it.
 function toOpendirPath(path) {
   try {
     const converted = require("internal/url").toPathIfFileURL(path);
     if (converted !== "") return converted;
-  } catch {}
+  } catch (error) {
+    // The native call does not know an object that only looks like a URL.
+    if (!(path instanceof URL)) throw error;
+  }
   return path;
 }
 

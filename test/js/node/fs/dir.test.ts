@@ -53,6 +53,19 @@ describe("fs.opendir", () => {
     await expect(fs.promises.opendir(make())).rejects.toMatchObject({ code });
   });
 
+  it.each(invalidURLs)(
+    "an object that node takes as a URL %s is rejected with the same code",
+    async (_what, make, code) => {
+      const like = (): any => {
+        const { href, protocol, hostname, pathname, search, hash } = make();
+        return { href, protocol, hostname, pathname, search, hash };
+      };
+      expect(() => fs.opendirSync(like())).toThrow(expect.objectContaining({ code }));
+      expect(() => fs.opendir(like(), noop)).toThrow(expect.objectContaining({ code }));
+      await expect(fs.promises.opendir(like())).rejects.toMatchObject({ code });
+    },
+  );
+
   // On Windows the converter replaces bytes that are not UTF-8 with U+FFFD and returns a path.
   it.skipIf(isWindows)(
     "a file: URL whose escapes are not UTF-8 is rejected at the call, not opened as ''",

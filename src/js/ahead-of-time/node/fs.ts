@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 837281353d7f2940f002ae9e35032d72e535e35217dbc30e5c68949acd96a2d1.
+// Written against that file with the SHA-256 7ead4425450a3c8cc555e9ee2407d3031cbf5348f395c26e7321eca64fa86287.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1108,12 +1108,15 @@ function opendirSync(path, options?) {
   return new Dir(1, path, options);
 }
 
-// The file path of a `file:` URL. A URL that does not convert stays a URL: the native call then throws for it.
+// The file path of a `file:` URL. A `URL` that does not convert stays a `URL`: the native call then throws for it.
 function toOpendirPath(path: PathLike): PathLike {
   try {
     const converted = require("internal/url").toPathIfFileURL(path);
     if (converted !== "") return converted;
-  } catch {}
+  } catch (error) {
+    // The native call does not know an object that only looks like a URL.
+    if (!(path instanceof URL)) throw error;
+  }
   return path;
 }
 

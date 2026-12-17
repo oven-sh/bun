@@ -4,14 +4,12 @@ use super::bind_stage::lies_in_left_out_code;
 use super::program_reach::{LeftOutCode, package_of};
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId};
 use crate::diagnostic_codes::Code;
-use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span, range_of_node};
+use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span};
 use crate::load::sources::{ParsedSource, parsed_source};
 use bun_ast::Loader;
-use bun_sema::bind::{
-    Binding, CodeUnit, CommonJsVariable, FnOwner, MemberOwner, Parent, PatParent, SymbolId,
-};
+use bun_sema::bind::{Binding, CommonJsVariable, FnOwner, MemberOwner, Parent, PatParent};
 use bun_sema::check::aot::FunctionRef;
-use bun_sema::hir::{ExprId, ExprKind, MemberKey, PatKind, PropKey, StmtId, StmtKind};
+use bun_sema::hir::{ExprId, ExprKind, MemberKey, PropKey};
 use bun_sema::node::NodeData;
 use bun_sema::program::{CodeAnswer, CodeView, FileId, Files};
 
@@ -124,85 +122,6 @@ fn may_define_unnamed_global(files: &Files<'_>, file: FileId) -> bool {
         || builtins.loads_unknown_modules()
         || source.loader == Loader::Napi
         || !compiled.code_answers.iter().all(is_seen)
-}
-
-/// Only for the program's own files. It cannot tell which functions more than one thread calls.
-#[inline(never)]
-#[optimize(size)]
-pub(super) fn warn_if_threads_share_last_index(
-    diagnostics: &mut Diagnostics,
-    view: ProgramView<'_, '_>,
-    left_out: &LeftOutCode,
-) {
-    let files = view.files();
-    if find_first_kept_use(files, left_out, BuiltinId::Thread, &|_| true).is_none() {
-        return;
-    }
-    for &file in files.compiled_files() {
-        if !package_of(files.file_name(file)).is_empty() {
-            continue;
-        }
-        let (hir, bound) = (files.hir(file), files.bound(file));
-        for variable in hir.var_decls.iter() {
-            if let PatKind::Ident(name) = hir[variable.pat].kind
-                && let Some(value) = variable.init.some()
-                && let ExprKind::Regex { flags, .. } = hir[value].kind
-                && bun_core::strings::index_of_any(files.atoms.bytes(flags), b"gy").is_some()
-                && let Binding::Symbol(symbol) = bound.initialized_binding(variable.pat)
-                && bound.symbol_scope(symbol) == bound.top_scope(hir, CodeUnit::File)
-                && let span @ Some(_) = find_match_from_unset_index(files, left_out, file, symbol)
-            {
-                let name = files.atoms.bytes(name);
-                let warning = Diagnostic::new(Code::ThreadsShareLastIndex, span, &[name]);
-                diagnostics.add(Some(view), warning);
-            }
-        }
-    }
-}
-
-/// The first `exec` or `test` of `regexp` in a function that is kept, unless the file stores to its `lastIndex`.
-#[optimize(size)]
-fn find_match_from_unset_index(
-    files: &Files<'_>,
-    left_out: &LeftOutCode,
-    file: FileId,
-    regexp: SymbolId,
-) -> Option<Span> {
-    let (hir, bound) = (files.hir(file), files.bound(file));
-    let exprs = || (0..hir.exprs.len() as u32).map(ExprId);
-    let is_in_function = |span: Span| {
-        let holds = |node| {
-            let (start, end) = range_of_node(hir, node);
-            (start..end).contains(&span.start)
-        };
-        exprs().any(|it| {
-            matches!(hir[it].kind, ExprKind::Fn(_) | ExprKind::Class(_))
-                && holds(NodeData::Expr(it))
-        }) || (0..hir.stmts.len() as u32).map(StmtId).any(|it| {
-            matches!(hir[it].kind, StmtKind::Fn(_) | StmtKind::Class(_))
-                && holds(NodeData::Stmt(it))
-        })
-    };
-    let mut first = None;
-    for member in exprs() {
-        if let Some((object, MemberKey::Name(name))) = hir.member_key(member)
-            && matches!(hir[object].kind, ExprKind::Ident(_))
-            && bound.binding(object) == Binding::Symbol(regexp)
-        {
-            match files.atoms.bytes(name) {
-                b"lastIndex" if bound.get_assignment_target(hir, member).is_some() => return None,
-                b"exec" | b"test"
-                    if first.is_none() && !is_left_out(files, left_out, file, member) =>
-                {
-                    first = Some(Span::of_node(hir, file, NodeData::Expr(member))).filter(|&it| {
-                        is_in_function(it) && !lies_in_left_out_code(files, left_out, it)
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    first
 }
 
 fn name_of(class: BuiltinId) -> &'static [u8] {

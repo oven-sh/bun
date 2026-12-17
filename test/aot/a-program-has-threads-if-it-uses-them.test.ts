@@ -441,32 +441,6 @@ describe("a dependency that may define Thread", () => {
   ])("is not if %s", async (_, main, flags) => expect(await warningsOf(main, flags)).toEqual([]));
 });
 
-test.concurrent.each([
-  [`const word = /a/g; function count(s) { while (word.exec(s)); word.test(s); } new Thread(count, "a");`, 1],
-  [`const word = /a/y; class A { has(s) { return word.test(s); } } new Thread(() => new A().has("a"));`, 1],
-  [`const word = /a/g; new Thread(s => word.exec(s), "a"); // bun-ignore TS100702`, 0],
-  [`const word = /a/g; new Thread(s => { word.lastIndex = 0; while (word.exec(s)); }, "a");`, 0],
-  [`const word = /a/g; new Thread(s => [...s.matchAll(word), s.replace(word, "")], "a");`, 0],
-  [`for (const s of "ab") { const word = /a/g; new Thread(() => word.exec(s)); }`, 0],
-  [`import { find } from "words"; new Thread(find, "a");`, 0],
-  [`const word = /a/i; new Thread(s => word.exec(s), "a");`, 0],
-  [`new Thread(s => { const word = /a/g; [s].map(s => word.exec(s)); }, "a");`, 0],
-  [`export {}; const word = /a/g; function unused() { word.exec(""); } word.exec("a"); new Thread(() => {});`, 0],
-  [`const word = /a/g; new Lock().hold(() => word.exec("a"));`, 0],
-  [`const word = /a/g; process.argv.map(s => word.exec(s));`, 0],
-])("the warnings about a shared lastIndex in %s are %d", (main, count) =>
-  slot(async () => {
-    const words = `const word = /a/g; export const find = s => word.exec(s);`;
-    const files = { "main.js": main, "node_modules/words/index.js": words };
-    using dir = tempDir("aot-has-threads", files);
-    const result = await compile(String(dir), files, { flags: ["--aot-testing=NoExecutable"] });
-    built(result);
-    expect(result.stderr.match(/^warn: [^,]*/gm) ?? []).toEqual(
-      Array(count).fill("warn: TS100702: Threads share the lastIndex of word"),
-    );
-  }),
-);
-
 describe("a Lock without a Thread", () => {
   // Spelling "Thread" would count as a test for threads.
   const probe = `\nconsole.log(typeof ConcurrentAccessError === "function");`;

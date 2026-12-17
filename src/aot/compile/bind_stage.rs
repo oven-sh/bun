@@ -10,7 +10,6 @@ use super::summary::{collect_names_followed, collect_program_file_paths, encode_
 use super::thread_use::{
     ThreadUse, kept_code_can_observe_threads, kept_code_needs_thread_class,
     warn_if_class_needs_threads, warn_if_dependency_turns_threads_off,
-    warn_if_threads_share_last_index,
 };
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
@@ -1981,8 +1980,6 @@ impl Build<'_> {
                 if self.thread_use == ThreadUse::None {
                     warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
                     warn_if_class_needs_threads(&mut self.diagnostics, view, &left_out);
-                } else {
-                    warn_if_threads_share_last_index(&mut self.diagnostics, view, &left_out);
                 }
                 warn_where_modules_are_reset(&mut self.diagnostics, view, &left_out);
                 let without_file = std::mem::take(&mut self.missing_node_workers);

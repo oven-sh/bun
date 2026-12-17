@@ -314,7 +314,7 @@ function skipSpaces(text: string, position: number) {
 
 That lasts until the thread synchronizes: it awaits, returns to the event loop, starts or joins a thread, or uses a `Lock`, a `Condition` or `Atomics`. Then it sees the last value that any thread stored. Use one of those to pass a position between threads.
 
-A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Setting `lastIndex = 0` first isn't enough if the loop's body synchronizes. Use `text.matchAll(regex)` in place of every such loop, or loop over a copy made with `new RegExp(regex)`. `bun compile` warns (`TS100702`) if a function of your own calls `exec()` or `test()` on such a literal in a top-level variable of its file, and the file never sets its `lastIndex`.
+A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Setting `lastIndex = 0` first isn't enough if the loop's body synchronizes. Use `text.matchAll(regex)` in place of every such loop, or loop over a copy made with `new RegExp(regex)`.
 
 `RegExp.$1`, `RegExp.lastMatch` and the other legacy static properties are separate for each thread. Read them before the next `await`, which can [continue on another thread](#promises).
 

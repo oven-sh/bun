@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 837281353d7f2940f002ae9e35032d72e535e35217dbc30e5c68949acd96a2d1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -686,6 +686,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       options = undefined;
     }
     validateFunction(callback, "callback");
+    if (typeof path !== "string") path = toOpendirPath(path);
     // Argument validation errors throw synchronously (node does the same);
     // the eager path check runs on an async stat so the JS thread isn't
     // blocked and the callback never fires synchronously.
@@ -1103,7 +1104,17 @@ function onOpendirStatRejected(callback: Callback<[Dir]>, path: PathLike, err: S
 function opendirSync(path, options?) {
   // TODO: validatePath
   // validateString(path, "path");
+  if (typeof path !== "string") path = toOpendirPath(path);
   return new Dir(1, path, options);
+}
+
+// The file path of a `file:` URL. A URL that does not convert stays a URL: the native call then throws for it.
+function toOpendirPath(path: PathLike): PathLike {
+  try {
+    const converted = require("internal/url").toPathIfFileURL(path);
+    if (converted !== "") return converted;
+  } catch {}
+  return path;
 }
 
 // Reshape a stat error as node's eager opendir error. Stat errors arrive as
@@ -1118,11 +1129,17 @@ interface SystemError extends Error {
 function opendirStatError(err: SystemError, path: PathLike) {
   err.syscall = "opendir";
   const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  err.message = `${err.code}: ${description}, opendir '${opendirErrorPath(path)}'`;
   return err;
 }
 
+// node's opendir errors name a Buffer or Uint8Array path as its text.
+function opendirErrorPath(path: PathLike): PathLike {
+  return types.isUint8Array(path) ? Buffer.prototype.utf8Slice.$call(path) : path;
+}
+
 function opendirNotDirError(path: PathLike) {
+  path = opendirErrorPath(path);
   const err: SystemError = new Error(`ENOTDIR: not a directory, opendir '${path}'`);
   err.code = "ENOTDIR";
   // libuv's UV_ENOTDIR: -ENOTDIR on POSIX, -4052 on Windows

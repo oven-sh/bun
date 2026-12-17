@@ -1,7 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 
 function noop() {}
 describe("fs.opendir", () => {
@@ -34,6 +37,55 @@ describe("fs.opendir", () => {
     } finally {
       fs.rmSync(file, { force: true });
     }
+  });
+
+  // A file: URL of an absolute path, with the drive on Windows.
+  const tmpdirHref = pathToFileURL(os.tmpdir()).href;
+  const invalidURLs: [string, () => URL, string][] = [
+    ["that is not a file: URL", () => new URL("https://example.com/dir"), "ERR_INVALID_URL_SCHEME"],
+    ["with an encoded slash", () => new URL(`${tmpdirHref}/a%2Fb`), "ERR_INVALID_FILE_URL_PATH"],
+  ];
+  // On Windows a host makes a UNC path.
+  if (!isWindows) invalidURLs.push(["with a host", () => new URL("file://host/dir"), "ERR_INVALID_FILE_URL_HOST"]);
+  it.each(invalidURLs)("a URL %s is rejected at the call", async (_what, make, code) => {
+    expect(() => fs.opendirSync(make())).toThrow(expect.objectContaining({ code }));
+    expect(() => fs.opendir(make(), noop)).toThrow(expect.objectContaining({ code }));
+    await expect(fs.promises.opendir(make())).rejects.toMatchObject({ code });
+  });
+
+  // On Windows the converter replaces bytes that are not UTF-8 with U+FFFD and returns a path.
+  it.skipIf(isWindows)(
+    "a file: URL whose escapes are not UTF-8 is rejected at the call, not opened as ''",
+    async () => {
+      const url = new URL(`${tmpdirHref}/%FF`);
+      const nameOfErrorFrom = (open: () => unknown) => {
+        try {
+          open();
+        } catch (error: any) {
+          return error.name;
+        }
+        return "no error";
+      };
+      // A TypeError today. Node throws a URIError. An ENOENT for the path "" is a plain Error.
+      const argumentError = /^(TypeError|URIError)$/;
+      expect(nameOfErrorFrom(() => fs.opendirSync(url))).toMatch(argumentError);
+      expect(nameOfErrorFrom(() => fs.opendir(url, noop))).toMatch(argumentError);
+      expect(
+        await fs.promises.opendir(url).then(
+          () => "no error",
+          error => error.name,
+        ),
+      ).toMatch(argumentError);
+    },
+  );
+
+  it("takes a string that starts with file: as a path, not as a URL", async () => {
+    using dir = tempDir("opendir-href-string", {});
+    const href = pathToFileURL(String(dir)).href;
+    expect(() => fs.opendirSync(href)).toThrow(expect.objectContaining({ syscall: "opendir" }));
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    fs.opendir(href, resolve);
+    expect(await promise).toMatchObject({ syscall: "opendir" });
   });
 });
 
@@ -167,6 +219,80 @@ describe("fs.opendir async validation", () => {
     } finally {
       fs.rmSync(file, { force: true });
     }
+  });
+});
+
+const openers: Record<string, (dirPath: any) => Promise<fs.Dir>> = {
+  "opendirSync": async dirPath => fs.opendirSync(dirPath),
+  "opendir": dirPath => {
+    const { promise, resolve, reject } = Promise.withResolvers<fs.Dir>();
+    fs.opendir(dirPath, (err, dir) => (err ? reject(err) : resolve(dir)));
+    return promise;
+  },
+  "promises.opendir": dirPath => fs.promises.opendir(dirPath),
+};
+
+describe.each(Object.keys(openers))("fs.%s path argument", name => {
+  const open = openers[name];
+
+  it("a file: URL makes Dir.path the path that the URL names", async () => {
+    using root = tempDir("opendir-url", { "sp ace \u00e9": { "entry.txt": "x" } });
+    const dirname = path.join(String(root), "sp ace \u00e9");
+    await using dir = await open(pathToFileURL(dirname));
+    expect(dir.path).toBe(dirname);
+    const files: string[] = [];
+    for await (const entry of dir) files.push(path.join(dir.path, entry.name));
+    expect(files).toEqual([path.join(dirname, "entry.txt")]);
+  });
+
+  it("an object that node takes as a URL makes Dir.path the path that it names", async () => {
+    using root = tempDir("opendir-url-like", {});
+    const { href, protocol, hostname, pathname, search, hash } = pathToFileURL(String(root));
+    await using dir = await open({ href, protocol, hostname, pathname, search, hash });
+    expect(dir.path).toBe(String(root));
+  });
+
+  it("a URL that changes after the call does not change the directory that the Dir reads", async () => {
+    using root = tempDir("opendir-url-changed", { first: { "in-first.txt": "" }, second: { "in-second.txt": "" } });
+    const url = pathToFileURL(path.join(String(root), "first"));
+    const opening = open(url);
+    url.pathname = pathToFileURL(path.join(String(root), "second")).pathname;
+    await using dir = await opening;
+    expect(dir.readSync()?.name).toBe("in-first.txt");
+  });
+
+  it.each([
+    ["Buffer", (text: string) => Buffer.from(text)],
+    ["Uint8Array", (text: string) => new Uint8Array(Buffer.from(text))],
+  ])("a %s stays the same object in Dir.path", async (_kind, bytesOf) => {
+    using root = tempDir("opendir-bytes", {});
+    const bytes = bytesOf(String(root));
+    await using dir = await open(bytes);
+    expect<fs.PathLike>(dir.path).toBe(bytes);
+  });
+
+  it.each([
+    ["ENOTDIR", "file.txt"],
+    ["ENOENT", "missing"],
+  ])("a URL, a Buffer and a Uint8Array report the same %s as the string path", async (code, basename) => {
+    using root = tempDir("opendir-path-error", { "file.txt": "x" });
+    const target = path.join(String(root), basename);
+    const errorFrom = (dirPath: unknown) =>
+      open(dirPath).then(
+        dir => {
+          dir.closeSync();
+          throw new Error("opendir did not fail");
+        },
+        err => ({ code: err.code, syscall: err.syscall, path: err.path, message: err.message }),
+      );
+
+    const expected = await errorFrom(target);
+    expect(expected).toMatchObject({ code, syscall: "opendir" });
+    expect(await errorFrom(pathToFileURL(target))).toEqual(expected);
+    expect(await errorFrom(Buffer.from(target))).toEqual(expected);
+    expect(await errorFrom(new Uint8Array(Buffer.from(target)))).toEqual(expected);
+    const ofAnotherRealm = vm.runInNewContext("new Uint8Array(bytes)", { bytes: [...Buffer.from(target)] });
+    expect(await errorFrom(ofAnotherRealm)).toEqual(expected);
   });
 });
 

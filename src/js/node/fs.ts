@@ -625,6 +625,7 @@ var access = function access(path, mode, callback?) {
       options = undefined;
     }
     validateFunction(callback, "callback");
+    if (typeof path !== "string") path = toOpendirPath(path);
     // Argument validation errors throw synchronously (node does the same);
     // the eager path check runs on an async stat so the JS thread isn't
     // blocked and the callback never fires synchronously.
@@ -1034,7 +1035,17 @@ function onOpendirStatRejected(callback, path, err) {
 function opendirSync(path, options) {
   // TODO: validatePath
   // validateString(path, "path");
+  if (typeof path !== "string") path = toOpendirPath(path);
   return new Dir(1, path, options);
+}
+
+// The file path of a `file:` URL. A URL that does not convert stays a URL: the native call then throws for it.
+function toOpendirPath(path) {
+  try {
+    const converted = require("internal/url").toPathIfFileURL(path);
+    if (converted !== "") return converted;
+  } catch {}
+  return path;
 }
 
 // Reshape a stat error as node's eager opendir error. Stat errors arrive as
@@ -1043,11 +1054,17 @@ function opendirSync(path, options) {
 function opendirStatError(err, path) {
   err.syscall = "opendir";
   const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  err.message = `${err.code}: ${description}, opendir '${opendirErrorPath(path)}'`;
   return err;
 }
 
+// node's opendir errors name a Buffer or Uint8Array path as its text.
+function opendirErrorPath(path) {
+  return types.isUint8Array(path) ? Buffer.prototype.utf8Slice.$call(path) : path;
+}
+
 function opendirNotDirError(path) {
+  path = opendirErrorPath(path);
   const err: NodeJS.ErrnoException = new Error(`ENOTDIR: not a directory, opendir '${path}'`);
   err.code = "ENOTDIR";
   // libuv's UV_ENOTDIR: -ENOTDIR on POSIX, -4052 on Windows

@@ -354,6 +354,7 @@ export function runSetupFunction(
   // Every request calls these, and evaluating a binding makes a new function.
   this.importAttributes ??= $bindgen("bundler_plugin.bind.ts", "importAttributes");
   this.suffix ??= $bindgen("bundler_plugin.bind.ts", "suffix");
+  this.moduleType ??= $bindgen("bundler_plugin.bind.ts", "moduleType");
   this.pendingRequests ??= new Map();
   this.currentRequest ??= new (require("node:async_hooks").AsyncLocalStorage)();
   this.runOnResolveCallbacks ??= async (args, messages) => {
@@ -729,11 +730,12 @@ export function runOnLoadPlugins(
 
     const suffix = this.suffix(this, internalID);
     const moduleKey = `${namespace}:${path}${suffix}`;
-    const attributes = this.importAttributes(this, internalID) ?? this.lastAttributes?.$get(moduleKey) ?? {};
+    const typedKey = `${this.moduleType(this, internalID)}:${moduleKey}`;
+    const attributes = this.importAttributes(this, internalID) ?? this.lastAttributes?.$get(typedKey) ?? {};
     if (Object.keys(attributes).length > 0) {
-      (this.lastAttributes ??= new Map()).$set(moduleKey, attributes);
+      (this.lastAttributes ??= new Map()).$set(typedKey, attributes);
     } else {
-      this.lastAttributes?.$delete(moduleKey);
+      this.lastAttributes?.$delete(typedKey);
     }
 
     // Imports with and without such a type share this load, and any of them can come first.
@@ -823,7 +825,7 @@ export function runOnLoadPlugins(
         }
 
         const { pluginData } = result;
-        if (pluginData !== undefined) (this.dataForOnResolve ??= new Map()).$set(moduleKey, pluginData);
+        if (pluginData !== undefined) (this.dataForOnResolve ??= new Map()).$set(typedKey, pluginData);
 
         answer(contents, chosenLoader, resolveDir ? require("node:path").resolve(resolveDir) : "");
         return null;

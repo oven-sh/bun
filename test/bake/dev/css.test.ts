@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures, minimalFramework, type Dev } from "../bake-harness";
+import { devTest, emptyHtmlFile, imageFixtures, minimalFramework, type Client, type Dev } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -944,6 +944,188 @@ devTest("css import before create project relative", {
     await dev.fetch("/").expect.toContain("HELLO");
   },
 });
+
+for (const [name, html] of [
+  ["no <head>", `<!DOCTYPE html><body><script type="module" src="index.ts"></script></body>`],
+  ["no </head>", `<!DOCTYPE html><head><body><script type="module" src="index.ts"></script></body>`],
+  ["no <head> or <body>", `<!DOCTYPE html><p>hello</p><script type="module" src="index.ts"></script>`],
+]) {
+  devTest(`css hot update of a page with ${name}`, {
+    files: {
+      "index.html": html,
+      "index.ts": `import "./styles.css";`,
+      "styles.css": `.a { color: red; }`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      expect(await c.js`document.head.contains(document.querySelector("link"))`).toBe(false);
+      await c.style(".a").color.expect.toBe("red");
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+      await c.js`new Promise(done => {
+        const link = document.querySelector("link");
+        new MutationObserver(done).observe(link.parentNode, { childList: true });
+        link.remove();
+      }).then(() => {})`;
+      await c.style(".a").notFound();
+    },
+  });
+}
+{
+  const files = {
+    "first.html": emptyHtmlFile({ scripts: ["first.ts"] }),
+    "first.ts": `import.meta.hot.accept();`,
+    "second.html": emptyHtmlFile({ styles: ["styles.css"] }),
+    "styles.css": `.a { color: red; }`,
+  };
+  const importing = `import "./styles.css"; ${files["first.ts"]}`;
+  devTest("a script adds the stylesheet of another page", {
+    files: {
+      ...files,
+      "first.html": emptyHtmlFile({ styles: ["own.css"], scripts: ["first.ts"] }),
+      "own.css": `.b { color: red; }`,
+    },
+    async test(dev) {
+      await using second = await dev.client("/second");
+      await using first = await dev.client("/first");
+      await dev.write("first.ts", importing);
+      await first.style(".a").color.expect.toBe("red");
+      // An adopted sheet goes after every link.
+      expect(await first.js`document.adoptedStyleSheets.length`).toBe(1);
+      expect(await second.js`document.adoptedStyleSheets.length`).toBe(0);
+    },
+  });
+  devTest("a script adds the broken stylesheet of another page, which keeps its old styles", {
+    files,
+    async test(dev) {
+      await using first = await dev.client("/first");
+      await using second = await dev.client("/second");
+      const errors = ["styles.css:3:1: error: Unexpected end of input"];
+      await dev.write("styles.css", `.a {\n color\n}`, { errors });
+      await dev.write("first.ts", importing, { errors });
+      await second.style(".a").color.expect.toBe("red");
+    },
+  });
+  devTest("a script adds a broken stylesheet, which is then fixed", {
+    files: { ...files, "styles.css": `.a {\n color\n}` },
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await dev.write("first.ts", importing, { errors: ["styles.css:3:1: error: Unexpected end of input"] });
+      await dev.write("styles.css", files["styles.css"]);
+      await c.style(".a").color.expect.toBe("red");
+    },
+  });
+  devTest("the error of a stylesheet that imports a script goes away with the import", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await dev.write("styles.css", `@import "./first.ts";`, {
+        errors: [`styles.css:1:1: error: Cannot import a ".ts" file into a CSS file`],
+      });
+      await c.style(".a").color.expect.toBe("red");
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  devTest("an edit to a stylesheet that is no longer imported doesn't bring it back", {
+    files: { ...files, "first.ts": importing },
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await dev.write("first.ts", files["first.ts"]);
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").notFound();
+      await dev.write("first.ts", importing);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  // As a framework does when it navigates.
+  const removeLink = (c: Client) => c.js`new Promise(done => {
+    new MutationObserver(done).observe(document.head, { childList: true });
+    (globalThis.link = document.head.querySelector("link")).remove();
+  }).then(() => {})`;
+  const addLink = (c: Client) => c.js`{
+    globalThis.link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: link.href });
+    await Promise.all([
+      new Promise(done => new MutationObserver(done).observe(document.head, { childList: true })),
+      new Promise(done => link.addEventListener("load", done)),
+      document.head.append(link),
+    ]);
+    link.sheet.disabled = false; // a browser loads it after the observers have run
+  }`;
+  devTest("css hot update of a link that was removed and added again", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await removeLink(c);
+      await addLink(c);
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+
+      await removeLink(c);
+      await c.style(".a").notFound();
+      await addLink(c);
+      await dev.write("styles.css", `.b { color: green; }`);
+      await c.style(".a").notFound();
+      await c.style(".b").color.expect.toBe("green");
+    },
+  });
+  devTest("css hot update of a link that was added before the old one was removed", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await c.js`{ globalThis.link = document.head.querySelector("link"); }`;
+      await addLink(c);
+      await removeLink(c);
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  devTest("a link that is moved keeps its styles", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await c.js`new Promise(done => {
+        const link = document.head.querySelector("link");
+        const { sheet } = link;
+        Object.defineProperty(link, "sheet", { value: sheet }); // as after moveBefore()
+        new MutationObserver(done).observe(document.head, { childList: true });
+        document.head.append(link);
+      }).then(() => {})`;
+      expect(await c.js`document.head.querySelector("link").sheet.disabled`).toBe(false);
+    },
+  });
+  devTest("a link without a URL is left alone", {
+    files: {
+      ...files,
+      "second.html": emptyHtmlFile({ styles: ["styles.css"], body: `<link id="theme" rel="stylesheet">` }),
+    },
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  devTest("an update that keeps the stylesheets of a page keeps a link that a script added", {
+    files: {
+      ...files,
+      "first.ts": `
+        import href from "./styles.css" with { type: "file" };
+        const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href });
+        link.addEventListener("load", () => console.log("loaded"));
+        document.head.append(link);
+        import "./accepts";
+      `,
+      "accepts.ts": `import.meta.hot.accept();`,
+      "empty.ts": `export {};`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await c.expectMessage("loaded");
+      await dev.write("accepts.ts", `import "./empty"; import.meta.hot.accept();`);
+      await c.style(".a").color.expect.toBe("red");
+    },
+  });
+}
 
 function extractCssUrl(backgroundImage: string): string {
   const url = backgroundImage.match(/url\((['"])(.*?)\1\)/);

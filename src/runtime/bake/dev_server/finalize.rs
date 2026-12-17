@@ -2,6 +2,8 @@
 
 use super::incremental_graph::ServerGraph;
 use super::*;
+use bun_bundler::bake_types::{module_key, split_module_key};
+use std::borrow::Cow;
 
 pub(crate) struct HotUpdateContext<'a> {
     /// bundle_v2.Graph.input_files.items(.source)
@@ -10,6 +12,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub import_records: &'a [bun_ast::import_record::List<'a>],
     /// bundle_v2.Graph.input_files.items(.loader)
     pub loaders: &'a [Loader],
+    /// bundle_v2.Graph.input_files.items(.key_loader)
+    pub key_loaders: &'a [Option<Loader>],
     /// bundle_v2.Graph.ast.items(.target)
     pub targets: &'a [bun_ast::Target],
     /// Which files have a server-component boundary.
@@ -55,6 +59,13 @@ impl<const SIDE: bake::Side> From<Option<incremental_graph::FileIndex<SIDE>>> fo
 }
 
 impl<'a> HotUpdateContext<'a> {
+    /// The key in `IncrementalGraph::bundled_files`.
+    pub(crate) fn key_of(&self, index: bun_ast::Index) -> Cow<'a, [u8]> {
+        let index = index.get() as usize;
+        let path = self.sources[index].path.key_for_incremental_graph();
+        module_key(path, self.key_loaders[index])
+    }
+
     pub(crate) fn get_cached_index(
         &mut self,
         side: bake::Side,
@@ -274,6 +285,7 @@ pub(super) fn finalize_bundle(
         import_records,
         sources: input_file_sources,
         loaders: input_file_loaders,
+        key_loaders: bv2.graph.input_files.items_key_loader(),
         targets,
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
@@ -319,10 +331,8 @@ pub(super) fn finalize_bundle(
                 ),
             }
             let graph = targets[index.get() as usize].bake_graph();
-            let key = incremental_graph::InsertFailureKey::AbsPath(
-                source.path.key_for_incremental_graph(),
-                graph,
-            );
+            let key = ctx.key_of(index);
+            let key = incremental_graph::InsertFailureKey::AbsPath(&key, graph);
             match graph {
                 bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log),
                 bake::Graph::Server | bake::Graph::Ssr => {
@@ -403,7 +413,7 @@ pub(super) fn finalize_bundle(
             );
         }
         if log.has_errors() {
-            let entry_key = entry_source.path.key_for_incremental_graph();
+            let entry_key = &*ctx.key_of(index);
             dev.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
                 &log,
@@ -439,9 +449,7 @@ pub(super) fn finalize_bundle(
         output.intermediate_output = Default::default();
 
         // Create an entry for this file.
-        let key = ctx.sources[index.get() as usize]
-            .path
-            .key_for_incremental_graph();
+        let key = &*ctx.key_of(index);
         // TODO: use a hash mix with the first half being a path hash and the second half content hash
         let h = hash(key);
         // Track css files that look like tailwind files.
@@ -547,9 +555,7 @@ pub(super) fn finalize_bundle(
     // so that edges can be attached, also to a chunk that failed to print.
     for (chunk, metadata) in css_chunks.iter().zip(result.css_file_list.values()) {
         let index = bun_ast::Index::init(chunk.entry_point.source_index());
-        let key = input_file_sources[index.get() as usize]
-            .path
-            .key_for_incremental_graph();
+        let key = &*ctx.key_of(index);
         if metadata.imported_on_server || dev.graphs.recovered_on_server(&ctx, index, key) {
             dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
         }
@@ -571,6 +577,16 @@ pub(super) fn finalize_bundle(
     // Pass 2, update the graph's edges by performing import diffing on each
     // changed file, removing dependencies. This pass also flags what routes
     // have been modified.
+    //
+    // Pages go first: one that is first reached from its script only counts as softly affected.
+    for chunk in html_chunks.iter() {
+        let index = bun_ast::Index::init(chunk.entry_point.source_index());
+        dev.graphs.process_chunk_dependencies::<{ Side::Client }>(
+            &mut ctx,
+            incremental_graph::ProcessMode::Normal,
+            index,
+        )?;
+    }
     for (part_range, compile_result) in js_chunk
         .content
         .javascript()
@@ -603,14 +619,6 @@ pub(super) fn finalize_bundle(
             )?,
         }
     }
-    for chunk in html_chunks.iter() {
-        let index = bun_ast::Index::init(chunk.entry_point.source_index());
-        dev.graphs.process_chunk_dependencies::<{ Side::Client }>(
-            &mut ctx,
-            incremental_graph::ProcessMode::Normal,
-            index,
-        )?;
-    }
     for chunk in css_chunks {
         let entry_index = bun_ast::Index::init(chunk.entry_point.source_index());
         dev.graphs.process_chunk_dependencies::<{ Side::Client }>(
@@ -628,6 +636,8 @@ pub(super) fn finalize_bundle(
     {
         *had_sent_hmr_event = true;
     }
+    // `index_failures` appends the routes that reach a failure, which have nothing new to load.
+    let framework_routes_changed = (dev.graphs.incremental_result.framework_routes_affected).len();
     dev.index_failures()?;
 
     dev.generation = dev.generation.wrapping_add(1);
@@ -694,8 +704,6 @@ pub(super) fn finalize_bundle(
     let mut route_bits = DynamicBitSet::init_empty(dev.route_bundles.len())?;
     let mut route_bits_client = DynamicBitSet::init_empty(dev.route_bundles.len())?;
 
-    let mut has_route_bits_set = false;
-
     let mut hot_update_payload: Vec<u8> = Vec::with_capacity(65536);
     hot_update_payload.push(MessageId::HotUpdate.char());
 
@@ -717,33 +725,18 @@ pub(super) fn finalize_bundle(
     let will_hear_hot_update = hot_update_subscribers > 0;
 
     // This list of routes affected excludes client code.
-    if will_hear_hot_update
-        && current_bundle!().had_reload_event
-        && (dev
-            .graphs
-            .incremental_result
-            .framework_routes_affected
-            .len()
-            + dev
-                .graphs
-                .incremental_result
-                .html_routes_hard_affected
-                .len())
-            > 0
-        && dev.graphs.bundling_failures.is_empty()
-    {
-        has_route_bits_set = true;
-
-        for request in &dev.graphs.incremental_result.framework_routes_affected {
+    if will_hear_hot_update && current_bundle!().had_reload_event {
+        let result = &dev.graphs.incremental_result;
+        for request in &result.framework_routes_affected[..framework_routes_changed] {
             let route = dev.router.route_ptr(request.route_index());
             if let Some(id) = route.bundle {
                 route_bits.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(&dev.router, &mut [&mut route_bits], request.route_index());
+                mark_all_route_children(&dev.router, &mut route_bits, request.route_index());
             }
         }
-        for route_bundle_index in &dev.graphs.incremental_result.html_routes_hard_affected {
+        for route_bundle_index in &result.html_routes_hard_affected {
             route_bits.set(route_bundle_index.get() as usize);
             route_bits_client.set(route_bundle_index.get() as usize);
         }
@@ -760,6 +753,21 @@ pub(super) fn finalize_bundle(
     }
     w_int!(i32, -1);
 
+    // List 2: the pages of these routes load them again after the fix.
+    if will_hear_hot_update && !dev.graphs.bundling_failures.is_empty() {
+        for i in 0..dev.route_bundles.len() {
+            if dev.route_bundles[i].active_viewers == 0 {
+                continue;
+            }
+            ctx.gts.clear();
+            dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindErrors);
+            if !ctx.gts.failures.is_empty() {
+                w_int!(i32, i32::try_from(i).expect("int cast"));
+            }
+        }
+    }
+    w_int!(i32, -1);
+
     // When client component roots get updated, the `client_components_affected`
     // list contains the server side versions of these roots.
     if !dev
@@ -768,8 +776,6 @@ pub(super) fn finalize_bundle(
         .client_components_affected
         .is_empty()
     {
-        has_route_bits_set = true;
-
         dev.graphs
             .incremental_result
             .framework_routes_affected
@@ -799,15 +805,10 @@ pub(super) fn finalize_bundle(
         for request in &dev.graphs.incremental_result.framework_routes_affected {
             let route = dev.router.route_ptr(request.route_index());
             if let Some(id) = route.bundle {
-                route_bits.set(id.get() as usize);
                 route_bits_client.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(
-                    &dev.router,
-                    &mut [&mut route_bits, &mut route_bits_client],
-                    request.route_index(),
-                );
+                mark_all_route_children(&dev.router, &mut route_bits_client, request.route_index());
             }
         }
 
@@ -842,7 +843,7 @@ pub(super) fn finalize_bundle(
                 stale.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(&dev.router, &mut [&mut stale], request.route_index());
+                mark_all_route_children(&dev.router, &mut stale, request.route_index());
             }
         }
         let mut it = stale.iterator::<true, true>();
@@ -852,158 +853,131 @@ pub(super) fn finalize_bundle(
     }
 
     // Softly affected HTML routes only need the bundle invalidated.
-    if !dev
-        .graphs
-        .incremental_result
-        .html_routes_soft_affected
-        .is_empty()
-    {
-        for index in &dev.graphs.incremental_result.html_routes_soft_affected {
-            dev.route_bundles[index.get() as usize].invalidate_client_bundle(&mut dev.source_maps);
-            route_bits.set(index.get() as usize);
-        }
-        has_route_bits_set = true;
+    for index in &dev.graphs.incremental_result.html_routes_soft_affected {
+        dev.route_bundles[index.get() as usize].invalidate_client_bundle(&mut dev.source_maps);
     }
 
-    // `route_bits` will have all of the routes that were modified.
-    if has_route_bits_set
-        && (will_hear_hot_update || dev.graphs.incremental_result.had_adjusted_edges)
-    {
-        let had_adjusted_edges = dev.graphs.incremental_result.had_adjusted_edges;
-        let mut it = route_bits.iterator::<true, true>();
-        // List 2
-        while let Some(i) = it.next() {
-            let route_bundle = &mut dev.route_bundles[i];
-            if had_adjusted_edges {
-                match &mut route_bundle.data {
-                    route_bundle::Data::Framework(fw_bundle) => {
-                        fw_bundle.cached_css_file_array.clear_without_deallocation()
-                    }
-                    route_bundle::Data::Html(html) => html.cached_response = None,
-                }
-            }
-            if route_bundle.active_viewers == 0 || !will_hear_hot_update {
-                continue;
-            }
-            w_int!(i32, i32::try_from(i).expect("int cast"));
+    // If a chunk failed to print, the page keeps its last good stylesheet.
+    let mut css_bundled: ArrayHashMap<u64, ()> = ArrayHashMap::default();
+    for (chunk, output) in css_chunks.iter().zip(&outputs[1..]) {
+        if !(output.compile_results.iter())
+            .any(|it| matches!(it, bundler::CompileResult::Css { result: Err(_), .. }))
+        {
+            let index = bun_ast::Index::init(chunk.entry_point.source_index());
+            css_bundled.put(hash(&ctx.key_of(index)), ());
+        }
+    }
+    // New to a page, but an earlier bundle built it for another route.
+    let mut css_offered: ArrayHashMap<u64, ()> = ArrayHashMap::default();
 
-            // If no edges were changed, then it is impossible to
-            // change the list of CSS files.
-            if had_adjusted_edges {
-                ctx.gts.clear();
-                dev.graphs.client.current_css_files.clear();
-                match &route_bundle.data {
-                    route_bundle::Data::Framework(fw) => {
-                        let route_index = fw.route_index;
-                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)
-                    }
-                    route_bundle::Data::Html(html) => dev.graphs.trace_imports(
-                        html.bundled_file,
-                        ctx.gts,
-                        TraceImportGoal::FindCss,
-                    ),
-                }
-                let css_ids = &dev.graphs.client.current_css_files;
+    // List 3
+    dev.graphs.assets.reindex_if_needed();
+    for i in 0..dev.route_bundles.len() {
+        let route_bundle = &mut dev.route_bundles[i];
+        // No trace from the bundled files finds every route whose stylesheets changed: they also come from
+        // the entry points of the framework, and from files that had not parsed before.
+        if let route_bundle::Data::Framework(fw) = &mut route_bundle.data {
+            fw.cached_css_file_array.clear_without_deallocation();
+        }
+        if route_bundle.active_viewers == 0 || !will_hear_hot_update {
+            continue;
+        }
 
+        ctx.gts.clear();
+        dev.graphs.client.current_css_files.clear();
+        dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindCss);
+        let css_ids = &dev.graphs.client.current_css_files;
+
+        match &mut dev.route_bundles[i].css_ids {
+            Some(previous) if previous != css_ids => {
+                w_int!(i32, i32::try_from(i).expect("int cast"));
                 w_int!(i32, i32::try_from(css_ids.len()).expect("int cast"));
-                for css_id in css_ids {
+                for &css_id in css_ids {
                     let mut hex = [0u8; 16];
                     let n = bun_core::fmt::bytes_to_hex_lower(&css_id.to_ne_bytes(), &mut hex);
                     w_all!(&hex[..n]);
+                    if !previous.contains(&css_id) && !css_bundled.contains(&css_id) {
+                        css_offered.put(css_id, ());
+                    }
                 }
-            } else {
+                previous.clone_from(css_ids);
+            }
+            _ if route_bits.is_set(i) => {
+                w_int!(i32, i32::try_from(i).expect("int cast"));
                 w_int!(i32, -1);
             }
+            _ => {}
         }
     }
     w_int!(i32, -1);
 
-    // If a chunk failed to print, the page keeps its last good stylesheet.
-    let printed_css_chunks = css_chunks.iter().zip(&outputs[1..]).filter(|(_, output)| {
-        !output.compile_results.iter().any(|compile_result| {
-            matches!(
-                compile_result,
-                bundler::CompileResult::Css { result: Err(_), .. }
-            )
-        })
-    });
-    let printed_css_count = printed_css_chunks.clone().count();
     if will_hear_hot_update {
-        if dev.graphs.client.current_chunk_len > 0 || printed_css_count > 0 {
-            // Send CSS mutations
-            dev.graphs.assets.reindex_if_needed();
-            w_int!(u32, u32::try_from(printed_css_count).expect("int cast"));
-            use bun_bundler::Graph::InputFileColumns as _;
-            let sources = bv2.graph.input_files.items_source();
-            for (chunk, _) in printed_css_chunks {
-                let key = sources[chunk.entry_point.source_index() as usize]
-                    .path
-                    .key_for_incremental_graph();
-                let content_hash = hash(key);
+        // List 4 and List 5
+        for css_ids in [&css_bundled, &css_offered] {
+            w_int!(u32, u32::try_from(css_ids.count()).expect("int cast"));
+            for &css_id in css_ids.keys() {
                 let mut hex = [0u8; 16];
-                let n = bun_core::fmt::bytes_to_hex_lower(&content_hash.to_ne_bytes(), &mut hex);
+                let n = bun_core::fmt::bytes_to_hex_lower(&css_id.to_ne_bytes(), &mut hex);
                 w_all!(&hex[..n]);
-                let css_data: &[u8] = match dev.graphs.assets.get(content_hash) {
+                let css_data: &[u8] = match dev.graphs.assets.get(css_id) {
                     Some(route) => &route.blob.internal_blob().bytes,
                     None => b"",
                 };
                 w_int!(u32, u32::try_from(css_data.len()).expect("int cast"));
                 w_all!(css_data);
             }
+        }
 
-            // Send the JS chunk
-            if dev.graphs.client.current_chunk_len > 0 {
-                let script_id = 'h: {
-                    // Matches the bundler's `ContentHasher` hash (XxHash64).
-                    let mut source_map_hash = bun_hash::XxHash64Streaming::new(0x4b12);
-                    let keys = dev.graphs.client.bundled_files.keys();
-                    let values = dev.graphs.client.bundled_files.values();
-                    for part in &dev.graphs.client.current_chunk_parts {
-                        source_map_hash.update(&keys[part.get() as usize]);
-                        if let Some(map) = values[part.get() as usize].source_map.get() {
-                            source_map_hash.update(map.vlq());
-                        }
-                    }
-                    // Set the bottom bit.
-                    break 'h source_map_store::Key::init(source_map_hash.digest() | 1);
-                };
-                let mut sockets: u32 = 0;
-                for socket_ptr in dev.active_websocket_connections.keys() {
-                    // SAFETY: `*socket_ptr` is a live HmrSocket owned by the
-                    // connection map; shared, statement-scoped.
-                    if unsafe { &**socket_ptr }.is_subscribed(HmrTopic::HotUpdate) {
-                        // SAFETY: as above; the exclusive borrow of the socket's
-                        // map ends at the end of this block.
-                        let referenced = unsafe { &mut (**socket_ptr).referenced_source_maps };
-                        if referenced.insert(script_id, ()).is_none() {
-                            sockets += 1;
-                        }
+        // Send the JS chunk
+        if dev.graphs.client.current_chunk_len > 0 {
+            let script_id = 'h: {
+                // Matches the bundler's `ContentHasher` hash (XxHash64).
+                let mut source_map_hash = bun_hash::XxHash64Streaming::new(0x4b12);
+                let keys = dev.graphs.client.bundled_files.keys();
+                let values = dev.graphs.client.bundled_files.values();
+                for part in &dev.graphs.client.current_chunk_parts {
+                    source_map_hash.update(&keys[part.get() as usize]);
+                    if let Some(map) = values[part.get() as usize].source_map.get() {
+                        source_map_hash.update(map.vlq());
                     }
                 }
-                map_log!("inc {:x}, for {} sockets", script_id.get(), sockets);
-                let entry = match dev
-                    .source_maps
-                    .put_or_increment_ref_count(script_id, sockets)
-                {
-                    source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => 'brk: {
-                        dev.graphs.client.take_source_map(entry);
-                        break 'brk entry;
+                // Set the bottom bit.
+                break 'h source_map_store::Key::init(source_map_hash.digest() | 1);
+            };
+            let mut sockets: u32 = 0;
+            for socket_ptr in dev.active_websocket_connections.keys() {
+                // SAFETY: `*socket_ptr` is a live HmrSocket owned by the
+                // connection map; shared, statement-scoped.
+                if unsafe { &**socket_ptr }.is_subscribed(HmrTopic::HotUpdate) {
+                    // SAFETY: as above; the exclusive borrow of the socket's
+                    // map ends at the end of this block.
+                    let referenced = unsafe { &mut (**socket_ptr).referenced_source_maps };
+                    if referenced.insert(script_id, ()).is_none() {
+                        sockets += 1;
                     }
-                    source_map_store::PutOrIncrementRefCount::Shared(entry) => entry,
-                };
-                w_int!(u32, entry.overlapping_memory_cost);
-
-                // Build and send the source chunk
-                dev.graphs.client.take_js_bundle_to_list(
-                    &mut hot_update_payload,
-                    &incremental_graph::TakeJSBundleOptionsClient {
-                        chunk: incremental_graph::ClientChunk::HmrChunk,
-                        script_id,
-                    },
-                )?;
+                }
             }
-        } else {
-            w_int!(i32, 0);
+            map_log!("inc {:x}, for {} sockets", script_id.get(), sockets);
+            let entry = match dev
+                .source_maps
+                .put_or_increment_ref_count(script_id, sockets)
+            {
+                source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => 'brk: {
+                    dev.graphs.client.take_source_map(entry);
+                    break 'brk entry;
+                }
+                source_map_store::PutOrIncrementRefCount::Shared(entry) => entry,
+            };
+            w_int!(u32, entry.overlapping_memory_cost);
+
+            // Build and send the source chunk
+            dev.graphs.client.take_js_bundle_to_list(
+                &mut hot_update_payload,
+                &incremental_graph::TakeJSBundleOptionsClient {
+                    chunk: incremental_graph::ClientChunk::HmrChunk,
+                    script_id,
+                },
+            )?;
         }
 
         dev.publish(HmrTopic::HotUpdate, &hot_update_payload, Opcode::Binary);
@@ -1204,11 +1178,17 @@ impl DevServer {
         let names = self.graphs.server.bundled_files.keys();
         for (i, item) in items.iter().enumerate() {
             let mut buf = paths::Path::new();
-            let s = self.relative_path(&mut buf, &names[item.get() as usize]);
+            let (path, key_loader) = split_module_key(&names[item.get() as usize]);
+            let ending = key_loader.map(|it| BundleV2::pretty_path_ending(it, b""));
+            let module_id = [
+                self.relative_path(&mut buf, path),
+                &ending.unwrap_or_default(),
+            ]
+            .concat();
             arr.put_index(
                 global,
                 u32::try_from(i).expect("int cast"),
-                bun_string_jsc::create_utf8_for_js(global, s)?,
+                bun_string_jsc::create_utf8_for_js(global, &module_id)?,
             )?;
         }
         Ok(arr)

@@ -9,8 +9,8 @@ use super::*;
 bun_bundler::link_impl_DevServerHandle! {
     Bake for DevServer => |this| {
         barrel_needed_exports() => &raw mut (*this).barrel_needed_exports,
-        log_for_resolution_failures(abs_path, graph) => {
-            (*this).get_log_for_resolution_failures(abs_path, graph)
+        log_for_resolution_failures(module_key, graph) => {
+            (*this).get_log_for_resolution_failures(module_key, graph)
         },
         finalize_bundle(bv2, result, had_sent_hmr_event) => {
             // `bv2` borrows the `Transpiler`s stored inline in `DevServer`
@@ -19,21 +19,21 @@ bun_bundler::link_impl_DevServerHandle! {
             super::finalize::finalize_bundle(&mut *this, &mut *bv2.cast(), result, had_sent_hmr_event)
                 .map_err(|e| bun_bundler::Error::from(crate::Error::from(e)))
         },
-        handle_parse_task_failure(err, graph, abs_path, log, bv2) => {
-            (*this).handle_parse_task_failure(&err.into(), graph, abs_path, &*log, &mut *bv2);
+        handle_parse_task_failure(err, graph, module_key, log, bv2) => {
+            (*this).handle_parse_task_failure(&err.into(), graph, module_key, &*log, &mut *bv2);
             Ok(())
         },
-        put_or_overwrite_asset(path, contents, content_hash) => {
+        put_or_overwrite_asset(module_key, contents, content_hash) => {
             let blob = crate::webcore::blob::Any::from_owned_slice(contents.to_vec());
-            (*this).put_or_overwrite_asset(path, blob, content_hash);
+            (*this).put_or_overwrite_asset(module_key, blob, content_hash);
             Ok(())
         },
-        track_resolution_failure(import_source, specifier, renderer, loader) => {
-            (*this).track_resolution_failure(import_source, specifier, renderer, loader);
+        track_resolution_failure(importer_key, specifier, renderer, loader) => {
+            (*this).track_resolution_failure(importer_key, specifier, renderer, loader);
             Ok(())
         },
-        is_file_cached(abs_path, side) => {
-            (*this).is_file_cached(abs_path, side).map(|e| {
+        is_file_cached(module_key, side) => {
+            (*this).is_file_cached(module_key, side).map(|e| {
                 use bun_bundler::bake_types::CacheKind;
                 bun_bundler::bake_types::CacheEntry {
                     kind: match e.kind {
@@ -45,7 +45,7 @@ bun_bundler::link_impl_DevServerHandle! {
                 }
             })
         },
-        asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
+        asset_hash(module_key) => (*this).graphs.assets.get_hash(module_key),
         finish_async_bundle(bv2) => {
             let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
             let start_data = core::mem::take(&mut current_bundle.start_data);

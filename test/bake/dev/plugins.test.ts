@@ -98,6 +98,165 @@ devTest("resolve(), import attributes and messages", {
     await dev.fetch("/").equals("two,mint,data,98");
   },
 });
+for (const [name, answer] of [
+  ["isn't asked", "/^$/ }, () => {}"],
+  ["declines", "/file[.]txt$/ }, () => {}"],
+  ["names the file", "/file[.]txt$/ }, args => ({ path: resolve(args.resolveDir ?? '', args.path) })"],
+]) {
+  devTest(`onLoad gets the attributes of each module of a file that changed (onResolve ${name})`, {
+    framework: minimalFramework,
+    pluginFile: `
+      import { resolve } from 'node:path';
+      export default [
+        {
+          name: 'a',
+          setup(build) {
+            build.onResolve({ filter: ${answer});
+            build.onLoad({ filter: /file[.]txt$/ }, async args => {
+              const text = await Bun.file(args.path).text();
+              return { contents: [text, args.with.type, args.with.flavor].join(), loader: 'text' };
+            });
+          },
+        }
+      ];
+    `,
+    files: {
+      "file.txt": `one`,
+      "routes/index.ts": `
+        import plain from '../file.txt' with { flavor: 'mint' };
+        import typed from '../file.txt' with { type: 'json', flavor: 'lime' };
+        export default () => Response.json([plain, typed]);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(["one,,mint", "one,json,lime"]);
+      await dev.write("file.txt", "two");
+      await dev.fetch("/").equals(["two,,mint", "two,json,lime"]);
+    },
+  });
+}
+devTest("a stylesheet with a type in a namespace is bundled again with its @import", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "virtual",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path.slice(8), namespace: "virtual" }));
+          build.onLoad({ filter: /^style$/, namespace: "virtual" }, () => ({
+            contents: "@import " + JSON.stringify(import.meta.dir + "/child.css") + ";",
+            loader: "css",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "virtual:style" with { type: "css" };`,
+    "child.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style(".a").color.expect.toBe("red");
+    await dev.write("child.css", `.a { color: green; }`);
+    await c.style(".a").color.expect.toBe("green");
+  },
+});
+devTest("a page links a data file that onLoad makes a script", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "script",
+        setup: build => build.onLoad({ filter: /[.]json$/ }, () => ({ contents: "console.log('ran')", loader: "js" })),
+      };
+    `,
+    "index.html": `<!DOCTYPE html><head><link rel="manifest" href="./manifest.json"></head>`,
+    "manifest.json": `{}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran");
+    await c.expectReload(() => dev.writeNoChanges("index.html"));
+    await c.expectMessage("ran");
+  },
+});
+devTest("a page links a data file that onLoad gives its own loader", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "data",
+        setup: build => build.onLoad({ filter: /[.]json$/ }, () => ({ contents: "{}", loader: "json" })),
+      };
+    `,
+    "index.html": `<!DOCTYPE html><head><link rel="manifest" href="./manifest.json"></head>`,
+    "manifest.json": `{}`,
+  },
+  async test(dev) {
+    expect(await dev.fetch("/").text()).toInclude(`<link rel="manifest" href="manifest.json">`);
+  },
+});
+devTest("onResolve gets the pluginData of the module of a file that has the import", {
+  framework: minimalFramework,
+  pluginFile: `
+    const { promise, resolve } = Promise.withResolvers();
+    let loads = 0;
+    export default [
+      {
+        name: "data",
+        setup(build) {
+          build.onLoad({ filter: /a[.]txt$/ }, async args => {
+            const pluginData = args.with.type ?? "plain";
+            if (++loads === 2) resolve();
+            await promise;
+            return { contents: "export { default } from 'who:" + pluginData + "'", loader: "js", pluginData };
+          });
+          build.onResolve({ filter: /^who:/ }, args => ({ path: args.path + "=" + args.pluginData, namespace: "who" }));
+          build.onLoad({ filter: /./, namespace: "who" }, args => ({ contents: args.path, loader: "text" }));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import plain from "../a.txt";
+      import typed from "../a.txt" with { type: "js" };
+      export default () => Response.json([plain, typed]);
+    `,
+    "a.txt": ``,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["who:plain=plain", "who:js=js"]);
+  },
+});
+devTest("the overlay closes once an error without a line is fixed", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default { name: "refuse", setup: build => build.onResolve({ filter: /^refused$/ }, () => { throw "refused" }) };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["style.css"] }),
+    "style.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("style.css", `@import "refused";`, { errors: ["style.css: error: refused"] });
+    await dev.write("style.css", `.a { color: green; }`);
+    expect(await c.js`document.querySelector("bun-hmr").style.display`).toBe("none");
+  },
+});
 devTest("onResolve that declines an html page's script keeps the page loading", {
   files: {
     "bunfig.toml": `

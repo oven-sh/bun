@@ -776,6 +776,7 @@ declare namespace $Node {
     lastAttributes: Map<string, Record<string, string>> | undefined;
     importAttributes: $Bindgen.Exports["bundler_plugin.bind.ts"]["importAttributes"];
     suffix: $Bindgen.Exports["bundler_plugin.bind.ts"]["suffix"];
+    moduleType: $Bindgen.Exports["bundler_plugin.bind.ts"]["moduleType"];
     /** The importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>;
     /** The request that a callback runs for. The server and the browser can both have one for the same file. */

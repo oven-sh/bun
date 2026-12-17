@@ -95,16 +95,14 @@ impl DevServer {
 
 pub(super) fn mark_all_route_children(
     router: &FrameworkRouter,
-    bits: &mut [&mut DynamicBitSet],
+    bits: &mut DynamicBitSet,
     route_index: router::RouteIndex,
 ) {
     let mut next = router.route_ptr(route_index).first_child;
     while let Some(child_index) = next {
         let route = router.route_ptr(child_index);
         if let Some(index) = route.bundle {
-            for b in bits.iter_mut() {
-                b.set(index.get() as usize);
-            }
+            bits.set(index.get() as usize);
         }
         mark_all_route_children(router, bits, child_index);
         next = route.next_sibling;

@@ -7407,8 +7407,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
 
         if !self.is_control_flow_dead {
-            self.import_records.items_mut()[import_record_index].flags |=
-                bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
+            // Imports with another `type` are other modules of the same file.
+            for record in &mut self.import_records.items_mut()[import_record_index..] {
+                if strings::eql(&specifier, record.path.text) {
+                    record.flags |= bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
+                }
+            }
         }
 
         Some(js_ast::ExprData::ESpecial(

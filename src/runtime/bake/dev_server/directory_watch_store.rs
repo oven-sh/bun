@@ -79,7 +79,7 @@ impl DevServer {
     /// retried when the containing directory changes. Takes a `bun_resolver::path_of_specifier`.
     pub(crate) fn track_resolution_failure(
         &mut self,
-        import_source: &[u8],
+        importer_key: &[u8],
         specifier: &[u8],
         renderer: Graph,
         loader: bun_ast::Loader,
@@ -89,7 +89,7 @@ impl DevServer {
         if specifier.is_empty() {
             return;
         }
-        if !bun_paths::is_absolute(import_source) {
+        if !bun_paths::is_absolute(importer_key) {
             return;
         }
 
@@ -112,16 +112,16 @@ impl DevServer {
             _ => debug_assert!(false),
         }
 
-        let joined = Path::resolve(&[dirname_or_root(import_source), specifier]);
+        let joined = Path::resolve(&[dirname_or_root(importer_key), specifier]);
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
         let _g = self.graph_safety_lock.guard();
         let source_file = match renderer {
             Graph::Client => AnyFileIndex::Client(
-                (self.graphs.client).insert_empty(import_source, FileKind::Unknown),
+                (self.graphs.client).insert_empty(importer_key, FileKind::Unknown),
             ),
             Graph::Server | Graph::Ssr => AnyFileIndex::Server(
-                (self.graphs.server).insert_empty(import_source, FileKind::Unknown),
+                (self.graphs.server).insert_empty(importer_key, FileKind::Unknown),
             ),
         };
 

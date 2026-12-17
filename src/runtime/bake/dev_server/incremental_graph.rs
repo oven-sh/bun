@@ -11,6 +11,7 @@
 use core::ops::ControlFlow;
 use std::io::Write as _;
 
+use bun_bundler::bake_types::{module_key, module_keys, split_module_key};
 use bun_bundler::options_impl::TargetExt as _;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MapEntry, StringArrayHashMap};
 use bun_core::strings;
@@ -312,7 +313,7 @@ struct TempLookup {
 /// per-side layout.
 #[derive(Default)]
 pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
-    /// Keys are absolute paths for the "file" namespace (owned). Index = `FileIndex`.
+    /// By `module_key`, which is the absolute path for most files. Index = `FileIndex`.
     pub(crate) bundled_files: StringArrayHashMap<File>,
     /// Parallel to `bundled_files`; the heads of each file's lists in `edges`.
     pub(crate) edge_lists: Vec<EdgeLists>,
@@ -648,8 +649,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         index: bun_ast::Index,
         content: &ReceiveChunkContent,
     ) -> (FileIndex<SIDE>, bool) {
-        let path = &ctx.sources[index.get() as usize].path;
-        let key = path.key_for_incremental_graph();
+        let key = &*ctx.key_of(index);
 
         if cfg!(debug_assertions) {
             if let ReceiveChunkContent::Js { code, .. } = content {
@@ -1063,12 +1063,12 @@ impl Graphs {
             let (flags, src, key) = {
                 let ir = &ctx.import_records[index.get() as usize].as_slice()[i];
                 // If an `onResolve` plugin resolved the import, `ir.path` is still the specifier.
-                let path = if ir.source_index.is_valid() {
-                    &ctx.sources[ir.source_index.get() as usize].path
+                let key = if ir.source_index.is_valid() {
+                    ctx.key_of(ir.source_index)
                 } else {
-                    &ir.path
+                    module_key(ir.path.key_for_incremental_graph(), ir.key_loader())
                 };
-                (ir.flags, ir.source_index, path.key_for_incremental_graph())
+                (ir.flags, ir.source_index, key)
             };
             let _ = self.process_edge_attachment(
                 ctx,
@@ -1077,7 +1077,7 @@ impl Graphs {
                 file_index,
                 flags,
                 src,
-                key,
+                &key,
                 EdgeAttachmentMode::JsOrHtml,
             )?;
         }
@@ -1444,6 +1444,19 @@ impl Graphs {
             let key = &self.server.bundled_files.keys()[file_index.get() as usize];
             if let Some(index) = self.client.get_file_index(key) {
                 self.trace_imports(index, gts, goal);
+
+                // An `@import`ed file can fail for this graph, but its edge is in the other one.
+                if goal == TraceImportGoal::FindErrors && kind == FileKind::Css {
+                    let mut it = self.client.edge_lists[index.get() as usize].first_import;
+                    while let Some(edge_index) = it {
+                        let edge = self.client.edges[edge_index.get() as usize];
+                        it = edge.next_import;
+                        let key = &self.client.bundled_files.keys()[edge.imported.get() as usize];
+                        if let Some(imported) = self.server.get_file_index(key) {
+                            self.trace_imports(imported, gts, goal);
+                        }
+                    }
+                }
             }
 
             if cfg!(debug_assertions) && kind == FileKind::Css {
@@ -1635,7 +1648,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 impl Graphs {
     /// `IncrementalGraph(.server).insertCssFileOnServer` (spec :1390).
     /// Server CSS files are just targets for graph traversal; content lives
-    /// only on the client. The record stays stale: it has no module for `with { type: "text" }`.
+    /// only on the client. The record stays stale: a plugin can make the stylesheet from its importers.
     pub(crate) fn insert_css_file_on_server(
         &mut self,
         ctx: &mut HotUpdateContext<'_>,
@@ -1723,7 +1736,7 @@ impl Graphs {
                 Side::Server => &self.server.bundled_files.keys()[idx],
                 Side::Client => &self.client.bundled_files.keys()[idx],
             };
-            let owner_display_name = relative_path(&self.root, &mut buf, key);
+            let owner_display_name = relative_path(&self.root, &mut buf, split_module_key(key).0);
             let owner = match SIDE {
                 Side::Server => serialized_failure::Owner::Server(FileIndex::init(idx as u32)),
                 Side::Client => serialized_failure::Owner::Client(FileIndex::init(idx as u32)),
@@ -1745,8 +1758,8 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     // ────────────────────────────────────────────────────────────────────────
 
     /// `IncrementalGraph(side).onFileDeleted` (spec :1528).
-    pub(crate) fn on_file_deleted(&mut self, abs_path: &[u8], bv2: &mut bun_bundler::BundleV2<'_>) {
-        let Some(index) = self.get_file_index(abs_path) else {
+    pub(crate) fn on_file_deleted(&mut self, key: &[u8], bv2: &mut bun_bundler::BundleV2<'_>) {
+        let Some(index) = self.get_file_index(key) else {
             return;
         };
 
@@ -1766,16 +1779,18 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             let dep = self.edges[edge_index.get() as usize];
             it = dep.next_dependency;
             debug_assert_eq!(dep.imported.get(), index.get());
-            let key = &self.bundled_files.keys()[dep.dependency.get() as usize];
+            let (path, key_loader) =
+                split_module_key(&self.bundled_files.keys()[dep.dependency.get() as usize]);
             let file = &self.bundled_files.values()[dep.dependency.get() as usize];
             let loader = file
                 .html_route_bundle_index
                 .is_some()
-                .then_some(bun_ast::Loader::Html);
+                .then_some(bun_ast::Loader::Html)
+                .or(key_loader);
             let mut enqueue = |target| {
                 bun_core::handle_oom(
                     bv2.enqueue_file_from_dev_server_incremental_graph_invalidation(
-                        key, target, loader,
+                        path, target, loader,
                     ),
                 )
             };
@@ -1793,6 +1808,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         }
 
         // Bust the resolution cache of the dir containing this file.
+        let abs_path = split_module_key(key).0;
         let dirname = bun_paths::dirname(abs_path).unwrap_or(abs_path);
         let _ = bv2.transpiler.resolver.bust_dir_cache(dirname);
 
@@ -1819,8 +1835,8 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     /// `IncrementalGraph(side).invalidate` (spec :1589). Given a set of paths,
     /// mark the relevant files as stale and append them into `entry_points`.
     pub(crate) fn invalidate(&mut self, paths: &[Box<[u8]>], entry_points: &mut EntryPointList) {
-        for path in paths {
-            let Some(index) = self.bundled_files.get_index(path) else {
+        for key in paths.iter().flat_map(|path| module_keys(path)) {
+            let Some(index) = self.bundled_files.get_index(&key) else {
                 continue;
             };
             self.mark_stale(index);
@@ -2088,7 +2104,8 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     /// `IncrementalGraph(side).takeSourceMap` (spec :1843).
     /// Fills in all fields of `out` except `ref_count`.
     pub(crate) fn take_source_map(&mut self, out: &mut source_map_store::Entry) {
-        let paths = self.bundled_files.keys();
+        let keys = self.bundled_files.keys();
+        let path_of = |index: u32| Box::<[u8]>::from(split_module_key(&keys[index as usize]).0);
         match SIDE {
             Side::Client => {
                 let mut file_paths: Vec<Box<[u8]>> =
@@ -2102,7 +2119,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                     // would be self-referential w.r.t. `DevServer`, so own a
                     // copy. Paths are short and source-map entries are
                     // infrequent — profile if hot.
-                    file_paths.push(Box::<[u8]>::from(&*paths[file_index.get() as usize]));
+                    file_paths.push(path_of(file_index.get()));
                     let sm = self.bundled_files.values()[file_index.get() as usize]
                         .source_map
                         .clone();
@@ -2131,7 +2148,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 let mut overlapping_memory_cost: u32 = 0;
 
                 for item in &self.current_chunk_source_maps {
-                    file_paths.push(Box::<[u8]>::from(&*paths[item.file_index.get() as usize]));
+                    file_paths.push(path_of(item.file_index.get()));
                     contained_maps.push(item.source_map.clone());
                     overlapping_memory_cost += item.source_map.memory_cost() as u32;
                 }

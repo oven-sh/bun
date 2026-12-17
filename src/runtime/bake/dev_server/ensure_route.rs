@@ -296,15 +296,11 @@ pub(super) fn trace_route_failures(
 ) -> crate::Result<GraphTraceState> {
     let mut gts = dev.graphs.init_graph_trace_state(0)?;
     let _lock_guard = dev.graph_safety_lock.guard();
-    match &dev.route_bundles[route_bundle_index.get() as usize].data {
-        route_bundle::Data::Framework(fw) => {
-            dev.trace_all_route_imports(fw.route_index, &mut gts, TraceImportGoal::FindErrors)
-        }
-        route_bundle::Data::Html(html) => {
-            dev.graphs
-                .trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindErrors)
-        }
-    }
+    dev.trace_route_bundle_imports(
+        route_bundle_index.get() as usize,
+        &mut gts,
+        TraceImportGoal::FindErrors,
+    );
     Ok(gts)
 }
 
@@ -445,6 +441,7 @@ impl DevServer {
             server_state: route_bundle::State::Unqueued,
             client_bundle: None,
             active_viewers: 0,
+            css_ids: None,
         });
         index_location.set(Some(bundle_index));
         bundle_index

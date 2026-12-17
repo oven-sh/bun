@@ -157,10 +157,48 @@ devTest("html references a json file that is cached as a module", {
     });
     await c.expectMessage("app");
 
-    // The dev server can only treat a file as one kind of module, so it serves the page without the link.
-    const html = await (await dev.fetch("/")).text();
-    expect(html).toInclude("<script");
-    expect(html).not.toInclude('rel="manifest"');
+    const href = async () => (await dev.fetch("/").text()).match(/rel="manifest" href="(.+?)"/)![1];
+    await dev.fetch(await href()).equals(`{ "name": "app" }`);
+
+    await c.expectReload(() => dev.writeNoChanges("index.html"));
+    await c.expectMessage("app");
+    await dev.fetch(await href()).equals(`{ "name": "app" }`);
+
+    await c.expectReload(() => dev.write("manifest.json", `{ "name": "edited" }`));
+    await c.expectMessage("edited");
+    await dev.fetch(await href()).equals(`{ "name": "edited" }`);
+  },
+});
+devTest("an edit to a page is loaded once the build is fixed", {
+  files: {
+    "index.html": emptyHtmlFile({ body: "before" }),
+    "style.css": `.a {\n color\n}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("index.html", emptyHtmlFile({ styles: ["style.css"], body: "<p>after</p>" }), {
+      errors: ["style.css:3:1: error: Unexpected end of input"],
+    });
+    await c.expectReload(() => dev.write("style.css", `.a { color: red; }`));
+    expect(await c.elemText("p")).toBe("after");
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+devTest("an edit to a page is loaded while another page is broken", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),
+    "a.ts": `console.log("a");`,
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"] }),
+    "b.ts": `export {};`,
+  },
+  async test(dev) {
+    await using _b = await dev.client("/b");
+    await using c = await dev.client("/a");
+    await c.expectMessage("a");
+    await dev.write("b.ts", `(`, { errors: ["b.ts:1:1: error: Unexpected end of file"] });
+    await c.expectReload(() => dev.patch("a.html", { find: "before", replace: "after", errors: null }));
+    await c.expectMessage("a");
+    expect(await c.elemText("p")).toBe("after");
   },
 });
 devTest("import then create", {

@@ -343,6 +343,161 @@ devTest("import.meta.hot.accept of files that are not code", {
     await c.expectMessage(",two,2,two");
   },
 });
+devTest("import.meta.hot.accept of an import with a type", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import shader from "./shader.glsl" with { type: "text" };
+      import first from "./data.json";
+      import second from "./data.json" with { type: "json" };
+      console.log("ran");
+      import.meta.hot.accept("./shader.glsl", next => console.log([next.default, shader].join()));
+      import.meta.hot.accept("./data.json", () => console.log([first.n, second.n].join()));
+    `,
+    "shader.glsl": "one",
+    "data.json": `{ "n": 1 }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran");
+    await dev.write("shader.glsl", "two");
+    await c.expectMessage("two,two");
+    await dev.write("data.json", `{ "n": 2 }`);
+    await c.expectMessage("2,2");
+  },
+});
+for (const imports of [
+  [`import "./a.css";`, `import text from "./a.css" with { type: "text" };`],
+  [`import text from "./a.css" with { type: "text" };`, `import "./a.css";`],
+]) {
+  devTest(`import.meta.hot.accept of a file that is imported with and without a type (${imports[0]})`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        ${imports.join("\n")}
+        console.log("ran " + text);
+        import.meta.hot.accept("./a.css", next => console.log("one " + next.default));
+      `,
+      "a.css": `.a {}`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("ran .a {}");
+      await dev.write("a.css", `.b {}`);
+      await c.expectMessage("one .b {}");
+    },
+  });
+}
+devTest("an update runs the modules of a file before a module that imports them and does not accept", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import { both } from "./both"; console.log(both); import.meta.hot.accept();`,
+    "both.ts": `
+      import n from "./dep.ts";
+      import text from "./dep.ts" with { type: "text" };
+      export const both = n + ": " + text;
+    `,
+    "dep.ts": `export default 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1: export default 1;");
+    await dev.write("dep.ts", `export default 2;`);
+    await c.expectMessage("2: export default 2;");
+  },
+});
+devTest("an edited module that accepts keeps its place before an edited importer", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import { text } from "./accepts"; console.log("index " + text); import.meta.hot.accept();`,
+    "accepts.ts": `import a from "./a.txt"; export const text = a; import.meta.hot.accept();`,
+    "a.txt": `1`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("index 1");
+    {
+      await using _batch = await dev.batchChanges();
+      await dev.patch("index.ts", { find: "index ", replace: "edited " });
+      await dev.write("a.txt", `2`);
+    }
+    await c.expectMessage("edited 2");
+  },
+});
+devTest("server: a module that accepts gets its edit once the import that threw is fixed", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `import { value } from "../a"; export default () => new Response(value);`,
+    "a.ts": `import d from "./d"; export const value = "a1" + d; import.meta.hot.accept();`,
+    "d.ts": `export default "d1";`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a1d1");
+    {
+      await using _batch = await dev.batchChanges();
+      await dev.patch("a.ts", { find: "a1", replace: "a2" });
+      await dev.write("d.ts", `throw new Error("d2"); export default "d2";`);
+    }
+    await dev.write("d.ts", `export default "d3";`);
+    await dev.fetch("/").equals("a2d3");
+  },
+});
+devTest("each import of a CommonJS module is bound in an import cycle", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./partner";
+      import first from "./data.cjs";
+      import second from "./data.cjs" with { type: "js" };
+      import "./late";
+      export function both() { return [first.n, second.n].join(); }
+    `,
+    "partner.ts": `import { both } from "./index"; globalThis.both = both;`,
+    "late.ts": `console.log(globalThis.both());`,
+    "data.cjs": `module.exports = { n: 1 };`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1,1");
+  },
+});
+devTest("import.meta.url of a module with a type is the one of its file", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./a.txt" with { type: "js" };`,
+    "a.txt": `const meta = import.meta; console.log(new URL(meta.url).pathname);`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("/a.txt");
+  },
+});
+for (const [file, contents] of [
+  ["dep.txt", (n: number) => `${n}`],
+  ["dep.ts", (n: number) => `export default ${n};`],
+] as const) {
+  devTest(`an update runs ${file} before the module that imports it`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import n from "./${file}";
+        console.log("index " + n);
+        import.meta.hot.accept();
+      `,
+      [file]: contents(1),
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("index 1");
+      {
+        await using _batch = await dev.batchChanges();
+        await dev.writeNoChanges("index.ts");
+        await dev.write(file, contents(2));
+      }
+      await c.expectMessage("index 2");
+    },
+  });
+}
 devTest("only an importer that does not accept an asset runs again", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

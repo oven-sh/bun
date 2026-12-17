@@ -1,6 +1,6 @@
 // This file is the entrypoint to the hot-module-reloading runtime
 // In the browser, this uses a WebSocket to communicate with the bundler.
-import { editCssArray, editCssContent } from "./client/css-reloader";
+import { editCssArray, editCssContent, offerCssContent } from "./client/css-reloader";
 import { DataViewReader } from "./client/data-view";
 import { inspect } from "./client/inspect";
 import { hasFatalError, onRuntimeError, onServerErrorPayload } from "./client/overlay";
@@ -37,13 +37,14 @@ if (typeof IS_BUN_DEVELOPMENT !== "boolean") {
 let isPerformingRouteReload = false;
 let shouldPerformAnotherRouteReload = false;
 let currentRouteIndex: number = -1;
+/** The server answers with an error page until then. */
+let isRouteReloadWaitingForFix = false;
 
 /** False when an update since the last `onServerSideReload` call had no code for the browser. */
 let everyUpdateHadClientCode = true;
 
-async function performRouteReload(hasClientCode = false) {
+async function performRouteReload() {
   console.info("[Bun] Server-side code changed, reloading!");
-  if (!hasClientCode) everyUpdateHadClientCode = false;
   if (isPerformingRouteReload) {
     shouldPerformAnotherRouteReload = true;
     return;
@@ -161,6 +162,13 @@ const handlers = {
       serverSideRoutesUpdated.add(routeId);
     } while (true);
     // List 2
+    let routeHasBuildErrors = false;
+    do {
+      const routeId = reader.i32();
+      if (routeId === -1 || routeId == undefined) break;
+      routeHasBuildErrors ||= routeId === currentRouteIndex;
+    } while (true);
+    // List 3
     let isServerSideRouteUpdate = false;
     do {
       const routeId = reader.i32();
@@ -190,13 +198,13 @@ const handlers = {
         reader.cursor += 16 * Math.max(0, i);
       }
     } while (true);
-    // List 3
-    {
+    // List 4 and List 5
+    for (const receive of [editCssContent, offerCssContent]) {
       let i = reader.u32();
       while (i--) {
         const identifier = reader.stringWithLength(16);
         const code = reader.string32();
-        editCssContent(identifier, code);
+        receive(identifier, code);
       }
     }
     if (hasFatalError && (isServerSideRouteUpdate || reader.hasMoreData())) {
@@ -204,10 +212,17 @@ const handlers = {
       return;
     }
     if (isServerSideRouteUpdate) {
-      performRouteReload(config.route !== undefined && reader.hasMoreData());
-      // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
-      // apply it, so Fast Refresh updates the page in place.
-      if (!config.route) return;
+      everyUpdateHadClientCode &&= config.route !== undefined && reader.hasMoreData();
+    }
+    if (isServerSideRouteUpdate || isRouteReloadWaitingForFix) {
+      isRouteReloadWaitingForFix = routeHasBuildErrors;
+      if (!isRouteReloadWaitingForFix) {
+        performRouteReload();
+        // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
+        // apply it, so Fast Refresh updates the page in place.
+        if (isServerSideRouteUpdate && !config.route) return;
+      }
+      if (!onServerSideReload) return; // the whole page loads again
     }
     // JavaScript modules
     if (reader.hasMoreData()) {

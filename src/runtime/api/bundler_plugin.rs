@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use bun_ast::{Data, ImportKind, Kind, Location, Log, Msg};
+use bun_ast::{Data, ImportKind, Kind, Loader, Location, Log, Msg};
 use bun_bundler::bundle_v2::api::JSBundler::{Load, Plugin, Resolve, With};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, LogJsc as _};
@@ -151,6 +151,16 @@ pub(crate) fn is_redundant_type(plugin: JsLocal<'_>, id: u64, value: &[u8]) -> b
     .unwrap_or_default()
 }
 
+/// The `type` that tells the module from the other modules of its path.
+pub(crate) fn module_type(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
+    with_request(plugin, id, |request| match request {
+        Request::Resolve(_) => "",
+        Request::Load(load) => load.key_loader.map_or("", Loader::type_attribute),
+    })
+    .unwrap_or_default()
+    .into()
+}
+
 pub(crate) fn note_attributes_are_read(plugin: JsLocal<'_>, id: u64) {
     with_request(plugin, id, |request| {
         if let Request::Load(load) = request {
@@ -176,7 +186,16 @@ pub(crate) fn importer_key(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
                 b"" => b"file",
                 namespace => namespace,
             };
-            [namespace, b":", record.source_file, record.importer_suffix].concat()
+            let module_type = (record.importer_key_loader).map_or("", Loader::type_attribute);
+            [
+                module_type.as_bytes(),
+                b":",
+                namespace,
+                b":",
+                record.source_file,
+                record.importer_suffix,
+            ]
+            .concat()
         }
         Request::Load(_) => Vec::new(),
     })

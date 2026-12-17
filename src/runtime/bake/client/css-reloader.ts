@@ -4,7 +4,7 @@
 //
 // - SSR injects <link> elements with the URLs that Bun provided
 // - CSR will remove or append new <link> elements
-// - These link elements are direct children of <head>
+// - The link elements that CSR adds are direct children of <head>
 // - The URL bar contains the current route reflected by the UI
 //
 // With this, production mode is fully implemented in the framework, and
@@ -56,7 +56,7 @@ function activateCss(css: CSS) {
 }
 
 // A mutation observer detects when the framework does client-side routing.
-const headObserver = new MutationObserver(list => {
+const linkObserver = new MutationObserver(list => {
   for (const mutation of list) {
     if (mutation.type === "childList") {
       // This allows frameworks to add and remove link tags. Removing a link tag
@@ -68,11 +68,14 @@ const headObserver = new MutationObserver(list => {
         const node = mutation.removedNodes[i];
         const id = registeredLinkTags.get(node as HTMLLinkElement);
         if (id) {
+          registeredLinkTags.delete(node as HTMLLinkElement);
           const existingSheet = cssStore.get(id);
           if (existingSheet) {
-            deactivateCss(existingSheet);
+            // A framework can add the link of the next page before it removes this one.
+            const other = [...registeredLinkTags].find(entry => entry[1] === id);
+            if (other) existingSheet.link = other[0];
+            else deactivateCss(existingSheet);
           }
-          registeredLinkTags.delete(node as HTMLLinkElement);
         }
         i++;
       }
@@ -107,22 +110,17 @@ const headObserver = new MutationObserver(list => {
 });
 
 function maybeAddCssLink(link: HTMLLinkElement) {
-  const pathname = new URL(link.href).pathname;
-  if (pathname.startsWith("/_bun/asset/")) {
-    const id = pathname.slice("/_bun/asset/".length).slice(0, 16);
-    if (!/^[a-f0-9]{16}$/.test(id)) {
-      return;
-    }
+  const id = link.href.match(/^\w+:\/\/[^/]*\/_bun\/asset\/([a-f0-9]{16})/)?.[1];
+  if (id) {
     const existing = cssStore.get(id);
     if (existing) {
-      const { sheet } = existing;
-      if (sheet) {
+      if (existing.sheet) {
         // The HMR runtime has a managed sheet already.
-        sheet.disabled = false;
         const linkSheet = link.sheet;
         if (linkSheet) linkSheet.disabled = true;
       }
       existing.link = link;
+      activateCss(existing);
     } else {
       cssStore.set(id, {
         sheet: null,
@@ -134,14 +132,20 @@ function maybeAddCssLink(link: HTMLLinkElement) {
   }
 }
 
-headObserver.observe(document.head, {
-  childList: true,
-  // TODO: consider using a separate observer for attributes, this can avoid subtree
-  subtree: true,
-  attributes: true,
-  attributeFilter: ["disabled"],
-});
-document.querySelectorAll<HTMLLinkElement>("head>link[rel=stylesheet]").forEach(maybeAddCssLink);
+function observeLinksIn(parent: Node) {
+  linkObserver.observe(parent, {
+    childList: true,
+    // TODO: consider using a separate observer for attributes, this can avoid subtree
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled"],
+  });
+}
+
+observeLinksIn(document.head);
+// They are in <body> if the page has no </head>, or if the parser ended <head> early.
+document.querySelectorAll<HTMLLinkElement>("link[rel=stylesheet]").forEach(maybeAddCssLink);
+registeredLinkTags.forEach((_, link) => observeLinksIn(link.parentNode!));
 
 export function editCssArray(array: string[]) {
   const removedCssKeys = new Set(cssStore.keys());
@@ -168,20 +172,23 @@ export function editCssArray(array: string[]) {
   }
 }
 
+/** For a stylesheet that did not change. A page that has it keeps it at its place in the cascade. */
+export function offerCssContent(id: string, content: string) {
+  const entry = cssStore.get(id);
+  if (entry && !entry.sheet && !entry.link) editCssContent(id, content);
+}
+
 export function editCssContent(id: string, newContent: string) {
   let entry = cssStore.get(id);
   if (!entry) return;
-  let sheet = entry.sheet;
   if (!entry.sheet) {
-    sheet = entry.sheet = new CSSStyleSheet();
-    sheet.replace(newContent);
-    document.adoptedStyleSheets.push(sheet);
-
-    // Disable the link tag if it exists
-    const linkSheet = entry.link?.sheet;
-    if (linkSheet) linkSheet.disabled = true;
-    return false;
+    entry.sheet = new CSSStyleSheet();
+    entry.sheet.disabled = !entry.active;
+    document.adoptedStyleSheets.push(entry.sheet);
   }
-  sheet!.replace(newContent);
-  return !sheet!.disabled;
+  entry.sheet.replace(newContent);
+
+  // Disable the link tag if it exists. It can have loaded after the first edit.
+  const linkSheet = entry.link?.sheet;
+  if (linkSheet) linkSheet.disabled = true;
 }

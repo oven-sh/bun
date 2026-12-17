@@ -120,6 +120,12 @@ fn apply_barrel_optimization_impl<'a>(
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }
+    // The dev server records what is requested of a barrel by path alone.
+    if this.dev_server.is_some()
+        && this.graph.input_files.items_key_loader()[source_index as usize].is_some()
+    {
+        return Ok(());
+    }
     // An entry point's exports are the public interface of the build. No file
     // imports an entry point, so nothing seeds `requested_exports` for it and a
     // deferred record would never be un-deferred. The linked output would then

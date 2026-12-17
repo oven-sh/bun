@@ -2094,6 +2094,26 @@ describe("bundler", () => {
       expect(code).toBe(`import"data";`);
     });
 
+    test("each load of the file has its own pluginData", async () => {
+      const files = { "entry.js": `import "./dep.js"; import "./dep.js" with { type: "text" }`, "dep.js": `` };
+      const { promise, resolve } = Promise.withResolvers<void>();
+      let loads = 0;
+      const seen: string[] = [];
+      await build(files, build => {
+        build.onLoad({ filter: /dep\.js$/ }, async args => {
+          const pluginData = args.with!.type ?? "plain";
+          if (++loads === 2) resolve();
+          await promise;
+          return { contents: `import "for-${pluginData}"`, loader: "js", pluginData };
+        });
+        build.onResolve({ filter: /^for-/ }, args => {
+          seen.push(`${args.path}: ${args.pluginData}`);
+          return { path: args.path, external: true };
+        });
+      });
+      expect(seen.sort()).toEqual(["for-plain: plain", "for-text: text"]);
+    });
+
     describe("resolve()", () => {
       const kind = "import-statement";
       const files = {

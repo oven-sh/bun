@@ -322,6 +322,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
+    pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
@@ -683,7 +685,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) nearest_stmt_list: Option<ListManaged<'a, Stmt>>,
     /// Name from assignment context for anonymous class expressions.
     /// Set by `propagate_name`, taken by `e_class`.
-    pub(crate) name_to_keep: Option<&'a [u8]>,
+    pub(crate) name_to_keep: Option<E::EString>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1638,10 +1640,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // We don't want to spend time scanning the required files if they will
                 // never be used.
                 if self.is_control_flow_dead {
-                    return Expr {
-                        data: null_expr_data(),
-                        loc: arg.loc,
-                    };
+                    return self.new_expr(E::Null {}, arg.loc);
                 }
 
                 str_.resolve_rope_if_needed(self.arena);
@@ -5277,7 +5276,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn propagate_name(
         &mut self,
         value: &Expr,
-        name: impl FnOnce(&Self) -> Option<&'a [u8]>,
+        name: impl FnOnce(&Self) -> Option<E::EString>,
     ) {
         if let js_ast::ExprData::EClass(_) = value.data {
             self.name_to_keep = name(self);
@@ -5303,6 +5302,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.propagate_name(value, |p| {
             Some(p.load_name_from_ref(variable()?))
                 .filter(|name| !bun_core::strings::contains_char(name, b'.'))
+                .map(|name| E::EString::init_re_encode_utf8(name, p.arena))
         });
         if self.options.features.minify_keep_names
             && value.is_anonymous_named()
@@ -5315,9 +5315,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn propagate_name_of_key(&mut self, key: Option<Expr>, value: &Expr) {
         self.propagate_name(value, |p| match key?.data {
-            js_ast::ExprData::EString(key) => Some(key.flattened(p.arena).string(p.arena)),
-            js_ast::ExprData::EPrivateIdentifier(id) => Some(p.load_name_from_ref(id.ref_)),
-            _ => Some(b""),
+            // Not converted to UTF-8, which cannot hold a lone surrogate.
+            js_ast::ExprData::EString(key) => Some(E::EString {
+                prefer_template: false,
+                ..key.flattened(p.arena).shallow_clone()
+            }),
+            js_ast::ExprData::EPrivateIdentifier(id) => Some(E::EString::init_re_encode_utf8(
+                p.load_name_from_ref(id.ref_),
+                p.arena,
+            )),
+            _ => Some(E::EString::default()),
         });
     }
 
@@ -8639,6 +8646,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,

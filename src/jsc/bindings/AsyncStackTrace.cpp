@@ -68,7 +68,7 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
             case JSC::JSPromise::InlineReactionKind::InternalMicrotask: {
                 if (auto* asyncFunction = unwrapAsyncFunctionFromContext(p->inlineReactionContext()))
                     return asyncFunction;
-                if (auto* next = JSC::JSPromise::promiseForReactionCell(p->payloadCell())) {
+                if (auto* next = JSC::JSPromise::asyncStackTracePromiseForReactionCell(p->payloadCell())) {
                     p = next;
                     continue;
                 }
@@ -93,7 +93,7 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
             if (auto* asyncFunction = unwrapAsyncFunctionFromContext(context))
                 return asyncFunction;
             JSC::JSValue settled = reaction->promise();
-            p = settled && settled.isCell() ? JSC::JSPromise::promiseForReactionCell(settled.asCell()) : nullptr;
+            p = settled && settled.isCell() ? JSC::JSPromise::asyncStackTracePromiseForReactionCell(settled.asCell()) : nullptr;
             if (!p)
                 p = promiseInReactionContext(context);
             if (!p)
@@ -124,9 +124,11 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 // where there's no JS call stack, but the promise being rejected has an await
 // chain that tells us where the user's code is.
 //
-// It follows await, then()/catch()/finally(), `return promise`, Promise.race and
-// WebAssembly streaming. It stops at Promise.all/allSettled/any, at a Promise subclass,
-// and at a thenable that passes its resolving functions to then().
+// It follows await, then()/catch()/finally(), `return promise`, Promise.race,
+// Promise.all/allSettled/any and WebAssembly streaming. A combinator adds no frame of
+// its own. It stops at a Promise subclass, at an element that a combinator takes on its
+// slow path, and at a thenable that passes its resolving functions to then(). It ends
+// where what awaits is not an async function: a module at its top level, an async generator.
 static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
     if (!JSC::Options::useAsyncStackTrace() || !promise)
@@ -178,10 +180,13 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
                 // No generator in the context. For the resolve-with-promise fast
                 // path (`return promise` without await inside an async function),
                 // the reaction's cell payload is the outer promise being resolved —
-                // follow it to the next promise in the chain. Combinator reactions
-                // store a JSPromiseCombinatorsGlobalContext there, so the downcast
-                // fails and we stop, as before.
+                // follow it to the next promise in the chain.
                 if (auto* next = dynamicDowncast<JSC::JSPromise>(p->payloadCell())) {
+                    p = next;
+                    continue;
+                }
+                // An element of Promise.all/allSettled/any has the context of the combinator there, which holds the promise that the combinator returned.
+                if (auto* next = JSC::JSPromise::asyncStackTracePromiseForReactionCell(p->payloadCell())) {
                     p = next;
                     continue;
                 }
@@ -207,8 +212,11 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
                 return generator;
             // No generator in context — follow the thenable chain to the
             // promise this reaction resolves/rejects.
-            if (!dynamicCastValue(reaction->promise(), &p)) {
-                p = promiseInReactionContext(context);
+            JSC::JSValue settled = reaction->promise();
+            if (!dynamicCastValue(settled, &p)) {
+                p = settled && settled.isCell() ? JSC::JSPromise::asyncStackTracePromiseForReactionCell(settled.asCell()) : nullptr;
+                if (!p)
+                    p = promiseInReactionContext(context);
                 if (!p)
                     return nullptr;
             }

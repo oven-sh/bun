@@ -655,6 +655,17 @@ test.skipIf(!isPosix)(
   },
 );
 
+// cp() waits for the stats of both paths through Promise.all().
+test("fs.promises.cp of a source that does not exist lists the function that awaits it", async () => {
+  using dir = tempDir("cp-missing-src", {});
+  async function copies() {
+    await fs.promises.cp(join(String(dir), "missing"), join(String(dir), "to"));
+  }
+  const error = await copies().catch(e => e);
+  expect(error.code).toBe("ENOENT");
+  expect(error.stack).toContain("at async copies");
+});
+
 describe.concurrent("fs.promises.cp recursive rejects an empty destination with ENOENT", () => {
   test.each([
     ["src is a directory", `fs.mkdirSync("src");`],

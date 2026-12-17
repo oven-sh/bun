@@ -1734,6 +1734,15 @@ describe("resolve record types", () => {
     );
   });
 
+  test("an error of Bun.dns has the stack of what awaits it through Promise.all()", async () => {
+    async function asksAll() {
+      await Promise.all([Bun.dns.resolve("a..b")]);
+    }
+    expect((await asksAll().catch(err => err)).stack).toStartWith(
+      "DNSException: queryA EBADNAME a..b\n    at async asksAll (",
+    );
+  });
+
   describe.concurrent.each([
     `dns.lookup("localhost", first), dns.lookup("localhost", second)`,
     `resolver.resolve4("${NAME}", first), resolver.resolve4("${NAME}", second)`,
@@ -2546,6 +2555,13 @@ describe('errors inherit the name "Error", like Node', () => {
       await dns_promises.resolve4("a b");
     }
     expect((await asks().catch(err => err)).stack).toStartWith("Error: queryA EBADNAME a b\n    at async asks (");
+  });
+
+  test("in the first line of stack, before the functions that await through Promise.all()", async () => {
+    async function asksAll() {
+      await Promise.all([dns_promises.resolve4("a b")]);
+    }
+    expect((await asksAll().catch(err => err)).stack).toStartWith("Error: queryA EBADNAME a b\n    at async asksAll (");
   });
 });
 

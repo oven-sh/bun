@@ -936,6 +936,21 @@ fn plots_share_a_group_and_have_a_gap_behind() {
 }
 
 #[test]
+fn plots_of_two_heaps_share_no_group() {
+    alone("plots_of_two_heaps_share_no_group", || {
+        let heaps = [(); 2].map(|()| mi_heap_new_typed(TYPED[0]).unwrap());
+        let mut owners = BTreeMap::new();
+        for size in (4..=15).map(|it| 1 << it) {
+            for (index, heap) in heaps.into_iter().enumerate() {
+                let group = mi_heap_malloc(heap, size).addr() / (4 * MIB);
+                assert_eq!(*owners.entry(group).or_insert(index), index, "{size}");
+            }
+        }
+        assert_eq!(owners.len(), 4);
+    });
+}
+
+#[test]
 fn a_strangers_mapping_among_plots_is_passed_over() {
     alone("a_strangers_mapping_among_plots_is_passed_over", || {
         let heap = mi_heap_new_typed(OF_STRANGERS).unwrap();

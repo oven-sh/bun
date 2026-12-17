@@ -95,8 +95,9 @@ limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_
 divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
 
 Most sizes hold a few KiB, and a group in use keeps a page table and a system page of records resident. So a size whose
-pages fit starts in a _plot_ of 256 KiB, which is also its own for good. Eight plots share a group, and the allocator never
-maps the 256 KiB behind each. An overflow that runs off a plot faults there. One that skips that far reaches the next plot.
+pages fit starts in a _plot_ of 256 KiB, which is also its own for good. Eight plots of one heap share a group, and the
+allocator never maps the 256 KiB behind each. An overflow that runs off a plot faults there. One that skips that far reaches
+the next plot or, from the last one, the next group, which can be another heap's.
 
 ## Locks
 

@@ -46,8 +46,6 @@ struct Domain {
     /// The arena that new groups come from, and how many it gave. Only for typed heaps.
     newest: Link<Arena>,
     groups_bound: AtomicUsize,
-    /// The next plot, as a slice of the window. At the start of a group there is none left.
-    next_plot: AtomicU32,
 }
 
 impl Record for Domain {}
@@ -159,7 +157,7 @@ fn huge_size(slices: usize) -> Option<(usize, usize)> {
     (index < HUGE_SIZES).then_some((index, eighths << shift))
 }
 
-/// A plot is an owner's first granule, in a group that it shares. The granule behind it is never mapped.
+/// A plot is an owner's first granule, in a group of its heap. The granule behind it is never mapped.
 const PLOT_STRIDE: u32 = 2 * GRANULE as u32;
 /// The `Bound::owner` of a group of plots.
 const PLOTS: u16 = u16::MAX;
@@ -179,6 +177,8 @@ struct Owner {
 pub(crate) struct Binding {
     domain: AtomicU8,
     number: AtomicU32,
+    /// The next plot, as a slice of the window. At the start of a group there is none left.
+    next_plot: AtomicU32,
     owners: [Owner; OWNERS],
 }
 
@@ -296,7 +296,7 @@ impl Cells {
 
     /// The caller has `GROW_LOCK` and `PURGE_LOCK`.
     fn bind_plot(self) -> Option<Taken> {
-        let next = &DOMAINS[self.domain()].next_plot;
+        let next = &self.binding.next_plot;
         loop {
             if next.get().is_multiple_of(64) {
                 let (arena, index) = self.new_groups(1)?;

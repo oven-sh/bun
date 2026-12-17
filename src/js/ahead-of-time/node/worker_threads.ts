@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 52df30bd54413b7c546c997629d39f8752fe76a09e9df68f6e61992c34e8a97c.
+// Written against that file with the SHA-256 739689d7be7ab972ef1334758a8a2830af916fb0551358a94b4da869b79402cc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -660,11 +660,12 @@ if (
   if (transferredParentPort) {
     parentPort = transferredParentPort;
     // node auto-starts parentPort, but delivery waits until the entry module has
-    // evaluated (registering it natively is how start() knows to defer). Only
-    // parentPort receives what the parent posts: `self.onmessage` on the global
-    // scope is not a channel in a node worker, as in node. The port arrives
-    // without a loop ref, so an unlistened parentPort does not by itself keep
-    // the thread alive (a 'message' listener refs it, as in node).
+    // evaluated (registering it natively is how start() knows to defer). What the
+    // parent posts goes to the listeners of parentPort. Only without one does it go
+    // to `self.onmessage` and the listeners of the global scope, which node lacks:
+    // libraries take that for a web worker's. The port arrives without a loop ref,
+    // so an unlistened parentPort does not by itself keep the thread alive (a
+    // 'message' listener refs it, as in node).
     _setParentPort(parentPort);
     parentPort.start();
   }

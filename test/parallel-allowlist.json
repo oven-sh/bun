@@ -2020,6 +2020,7 @@
     "aot/stored-programs-with-everything-shared.test.ts",
     "aot/what-threads-share-through-callbacks.test.ts",
     "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts",
-    "aot/minified-executables-drop-the-same-names.test.ts"
+    "aot/minified-executables-drop-the-same-names.test.ts",
+    "aot/compile-working-directory.test.ts"
   ]
 }

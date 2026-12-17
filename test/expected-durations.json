@@ -412,6 +412,10 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/compile-working-directory.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/joined-and-cut-keys.test.ts": {
     "default": 4000,
     "asan": 16000

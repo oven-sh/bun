@@ -3683,3 +3683,110 @@ test.skipIf(!isWindows)(
     expect(outputs.map(output => path.normalize(output.path)).sort()).toEqual(["img\\logo.png", "index.js"]);
   },
 );
+
+test.concurrent("require.resolve() of a bundled file does not depend on which file is parsed first", async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `file${i}`);
+  const packages = names.map(name => `package-${name}`);
+  const files: Record<string, string> = {
+    "entry.js": `
+      require("./deps/first.js");
+      ${names.map(name => `require("./requires/${name}.js");`).join("\n")}
+      const resolved = {
+        first: require("./deep/in/first.js"),
+        files: [${names.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
+        packages: [${packages.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
+        fileRedirects: [${names.map(name => `require("./deep/in/redirect-${name}.js")`).join(", ")}],
+        packageRedirects: [${names.map(name => `require("./deep/in/package-redirect-${name}.js")`).join(", ")}],
+        onlyResolved: require("./deep/in/only-resolved.js"),
+        entry: require.resolve("./entry.js"),
+      };
+      console.log(JSON.stringify(resolved));
+    `,
+    "deps/first.js": `module.exports = "first";`,
+    "deep/in/first.js": `module.exports = require.resolve("../../deps/first.js");`,
+    "deep/in/only-resolved.js": `module.exports = require.resolve("only-resolved");`,
+    "node_modules/only-resolved/index.js": `module.exports = "only-resolved";`,
+  };
+  for (const name of names) {
+    files[`deps/${name}.js`] = `module.exports = ${JSON.stringify(name)};`;
+    files[`node_modules/package-${name}/index.js`] = `module.exports = "package";`;
+    files[`deps/redirect-${name}.js`] = `module.exports = require("./${name}.js");`;
+    files[`node_modules/redirect-${name}/index.js`] = `module.exports = require("./lib/main.js");`;
+    files[`node_modules/redirect-${name}/lib/main.js`] = `module.exports = "redirect";`;
+    files[`requires/${name}.js`] = `
+      import packageRedirect from "redirect-${name}";
+      export default [
+        require("../deps/${name}.js"),
+        require("../deps/redirect-${name}.js"),
+        require("package-${name}"),
+        packageRedirect,
+      ];
+    `;
+    files[`deep/in/redirect-${name}.js`] = `module.exports = require.resolve("../../deps/redirect-${name}.js");`;
+    files[`deep/in/package-redirect-${name}.js`] = `module.exports = require.resolve("redirect-${name}");`;
+    files[`deep/in/${name}.js`] = `module.exports = require.resolve("../../deps/${name}.js");`;
+    files[`deep/in/package-${name}.js`] = `module.exports = require.resolve("package-${name}");`;
+  }
+  using dir = tempDir("build-require-resolve-order", files);
+  const root = String(dir);
+  const { outputs } = await Bun.build({
+    entrypoints: [join(root, "entry.js")],
+    outdir: join(root, "out"),
+    target: "bun",
+  });
+  expect(outputs).toHaveLength(1);
+  const source = await outputs[0].text();
+  // A package that the bundle also imports is not tied to the machine that builds it.
+  const imported = [...packages, ...names.map(name => `redirect-${name}`)];
+  expect(imported.filter(name => !source.includes(`resolve("${name}")`))).toEqual([]);
+
+  await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    first: join(root, "deps", "first.js"),
+    files: names.map(name => join(root, "deps", `${name}.js`)),
+    packages: packages.map(name => join(root, "node_modules", name, "index.js")),
+    fileRedirects: names.map(name => join(root, "deps", `redirect-${name}.js`)),
+    packageRedirects: names.map(name => join(root, "node_modules", `redirect-${name}`, "index.js")),
+    onlyResolved: join(root, "node_modules", "only-resolved", "index.js"),
+    entry: outputs[0].path,
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent(
+  "require.resolve() of an entry point gives its output, or its source where that is not found",
+  async () => {
+    using dir = tempDir("build-require-resolve-entry-point", {
+      "src/index.ts": `
+      console.log(JSON.stringify({
+        sourceExtension: require.resolve("./worker.ts"),
+        noExtension: require.resolve("./worker"),
+        outputExtension: require.resolve("./worker.js"),
+        fromAnotherFolder: require("./lib/helper.js"),
+      }));
+    `,
+      "src/worker.ts": `console.log("worker");`,
+      "src/lib/helper.js": `module.exports = require.resolve("../index.js");`,
+    });
+    const root = String(dir);
+    const { outputs } = await Bun.build({
+      entrypoints: [join(root, "src", "index.ts"), join(root, "src", "worker.ts")],
+      outdir: join(root, "out"),
+      target: "bun",
+    });
+    expect(outputs).toHaveLength(2);
+
+    await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      sourceExtension: join(root, "src", "worker.ts"),
+      noExtension: join(root, "out", "worker.js"),
+      outputExtension: join(root, "out", "worker.js"),
+      fromAnotherFolder: join(root, "src", "index.ts"),
+    });
+    expect(exitCode).toBe(0);
+  },
+);

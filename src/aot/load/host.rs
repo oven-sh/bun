@@ -1213,8 +1213,12 @@ impl LoadHost<'_> {
     ) -> TreeChange {
         let options = &self.input.options.aot;
         let sources_of_texts = RefCell::new(Vec::new());
-        let note_source_of_text =
-            |file: &[u8]| sources_of_texts.borrow_mut().push(to_native(file).to_vec());
+        let note_source_of_text = |file: &[u8]| {
+            let file = self.disk.realpath(file);
+            sources_of_texts
+                .borrow_mut()
+                .push(to_native(&file).to_vec());
+        };
         // A coverage report has no lines for what a string holds.
         let change = match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed

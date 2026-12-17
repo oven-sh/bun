@@ -540,6 +540,10 @@ impl Loc {
 // Location
 // ───────────────────────────────────────────────────────────────────────────
 
+/// How many bytes of a long line are shown on each side of a location.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_AFTER: usize = 80;
+
 /// Owns its bytes: a diagnostic outlives the [`Source`] it describes.
 #[derive(Clone)]
 pub struct Location {
@@ -665,9 +669,9 @@ impl Location {
             let offset_in_line = clamp_error_offset(&source.contents, r.loc)
                 .saturating_sub(data.line_start)
                 .min(full_line.len());
-            if full_line.len() > 80 + offset_in_line {
-                let mut lo = offset_in_line.saturating_sub(40);
-                let mut hi = (offset_in_line + 80).min(full_line.len());
+            if full_line.len() > EXCERPT_AFTER + offset_in_line {
+                let mut lo = offset_in_line.saturating_sub(EXCERPT_BEFORE);
+                let mut hi = (offset_in_line + EXCERPT_AFTER).min(full_line.len());
                 while lo > 0 && !bun_core::strings::is_utf8_char_boundary(full_line[lo]) {
                     lo -= 1;
                 }
@@ -784,10 +788,13 @@ impl Data {
                     bun_core::strings::split(line_text, b"\n").collect();
                 let line_text = lines_before.pop().unwrap_or_default();
                 if location.column > 0 && !line_text.is_empty() {
-                    let mut line_offset_for_second_line: usize = width_before(
-                        line_text,
-                        usize::try_from(location.column - 1).expect("int cast"),
-                    );
+                    let mut column = usize::try_from(location.column - 1).expect("int cast");
+                    // The column is that of the whole line, which can be megabytes long
+                    if (EXCERPT_BEFORE + EXCERPT_AFTER..column).contains(&line_text_.len()) {
+                        column = bun_core::strings::wtf8_len_utf16(&line_text_[..EXCERPT_BEFORE])
+                            as usize;
+                    }
+                    let mut line_offset_for_second_line = width_before(line_text, column);
                     let gutter = bun_core::fmt::digit_count(location.line);
                     for (line, text) in
                         (location.line - lines_before.len() as i32..).zip(lines_before)

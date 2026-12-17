@@ -552,7 +552,8 @@ pub mod fs {
                 // display path goes into the per-build arena, not the
                 // process-lifetime `FilenameStore` (it is recomputed each build).
                 let pretty: &'b mut [u8] = alloc.alloc_slice_copy(self.pretty);
-                bun_paths::to_portable_in_place(pretty);
+                let suffix_start = pretty.len() - self.ignored_suffix().len();
+                bun_paths::to_portable_in_place(&mut pretty[..suffix_start]);
                 new.pretty = pretty;
                 new.assert_pretty_is_valid();
                 Ok(new)

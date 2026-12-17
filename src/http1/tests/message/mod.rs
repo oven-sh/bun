@@ -984,11 +984,24 @@ mod fields {
     }
 
     #[test]
+    fn tab_after_chunked() {
+        let rest = &b"Transfer-Encoding: CHUNKED \t \r\n\r\n1\r\na\r\n0\r\n\r\n"[..];
+        let log = (REQUEST.with(Lenient::TRANSFER_ENCODING)).parse(&[LINE, rest].concat());
+        assert!(
+            log.ends_with(r"] close {1\r\na\r\n0\r\n\r\n} until eof"),
+            "{log}"
+        );
+        for lenient in [STRICT, Lenient::TRANSFER_ENCODING] {
+            let log = (RESPONSE.with(lenient)).parse(&[b"HTTP/1.1 200 \r\n", rest].concat());
+            assert!(log.ends_with("] {a})"), "{log}");
+        }
+    }
+
+    #[test]
     fn transfer_codings() {
         for (lenient, value, is_chunked) in [
             (STRICT, &b"chunked"[..], true),
             (STRICT, b"CHUNKED  ", true),
-            (Lenient::TRANSFER_ENCODING, b"CHUNKED \t ", true),
             (STRICT, b"a,chunked", true),
             (STRICT, b"a, \tchunked", true),
             (STRICT, b",,chunked", true),

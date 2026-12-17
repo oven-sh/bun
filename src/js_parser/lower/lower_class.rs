@@ -20,7 +20,6 @@ use bun_ast::{
     StoreRef, StoreSlice,
 };
 use bun_collections::VecExt;
-use bun_core::strings;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
@@ -102,8 +101,8 @@ struct WrittenCtor<'a> {
     function: StoreRef<E::Function>,
     /// The index of its scope in the scope of the class body, once it is visited.
     scope: usize,
-    /// The names that the fields and accessors use from outside of them, by the location of the key.
-    names_used_by_fields: Vec<(Loc, &'a [u8])>,
+    /// The names that what moves into the constructor uses from outside of it.
+    names_used_by_fields: Vec<&'a [u8]>,
 }
 
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
@@ -134,8 +133,8 @@ struct GeneratedCode<'a> {
     properties: BumpVec<'a, Property>,
     computed_property_chain: Expr,
     instance_members: BumpVec<'a, Expr>,
-    /// The locations of the keys of the members that `instance_members` initializes.
-    instance_member_keys: Vec<Loc>,
+    /// `this.x = x` for each `constructor(public x)`
+    parameter_fields: BumpVec<'a, Expr>,
     /// A static block in front of the members that were written.
     static_prologue: BumpVec<'a, Expr>,
     prefix: BumpVec<'a, Stmt>,
@@ -153,7 +152,7 @@ impl<'a> GeneratedCode<'a> {
             properties: BumpVec::new_in(arena),
             computed_property_chain: Expr::EMPTY,
             instance_members: BumpVec::new_in(arena),
-            instance_member_keys: Vec::new(),
+            parameter_fields: BumpVec::new_in(arena),
             static_prologue: BumpVec::new_in(arena),
             prefix: BumpVec::new_in(arena),
             suffix: BumpVec::new_in(arena),
@@ -515,23 +514,19 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         key: &mut Expr,
     ) {
         // The field is assigned in the constructor, and evaluates its key there.
-        self.visit_moved(p, self.info.analyze_property(prop), None, key);
+        self.visit_moved(p, self.info.analyze_property(prop), key);
     }
 
-    /// Visits what may move into the constructor. It is the key itself if `key_loc` is `None`.
+    /// Visits what may move into the constructor.
     fn visit_moved(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         analysis: PropertyAnalysis,
-        key_loc: Option<Loc>,
         expr: &mut Expr,
     ) {
         match &mut self.ctor {
             Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
-                let names = Self::visit_and_find_free_names(p, expr);
-                // The visit can replace a key with a part of it.
-                let key_loc = key_loc.unwrap_or(expr.loc);
-                (ctor.names_used_by_fields).extend(names.into_iter().map(|name| (key_loc, name)));
+                (ctor.names_used_by_fields).extend(Self::visit_and_find_free_names(p, expr));
             }
             _ => p.visit_expr(expr),
         }
@@ -552,7 +547,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         {
             p.name_to_keep = None;
         }
-        self.visit_moved(p, analysis, prop.key.map(|key| key.loc), value);
+        self.visit_moved(p, analysis, value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -595,7 +590,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.temps_place = self.find_temps_place(p, class);
         }
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
-        let parameter_fields = self.lower_parameter_fields(p, &mut elements);
+        self.out.parameter_fields = self.lower_parameter_fields(p, &mut elements);
         self.info.use_define_for_class_fields |= has_computed_instance_field(class);
         for prop in class.properties.iter() {
             // The parser only keeps these for their decorators.
@@ -638,18 +633,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let run = self.run_extra_initializers(p, INSTANCE_METHOD_EXTRA_INITIALIZERS, this(loc));
             self.out.instance_members.push(run);
         }
-        // Fields are defined before the constructor assigns anything.
-        if self.info.use_define_for_class_fields {
-            self.process_properties(p, class, &elements);
-            self.out
-                .instance_members
-                .extend_from_slice(&parameter_fields);
-        } else {
-            self.out
-                .instance_members
-                .extend_from_slice(&parameter_fields);
-            self.process_properties(p, class, &elements);
-        }
+        self.process_properties(p, class, &elements);
 
         match self.info.decorators {
             Decorators::None => {}
@@ -883,9 +867,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 (None, ElementKind::Field) => self.lower_field(p, class, prop, analysis, key),
                 (None, _) => self.out.properties.push(prop),
             }
-            if analysis.may_move_initializer_into_ctor() {
-                self.out.instance_member_keys.push(key.loc);
-            }
         }
     }
 
@@ -934,7 +915,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             });
             prop.initializer = Some(join_all_with_comma(&self.out.instance_members));
             self.out.instance_members.clear();
-            self.out.instance_member_keys.clear();
         }
         self.out.properties.push(prop);
     }
@@ -1003,21 +983,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) {
         let loc = self.class_loc;
 
-        // Only the minifier renames `#private` names.
-        let hint = Self::property_name_hint(p, key);
-        let mut name = concat(p.arena, &[b"#", hint]);
-        while name == b"#constructor" || p.symbol_in_scope(name).is_some() {
-            self.auto_accessor_count += 1;
-            let number = self.auto_accessor_count.to_string();
-            name = concat(p.arena, &[b"#", hint, number.as_bytes()]);
-        }
         let kind = match analysis.side {
             ClassSide::Static => SymbolKind::PrivateStaticField,
             ClassSide::Instance => SymbolKind::PrivateField,
         };
-        let ref_ = p.new_symbol(kind, name);
-        (p.current_scope.members).put(name, js_ast::scope::Member { ref_, loc });
-        p.record_declared_symbol(ref_);
+        let ref_ = self.generate_private_name(p, kind, Self::property_name_hint(p, key));
 
         let storage_key = Self::use_private(p, ref_, loc);
         let storage = Property {
@@ -1414,14 +1384,26 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p: &mut P<'a, '_, TYPESCRIPT>,
         class: &G::Class,
     ) {
-        if self.out.instance_members.is_empty() && self.super_ctor.is_none() {
+        let has_members = !self.out.instance_members.is_empty();
+        if !has_members && self.out.parameter_fields.is_empty() && self.super_ctor.is_none() {
             return;
         }
-        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len() + 2, p.arena);
-        stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
+        if has_members && self.ctor_shadows_names_of_members(p) {
+            self.move_instance_members_into_method(p);
+        }
+        let mut stmts = BumpVec::with_capacity_in(
+            self.out.instance_members.len() + self.out.parameter_fields.len() + 2,
+            p.arena,
+        );
+        let (members, parameters) = (&self.out.instance_members, &self.out.parameter_fields);
+        // Fields are defined before the constructor assigns anything.
+        let (first, last) = match self.info.use_define_for_class_fields {
+            true => (members, parameters),
+            false => (parameters, members),
+        };
+        stmts.extend(first.iter().chain(last.iter()).copied().map(expr_stmt));
 
         if let Some(ctor) = &self.ctor {
-            self.rename_shadowing_ctor_symbols(p, ctor);
             let mut function = ctor.function;
             return self.insert_stmts_after_super_call(p, &mut function.func.body, stmts);
         }
@@ -1441,54 +1423,70 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.out.properties.insert(0, ctor);
     }
 
-    /// `constructor(a) {} accessor x = a` => `constructor(a$1) { this.#x = a }`
-    ///
-    /// Only for output that no renamer sees.
+    /// Whether what moves into the constructor could read a variable of the constructor instead of
+    /// the outer one.
     #[optimize(size)]
-    fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &WrittenCtor<'a>) {
-        // The code in a direct `eval` uses the names as written.
-        let Some(Some(args)) = (p.current_scope.children.get(ctor.scope))
-            .filter(|scope| (scope.as_ref()).is_some_and(|args| !args.contains_direct_eval))
-        else {
-            return;
+    fn ctor_shadows_names_of_members(&self, p: &P<'a, '_, TYPESCRIPT>) -> bool {
+        let Some(ctor) = &self.ctor else {
+            return false;
         };
-        let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
-        let scopes: Vec<&js_ast::Scope<'a>> = once(&**args).chain(body).collect();
-        let mut shadowing = Vec::new();
-        for &(key_loc, name) in &ctor.names_used_by_fields {
-            let mut members = scopes
-                .iter()
-                .filter_map(|it| it.members.get(name))
-                .peekable();
-            if members.peek().is_some() && self.out.instance_member_keys.contains(&key_loc) {
-                shadowing.extend(members.map(|member| (name, member.ref_)));
-            }
+        // The code in a direct `eval` can use any name, and none that it sees is renamed.
+        if p.current_scope.contains_direct_eval {
+            return true;
         }
-        if shadowing.is_empty() {
-            return;
+        // A renamer tells the two apart.
+        if p.will_use_renamer() {
+            return false;
         }
+        let Some(Some(args)) = p.current_scope.children.get(ctor.scope) else {
+            return false;
+        };
+        (args.children())
+            .filter(|scope| scope.kind == js_ast::scope::Kind::FunctionBody)
+            .chain(once(&**args))
+            .any(|scope| {
+                (ctor.names_used_by_fields.iter()).any(|&name| scope.members.get(name).is_some())
+            })
+    }
 
-        // What is declared in the constructor and could be taken for a generated name.
-        let mut declared: Vec<&'a [u8]> = Vec::new();
-        let mut open: Vec<&js_ast::Scope<'a>> = vec![&**args];
-        while let Some(scope) = open.pop() {
-            let names = scope.members.iter().map(|(name, _)| name);
-            declared.extend(names.filter(|name| strings::contains_char(name, b'$')));
-            open.extend(scope.children());
-        }
+    /// `constructor(a) {} @dec accessor x = a`
+    /// => `constructor(a) { this.#init() } #init() { __privateAdd(this, _x, a) }`
+    ///
+    /// The method has the `this` and the `super` of the constructor, and none of its variables.
+    #[cold]
+    fn move_instance_members_into_method(&mut self, p: &mut P<'a, '_, TYPESCRIPT>) {
+        let loc = self.class_loc;
+        let ref_ = self.generate_private_name(p, SymbolKind::PrivateMethod, b"init");
+        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len(), p.arena);
+        stmts.extend(self.out.instance_members.drain(..).map(expr_stmt));
+        self.out.properties.push(Property {
+            key: Some(Self::use_private(p, ref_, loc)),
+            value: Some(Self::function(p, &[], &stmts, loc)),
+            flags: Flags::Property::IsMethod.into(),
+            ..Default::default()
+        });
+        let method = member(this(loc), Self::use_private(p, ref_, loc));
+        self.out.instance_members.push(call(method, &[], loc));
+    }
 
-        for (name, ref_) in shadowing {
-            let index = ref_.inner_index() as usize;
-            // `arguments` has no other name. A name can be in the list twice.
-            if p.symbols[index].must_not_be_renamed() || p.symbols[index].original_name != name {
-                continue;
-            }
-            let mut new_name = p.temp_var_name(name);
-            while declared.contains(&new_name) || p.symbol_in_scope(new_name).is_some() {
-                new_name = p.temp_var_name(name);
-            }
-            p.symbols[index].original_name = new_name;
+    /// Declares `#hint`, or `#hint1` if that is taken. Only the minifier renames `#private` names.
+    fn generate_private_name(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        kind: SymbolKind,
+        hint: &[u8],
+    ) -> Ref {
+        let mut name = concat(p.arena, &[b"#", hint]);
+        while name == b"#constructor" || p.symbol_in_scope(name).is_some() {
+            self.auto_accessor_count += 1;
+            let number = self.auto_accessor_count.to_string();
+            name = concat(p.arena, &[b"#", hint, number.as_bytes()]);
         }
+        let ref_ = p.new_symbol(kind, name);
+        let loc = self.class_loc;
+        (p.current_scope.members).put(name, js_ast::scope::Member { ref_, loc });
+        p.record_declared_symbol(ref_);
+        ref_
     }
 
     /// There is no `this` until `super()` returns.

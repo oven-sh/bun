@@ -1515,48 +1515,67 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
-    test("Bun.Transpiler renames what shadows a name in the initializer of an accessor", () => {
+    test("Bun.Transpiler moves an initializer out of reach of the constructor's variables", () => {
       const transpiler = new Bun.Transpiler({ loader: "js" });
-      const code = transpiler.transformSync(`
-        export class A { constructor(a, b) { use(a, b); } accessor x = a; }
-        export class B { constructor(a, b) { use(a, b); } @dec accessor x = a; }
-      `);
-      expect(code).toMatch(/constructor\(a\$\d+, b\) \{[^}]*, a\)\);[^}]*use\(a\$\d+, b\)/);
+      const method = (parameter: string) =>
+        transpiler.transformSync(`
+          export class A { constructor(${parameter}, b) { use(b); } @dec accessor x = a; }
+        `);
+      expect(method("a")).toMatch(
+        /constructor\(a, b\) \{\s*this\.#init\(\);\s*use\(b\);\s*\}[^]*#init\(\) \{[^}]*, a\)\);/,
+      );
+      expect(method("other")).not.toContain("#init");
     });
 
-    test.concurrent("the constructor keeps its names if no initializer needs another", async () => {
-      // The names that the transpiler could give to "a".
-      const names = Array.from({ length: 60 }, (_, i) => `a$${i + 1}`);
+    test.concurrent("a constructor with a variable that an initializer needs stays as written", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(_, _c) {}
-        let a = ["outer"];
-        // The initializer of "x" runs in the field "y".
-        class InField {
-          constructor() { function a() {} this.own = a.name; }
-          @dec accessor x = a;
-          y = 1;
-          @dec accessor z = 1;
+        let a = "outer", b = a, c = a, e = a;
+        class Base { m() { return "base"; } }
+        class Names {
+          constructor() {
+            function a() {}
+            class b {}
+            const c = () => {};
+            let e = class {};
+            this.own = [a, b, c, e].map(it => it.name);
+          }
+          @dec accessor x = [a, b, c, e];
         }
         class Eval {
-          constructor(a, b = eval("a")) { var a; this.own = b; }
-          @dec accessor x = 1;
-          @dec accessor y = () => a;
+          constructor(a, b = eval("a")) { var a; this.own = [b, eval("a")]; }
+          @dec accessor x = [a, eval("a"), (() => eval("a"))()];
         }
-        let ${names.map(name => `${name} = "outer"`)};
-        class Taken {
-          constructor(a) { this.own = [a, ${names}]; }
-          @dec accessor x = a;
+        class Derived extends Base {
+          #init = "private";
+          constructor(a) { super(); this.own = [a, this.#init]; }
+          m() { return "derived"; }
+          @dec accessor x = [super.m(), this.m(), a];
         }
-        class TakenInside {
-          constructor(a) { { let ${names.map(name => `${name} = "inner"`)}; this.own = a; } }
-          @dec accessor x = a;
+        for (const object of [new Names(), new Eval("own"), new Derived("own")]) {
+          console.log(JSON.stringify([object.x, object.own]));
         }
-        console.log(new InField().x === a, new InField().own, new Eval("own").own);
-        console.log(new Taken("own").x === a, new Taken("own").own.filter(value => value === "own").length);
-        console.log(new TakenInside("own").x === a, new TakenInside("own").own);
       `);
       expect(stderr).toBe("");
-      expect(stdout).toBe("true a own\ntrue 1\ntrue own\n");
+      expect(
+        stdout
+          .trim()
+          .split("\n")
+          .map(line => JSON.parse(line)),
+      ).toEqual([
+        [
+          ["outer", "outer", "outer", "outer"],
+          ["a", "b", "c", "e"],
+        ],
+        [
+          ["outer", "outer", "outer"],
+          ["own", "own"],
+        ],
+        [
+          ["base", "derived", "outer"],
+          ["own", "private"],
+        ],
+      ]);
       expect(exitCode).toBe(0);
     });
 

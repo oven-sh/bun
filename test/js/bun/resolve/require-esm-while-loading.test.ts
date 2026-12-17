@@ -1,5 +1,5 @@
 // require() of an ES module that an import of the program is still loading. The module can be linked and evaluated at once, unless something in its graph awaits.
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
 const main = `
@@ -146,3 +146,61 @@ test.concurrent(
     expect({ last: lines.at(-1), exitCode }).toEqual({ last: "main", exitCode: 0 });
   },
 );
+
+describe("an ES module that has to wait for the module that require()s it", () => {
+  const files = {
+    "caller.mjs": `
+      import "./awaits.mjs";
+      import { createRequire } from "node:module";
+      try {
+        createRequire(import.meta.url)("./required.mjs");
+      } catch (error) {
+        console.log(error.code);
+      }
+    `,
+    "required.mjs": `import "./between.mjs"; console.log("required runs"); export const required = "required";`,
+    "between.mjs": `import "./caller.mjs"; console.log("between runs");`,
+    "awaits.mjs": `await 0;`,
+  };
+
+  test.concurrent("runs when it is imported", async () => {
+    const result = await run({
+      ...files,
+      "main.mjs": `
+        await import("./caller.mjs");
+        console.log("main");
+        console.log((await import("./required.mjs")).required);
+      `,
+    });
+    const lines = ["ERR_REQUIRE_ASYNC_MODULE", "main", "between runs", "required runs", "required"];
+    expect(result).toEqual({ lines, stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("does not run if nothing imports it", async () => {
+    const result = await run({ ...files, "main.mjs": `import "./caller.mjs"; await 0; console.log("main");` });
+    expect(result).toEqual({ lines: ["ERR_REQUIRE_ASYNC_MODULE", "main"], stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("runs with the rest of its cycle when a module of that has run and is imported", async () => {
+    const result = await run({
+      "main.mjs": `import "./caller.mjs"; console.log("main"); await import("./other.mjs");`,
+      "caller.mjs": `
+        import "./awaits.mjs";
+        import { createRequire } from "node:module";
+        try {
+          createRequire(import.meta.url)("./required.mjs");
+        } catch {}
+      `,
+      "required.mjs": `
+        import { read } from "./reader.mjs";
+        import "./caller.mjs";
+        export let value = "value";
+        console.log("required runs");
+      `,
+      "reader.mjs": `import { value } from "./required.mjs"; export const read = () => value;`,
+      "other.mjs": `import { read } from "./reader.mjs"; console.log(read());`,
+      "awaits.mjs": `await 0;`,
+    });
+    expect(result).toEqual({ lines: ["main", "required runs", "value"], stderr: "", exitCode: 0 });
+  });
+});

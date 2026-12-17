@@ -127,7 +127,9 @@ async function downloadBun(platform: Platform, dst: string): Promise<void> {
 
 export function optimizeBun(path: string): void {
   const installScript =
-    os === "win32" ? 'powershell -c "irm bun.sh/install.ps1 | iex"' : "curl -fsSL https://bun.com/install | bash";
+    os === "win32"
+      ? 'powershell -c "irm https://bun.sh/install.ps1 | iex"'
+      : "curl -fsSL https://bun.com/install | bash";
   try {
     rename(path, join(__dirname, "bin", "bun.exe"));
     link(join(__dirname, "bin", "bun.exe"), join(__dirname, "bin", "bunx.exe"));

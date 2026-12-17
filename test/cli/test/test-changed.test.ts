@@ -250,6 +250,32 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a path with BUN_ENV in it selects the test", async () => {
+    using dir = tempDir("test-changed-bun-env-path", {
+      "config/staging.js": `module.exports = { port: 3000 };\n`,
+      "bun-env.test.js": `test("loads", () => expect(require(\`./config/\${process.env.BUN_ENV}.js\`).port).toBe(3000));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "config/staging.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir), [], { BUN_ENV: "staging" });
+    expect(ranFiles(stderr, ["bun-env.test.js"])).toEqual(["bun-env.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--define decides which file a path with NODE_ENV in it is", async () => {
+    using dir = tempDir("test-changed-define-path", {
+      "config/defined.js": `module.exports = { port: 3000 };\n`,
+      "define.test.js": `test("loads", () => expect(require(\`./config/\${process.env.NODE_ENV}.js\`).port).toBe(3000));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "config/defined.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir), ["--define", 'process.env.NODE_ENV="defined"']);
+    expect(ranFiles(stderr, ["define.test.js"])).toEqual(["define.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("a require() of a path that NODE_ENV chooses selects the test", async () => {
     using dir = tempDir("test-changed-node-env-choice", {
       "prod.js": `module.exports = "prod";\n`,
@@ -258,12 +284,22 @@ describe.concurrent("bun test --changed", () => {
         process.env.NODE_ENV = "production";
         const loaded = require(process.env.NODE_ENV === "production" ? "./prod.js" : "./dev.js");
         test("loads", () => expect(loaded).toBe("prod"));`,
+      "nested.test.js": `
+        process.env.NODE_ENV = "production";
+        const loaded = require((process.env.NODE_ENV === "production" && require.resolve("./prod.js")) || "./dev.js");
+        test("loads", () => expect(loaded).toBe("prod"));`,
+      "constant.test.js": `
+        const loaded = require(true ? "./dev.js" : "./prod.js");
+        test("loads", () => expect(loaded).toBe("dev"));`,
     });
     initRepo(String(dir));
     appendFileSync(join(String(dir), "prod.js"), "// touched\n");
 
     const { stderr, exitCode } = await runTestChanged(String(dir));
-    expect(ranFiles(stderr, ["choice.test.js"])).toEqual(["choice.test.js"]);
+    expect(ranFiles(stderr, ["choice.test.js", "constant.test.js", "nested.test.js"])).toEqual([
+      "choice.test.js",
+      "nested.test.js",
+    ]);
     expect(exitCode).toBe(0);
   });
 

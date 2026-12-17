@@ -513,6 +513,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_in_dead_clause: bool,
     /// See `Define::insert_in_specifiers`.
     pub(crate) is_in_specifier: bool,
+    /// The next expression is a condition that chooses between paths.
+    pub(crate) is_choice_of_path: bool,
 
     /// The labels around the statement being visited, those of outer functions included.
     pub(crate) open_labels: HashMap<&'a [u8], ()>,
@@ -8689,6 +8691,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_control_flow_dead: false,
             is_in_dead_clause: false,
             is_in_specifier: false,
+            is_choice_of_path: false,
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,

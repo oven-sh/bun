@@ -1301,17 +1301,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_if(p: &mut Self, e: &mut Expr) {
         let mut e_ = e.data.e_if().expect("infallible: variant checked");
 
+        // See `Define::insert_in_specifiers`
+        let is_path = core::mem::take(&mut p.is_choice_of_path);
+        p.is_in_specifier &= !is_path;
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut e_.test);
         p.in_branch_condition = prev_in_branch;
+        p.is_in_specifier |= is_path;
         p.ignore_namespace_local_test_use(&e_.test);
 
         e_.test = SideEffects::simplify_boolean(p, e_.test);
 
         let Some(side_effects) = SideEffects::to_boolean(p, &e_.test.data) else {
-            p.visit_expr(&mut e_.yes);
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.yes, is_path);
+            p.visit_branch(&mut e_.no, is_path);
             if p.should_mangle() {
                 let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
                 if !mangled.can_be_const_value() || p.may_uncover_constants() {
@@ -1324,9 +1328,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Mark the control flow as dead if the branch is never taken
         if side_effects.value {
             // "true ? live : dead"
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
             if side_effects.could_have_side_effects {
@@ -1340,9 +1344,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             // "false ? dead : live"
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
 
             // "(a, false) ? b : c" => "a, c"
             if side_effects.could_have_side_effects {
@@ -1537,32 +1541,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
-        if self.define.has_specifier_defines {
-            self.visit_specifier_with_defines(specifier);
-        } else {
-            self.visit_expr(specifier);
-        }
+        let was_in_specifier =
+            core::mem::replace(&mut self.is_in_specifier, self.define.has_specifier_defines);
+        self.visit_branch(specifier, self.is_in_specifier);
+        self.is_in_specifier = was_in_specifier;
         self.options.features.minify_restructure = restructure;
     }
 
-    /// See `Define::insert_in_specifiers`.
-    #[cold]
-    fn visit_specifier_with_defines(&mut self, specifier: &mut Expr) {
-        let was_in_specifier = self.is_in_specifier;
-        let mut path = specifier;
-        let mut choice;
-        while let Data::EIf(e_if) = path.data {
-            choice = e_if;
-            self.is_in_specifier = false;
-            let prev_in_branch = core::mem::replace(&mut self.in_branch_condition, true);
-            self.visit_expr(&mut choice.test);
-            self.in_branch_condition = prev_in_branch;
-            self.visit_specifier_with_defines(&mut choice.yes);
-            path = &mut choice.no;
-        }
-        self.is_in_specifier = true;
-        self.visit_expr(path);
-        self.is_in_specifier = was_in_specifier;
+    #[inline]
+    fn visit_branch(&mut self, branch: &mut Expr, is_path: bool) {
+        self.is_choice_of_path = is_path && matches!(branch.data, Data::EIf(_));
+        self.visit_expr(branch);
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {

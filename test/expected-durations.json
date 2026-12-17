@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-native-rejection-lists-who-waits-behind-every-link.test.ts": {
+    "default": 3200,
+    "asan": 12800
+  },
   "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
     "default": 13000,
     "asan": 52000

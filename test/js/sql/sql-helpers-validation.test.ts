@@ -265,6 +265,10 @@ describe.each([
       "/**/begin",
       "/* a */ /* * b **/\n-- c\n  begin",
       "-- trace\nstart transaction",
+      // "#" starts a line comment in MySQL only. Both adapters have the same pattern.
+      "# c\nBEGIN",
+      "# c\nSTART TRANSACTION",
+      "#c\n  #d\n/* e */begin",
     ];
     const codes: Record<string, string> = {};
     for (const query of queries) codes[query] = await codeOf(sql, query);
@@ -287,9 +291,12 @@ describe.each([
       "START ",
       "STARTTRANSACTION",
       "start transactions",
+      "#begin\nselect 1",
+      "# begin",
       // long runs that a backtracking pattern would try in every combination
       Buffer.alloc(200, " ").toString() + "select 1",
       Buffer.alloc(400, "/**/ ").toString() + "select 1",
+      Buffer.alloc(20000, "#\n").toString() + "select 1",
     ];
     const codes = new Set<string>();
     for (const query of queries) codes.add(await codeOf(sql, query));

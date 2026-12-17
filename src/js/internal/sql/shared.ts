@@ -170,7 +170,10 @@ const enum SQLCommand {
 }
 
 // Both are anchored and skip leading comments. Every character has one way to match, so a miss costs one pass.
-const transactionStart = /^\s*(?:(?:--[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)\s*)*(?:begin|start\s+transaction)\b/i;
+// "#" starts a line comment in MySQL only. No PostgreSQL statement starts with one.
+// "; begin" passes: this check is a hint, and release() closes a connection that comes back inside a transaction.
+const transactionStart =
+  /^\s*(?:(?:(?:--|#)[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)\s*)*(?:begin|start\s+transaction)\b/i;
 function isUnsafeTransactionStart(sql: string): boolean {
   return transactionStart.test(sql);
 }

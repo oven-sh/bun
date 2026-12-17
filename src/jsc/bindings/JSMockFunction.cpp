@@ -2878,6 +2878,7 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsNow, (JSC::JSGlobalObject * globalObject, JSC
     return JSValue::encode(jsNumber(globalObject->jsDateNow()));
 }
 
+extern "C" void JSMock__rememberStubbingModules(Zig::GlobalObject*);
 extern "C" void Bun__FakeTimers__setSystemTime(JSC::JSGlobalObject* globalObject, double ms);
 
 extern "C" bool JSMock__isRestoredSpy(JSC::EncodedJSValue value)
@@ -2913,6 +2914,7 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalO
         return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, makeString("setSystemTime() expects a finite number, a Date or a date string. Received "_s, ms > 0 ? "Infinity"_s : "-Infinity"_s));
     }
     globalObject->overridenDateNow = ms;
+    JSMock__rememberStubbingModules(defaultGlobalObject(globalObject));
     // Rebase the Rust-side fake-timers offset so advanceTimersByTime ticks
     // from this value instead of the activation-time clock.
     Bun__FakeTimers__setSystemTime(globalObject, ms);
@@ -3009,6 +3011,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         throwVMError(lexicalGlobalObject, scope, "Cannot run spyOn from a different global context"_s);
         return {};
     }
+    JSMock__rememberStubbingModules(globalObject);
 
     JSValue objectValue = callframe->argument(0);
     JSValue propertyKeyValue = callframe->argument(1);

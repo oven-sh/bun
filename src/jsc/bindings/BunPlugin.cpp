@@ -35,6 +35,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/SourceOrigin.h>
+#include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/SymbolTableInlines.h>
@@ -8724,6 +8725,32 @@ static void replaceModuleWithItsExports(Zig::GlobalObject* globalObject, JSC::Ab
         RELEASE_AND_RETURN(scope, loader->provideFetch(globalObject, key, JSC::ScriptFetchParameters::Type::JavaScript, Zig::createObjectModuleSourceCode(vm, exports, key.string())));
 }
 
+// The end of the test file undoes a spy, a stub or a clock. If top-level code of a module made it, directly or through a function
+// that it called, that module has to run again for the next file that imports it.
+extern "C" __attribute__((minsize)) void JSMock__rememberStubbingModules(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    if (JSMock__isInPreload(globalObject))
+        return;
+    auto& modules = globalObject->onLoadPlugins.stubbingModules;
+    JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) -> WTF::IterationStatus {
+        auto* codeBlock = visitor->codeBlock();
+        if (!codeBlock || visitor->isInlinedDFGFrame())
+            return WTF::IterationStatus::Continue;
+        if (codeBlock->codeType() == JSC::ModuleCode) {
+            const URL& url = codeBlock->source().provider()->sourceOrigin().url();
+            if (url.isValid() && url.protocolIsFile())
+                modules.add(url.fileSystemPath());
+        } else if (codeBlock->codeType() == JSC::FunctionCode && visitor->callFrame()->argumentCount() >= 5) {
+            // The function around a CommonJS module: (exports, require, module, __filename, __dirname).
+            auto* module = dynamicDowncast<Bun::JSCommonJSModule>(visitor->callFrame()->uncheckedArgument(2));
+            if (JSC::JSValue filename = module ? module->filename() : JSC::JSValue(); filename && filename.isString())
+                modules.add(asString(filename)->tryGetValue());
+        }
+        return WTF::IterationStatus::Continue;
+    });
+}
+
 // A test file that mocked modules holds its own copies of their importers, partly in variables that `vi.mock()` made out of its imports.
 // So evict it too, and leave a module with the same exports in its place so that a later import doesn't evaluate the file again.
 extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::GlobalObject* globalObject, const BunString* path)
@@ -8735,9 +8762,13 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
     auto mockingModules = std::exchange(plugins.mockingModules, {});
+    String testFile = path->toWTFString();
+    for (auto& key : std::exchange(plugins.stubbingModules, {})) {
+        if (key != testFile && plugins.testFileOfModule.get(key))
+            mockingModules.add(key);
+    }
     if (mockingModules.isEmpty())
         return;
-    String testFile = path->toWTFString();
 #if ENABLE(AOT)
     if (vm.hasCompiledCode()) {
         // Modules with instances are released below. The test file itself keeps its instance.

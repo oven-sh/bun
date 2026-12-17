@@ -2763,6 +2763,20 @@ describe("bundler", () => {
     },
   });
 
+  itMinified("minify/FastRefreshKeepsItsImport", {
+    files: {
+      "/entry.jsx": `export function App() { return useThing(); }`,
+      "/node_modules/react-refresh/runtime.js": /* js */ `
+        export const register = component => console.log(component.name);
+        export const createSignatureFunctionForTransform = () => component => component;
+      `,
+    },
+    backend: "cli",
+    external: ["react-refresh/runtime"],
+    reactFastRefresh: true,
+    run: { stdout: "App" },
+  });
+
   itMinified("minify/SameFilesAreBundled", {
     files: {
       "/entry.js": /* js */ `

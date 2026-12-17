@@ -389,11 +389,7 @@ fn contained_folders(
             if pkg_resolutions[target].tag != ResolutionTag::Folder {
                 continue;
             }
-            if dependency_is_contained_folder(
-                lockfile,
-                &pkg_resolutions[pkg_id],
-                &dependencies[dep_id],
-            ) {
+            if dependency_is_contained_folder(lockfile, &pkg_resolutions[pkg_id], dep_id) {
                 contained.set(dep_id);
                 inside_a_package.set(target);
             } else if !dependencies[dep_id].behavior.is_peer() {
@@ -417,11 +413,10 @@ pub(crate) fn folder_is_inside_package(
     let declarer = &pkgs.items_resolution()[pkg_id];
     let pkg_deps = pkgs.items_dependencies()[pkg_id];
     let resolutions = lockfile.buffers.resolutions.as_slice();
-    let dependencies = lockfile.buffers.dependencies.as_slice();
 
     pkg_deps.ids().any(|dep_id| {
         resolutions[dep_id] == folder_pkg_id
-            && dependency_is_contained_folder(lockfile, declarer, &dependencies[dep_id])
+            && dependency_is_contained_folder(lockfile, declarer, dep_id)
     })
 }
 

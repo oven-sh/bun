@@ -1183,6 +1183,16 @@ impl Lockfile {
         self.overrides.get(self, id, dependency.name_hash).is_some()
     }
 
+    /// Returns true if only `bind_shipped_copy` binds `id` to a folder: the conditions of `uses_shipped_copy`.
+    pub(crate) fn takes_shipped_copy(&self, id: DependencyID) -> bool {
+        let dep = &self.buffers.dependencies[id];
+        dep.behavior.is_bundled()
+            && dep.behavior.is_required()
+            && !dep.behavior.is_peer()
+            && dep.version.tag() != dependency::Tag::Folder
+            && !self.is_overridden_dependency(id)
+    }
+
     /// Returns the package id of the workspace the install is taking place in.
     pub(crate) fn get_workspace_package_id(
         &self,

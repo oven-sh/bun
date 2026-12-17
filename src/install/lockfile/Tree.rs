@@ -1381,7 +1381,7 @@ fn only_bundlers_hold(
                 continue;
             }
             if !dep.behavior.is_bundled()
-                || !dependency_is_contained_folder(lockfile, &declarers[declarer], dep)
+                || !dependency_is_contained_folder(lockfile, &declarers[declarer], row)
             {
                 return false;
             }
@@ -1391,18 +1391,18 @@ fn only_bundlers_hold(
     held
 }
 
-/// A `file:` path or a bundled copy inside its declarer, not in the project (local, `overrides`).
+/// A `file:` path or a shipped copy inside its declarer, not in the project (local, `overrides`).
 pub(crate) fn dependency_is_contained_folder(
     lockfile: &Lockfile,
     declarer: &Resolution,
-    dep: &Dependency,
+    dep_id: DependencyID,
 ) -> bool {
-    let inside = match dep.version.tag() {
-        crate::dependency::VersionTag::Folder => !declarer.tag.is_local_package(),
-        _ => dep.behavior.is_bundled(),
-    };
+    let dep = &lockfile.buffers.dependencies[dep_id];
+    if dep.version.tag() != crate::dependency::VersionTag::Folder {
+        return lockfile.takes_shipped_copy(dep_id);
+    }
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    inside
+    !declarer.tag.is_local_package()
         && !lockfile
             .overrides
             .contains_name(dep.name_hash, dep.name.slice(string_buf), string_buf)

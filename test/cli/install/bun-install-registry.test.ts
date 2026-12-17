@@ -2754,12 +2754,16 @@ describe.concurrent("bundledDependencies", () => {
   );
 
   // The package or the project names the folder, so each Bun writes this entry without the flag.
+  // `version` is what `outer` gets. The hoisted linker installs nothing for a folder that a
+  // registry package names, and it removes the one that the tarball has.
   test.each([
-    ["a package names in its node_modules", { bd: "file:node_modules/bd" }, {}],
-    ["an override names for a dependency", { bd: "1.0.0" }, { overrides: { bd: "file:node_modules/bd" } }],
-  ])("bun.lock does not change what is installed for a folder that %s", async (_, dependencies, more) => {
-    using registry = await shippingRegistry([{ name: "outer", version: "1.0.0", dependencies, ships: ["bd"] }]);
-    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, more);
+    ["a package names in its node_modules", "file:node_modules/bd", undefined, null],
+    ["an override names", "1.0.0", "bd", "1.0.0-project"],
+    ["a scoped override names", "1.0.0", "outer>bd", "1.0.0-project"],
+  ])("bun.lock does not change what is installed for a folder that %s", async (_, bd, rule, version) => {
+    using registry = await shippingRegistry([{ name: "outer", version: "1.0.0", dependencies: { bd }, ships: ["bd"] }]);
+    const overrides = rule && { [rule]: "file:node_modules/bd" };
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { overrides });
     const installed = join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json");
     const copy = async () => ((await exists(installed)) ? (await file(installed).json()).version : null);
     await write(
@@ -2773,7 +2777,7 @@ describe.concurrent("bundledDependencies", () => {
     await rm(join(packageDir, "node_modules", "outer"), { recursive: true, force: true });
 
     await install(packageDir, env, ["--frozen-lockfile"]);
-    expect({ fresh, fromLockfile: await copy() }).toEqual({ fresh, fromLockfile: fresh });
+    expect({ fresh, fromLockfile: await copy() }).toEqual({ fresh: version, fromLockfile: version });
   });
 
   // An older Bun gives a peer on the name an entry for a copy that nothing ships. Only the entry
@@ -2973,6 +2977,25 @@ describe.concurrent("bundledDependencies", () => {
       await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
       await install(packageDir, env, ["--frozen-lockfile"]);
       expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe("1.0.0-stub");
+    });
+
+    // `host>bd` names the folder for `host` only. The peer of `plugin` takes the package that `host` has.
+    test("that a scoped override names for the package that bundles it", async () => {
+      using registry = await shippingRegistry([
+        { ...outer, name: "host", dependencies: { bd: "1.0.0", plugin: "1.0.0" } },
+        { name: "plugin", version: "1.0.0", peerDependencies: { bd: "^1.0.0" } },
+      ]);
+      const overrides = { "host>bd": "file:./overrides/stub" };
+      const { packageDir, env } = await projectOn(registry, { host: "1.0.0" }, { linker, overrides });
+      await write(
+        join(packageDir, "overrides", "stub", "package.json"),
+        JSON.stringify({ name: "bd", version: "1.0.0-stub" }),
+      );
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(await lockedPackages(packageDir)).toHaveProperty("plugin/bd", "bd@file:./overrides/stub");
+      // The hoisted linker does not link it (as before).
+      if (linker === "isolated") expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe("1.0.0-stub");
     });
 
     test("that a local package bundles", async () => {

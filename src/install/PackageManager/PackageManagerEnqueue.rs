@@ -4181,9 +4181,7 @@ fn peer_provided_from_above(
     };
     // `bind_shipped_copy` made it for one dependency. A peer asks the registry, as in npm.
     let is_shipped_copy = |&(id, target): &(DependencyID, PackageID)| {
-        packages[target].tag == ResolutionTag::Folder
-            && deps[id].behavior.is_bundled()
-            && deps[id].version.tag() != dependency::version::Tag::Folder
+        packages[target].tag == ResolutionTag::Folder && lockfile.takes_shipped_copy(id)
     };
     if let Some((_, own)) = named(owner, false) {
         return Some(own);

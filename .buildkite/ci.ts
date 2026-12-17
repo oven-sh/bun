@@ -59,9 +59,9 @@ function isReleaseBuild(): boolean {
   return isReleaseBranch() && !!isBuildManual();
 }
 
-/** Neither main, nor a release branch, nor a build that somebody started by hand. The merge queue counts as one. */
+/** Neither main, nor a release branch, nor the merge queue in front of main, nor a build that somebody started by hand. */
 function isPullRequestBuild(): boolean {
-  return !isMainBranch() && !isReleaseBranch() && !isBuildManual();
+  return !isMainBranch() && !isReleaseBranch() && !isMergeQueue() && !isBuildManual();
 }
 
 function parseBoolean(value = ""): boolean | undefined {
@@ -1746,7 +1746,8 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     release: "25.04",
     tier: "latest",
     // None of test/aot runs here: this only picks the number of shards and the kind of machine.
-    shardsForPartOfAot: 5,
+    shardsForPartOfAot: 12,
+    shardsOnPullRequest: 5,
     excludeTests: [
       // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
       "aot/",

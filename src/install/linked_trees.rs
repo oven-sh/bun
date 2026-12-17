@@ -13,6 +13,7 @@ use crate::package_install::{is_link, is_registered_link, path_below};
 use crate::package_installer::{RootContents, abs_node_modules_path, alias_is_safe_install_target};
 use crate::package_manager_real::patch_package;
 use crate::resolution::Kind;
+use crate::shared_trees::SharedTrees;
 use crate::{
     BuntagHashBuf, DependencyID, PackageID, PackageManager, ResolutionTag, buntaghashbuf_make,
 };
@@ -43,6 +44,11 @@ impl Skipped {
                 clear(lockfile, id);
             }
         }
+        let shared = SharedTrees::find(lockfile);
+        for &id in &shared.foreign {
+            skipped.add(lockfile, id);
+        }
+        shared.drop_rows(lockfile);
         skipped
     }
 
@@ -284,7 +290,7 @@ fn repeats_root_tree(lockfile: &Lockfile, id: tree::Id) -> bool {
         })
 }
 
-fn workspace_dir(lockfile: &Lockfile, id: tree::Id) -> Option<Path> {
+pub(crate) fn workspace_dir(lockfile: &Lockfile, id: tree::Id) -> Option<Path> {
     let buffers = &lockfile.buffers;
     let package_id = buffers.resolutions[buffers.trees[id].owner?.dependency_id].get()?;
     match lockfile.packages.items_resolution()[package_id].kind() {
@@ -305,7 +311,7 @@ fn patch_hash(lockfile: &Lockfile, id: PackageID) -> Option<u64> {
     lockfile.patched_dependencies.get(&key)?.patchfile_hash()
 }
 
-fn rows(lockfile: &Lockfile, id: tree::Id) -> &[DependencyID] {
+pub(crate) fn rows(lockfile: &Lockfile, id: tree::Id) -> &[DependencyID] {
     let buffers = &lockfile.buffers;
     (buffers.trees[id].dependencies).get(&buffers.hoisted_dependencies)
 }
@@ -323,7 +329,7 @@ fn clear(lockfile: &mut Lockfile, top: tree::Id) {
     }
 }
 
-fn parent(path: &[u8]) -> &[u8] {
+pub(crate) fn parent(path: &[u8]) -> &[u8] {
     bun_paths::dirname(path).unwrap_or_default()
 }
 

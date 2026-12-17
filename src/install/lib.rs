@@ -118,6 +118,7 @@ pub mod prune;
 #[path = "repository.rs"]
 pub mod repository_real;
 pub(crate) mod retry_timer;
+pub mod shared_trees;
 pub mod update_scope;
 pub mod update_transitive;
 pub mod yarn;

@@ -540,8 +540,46 @@ fn spawn_maybe_sync(
 
             argv = get_argv(cx.global(), cmd_value, path, cwd, argv0)?;
 
-            // Where the child opens a `Bun.file()`. On macOS and Windows that comes before the change of directory.
-            let opens_in_cwd = cfg!(not(any(windows, target_os = "macos")));
+            // Node semantics: uid/gid are int32s passed through to the OS
+            // (negative values are cast to uid_t/gid_t, matching libuv).
+            if let Some(uid_value) = args.get(cx.global(), "uid")? {
+                if uid_value != JSValue::NULL {
+                    let uid_int = cx.global().validate_integer_range::<i32>(
+                        uid_value,
+                        0,
+                        bun_sql_jsc::jsc::IntegerRange {
+                            min: i128::from(i32::MIN),
+                            max: i128::from(i32::MAX),
+                            field_name: b"uid",
+                            ..Default::default()
+                        },
+                    )?;
+                    uid = Some(uid_int as u32);
+                }
+            }
+
+            if let Some(gid_value) = args.get(cx.global(), "gid")? {
+                if gid_value != JSValue::NULL {
+                    let gid_int = cx.global().validate_integer_range::<i32>(
+                        gid_value,
+                        0,
+                        bun_sql_jsc::jsc::IntegerRange {
+                            min: i128::from(i32::MIN),
+                            max: i128::from(i32::MAX),
+                            field_name: b"gid",
+                            ..Default::default()
+                        },
+                    )?;
+                    gid = Some(gid_int as u32);
+                }
+            }
+
+            // Where the child opens a `Bun.file()`. On Windows that comes before the change of directory, and on macOS if
+            // the system's `posix_spawn` runs the command.
+            let opens_in_cwd = match cfg!(target_os = "macos") {
+                true => uid.is_some() || gid.is_some(),
+                false => !cfg!(windows),
+            };
             let stdio_cwd: &[u8] = match user_specified_cwd && opens_in_cwd {
                 true => cwd,
                 false => b"",
@@ -617,40 +655,6 @@ fn spawn_maybe_sync(
             if let Some(detached_val) = args.get(cx.global(), "detached")? {
                 if let Some(detached_val) = detached_val.get_boolean() {
                     detached = detached_val;
-                }
-            }
-
-            // Node semantics: uid/gid are int32s passed through to the OS
-            // (negative values are cast to uid_t/gid_t, matching libuv).
-            if let Some(uid_value) = args.get(cx.global(), "uid")? {
-                if uid_value != JSValue::NULL {
-                    let uid_int = cx.global().validate_integer_range::<i32>(
-                        uid_value,
-                        0,
-                        bun_sql_jsc::jsc::IntegerRange {
-                            min: i128::from(i32::MIN),
-                            max: i128::from(i32::MAX),
-                            field_name: b"uid",
-                            ..Default::default()
-                        },
-                    )?;
-                    uid = Some(uid_int as u32);
-                }
-            }
-
-            if let Some(gid_value) = args.get(cx.global(), "gid")? {
-                if gid_value != JSValue::NULL {
-                    let gid_int = cx.global().validate_integer_range::<i32>(
-                        gid_value,
-                        0,
-                        bun_sql_jsc::jsc::IntegerRange {
-                            min: i128::from(i32::MIN),
-                            max: i128::from(i32::MAX),
-                            field_name: b"gid",
-                            ..Default::default()
-                        },
-                    )?;
-                    gid = Some(gid_int as u32);
                 }
             }
 

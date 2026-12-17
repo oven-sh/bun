@@ -4398,7 +4398,12 @@ pub(crate) fn resolve_file_path(blob: &Blob, dir: &[u8]) {
         && !dir.is_empty()
         && !bun_paths::is_absolute(path.slice())
     {
-        let path = bun_paths::Path::resolve_as_os(dir, path.slice());
+        let parts = [dir, path.slice()];
+        // Keeps `..` on POSIX, which follows a link before it goes up.
+        let path = match cfg!(windows) {
+            true => bun_paths::Path::resolve(&parts),
+            false => bun_paths::Path::from_parts(&parts),
+        };
         let path = PathOrFileDescriptor::Path(PathLike::owned(path.as_bytes().to_vec()));
         let store = Store::init_file(path, None);
         blob.store.set(store.ok());

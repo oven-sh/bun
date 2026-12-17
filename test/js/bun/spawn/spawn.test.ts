@@ -30,6 +30,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -1896,19 +1897,24 @@ describe("a slice of a file as stdin", () => {
     expect(await proc.exited).toBe(0);
   });
 
-  // The child opens an unsliced file after it has changed its directory, except on macOS and Windows.
+  // The child opens an unsliced file after it has changed its directory, except on Windows, and on macOS without a uid.
   it.concurrent("is read from the same directory as the whole file", async () => {
     using dir = tempDir("spawn-stdin-slice-cwd", {
       "src.txt": "in the parent's",
       sub: { "src.txt": "in the child's" },
+      other: { "src.txt": "beside the link's target", target: {} },
     });
+    symlinkSync(path.join(String(dir), "other", "target"), path.join(String(dir), "link"), "junction");
     const script = `
       const file = Bun.file("src.txt");
       const cmd = ${JSON.stringify(cat)};
       const results = [];
-      for (const stdin of [file, file.slice(0, 1000)]) {
-        results.push(await Bun.spawn({ cmd, cwd: "sub", stdin }).stdout.text());
-        results.push(Bun.spawnSync({ cmd, cwd: "sub", stdin }).stdout.toString());
+      const uid = process.getuid?.();
+      for (const options of [{ cwd: "sub" }, { cwd: "link/.." }, ...(uid === undefined ? [] : [{ cwd: "sub", uid }])]) {
+        for (const stdin of [file, file.slice(0, 1000)]) {
+          results.push(await Bun.spawn({ cmd, ...options, stdin }).stdout.text());
+          results.push(Bun.spawnSync({ cmd, ...options, stdin }).stdout.toString());
+        }
       }
       console.log(JSON.stringify(results));
     `;
@@ -1919,8 +1925,13 @@ describe("a slice of a file as stdin", () => {
       stdout: "pipe",
       stderr: "inherit",
     });
-    const expected = isMacOS || isWindows ? "in the parent's" : "in the child's";
-    expect(JSON.parse(await proc.stdout.text())).toEqual([expected, expected, expected, expected]);
+    const opensFirst = isMacOS || isWindows;
+    const expected = [
+      opensFirst ? "in the parent's" : "in the child's",
+      opensFirst ? "in the parent's" : "beside the link's target",
+      ...(isWindows ? [] : ["in the child's"]),
+    ];
+    expect(JSON.parse(await proc.stdout.text())).toEqual(expected.flatMap(text => [text, text, text, text]));
     expect(await proc.exited).toBe(0);
   });
 

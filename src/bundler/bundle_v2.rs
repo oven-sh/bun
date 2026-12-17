@@ -432,6 +432,14 @@ pub mod bv2_impl {
                 }
             }
         }
+        impl Graph {
+            pub fn side(self) -> Side {
+                match self {
+                    Graph::Client => Side::Client,
+                    Graph::Server | Graph::Ssr => Side::Server,
+                }
+            }
+        }
         impl Side {
             pub fn graph(self) -> Graph {
                 match self {
@@ -5133,6 +5141,8 @@ pub mod bv2_impl {
             had_sent_hmr_event: &mut bool,
         ) -> Result<Result<(), AllocError>, AllocError> {
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
+
+            barrel_imports::persist_live_exports(self, dev_server);
 
             self.dynamic_import_entry_points = ArrayHashMap::new();
             let mut html_files: ArrayHashMap<Index, ()> = ArrayHashMap::new();

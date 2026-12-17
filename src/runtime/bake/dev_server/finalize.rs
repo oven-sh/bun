@@ -1,6 +1,6 @@
 //! Finishing a bundle: applying results to the graphs and sending hot updates.
 
-use super::incremental_graph::ServerGraph;
+use super::incremental_graph::{ModuleUpdate, ServerGraph};
 use super::*;
 
 pub(crate) struct HotUpdateContext<'a> {
@@ -284,12 +284,26 @@ pub(super) fn finalize_bundle(
         js_chunk.content.javascript().parts_in_chunk_in_order.len(),
         js_results.len()
     );
-    for (part_range, compile_result) in js_chunk
+    let mut relinked: [Vec<&[u8]>; 2] = Default::default();
+    let updates: Vec<ModuleUpdate> = (js_chunk.content.javascript().parts_in_chunk_in_order.iter())
+        .zip(js_results)
+        .map(|(part_range, compile_result)| {
+            let index = part_range.source_index.get() as usize;
+            let (source, graph) = (&input_file_sources[index], targets[index].bake_graph());
+            let update = dev.module_update(source, graph, compile_result.code());
+            if update == ModuleUpdate::Relinked {
+                relinked[graph.side() as usize].push(source.path.pretty);
+            }
+            update
+        })
+        .collect();
+    for ((part_range, compile_result), &update) in js_chunk
         .content
         .javascript()
         .parts_in_chunk_in_order
         .iter()
         .zip(js_results)
+        .zip(&updates)
     {
         let index = part_range.source_index;
         // Report a part that failed to print as its file's failure, like a parse error.
@@ -355,13 +369,20 @@ pub(super) fn finalize_bundle(
                     .map(|v| v.to_vec().into_boxed_slice()),
             }),
         };
-        match targets[part_range.source_index.get() as usize].bake_graph() {
-            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content),
+        let (source, graph) = (
+            &input_file_sources[index.get() as usize],
+            targets[index.get() as usize].bake_graph(),
+        );
+        if let Some(hashes) = dev.barrel_files_with_deferrals.get_mut(source.path.text) {
+            hashes[graph.side() as usize] = hash(&source.contents);
+        }
+        match graph {
+            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content, update),
             bake::Graph::Server => {
-                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc, update)
             }
             bake::Graph::Ssr => {
-                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr, update)
             }
         }
     }
@@ -470,6 +491,7 @@ pub(super) fn finalize_bundle(
             &mut ctx,
             index,
             incremental_graph::ReceiveChunkContent::Css(h),
+            ModuleUpdate::Edited,
         );
 
         // If imported on server, there needs to be a server-side file entry
@@ -508,6 +530,7 @@ pub(super) fn finalize_bundle(
                 code: generated_js,
                 source_map: None,
             },
+            ModuleUpdate::Edited,
         );
         let client_index = ctx
             .get_cached_index(bake::Side::Client, index)
@@ -564,12 +587,13 @@ pub(super) fn finalize_bundle(
     // Pass 2, update the graph's edges by performing import diffing on each
     // changed file, removing dependencies. This pass also flags what routes
     // have been modified.
-    for (part_range, compile_result) in js_chunk
+    for ((part_range, compile_result), &update) in js_chunk
         .content
         .javascript()
         .parts_in_chunk_in_order
         .iter()
         .zip(js_results)
+        .zip(&updates)
     {
         // Pass 1 didn't resolve a file index for a part that failed to print.
         if matches!(
@@ -587,12 +611,14 @@ pub(super) fn finalize_bundle(
                     &mut ctx,
                     incremental_graph::ProcessMode::Normal,
                     part_range.source_index,
+                    update,
                 )?
             }
             bake::Graph::Client => dev.graphs.process_chunk_dependencies::<{ Side::Client }>(
                 &mut ctx,
                 incremental_graph::ProcessMode::Normal,
                 part_range.source_index,
+                update,
             )?,
         }
     }
@@ -602,6 +628,7 @@ pub(super) fn finalize_bundle(
             &mut ctx,
             incremental_graph::ProcessMode::Normal,
             index,
+            ModuleUpdate::Edited,
         )?;
     }
     for chunk in css_chunks {
@@ -610,6 +637,7 @@ pub(super) fn finalize_bundle(
             &mut ctx,
             incremental_graph::ProcessMode::Css,
             entry_index,
+            ModuleUpdate::Edited,
         )?;
     }
 
@@ -671,6 +699,11 @@ pub(super) fn finalize_bundle(
                     dev.make_array_for_server_components_patch(
                         global,
                         &dev.graphs.incremental_result.client_components_removed,
+                    )?,
+                    JSValue::create_array_from_iter(
+                        global,
+                        relinked[Side::Server as usize].iter(),
+                        |id| bun_string_jsc::create_utf8_for_js(global, id),
                     )?,
                 ],
             ) {
@@ -859,6 +892,15 @@ pub(super) fn finalize_bundle(
         has_route_bits_set = true;
     }
 
+    // A trace from the barrel misses `clientPages` routes and client entry points, and no later update sends it again.
+    if relinked.iter().any(|ids| !ids.is_empty()) {
+        for route_bundle in &mut dev.route_bundles {
+            route_bundle.invalidate_client_bundle(&mut dev.source_maps);
+        }
+        route_bits.set_all(true);
+        has_route_bits_set = true;
+    }
+
     // `route_bits` will have all of the routes that were modified.
     if has_route_bits_set
         && (will_hear_hot_update || dev.graphs.incremental_result.had_adjusted_edges)
@@ -991,7 +1033,9 @@ pub(super) fn finalize_bundle(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        chunk: incremental_graph::ClientChunk::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk {
+                            relinked: &relinked[Side::Client as usize],
+                        },
                         script_id,
                     },
                 )?;

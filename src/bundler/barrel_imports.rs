@@ -15,9 +15,12 @@ use bun_collections::{ArrayHashMap, AutoBitSet, StringArrayHashMap};
 use bun_sort::SortByNumber;
 
 use crate::Graph::InputFileFlags;
+use crate::bake_types::Side;
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::bv2_impl::PluginAnswer;
-use crate::parse_task;
+use crate::dispatch::DevServerHandle;
+use crate::options::TargetExt as _;
+use crate::{UseDirective, parse_task};
 
 bun_core::declare_scope!(barrel, hidden);
 
@@ -120,18 +123,6 @@ fn apply_barrel_optimization_impl<'a>(
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }
-    // An entry point's exports are the public interface of the build. No file
-    // imports an entry point, so nothing seeds `requested_exports` for it and a
-    // deferred record would never be un-deferred. The linked output would then
-    // emit the export clause with the re-exported bindings shaken away.
-    if this
-        .graph
-        .entry_points
-        .iter()
-        .any(|ep| ep.get() == source_index)
-    {
-        return Ok(());
-    }
 
     let ast = &mut result.ast;
     if ast.import_records.len() == 0 {
@@ -146,6 +137,20 @@ fn apply_barrel_optimization_impl<'a>(
         if ast.named_imports.get(&entry.ref_).is_none() {
             return Ok(());
         }
+    }
+    this.graph.input_files.items_flags_mut()[source_index as usize] |= InputFileFlags::IS_BARREL;
+
+    // An entry point's exports are the public interface of the build. No file
+    // imports an entry point, so nothing seeds `requested_exports` for it and a
+    // deferred record would never be un-deferred. The linked output would then
+    // emit the export clause with the re-exported bindings shaken away.
+    if this
+        .graph
+        .entry_points
+        .iter()
+        .any(|ep| ep.get() == source_index)
+    {
+        return Ok(());
     }
 
     // If this barrel is a star target of another barrel, can't safely defer
@@ -191,10 +196,18 @@ fn apply_barrel_optimization_impl<'a>(
     // doesn't conflict with later `&mut this.requested_exports`.
     let dev_handle = this.dev_server_handle().copied();
     if let Some(dev) = dev_handle {
-        // SAFETY: barrel_needed_exports is owned by DevServer; bundler runs on the bundle
-        // thread which holds the DevServer lock during this callback.
-        let needed = unsafe { &*dev.barrel_needed_exports() };
-        if let Some(persisted) = needed.get(result.source.path.text) {
+        let sides: &[Side] = match result.use_directive {
+            // The browser loads what the server imports from a client component boundary.
+            UseDirective::Client => &[Side::Client, Side::Server],
+            _ => &[ast.target.bake_graph().side()],
+        };
+        for &side in sides {
+            // SAFETY: barrel_needed_exports is owned by DevServer; bundler runs on the bundle
+            // thread which holds the DevServer lock during this callback.
+            let needed = unsafe { &*dev.barrel_needed_exports(side) };
+            let Some(persisted) = needed.get(result.source.path.text) else {
+                continue;
+            };
             for alias in persisted.keys() {
                 if let Some(resolution) =
                     resolve_barrel_export(alias, &ast.named_exports, &ast.named_imports)
@@ -496,7 +509,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
             }
             // Persist the export request on DevServer so it survives across builds.
             if let Some(dev) = dev_handle {
-                persist_barrel_export(&dev, resolved_path.text, alias);
+                let side = result_ast_target.bake_graph().side();
+                dev.register_barrel_export(side, resolved_path.text, alias);
             }
         }
     }
@@ -873,8 +887,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 }
             }
         }
-        let went_live = un_defer_record(barrel_ir, record_idx);
-        if went_live {
+        if un_defer_record(barrel_ir, record_idx) {
             un_deferred.push(resolution.import_record_index);
             un_deferred.sort_numbers();
             // Resolve now: propagation below needs the source index.
@@ -902,17 +915,17 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 },
             });
 
-            // The record just went from deferred to live. Propagate every
-            // other alias this barrel imports through it, exactly as Phase 1
+            // These records just went from deferred to live. Propagate every
+            // other alias this barrel imports through them, exactly as Phase 1
             // seeding does for a record that is live when the barrel finishes
             // parsing. Propagating only the alias that triggered the un-defer
             // makes a downstream barrel's deferral set (and with it the
             // symbol binding the linker produces) depend on parse completion
             // order (#40657).
-            if went_live {
+            if !un_deferred.is_empty() {
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];
                 for ni in named_imports.values() {
-                    if ni.import_record_index != resolution.import_record_index {
+                    if !un_deferred.contains(&ni.import_record_index) {
                         continue;
                     }
                     if ni.alias_is_star {
@@ -937,10 +950,25 @@ pub(crate) fn schedule_barrel_deferred_imports(
     Ok(newly_scheduled)
 }
 
-/// Persist an export name for a barrel file on the DevServer. Called during
-/// seeding so that exports requested in previous builds are not lost when the
-/// barrel is re-parsed in an incremental build where the requesting file is
-/// not stale.
-fn persist_barrel_export(dev: &crate::dispatch::DevServerHandle, barrel_path: &[u8], alias: &[u8]) {
-    dev.register_barrel_export(barrel_path, alias)
+/// Seeding persists only direct imports by name, and whatever else made a re-export live may not be in a later build.
+pub(crate) fn persist_live_exports(this: &BundleV2, dev: &DevServerHandle) {
+    let (input_files, ast) = (&this.graph.input_files, &this.graph.ast);
+    for (i, flags) in input_files.items_flags().iter().enumerate() {
+        if !flags.contains(InputFileFlags::IS_BARREL) {
+            continue;
+        }
+        let side = ast.items_target()[i].bake_graph().side();
+        let path = input_files.items_source()[i].path.text;
+        let records = ast.items_import_records()[i].as_slice();
+        for (alias, export) in ast.items_named_exports()[i].iter() {
+            let is_live = (ast.items_named_imports()[i].get(&export.ref_))
+                .and_then(|import| records.get(import.import_record_index as usize))
+                .is_some_and(|record| {
+                    !(record.flags).contains(import_record::Flags::IS_BARREL_DEFERRED)
+                });
+            if is_live {
+                dev.register_barrel_export(side, path, alias);
+            }
+        }
+    }
 }

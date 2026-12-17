@@ -1,6 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
-import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { devTest, emptyHtmlFile, minimalFramework, type Dev } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
 devTest("onResolve", {
@@ -367,6 +367,121 @@ devTest("onResolve + onLoad virtual file", {
     ]);
   },
 });
+// Every build of an importer loads it again, from a file that is not in the graph.
+const virtualPlugin = `{
+  name: "virtual",
+  setup(build) {
+    build.onResolve({ filter: /^virtual$/ }, () => ({ path: "virtual", namespace: "virtual" }));
+    build.onResolve({ filter: /^[ab]\\.css$/ }, args => ({ path: require("path").join(import.meta.dirname, args.path) }));
+    build.onLoad({ filter: /.*/, namespace: "virtual" }, async () => ({
+      contents: await Bun.file(import.meta.dirname + "/virtual.txt").text(),
+      loader: "ts",
+    }));
+  },
+}`;
+async function patchVirtual(dev: Dev, find: string, replace: string, importer: string) {
+  await using _batch = await dev.batchChanges();
+  await dev.patch("virtual.txt", { find, replace });
+  await dev.writeNoChanges(importer);
+}
+devTest("a module from onResolve has to be accepted only when it changes", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `export default ${virtualPlugin};`,
+    "virtual.txt": `console.log("virtual"); export const value = 1;`,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { value } from "virtual";
+      import "./page";
+      console.log("index " + value);
+    `,
+    "page.ts": `
+      import { value } from "virtual";
+      console.log("page " + value);
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("virtual", "page 1", "index 1");
+    await dev.writeNoChanges("page.ts");
+    await c.expectMessage("page 1");
+
+    await c.expectReload(() => patchVirtual(dev, "value = 1", "value = 2", "page.ts"));
+    await c.expectMessage("virtual", "page 2", "index 2");
+  },
+});
+for (const separateSSRGraph of [false, true]) {
+  devTest(`a module from onResolve reloads a route only when it changes (separateSSRGraph: ${separateSSRGraph})`, {
+    framework: {
+      fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes[0], clientEntryPoint: "./client.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph },
+    },
+    pluginFile: `export default [${virtualPlugin}];`,
+    files: {
+      "virtual.txt": `import "a.css"; export const value = 1;`,
+      "a.css": `.a { color: red; }`,
+      "b.css": `.b { color: green; }`,
+      "client.ts": `
+        import { onServerSideReload } from "bun:bake/client";
+        import "./Component";
+        onServerSideReload(() => console.log("server side reload"));
+      `,
+      "Component.ts": `
+        "use client";
+        import { value } from "virtual";
+        if (typeof window !== "undefined") console.log("component " + value);
+        export const Component = () => value;
+        import.meta.hot.accept();
+      `,
+      "routes/index.ts": `
+        import { value } from "virtual";
+        import { Component } from "../Component";
+        export default (req, meta) => (value, Component, new Response(
+          '<!DOCTYPE html><html><head></head><body><script type="module" src="' + meta.modules[0] + '"></script></body></html>',
+          { headers: { "Content-Type": "text/html" } },
+        ));
+      `,
+      "routes/styles.ts": `
+        import "virtual";
+        export default (req, meta) => new Response(meta.styles.join());
+      `,
+      "routes/other.ts": `
+        import { value } from "virtual";
+        export default () => new Response("other " + value);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/other").equals("other 1");
+      const selectors = async () => {
+        const urls = (await dev.fetch("/styles").text()).split(",");
+        return (await Promise.all(urls.map(url => dev.fetch(url).text()))).join().match(/^\.\w/gm);
+      };
+      expect(await selectors()).toEqual([".a"]);
+      await using c = await dev.client("/");
+      await c.expectMessage("component 1");
+      // One builds it for the server, the other for server-side rendering and the browser.
+      for (let i = 0; i < 2; i++) {
+        await dev.writeNoChanges("routes/other.ts");
+        await dev.writeNoChanges("Component.ts");
+        await c.expectMessage("component 1");
+      }
+
+      // The code that is made of it does not have the import of a stylesheet.
+      await patchVirtual(dev, "a.css", "b.css", "routes/other.ts");
+      await c.expectMessage("server side reload");
+      // The browser's copy was not in that build.
+      expect(await selectors()).toEqual([".a", ".b"]);
+
+      await patchVirtual(dev, "value = 1", "value = 2", "routes/other.ts");
+      await c.expectMessage("server side reload");
+      await dev.fetch("/other").equals("other 2");
+    },
+  });
+}
 // devTest("onLoad with watchFile", {
 //   framework: minimalFramework,
 //   pluginFile: `

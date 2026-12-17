@@ -1,5 +1,6 @@
 //! Starting bundles: choosing entry points, the bundle queue, and plugin loading.
 
+use super::incremental_graph::ModuleUpdate;
 use super::*;
 use bun_core::UnwrapOrOom as _;
 use bun_ptr::detach_lifetime_mut;
@@ -93,35 +94,31 @@ impl DevServer {
 
         let _g = self.graph_safety_lock.guard();
 
-        macro_rules! check {
-            ($g:expr, |$file:ident| $bundled_for_side:expr) => {{
-                let g = $g;
-                let index = g.bundled_files.get_index(path)?;
-                if g.stale_files.is_set(index) {
-                    return None;
-                }
-                let $file = g.get_file_by_index(incremental_graph::FileIndex::init(
-                    u32::try_from(index).expect("int cast"),
-                ));
-                if !$bundled_for_side {
-                    return None;
-                }
-                return Some(CacheEntry {
-                    kind: $file.file_kind(),
-                });
-            }};
-        }
-        match side {
-            bake::Graph::Client => check!(&self.graphs.client, |_file| true),
-            // The server and SSR graphs share one record per file. Only a JS record tracks which graph bundled it.
-            bake::Graph::Server | bake::Graph::Ssr => check!(&self.graphs.server, |file| {
-                file.file_kind() != FileKind::Js
-                    || if side == bake::Graph::Ssr {
-                        file.is_ssr
-                    } else {
-                        file.is_rsc
-                    }
-            }),
+        let (file, is_stale) = self.graphs.get_file(path, side)?;
+        (!is_stale && file.is_bundled_for(side)).then(|| CacheEntry {
+            kind: file.file_kind(),
+        })
+    }
+
+    /// A build can have a file twice, so ask for all of them before the first chunk is received.
+    pub(super) fn module_update(
+        &self,
+        source: &bun_ast::Source<'_>,
+        graph: bake::Graph,
+        code: &[u8],
+    ) -> ModuleUpdate {
+        let key = source.path.key_for_incremental_graph();
+        let is_same_barrel = || {
+            (self.barrel_files_with_deferrals.get(key))
+                .is_some_and(|hashes| hashes[graph.side() as usize] == hash(&source.contents))
+        };
+        match self.graphs.get_file(key, graph) {
+            None => ModuleUpdate::Added,
+            Some((_, true)) => ModuleUpdate::Edited,
+            Some((file, false)) if !file.is_bundled_for(graph) => ModuleUpdate::Added,
+            Some((file, false)) if file.has_code(code, graph) => ModuleUpdate::Unchanged,
+            Some(_) if is_same_barrel() => ModuleUpdate::Relinked,
+            Some(_) => ModuleUpdate::Edited,
         }
     }
 

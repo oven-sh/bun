@@ -421,7 +421,7 @@ pub use bundle_v2::dispatch;
 // Erased handle to `bake::DevServer`.
 bun_dispatch::link_interface! {
     pub DevServerHandle[Bake] {
-        fn barrel_needed_exports() -> *mut bun_collections::StringArrayHashMap<bun_collections::StringHashMap<()>>;
+        fn barrel_needed_exports(side: bake_types::Side) -> *mut bun_collections::StringArrayHashMap<bun_collections::StringHashMap<()>>;
         fn log_for_resolution_failures(abs_path: &[u8], graph: bake_types::Graph) -> *const bun_ast::Log;
         fn finalize_bundle(bv2: *mut bundle_v2::BundleV2<'_>, result: bundle_v2::DevServerOutput<'_, '_>, had_sent_hmr_event: &mut bool) -> Result<(), crate::Error>;
         fn handle_parse_task_failure(err: crate::Error, graph: bake_types::Graph, abs_path: &[u8], log: *const bun_ast::Log, bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), crate::Error>;
@@ -432,7 +432,7 @@ bun_dispatch::link_interface! {
         /// Drops the bundle, so `bv2` dangles after the call.
         fn finish_async_bundle(bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), bun_alloc::AllocError>;
         fn register_barrel_with_deferrals(path: &[u8]) -> Result<(), crate::Error>;
-        fn register_barrel_export(barrel_path: &[u8], alias: &[u8]);
+        fn register_barrel_export(side: bake_types::Side, barrel_path: &[u8], alias: &[u8]);
     }
 }
 

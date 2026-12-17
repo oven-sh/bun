@@ -1946,6 +1946,605 @@ devTest("barrel optimization: server: the first request for a route leaves the i
   },
 });
 
+// Every build that gets to the barrel has it again. Nobody saved it, so index.ts does not have to accept it.
+// https://github.com/oven-sh/bun/issues/47857
+devTest("barrel optimization: a save of an importer is not a save of the barrel", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { Alpha } from 'barrel-lib';
+      import './sibling';
+      import './page';
+      console.log('index ' + Alpha);
+    `,
+    "sibling.ts": `
+      import { Alpha } from 'barrel-lib';
+      console.log('sibling ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    "page.ts": `
+      import { Alpha } from 'barrel-lib';
+      console.log('page 1 ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    ...barrelLib,
+    "node_modules/barrel-lib/index.js": barrelLib["node_modules/barrel-lib/index.js"] + `console.log('barrel');`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", { storeHotChunks: true });
+    await c.expectMessage("barrel", "sibling ALPHA", "page 1 ALPHA", "index ALPHA");
+
+    await dev.patch("page.ts", { find: "page 1", replace: "page 2" });
+    await c.expectMessage("page 2 ALPHA");
+    expect(await c.getMostRecentHmrChunk()).not.toContain(`"node_modules/barrel-lib/index.js":`);
+
+    // The barrel gets the re-export before the page reads it.
+    await dev.write(
+      "page.ts",
+      `
+        import { Alpha, Beta } from 'barrel-lib';
+        console.log('page 3 ' + Alpha + Beta);
+        import.meta.hot.accept();
+      `,
+    );
+    await c.expectMessage("barrel", "page 3 ALPHABETA");
+
+    await dev.patch("sibling.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await c.expectMessage("sibling BETA");
+
+    await c.hardReload();
+    await c.expectMessage("barrel", "sibling BETA", "page 3 ALPHABETA", "index ALPHA");
+  },
+});
+
+devTest("barrel optimization: a new import gets through a barrel behind a barrel", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { own } from 'outer-lib';
+      import { Alpha } from 'barrel-lib';
+      import './page';
+      console.log('index ' + own + Alpha);
+    `,
+    "page.ts": `
+      import { own } from 'outer-lib';
+      console.log('page ' + own);
+      import.meta.hot.accept();
+    `,
+    "node_modules/outer-lib/package.json": JSON.stringify({ name: "outer-lib", main: "index.js", sideEffects: false }),
+    "node_modules/outer-lib/index.js": `export { own } from './own.js'; export { Beta } from 'barrel-lib';`,
+    "node_modules/outer-lib/own.js": `export const own = "OWN";`,
+    ...barrelLib,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("page OWN", "index OWNALPHA");
+    await dev.patch("page.ts", { find: "{ own }", replace: "{ Beta as own }" });
+    await c.expectMessage("page BETA");
+  },
+});
+
+// HMR lowering merges the two statements, so Beta is live in outer-lib as soon as late.ts asks for Alpha.
+devTest("barrel optimization: a barrel gets every name of two statements that re-export from another", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["page.ts"] }),
+    "page.ts": `
+      import { own } from 'outer-lib';
+      console.log('page ' + own);
+      import.meta.hot.accept();
+    `,
+    "node_modules/outer-lib/package.json": JSON.stringify({ name: "outer-lib", main: "index.js", sideEffects: false }),
+    "node_modules/outer-lib/index.js": `
+      export { own } from './own.js';
+      export { Alpha } from 'barrel-lib';
+      export { Beta } from 'barrel-lib';
+    `,
+    "node_modules/outer-lib/own.js": `export const own = "OWN"; export const load = () => import('../../late');`,
+    "late.ts": `export { Alpha } from 'outer-lib';`,
+    ...barrelLib,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("page OWN");
+    await dev.patch("page.ts", { find: "{ own }", replace: "{ Beta as own }" });
+    await c.expectMessage("page BETA");
+  },
+});
+
+devTest("barrel optimization: a barrel that changes in node_modules has to be accepted", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { Alpha } from 'barrel-lib';
+      import './page';
+      console.log('index ' + Alpha);
+    `,
+    "page.ts": `
+      import { Alpha } from 'barrel-lib';
+      console.log('page ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    ...barrelLib,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("page ALPHA", "index ALPHA");
+    // Not watched, so the build of the next save finds it.
+    fs.writeFileSync(
+      dev.join("node_modules/barrel-lib/index.js"),
+      `export { Beta as Alpha } from './beta.js'; export { Gamma } from './gamma.js';`,
+    );
+    await c.expectReload(() => dev.writeNoChanges("page.ts"));
+    await c.expectMessage("page BETA", "index BETA");
+    await dev.patch("page.ts", { find: "{ Alpha }", replace: "{ Gamma as Alpha }" });
+    await c.expectMessage("page GAMMA");
+  },
+});
+
+// Outside node_modules, so the files are watched and the re-exports are live bindings.
+const watchedBarrel = {
+  "lib/package.json": JSON.stringify({ name: "lib", sideEffects: false }),
+  "lib/index.js": barrelLib["node_modules/barrel-lib/index.js"],
+  "lib/alpha.js": `export const Alpha = "ALPHA";`,
+  "lib/beta.js": `export const Beta = "BETA";`,
+  "lib/gamma.js": `export const Gamma = "GAMMA";`,
+};
+
+for (const [loader, loadBeta] of [
+  ["import", `import { Beta } from './lib/index.js';`],
+  ["require", `const { Beta } = require('./beta-user');`],
+]) {
+  devTest(`barrel optimization: a module that did not run again sees saves behind a barrel that did (${loader})`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["page.ts"] }),
+      "page.ts": `
+        import { alpha } from './helper';
+        console.log('page ' + alpha());
+        import.meta.hot.accept();
+      `,
+      "helper.ts": `
+        import { Alpha } from './lib/index.js';
+        export const alpha = () => Alpha;
+      `,
+      "beta-user.ts": `export { Beta } from './lib/index.js';`,
+      ...watchedBarrel,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("page ALPHA");
+      await dev.patch("page.ts", { find: "console.log('page '", replace: `${loadBeta} console.log('page ' + Beta` });
+      await c.expectMessage("page BETAALPHA");
+      await dev.write("lib/alpha.js", `export const Alpha = "ALPHA 2";`);
+      await c.expectMessage("page BETAALPHA 2");
+    },
+  });
+}
+
+devTest("barrel optimization: a barrel that exports something else has to be accepted", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { Alpha } from './lib/index.js';
+      console.log('index ' + Alpha);
+    `,
+    ...watchedBarrel,
+    "lib/index.js": `export { Alpha } from './alpha'; export { Beta } from './beta';`,
+    "lib/alpha/index.js": `export const Alpha = "DIRECTORY";`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("index ALPHA");
+    // Not saved, but its import is another file now.
+    await c.expectReload(() => dev.delete("lib/alpha.js"));
+    await c.expectMessage("index DIRECTORY");
+    await c.expectReload(() =>
+      dev.write("lib/index.js", `export { Gamma as Alpha } from './gamma'; export { Beta } from './beta';`),
+    );
+    await c.expectMessage("index GAMMA");
+  },
+});
+
+devTest("barrel optimization: an error behind a re-export is reported when an import gets to it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { Alpha } from './lib/index.js';
+      console.log('index ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    ...watchedBarrel,
+    "lib/beta.js": `export const Beta = ;`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(200);
+    await dev.patch("index.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await using c = await dev.client("/", { errors: ["lib/beta.js:1:21: error: Unexpected ;"] });
+    await c.expectReload(() => dev.write("lib/beta.js", `export const Beta = "BETA";`));
+    await c.expectMessage("index BETA");
+  },
+});
+
+// Each file leads to the next, so both barrels have deferred Beta when late.ts asks. It is not in the build of the save.
+for (const [name, late] of Object.entries({
+  "import *": `import * as lib from 'barrel-lib'; export const { Beta } = (() => lib)();`,
+  "export *": `export * from 'barrel-lib';`,
+  "import()": `export const { Beta } = await import('barrel-lib');`,
+  "require()": `export const { Beta } = require('barrel-lib');`,
+  "another barrel": `export { Beta } from 'outer-lib';`,
+})) {
+  devTest(`barrel optimization: a later build keeps what ${name} needs`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `import { own } from 'outer-lib'; own();`,
+      "node_modules/outer-lib/package.json": JSON.stringify({
+        name: "outer-lib",
+        main: "index.js",
+        sideEffects: false,
+      }),
+      "node_modules/outer-lib/index.js": `export { own } from './own.js'; export { Beta } from 'barrel-lib';`,
+      "node_modules/outer-lib/own.js": `export { page as own } from '../../page';`,
+      "page.ts": `
+        import { Alpha } from 'barrel-lib';
+        export const page = async () => console.log('page 1 ' + (await Alpha()).Beta);
+      `,
+      ...barrelLib,
+      "node_modules/barrel-lib/alpha.js": `export const Alpha = () => import('../../late');`,
+      "late.ts": late,
+    },
+    async test(dev) {
+      expect(await clientBundle(dev)).toContain("BETA");
+      await dev.patch("page.ts", { find: "page 1", replace: "page 2" });
+      await using c = await dev.client("/");
+      await c.expectMessage("page 2 BETA");
+    },
+  });
+}
+
+devTest("barrel optimization: a later build keeps what a save adds to a barrel", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { Alpha } from './lib/index.js';
+      import { gamma } from './namespace';
+      console.log(Alpha + ' ' + gamma());
+    `,
+    "namespace.ts": `export const gamma = () => {};`,
+    ...watchedBarrel,
+    "lib/index.js": `export { Alpha } from './alpha.js'; export { Beta } from './beta.js';`,
+  },
+  async test(dev) {
+    expect(await clientBundle(dev)).not.toContain("BETA");
+    await dev.write(
+      "namespace.ts",
+      `import * as lib from './lib/index.js'; export const gamma = () => [lib][0].Gamma;`,
+    );
+    await dev.write("lib/index.js", watchedBarrel["lib/index.js"]);
+    await dev.writeNoChanges("index.ts");
+    await using c = await dev.client("/");
+    await c.expectMessage("ALPHA GAMMA");
+  },
+});
+
+devTest("barrel optimization: a barrel that gets a re-export for one page leaves the others alone", {
+  files: {
+    "open.html": emptyHtmlFile({ scripts: ["open.ts"] }),
+    "open.ts": `
+      import { Alpha } from 'barrel-lib';
+      import './open-page';
+    `,
+    "open-page.ts": `
+      import { Alpha } from 'barrel-lib';
+      console.log('open ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    "closed.html": emptyHtmlFile({ scripts: ["closed.ts"] }),
+    "closed.ts": `
+      import { Alpha } from 'barrel-lib';
+      console.log('closed ' + Alpha);
+      import.meta.hot.accept();
+    `,
+    "new.html": emptyHtmlFile({ scripts: ["new.ts"] }),
+    "new.ts": `
+      import { Beta } from 'barrel-lib';
+      console.log('new ' + Beta);
+    `,
+    ...barrelLib,
+    "node_modules/barrel-lib/beta.js": `import './beta.css'; export const Beta = "BETA";`,
+    "node_modules/barrel-lib/beta.css": `.beta { color: red; }`,
+  },
+  async test(dev) {
+    expect(await clientBundle(dev, "/closed")).not.toContain("BETA");
+    await using open = await dev.client("/open");
+    await open.expectMessage("open ALPHA");
+    {
+      await using c = await dev.client("/new");
+      await c.expectMessage("new BETA");
+    }
+    // No later build sends the barrel or the stylesheet again.
+    await dev.patch("open-page.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await open.expectMessage("open BETA");
+    await open.style(".beta").color.expect.toBe("red");
+
+    await using closed = await dev.client("/closed");
+    await closed.expectMessage("closed ALPHA");
+    await dev.patch("closed.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await closed.expectMessage("closed BETA");
+    await closed.style(".beta").color.expect.toBe("red");
+  },
+});
+
+devTest("barrel optimization: a barrel that gets a re-export while it loads reloads the page", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      console.log('index');
+      import('./page');
+    `,
+    "page.ts": `import { Alpha } from 'barrel-lib'; console.log(Alpha);`,
+    "other.html": emptyHtmlFile({ scripts: ["other.ts"] }),
+    "other.ts": `import { Beta } from 'barrel-lib'; console.log(Beta);`,
+    ...barrelLib,
+    "node_modules/barrel-lib/alpha.js": `await new Promise(() => {}); export const Alpha = "ALPHA";`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/index");
+    await c.expectMessage("index");
+    await c.expectReload(async () => {
+      expect((await dev.fetch("/other")).status).toBe(200);
+    });
+    await c.expectMessage("index");
+  },
+});
+
+devTest("barrel optimization: server: a barrel runs again only for a new re-export, and before the route reads it", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { Alpha } from 'barrel-lib';
+      const text = "index " + Alpha;
+      export default () => new Response(text + ", runs: " + globalThis.runs);
+    `,
+    ...barrelLib,
+    "node_modules/barrel-lib/index.js":
+      barrelLib["node_modules/barrel-lib/index.js"] + `globalThis.runs = (globalThis.runs ?? 0) + 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("index ALPHA, runs: 1");
+    await dev.writeNoChanges("routes/index.ts");
+    await dev.fetch("/").equals("index ALPHA, runs: 1");
+    await dev.patch("routes/index.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await dev.fetch("/").equals("index BETA, runs: 2");
+  },
+});
+
+devTest("barrel optimization: server: a route gets the stylesheet of a re-export that another route asked for", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { Alpha } from 'barrel-lib';
+      export default () => new Response(Alpha);
+    `,
+    "routes/other.ts": `
+      import { Alpha } from 'barrel-lib';
+      export default (req, meta) => new Response(Alpha + ", styles: " + meta.styles.length);
+    `,
+    ...barrelLib,
+    "node_modules/barrel-lib/beta.js": `import './beta.css'; export const Beta = "BETA";`,
+    "node_modules/barrel-lib/beta.css": `.beta { color: red; }`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("ALPHA");
+    await dev.fetch("/other").equals("ALPHA, styles: 0");
+    await dev.patch("routes/index.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await dev.patch("routes/other.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+    await dev.fetch("/other").equals("BETA, styles: 1");
+  },
+});
+
+const htmlResponse = /* js */ `
+  export const html = meta => new Response(
+    '<!DOCTYPE html><html><head></head><body><script type="module" src="' + meta.modules[0] + '"></script></body></html>',
+    { headers: { "Content-Type": "text/html" } },
+  );
+`;
+
+for (const separateSSRGraph of [false, true]) {
+  const framework = {
+    fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes[0], clientEntryPoint: "./client.ts" }],
+    serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph },
+  };
+
+  devTest(`barrel optimization: server: only a saved file reloads a route (separateSSRGraph: ${separateSSRGraph})`, {
+    framework,
+    files: {
+      "client.ts": `
+        import { onServerSideReload } from "bun:bake/client";
+        import "./Component";
+        onServerSideReload(() => console.log("server side reload"));
+      `,
+      "Component.ts": `
+        "use client";
+        import { Alpha } from 'barrel-lib';
+        if (typeof window !== "undefined") console.log("component 1 " + Alpha);
+        export const Component = () => Alpha;
+        import.meta.hot.accept();
+      `,
+      "html.ts": htmlResponse,
+      "routes/index.ts": `
+        import { Alpha } from 'barrel-lib';
+        import { Component } from '../Component';
+        import { html } from '../html';
+        export default (req, meta) => (Alpha, Component, html(meta));
+      `,
+      "routes/other.ts": `
+        import { Alpha } from 'barrel-lib';
+        export default () => new Response("other 1 " + Alpha);
+      `,
+      ...barrelLib,
+    },
+    async test(dev) {
+      await dev.fetch("/other").equals("other 1 ALPHA");
+      await using c = await dev.client("/");
+      await c.expectMessage("component 1 ALPHA");
+
+      await dev.patch("routes/other.ts", { find: "other 1", replace: "other 2" });
+      await dev.fetch("/other").equals("other 2 ALPHA");
+      await dev.patch("routes/other.ts", { find: "{ Alpha }", replace: "{ Gamma as Alpha }" });
+      await dev.fetch("/other").equals("other 2 GAMMA");
+
+      // A page that is told to reload its route does not apply the code of the update.
+      await dev.patch("Component.ts", { find: "component 1", replace: "component 2" });
+      await c.expectMessage("component 2 ALPHA");
+      await dev.patch("Component.ts", { find: "{ Alpha }", replace: "{ Beta as Alpha }" });
+      await c.expectMessage("component 2 BETA");
+
+      await dev.patch("routes/index.ts", { find: "(Alpha, ", replace: "(" });
+      await c.expectMessage("server side reload");
+    },
+  });
+
+  devTest(
+    `barrel optimization: the browser has what the server imports from a "use client" barrel (separateSSRGraph: ${separateSSRGraph})`,
+    {
+      framework,
+      files: {
+        "client.ts": ``,
+        "Component.ts": `
+        "use client";
+        import { Alpha } from 'barrel-lib';
+        export const Component = () => Alpha;
+      `,
+        "html.ts": htmlResponse,
+        "routes/index.ts": `
+        import { Beta } from 'barrel-lib';
+        import { Component } from '../Component';
+        import { html } from '../html';
+        export default (req, meta) => (Beta, Component, html(meta));
+      `,
+        ...barrelLib,
+        "node_modules/barrel-lib/index.js": `"use client";` + barrelLib["node_modules/barrel-lib/index.js"],
+      },
+      async test(dev) {
+        expect((await dev.fetch("/")).status).toBe(200);
+        await dev.writeNoChanges("Component.ts");
+        const bundle = await clientBundle(dev);
+        expect({ alpha: bundle.includes("ALPHA"), beta: bundle.includes("BETA") }).toEqual({ alpha: true, beta: true });
+      },
+    },
+  );
+
+  devTest(
+    `the browser bundle gets a client component that a saved route imports (separateSSRGraph: ${separateSSRGraph})`,
+    {
+      framework,
+      files: {
+        "client.ts": ``,
+        "Component.ts": `"use client"; export const Component = () => "COMPONENT";`,
+        "html.ts": htmlResponse,
+        "routes/index.ts": `
+        import { html } from '../html';
+        export default (req, meta) => html(meta);
+      `,
+      },
+      async test(dev) {
+        expect(await clientBundle(dev)).not.toContain("COMPONENT");
+        await dev.patch("routes/index.ts", {
+          find: "export default",
+          replace: "export { Component } from '../Component'; export default",
+        });
+        expect(await clientBundle(dev)).toContain("COMPONENT");
+      },
+    },
+  );
+}
+
+// The SSR graph gets all of it with the boundary that the server imports, and a part of it for a client component.
+devTest('barrel optimization: server: a build that has a "use client" barrel twice remembers the one it sent', {
+  framework: {
+    ...minimalFramework,
+    serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+  },
+  files: {
+    "Component.ts": `
+      "use client";
+      import { Alpha } from 'barrel-lib';
+      export const Component = () => Alpha;
+    `,
+    "far.ts": `export * from './farther';`,
+    "farther.ts": `export * from './farthest';`,
+    "farthest.ts": `export { Beta } from 'barrel-lib';`,
+    "routes/index.ts": `
+      import { Beta } from 'barrel-lib';
+      import { Component } from '../Component';
+      const id = "ssr:node_modules/barrel-lib/index.js";
+      export default async () => (Beta, Component, Response.json({ ...(await import(id)) }));
+    `,
+    ...barrelLib,
+    "node_modules/barrel-lib/index.js": `"use client";` + barrelLib["node_modules/barrel-lib/index.js"],
+  },
+  async test(dev) {
+    const all = { Alpha: "ALPHA", Beta: "BETA", Gamma: "GAMMA" };
+    expect((await dev.fetch("/")).status).toBe(200);
+    await dev.writeNoChanges("routes/index.ts");
+    await dev.fetch("/").equals(all);
+    {
+      await using _batch = await dev.batchChanges();
+      await dev.writeNoChanges("Component.ts");
+      await dev.patch("routes/index.ts", { find: "'barrel-lib'", replace: "'../far'" });
+    }
+    await dev.patch("farthest.ts", { find: "{ Beta }", replace: "{ Gamma as Beta }" });
+    await dev.fetch("/").equals(all);
+  },
+});
+
+devTest("barrel optimization: clientPages: the browser and the server each have the re-exports they import", {
+  framework: {
+    fileSystemRouterTypes: [
+      {
+        ...minimalFramework.fileSystemRouterTypes[0],
+        clientEntryPoint: "./client.ts",
+        clientPages: { serverExports: ["loader"] },
+      },
+    ],
+  },
+  files: {
+    "client.ts": `
+      import { onServerSideReload, route } from "bun:bake/client";
+      onServerSideReload(({ clientCodeChanged }) => console.log("client code changed: " + clientCodeChanged));
+      route.page();
+    `,
+    "html.ts": htmlResponse,
+    "routes/index.js": `
+      import { Alpha, Beta } from 'barrel-lib';
+      import { html } from '../html';
+      export const loader = () => "loader 1 " + Beta;
+      export default (req, meta) => (Alpha, html(meta));
+      import.meta.hot.accept();
+    `,
+    "routes/other.js": `
+      import { Alpha } from 'barrel-lib';
+      import { html } from '../html';
+      export default (req, meta) => (Alpha, html(meta));
+    `,
+    ...barrelLib,
+  },
+  async test(dev) {
+    expect(await clientBundle(dev, "/other")).toContain("ALPHA");
+    await using c = await dev.client("/");
+
+    await dev.patch("routes/index.js", { find: "loader 1", replace: "loader 2" });
+    await c.expectMessage("client code changed: false");
+    await dev.write("routes/index.js", dev.read("routes/index.js").replaceAll("Beta", "Gamma"));
+    await c.expectMessage("client code changed: false");
+    expect(await clientBundle(dev, "/other")).not.toMatch(/BETA|GAMMA/);
+
+    // The server has it already, so only the barrel of the browser changes.
+    await dev.patch("routes/index.js", { find: "(Alpha, ", replace: "(Gamma, " });
+    await c.expectMessage("client code changed: true");
+    expect(await clientBundle(dev, "/other")).toContain("GAMMA");
+  },
+});
+
 devTest("barrel optimization: multi-file imports preserved across rebuilds", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
@@ -2599,8 +3198,8 @@ devTest("a CommonJS module can use the automatic JSX runtime", {
 });
 // The dev server builds its define table from the env map once. Assigning to a proxy variable frees the map's value.
 const startupProxy = "http://proxy-at-startup.example:8080/" + Buffer.alloc(120, "a").toString();
-async function clientBundle(dev: Dev) {
-  const html = await dev.fetch("/").text();
+async function clientBundle(dev: Dev, url = "/") {
+  const html = await dev.fetch(url).text();
   const scripts = [...html.matchAll(/src="([^"]+\.js)"/g)];
   expect(scripts).toHaveLength(1);
   return dev.fetch(scripts[0][1]).text();

@@ -8,7 +8,7 @@ use super::*;
 
 bun_bundler::link_impl_DevServerHandle! {
     Bake for DevServer => |this| {
-        barrel_needed_exports() => &raw mut (*this).barrel_needed_exports,
+        barrel_needed_exports(side) => &raw mut (*this).barrel_needed_exports[side as usize],
         log_for_resolution_failures(abs_path, graph) => {
             match (*this).get_log_for_resolution_failures(abs_path, graph) {
                 Ok(log) => log,
@@ -60,11 +60,11 @@ bun_bundler::link_impl_DevServerHandle! {
             finalized
         },
         register_barrel_with_deferrals(path) => {
-            (*this).barrel_files_with_deferrals.insert(path, ());
+            (*this).barrel_files_with_deferrals.entry_ref(path).or_default();
             Ok(())
         },
-        register_barrel_export(barrel_path, alias) => {
-            let needed = (*this).barrel_needed_exports.entry_ref(barrel_path).or_default();
+        register_barrel_export(side, barrel_path, alias) => {
+            let needed = (*this).barrel_needed_exports[side as usize].entry_ref(barrel_path).or_default();
             needed.fetch_put(alias, ());
         },
     }

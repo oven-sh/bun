@@ -442,13 +442,13 @@ pub(crate) struct DevServer {
     pub(crate) graphs: Graphs,
     /// Barrel files with deferred (is_unused) import records. These files must
     /// be re-parsed on every incremental build because the set of needed exports
-    /// may have changed. Populated by applyBarrelOptimization.
-    pub(crate) barrel_files_with_deferrals: bun_collections::StringArrayHashMap<()>,
-    /// Accumulated barrel export requests across all builds. Maps barrel file
-    /// path → set of export names that have been requested. This ensures that
-    /// when a barrel is re-parsed in an incremental build, exports requested
-    /// by non-stale files (from previous builds) are still kept.
-    pub(crate) barrel_needed_exports: bun_collections::StringArrayHashMap<StringHashMap<()>>,
+    /// may have changed. Populated by applyBarrelOptimization. The value is the
+    /// hash of the source in the last build of each `Side`.
+    pub(crate) barrel_files_with_deferrals: bun_collections::StringArrayHashMap<[u64; 2]>,
+    /// Indexed by `Side`. Maps barrel file path → set of export names that any
+    /// build requested or had live. This ensures that when a barrel is re-parsed
+    /// in an incremental build, exports needed by non-stale files are still kept.
+    pub(crate) barrel_needed_exports: [bun_collections::StringArrayHashMap<StringHashMap<()>>; 2],
     /// This acts as a duplicate of the lookup table in uws, but only for HTML routes
     /// Used to identify what route a connected WebSocket is on, so that only
     /// the active pages are notified of a hot updates.

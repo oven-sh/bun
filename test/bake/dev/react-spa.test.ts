@@ -944,6 +944,72 @@ test("bun bake hydrates a .tsx page, and Fast Refresh keeps its state after an e
   await client.expectElemText("button", "clicks 2");
 });
 
+// https://github.com/oven-sh/bun/issues/47857
+test("Fast Refresh keeps the state of a component that imports the same barrel file as the entry point", async () => {
+  const page = (imports: string, title: string) => `
+    import { useState } from "react";
+    import { ${imports} } from "router";
+    const title = ${title};
+    export function Page() {
+      const [count, setCount] = useState(0);
+      useNavigate();
+      return <button onClick={() => setCount(count + 1)}>{title + " " + count}</button>;
+    }
+  `;
+  using dir = tempDir("fast-refresh-barrel", {
+    "app/index.html": emptyHtmlFile({ scripts: ["./main.tsx"], body: `<div id="root"></div>` }),
+    "app/main.tsx": `
+      import { createRoot } from "react-dom/client";
+      import { RouterProvider } from "router";
+      import { Page } from "./page.tsx";
+      createRoot(document.getElementById("root")!).render(<RouterProvider element={<Page />} />);
+    `,
+    "app/page.tsx": page("useNavigate", `"first"`),
+    // Has the shape of react-router@8.
+    "app/node_modules/router/package.json": JSON.stringify({ name: "router", main: "index.js", sideEffects: false }),
+    "app/node_modules/router/index.js": `
+      "use client";
+      import { RouterProvider } from "./components.js";
+      import { useNavigate } from "./hooks.js";
+      import { href } from "./href.js";
+      import { createCookie } from "./cookies.js";
+      export { RouterProvider, createCookie, href, useNavigate };
+    `,
+    "app/node_modules/router/components.js": `export const RouterProvider = ({ element }) => element;`,
+    "app/node_modules/router/hooks.js": `export const useNavigate = () => {};`,
+    "app/node_modules/router/href.js": `export const href = path => "/" + path;`,
+    "app/node_modules/router/cookies.js": `export const createCookie = () => {};`,
+  });
+  symlinkSync(join(import.meta.dir, "../../node_modules"), join(String(dir), "node_modules"), "junction");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.html", "--port=0"],
+    cwd: join(String(dir), "app"),
+    env: { ...bunEnv, NO_COLOR: "1" },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let text = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of proc.stdout) {
+    text += decoder.decode(chunk);
+    if (/url: \S+/.test(text)) break;
+  }
+  const url = text.match(/url: (\S+)/)![1];
+
+  await using client = new Client(url, { hmr: true });
+  await client.waitForPageLoad();
+  await client.expectElemText("button", "first 0");
+  await client.click("button");
+  await client.click("button");
+  await client.expectElemText("button", "first 2");
+
+  // One write each, longer than what it replaces: the server must not find half of the file.
+  writeFileSync(join(String(dir), "app/page.tsx"), page("useNavigate", `"second"`), { flag: "r+" });
+  await client.expectElemText("button", "second 2");
+  writeFileSync(join(String(dir), "app/page.tsx"), page("useNavigate, href", `href("third")`), { flag: "r+" });
+  await client.expectElemText("button", "/third 2");
+});
+
 test("bun bake hydrates a page with server props, and loads it again when only its data changes", async () => {
   using dir = tempDir("bake-hydrate-props", {
     "app/data.ts": `export const start = 5;`,

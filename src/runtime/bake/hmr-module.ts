@@ -419,6 +419,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     }
     const exportsBefore = mod.exports;
     mod.imports = depsList.map(getEsmExports);
+    const shouldPatchImporters = !mod.selfAccept || mod.selfAccept === implicitAcceptFunction;
     try {
       load(mod);
     } catch (e) {
@@ -428,6 +429,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     }
     mod.imports = depsList;
     finishESMExports(mod, exportsBefore);
+    if (shouldPatchImporters) patchImporters(mod);
     mod.state = State.Loaded;
   }
 
@@ -733,8 +735,12 @@ function acceptedIdOf(id: Id): Id {
   return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
 }
 
-/** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
-function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
+/** Also moves source maps to `sourceMapId`, lets modules that have `data` accept, and makes `relinked` stale. */
+function findBoundaries(
+  modules: Record<Id, UnloadedModule>,
+  relinked: Id[],
+  sourceMapId: SourceMapURL | undefined,
+): HotUpdate {
   const toReload = new Set<HMRModule>();
   const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
@@ -752,6 +758,12 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
 
     const existing = registry.get(key);
     if (!existing) continue;
+
+    // Runs again for the next module that loads it. A pending load would end by marking the old code as loaded.
+    if (existing.state !== State.Pending && relinked.includes(key)) {
+      existing.state = State.Stale;
+      continue;
+    }
 
     toReload.add(existing);
 
@@ -925,8 +937,11 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   return promises;
 }
 
-/** Called when modules are replaced. */
-export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
+/**
+ * Called when modules are replaced.
+ * @param relinked Barrel files among `modules` with the same source, of which the bundler left out fewer re-exports.
+ */
+export async function replaceModules(modules: Record<Id, UnloadedModule>, relinked: Id[], sourceMapId?: SourceMapURL) {
   Object.assign(unloadedModuleRegistry, modules);
 
   compileModuleSources(modules);
@@ -935,7 +950,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 
   emitEvent("bun:beforeUpdate", null);
 
-  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
+  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, relinked, sourceMapId);
 
   // If roots were hit, print a nice message before reloading.
   if (failures) reportFailures(failures);

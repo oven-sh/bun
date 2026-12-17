@@ -115,8 +115,8 @@ pub(crate) struct File {
     pub(crate) kind: FileKind,
     /// If the file has an error, the failure can be looked up in `Graphs::bundling_failures`.
     pub(crate) failed: bool,
-    /// Hash of the JavaScript of the last build that succeeded.
-    code_hash: u64,
+    /// Hash of the JavaScript of the last build that succeeded. The second is for the SSR graph's copy.
+    code_hash: [u64; 2],
     /// Whether that build changed the JavaScript.
     code_changed: bool,
     // ── server-side ────────────────────────────────────────────────────
@@ -154,10 +154,23 @@ impl File {
         }
     }
 
-    fn set_code(&mut self, code: &[u8]) {
+    /// The server and SSR graphs share one record per file. Only a JS record tracks which graph bundled it.
+    pub(crate) fn is_bundled_for(&self, graph: bake::Graph) -> bool {
+        match graph {
+            bake::Graph::Client => true,
+            bake::Graph::Server => self.kind != FileKind::Js || self.is_rsc,
+            bake::Graph::Ssr => self.kind != FileKind::Js || self.is_ssr,
+        }
+    }
+
+    pub(crate) fn has_code(&self, code: &[u8], graph: bake::Graph) -> bool {
+        self.code_hash[usize::from(graph == bake::Graph::Ssr)] == bun_wyhash::hash(code)
+    }
+
+    fn set_code(&mut self, code: &[u8], graph: bake::Graph) {
         let hash = bun_wyhash::hash(code);
-        self.code_changed = self.code_hash != hash;
-        self.code_hash = hash;
+        let previous = &mut self.code_hash[usize::from(graph == bake::Graph::Ssr)];
+        self.code_changed = core::mem::replace(previous, hash) != hash;
     }
 
     /// Frees what a client file holds; a css root stays one. Returns whether it was a css child.
@@ -177,7 +190,7 @@ impl Default for File {
         Self {
             kind: FileKind::Unknown,
             failed: false,
-            code_hash: 0,
+            code_hash: [0; 2],
             code_changed: false,
             is_rsc: false,
             is_ssr: false,
@@ -207,6 +220,19 @@ pub(crate) struct CurrentChunkSourceMapData {
 pub(crate) enum ProcessMode {
     Normal,
     Css,
+}
+
+/// A build also has files that nobody saved: barrels, what `onResolve` names, and what a stylesheet refers to.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ModuleUpdate {
+    /// The file or its importers have to accept it.
+    Edited,
+    /// The first build for its graph, which also has every importer in that graph.
+    Added,
+    /// Not saved, and the same code. Left out of the hot update.
+    Unchanged,
+    /// A barrel with the same source, in which more re-exports are live.
+    Relinked,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -264,7 +290,10 @@ pub(crate) struct TakeJSBundleOptionsClient<'a> {
 
 pub(crate) enum ClientChunk<'a> {
     InitialResponse(InitialResponse<'a>),
-    HmrChunk,
+    HmrChunk {
+        /// Module IDs, see `ModuleUpdate::Relinked`.
+        relinked: &'a [&'a [u8]],
+    },
 }
 
 pub(crate) struct InitialResponse<'a> {
@@ -342,6 +371,16 @@ impl Graphs {
             AnyFileIndex::Client(index) => &self.client.bundled_files.keys()[index.get() as usize],
             AnyFileIndex::Server(index) => &self.server.bundled_files.keys()[index.get() as usize],
         }
+    }
+
+    /// The record of a file, and whether it is stale.
+    pub(crate) fn get_file(&self, abs_path: &[u8], graph: bake::Graph) -> Option<(&File, bool)> {
+        let (files, stale_files) = match graph.side() {
+            Side::Client => (&self.client.bundled_files, &self.client.stale_files),
+            Side::Server => (&self.server.bundled_files, &self.server.stale_files),
+        };
+        let index = files.get_index(abs_path)?;
+        Some((&files.values()[index], stale_files.is_set(index)))
     }
 }
 
@@ -600,6 +639,7 @@ impl DevServer {
         index: bun_ast::Index,
         content: ReceiveChunkContent,
         server_graph: ServerGraph,
+        update: ModuleUpdate,
     ) {
         self.graph_safety_lock.assert_locked();
         let graph = &mut self.graphs.server;
@@ -664,8 +704,17 @@ impl DevServer {
 
         let graph = &mut self.graphs.server;
         if let ReceiveChunkContent::Js { code, source_map } = content {
+            if update == ModuleUpdate::Unchanged {
+                return;
+            }
             let code_len = code.len();
-            graph.bundled_files.values_mut()[file_index.get() as usize].set_code(&code);
+            graph.bundled_files.values_mut()[file_index.get() as usize].set_code(
+                &code,
+                match server_graph {
+                    ServerGraph::Rsc => bake::Graph::Server,
+                    ServerGraph::Ssr => bake::Graph::Ssr,
+                },
+            );
             let line_count = strings::count_char(&code, b'\n') as u32;
             graph.current_chunk_code.push(code);
             graph.current_chunk_len += code_len;
@@ -694,6 +743,7 @@ impl DevServer {
         ctx: &mut HotUpdateContext<'_>,
         index: bun_ast::Index,
         content: ReceiveChunkContent,
+        update: ModuleUpdate,
     ) {
         self.graph_safety_lock.assert_locked();
         let graph = &mut self.graphs.client;
@@ -701,7 +751,7 @@ impl DevServer {
 
         let file = &mut graph.bundled_files.values_mut()[file_index.get() as usize];
         if let ReceiveChunkContent::Js { code, .. } = &content {
-            file.set_code(code);
+            file.set_code(code, bake::Graph::Client);
         }
         let File {
             failed,
@@ -775,7 +825,9 @@ impl DevServer {
             content: new_content,
         };
 
-        if let Some(len) = code_len {
+        if let Some(len) = code_len
+            && update != ModuleUpdate::Unchanged
+        {
             graph.current_chunk_parts.push(file_index);
             graph.current_chunk_len += len;
         }
@@ -817,6 +869,7 @@ impl Graphs {
         ctx: &mut HotUpdateContext<'_>,
         mode: ProcessMode,
         bundle_graph_index: impl Into<bun_ast::Index>,
+        update: ModuleUpdate,
     ) -> Result<(), crate::Error>
     where
         Self: AsMut<IncrementalGraph<SIDE>>,
@@ -884,9 +937,12 @@ impl Graphs {
         // see a stale reference.
         self.as_mut().edge_lists[file_index.get() as usize].first_import = None;
 
+        let mut imports_changed = quick_lookup.count() > quick_lookup_values_to_care_len;
+
         // '.seen = false' means an import was removed and should be freed.
         for val in &quick_lookup.values()[0..quick_lookup_values_to_care_len] {
             if !val.seen {
+                imports_changed = true;
                 self.incremental_result.had_adjusted_edges = true;
                 let graph = self.as_mut();
                 graph.disconnect_edge_from_dependency_list(val.edge_index);
@@ -894,15 +950,28 @@ impl Graphs {
             }
         }
 
-        self.as_mut().edge_lists[file_index.get() as usize].first_import = new_imports;
+        let graph = self.as_mut();
+        graph.edge_lists[file_index.get() as usize].first_import = new_imports;
 
-        // Follow this file to the route / HMR root to mark it stale.
-        self.trace_dependencies(
-            file_index,
-            ctx.gts,
-            TraceDependencyGoal::StopAtBoundary,
-            file_index,
-        );
+        let affects_routes = match update {
+            ModuleUpdate::Edited => true,
+            // The trace of an importer marks the routes, but does not visit a boundary that it imports.
+            ModuleUpdate::Added => graph
+                .get_file_by_index(file_index)
+                .stops_dependency_trace(SIDE),
+            // The import of a stylesheet is not in the code.
+            ModuleUpdate::Unchanged => imports_changed,
+            ModuleUpdate::Relinked => false,
+        };
+        if affects_routes {
+            // Follow this file to the route / HMR root to mark it stale.
+            self.trace_dependencies(
+                file_index,
+                ctx.gts,
+                TraceDependencyGoal::StopAtBoundary,
+                file_index,
+            );
+        }
         Ok(())
     }
 
@@ -1634,6 +1703,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             let dep = self.edges[edge_index.get() as usize];
             it = dep.next_dependency;
             debug_assert_eq!(dep.imported.get(), index.get());
+            self.stale_files.set(dep.dependency.get() as usize);
             let key = &self.bundled_files.keys()[dep.dependency.get() as usize];
             let file = &self.bundled_files.values()[dep.dependency.get() as usize];
             let loader = file
@@ -1794,7 +1864,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
         let runtime: bake::HmrRuntime = match options.chunk {
             ClientChunk::InitialResponse(_) => bake::get_hmr_runtime(Side::Client),
-            ClientChunk::HmrChunk => bake::HmrRuntime {
+            ClientChunk::HmrChunk { .. } => bake::HmrRuntime {
                 code: bun_core::zstr!("self[Symbol.for(\"bun:hmr\")]({\n"),
                 line_count: 1,
             },
@@ -1868,14 +1938,22 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 }
                 end_list.extend_from_slice(b"\n})");
             }
-            ClientChunk::HmrChunk => {
+            ClientChunk::HmrChunk { relinked } => {
                 end_list.extend_from_slice(b"}, \"");
                 let _ = write!(
                     end_list,
                     "{}",
                     bun_core::fmt::hex_lower(&options.script_id.get().to_ne_bytes())
                 );
-                end_list.extend_from_slice(b"\")");
+                end_list.extend_from_slice(b"\", [");
+                for id in *relinked {
+                    bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
+                        id,
+                        &mut end_list,
+                    )?;
+                    end_list.push(b',');
+                }
+                end_list.extend_from_slice(b"])");
             }
         }
         // sourceMappingURL footer (client only).

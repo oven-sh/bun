@@ -193,6 +193,32 @@ devTest("asset referenced in css", {
     await dev.fetch(extractCssUrl(backgroundImage)).expectFile(imageFixtures.bun2);
   },
 });
+devTest("a save of a stylesheet is not a save of the asset it refers to", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: ["styles.css"],
+      scripts: ["index.ts"],
+      body: `<img src="./bun.png">`,
+    }),
+    "index.ts": `
+      import url from "./bun.png";
+      console.log(typeof url);
+    `,
+    "styles.css": `
+      body {
+        background-image: url(./bun.png);
+        color: red;
+      }
+    `,
+    "bun.png": imageFixtures.bun,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string");
+    await dev.patch("styles.css", { find: "red", replace: "green" });
+    await c.style("body").color.expect.toBe("green");
+  },
+});
 devTest("syntax error crash", {
   files: {
     "styles.css": `

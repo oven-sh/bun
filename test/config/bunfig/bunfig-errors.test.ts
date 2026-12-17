@@ -33,6 +33,50 @@ describe.concurrent("bunfig.toml type-mismatch error messages", () => {
   });
 });
 
+describe.concurrent("bunfig.toml invalid-value error messages name every accepted value", () => {
+  const settings: { key: string; accepted: string[]; rejected: string[]; error: string }[] = [
+    {
+      key: "prefer",
+      accepted: [`"online"`, `"offline"`, `"latest"`],
+      rejected: [`"bogus"`],
+      error: `error: Invalid prefer setting, must be "online", "offline" or "latest"`,
+    },
+    {
+      key: "auto",
+      accepted: [`true`, `false`, `"auto"`, `"force"`, `"fallback"`, `"disable"`],
+      // A string that is not a setting and a value of another type take different paths.
+      rejected: [`"bogus"`, `5`],
+      error: `error: Invalid auto install setting, must be true, false, "auto", "force", "fallback" or "disable"`,
+    },
+  ];
+
+  async function runWithInstallSetting(key: string, value: string) {
+    using dir = tempDir("bunfig-invalid-value", { "bunfig.toml": `[install]\n${key} = ${value}\n` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", "console.log('ran')"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, error: stderr.split("\n").find(line => line.startsWith("error:")), exitCode };
+  }
+
+  const rejectedCases = settings.flatMap(setting => setting.rejected.map(value => ({ ...setting, value })));
+  test.each(rejectedCases)("install.$key = $value", async ({ key, value, accepted, error }) => {
+    const result = await runWithInstallSetting(key, value);
+    expect(result).toEqual({ stdout: "", error, exitCode: 1 });
+    // Each value that the next test shows bun accepts is in the message.
+    expect(accepted.filter(name => !result.error!.includes(name))).toEqual([]);
+  });
+
+  const acceptedCases = settings.flatMap(({ key, accepted }) => accepted.map(value => [key, value]));
+  test.each(acceptedCases)("install.%s = %s is accepted", async (key, value) => {
+    expect(await runWithInstallSetting(key, value)).toEqual({ stdout: "ran\n", error: undefined, exitCode: 0 });
+  });
+});
+
 // bun builds every config path in a stack buffer of MAX_PATH_BYTES (the platform's
 // PATH_MAX, see bun_core), so the longest path it can hold is MAX_PATH_BYTES - 1
 // bytes plus the NUL terminator. Paths that do not fit used to overflow the buffer

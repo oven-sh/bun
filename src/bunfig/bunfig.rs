@@ -898,7 +898,7 @@ impl Parser<'_, '_> {
                             None => {
                                 self.add_error(
                                     auto_install_expr.loc,
-                                    b"Invalid auto install setting, must be true, false, \"force\", \"fallback\" or \"disable\"",
+                                    b"Invalid auto install setting, must be true, false, \"auto\", \"force\", \"fallback\" or \"disable\"",
                                 )?;
                                 return Ok(());
                             }
@@ -912,7 +912,7 @@ impl Parser<'_, '_> {
                     } else {
                         self.add_error(
                             auto_install_expr.loc,
-                            b"Invalid auto install setting, must be true, false, \"force\", \"fallback\" or \"disable\"",
+                            b"Invalid auto install setting, must be true, false, \"auto\", \"force\", \"fallback\" or \"disable\"",
                         )?;
                         return Ok(());
                     }
@@ -925,7 +925,7 @@ impl Parser<'_, '_> {
                     } else {
                         self.add_error(
                             prefer_expr.loc,
-                            b"Invalid prefer setting, must be one of online or offline",
+                            b"Invalid prefer setting, must be \"online\", \"offline\" or \"latest\"",
                         )?;
                     }
                 }

@@ -127,6 +127,30 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: super() can return the same object again", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-same-object", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        let value = ["outer"], only: any;
+        class Base { constructor() { return (only ??= this); } }
+        class Shadowed extends Base {
+          ${decorator} field = value;
+          constructor(value: string) { super(); }
+        }
+        new Shadowed("own");
+        console.log(JSON.stringify(new Shadowed("own")), Reflect.ownKeys(Shadowed.prototype));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(stdout).toBe('{"field":["outer"]} [ "constructor" ]\n');
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("a constructor keeps its `arguments` if the key of a decorated field uses that name", async () => {
     using dir = tempDir("udfcf-arguments", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
@@ -138,14 +162,14 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
             @dec [arguments[0]] = 1;
             constructor(..._args: any[]) { this.count = arguments.length; }
           }
-          return new C("k", 2).count;
+          return new C("k", 2);
         }
-        console.log(make("k"));
+        console.log(JSON.stringify(make("k")));
       `,
     });
     const { stdout, stderr, exitCode } = await run(String(dir));
     expect(stderr).toBe("");
-    expect(stdout).toBe("2\n");
+    expect(JSON.parse(stdout)).toEqual({ k: 1, count: 2 });
     expect(exitCode).toBe(0);
   });
 

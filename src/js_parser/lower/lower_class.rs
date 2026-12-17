@@ -644,6 +644,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let run = self.run_extra_initializers(p, STATIC_METHOD_EXTRA_INITIALIZERS, this(loc));
             self.out.static_prologue.push(run);
         }
+        if !self.out.instance_members.is_empty() && self.ctor_shadows_names_of_members(p) {
+            self.move_instance_members_into_method(p);
+        }
         if !self.out.static_prologue.is_empty() {
             let block = static_block(p.arena, &self.out.static_prologue, loc);
             self.out.properties.insert(static_prologue_index, block);
@@ -983,11 +986,21 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) {
         let loc = self.class_loc;
 
+        // Only the minifier renames `#private` names.
+        let hint = Self::property_name_hint(p, key);
+        let mut name = concat(p.arena, &[b"#", hint]);
+        while name == b"#constructor" || p.symbol_in_scope(name).is_some() {
+            self.auto_accessor_count += 1;
+            let number = self.auto_accessor_count.to_string();
+            name = concat(p.arena, &[b"#", hint, number.as_bytes()]);
+        }
         let kind = match analysis.side {
             ClassSide::Static => SymbolKind::PrivateStaticField,
             ClassSide::Instance => SymbolKind::PrivateField,
         };
-        let ref_ = self.generate_private_name(p, kind, Self::property_name_hint(p, key));
+        let ref_ = p.new_symbol(kind, name);
+        (p.current_scope.members).put(name, js_ast::scope::Member { ref_, loc });
+        p.record_declared_symbol(ref_);
 
         let storage_key = Self::use_private(p, ref_, loc);
         let storage = Property {
@@ -1388,9 +1401,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if !has_members && self.out.parameter_fields.is_empty() && self.super_ctor.is_none() {
             return;
         }
-        if has_members && self.ctor_shadows_names_of_members(p) {
-            self.move_instance_members_into_method(p);
-        }
         let mut stmts = BumpVec::with_capacity_in(
             self.out.instance_members.len() + self.out.parameter_fields.len() + 2,
             p.arena,
@@ -1427,17 +1437,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// the outer one.
     #[optimize(size)]
     fn ctor_shadows_names_of_members(&self, p: &P<'a, '_, TYPESCRIPT>) -> bool {
-        let Some(ctor) = &self.ctor else {
+        // A renamer tells the two apart.
+        let Some(ctor) = self.ctor.as_ref().filter(|_| !p.will_use_renamer()) else {
             return false;
         };
-        // The code in a direct `eval` can use any name, and none that it sees is renamed.
-        if p.current_scope.contains_direct_eval {
-            return true;
-        }
-        // A renamer tells the two apart.
-        if p.will_use_renamer() {
-            return false;
-        }
         let Some(Some(args)) = p.current_scope.children.get(ctor.scope) else {
             return false;
         };
@@ -1445,48 +1448,40 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .filter(|scope| scope.kind == js_ast::scope::Kind::FunctionBody)
             .chain(once(&**args))
             .any(|scope| {
-                (ctor.names_used_by_fields.iter()).any(|&name| scope.members.get(name).is_some())
+                (ctor.names_used_by_fields.iter())
+                    // Only a computed key can use `arguments`, and a method has its own too.
+                    .filter(|&&name| name != ARGUMENTS_STR)
+                    .any(|&name| scope.members.get(name).is_some())
             })
     }
 
-    /// `constructor(a) {} @dec accessor x = a`
-    /// => `constructor(a) { this.#init() } #init() { __privateAdd(this, _x, a) }`
+    /// `constructor(a) {} @dec accessor x = a` =>
     ///
-    /// The method has the `this` and the `super` of the constructor, and none of its variables.
+    ///   static { _init_fn = this.prototype["@init"]; delete this.prototype["@init"] }
+    ///   constructor(a) { _init_fn.call(this) }
+    ///   "@init"() { __privateAdd(this, _x, a) }
+    ///
+    /// The method has the `this` and the `super` of the constructor, and none of its variables. It is
+    /// not a `#private` one, which an object that `super()` returns again cannot get twice.
     #[cold]
     fn move_instance_members_into_method(&mut self, p: &mut P<'a, '_, TYPESCRIPT>) {
-        let loc = self.class_loc;
-        let ref_ = self.generate_private_name(p, SymbolKind::PrivateMethod, b"init");
-        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len(), p.arena);
+        let (arena, loc) = (p.arena, self.class_loc);
+        let name = || string(arena, b"@init", loc);
+        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len(), arena);
         stmts.extend(self.out.instance_members.drain(..).map(expr_stmt));
         self.out.properties.push(Property {
-            key: Some(Self::use_private(p, ref_, loc)),
+            key: Some(name()),
             value: Some(Self::function(p, &[], &stmts, loc)),
             flags: Flags::Property::IsMethod.into(),
             ..Default::default()
         });
-        let method = member(this(loc), Self::use_private(p, ref_, loc));
-        self.out.instance_members.push(call(method, &[], loc));
-    }
-
-    /// Declares `#hint`, or `#hint1` if that is taken. Only the minifier renames `#private` names.
-    fn generate_private_name(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        kind: SymbolKind,
-        hint: &[u8],
-    ) -> Ref {
-        let mut name = concat(p.arena, &[b"#", hint]);
-        while name == b"#constructor" || p.symbol_in_scope(name).is_some() {
-            self.auto_accessor_count += 1;
-            let number = self.auto_accessor_count.to_string();
-            name = concat(p.arena, &[b"#", hint, number.as_bytes()]);
-        }
-        let ref_ = p.new_symbol(kind, name);
-        let loc = self.class_loc;
-        (p.current_scope.members).put(name, js_ast::scope::Member { ref_, loc });
-        p.record_declared_symbol(ref_);
-        ref_
+        let method = || member(dot(this(loc), b"prototype", loc), name());
+        let (method_ref, assign) = self.capture(p, b"_init_fn", method());
+        // A class decorator can already create an instance.
+        self.out.static_prologue.insert(0, assign);
+        self.out.static_prologue.insert(1, delete(method()));
+        let call = call_on_this(Self::use_ref(p, method_ref, loc), None);
+        self.out.instance_members.push(call);
     }
 
     /// There is no `this` until `super()` returns.

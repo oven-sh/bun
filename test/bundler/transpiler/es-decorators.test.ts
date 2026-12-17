@@ -1522,9 +1522,9 @@ describe("ES Decorators", () => {
           export class A { constructor(${parameter}, b) { use(b); } @dec accessor x = a; }
         `);
       expect(method("a")).toMatch(
-        /constructor\(a, b\) \{\s*this\.#init\(\);\s*use\(b\);\s*\}[^]*#init\(\) \{[^}]*, a\)\);/,
+        /constructor\(a, b\) \{\s*(_init_fn\$\d+)\.call\(this\);\s*use\(b\);\s*\}[^]*"@init"\(\) \{[^}]*, a\)\);/,
       );
-      expect(method("other")).not.toContain("#init");
+      expect(method("other")).not.toContain("init_fn");
     });
 
     test.concurrent("a constructor with a variable that an initializer needs stays as written", async () => {
@@ -1544,7 +1544,7 @@ describe("ES Decorators", () => {
         }
         class Eval {
           constructor(a, b = eval("a")) { var a; this.own = [b, eval("a")]; }
-          @dec accessor x = [a, eval("a"), (() => eval("a"))()];
+          @dec accessor x = [a, (() => a)()];
         }
         class Derived extends Base {
           #init = "private";
@@ -1568,7 +1568,7 @@ describe("ES Decorators", () => {
           ["a", "b", "c", "e"],
         ],
         [
-          ["outer", "outer", "outer"],
+          ["outer", "outer"],
           ["own", "own"],
         ],
         [

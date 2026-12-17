@@ -906,8 +906,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `[x][0] = v`, `delete [x][0]` and `[x][0]()` use the temporary.
         if p.options.features.minify_syntax
             && !used_as.is_assigned_or_deleted()
-            && !used_as.is_callee()
             && let Some(item) = p.fold_index_of_literal(expr.loc, &e_)
+            && (!used_as.is_callee()
+                || used_as == UsedAs::CallTarget && p.is_resolved_when_called(&item))
         {
             *e = item;
             return out;
@@ -1048,12 +1049,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"",
                     );
 
-                    // "delete a" is a SyntaxError in an ES module. It is false for a declared variable.
+                    // "delete a" is a SyntaxError in an ES module, and in a bundle that starts with the
+                    // "use strict" of another file. It is false for a declared variable.
                     if let Data::EIdentifier(id) = e_.value.data
-                        && p.is_strict_mode_output_format()
+                        && p.options.bundle
                         && !id.must_keep_due_to_with_stmt()
                         && p.symbols[id.ref_.inner_index() as usize].kind
                             != js_ast::symbol::Kind::Unbound
+                        // A later sloppy "eval" can declare a variable that shadows it
+                        && (p.is_strict_mode_output_format() || !p.reassignments.calls_eval)
                     {
                         p.ignore_usage(id.ref_);
                         *e = p.new_expr(E::Boolean { value: false }, expr.loc);
@@ -2136,6 +2140,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 *e = minified;
                 return;
             }
+        }
+    }
+
+    /// Whether `e_call` only recognizes "item" when it is the callee itself. None of these
+    /// read `this`, so "[item][0]()" can become "item()", which no longer passes the array.
+    fn is_resolved_when_called(&self, item: &Expr) -> bool {
+        match item.data {
+            Data::ERequireCallTarget | Data::ERequireResolveCallTarget => true,
+            // "feature" from "bun:bundle"
+            Data::EIdentifier(id) => id.ref_.eql(self.bundler_feature_flag_ref),
+            _ => self.macro_ref_of(item).is_some(),
         }
     }
 

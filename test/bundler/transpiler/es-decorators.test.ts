@@ -1554,6 +1554,15 @@ describe("ES Decorators", () => {
   // are evaluated in the key of their member, a leading static block applies
   // them, and what runs between two instance fields rides in the next one.
   describe("members stay where they are written", () => {
+    test.concurrent("the text of a decorated private method is an expression", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const rebuild = fn => new Function("return " + fn)();
+        class A { @rebuild #add(a, b) { return a + b } sum = this.#add(1, 2) }
+        console.log(new A().sum);
+      `);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+    });
+
     test.concurrent("undecorated fields initialize in source order next to decorated fields", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const dec = (v, ctx) => {}; const log = (s) => (console.log("init", s), s);

@@ -627,6 +627,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// the class's own binding, which throws as the immutable binding does.
     pub(crate) decorated_class_names: List<'a, (Ref, Ref)>,
     pub(crate) super_ctor: Option<crate::lower::lower_class::SuperCtor>,
+    pub(crate) last_super_loc: bun_ast::Loc,
 
     // When bundling, hoisted top-level local variables declared with "var" in
     // nested scopes are moved up to be declared in the top-level scope instead.
@@ -8643,6 +8644,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             temp_ref_count: 0,
             decorated_class_names: BumpVec::new_in(arena),
             super_ctor: None,
+            last_super_loc: bun_ast::Loc::EMPTY,
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),

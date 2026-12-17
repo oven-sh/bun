@@ -1193,11 +1193,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// A `#private` method cannot be replaced, so the name becomes an accessor for `fn_ref`.
-    /// Returns the function as written, which is defined as a public method to keep its `super`:
+    /// Returns the function as written. If it may use `super`, it is defined as a public method first:
     ///
     ///   static { _m = this.prototype["@#m"]; delete this.prototype["@#m"] }
-    ///   "@#m"() {}
     ///   get #m() { return _m_fn }
+    ///   "@#m"() {}
     #[optimize(size)]
     fn lower_private_method(
         &mut self,
@@ -1207,6 +1207,23 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         hint: &[u8],
         fn_ref: Ref,
     ) -> Expr {
+        let (like, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
+        match analysis.kind {
+            ElementKind::Getter => self.push_getter(p, like, call_on_this(function, None)),
+            ElementKind::Setter => self.push_setter(p, like, UNMAPPED, |_, value| {
+                call_on_this(function, Some(value))
+            }),
+            _ => self.push_getter(p, like, function),
+        }
+
+        if let Some(value) = prop.value
+            && let ExprData::EFunction(function) = value.data
+            && !function.func.flags.contains(Flags::Function::ContainsSuper)
+            && !p.current_scope.contains_direct_eval
+        {
+            return value;
+        }
+
         let (arena, loc) = (p.arena, self.class_loc);
         let prefix: &[u8] = match analysis.kind {
             ElementKind::Getter => b"@get #",
@@ -1229,15 +1246,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let (method_ref, assign) = self.capture(p, concat(arena, &[b"_", hint]), method());
         self.out.static_prologue.push(assign);
         self.out.static_prologue.push(delete(method()));
-
-        let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
-        match analysis.kind {
-            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
-            ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
-                call_on_this(function, Some(value))
-            }),
-            _ => self.push_getter(p, prop, function),
-        }
         Self::use_ref(p, method_ref, loc)
     }
 

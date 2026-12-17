@@ -2804,6 +2804,8 @@ pub mod flags {
 
         /// This is true if the function is a method
         IsUniqueFormalParameters,
+        /// Only set for a method.
+        ContainsSuper,
 
         /// Only applicable to function statements.
         IsExport,

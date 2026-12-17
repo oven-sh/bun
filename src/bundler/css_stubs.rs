@@ -6,8 +6,8 @@ use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
     E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
 };
-use bun_collections::{DynamicBitSet, HashMap};
-use bun_sort::SortByNumber;
+use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet, HashMap};
+use bun_core::handle_oom;
 
 use crate::Graph::{InputFile, InputFileFlags};
 use crate::mal_prelude::*;
@@ -178,7 +178,7 @@ impl LinkerContext<'_, '_> {
         let entry_bits = graph.files.items_entry_bits();
         let mut copied = DynamicBitSet::init_empty(graph.files.len())?;
         for file in live_files {
-            for other in self.files_read_by(file) {
+            for (other, _) in self.parts_read_by(file) {
                 if can_be_copied(other)
                     && !entry_bits[file as usize].eql(&entry_bits[other as usize])
                 {
@@ -205,26 +205,45 @@ impl LinkerContext<'_, '_> {
         (self.copied_css_stubs).is_set_allow_out_of_bound(file as usize, false)
     }
 
-    pub(crate) fn css_stubs_copied_into(&self, chunk: &Chunk) -> Vec<IndexInt> {
+    /// Each stub with the parts that its copy has, which stand in for its `parts_live` in this chunk.
+    pub(crate) fn css_stubs_copied_into(
+        &self,
+        chunk: &Chunk,
+    ) -> ArrayHashMap<IndexInt, AutoBitSet> {
+        let mut copies = ArrayHashMap::new();
         if self.copied_css_stubs.bit_length() == 0 {
-            return Vec::new();
+            return copies;
         }
-        let mut stubs: Vec<IndexInt> = (chunk.files_with_parts_in_chunk.keys().iter())
-            .flat_map(|&file| self.files_read_by(file))
-            .filter(|&file| self.is_copied_css_stub(file))
-            .collect();
-        stubs.sort_by_number(|&stub| self.graph.stable_source_indices[stub as usize]);
-        stubs.dedup();
-        stubs
+        let graph = &self.graph;
+        for &file in chunk.files_with_parts_in_chunk.keys() {
+            for (stub, index) in self.parts_read_by(file) {
+                if !self.is_copied_css_stub(stub) {
+                    continue;
+                }
+                let parts = &graph.ast.items_parts()[stub as usize];
+                let copy = (copies.entry(stub))
+                    .or_insert_with(|| handle_oom(AutoBitSet::init_empty(parts.len())));
+                // The default export is printed with the variable of every live name. No other part reads one.
+                let is_default = |stmt: &Stmt| matches!(stmt.data, StmtData::SExportDefault(_));
+                if graph.ast.items_module_scope()[file as usize].contains_direct_eval
+                    || (!copy.is_set(index as usize)
+                        && parts[index as usize].stmts.iter().any(is_default))
+                {
+                    *copy = handle_oom(graph.parts_live[stub as usize].clone());
+                }
+                copy.set(index as usize);
+            }
+        }
+        copies
     }
 
-    fn files_read_by(&self, file: IndexInt) -> impl Iterator<Item = IndexInt> {
+    fn parts_read_by(&self, file: IndexInt) -> impl Iterator<Item = (IndexInt, u32)> {
         let is_live = &self.graph.parts_live[file as usize];
         (self.graph.ast.items_parts()[file as usize]
             .iter()
             .enumerate())
         .filter(|&(index, _)| is_live.is_set(index))
         .flat_map(|(_, part)| part.dependencies.iter())
-        .map(|dependency| dependency.source_index.get())
+        .map(|dependency| (dependency.source_index.get(), dependency.part_index))
     }
 }

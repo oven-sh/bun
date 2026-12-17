@@ -1907,6 +1907,7 @@ describe("bundler", () => {
   for (const [name, value] of Object.entries({
     SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
     SymbolKeyOfClass: `class { [Symbol["iterator"]]() {} }`,
+    Accessor: `class { accessor a }`,
     NegativeBigInt: `-1n`,
     SpreadArray: `[...[1]]`,
   })) {

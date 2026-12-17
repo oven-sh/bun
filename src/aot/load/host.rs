@@ -1195,6 +1195,7 @@ impl LoadHost<'_> {
             atoms,
             request,
             source,
+            self.plugins.resolve_dir(&file).as_deref(),
             &|specifier, text| modules.add_text(&file, specifier, text),
         );
         source.depends_on_more_than_source |= change != TreeChange::Unchanged;
@@ -1348,7 +1349,10 @@ impl CodeHost for LoadHost<'_> {
             | CodeImportForm::Dynamic
             | CodeImportForm::ResolveOnly
             | CodeImportForm::WrittenByHost
-            | CodeImportForm::Guess => self.plugins.resolve(request),
+            | CodeImportForm::Guess => {
+                let importer_file = self.modules_with_queries.file_behind(request.importer);
+                self.plugins.resolve(request, importer_file)
+            }
         };
         match resolution {
             PluginResolution::Path(path) => return HostResolution::Path(path),
@@ -1409,10 +1413,11 @@ impl CodeHost for LoadHost<'_> {
         if !self.input.provider.has_resolve_plugins() {
             return;
         }
+        let resolve_dir = self.resolve_dir_of(importer).unwrap_or_default();
         let requests = imports.map(|(specifier, kind, form)| CodeRequest {
             specifier,
             importer,
-            directory: b"",
+            directory: &resolve_dir,
             kind,
             form,
             attributes: &[],
@@ -1433,7 +1438,8 @@ impl CodeHost for LoadHost<'_> {
                 && self.runtime_resolution(specifier).is_none()
         };
         let requests: Vec<CodeRequest<'_>> = requests.filter(is_asked_of_plugins).collect();
-        self.plugins.resolve_all(&requests);
+        let importer_file = self.modules_with_queries.file_behind(importer);
+        self.plugins.resolve_all(&requests, importer_file);
     }
 
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
@@ -1742,6 +1748,10 @@ impl CodeHost for LoadHost<'_> {
 
     fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
         LoadHost::directory_of(self, path)
+    }
+
+    fn resolve_dir_of(&self, path: &[u8]) -> Option<Vec<u8>> {
+        (self.plugins).resolve_dir(self.modules_with_queries.file_behind(path))
     }
 
     fn is_given_in_memory(&self, path: &[u8]) -> bool {

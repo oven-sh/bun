@@ -47,6 +47,10 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
+    /// The `resolveDir` that an onLoad plugin gave the importer.
+    pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
     pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
@@ -75,6 +79,8 @@ pub enum Loaded {
         contents: Cow<'static, [u8]>,
         loader: Loader,
         origin: SourceOrigin,
+        /// Where its imports resolve from, if an onLoad plugin named a directory.
+        resolve_dir: Option<Box<[u8]>>,
     },
     Deferred,
     NotFound,
@@ -87,6 +93,7 @@ impl Loaded {
                 contents,
                 loader: default_loader,
                 origin: SourceOrigin::File,
+                resolve_dir: None,
             },
             None => Loaded::NotFound,
         }
@@ -107,6 +114,8 @@ pub struct SourceFile<'a> {
 
 pub struct ComponentFile<'a> {
     pub module: ModuleName<'a>,
+    /// For `import.meta.glob`.
+    pub resolve_dir: Option<&'a [u8]>,
     pub contents: &'a [u8],
     pub loader: Loader,
     pub mode: ReactCompilerMode,
@@ -440,6 +449,7 @@ fn parse_without_bundler(
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
     options.import_meta_glob = import_meta_glob;
+    options.resolve_dir = file.resolve_dir;
     let features = &mut options.features;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;

@@ -99,7 +99,11 @@ impl DevServer {
                 if bun_resolver::is_package_path(specifier) {
                     return self.track_missing_package(import_source, specifier, renderer);
                 }
-                if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
+                if !(specifier.starts_with(b"./")
+                    || specifier.starts_with(b"../")
+                    // From the `resolveDir` of an onLoad callback.
+                    || bun_paths::is_absolute(specifier))
+                {
                     return;
                 }
             }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 e9a230b11dcb1d65a3dea4f511f3864eaeaac1a2933aa297872ef45decc992ab.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1101,15 +1101,10 @@ TLSSocket.prototype.getX509Certificate = function getX509Certificate(this: $Node
   return this._handle?.getX509Certificate?.();
 };
 
-TLSSocket.prototype[buntls] = function (host: string | null | undefined) {
+TLSSocket.prototype[buntls] = function (this: $Node.TLSSocket) {
   const ctx = this[ksecureContext];
-  // RFC 6066 forbids IP literals in SNI. Match Node.js: only default servername to host
-  // when host is not an IP. For IP hosts, pass "" so the native layer skips SNI instead of
-  // falling back to the connection host.
-  let servername = this.servername || this[kservername];
-  if (servername == null) {
-    servername = host && !net.isIP(host) ? host : "";
-  }
+  // An empty native serverName suppresses its connection-host fallback; tls.connect does not infer SNI.
+  const servername = this.servername || this[kservername] || "";
   return {
     ALPNProtocols: this.ALPNProtocols,
     checkServerIdentity: this[kcheckServerIdentity],

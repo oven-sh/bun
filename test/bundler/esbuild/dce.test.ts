@@ -1533,6 +1533,35 @@ describe("bundler", () => {
     dce: true,
     run: { stdout: "default" },
   });
+  for (const exports of ["exports", "module.exports"]) {
+    itBundled(`dce/DeadCaseUnderTypeModule-${exports}`, {
+      files: {
+        "/entry.js": `import "./lib.js"`,
+        "/lib.js": /* js */ `
+          globalThis.module = { exports: (globalThis.exports = {}) };
+          switch (1) { case 0: ${exports}.a = 2; }
+          ${exports}.a = 1;
+          console.log(${exports}.a);
+        `,
+        "/package.json": `{ "type": "module" }`,
+      },
+      run: { stdout: "1" },
+    });
+    itMinified(`dce/DeadCaseKeepsNamedExports-${exports}`, {
+      files: {
+        "/entry.js": `export { url } from "./config.js"`,
+        "/config.js": /* js */ `
+          ${exports}.url = "local";
+          ${exports}.unused = "REMOVE";
+          switch (MODE) { case "a": ${exports}.url = "REMOVE"; }
+        `,
+      },
+      define: { MODE: '"b"' },
+      dce: true,
+      runtimeFiles: { "/test.js": `import { url } from "./out.js"; console.log(url)` },
+      run: { file: "/test.js", stdout: "local" },
+    });
+  }
   itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `
@@ -2166,6 +2195,15 @@ describe("bundler", () => {
     format: "iife",
     treeShaking: true,
     bundling: false,
+  });
+  itMinified("dce/VarInConstantIfWithoutBraces", {
+    files: {
+      "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,
+      "/lib.js": `if (ON) var a = [1]; if (Date) if (ON) var b = 2; export function get() { return a + b }`,
+    },
+    define: { ON: "true" },
+    dce: true,
+    run: { stdout: "12" },
   });
   itBundled("dce/NoBundleKeepsWhatAnUnusedClassRuns", {
     files: {

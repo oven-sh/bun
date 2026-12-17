@@ -109,6 +109,12 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
         return expr;
     }
     let constant = |expr: Expr| {
+        // These never are, and finding that out walks all of their right side
+        if let ExprData::EBinary(e) = operand_of(expr, OpCode::UnNot).unwrap_or(expr).data
+            && matches!(e.op, OpCode::BinLogicalAnd | OpCode::BinLogicalOr)
+        {
+            return None;
+        }
         to_boolean_with_side_effects(&expr.data, stack_check).and_then(Known::without_side_effects)
     };
 
@@ -254,29 +260,26 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
             // Arrays with "..." spread expressions can't be unwrapped because the
             // "..." triggers code evaluation via iterators. In that case, just trim
             // the other items instead and leave the array expression there.
-            let items =
-                AstAlloc::vec_from_iter(e.items.iter().filter_map(|&item| match item.data {
+            let items: Vec<Expr> = (e.items.iter())
+                .filter_map(|&item| match item.data {
                     ExprData::EMissing(_) => None,
                     _ if ctx.should_mangle() => simplify_unused_expr(ctx, item),
                     _ => Some(item),
-                }));
+                })
+                .collect();
+            // esbuild always copies, but here a copy is not freed
+            if items.len() == e.items.len()
+                && (e.items.iter().zip(&items)).all(|(&before, &after)| is_unchanged(before, after))
+            {
+                return Some(expr);
+            }
+            let items = AstAlloc::vec_from_slice(&items);
             Some(Expr::init(E::Array { items, ..*e }, expr.loc))
         }
 
         ExprData::EObject(e) => simplify_unused_object(ctx, expr, &e),
 
-        ExprData::EIf(e) => match (
-            simplify_unused_expr(ctx, e.yes),
-            simplify_unused_expr(ctx, e.no),
-        ) {
-            // "foo() ? 1 : 2" => "foo()"
-            (None, None) => simplify_unused_expr(ctx, e.test),
-            // "foo() ? 1 : bar()" => "foo() || bar()"
-            (None, Some(no)) => Some(join_with_or(e.test, no)),
-            // "foo() ? bar() : 2" => "foo() && bar()"
-            (Some(yes), None) => Some(join_with_and(e.test, yes)),
-            (Some(yes), Some(no)) => Some(with_branches(expr, &e, yes, no)),
-        },
+        ExprData::EIf(e) => simplify_unused_conditional(ctx, expr, e),
 
         ExprData::EUnary(e) => match (e.op, e.value.data) {
             // "typeof x" must not be transformed into if "x" since doing so could
@@ -328,6 +331,38 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
     }
 }
 
+fn simplify_unused_conditional<'a>(
+    ctx: &mut impl HelperContext<'a>,
+    mut expr: Expr,
+    mut e: crate::StoreRef<E::If>,
+) -> Option<Expr> {
+    // "a ? 0 : b ? 0 : c()" => "a || b || c()". esbuild joins from the right, but it has no limit on rotations.
+    let mut tests = None;
+    let mut yes = simplify_unused_expr(ctx, e.yes);
+    while let (None, ExprData::EIf(next)) = (yes, e.no.data)
+        && operands_of(e.test, OpCode::BinComma).is_none()
+    {
+        tests = Some(tests.map_or(e.test, |tests| join_with_or(tests, e.test)));
+        (expr, e) = (e.no, next);
+        yes = simplify_unused_expr(ctx, e.yes);
+    }
+
+    let last = match (yes, simplify_unused_expr(ctx, e.no)) {
+        // "foo() ? 1 : 2" => "foo()"
+        (None, None) => simplify_unused_expr(ctx, e.test),
+        // "foo() ? 1 : bar()" => "foo() || bar()"
+        (None, Some(no)) => Some(join_with_or(e.test, no)),
+        // "foo() ? bar() : 2" => "foo() && bar()"
+        (Some(yes), None) => Some(join_with_and(e.test, yes)),
+        (Some(yes), Some(no)) => Some(with_branches(expr, &e, yes, no)),
+    };
+    match (tests, last) {
+        (None, last) => last,
+        (Some(tests), None) => simplify_unused_expr(ctx, tests),
+        (Some(tests), Some(last)) => Some(join_with_or(tests, last)),
+    }
+}
+
 fn can_unwrap(unwrap: E::CallUnwrap, args: &[Expr]) -> bool {
     match unwrap {
         E::CallUnwrap::Never => false,
@@ -373,12 +408,17 @@ fn simplify_unused_object<'a>(
             || (is_computed(property)
                 && !property.key.is_some_and(|key| key.is_primitive_literal()))
     }) {
-        let properties = AstAlloc::vec_from_iter(e.properties.iter().filter_map(|&property| {
-            if property.kind == G::PropertyKind::Spread {
+        let mut is_changed = false;
+        let properties = Vec::from_iter(e.properties.iter().filter_map(|&property| {
+            if property.kind == G::PropertyKind::Spread
+                || (is_computed(&property) && property.value.is_some_and(is_zero))
+            {
                 return Some(property);
             }
             let original = property.value?;
-            match simplify_unused_expr(ctx, original) {
+            let value = simplify_unused_expr(ctx, original);
+            is_changed |= !value.is_some_and(|value| is_unchanged(original, value));
+            match value {
                 None => is_computed(&property).then(|| G::Property {
                     flags: flags::Property::IsComputed.into(),
                     key: property.key,
@@ -388,6 +428,10 @@ fn simplify_unused_object<'a>(
                 value => Some(G::Property { value, ..property }),
             }
         }));
+        if !is_changed {
+            return Some(expr);
+        }
+        let properties = AstAlloc::vec_from_slice(&properties);
         return Some(Expr::init(E::Object { properties, ..*e }, expr.loc));
     }
 
@@ -396,6 +440,10 @@ fn simplify_unused_object<'a>(
         .fold(None, |result, value| {
             join_with_comma(result, simplify_unused_expr(ctx, value))
         })
+}
+
+fn is_zero(expr: Expr) -> bool {
+    matches!(expr.data, ExprData::ENumber(number) if number.value() == 0.0)
 }
 
 /// Never true for a symbol.
@@ -432,7 +480,9 @@ fn simplify_unused_binary<'a>(
         }
 
         // "a == 123" => "a == 0"
-        OpCode::BinLooseEq | OpCode::BinLooseNe if matches!(e.right.data, ExprData::ENumber(_)) => {
+        OpCode::BinLooseEq | OpCode::BinLooseNe
+            if matches!(e.right.data, ExprData::ENumber(_)) && !is_zero(e.right) =>
+        {
             let right = Expr::init(E::Number::new(0.0), e.right.loc);
             Some(Expr::init(E::Binary { right, ..*e }, expr.loc))
         }
@@ -977,8 +1027,12 @@ pub fn inline_spreads_of_array_literals(values: &[Expr]) -> Option<ExprNodeList>
             None => result.push(*value),
         }
     }
+    Some(result)
+}
+
+pub fn inline_spreads_in_arguments(args: &[Expr]) -> Option<ExprNodeList> {
     // V8 does not parse a call with 65,535 arguments, but it spreads more than that
-    (result.len() < 65_000).then_some(result)
+    inline_spreads_of_array_literals(args).filter(|args| args.len() < 65_000)
 }
 
 /// "{a, ...{b, c}, d}" => "{a, b, c, d}"

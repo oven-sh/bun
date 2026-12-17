@@ -502,8 +502,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stmt_expr_value: js_ast::ExprData,
     /// The offsets of the last top-level expression statement.
     pub(crate) last_expr_stmt: core::ops::Range<i32>,
-    /// See `keep_last_calls`. Each is the closing parenthesis.
-    pub(crate) last_calls: Vec<bun_ast::Loc>,
+    /// See `keep_last_calls`. Where their closing parentheses are, sorted.
+    pub(crate) last_calls: Vec<u32>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
     /// Cached by `is_use_of_variable_named_await`.
@@ -5580,7 +5580,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return false;
         }
         let body = match call.target.data {
-            _ if self.last_calls.contains(&call.close_paren_loc) => return true,
+            _ if self.is_last_call(call) => return true,
             js_ast::ExprData::EDot(_) => return true,
             js_ast::ExprData::EArrow(arrow) => arrow.body.stmts,
             js_ast::ExprData::EFunction(function) => function.func.body.stmts,

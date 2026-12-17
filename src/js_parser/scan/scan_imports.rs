@@ -37,15 +37,23 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
 
         // They can come in any order, and removing one can leave another unused.
+        let mut used: Vec<G::Decl> =
+            (locals.iter().flat_map(|local| local.decls.iter().copied())).collect();
         let mut removed_import_equals = true;
         while core::mem::take(&mut removed_import_equals) {
-            for local in locals.iter_mut().rev() {
-                local.decls.retain(|decl| {
-                    let is_unused = self.check_for_unused_ts_import_equals(decl);
-                    removed_import_equals |= is_unused;
-                    !is_unused
-                });
-            }
+            // One pass removes a whole chain if it goes the right way
+            used.reverse();
+            used.retain(|decl| {
+                let Some(value_ref) = self.check_for_unused_ts_import_equals(decl) else {
+                    return true;
+                };
+                self.ignore_usage(value_ref);
+                removed_import_equals = true;
+                false
+            });
+        }
+        for local in &mut locals {
+            (local.decls).retain(|decl| self.check_for_unused_ts_import_equals(decl).is_none());
         }
 
         for part in parts {
@@ -66,21 +74,17 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
-    fn check_for_unused_ts_import_equals(&mut self, decl: &G::Decl) -> bool {
-        let (js_ast::b::B::BIdentifier(name), Some(value)) = (decl.binding.data, decl.value) else {
-            return false;
+    /// "b" in "import a = b.c", if "a" is unused.
+    fn check_for_unused_ts_import_equals(&self, decl: &G::Decl) -> Option<js_ast::Ref> {
+        let js_ast::b::B::BIdentifier(name) = decl.binding.data else {
+            return None;
         };
 
         // Is this an identifier reference and not a require() call?
-        let Some(value_ref) = value.root_of_dot_chain() else {
-            return false;
-        };
+        let value_ref = decl.value?.root_of_dot_chain()?;
 
         let is_unused = self.symbols[name.r#ref.inner_index() as usize].use_count_estimate == 0;
-        if is_unused {
-            self.ignore_usage(value_ref);
-        }
-        is_unused
+        is_unused.then_some(value_ref)
     }
 
     /// A name that only `emitDecoratorMetadata` reads may be a type, and importing one does not link:

@@ -4931,6 +4931,22 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/OptionalLengthOfDefinedString", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Direct({ a }) { return <p>{a}{process.env?.KEY?.length}</p>; }
+        export function Local({ a }) { a(); const key = process.env["KEY"]; return <p>{a}{key?.length}</p>; }
+      `,
+    },
+    define: { "process.env.KEY": '"abc"' },
+    external: ["react", "react/*"],
+    reactCompiler: true,
+    backend: "cli",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\d* = [\w$]+\(\d+\)/g)).toHaveLength(2);
+    },
+  });
+
   // With `minify: { syntax: true }`, and always at runtime, the parser joins these into one template literal or string
   // before the compiler sees them. The joined text is a rope.
   itBundled("react-compiler/TextJoinedByTheParser", {

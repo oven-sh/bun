@@ -533,6 +533,7 @@ pub mod dir_iterator {
         /// sticky for the handle lifetime.
         name_filter: Option<Vec<u16>>,
         utf8_name: Utf8Name,
+        has_skipped_record: bool,
     }
     #[cfg(any(windows, test))]
     const MAX_NAME_UNITS: usize = 256;
@@ -558,17 +559,17 @@ pub mod dir_iterator {
             let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
             let next_entry_offset = field(offset_of!(Layout, NextEntryOffset)) as usize;
             let attributes = field(offset_of!(Layout, FileAttributes));
-            let room = match next_entry_offset {
-                0 => name.len(),
-                next => name.len().min(next.saturating_sub(header.len())),
-            };
             // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
-            let name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
+            let mut name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
                 .min(MAX_NAME_UNITS)
-                .min(room / 2)
+                .min(name.len() / 2)
                 * 2;
             let mut name_offset = offset + header.len();
             if !name_offset.is_multiple_of(2) {
+                // The next record must not move.
+                if next_entry_offset != 0 {
+                    name_len = name_len.min(next_entry_offset.saturating_sub(header.len()) / 2 * 2);
+                }
                 buf.copy_within(name_offset..name_offset + name_len, name_offset - 1);
                 name_offset -= 1;
             }
@@ -590,7 +591,15 @@ pub mod dir_iterator {
                 first: true,
                 name_filter: None,
                 utf8_name: Utf8Name::new(),
+                has_skipped_record: false,
             }
+        }
+        /// Many callers stop at an error and keep what they have, so it comes after the last entry.
+        fn end<T>(&mut self) -> Result<Option<T>> {
+            if core::mem::take(&mut self.has_skipped_record) {
+                return Err(Error::from_code(super::E::EIO, Tag::NtQueryDirectoryFile));
+            }
+            Ok(None)
         }
         fn next(&mut self, dir: Fd) -> Result<Option<IteratorResult<'_>>> {
             use bun_windows_sys::externs as w;
@@ -652,16 +661,17 @@ pub mod dir_iterator {
                     // FileName filter matches nothing; NO_MORE_FILES on
                     // subsequent calls. Both mean "done".
                     if rc == w::NTSTATUS::NO_MORE_FILES || rc == w::NTSTATUS::NO_SUCH_FILE {
-                        return Ok(None);
+                        return self.end();
                     }
                     if rc != w::NTSTATUS::SUCCESS {
                         return Err(Error::new(rc, Tag::NtQueryDirectoryFile));
                     }
                     if filled == 0 {
-                        return Ok(None);
+                        return self.end();
                     }
                     self.index = 0;
-                    self.end_index = filled;
+                    // Some drivers report more bytes than the buffer holds.
+                    self.end_index = filled.min(BUF_SIZE);
                 }
 
                 let entry_offset = self.index;
@@ -670,9 +680,9 @@ pub mod dir_iterator {
                 // call only overwrites a prefix — `[0..BUF_SIZE)` stays fully
                 // initialized for the iterator's lifetime once we reach here.
                 let buf = unsafe { self.buf.0.assume_init_mut() };
-                // Some drivers report more bytes than the buffer holds.
                 let Some(record) = Record::at(buf, entry_offset) else {
-                    self.index = self.end_index;
+                    self.has_skipped_record = true;
+                    self.index = BUF_SIZE;
                     continue;
                 };
                 self.index = if record.next_entry_offset != 0 {
@@ -747,7 +757,7 @@ pub mod dir_iterator {
         }
 
         #[test]
-        fn name_ends_at_the_limit_the_buffer_or_the_next_record() {
+        fn name_ends_at_the_limit_the_buffer_or_a_record_that_it_would_move() {
             for (units, offset, next, expected) in [
                 (512, 1, 0, MAX_NAME_UNITS),
                 (64, 0, 0, 32),
@@ -755,6 +765,7 @@ pub mod dir_iterator {
                 (64, 1, 4096, 31),
                 (64, 1, 72, 4),
                 (64, 1, 8, 0),
+                (64, 0, 8, 32),
             ] {
                 let mut buf = vec![0; units];
                 let buf = buffer_with_record(&mut buf, offset, next, u32::MAX);

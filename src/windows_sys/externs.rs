@@ -457,9 +457,7 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
-// Layout asserts against the C headers (checked via clang on Windows). Gated on
-// `windows` because this crate is also compiled on LP64 targets where
-// `c_ulong` is 64-bit, which perturbs these offsets.
+// Layout asserts against the C headers (checked via clang on Windows).
 #[cfg(windows)]
 const _: () = {
     assert!(core::mem::size_of::<FILE_ALL_INFORMATION>() == 104);

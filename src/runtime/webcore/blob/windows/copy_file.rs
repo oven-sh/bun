@@ -17,8 +17,6 @@ use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 pub(crate) struct CopyFile {
     source: Target,
     destination: Target,
-    /// In the source.
-    offset: SizeType,
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
@@ -74,7 +72,6 @@ impl CopyFile {
     pub(crate) fn create(
         destination_store: RefPtr<Store>,
         source_store: RefPtr<Store>,
-        offset: SizeType,
         max_length: SizeType,
         cx: &JsThread<'_>,
         mkdirp_if_not_exists: bool,
@@ -87,7 +84,6 @@ impl CopyFile {
         let copy = CopyFile {
             source,
             destination,
-            offset,
             max_length,
             mkdirp_if_not_exists,
             destination_mode,
@@ -101,9 +97,6 @@ impl CopyFile {
 
     /// `None` if the copy needs the read/write loop.
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
-        if self.offset > 0 {
-            return None;
-        }
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
             Target::Path {
                 resolved_path: Ok(resolved_path),
@@ -249,11 +242,9 @@ impl CopyFile {
         };
 
         Ok(Transfer {
-            offset: self.offset,
-            should_read_at_offset: source_stat.is_some()
-                && (self.offset > 0
-                    || source.is_borrowed()
-                        && !(destination.is_borrowed() && destination_can_block)),
+            should_read_from_start: source.is_borrowed()
+                && source_stat.is_some()
+                && !(destination.is_borrowed() && destination_can_block),
             is_same_file: source_stat
                 .zip(destination_stat)
                 .is_some_and(|(source, destination)| {
@@ -305,10 +296,8 @@ struct Transfer {
     source_can_block: bool,
     /// 0 if unknown.
     source_size: u64,
-    /// In the source.
-    offset: SizeType,
     /// The file position of the source is neither used nor moved.
-    should_read_at_offset: bool,
+    should_read_from_start: bool,
     destination: JobFile,
     destination_can_block: bool,
     /// `u64::MAX` if unknown.
@@ -325,7 +314,7 @@ impl Transfer {
     }
 
     fn run_inner(&self, blocking_io: &BlockingIo) -> sys::Result<SizeType> {
-        let copied = if self.is_same_file && self.offset == 0 {
+        let copied = if self.is_same_file {
             self.source_size.min(self.max_length)
         } else {
             self.copy(blocking_io)?
@@ -347,16 +336,13 @@ impl Transfer {
         const MAX_SECTOR_SIZE: SizeType = 4096;
         let limit = match self.source_size {
             0 => self.max_length,
-            size => size.saturating_sub(self.offset).min(self.max_length),
-        };
-        // Towards the start of the file, no part is overwritten before it has been read. The descriptor of the caller may be
-        // at any position, so all of it is read first.
-        let chunk_size = match self.is_same_file && self.destination.is_borrowed() {
-            true => limit,
-            false => limit.min(CHUNK_SIZE),
+            size => size.min(self.max_length),
         };
         let mut buf = Vec::new();
-        if buf.try_reserve_exact(chunk_size as usize).is_err() {
+        if buf
+            .try_reserve_exact(limit.min(CHUNK_SIZE) as usize)
+            .is_err()
+        {
             return Err(sys::Error::oom());
         }
         let mut source = ReopenableFile::new(&self.source, O::RDONLY);
@@ -374,9 +360,7 @@ impl Transfer {
                 let fd = source.fd();
                 append_with(&mut buf, read_len, |spare| match source_io {
                     Some(io) => io.read(fd, spare, None),
-                    None if self.should_read_at_offset => {
-                        sys::pread_buf(fd, spare, (self.offset + copied) as i64)
-                    }
+                    None if self.should_read_from_start => sys::pread_buf(fd, spare, copied as i64),
                     None => sys::read_buf(fd, spare),
                 })
             })?;

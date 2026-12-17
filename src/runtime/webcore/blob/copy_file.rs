@@ -7,7 +7,6 @@ use crate::webcore::blob::creating_parents;
 use crate::webcore::blob::write_file::{note_written, settle};
 use crate::webcore::blob::{SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
-use bun_core::vec::{BorrowedCursor, append_with};
 use bun_jsc::SystemError;
 use bun_jsc::{self as jsc, JSValue};
 use bun_paths::Path;
@@ -27,9 +26,7 @@ pub(crate) struct CopyFile {
     destination_cached_mode: Mode,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     destination_is_atty: bool,
-    /// In the source.
     offset: SizeType,
-    /// `MAX_SIZE` for a whole file.
     max_length: SizeType,
     mkdirp: bool,
     new_mode: Option<Mode>,
@@ -136,92 +133,31 @@ impl CopyFile {
                 File::open(&Path::from(path.slice()), OPEN_SOURCE_FLAGS, 0)?.into()
             }
         };
-        let stat = known_stat.map_or_else(|| bun_sys::fstat(source.fd()), Ok)?;
-        if bun_sys::S::ISDIR(stat.st_mode as u32) {
-            return Err(unsupported_directory_error());
-        }
-        // The destination may be the source, so it is not truncated before that is known.
-        let is_regular = bun_sys::S::ISREG(stat.st_mode as u32);
-        let truncate = if is_regular { 0 } else { bun_sys::O::TRUNC };
         let destination = match destination_file {
             PathOrFileDescriptor::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),
             PathOrFileDescriptor::Path(path) => {
                 let path = &Path::from(path.slice());
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
-                let open = || File::open(path, OPEN_DESTINATION_FLAGS | truncate, mode);
+                let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
                 creating_parents(&mut self.mkdirp, path.as_bytes(), open)?.into()
             }
         };
-        let (from, to) = (source.fd(), destination.fd());
 
-        let mut is_same_file = false;
-        if is_regular {
-            let old = bun_sys::fstat(to)?;
-            is_same_file = (old.st_dev, old.st_ino) == (stat.st_dev, stat.st_ino);
-            if !is_same_file && self.opens_destination() && old.st_size > 0 {
-                bun_sys::ftruncate(to, 0)?;
-            }
-        }
-        let copied = match is_same_file {
-            true => self.copy_onto_itself(from, to, &stat)?,
-            false => self.copy_opened(from, to, &stat)?,
-        };
         // open() sets the mode of a new file only.
-        if let Some(mode) = self.new_mode {
-            bun_sys::fchmod(to, mode)?;
-        }
-        Ok(copied)
-    }
-
-    /// `src` and `dest` are one regular file.
-    fn copy_onto_itself(&self, src: Fd, dest: Fd, stat: &Stat) -> bun_sys::Result<SizeType> {
-        const CHUNK_SIZE: SizeType = 256 * 1024;
-        let size = size_of_file(stat);
-        let start = match self.offset {
-            0 if self.source.data.as_file().pathlike.is_fd() => {
-                bun_sys::lseek(src, 0, libc::SEEK_CUR)? as SizeType
-            }
-            offset => offset,
+        let set_mode = || match self.new_mode {
+            Some(mode) => bun_sys::fchmod(destination.fd(), mode),
+            None => Ok(()),
         };
-        let length = self.max_length.min(size.saturating_sub(start));
-        if self.opens_destination() && start == 0 {
-            if length < size {
-                bun_sys::ftruncate(dest, length as i64)?;
+        let stat = match known_stat.map_or_else(|| bun_sys::fstat(source.fd()), Ok) {
+            Ok(stat) => stat,
+            Err(err) => {
+                // The destination may exist already, and fstat() has the error to report.
+                let _ = set_mode();
+                return Err(err.into());
             }
-            return Ok(length);
-        }
-
-        // Towards the start of the file, no part is overwritten before it has been read. The descriptor of the caller may be
-        // at any position, so all of it is read first.
-        let chunk_size = match self.opens_destination() {
-            true => CHUNK_SIZE.min(length),
-            false => length,
         };
-        let mut chunk = Vec::new();
-        if chunk.try_reserve_exact(chunk_size as usize).is_err() {
-            return Err(bun_sys::Error::oom());
-        }
-        let mut copied = 0;
-        while copied < length {
-            chunk.clear();
-            let wanted = chunk_size.min(length - copied);
-            while (chunk.len() as SizeType) < wanted {
-                let max = wanted as usize - chunk.len();
-                let position = (start + copied) as i64 + chunk.len() as i64;
-                let read = |spare: BorrowedCursor<'_, u8>| bun_sys::pread_buf(src, spare, position);
-                if append_with(&mut chunk, max, read)? == 0 {
-                    break;
-                }
-            }
-            if chunk.is_empty() {
-                break;
-            }
-            File::borrow(&dest).write_all(&chunk)?;
-            copied += chunk.len() as SizeType;
-        }
-        if self.opens_destination() {
-            bun_sys::ftruncate(dest, copied as i64)?;
-        }
+        let copied = self.copy_opened(source.fd(), destination.fd(), &stat)?;
+        set_mode()?;
         Ok(copied)
     }
 
@@ -243,14 +179,15 @@ impl CopyFile {
 
     fn copy_opened(&self, src: Fd, dest: Fd, stat: &Stat) -> Result<SizeType, Box<SystemError>> {
         let mode = stat.st_mode as Mode;
-        let mut max_length = self.max_length;
-        if max_length == 0 {
-            return Ok(0);
+        if bun_sys::S::ISDIR(mode) {
+            return Err(unsupported_directory_error());
         }
+
+        let mut max_length = self.max_length;
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
         if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
-            max_length = max_length.min(size_of_file(stat).saturating_sub(self.offset));
+            max_length = (size_of_file(stat).min(max_length)).saturating_sub(self.offset);
             if max_length == 0 {
                 return Ok(0);
             }
@@ -260,10 +197,6 @@ impl CopyFile {
             {
                 let _ = bun_sys::preallocate_file(dest.native(), 0, max_length as i64);
             }
-        }
-        if self.offset > 0 {
-            // A pipe cannot seek, and is read anyway.
-            let _ = bun_sys::set_file_offset(src, self.offset);
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -287,8 +220,8 @@ impl CopyFile {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
             let mut copied = 0;
-            // Copying from offset 0 and trimming with ftruncate() needs a destination that was empty.
-            if !self.opens_destination() || self.offset > 0 {
+            // Copying from offset 0 and trimming with ftruncate() needs a destination opened with O_TRUNC.
+            if !self.opens_destination() {
                 read_write_loop_capped(src, dest, max_length, &mut copied)?;
                 return Ok(copied);
             }
@@ -370,9 +303,10 @@ impl CopyFile {
             }
         }
 
-        if self.opens_destination() && self.max_length == MAX_SIZE {
+        if self.opens_destination() {
             let size = if unknown_size { 0 } else { remain };
             read_write_loop(src, dest, size, &mut copied)?;
+            let _ = bun_sys::ftruncate(dest, copied as i64);
         } else {
             let cap = if unknown_size {
                 MAX_SIZE
@@ -380,9 +314,6 @@ impl CopyFile {
                 remain as SizeType
             };
             read_write_loop_capped(src, dest, cap, &mut copied)?;
-        }
-        if self.opens_destination() {
-            let _ = bun_sys::ftruncate(dest, copied as i64);
         }
         Ok(copied)
     }
@@ -443,7 +374,8 @@ fn read_write_loop_capped(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const PREALLOCATE_LENGTH: SizeType = 2048 * 1024;
 
-const OPEN_DESTINATION_FLAGS: i32 = bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY;
+const OPEN_DESTINATION_FLAGS: i32 =
+    bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY | bun_sys::O::TRUNC;
 const OPEN_SOURCE_FLAGS: i32 = bun_sys::O::CLOEXEC | bun_sys::O::RDONLY;
 
 #[derive(Clone, Copy)]

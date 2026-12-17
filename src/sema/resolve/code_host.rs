@@ -144,6 +144,11 @@ pub trait CodeHost: Host {
         Cow::Borrowed(parent_directory(path))
     }
 
+    /// Where the imports of the module resolve from, if a plugin names a directory. `import.meta` stays at `directory_of`.
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     fn is_given_in_memory(&self, _path: &[u8]) -> bool {
         false
     }

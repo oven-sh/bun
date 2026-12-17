@@ -286,6 +286,8 @@ export interface BundlerTestInput {
   splitRequire?: boolean;
   /** `modulePreload` (`--no-module-preload` when false); on by default for target browser. */
   modulePreload?: boolean;
+  /** `--css-target` / `cssTarget` */
+  cssTarget?: string | string[];
   /** `--min-chunk-size` / `minChunkSize`; requires `splitting` */
   minChunkSize?: number;
   /** `false` skips chunk folding (`merge_small_chunks`). Internal to Bun's tests: api backend only. */
@@ -572,6 +574,7 @@ function expectBundled(
     splitting,
     splitRequire,
     modulePreload,
+    cssTarget,
     minChunkSize,
     foldChunks,
     target,
@@ -723,6 +726,9 @@ function expectBundled(
   }
   if (ESBUILD && _throw) {
     throw new UnsupportedOptionError("throw not implemented in esbuild");
+  }
+  if (ESBUILD && cssTarget !== undefined) {
+    throw new UnsupportedOptionError("cssTarget not possible in esbuild backend");
   }
   if (ESBUILD && minChunkSize !== undefined) {
     throw new UnsupportedOptionError("minChunkSize not possible in esbuild backend");
@@ -940,6 +946,7 @@ function expectBundled(
               splitting && `--splitting`,
               splitRequire === false && `--no-split-require`,
               modulePreload === false && `--no-module-preload`,
+              cssTarget !== undefined && `--css-target=${cssTarget}`,
               minChunkSize !== undefined && `--min-chunk-size=${minChunkSize}`,
               reactCompiler && "--react-compiler",
               reactFastRefresh && "--react-fast-refresh",
@@ -948,7 +955,8 @@ function expectBundled(
               footer && `--footer="${footer}"`,
               ignoreDCEAnnotations && `--ignore-dce-annotations`,
               emitDCEAnnotations && `--emit-dce-annotations`,
-              deprecatedNamespaceObjectSetters === false && `--no-deprecated-namespace-object-setters`,
+              deprecatedNamespaceObjectSetters !== undefined &&
+                `--${deprecatedNamespaceObjectSetters ? "" : "no-"}deprecated-namespace-object-setters`,
               // inject && inject.map(x => ["--inject", path.join(root, x)]),
               legalComments && `--legal-comments=${legalComments}`,
               lineLimit && `--line-limit=${lineLimit}`,
@@ -1315,6 +1323,7 @@ function expectBundled(
           splitting,
           splitRequire,
           modulePreload,
+          cssTarget,
           legalComments,
           lineLimit,
           minChunkSize,

@@ -1563,6 +1563,16 @@ describe("ES Decorators", () => {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
     });
 
+    test.concurrent("a decorated private method reaches super through a direct eval", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const dec = () => {};
+        class Base { get x() { return 1 } }
+        class A extends Base { @dec #m() { return eval("super.x") } value = this.#m() }
+        console.log(new A().value);
+      `);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+    });
+
     test.concurrent("undecorated fields initialize in source order next to decorated fields", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const dec = (v, ctx) => {}; const log = (s) => (console.log("init", s), s);

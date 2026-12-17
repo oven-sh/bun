@@ -351,6 +351,20 @@ devTest("onLoad that fails, then makes a module of the SSR graph a css module", 
       await c.expectMessage(`{"a":"a_s0tn4w"}`);
     },
   });
+  devTest("onLoad that fails the first time, in a directory with no other file", {
+    files: {
+      ...files,
+      "a.scss": `local-css|.a { composes: b from "./alone/b.scss" }`,
+      "alone/b.scss": `throw|`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["alone/b.scss: error: from the plugin"] });
+      await c.expectReload(async () => {
+        await dev.write("alone/b.scss", `local-css|.b { color: red }`);
+      });
+      await c.expectMessage(`{"a":"b_LO43eg a_s0tn4w"}`);
+    },
+  });
   devTest("onResolve that delays the error of a composes", {
     files,
     async test(dev) {

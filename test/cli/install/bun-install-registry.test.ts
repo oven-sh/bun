@@ -2716,17 +2716,24 @@ describe.concurrent("bundledDependencies", () => {
     await install(packageDir, env, ["--frozen-lockfile"]);
   }
 
-  test.each(["hoisted", "isolated"])(
+  // A rule for `other>bd` or for `bd@^2` does not reach the `bd@1.0.0` of `outer`.
+  describe.each(["hoisted", "isolated"])(
     "(%s) bun.lock from an older Bun keeps the copy that the tarball ships",
-    async linker => {
-      using registry = await shippingRegistry([outer]);
-      const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { linker });
+    linker => {
+      test.each([
+        ["without an override", undefined],
+        ["with a rule for the name below another package", { "other>bd": "2.0.0" }],
+        ["with a rule for another range of the name", { "bd@^2": "3.0.0" }],
+      ])("%s", async (_, overrides) => {
+        using registry = await shippingRegistry([outer]);
+        const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { linker, overrides });
 
-      await install(packageDir, env, ["--save-text-lockfile"]);
-      await installFromOlderLockfile(packageDir, env, "outer/bd");
-      expect(
-        await file(join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json")).json(),
-      ).toEqual({ name: "bd", version: "1.0.0-shipped" });
+        await install(packageDir, env, ["--save-text-lockfile"]);
+        await installFromOlderLockfile(packageDir, env, "outer/bd");
+        expect(
+          await file(join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json")).json(),
+        ).toEqual({ name: "bd", version: "1.0.0-shipped" });
+      });
     },
   );
 
@@ -2848,18 +2855,18 @@ describe.concurrent("bundledDependencies", () => {
 
   // An optional dependency may be missing, and a peer is not the package's own dependency.
   test.each([
-    ["optionalDependencies", "warn", 0],
-    ["peerDependencies", "error", 1],
-  ])("the registry is still asked for a bundled name in %s", async (group, level, code) => {
+    ["optionalDependencies", "warn", 0, { outer: "outer@1.0.0" }],
+    ["peerDependencies", "error", 1, null],
+  ])("the registry is still asked for a bundled name in %s", async (group, level, code, packages) => {
     using registry = await shippingRegistry([
       { name: "outer", version: "1.0.0", [group]: { bd: "1.0.0" }, bundledDependencies: ["bd"], ships: ["bd"] },
     ]);
     const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
 
-    const { err, exitCode } = await attempt(packageDir, env, ["--save-text-lockfile"]);
+    const { err, saved, exitCode } = await attempt(packageDir, env, ["--save-text-lockfile"]);
     expect(err).toContain(`${level}: GET ${registry.url}bd - 404`);
-    expect(exitCode).toBe(code);
-    if (code === 0) expect(await lockedPackages(packageDir)).toEqual({ outer: "outer@1.0.0" });
+    const written = saved[0] ? await lockedPackages(packageDir) : null;
+    expect({ exitCode, packages: written }).toEqual({ exitCode: code, packages });
   });
 
   // `needs-bd` does not ship `bd`, so the registry has to have it.
@@ -2950,11 +2957,17 @@ describe.concurrent("bundledDependencies", () => {
     expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
   });
 
-  /** The version of `name` that the package `from` loads. `from` is a chain of names, from the project down. */
+  /** The version of `name` that the package `from` loads, or null. `from` is a chain of names, from the project down. */
   async function loaded(packageDir: string, from: string[], name: string) {
     let dir = packageDir;
     for (const next of from) dir = dirname(Bun.resolveSync(`${next}/package.json`, dir));
-    return (await file(Bun.resolveSync(`${name}/package.json`, dir)).json()).version;
+    let found: string;
+    try {
+      found = Bun.resolveSync(`${name}/package.json`, dir);
+    } catch {
+      return null;
+    }
+    return (await file(found).json()).version;
   }
 
   // The folders below are in the project, so bun can install them for any package that needs them.
@@ -2995,7 +3008,8 @@ describe.concurrent("bundledDependencies", () => {
       await install(packageDir, env, ["--save-text-lockfile"]);
       expect(await lockedPackages(packageDir)).toHaveProperty("plugin/bd", "bd@file:./overrides/stub");
       // The hoisted linker does not link it (as before).
-      if (linker === "isolated") expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe("1.0.0-stub");
+      const linked = linker === "isolated" ? "1.0.0-stub" : null;
+      expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe(linked);
     });
 
     test("that a local package bundles", async () => {
@@ -3027,7 +3041,8 @@ describe.concurrent("bundledDependencies", () => {
       await install(packageDir, env, ["--frozen-lockfile"]);
       expect(await lockedPackages(packageDir)).toEqual(entries);
       // The hoisted linker does not link it (as before).
-      if (linker === "isolated") expect(await loaded(packageDir, ["local", "plugin"], "shipped")).toBe("1.0.0-vendor");
+      const linked = linker === "isolated" ? "1.0.0-vendor" : null;
+      expect(await loaded(packageDir, ["local", "plugin"], "shipped")).toBe(linked);
     });
 
     test("that a local package bundles, for another local package", async () => {

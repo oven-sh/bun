@@ -1640,10 +1640,14 @@ fn is_shipped_copy_entry(
     else {
         return false;
     };
-    // Only `bind_shipped_copy` and an override bind an own, required, non-folder dependency here.
-    if overrides.has_rule_for_name(StringBuilder::string_hash(alias)) {
+    let alias_hash = StringBuilder::string_hash(alias);
+    let to_folder = |rule: &Dependency| {
+        rule.name_hash == alias_hash && rule.version.tag() == DependencyVersionTag::Folder
+    };
+    if overrides.values().any(to_folder) {
         return false;
     }
+    // No override names a folder, so only `bind_shipped_copy` binds such a dependency to this path.
     (WORKSPACE_DEPENDENCY_GROUPS.iter())
         .filter(|(_, behavior)| behavior.is_required() && !behavior.is_peer())
         .filter_map(|(group, _)| info.get(group.as_bytes())?.as_object())

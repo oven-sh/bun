@@ -15,8 +15,8 @@ pub(crate) struct ImportOrder {
     modules: Vec<ImportedModule>,
     by_key: StringHashMap<ModuleIndex>,
     by_job: Vec<ModuleIndex>,
-    /// The modules that no `import` statement in `modules` asked for. They don't wait for each other.
-    roots: Vec<ModuleIndex>,
+    /// The modules that no `import` statement in `modules` asked for, with what stands below them. They don't wait for each other.
+    roots: Vec<Root>,
     jobs: usize,
     unfinished: usize,
     held: usize,
@@ -49,16 +49,29 @@ pub(crate) struct JobNumber(usize);
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ModuleIndex(usize);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RootIndex(usize);
+
+/// The way through the modules below a root, in the order of the `import` statements, as far as everything is finished.
+struct Root {
+    module: ModuleIndex,
+    /// Each module on the way to where it stops, and which of its imports is next.
+    way: Vec<(ModuleIndex, usize)>,
+    /// Counts the ways. One begins anew if a module that it has left behind asks for more.
+    number: u32,
+    /// Everything has finished.
+    is_through: bool,
+}
+
 struct ImportedModule {
-    importer: Option<ModuleIndex>,
-    /// In the importer's `imports`.
-    place: usize,
+    root: RootIndex,
+    /// What its `import` statements ask for.
     imports: Vec<ModuleIndex>,
-    /// Nothing in `imports` before it is unfinished.
-    first_unfinished: usize,
     state: ImportState,
-    /// Of this module and everything below it.
-    unfinished: usize,
+    /// The last way that came here.
+    reached_by: u32,
+    /// The last way that has left it behind, with all of its imports.
+    left_by: u32,
 }
 
 enum ImportState {
@@ -172,8 +185,7 @@ impl ImportOrder {
         }
         self.update();
         for root in 0..self.roots.len() {
-            let first = self.first_below(self.roots[root]);
-            let Some(index) = first else {
+            let Some(index) = self.first_unfinished(RootIndex(root)) else {
                 continue;
             };
             match &self.modules[index.0].state {
@@ -183,7 +195,6 @@ impl ImportOrder {
             let held = self.take_held(index)?;
             if let Held::File(_) = held {
                 self.modules[index.0].state = ImportState::Finished;
-                self.remove_unfinished(index, 1);
                 self.unfinished -= 1;
                 if self.unfinished == 0 {
                     self.clear();
@@ -217,15 +228,18 @@ impl ImportOrder {
                     let key = key.to_utf8();
                     let index = self.push(key.slice(), importer, ImportState::Transpiling);
                     self.by_job.push(index);
-                    self.add_unfinished(index, 1);
                 }
                 Event::AskedAgain { key, importer } => {
-                    self.move_below(key.to_utf8().slice(), importer.to_utf8().slice());
+                    let (key, importer) = (key.to_utf8(), importer.to_utf8());
+                    let index = self.by_key.get(key.slice()).copied();
+                    let importer = self.by_key.get(importer.slice()).copied();
+                    if let (Some(index), Some(importer)) = (index, importer) {
+                        self.add_import(importer, index);
+                    }
                 }
                 Event::Finished(number) => {
                     let index = self.by_job[number.0];
                     self.modules[index.0].state = ImportState::Finished;
-                    self.remove_unfinished(index, 1);
                 }
             }
         }
@@ -245,107 +259,39 @@ impl ImportOrder {
         state: ImportState,
     ) -> ModuleIndex {
         let index = ModuleIndex(self.modules.len());
-        let siblings = match importer {
-            Some(importer) => &mut self.modules[importer.0].imports,
-            None => &mut self.roots,
+        let root = match importer {
+            Some(importer) => self.modules[importer.0].root,
+            None => {
+                self.roots.push(Root {
+                    module: index,
+                    way: Vec::new(),
+                    number: 0,
+                    is_through: false,
+                });
+                RootIndex(self.roots.len() - 1)
+            }
         };
-        let place = siblings.len();
-        siblings.push(index);
         self.modules.push(ImportedModule {
-            importer,
-            place,
+            root,
             imports: Vec::new(),
-            first_unfinished: 0,
             state,
-            unfinished: 0,
+            reached_by: 0,
+            left_by: 0,
         });
         self.by_key.put(key, index);
+        if let Some(importer) = importer {
+            self.add_import(importer, index);
+        }
         index
     }
 
-    /// The module stands where the first statement that asks for it, in the order of the program, puts it.
-    fn move_below(&mut self, key: &[u8], importer: &[u8]) {
-        let (Some(&index), Some(&importer)) = (self.by_key.get(key), self.by_key.get(importer))
-        else {
-            return;
-        };
-        let module = &self.modules[index.0];
-        let (Some(old_importer), unfinished) = (module.importer, module.unfinished) else {
-            return;
-        };
-        if unfinished == 0 || old_importer == importer || self.is_below(importer, index) {
-            return;
-        }
-        let old_path = self.path_of(index);
-        let mut path = self.path_of(importer);
-        path.push(self.modules[importer.0].imports.len());
-        if path[0] != old_path[0] || path >= old_path {
-            return;
-        }
-
-        self.remove_unfinished(index, unfinished);
-        let place = self.modules[index.0].place;
-        self.modules[old_importer.0].imports.remove(place);
-        for later in place..self.modules[old_importer.0].imports.len() {
-            let sibling = self.modules[old_importer.0].imports[later];
-            self.modules[sibling.0].place = later;
-        }
-        let first_unfinished = &mut self.modules[old_importer.0].first_unfinished;
-        *first_unfinished = place.min(*first_unfinished);
-
-        let imports = &mut self.modules[importer.0].imports;
-        let place = imports.len();
-        imports.push(index);
-        self.modules[index.0].importer = Some(importer);
-        self.modules[index.0].place = place;
-        self.add_unfinished(index, unfinished);
-    }
-
-    fn is_below(&self, module: ModuleIndex, above: ModuleIndex) -> bool {
-        let mut current = Some(module);
-        while let Some(index) = current {
-            if index == above {
-                return true;
-            }
-            current = self.modules[index.0].importer;
-        }
-        false
-    }
-
-    /// The place of the root, and then of each module down to this one.
-    fn path_of(&self, index: ModuleIndex) -> Vec<usize> {
-        let mut path = Vec::new();
-        let mut current = Some(index);
-        while let Some(index) = current {
-            let module = &self.modules[index.0];
-            path.push(module.place);
-            current = module.importer;
-        }
-        path.reverse();
-        path
-    }
-
-    fn add_unfinished(&mut self, index: ModuleIndex, count: usize) {
-        let mut current = index;
-        loop {
-            let module = &mut self.modules[current.0];
-            module.unfinished += count;
-            let Some(importer) = module.importer else {
-                return;
-            };
-            let place = module.place;
-            let importer_module = &mut self.modules[importer.0];
-            importer_module.first_unfinished = place.min(importer_module.first_unfinished);
-            current = importer;
-        }
-    }
-
-    fn remove_unfinished(&mut self, index: ModuleIndex, count: usize) {
-        let mut current = Some(index);
-        while let Some(index) = current {
-            let module = &mut self.modules[index.0];
-            module.unfinished -= count;
-            current = module.importer;
+    fn add_import(&mut self, importer: ModuleIndex, index: ModuleIndex) {
+        let module = &mut self.modules[importer.0];
+        module.imports.push(index);
+        let root = &mut self.roots[module.root.0];
+        if root.number > 0 && module.left_by == root.number {
+            root.way.clear();
+            root.is_through = false;
         }
     }
 
@@ -364,36 +310,39 @@ impl ImportOrder {
     }
 
     /// Nothing unfinished stands before it.
-    fn is_first(&self, index: ModuleIndex) -> bool {
-        let mut module = &self.modules[index.0];
-        while let Some(importer) = module.importer {
-            let importer = &self.modules[importer.0];
-            let before =
-                &importer.imports[importer.first_unfinished.min(module.place)..module.place];
-            if before.iter().any(|it| self.modules[it.0].unfinished > 0) {
-                return false;
-            }
-            module = importer;
-        }
-        true
+    fn is_first(&mut self, index: ModuleIndex) -> bool {
+        self.first_unfinished(self.modules[index.0].root) == Some(index)
     }
 
-    /// The first unfinished module.
-    fn first_below(&mut self, mut index: ModuleIndex) -> Option<ModuleIndex> {
-        loop {
-            let module = &self.modules[index.0];
-            if !matches!(module.state, ImportState::Finished) {
-                return Some(index);
-            }
-            if module.unfinished == 0 {
-                return None;
-            }
-            let is_unfinished = |it: &ModuleIndex| self.modules[it.0].unfinished > 0;
-            let from = module.first_unfinished;
-            let place = from + module.imports[from..].iter().position(is_unfinished)?;
-            let next = module.imports[place];
-            self.modules[index.0].first_unfinished = place;
-            index = next;
+    /// Goes on from where it stopped the last time. Whatever lies before that has finished, and has asked for all that it imports.
+    fn first_unfinished(&mut self, root_index: RootIndex) -> Option<ModuleIndex> {
+        let root = &mut self.roots[root_index.0];
+        if root.is_through {
+            return None;
         }
+        if root.way.is_empty() {
+            root.number += 1;
+            root.way.push((root.module, 0));
+            self.modules[root.module.0].reached_by = root.number;
+        }
+        while let Some((index, place)) = root.way.last_mut() {
+            let module = &mut self.modules[index.0];
+            if !matches!(module.state, ImportState::Finished) {
+                return Some(*index);
+            }
+            let Some(&next) = module.imports.get(*place) else {
+                module.left_by = root.number;
+                root.way.pop();
+                continue;
+            };
+            *place += 1;
+            let next_module = &mut self.modules[next.0];
+            if next_module.root == root_index && next_module.reached_by != root.number {
+                next_module.reached_by = root.number;
+                root.way.push((next, 0));
+            }
+        }
+        root.is_through = true;
+        None
     }
 }

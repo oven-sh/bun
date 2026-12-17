@@ -67,6 +67,19 @@ const programs: [title: string, files: Record<string, string>, printed: string][
     "b a",
   ],
   [
+    "below a module that a slower one imports too",
+    {
+      "main.mjs": `import "./slow.mjs"; import "./fast.mjs"; import "./last.mjs";`,
+      "slow.mjs": `import "./shared.mjs";\n` + long,
+      "fast.mjs": `import "./b.cjs"; import "./a.cjs";`,
+      "last.mjs": `import "./shared.mjs";`,
+      "shared.mjs": `import "./a.cjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b"),
+    },
+    "a b",
+  ],
+  [
     "behind import()",
     {
       "main.mjs": `await import("./module.mjs");`,

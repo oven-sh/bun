@@ -2505,6 +2505,12 @@ describe("production headers and import.meta.env", () => {
       ["false", `"external"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 200, cssSources }],
       // "none" matches the production default.
       ["false", `"none"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 404 }],
+      // In development, a style sheet only has a map if sourcemap is set.
+      [
+        "{ hmr: false }",
+        `"linked"`,
+        { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources },
+      ],
       // Opt out of sourcemaps in development.
       ["{ hmr: false }", `false`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 404 }],
     ];

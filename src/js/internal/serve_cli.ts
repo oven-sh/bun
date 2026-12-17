@@ -112,7 +112,8 @@ function serveOnFreePort(
     // A unix socket has none, and port 0 has no next port.
     const refused = error?.code === "EADDRINUSE" ? error.port : undefined;
     if (typeof refused === "number" && refused !== 0) {
-      for (let next = refused + 1, last = Math.min(refused + 5, 65535); next <= last; next++) {
+      const last = refused > 65530 ? 65535 : refused + 5;
+      for (let next = refused + 1; next <= last; next++) {
         try {
           return Bun.serve(withId(next));
         } catch (retryError: any) {

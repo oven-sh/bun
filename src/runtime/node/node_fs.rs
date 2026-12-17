@@ -3651,7 +3651,7 @@ pub(crate) mod args {
             self.state.borrow_mut()
         }
 
-        /// The directory of the disk, for a walk of the tree below it. The walk closes it, so nothing is left for a later read.
+        /// The directory of the disk, for a walk of the tree below it. It is closed when the walk ends, so nothing is left for a later read.
         pub(crate) fn take_root(&self) -> Option<sys::File> {
             let state = &mut *self.state.borrow_mut();
             match core::mem::replace(state, DirState::Ended) {
@@ -6358,10 +6358,9 @@ impl NodeFS {
         Ok(())
     }
 
-    /// All other paths are relative to `root`, the open directory that `root_path` names, so it stays open until the end. `for_dir`: an `fs.Dir` opened it, and it has no entries if it is gone since then.
-    #[allow(clippy::needless_pass_by_value)] // closed when the walk ends
+    /// All other paths are relative to `root`, the open directory that `root_path` names. `for_dir`: an `fs.Dir` opened it, and it has no entries if it is gone since then.
     fn readdir_with_entries_recursive_sync<T: ReaddirEntry>(
-        root: sys::File,
+        root: &sys::File,
         root_path: &[u8],
         for_dir: bool,
         encoding: Encoding,
@@ -6396,7 +6395,7 @@ impl NodeFS {
                     Err(err) => return Err(err),
                 }
             };
-            let fd = subdir.as_ref().unwrap_or(&root).fd();
+            let fd = subdir.as_ref().unwrap_or(root).fd();
 
             let mut iterator = DirIterator::iterate(fd);
             let mut dirent_path = BunString::DEAD;
@@ -6528,7 +6527,7 @@ impl NodeFS {
                 .map_err(|err| err.with_path(args.path.slice()))?;
             let mut entries: Vec<T> = Vec::new();
             Self::readdir_with_entries_recursive_sync::<T>(
-                root,
+                &root,
                 path.as_bytes(),
                 false,
                 args.encoding,
@@ -6698,7 +6697,7 @@ impl NodeFS {
             && let Some(root) = args.dir.take_root()
         {
             Self::readdir_with_entries_recursive_sync::<T>(
-                root,
+                &root,
                 written,
                 true,
                 args.encoding,

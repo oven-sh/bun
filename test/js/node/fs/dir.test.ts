@@ -358,6 +358,18 @@ describe("a Dir reads the directory that opendir opened", () => {
       expect(await names(dir)).toEqual([]);
     });
 
+    // With `recursive`, `readSync` walks the tree below the directory and `read` has the thread pool walk it.
+    it.skipIf(isWindows).concurrent("with `recursive`, when the directory is removed, it has no entries", async () => {
+      using root = tempDir("dir-removed-recursive", { d: { "old.txt": "", nested: { "inner.txt": "" } } });
+      const target = path.join(String(root), "d");
+      const sync = await open(target, { recursive: true });
+      const iterated = await open(target, { recursive: true });
+      fs.rmSync(target, { recursive: true });
+      expect(sync.readSync()).toBeNull();
+      sync.closeSync();
+      expect(await names(iterated)).toEqual([]);
+    });
+
     it.concurrent("when the bytes of a Buffer path change after the call", async () => {
       using root = tempDir("dir-buffer-path", { aa: { "in-aa.txt": "" }, bb: { "in-bb.txt": "" } });
       const target = Buffer.from(path.join(String(root), "aa"));

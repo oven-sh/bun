@@ -1,7 +1,7 @@
 use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, CommonJsVariable, Parent, ScopeKind};
 use bun_sema::fold::{Decisions, FoldedValue};
-use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, StmtId, StmtKind, UnOp};
+use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Flags, FnId, StmtId, StmtKind, UnOp};
 use bun_sema::import_sites::{ImportSiteKind, ResolvedForm, WHERE_FILE_LIES, is_escaped_in_url};
 use bun_sema::program::{CompiledModule, FileId};
 use bun_sema::util::FxHashMap;
@@ -674,6 +674,40 @@ fn may_replace_exports(
     }
 }
 
+fn find_unit_around(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> CodeUnit {
+    let mut next = bound.fns[function.idx()].scope.some();
+    while let Some(scope) = next {
+        let unit = bound.code_unit(scope);
+        if unit != CodeUnit::Function(function) {
+            return unit;
+        }
+        next = bound.runtime_parent_scope(hir, scope).some();
+    }
+    CodeUnit::File
+}
+
+pub(in crate::lower) fn runs_within_file_body(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    key: FunctionKey,
+) -> bool {
+    let mut unit = match key {
+        FunctionKey::ModuleBody(_) => CodeUnit::File,
+        FunctionKey::Source(source) => CodeUnit::Function(source.function),
+        _ => return false,
+    };
+    while let CodeUnit::Function(function) = unit {
+        let runs_later = hir[function]
+            .flags
+            .intersects(Flags::ASYNC | Flags::GENERATOR);
+        if runs_later || !bound.is_called_only_where_written(hir, function) {
+            return false;
+        }
+        unit = find_unit_around(hir, bound, function);
+    }
+    unit == CodeUnit::File
+}
+
 pub(in crate::lower) fn keeps_first_exports(
     file: FileId,
     hir: &hir::File<'_>,
@@ -931,7 +965,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn is_function_of_file_that_runs_again(&self) -> bool {
-        self.key != FunctionKey::ModuleBody(self.file.file) && self.file.has_values_of_each_run()
+        self.file.has_values_of_each_run()
+            && !runs_within_file_body(self.file.hir, self.file.bound, self.key)
     }
 
     pub(in crate::lower) fn find_requirer_object(&mut self) -> Option<ValueId> {

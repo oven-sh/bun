@@ -85,7 +85,8 @@ pub(crate) struct NamedLoads {
     pub sought_from_unknown_folders: Vec<(Atom, bool)>,
     pub written_arms_of_unknown_names: Vec<(Atom, bool)>,
     pub followed_names: Vec<(Atom, bool)>,
-    pub guessed_arms: Vec<Atom>,
+    /// Each with the argument that it is written in.
+    pub guessed_arms: Vec<(Atom, ExprId)>,
     pub names_for_held_require: Vec<Atom>,
     pub files_missing_at_build_at: Vec<u32>,
     pub data_missing_at_build_at: Vec<u32>,
@@ -1253,7 +1254,7 @@ impl ContentsScan<'_, '_> {
             let names = &mut self.found.names;
             match is_proven {
                 true => names.names_for_held_require.push(text),
-                false => names.guessed_arms.push(text),
+                false => names.guessed_arms.push((text, argument)),
             }
         }
         match resolve_loader_alias(hir, bound, &analysis.decisions, callee) {
@@ -1452,8 +1453,8 @@ impl ContentsScan<'_, '_> {
                     ImportSpecifier::Constant(text) => Some(text),
                     _ => None,
                 });
-                (names.guessed_arms)
-                    .extend(written.filter(|&it| !is_relative_path(atoms.bytes(it))));
+                let written = written.filter(|&it| !is_relative_path(atoms.bytes(it)));
+                (names.guessed_arms).extend(written.map(|it| (it, site.specifier_node)));
             }
         }
         sort_named_modules(&mut names.modules, atoms);

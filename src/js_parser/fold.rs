@@ -3,7 +3,9 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, ExprOut, RelocateVars, RelocateVarsMode, UsedAs};
+use crate::parser::{
+    self as js_parser, DroppedCalls, ExprOut, RelocateVars, RelocateVarsMode, UsedAs,
+};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
@@ -171,7 +173,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    /// CommonJS has no `import.meta`, so a library prints it as `(import_meta ??= {})`.
     pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
         if !self.options.features.is_library
             || !self.options.bundle
@@ -186,7 +188,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
         }
         self.record_usage(self.import_meta_ref);
-        self.import_metas.push((loc, b""));
+        self.import_metas.push((loc, None));
     }
 
     fn note_property_of_import_meta(
@@ -203,7 +205,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if is_special {
             self.forget_import_meta(loc);
         } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
-            it.1 = name;
+            it.1 = Some(name);
             if is_inlined_in_commonjs(name) {
                 self.ignore_usage(self.import_meta_ref);
             }
@@ -223,9 +225,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         for &(loc, name) in &self.import_metas {
             let (dot, value) = match name {
-                b"" => ("", "an empty object"),
-                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
-                _ => (".", "undefined"),
+                None => ("", "an empty object"),
+                Some(name) if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                Some(_) => (".", "undefined"),
             };
             let note = b"Use the \"esm\" output format to keep \"import.meta\"";
             self.log().add_range_warning_fmt_with_notes(
@@ -234,7 +236,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
                 format_args!(
                     "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
-                    bstr::BStr::new(name)
+                    bstr::BStr::new(name.unwrap_or_default())
                 ),
             );
         }
@@ -432,10 +434,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
                                     return None;
                                 }
-                                // Keeps the file CommonJS
-                                p.record_usage(p.require_ref);
                             }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
                             if p.is_module_hidden {
@@ -838,7 +840,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if name == b"accept" {
                             if !enabled {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,
@@ -872,7 +874,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 ));
                             } else {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,

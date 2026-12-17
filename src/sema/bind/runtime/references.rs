@@ -80,6 +80,7 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     pass.find_redeclared_commonjs_variables();
     pass.collect_dynamic_declarators();
     pass.collect_stores();
+    pass.bind_names_in_keys_of_decorated_classes();
     pass.resolve_exports();
     pass.resolve_entity_roots();
     pass.resolve_classic_jsx();

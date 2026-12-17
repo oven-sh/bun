@@ -162,7 +162,8 @@ pub(super) fn list_inputs_of_pages(
         let printed = (compile_results.iter())
             .filter(|result| {
                 !matches!(result, crate::CompileResult::Html { .. })
-                    && in_chunk.contains(&result.source_index())
+                    && (in_chunk.contains(&result.source_index())
+                        || linker.is_copied_css_stub(result.source_index()))
             })
             .map(|result| (result.source_index(), result.code().len()));
         for (file, byte_count) in in_chunk.keys().iter().map(|&file| (file, 0)).chain(printed) {

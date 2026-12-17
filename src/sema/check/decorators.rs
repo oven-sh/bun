@@ -41,6 +41,18 @@ pub(super) struct DecoratorInProgress {
     reported_by_nested: Option<Vec<Reported>>,
 }
 
+fn read_of_hoisted_import(hir: &File, callee: ExprId) -> Option<ExprId> {
+    let ExprKind::Binary {
+        op: crate::hir::BinOp::Comma,
+        left,
+        right,
+    } = hir[callee].kind
+    else {
+        return None;
+    };
+    (hir[left].pos == hir[left].end).then_some(right)
+}
+
 /// `getDiagnosticHeadMessageForDecoratorResolution`
 pub(super) fn head_message_for_decorator_resolution(hir: &File, owner: DecoratorOwner) -> u32 {
     match owner {
@@ -607,6 +619,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let (mut node, mut can_have_call, mut found) = (e, true, None);
         loop {
+            if let Some(read) = read_of_hoisted_import(hir, node) {
+                node = read;
+                continue;
+            }
             if node != e && is_parenthesized(hir, node) {
                 return Some(whole(node));
             }

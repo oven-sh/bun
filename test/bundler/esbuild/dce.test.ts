@@ -3841,6 +3841,42 @@ describe("bundler", () => {
     format: "cjs",
     run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
   });
+  for (const [name, format, code] of [
+    ["OfOtherNames", "cjs", `eval("var load = require")`],
+    ["InOtherFunction", "cjs", `(() => eval(code))()`],
+    ["InStrictOutput", "esm", `eval(code)`],
+  ] as const) {
+    itMinified(`dce/ConstValueDecidesRequireBesideEval${name}`, {
+      files: {
+        "/src/entry.cjs": /* js */ `
+          const DEV = false, PATH = "./dep.cjs";
+          function f(code) { ${code}; if (DEV) require("missing"); return require(PATH) }
+          console.log(f(""))
+        `,
+        "/src/dep.cjs": `module.exports = "dep"`,
+      },
+      format,
+      outfile: format === "cjs" ? "/out.cjs" : "/out.mjs",
+      run: { stdout: "dep" },
+    });
+  }
+  itMinified("dce/ConstValueIsHiddenByEvalThatDoesNotSpellIt", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const x = 0;
+        console.log([
+          code => { { eval(code) } return x },
+          code => { eval("eval(code)"); return x },
+          () => { eval("var \\\\u0078 = 1"); return x },
+          () => { eval("var\\u00a0x = 1"); return x },
+          () => { try { throw 0 } catch (x) { eval("var x") } return x ?? 1 },
+        ].map(f => f("var x = 1")).join())
+      `,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    run: { stdout: "1,1,1,1,1" },
+  });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
     files: {
       "/top-level-no-eval.js": /* js */ `

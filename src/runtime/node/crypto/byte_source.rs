@@ -424,7 +424,6 @@ fn ill_formed_utf16_to_utf8(mut text: &[u16], mut utf8: BorrowedCursor<'_, u8>) 
 pub(super) enum Bytes<'h, 'a> {
     Buffer(BorrowedBytes<'h, 'a>),
     Text(JSStringView<'a>),
-    Ascii(bun_core::String),
     Borrowed(&'h [u8]),
     Owned(SensitiveBytes),
 }
@@ -432,7 +431,7 @@ pub(super) enum Bytes<'h, 'a> {
 impl<'h, 'a> Bytes<'h, 'a> {
     pub(super) fn from_argument(
         heap: &'h JsHeap<'a>,
-        input: StringOrJsBytes<'a>,
+        input: &'h StringOrJsBytes<'a>,
     ) -> core::result::Result<Self, AllocError> {
         let text = match input {
             StringOrJsBytes::String(text) => text,
@@ -440,7 +439,7 @@ impl<'h, 'a> Bytes<'h, 'a> {
         };
         let units = text.to_encoded_slice();
         if is_encoded_as(units, Encoding::Utf8) {
-            return Ok(Self::Ascii(text));
+            return Ok(Self::Borrowed(text.latin1()));
         }
         to_utf8(units).map(Self::Owned)
     }
@@ -483,7 +482,6 @@ impl<'h, 'a> Bytes<'h, 'a> {
         match self {
             Self::Buffer(buffer) => buffer.as_slice(),
             Self::Text(text) => text.byte_slice(),
-            Self::Ascii(text) => text.latin1(),
             Self::Borrowed(bytes) => bytes,
             Self::Owned(bytes) => bytes,
         }

@@ -181,14 +181,16 @@ enum PasswordKdf {
     Scrypt(ScryptParams),
 }
 
-fn read_input<'h, 'a>(
-    heap: &'h JsHeap<'a>,
+fn copy_input<'a>(
+    heap: &JsHeap<'a>,
     input: StringOrJsBytes<'a>,
     size_error: &str,
-) -> Result<'a, Bytes<'h, 'a>> {
-    let bytes = Bytes::from_argument(heap, input)?;
+) -> Result<'a, SensitiveBytes> {
+    let bytes = Bytes::from_argument(heap, &input)?;
     check_size_int32(heap, bytes.len(), size_error)?;
-    Ok(bytes)
+    let copy = bytes.into_owned()?;
+    heap.release(input)?;
+    Ok(copy)
 }
 
 impl PasswordKdf {
@@ -213,18 +215,18 @@ impl PasswordKdf {
     fn run_sync<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: StringOrJsBytes<'a>,
-        salt: StringOrJsBytes<'a>,
+        password: JsBytes<'a>,
+        salt: JsBytes<'a>,
         keylen: u32,
     ) -> Result<'a, Buffer<'a>> {
         let heap = &cx.heap;
-        let password = read_input(heap, password, "pass is too large")?;
-        let salt = read_input(heap, salt, "salt is too large")?;
+        let (password, salt) = (password.get(heap), salt.get(heap));
+        check_size_int32(heap, password.len(), "pass is too large")?;
+        check_size_int32(heap, salt.len(), "salt is too large")?;
         let _clear = ClearErrorOnReturn::new();
         let key = heap.create_sensitive_buffer_with(keylen as usize, |out| {
-            self.derive(password.as_slice(), salt.as_slice(), out)
+            self.derive(password, salt, out)
         })?;
-        drop((password, salt));
         key.ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
 
@@ -238,8 +240,8 @@ impl PasswordKdf {
     ) -> Result<'a, ()> {
         let job = PasswordKdfJob {
             kdf: self,
-            password: read_input(&cx.heap, password, "pass is too large")?.into_owned()?,
-            salt: read_input(&cx.heap, salt, "salt is too large")?.into_owned()?,
+            password: copy_input(&cx.heap, password, "pass is too large")?,
+            salt: copy_input(&cx.heap, salt, "salt is too large")?,
             length: keylen as usize,
         };
         job.schedule(cx, callback);
@@ -299,8 +301,8 @@ pub(crate) fn pbkdf2_without_digest<'a>(
 
 pub(crate) fn pbkdf2_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: StringOrJsBytes<'a>,
-    salt: StringOrJsBytes<'a>,
+    password: JsBytes<'a>,
+    salt: JsBytes<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -378,8 +380,8 @@ pub(crate) fn scrypt_with_defaults<'a>(
 
 pub(crate) fn scrypt_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: StringOrJsBytes<'a>,
-    salt: StringOrJsBytes<'a>,
+    password: JsBytes<'a>,
+    salt: JsBytes<'a>,
     keylen: u32,
     options: &ScryptOptions,
 ) -> Result<'a, Buffer<'a>> {

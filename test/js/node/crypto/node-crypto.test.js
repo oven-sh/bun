@@ -2376,6 +2376,14 @@ describe("an input encoding", () => {
       );
     });
   });
+  it.each([[undefined], ["buffer"], [{ outputEncoding: "base64" }], [Buffer.alloc(20)]])(
+    "for crypto.hash(…, %p) reads the value of a String object, whatever its toString() says",
+    options => {
+      const boxed = Object.assign(new String("value"), { toString: () => "other" });
+      const expected = Buffer.from(crypto.hash("sha1", "value", options));
+      expect(Buffer.from(crypto.hash("sha1", boxed, options))).toEqual(expected);
+    },
+  );
 });
 
 describe("crypto.diffieHellman()", () => {

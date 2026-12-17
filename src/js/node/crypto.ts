@@ -107,6 +107,7 @@ const {
 const { deprecate, getDeprecationWarningEmitter } = require("internal/util/deprecate");
 
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+const StringPrototypeValueOf = String.prototype.valueOf;
 
 const kHandle = Symbol("kHandle");
 const kFromStream = true;
@@ -177,7 +178,7 @@ Certificate.verifySpkac = verifySpkac;
 Certificate.exportPublicKey = exportPublicKey;
 Certificate.exportChallenge = exportChallenge;
 
-const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+const { isAnyArrayBuffer, isArrayBufferView, isStringObject } = require("node:util/types");
 
 function getArrayBufferOrView(buffer: string | BufferSource, name: string, encoding?: string): BufferSource {
   if (isAnyArrayBuffer(buffer)) return buffer;
@@ -240,9 +241,12 @@ function hasCShakeOptions({ functionName, customization }: HashOptions): boolean
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/hash.js#L323-L391
 crypto_exports.hash = function hash(algorithm, input, options) {
   validateString(algorithm, "algorithm");
-  // oneShotDigest() tells the objects that it takes from the others.
-  if (typeof input !== "string" && !$isObject(input)) {
-    throw $ERR_INVALID_ARG_TYPE("input", ["Buffer", "TypedArray", "DataView", "string"], input);
+  if (typeof input !== "string" && !$isTypedArrayView(input)) {
+    // oneShotDigest() tells the objects that it takes from the others.
+    if (!$isObject(input)) {
+      throw $ERR_INVALID_ARG_TYPE("input", ["Buffer", "TypedArray", "DataView", "string"], input);
+    }
+    if (isStringObject(input)) input = StringPrototypeValueOf.$call(input);
   }
   if (options === undefined) {
     maybeEmitDeprecationWarning(algorithm);

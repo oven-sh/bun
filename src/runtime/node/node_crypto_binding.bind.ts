@@ -32,8 +32,11 @@ const queuesCallback = {
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
 /** The body reads the bytes once nothing more can run JavaScript. */
-const stringOrBuffer = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const stringOrBuffer = b.bytes({ from: ["string", "buffer"], held: "handle" });
 const passwordAndSalt = { password: stringOrBuffer, salt: stringOrBuffer };
+/** The body converts a string straight into the copy that the job works on. */
+const stringOrBufferToCopy = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const passwordAndSaltToCopy = { password: stringOrBufferToCopy, salt: stringOrBufferToCopy };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 /** Setting the properties of an error from BoringSSL can run a setter. */
 const syncKdf = { returns: b.bufferSource, ...js } as const;
@@ -221,25 +224,30 @@ const rsaCipher = fn(anyArgs("key", "buffer"), b.bufferSource);
 const keyObject = b.instance(() => KeyObject);
 const hkdfArguments = anyArgs("digest", "key", "salt", "info", "length");
 
-export const crypto = b.namespace({
-  certVerifySpkac: { ...spkacFunction("boolean"), rustPath: "crate::node::crypto::spkac::cert_verify_spkac" },
-  certExportPublicKey: { ...spkacFunction("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_public_key" },
-  certExportChallenge: { ...spkacFunction("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_challenge" },
-  getHashes: { ...nameList, rustPath: "crate::node::crypto::hash::get_hashes" },
-  oneShotDigest: {
+const oneShotDigest = (input: b.Type) =>
+  ({
     args: {
       algorithm: b.string.local,
-      /** Only Bun takes a Blob. */
-      input: b.bytes({ from: ["string", "buffer", "blob"], string: "asIs", held: "handle" }),
+      input,
       encoding: b.string.local,
       outputLength: b.u32.optional,
       hasDigestOptions: b.bool.default(false),
     },
     expected: { input: ["string", "Buffer", "TypedArray", "DataView"] },
     returns: encoded,
-    rustPath: "crate::node::crypto::hash::one_shot_digest",
     ...heap,
-  },
+  }) as const;
+
+export const crypto = b.namespace({
+  certVerifySpkac: { ...spkacFunction("boolean"), rustPath: "crate::node::crypto::spkac::cert_verify_spkac" },
+  certExportPublicKey: { ...spkacFunction("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_public_key" },
+  certExportChallenge: { ...spkacFunction("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_challenge" },
+  getHashes: { ...nameList, rustPath: "crate::node::crypto::hash::get_hashes" },
+  oneShotDigest: [
+    { ...oneShotDigest(b.string.local), rustPath: "crate::node::crypto::hash::one_shot_digest_of_text" },
+    // Only Bun takes a Blob.
+    { ...oneShotDigest(b.bytes({ from: ["buffer", "blob"] })), rustPath: "crate::node::crypto::hash::one_shot_digest" },
+  ],
   getCiphers: { ...nameList, rustPath: "crate::node::crypto::cipher::get_ciphers" },
   getCipherInfo: {
     ...fn(anyArgs("nameOrNid", "options"), CipherInfo.optional),
@@ -313,14 +321,14 @@ export const crypto = b.namespace({
   pbkdf2: [
     /** `callback` is optional so that a call without one is this overload and reports `digest` first. The body reports the missing `callback`. */
     {
-      args: { ...passwordAndSalt, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
+      args: { ...passwordAndSaltToCopy, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
       expected: { ...passwordAndSaltNames, digest: ["string"], callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2",
       length: 6,
       ...js,
     },
     {
-      args: { ...passwordAndSalt, ...pbkdf2Parameters, callback: b.callable },
+      args: { ...passwordAndSaltToCopy, ...pbkdf2Parameters, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2_without_digest",
       ...js,
@@ -399,14 +407,14 @@ export const crypto = b.namespace({
   setEngine: { length: 2, capability: "heap", throws: true },
   scrypt: [
     {
-      args: { ...passwordAndSalt, keylen, options: ScryptOptions, callback: b.callable },
+      args: { ...passwordAndSaltToCopy, keylen, options: ScryptOptions, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt",
       length: 5,
       ...js,
     },
     {
-      args: { ...passwordAndSalt, keylen, callback: b.callable },
+      args: { ...passwordAndSaltToCopy, keylen, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt_with_defaults",
       ...js,

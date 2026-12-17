@@ -10,12 +10,12 @@ use bun_boringssl_sys::{
     ClearErrorOnReturn, DigestCtx, ERR_LIB_EVP, EVP_MAX_MD_SIZE, EVP_MD,
     EVP_R_NOT_XOF_OR_INVALID_LENGTH, HmacCtx, put_error,
 };
-use bun_core::{EncodedSlice, SensitiveBytes};
+use bun_core::{EncodedSlice, SensitiveBytes, strings};
 use bun_crypto::digest;
-use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes};
+use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSArray, JSObject};
 
-use super::byte_source::{ByteSource, Bytes, Caller};
+use super::byte_source::{ByteSource, Caller};
 use super::cell::{HeapBoundCell, TakeCell};
 use super::key_input::PreparedSecretKey;
 use super::util::{
@@ -298,7 +298,7 @@ impl Hash {
 pub(crate) fn one_shot_digest<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
-    input: StringOrJsBytes<'a>,
+    input: &[u8],
     encoding: Text<'a>,
     output_length: Option<u32>,
     has_digest_options: bool,
@@ -324,14 +324,41 @@ pub(crate) fn one_shot_digest<'a>(
     if has_digest_options {
         return Err(heap.error(format_args!("Digest options are not supported")));
     }
-    let input = Bytes::from_argument(heap, input)?;
     match algorithm {
-        HashBackend::Evp(md) => encode(heap, &md.digest(input.as_racy_bytes()), encoding),
+        HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
         HashBackend::RustCrypto(mut hasher) => {
-            hasher.update(input.as_slice());
+            hasher.update(input);
             encode(heap, &finish_to_bytes(&mut hasher, length)?, encoding)
         }
     }
+}
+
+pub(crate) fn one_shot_digest_of_text<'a>(
+    heap: &JsHeap<'a>,
+    name: Text<'a>,
+    text: Text<'a>,
+    encoding: Text<'a>,
+    output_length: Option<u32>,
+    has_digest_options: bool,
+) -> Result<'a, JsLocal<'a>> {
+    let converted;
+    let input = match text.resolved_latin1(heap)?.map(|it| it.characters()) {
+        Some(ascii) if strings::is_all_ascii(ascii) => ascii,
+        _ => {
+            converted = ByteSource::from_string(text, Encoding::Utf8).read(heap)?;
+            converted.as_slice()
+        }
+    };
+    let digest = one_shot_digest(
+        heap,
+        name,
+        input,
+        encoding,
+        output_length,
+        has_digest_options,
+    );
+    text.keep_alive();
+    digest
 }
 
 pub(crate) fn get_hashes<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {

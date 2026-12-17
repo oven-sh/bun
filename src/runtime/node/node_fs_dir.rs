@@ -3,7 +3,8 @@
 use core::cell::Cell;
 
 use bun_core::String as BunString;
-use bun_event_loop::{ContextId, TaskTag, Taskable, task_tag};
+use bun_event_loop::{ContextId, Task, TaskTag, Taskable, task_tag};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_sys::Dir;
 use bun_sys::dir_iterator::WrappedIterator;
@@ -35,16 +36,19 @@ pub(crate) struct DirHandle {
     state: Cell<Option<DirState>>,
     /// As the caller of `opendir` wrote it: what `Dirent.parentPath` and the errors of a read show.
     path: Box<[u8]>,
+    /// The context of the script that opened the directory, for [`DirHandleCollected`].
+    opened_in: ContextId,
 }
 
 // An iterator inline would be 8 KiB in the JS object of every handle.
-const _: () = assert!(size_of::<DirHandle>() <= 40);
+const _: () = assert!(size_of::<DirHandle>() <= 48);
 
 impl DirHandle {
     pub(crate) fn new(state: DirState, path: Box<[u8]>) -> Self {
         Self {
             state: Cell::new(Some(state)),
             path,
+            opened_in: VirtualMachine::get().context_of_caller().id(),
         }
     }
 
@@ -73,6 +77,15 @@ impl DirHandle {
     /// Leaves the handle closed, and returns what it held for the caller to drop: that closes the descriptor. `None`: a read has it, and closes it in `put_back`.
     pub(crate) fn request_close(&self) -> Option<DirState> {
         self.state.replace(Some(DirState::Closed))
+    }
+}
+
+impl Drop for DirHandle {
+    fn drop(&mut self) {
+        if matches!(self.state.get_mut(), Some(DirState::Disk { .. })) {
+            let task = Task::new::<DirHandleCollected>(self.opened_in);
+            VirtualMachine::get().event_loop().enqueue_task(task);
+        }
     }
 }
 

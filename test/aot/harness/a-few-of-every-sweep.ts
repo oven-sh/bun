@@ -99,8 +99,13 @@ export async function aFewOfEverySweepIn(part: number, parts: number) {
     .filter((_, at) => at % parts === part - 1);
   // A writer is a process of its own, and on a Bun with a sanitizer it holds a third of a gigabyte. Four at once hold less than two cases that run side by side, however many processors the machine has.
   const written: Awaited<ReturnType<typeof programsOf>>[] = [];
+  const failed: string[] = [];
   for (let from = 0; from < mine.length; from += 4)
-    written.push(...(await Promise.all(mine.slice(from, from + 4).map(programsOf))));
+    for (const one of await Promise.allSettled(mine.slice(from, from + 4).map(programsOf)))
+      if (one.status === "fulfilled") written.push(one.value);
+      else failed.push(one.reason instanceof Error ? one.reason.message : String(one.reason));
+  // Every writer has ended by now and its folder is gone: a file that cannot load leaves nothing behind, and says of each writer what went wrong.
+  if (failed.length) throw new Error(failed.join("\n"));
   for (const [at, writer] of mine.entries()) {
     for (const { name, entry, flags, files } of written[at]) {
       test(`${writer.slice("write-".length, -"-sweep.ts".length)}: ${name}`, async () => {

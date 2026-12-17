@@ -3768,16 +3768,31 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
   });
 });
 
-test.concurrent("--isolate collects a global that had an inspector frontend", async () => {
+describe.concurrent("--isolate collects a global that had an inspector frontend", () => {
   const say = `
     import { writeSync } from "node:fs";
     const say = (...what) => writeSync(2, "[" + Math.round(performance.now()) + " ms, " + process.uptime().toFixed(2) + " s] " + what.join(" ") + "\\n");
   `;
-  const passes = `${say} import { test } from "bun:test"; test("passes", () => say("a file that only passes"));`;
-  const files = {
-    // A debug build keeps the first file alive.
-    "a.test.ts": passes,
-    "b.test.ts": `${say}
+  const passes = `import { test } from "bun:test"; test("passes", () => {});`;
+  const plainB = `
+      import { test } from "bun:test";
+      import inspector from "node:inspector";
+      globalThis.kept = Array.from({ length: 16 }, () => new URLSearchParams());
+      test("connects", async () => {
+        inspector.open(0);
+        const { promise, resolve, reject } = Promise.withResolvers();
+        const socket = new WebSocket(inspector.url());
+        socket.onerror = socket.onclose = reject;
+        socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Debugger.enable" }));
+        socket.onmessage = ({ data }) => {
+          const { id, error } = JSON.parse(data);
+          if (id === 1) error ? reject(error) : resolve();
+        };
+        await promise;
+        inspector.close();
+      });
+    `;
+  const talkingB = `${say}
       import { test } from "bun:test";
       import inspector from "node:inspector";
       globalThis.kept = Array.from({ length: 16 }, () => new URLSearchParams());
@@ -3804,10 +3819,18 @@ test.concurrent("--isolate collects a global that had an inspector frontend", as
         inspector.close();
         say("b: the inspector is closed");
       });
-    `,
-    "c.test.ts": passes,
-    "d.test.ts": passes,
-    "e.test.ts": `${say}
+    `;
+  const plainE = `
+      import { heapStats } from "bun:jsc";
+      import { test } from "bun:test";
+      test("collects", async () => {
+        do {
+          Bun.gc(true);
+          await new Promise(setImmediate);
+        } while (heapStats().objectTypeCounts.URLSearchParams >= 16);
+      });
+    `;
+  const explainingE = `${say}
       import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
       import { test } from "bun:test";
 
@@ -3843,31 +3866,35 @@ test.concurrent("--isolate collects a global that had an inspector frontend", as
 
       test("collects", async () => {
         let rounds = 0;
-        let counts;
         do {
           Bun.gc(true);
           await new Promise(setImmediate);
-          counts = heapStats().objectTypeCounts;
-          if (++rounds <= 5 || rounds % 500 === 0) say("e: round", rounds, "leaves", counts.URLSearchParams ?? 0, "URLSearchParams,", counts.GlobalObject ?? 0, "GlobalObject");
-          if (rounds === 3 || rounds === 500) explain("URLSearchParams"), explain("GlobalObject");
-        } while (counts.URLSearchParams >= 16);
-        say("e: done");
+          if (++rounds === 300) say("e: 300 rounds later", JSON.stringify(heapStats().protectedObjectTypeCounts)), explain("URLSearchParams"), explain("GlobalObject");
+        } while (heapStats().objectTypeCounts.URLSearchParams >= 16);
+        if (rounds > 1) say("e: done after", rounds, "rounds");
       });
-    `,
-  };
-  using dir = tempDir("isolate-inspector", files);
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--timeout=30000", "--isolate", ...Object.keys(files).map(file => "./" + file)],
-    env: bunEnv,
-    cwd: String(dir),
-    stderr: "pipe",
-    stdout: "pipe",
-    // Less than this test has, so that a child that hangs is heard.
-    timeout: isASAN ? 90_000 : 20_000,
-    killSignal: "SIGKILL",
+    `;
+
+  test.each([
+    ["both plain", plainB, plainE],
+    ["b plain, e explains", plainB, explainingE],
+    ["b talks, e plain", talkingB, plainE],
+  ])("%s", async (_, b, e) => {
+    const files = { "a.test.ts": passes, "b.test.ts": b, "c.test.ts": passes, "d.test.ts": passes, "e.test.ts": e };
+    using dir = tempDir("isolate-inspector", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--timeout=30000", "--isolate", ...Object.keys(files).map(file => "./" + file)],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+      stdout: "pipe",
+      // Less than this test has, so that a child that hangs is heard.
+      timeout: isASAN ? 90_000 : 20_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (exitCode !== 0) console.error(`${_}: signal ${proc.signalCode}, exit code ${exitCode}\n${stdout}\n${stderr}`);
+    expect(stderr).toContain(" 5 pass");
+    expect(exitCode).toBe(0);
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  if (exitCode !== 0) console.error(`signal ${proc.signalCode}, exit code ${exitCode}\n${stdout}\n${stderr}`);
-  expect(stderr).toContain(" 5 pass");
-  expect(exitCode).toBe(0);
 });

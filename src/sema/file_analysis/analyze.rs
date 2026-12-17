@@ -9,7 +9,7 @@ use crate::hir::{ExprId, File, FileKind, Strictness};
 use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites, macro_import_symbols};
 use crate::module_format::{
     DeclaredModuleType, EsmSyntax, FormatDecision, ModuleFormat, decide_module_format,
-    file_esm_syntax, find_format_by_syntax,
+    decide_with_fewer_defines, file_esm_syntax, find_format_by_syntax,
 };
 use crate::session::Arena;
 use bun_core::file_steps::{self, FileStep};
@@ -176,7 +176,7 @@ fn decide_format<'s>(
         let again = fold_bound_file(hir, bound, &inputs, file, atoms, arena);
         let decisions = again.decisions.as_folded_under_minify_syntax();
         let scan = scan_folded_file(hir, bound, &inputs, file, &again, atoms, arena);
-        decision = decide_module_format(hir, bound, &decisions, &scan);
+        decision = decide_with_fewer_defines(hir, bound, &decisions, &decisions_of_bun_run, &scan);
     }
     match decision.error {
         Some(_) => decide_module_format(hir, bound, &folded.decisions, scan),

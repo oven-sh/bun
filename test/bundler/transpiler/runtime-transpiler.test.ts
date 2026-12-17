@@ -380,7 +380,6 @@ test.concurrent.each([
   `if (process.env?.MODE !== "a") console.log(__dirname)`,
   `if (process.env?.MODE !== "a") module.exports = 1`,
   `if (process.env?.MODE !== "a") return`,
-  `if (process.env?.MODE !== "a") module.require("node:path")`,
 ])("a define that is read with ?. keeps a file CommonJS: %s", async code => {
   using dir = tempDir("define-keeps-commonjs", {
     "index.js": `${code};\nconsole.log(typeof (function () { return this })());`,

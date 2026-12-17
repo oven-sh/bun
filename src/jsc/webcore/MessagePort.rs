@@ -251,17 +251,18 @@ impl MessagePort {
 
     /// The global scope of a worker gets the messages of a `parentPort` that the program has not read.
     pub(super) fn set_global_scope_listens(&self, listens: bool) {
-        let listens = listens && !self.has(Flags::READ_BY_PROGRAM);
         self.set(Flags::GLOBAL_SCOPE_LISTENS, listens);
         if listens && self.has(Flags::STARTED) && !self.has(Flags::DETACHED) {
             self.attach();
         }
     }
 
-    /// As in Node, they wait for a listener that the program can still add, or for `receiveMessageOnPort()`.
-    pub(super) fn keep_messages_from_global_scope(&self) {
+    pub(super) fn is_read_by_program(&self) -> bool {
+        self.has(Flags::READ_BY_PROGRAM)
+    }
+
+    pub(super) fn set_read_by_program(&self) {
         self.set(Flags::READ_BY_PROGRAM, true);
-        self.set(Flags::GLOBAL_SCOPE_LISTENS, false);
     }
 
     fn take_message(&self) -> Option<Envelope> {

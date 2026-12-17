@@ -1295,21 +1295,10 @@ function makeHeapSnapshotStream(json: string) {
   return new _HeapSnapshotStream(json);
 }
 
-function materializeParentPort(value) {
-  Object.$defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
-  return value;
-}
-
 const exports = {
   Worker,
   workerData,
-  get parentPort() {
-    _didReadParentPort();
-    return materializeParentPort(parentPort);
-  },
-  set parentPort(value) {
-    materializeParentPort(value);
-  },
+  parentPort,
   resourceLimits,
   isMainThread,
   // No bun thread is a node-internal (loader-hook) thread.
@@ -1329,4 +1318,23 @@ const exports = {
   threadId,
   threadName,
 };
+
+function materializeParentPort(value) {
+  // Not Object.defineProperty: the program may have frozen the module.
+  Reflect.defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
+  return value;
+}
+if (_isNodeWorker) {
+  Object.$defineProperty(exports, "parentPort", {
+    get() {
+      _didReadParentPort();
+      return materializeParentPort(parentPort);
+    },
+    set(value) {
+      materializeParentPort(value);
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
 export default exports;

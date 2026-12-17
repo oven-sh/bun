@@ -1417,6 +1417,32 @@ test("importing another name of node:worker_threads does not read parentPort", a
   expect(message).toEqual(["message", false, false]);
 });
 
+test("a listener of the global scope does not keep a node worker alive that has read parentPort", async () => {
+  const w = new Worker(
+    `self.onmessage = () => postMessage("the global scope got it");
+     const { parentPort } = require("node:worker_threads");
+     self.addEventListener("message", () => {});
+     parentPort.postMessage("done");`,
+    { eval: true },
+  );
+  const messages: unknown[] = [];
+  w.on("message", message => messages.push(message));
+  w.postMessage("message");
+  expect(await once(w, "exit")).toEqual([0]);
+  expect(messages).toEqual(["done"]);
+});
+
+test("parentPort can be read from the frozen module", async () => {
+  const w = new Worker(
+    `const threads = Object.freeze(require("node:worker_threads"));
+     threads.parentPort.postMessage(threads.parentPort === threads.parentPort);`,
+    { eval: true },
+  );
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toBe(true);
+});
+
 test("parentPort is a plain property of the module once it has been read or written", async () => {
   const w = new Worker(
     `const threads = require("node:worker_threads");

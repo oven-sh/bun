@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a64b6adee8c1872ea1f977d5f6cdcb098bd59385226e1eca9a997dae7ef85a01.
+// Written against that file with the SHA-256 fa366f3f5d91e5c16b5bb5d8e94969140c5b0883954555be9acfebe1d426f470.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1334,21 +1334,10 @@ function makeHeapSnapshotStream(json: string) {
   return new _HeapSnapshotStream(json);
 }
 
-function materializeParentPort<T>(value: T): T {
-  Object.$defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
-  return value;
-}
-
 const exports = {
   Worker,
   workerData,
-  get parentPort() {
-    _didReadParentPort();
-    return materializeParentPort(parentPort);
-  },
-  set parentPort(value) {
-    materializeParentPort(value);
-  },
+  parentPort,
   resourceLimits,
   isMainThread,
   // No bun thread is a node-internal (loader-hook) thread.
@@ -1368,4 +1357,23 @@ const exports = {
   threadId,
   threadName,
 };
+
+function materializeParentPort<T>(value: T): T {
+  // Not Object.defineProperty: the program may have frozen the module.
+  Reflect.defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
+  return value;
+}
+if (_isNodeWorker) {
+  Object.$defineProperty(exports, "parentPort", {
+    get() {
+      _didReadParentPort();
+      return materializeParentPort(parentPort);
+    },
+    set(value) {
+      materializeParentPort(value);
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
 export default exports;

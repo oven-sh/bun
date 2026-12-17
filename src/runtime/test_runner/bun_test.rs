@@ -951,6 +951,9 @@ impl BunTest {
         if waits {
             sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Begun));
             this.reporter.jest.bun_test_root.pending_then_refs.with_taken(|pending| pending.push(refdata));
+        } else {
+            // A Thread can have judged one since the last look.
+            jsc::js_threads::runner::report_errors_to_test_runner(global_this);
         }
         waits
     }

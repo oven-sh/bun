@@ -4811,7 +4811,7 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
             scope.throwException(globalObject, JSC::createTypeError(globalObject, "Invalid \"file:\" URL"_s));
             return false;
         }
-        specifier = path;
+        specifier = Bun::pathAndQueryOfFileURL(fileURL);
         specifierString = jsString(vm, specifier);
 #if ENABLE(AOT)
         // A compiled importer that uses this name is linked to the file, so it gets the mock.
@@ -9677,6 +9677,12 @@ extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString*
 }
 
 namespace Bun {
+
+String pathAndQueryOfFileURL(const URL& url)
+{
+    String path = url.fileSystemPath();
+    return path.isNull() || url.query().isEmpty() ? path : makeString(path, url.queryWithLeadingQuestionMark());
+}
 
 #if ENABLE(AOT)
 void willDeleteEntryOfModuleMock(Zig::GlobalObject* globalObject, const String& key)

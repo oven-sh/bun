@@ -4625,15 +4625,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn add_statement_import_record(&mut self, path: &ParsedPath<'a>) -> u32 {
         let index = self.add_import_record(ImportKind::Stmt, path.loc, path.text);
-        self.import_records.items_mut()[index as usize].set_attributes(path.attributes);
+        self.set_statement_attributes(index, path.attributes);
         index
     }
 
-    /// JSC has one module for all types of a file but "json", so at run time a re-export keeps
-    /// only a `type` that it needs: the file may also be imported as text.
+    pub(crate) fn set_statement_attributes(
+        &mut self,
+        index: u32,
+        attributes: js_ast::ImportAttributes<'a>,
+    ) {
+        let record = &mut self.import_records.items_mut()[index as usize];
+        record.set_attributes(attributes);
+        if record.loader.is_some() && self.options.features.commonjs_at_runtime {
+            (record.flags).insert(js_ast::ImportRecordFlags::HAS_TYPE_IN_SPECIFIER);
+        }
+    }
+
+    /// At run time a re-export keeps only a `type` that it needs: with one, it does not share the
+    /// module of an import that has none.
     pub(crate) fn add_re_export_import_record(&mut self, path: &ParsedPath<'a>) -> u32 {
         let index = self.add_statement_import_record(path);
         let record = &mut self.import_records.items_mut()[index as usize];
+        record.flags.insert(js_ast::ImportRecordFlags::IS_RE_EXPORT);
         record.loader.take_if(|it| {
             it.is_ignored_by_re_export_of(path.text)
                 || (*it == js_ast::Loader::Json

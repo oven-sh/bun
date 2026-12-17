@@ -3,6 +3,7 @@
 #include "ZigGlobalObject.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunModuleRegistry.h"
+#include "PathInlines.h"
 #include "BuiltinModuleKeys.h"
 #include "IsolatedModuleCache.h"
 #include "helpers.h"
@@ -1226,6 +1227,54 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject *
     return JSValue::encode(jsBoolean(!!record));
 }
 
+extern "C" BunString Bun__loaderOfImport(Zig::GlobalObject*, const BunString* key, const BunString* type);
+
+static JSC::Identifier keyWithLoader(JSC::VM& vm, const String& key, const String& loader)
+{
+    return JSC::Identifier::fromString(vm, makeString(key, key.contains('?') ? '&' : '?', "bun-loader="_s, loader));
+}
+
+// JSC has one module per key for all HostDefined types. The first loader keeps the key of the file, and each other one gets its own.
+static JSC::Identifier keyOfTypedImport(Zig::GlobalObject* globalObject, const JSC::Identifier& key, const String& type, bool isReExport)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String path = key.string();
+    // Compiled modules are found by key, and the first type wins among them.
+    if (!isAbsolutePath(path) || Bun::hasCompiledModules())
+        return key;
+
+    auto loaderFor = [&](const String& attribute) {
+        BunString pathArgument = Bun::toString(path);
+        BunString typeArgument = Bun::toString(attribute);
+        return Bun::OwnedString::adopt(Bun__loaderOfImport(globalObject, &pathArgument, &typeArgument)).transferToWTFString();
+    };
+    String loader = loaderFor(type);
+    auto& loaders = globalObject->loadersOfTypedImports.add(path, Zig::GlobalObject::LoadersOfFile {}).iterator->value;
+    // Imports share the module of the first one, as they do in compiled code.
+    if (!isReExport) {
+        loader = loaders.ofImports.value_or(loader);
+        loaders.ofImports = loader;
+    }
+    bool isFirstRequest = loaders.inOrder.isEmpty();
+    loaders.inOrder.appendIfNotContains(loader);
+
+    // Code would run again under another key, and a mock or a plugin would be passed over.
+    auto& plugins = globalObject->onLoadPlugins;
+    if (loader.isEmpty() || loader == "js"_s || (plugins.hasVirtualModules() && plugins.virtualModules->contains(path)))
+        return key;
+    bool hasPlugin = plugins.fileNamespace.find(globalObject, path);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (hasPlugin)
+        return key;
+
+    if (isFirstRequest && isReExport) {
+        String own = loaderFor(emptyString());
+        loaders.isHiddenFromRequire = !own.isEmpty() && own != loader;
+    }
+    return loader == loaders.inOrder.first() ? key : keyWithLoader(vm, path, loader);
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -1242,6 +1291,12 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
     for (auto& [mapKey, entry] : moduleLoader->moduleMap()) {
         if (mapKey.first == key.impl() && entry && !isModuleLoadSettled(entry.get()))
             return JSValue::encode(jsBoolean(false));
+    }
+    auto loaders = defaultGlobalObject(globalObject)->loadersOfTypedImports.get(key.string());
+    for (auto& loader : loaders.inOrder) {
+        auto otherKey = keyWithLoader(vm, key.string(), loader);
+        if (auto* entry = moduleLoader->registryEntry(otherKey); entry && isModuleLoadSettled(entry))
+            moduleLoader->removeEntry(otherKey);
     }
     return JSValue::encode(jsBoolean(moduleLoader->removeEntry(key))); // takes the loader's cellLock itself
 }
@@ -4047,6 +4102,7 @@ template void GlobalObject::visitOutputConstraints(JSCell*, SlotVisitor&);
 void GlobalObject::clearModuleRegistry()
 {
     this->moduleLoader()->clearAll(); // takes the loader's cellLock itself (visitChildren iterates the maps under it)
+    this->loadersOfTypedImports.clear();
     this->requireMap()->clear(this);
 }
 
@@ -4114,6 +4170,17 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        // See ImportRecord::printed_specifier.
+        if (moduleName->endsWith('}') && isImportStatement) [[unlikely]] {
+            constexpr auto ofImport = " {import as "_s, ofExport = " {export as "_s;
+            size_t at = moduleName->reverseFind(" {"_s);
+            String suffix = at == notFound ? emptyString() : moduleName->substring(at, moduleName->length() - at - 1);
+            if (bool isReExport = suffix.startsWith(ofExport); isReExport || suffix.startsWith(ofImport)) {
+                Identifier resolved = loader->resolve(globalObject, jsString(vm, moduleName->left(at)), referrer, nullptr, true);
+                RETURN_IF_EXCEPTION(scope, {});
+                RELEASE_AND_RETURN(scope, keyOfTypedImport(globalObject, resolved, suffix.substring(ofImport.length()), isReExport));
+            }
+        }
         if (!globalObject->onLoadPlugins.hasVirtualModules() && globalObject->onResolvePlugins.isEmpty()) {
             Latin1CString narrowed;
             std::span<const Latin1Character> chars;
@@ -4315,6 +4382,11 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
 #endif
         if (imported)
             return imported;
+    }
+
+    if (parameters && parameters->type() == ScriptFetchParameters::Type::HostDefined) [[unlikely]] {
+        key = keyOfTypedImport(globalObject, key, parameters->hostDefinedImportType(), /* isReExport */ false);
+        RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
     }
 
     auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);

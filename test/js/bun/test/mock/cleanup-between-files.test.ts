@@ -139,17 +139,15 @@ describe.concurrent("what a test file leaves for the next one", () => {
         `,
       },
     },
-    "spies under and on a fake timer function, a stub or another mock are gone": {
+    "spies under and on a fake timer function or a stub are gone": {
       files: {
         "real.ts": `
-          export const object = { run() {} };
           export const real = { setTimeout, setInterval, fetch };
-          export const { run } = object;
           export const { now } = Date;
         `,
         "a.test.ts": `
           import { expect, jest, spyOn, test, vi } from "bun:test";
-          import { now, object, real, run } from "./real";
+          import { now, real } from "./real";
           test("a", () => {
             for (const name in real) spyOn(globalThis, name);
             spyOn(Date, "now");
@@ -158,20 +156,16 @@ describe.concurrent("what a test file leaves for the next one", () => {
             vi.stubGlobal("setInterval", () => {});
             for (const name in real) spyOn(globalThis, name);
             spyOn(Date, "now");
-            spyOn(object, "run");
-            object.run = jest.fn();
             for (const name in real) expect(globalThis[name]).not.toBe(real[name]);
             expect(Date.now).not.toBe(now);
-            expect(object.run).not.toBe(run);
           });
         `,
         "b.test.ts": `
           import { expect, test } from "bun:test";
-          import { now, object, real, run } from "./real";
+          import { now, real } from "./real";
           test("b", () => {
             for (const name in real) expect(globalThis[name]).toBe(real[name]);
             expect(Date.now).toBe(now);
-            expect(object.run).toBe(run);
           });
         `,
       },

@@ -912,8 +912,8 @@ public:
         didUninstall();
     }
 
-    // Only call this on an installed spy. False if something else has replaced or removed it, except for a mock that the test file made.
-    bool isOnPropertyAtFileEnd(JSGlobalObject* globalObject)
+    // Only call this on an installed spy. False once something else has replaced or removed it.
+    bool isStillOnProperty(JSGlobalObject* globalObject)
     {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         // Script can't assign to an export. A module mock can, and puts the spy back when it ends.
@@ -930,7 +930,7 @@ public:
         // A Proxy may hide from its descriptors what it defined, as happy-dom's `localStorage` does.
         if (!current)
             return isOpaque;
-        if (current == JSValue(this) || isLeftoverMock(current))
+        if (current == JSValue(this))
             return true;
         if (auto* accessor = tryJSDynamicCast<GetterSetter*>(current))
             return this->isAccessorOf(accessor);
@@ -938,14 +938,7 @@ public:
             return false;
         current = target->get(globalObject, identifier);
         RETURN_IF_EXCEPTION(scope, false);
-        return current == JSValue(this) || isLeftoverMock(current);
-    }
-
-    // An installed spy has to go first, because it may have this one to put back.
-    static bool isLeftoverMock(JSValue value)
-    {
-        auto* mock = dynamicDowncast<JSMockFunction>(value);
-        return mock && !mock->isMadeByPreload && !mock->m_spyTarget;
+        return current == JSValue(this);
     }
 
     static void clearAll(Zig::GlobalObject*);
@@ -1314,7 +1307,7 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
             // and the next file's resetAllMocks() doesn't find it. In Vitest a reset gives a spy its original back.
             if (!spy->isVitest)
                 spy->leave(List::Configured);
-            bool isOnProperty = spy->isOnPropertyAtFileEnd(globalObject);
+            bool isOnProperty = spy->isStillOnProperty(globalObject);
             if (!scope.exception()) [[likely]] {
                 if (!isOnProperty) {
                     coveredSpies.append(spy);

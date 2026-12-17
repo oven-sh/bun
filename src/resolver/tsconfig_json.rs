@@ -214,6 +214,38 @@ bun_core::comptime_string_map! {
 // `destroy(TSConfigJSON)` lines to assert the extends-chain merge frees intermediates.
 bun_core::declare_scope!(alloc, hidden);
 
+impl PartialEq for TSConfigJSON {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            abs_path,
+            base_url,
+            base_url_for_paths,
+            extends,
+            paths,
+            jsx,
+            jsx_flags,
+            preserve_imports_not_used_as_values,
+            emit_decorator_metadata,
+            experimental_decorators,
+            use_define_for_class_fields,
+            has_compiler_options,
+        } = self;
+        *abs_path == other.abs_path
+            && *base_url == other.base_url
+            && *base_url_for_paths == other.base_url_for_paths
+            && *extends == other.extends
+            && paths.keys() == other.paths.keys()
+            && paths.values() == other.paths.values()
+            && *jsx == other.jsx
+            && *jsx_flags == other.jsx_flags
+            && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
+            && *emit_decorator_metadata == other.emit_decorator_metadata
+            && *experimental_decorators == other.experimental_decorators
+            && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *has_compiler_options == other.has_compiler_options
+    }
+}
+
 impl TSConfigJSON {
     #[inline]
     pub(crate) fn new(v: Self) -> Box<Self> {
@@ -393,6 +425,10 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
+        // The thread's own store would keep the nodes until it next transpiles a module.
+        let arena = bun_alloc::Arena::new();
+        let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _scope = store.enter();
         let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 

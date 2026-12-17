@@ -3262,26 +3262,101 @@ describe.concurrent("after a failed require()", () => {
       }
       ${source}`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    // What ASAN keeps of freed memory would count as growth.
+    const env = { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=1"].filter(Boolean).join(":") };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env, cwd: String(dir), stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return stdout.trim();
   }
 
+  const printGrowth = `function rssAfter(count) {
+    for (let i = 0; i < count; i++) find(i % 2 ? "missing" : "./missing");
+    Bun.gc(true);
+    return process.memoryUsage.rss() / 2 ** 20;
+  }
+  const before = rssAfter(50);
+  console.log(rssAfter(400) - before);`;
+
   test("the listing of a directory that has not changed is not allocated again", async () => {
     const padding = Buffer.alloc(100, "X").toString();
-    const growth = await run(
-      Object.fromEntries(Array.from({ length: 400 }, (_, i) => [padding + i, ""])),
-      `function rssAfter(count) {
-        for (let i = 0; i < count; i++) find(i % 2 ? "missing" : "./missing");
-        Bun.gc(true);
-        return process.memoryUsage.rss() / 2 ** 20;
-      }
-      const before = rssAfter(50);
-      console.log(rssAfter(400) - before);`,
-    );
+    const growth = await run(Object.fromEntries(Array.from({ length: 400 }, (_, i) => [padding + i, ""])), printGrowth);
     // A listing for each failure is about 70 MB.
     expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  const long = Buffer.alloc(200_000, "x").toString();
+  const aliasTo = (target: string, name = "alias") =>
+    JSON.stringify({ compilerOptions: { paths: { [name]: [target] } } });
+  const extendsBase = `{"extends":"./base.json"}`;
+
+  test.each<[string, DirectoryTree]>([
+    ["package.json", { "package.json": JSON.stringify({ description: long }) }],
+    ["package.json with a warning", { "later.json": JSON.stringify({ description: long, type: "other" }) }],
+    ["tsconfig.json", { "tsconfig.json": aliasTo("./a.js", long) }],
+    ["tsconfig.json with many values", { "tsconfig.json": JSON.stringify({ other: Array(8000).fill([]) }) }],
+    ["base of a tsconfig.json", { "tsconfig.json": extendsBase, "base.json": aliasTo("./a.js", long) }],
+  ])("a %s that has not changed is not kept again", async (_, files) => {
+    // At startup the warning would be printed.
+    const rename = `if (fs.existsSync("later.json")) fs.renameSync("later.json", "package.json");`;
+    // A copy for each failure is about 80 MB.
+    expect(parseFloat(await run(files, rename + printGrowth))).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test.each<[string, string, string, DirectoryTree]>([
+    ["package.json", "#alias", `{"imports":{"#alias":"./a.js"}}`, {}],
+    ["tsconfig.json", "alias", aliasTo("./a.js"), {}],
+    ["base.json", "alias", aliasTo("./a.js"), { "tsconfig.json": extendsBase }],
+  ])("each edit of %s is seen, also with the same size and time", async (file, specifier, text, others) => {
+    // Written at run time: test/aot/runner-suites compiles this program, which would embed a file that exists.
+    const source = `const text = ${JSON.stringify(text)};
+    fs.writeFileSync("a.js", ""), fs.writeFileSync("b.js", "");
+    for (const next of [text, text.replace("a.js", "b.js"), text, "{", text, undefined, text]) {
+      if (next === undefined) fs.rmSync("${file}");
+      else fs.writeFileSync("${file}", next), fs.utimesSync("${file}", 1e9, 1e9);
+      for (let i = 0; i < 3; i++) {
+        find("missing");
+        const found = find("${specifier}");
+        console.log(found.endsWith(".js") ? found : "none");
+      }
+    }`;
+    expect((await run({ [file]: text, ...others }, source)).split("\n")).toEqual(
+      ["a.js", "b.js", "a.js", "none", "a.js", "none", "a.js"].flatMap(it => [it, it, it]),
+    );
+  });
+
+  // Which parse runs out of stack first depends on the frame sizes of the build.
+  test.skipIf(!isLinux || isASAN || isDebug)("a package.json that ran out of stack is parsed again", async () => {
+    let target: unknown = "./a.js";
+    for (let i = 0; i < 200; i++) target = { default: target };
+    const source = `const { Worker, isMainThread } = require("node:worker_threads");
+    if (isMainThread) new Worker(__filename);
+    else {
+      let frames = 0;
+      (function overflow() {
+        try {
+          overflow();
+        } catch {}
+        if (frames++ < 4000 && frames % 20 === 0) find("missing");
+      })();
+      find("missing");
+      console.log(find("#a"));
+    }`;
+    expect(await run({ "a.js": "", "package.json": JSON.stringify({ imports: { "#a": target } }) }, source)).toBe(
+      "a.js",
+    );
+  });
+
+  test("every error has the warnings about the package.json", async () => {
+    const source = `fs.writeFileSync("package.json", '{"type":"other"}');
+    for (let i = 0; i < 5; i++) {
+      try {
+        require("missing");
+      } catch (error) {
+        console.log(Bun.inspect(error).includes('is not a valid value for "type"'));
+      }
+    }`;
+    expect((await run({}, source)).split("\n")).toEqual(Array(5).fill("true"));
   });
 
   test.each([

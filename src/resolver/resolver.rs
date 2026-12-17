@@ -2427,8 +2427,8 @@ impl<'a> Resolver<'a> {
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
-    /// [`Self::bust_dir_cache`] for a caller that can come back any number of times: an evicted
-    /// listing is never freed, and an expired one is reused.
+    /// [`Self::bust_dir_cache`] for a caller that can come back any number of times: what is
+    /// evicted is never freed, and what expires is reused if it turns out not to have changed.
     pub fn expire_dir_cache(&mut self, path: &[u8]) -> bool {
         if self.store_fd {
             return self.bust_dir_cache(path);
@@ -2436,7 +2436,7 @@ impl<'a> Resolver<'a> {
         let path = bun_paths::without_trailing_sep(path);
         Self::assert_valid_cache_key(path);
         let had_entries = self.rfs().entries.lock().expire(path);
-        DirInfo::hash_map_instance().remove(path) || had_entries
+        DirInfo::hash_map_instance().expire(path) || had_entries
     }
 
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
@@ -3752,7 +3752,7 @@ impl<'a> Resolver<'a> {
         let key_path = self
             .fs()
             .dirname_store
-            .append_slice(file)
+            .append_once(file)
             .expect("unreachable");
 
         // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
@@ -3806,8 +3806,29 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
+        previous: Option<&'static PackageJSON>,
     ) -> Option<&'static PackageJSON> {
-        use crate::package_json::{IncludeDependencies, IncludeScripts};
+        use crate::package_json::{IncludeDependencies, IncludeScripts, ParseOptions};
+        let depends_on_lockfile =
+            ALLOW_DEPENDENCIES && (package_id.is_some() || self.package_manager.is_some());
+        let options = (previous.is_some() && !depends_on_lockfile).then(|| {
+            Box::new(ParseOptions {
+                includes_dependencies: ALLOW_DEPENDENCIES,
+                includes_scripts: self.care_about_scripts,
+                main_fields: self.opts.main_fields.clone(),
+                log_level: self.log.level.get(),
+            })
+        });
+        let previous = previous.filter(|it| options.is_some() && it.parsed_with == options);
+        // One that has logged is parsed again: its warnings are the notes of the error.
+        if let Some(previous) = previous.filter(|it| !it.has_logged)
+            && crate::cache::Fs::read_file_and_close(previous.source.path.text, dirname_fd)
+                .is_ok_and(|contents| *contents == *previous.source_contents)
+        {
+            return Some(previous);
+        }
+        let logged_before = self.log.msgs.len();
+
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
         // gates one branch).
@@ -3833,7 +3854,15 @@ impl<'a> Resolver<'a> {
                 include_scripts,
             )
         };
-        let pkg = pkg?;
+        let mut pkg = pkg?;
+        if previous.is_some_and(|it| it.source_contents == pkg.source_contents) {
+            return previous;
+        }
+        let mut maps = pkg.exports.iter().chain(&pkg.imports);
+        if !maps.any(|map| map.is_cut_short) {
+            pkg.parsed_with = options;
+        }
+        pkg.has_logged = self.log.msgs.len() != logged_before;
 
         Some(intern_package_json(pkg))
     }
@@ -4175,9 +4204,9 @@ impl<'a> Resolver<'a> {
                     let input = &path[..input_path_len];
                     if input[input.len() - 1] != SEP {
                         let parts: [&[u8]; 2] = [input, SEP_STR.as_bytes()];
-                        _safe_path = Some(self.fs().dirname_store.append_parts(&parts)?);
+                        _safe_path = Some(self.fs().dirname_store.append_once(&parts.concat())?);
                     } else {
-                        _safe_path = Some(self.fs().dirname_store.append_slice(input)?);
+                        _safe_path = Some(self.fs().dirname_store.append_once(input)?);
                     }
                 }
 
@@ -5502,6 +5531,8 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let previous = self.dir_cache.previous(result);
+
         // Record if this directory has a package.json file
         if self.opts.load_package_json {
             if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
@@ -5522,6 +5553,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             package_id,
+                            previous.and_then(|it| it.package_json),
                         )
                     } else {
                         self.parse_package_json::<false>(
@@ -5532,6 +5564,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             None,
+                            previous.and_then(|it| it.package_json),
                         )
                     };
 
@@ -5605,8 +5638,15 @@ impl<'a> Resolver<'a> {
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
                 loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
-                    // A leaked Box, interned into DirInfo: it outlives the resolver.
-                    info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
+                    let previous = previous.and_then(|it| it.tsconfig_json);
+                    info.tsconfig_json = tsconfig.map(|parsed| match previous {
+                        Some(previous) if *previous == *parsed => {
+                            TSConfigJSON::destroy(parsed);
+                            previous
+                        }
+                        // A leaked Box, interned into DirInfo: it outlives the resolver.
+                        _ => Box::leak(parsed),
+                    });
                     info.enclosing_tsconfig_json = info.tsconfig_json;
                 });
             }

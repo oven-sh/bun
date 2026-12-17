@@ -64,7 +64,7 @@ bun_core::comptime_string_map! {
 /// `jsxFactory`, …) materialises an `Owned` boxed slice.
 ///
 /// Never empty: the parser reads `factory[0]` without a check.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberList {
     Static(&'static [&'static [u8]]),
     Owned(Box<[Box<[u8]>]>),
@@ -125,7 +125,7 @@ impl<'a> ExactSizeIterator for MemberListIter<'a> {}
 /// `Cow::Borrowed` keeps the default/clone path zero-alloc (borrowing
 /// `defaults::IMPORT_SOURCE_DEV`/`IMPORT_SOURCE`); `Cow::Owned` covers
 /// the `set_import_source()` override path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportSource {
     pub development: Cow<'static, [u8]>,
     pub production: Cow<'static, [u8]>,
@@ -146,7 +146,7 @@ impl Default for ImportSource {
 /// `Clone` perform **zero** heap allocations in the common case. Hot callers
 /// — `RuntimeTranspilerStore` (per transpiled module) and `Resolver`
 /// (per resolve) — clone this struct on every operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pragma {
     // these need to be arrays
     pub factory: MemberList,

@@ -138,6 +138,19 @@ pub struct PackageJSON {
 
     pub(crate) exports: Option<ExportsMap>,
     pub(crate) imports: Option<ExportsMap>,
+
+    /// Set if it can stand in for a later parse of the same bytes with these options.
+    pub(crate) parsed_with: Option<Box<ParseOptions>>,
+    pub(crate) has_logged: bool,
+}
+
+/// All that [`PackageJSON::parse`] depends on, apart from the file and the package manager.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ParseOptions {
+    pub(crate) includes_dependencies: bool,
+    pub(crate) includes_scripts: bool,
+    pub(crate) main_fields: Box<[Box<[u8]>]>,
+    pub(crate) log_level: bun_ast::Level,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,7 +399,7 @@ impl PackageJSON {
         }
         let package_json_path = r_fs
             .dirname_store
-            .append_slice(&package_json_path_)
+            .append_once(&package_json_path_)
             .expect("unreachable");
 
         // DirInfo cache is reused globally
@@ -469,6 +482,8 @@ impl PackageJSON {
             side_effects: SideEffects::Unspecified,
             exports: None,
             imports: None,
+            parsed_with: None,
+            has_logged: false,
         };
         // shadow as `&Source`; the owned value is reconstructed at the bottom
         // (Source isn't `Clone`).
@@ -865,6 +880,8 @@ impl PackageJSON {
 
 pub struct ExportsMap {
     pub(crate) root: Entry,
+    /// The stack ran out, so another parse of the same bytes can get further.
+    pub(crate) is_cut_short: bool,
 }
 
 impl ExportsMap {
@@ -939,6 +956,7 @@ impl ExportsMap {
             source,
             log,
             stack_check: StackCheck::init(),
+            is_cut_short: false,
         };
 
         let root = visitor.visit(json);
@@ -947,7 +965,10 @@ impl ExportsMap {
             return None;
         }
 
-        Some(ExportsMap { root })
+        Some(ExportsMap {
+            root,
+            is_cut_short: visitor.is_cut_short,
+        })
     }
 }
 
@@ -955,6 +976,7 @@ pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
+    is_cut_short: bool,
 }
 
 impl<'a> Visitor<'a> {
@@ -1133,6 +1155,7 @@ impl<'a> Visitor<'a> {
 
     #[cold]
     fn too_deep(&mut self, first_token: bun_ast::Range) -> Entry {
+        self.is_cut_short = true;
         self.log.add_range_warning(
             Some(self.source),
             first_token,

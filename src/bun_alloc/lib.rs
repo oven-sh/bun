@@ -1682,6 +1682,8 @@ pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapIn
 
 struct BSSOnceMapInner<ValueType: 'static> {
     index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
+    /// The latest value of each key that has ever expired.
+    previous: HashMap<HashKeyType, &'static Option<ValueType>, IndexMapHasher>,
     slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
 }
 
@@ -1701,11 +1703,12 @@ impl<ValueType> OnceResult<ValueType> {
     }
 }
 
-impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
+impl<ValueType: PartialEq, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
     pub fn init() -> &'static Self {
         let (this, backing_buf) = bss_lazy_slice(COUNT);
         this.write(Self(Mutex::new(BSSOnceMapInner {
             index: HashMap::default(),
+            previous: HashMap::default(),
             slots: BSSSlots::new(backing_buf),
         })))
     }
@@ -1727,12 +1730,25 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         value: ValueType,
         replace: bool,
     ) -> core::result::Result<&'static ValueType, AllocError> {
-        let BSSOnceMapInner { index, slots } = &mut *self.0.lock();
+        let BSSOnceMapInner {
+            index,
+            previous,
+            slots,
+        } = &mut *self.0.lock();
         let entry = index.get_mut(&result.hash);
         if !replace && let Some(&mut Some(Some(existing))) = entry {
             return Ok(existing);
         }
-        let slot = &*slots.reserve()?.write(Some(value));
+        let value = Some(value);
+        let slot = match previous.get_mut(&result.hash) {
+            None => &*slots.reserve()?.write(value),
+            Some(previous) => {
+                if **previous != value {
+                    *previous = slots.reserve()?.write(value);
+                }
+                *previous
+            }
+        };
         if let Some(entry) = entry {
             *entry = Some(slot);
         }
@@ -1743,6 +1759,23 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
     pub fn remove(&self, denormalized_key: &[u8]) -> bool {
         let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
         self.0.lock().index.remove(&hash).is_some()
+    }
+
+    /// Like `remove`, but to `put` an equal value afterwards takes no new slot.
+    pub fn expire(&self, denormalized_key: &[u8]) -> bool {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let mut inner = self.0.lock();
+        let removed = inner.index.remove(&hash);
+        if let Some(Some(slot @ Some(_))) = removed {
+            inner.previous.insert(hash, slot);
+        }
+        removed.is_some()
+    }
+
+    /// The latest value of a key that has expired. It can be out of date.
+    pub fn previous(&self, result: &OnceResult<ValueType>) -> Option<&'static ValueType> {
+        let slot = *self.0.lock().previous.get(&result.hash)?;
+        slot.as_ref()
     }
 }
 

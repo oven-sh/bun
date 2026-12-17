@@ -823,6 +823,50 @@ test("event.target is the object that dispatched the event, also after a collect
   expect(events.map(it => [it.target.tag, it.target instanceof Target])).toEqual(events.map((_, tag) => [tag, true]));
 });
 
+describe.concurrent.each([
+  [
+    "dispatchEvent()",
+    `const target = new EventTarget();
+     target.addEventListener("a", () => void target.dispatchEvent(new Event("a")));
+     target.dispatchEvent(new Event("a"));`,
+  ],
+  [
+    "abort()",
+    `(function abort() {
+       const controller = new AbortController();
+       controller.signal.onabort = abort;
+       controller.abort();
+     })();`,
+  ],
+])("a stack overflow in a listener of %s", (_, overflow) => {
+  async function run(script) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test("ends the process", async () => {
+    expect(await run(`${overflow} console.log("returned"); setImmediate(() => console.log("alive"));`)).toEqual({
+      stdout: "returned\n",
+      stderr: expect.stringContaining("RangeError: Maximum call stack size exceeded"),
+      exitCode: 1,
+    });
+  });
+
+  test.each(["", "process.nextTick(() => {});"])("is an uncaught exception once, after %j", async before => {
+    const script = `process.on("uncaughtException", (error, origin) => {
+        console.log(error.name, origin);
+        setImmediate(() => process.nextTick(() => console.log("tick")));
+      });
+      ${before} ${overflow} console.log("returned");`;
+    expect(await run(script)).toEqual({
+      stdout: "returned\nRangeError uncaughtException\ntick\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 const runWithVmTimeout = script =>
   withVmTimeout(async prelude => {
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "inherit" });

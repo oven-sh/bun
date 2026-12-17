@@ -943,7 +943,14 @@ pub(crate) fn report_rejection_on_next_tick<'a>(
         ..Default::default()
     };
     let report = JSFunction::create(global, "", Bun__EventTarget__reportRejection, 1, options);
-    JSValue::call_next_tick_1(report, global, reason.to_js())
+    match JSValue::call_next_tick_1(report, global, reason.to_js()) {
+        // Queueing a tick runs script, for which there may be no stack left. Queueing a microtask does not.
+        Err(JsError::Thrown) if global.clear_exception_except_termination() => {
+            global.queue_microtask(report, &[reason.to_js()]);
+            Ok(())
+        }
+        queued => queued,
+    }
 }
 
 pub(crate) fn report_rejection<'a>(

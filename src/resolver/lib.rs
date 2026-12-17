@@ -126,6 +126,22 @@ pub mod fs {
     string_store_impl!(DirnameStore, DIRNAME_STORE_ZST, dirname_store_backing);
     string_store_impl!(FilenameStore, FILENAME_STORE_ZST, filename_store_backing);
 
+    impl DirnameStore {
+        /// `append_slice` for a path that comes again each time its directory is read again.
+        pub(crate) fn append_once(&self, path: &[u8]) -> crate::CrateResult<&'static [u8]> {
+            static STORED: Guarded<Option<bun_collections::StringHashMap<&'static [u8]>>> =
+                Guarded::new(None);
+            let mut stored = STORED.lock();
+            let stored = stored.get_or_insert_default();
+            if let Some(&path) = stored.get(path) {
+                return Ok(path);
+            }
+            let path = self.append_slice(path)?;
+            stored.put_static_key(path, path);
+            Ok(path)
+        }
+    }
+
     macro_rules! string_store_append_impl {
         ($t:ty, $backing:ident) => {
             impl $t {

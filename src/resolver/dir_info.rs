@@ -55,6 +55,47 @@ pub struct DirInfo {
     pub(crate) flags: Flags,
 }
 
+/// What it points to is compared by address.
+impl PartialEq for DirInfo {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T>(a: Option<&T>, b: Option<&T>) -> bool {
+            a.map(core::ptr::from_ref) == b.map(core::ptr::from_ref)
+        }
+        let Self {
+            parent,
+            parent_browser_scope,
+            enclosing_tsconfig_json,
+            enclosing_package_json,
+            package_json_for_module_type,
+            package_json_for_dependencies,
+            abs_path,
+            entries,
+            package_json,
+            tsconfig_json,
+            abs_real_path,
+            flags,
+        } = self;
+        same(*parent, other.parent)
+            && same(*parent_browser_scope, other.parent_browser_scope)
+            && same(*enclosing_tsconfig_json, other.enclosing_tsconfig_json)
+            && same(*enclosing_package_json, other.enclosing_package_json)
+            && same(
+                *package_json_for_module_type,
+                other.package_json_for_module_type,
+            )
+            && same(
+                *package_json_for_dependencies,
+                other.package_json_for_dependencies,
+            )
+            && *abs_path == other.abs_path
+            && *entries == other.entries
+            && same(*package_json, other.package_json)
+            && same(*tsconfig_json, other.tsconfig_json)
+            && *abs_real_path == other.abs_real_path
+            && *flags == other.flags
+    }
+}
+
 impl Default for DirInfo {
     fn default() -> Self {
         Self {
@@ -236,6 +277,20 @@ mod tests {
         map.mark_not_found(&map.get_or_put(b"a"));
         let not_found = map.get_or_put(b"a");
         assert!(not_found.has_checked_if_exists() && not_found.value().is_none());
+    }
+
+    #[test]
+    fn once_map_reuses_the_slot_of_an_expired_value() {
+        let map = BSSOnceMap::<usize, 4>::init();
+        let put = |value| map.put(&map.get_or_put(b"a"), value, false).unwrap();
+        let first = put(1);
+        assert!(map.expire(b"a") && !map.expire(b"a"));
+        let unknown = map.get_or_put(b"a");
+        assert!(!unknown.has_checked_if_exists());
+        assert_eq!(map.previous(&unknown), Some(&1));
+        assert!(core::ptr::eq(put(1), first));
+        assert!(map.expire(b"a"));
+        assert_eq!((put(2), first), (&2, &1));
     }
 
     #[test]

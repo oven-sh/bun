@@ -98,6 +98,9 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
 }
 
+// Of this thread's VM. One that is collected without `close()` stays counted: what it is for may still call it.
+static thread_local unsigned openThreadsafeCallbacks = 0;
+
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
 {
     if (JSC::threadsEnabled() && invocation.callback()->owningVM().isThreadVM()) [[unlikely]] {
@@ -160,14 +163,19 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     RETURN_IF_EXCEPTION(scope, {});
     if (!callback)
         RELEASE_AND_RETURN(scope, {});
+    if (threadsafe)
+        ++openThreadsafeCallbacks;
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(callback));
 }
 
 extern "C" void Bun__JSCFFICallbackClose(JSC::EncodedJSValue callbackValue)
 {
-    if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue)))
+    if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue))) {
+        if (callback->isThreadsafe() && !callback->isClosed())
+            --openThreadsafeCallbacks;
         callback->close();
+    }
 }
 
 // Implements JSVALUE_TO_SLOT_SLOW in src/runtime/ffi/FFI.h. Converts a cc() wrapper's arguments the way dlopen() does.
@@ -206,6 +214,16 @@ extern "C" void Bun__FFI__callWithThreads([[maybe_unused]] JSC::CallFrame* callF
 {
 #if !defined(BUN_DISABLE_FFI)
     JSC::FFI::callWithThreads(callFrame, [&] { invoke(call); });
+#endif
+}
+
+// Another thread can call one at any time, and none of them keeps the event loop alive.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__FFI__hasThreadsafeCallbacks()
+{
+#if defined(BUN_DISABLE_FFI)
+    return false;
+#else
+    return openThreadsafeCallbacks;
 #endif
 }
 

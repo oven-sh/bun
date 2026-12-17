@@ -1025,6 +1025,88 @@ devTest("css module reloads the page for new names if nothing accepts them", {
     await c.expectMessage("b_BLNoTg");
   },
 });
+{
+  // The harness mutes `console` once the page has asked for a reload.
+  const runs = `(globalThis.log ??= console.log)("run " + (globalThis.runs = (globalThis.runs ?? 0) + 1));`;
+  const forever = `await new Promise(() => {});`;
+  for (const [name, files] of [
+    ["is in a top-level await", { "index.ts": `${logsNames("", false)} ${runs} ${forever}` }],
+    [
+      "has an importer that waits",
+      {
+        "index.ts": `import "./mount"; import "./forever";`,
+        "mount.ts": `${logsNames("", false)} ${runs}`,
+        "forever.ts": `export {}; ${forever}`,
+      },
+    ],
+  ] as const) {
+    devTest(`css module reloads the page, and does not run a script again, that ${name}`, {
+      files: {
+        ...files,
+        "index.html": emptyHtmlFile({ scripts: ["why.ts", "index.ts"] }),
+        "why.ts": `
+          import.meta.hot.on("bun:beforeFullReload", () => {
+            console.log(JSON.parse(sessionStorage.getItem("bun:hmr:message")).message.split("\\n")[2]);
+          });
+        `,
+        "a.module.css": `.a { color: red }`,
+      },
+      async test(dev) {
+        await using c = await dev.client("/");
+        await c.expectMessage("a_BLNoTg", "run 1");
+        await c.expectReload(async () => {
+          await dev.write("a.module.css", `.b { color: red }`);
+        });
+        const reader = "mount.ts" in files ? "mount.ts" : "index.ts";
+        await c.expectMessage(`Module "a.module.css" is not accepted by ${reader},`, "b_BLNoTg", "run 1");
+      },
+    });
+  }
+  for (const accepts of [
+    `import.meta.hot.accept();`,
+    `import.meta.hot.accept("./mount", () => {});`,
+    `import.meta.hot.data.a = 1;`,
+  ]) {
+    devTest(`css module runs a script in a top-level await again below ${accepts}`, {
+      files: {
+        "index.html": pageWithScript,
+        "index.ts": `import("./mount"); ${accepts}`,
+        "mount.ts": `
+          ${logsNames("", false)}
+          await (globalThis.gate ??= new Promise(resolve => (globalThis.openGate = resolve)));
+        `,
+        "a.module.css": `.a { color: red }`,
+      },
+      async test(dev) {
+        await using c = await dev.client("/");
+        await c.expectMessage("a_BLNoTg");
+        const updated = dev.write("a.module.css", `.b { color: red }`);
+        await c.expectMessage("b_BLNoTg");
+        await c.js`globalThis.openGate()`;
+        await updated;
+      },
+    });
+  }
+}
+devTest("css module does not reload the page for a script that has yet to run", {
+  files: {
+    "index.html": pageWithScript,
+    "index.ts": `import "./gate"; ${logsNames("", false)}`,
+    "gate.ts": `
+      console.log("gate");
+      await new Promise(resolve => (globalThis.openGate = resolve));
+      export {};
+    `,
+    "a.module.css": `.a { color: red }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("gate");
+    await dev.write("a.module.css", `.b { color: red }`);
+    await c.js`globalThis.openGate()`;
+    await c.expectMessage("b_BLNoTg");
+  },
+});
 devTest("css module does not update a script that only imports its styles", {
   files: {
     "index.html": pageWithScript,
@@ -1241,6 +1323,27 @@ devTest("a file keeps the loader of its import attribute after an edit", {
     await c.expectMessage(`[{"e":"e_SvS1Lg"},".c { color: red }",{}]`);
     await dev.write("c.css", `.c { color: green }`);
     await c.expectMessage(`[{"e":"e_SvS1Lg"},".c { color: green }",{}]`);
+  },
+});
+devTest("a file keeps the loader of its import attribute after what it references is deleted", {
+  files: {
+    "index.html": pageWithScript,
+    "index.ts": `
+      import styles from "./a.txt" with { type: "local-css" };
+      try { require("./optional"); } catch {}
+      console.log(Object.keys(styles).join());
+      import.meta.hot.accept();
+    `,
+    "a.txt": `.a { background: url(./x.png) }`,
+    "x.png": imageFixtures.bun,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a");
+    await dev.delete("x.png", { errors: null });
+    await c.expectMessage();
+    await dev.write("a.txt", `.b { color: red }`);
+    await c.expectMessage("b");
   },
 });
 devTest("a stylesheet stays one while or after another script imports it as text", {
@@ -1903,6 +2006,23 @@ for (const directive of ["", `"use client";`]) {
     });
   }
 }
+devTest("server keeps nothing for the import() of a URL", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { heapStats } from "bun:jsc";
+      export default async () => {
+        for (let i = 0; i < 500; i++) await import(new URL("data:text/javascript,"));
+        Bun.gc(true);
+        return Response.json(heapStats().objectTypeCounts.Set);
+      };
+    `,
+  },
+  async test(dev) {
+    const before = await dev.fetch("/").json();
+    expect((await dev.fetch("/").json()) - before).toBeLessThan(250);
+  },
+});
 devTest("css module of a client component has the same names on the server and in the browser", {
   framework: {
     fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],

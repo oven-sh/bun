@@ -1183,7 +1183,9 @@ function findBoundaries(
         if (!isWaiting(mod)) {
           outdated.add(mod);
           if (mod.state === State.Evaluating || [...mod.importers].some(isWaiting)) {
-            toReload.add(mod);
+            // The walk can end before it finds out if the page accepts another run.
+            if (side === "client" && mod !== existing && pathToRoot(mod, true)) (failures ??= new Set()).add(key);
+            else toReload.add(mod);
           }
           if (mod.onDispose) {
             toDispose.add(mod);
@@ -1218,26 +1220,30 @@ function findBoundaries(
   return { toReload, toAccept, toDispose, outdated, failures };
 }
 
-/** `module` and the importers above it, up to one that nothing imports. Importers can form a circle. */
-function pathToRoot(module: HMRModule): Id[] {
+/** `module` and the importers above it that do not accept, up to one that nothing imports. Importers can form a circle. */
+function pathToRoot(module: HMRModule, outdates: boolean): Id[] | null {
   const visited = new Set([module]);
   const path = [module];
   const toVisit = [module.importers.values()];
-  const isStylesheet = cssNamesOf(unloadedModuleRegistry[module.id]) !== undefined;
   while (path.length > 0) {
     if (path[path.length - 1].importers.size === 0) return path.map(mod => mod.id);
-    const changed = isStylesheet ? path[path.length - 1] : module;
+    const changed = outdates ? path[path.length - 1] : module;
     const { done, value: importer } = toVisit[toVisit.length - 1].next();
     if (done) {
       path.pop();
       toVisit.pop();
-    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(changed.id)]) {
+    } else if (
+      !visited.has(importer) &&
+      !importer.selfAccept &&
+      Object.keys(importer.data ?? {}).length === 0 &&
+      !importer.depAccepts?.[acceptedIdOf(changed.id)]
+    ) {
       visited.add(importer);
       path.push(importer);
       toVisit.push(importer.importers.values());
     }
   }
-  return [module.id];
+  return null;
 }
 
 /** Says why an update was not accepted. In the browser it reloads the page, which then prints the message. */
@@ -1255,7 +1261,7 @@ function reportFailures(failures: Set<Id>) {
       message += `Module "${boundary}" is a root module that does not self-accept.\n`;
       continue;
     }
-    const path = pathToRoot(module);
+    const path = pathToRoot(module, cssNamesOf(unloadedModuleRegistry[boundary]) !== undefined) ?? [boundary];
     message += `Module "${boundary}" is not accepted by ${path[1]}${path.length > 1 ? "," : "."}\n`;
     for (let i = 2, len = path.length; i < len; i++) {
       const isLast = i === len - 1;
@@ -1442,7 +1448,7 @@ export function onEvent(event: HMREvent, cb) {
 }
 
 function addImporterOfMissing(id: Id, importer: HMRModule | null) {
-  if (side === "client" || !importer) return;
+  if (side === "client" || !importer || typeof id !== "string") return;
   importersOfMissing.set(id, (importersOfMissing.get(id) ?? new Set()).add(importer));
 }
 

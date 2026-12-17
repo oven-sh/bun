@@ -414,6 +414,18 @@ impl Graphs {
     }
 }
 
+impl AsRef<IncrementalGraph<{ Side::Client }>> for Graphs {
+    fn as_ref(&self) -> &IncrementalGraph<{ Side::Client }> {
+        &self.client
+    }
+}
+
+impl AsRef<IncrementalGraph<{ Side::Server }>> for Graphs {
+    fn as_ref(&self) -> &IncrementalGraph<{ Side::Server }> {
+        &self.server
+    }
+}
+
 impl AsMut<IncrementalGraph<{ Side::Client }>> for Graphs {
     fn as_mut(&mut self) -> &mut IncrementalGraph<{ Side::Client }> {
         &mut self.client
@@ -1505,21 +1517,23 @@ impl Graphs {
                 .is_none_or(|it| self.client.can_change_loader(it, path_loader, to))
     }
 
+    /// Only for stylesheets: a route or an entry point is used in ways that no import tells.
     pub(crate) fn loader_of_importers(
         &self,
         path: &[u8],
         graph: bake::Graph,
         path_loader: Loader,
     ) -> Option<Loader> {
+        let differs = |it: &Loader| *it != path_loader && (it.is_css() || path_loader.is_css());
         if graph == bake::Graph::Client {
             let index = self.client.bundled_files.get_index(path)?;
             // The client bundles the stylesheets of the server too.
             if self.client.importers(index).next().is_some() {
-                return self.client.loader_of_importers(index, path_loader);
+                return (self.client.loader_of_importers(index, path_loader)).filter(differs);
             }
         }
         let index = self.server.bundled_files.get_index(path)?;
-        self.server.loader_of_importers(index, path_loader)
+        (self.server.loader_of_importers(index, path_loader)).filter(differs)
     }
 
     /// An `@import`ed stylesheet gets no `receive_client_chunk`, so the pass over its root's imports
@@ -2031,32 +2045,39 @@ impl Graphs {
     }
 }
 
-impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
+impl Graphs {
     // ────────────────────────────────────────────────────────────────────────
     // onFileDeleted / invalidate
     // ────────────────────────────────────────────────────────────────────────
 
     /// `IncrementalGraph(side).onFileDeleted` (spec :1528).
-    pub(crate) fn on_file_deleted(&mut self, abs_path: &[u8], bv2: &mut bun_bundler::BundleV2<'_>) {
-        let Some(index) = self.get_file_index(abs_path) else {
+    pub(crate) fn on_file_deleted<const SIDE: Side>(
+        &mut self,
+        abs_path: &[u8],
+        bv2: &mut bun_bundler::BundleV2<'_>,
+    ) where
+        Self: AsMut<IncrementalGraph<SIDE>> + AsRef<IncrementalGraph<SIDE>>,
+    {
+        let Some(index) = self.as_ref().get_file_index(abs_path) else {
             return;
         };
 
-        self.disconnect_imports(index);
+        self.as_mut().disconnect_imports(index);
 
         // Rebuild all dependencies.
-        let mut it = self.edge_lists[index.get() as usize].first_dep;
-        while let Some(edge_index) = it {
-            let dep = self.edges[edge_index.get() as usize];
-            it = dep.next_dependency;
+        let graph = self.as_ref();
+        for dep in graph.importers(index.get() as usize) {
             debug_assert_eq!(dep.imported.get(), index.get());
-            let key = &self.bundled_files.keys()[dep.dependency.get() as usize];
-            let file = &self.bundled_files.values()[dep.dependency.get() as usize];
-            let loader = file
-                .html_route_bundle_index
-                .is_some()
-                .then_some(bun_ast::Loader::Html);
-            let mut enqueue = |target| {
+            let key = &graph.bundled_files.keys()[dep.dependency.get() as usize];
+            let file = &graph.bundled_files.values()[dep.dependency.get() as usize];
+            let path_loader = bv2.requested_file_loader(&bun_paths::fs::Path::init(key), None);
+            let mut enqueue = |target: bun_ast::Target| {
+                let loader = match file.html_route_bundle_index {
+                    Some(_) => Some(Loader::Html),
+                    // It has an import, so it is not data.
+                    None => (self.loader_of_importers(key, target.bake_graph(), path_loader))
+                        .filter(|it| it.is_css()),
+                };
                 bun_core::handle_oom(
                     bv2.enqueue_file_from_dev_server_incremental_graph_invalidation(
                         key, target, loader,
@@ -2085,7 +2106,9 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             map.remove(abs_path);
         }
     }
+}
 
+impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     /// See `EntryPointList::append_html`.
     fn append_client_entry_point(&self, entry_points: &mut EntryPointList, index: usize) {
         debug_assert!(matches!(SIDE, Side::Client));

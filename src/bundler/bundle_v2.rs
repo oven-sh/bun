@@ -2736,7 +2736,7 @@ pub mod bv2_impl {
         }
 
         /// The dev server passes `Loader::Html` for the html file of a route: its extension need not be `.html`.
-        fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
+        pub fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
             loader.unwrap_or_else(|| {
                 path.loader(&self.transpiler.options.loaders)
                     .unwrap_or(Loader::File)
@@ -3295,11 +3295,8 @@ pub mod bv2_impl {
             for (abs_path, flags) in files.set.keys().iter().zip(files.set.values().iter()) {
                 let server_target = self.transpiler.options.target;
                 let path_loader = self.requested_file_loader(&Fs::Path::init(abs_path), None);
-                // Only for stylesheets: a route or an entry point is used in ways that no import tells.
-                let loader_for = |graph| {
-                    (dev_server.loader_of_importers(abs_path, graph, path_loader))
-                        .filter(|it| *it != path_loader && (it.is_css() || path_loader.is_css()))
-                };
+                let loader_for =
+                    |graph| dev_server.loader_of_importers(abs_path, graph, path_loader);
                 let client_loader = (flags.html().then_some(Loader::Html))
                     .or_else(|| loader_for(bake::Graph::Client));
                 let server_loader = loader_for(bake::Graph::Server);

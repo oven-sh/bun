@@ -23,6 +23,7 @@ unsafe extern "C" {
     safe fn JSMock__setOverridenDateNow(global: &JSGlobalObject, value: f64);
     safe fn JSMock__getCurrentUnixTimeMs() -> f64;
     safe fn JSMock__isRestoredSpy(value: JSValue) -> bool;
+    safe fn JSMock__isInPreloadForAllTestFiles(global: &JSGlobalObject) -> bool;
 }
 
 unsafe extern "C" {
@@ -559,7 +560,7 @@ extern "C" fn Bun__FakeTimers__setSystemTime(global: &JSGlobalObject, ms: f64) {
     let this = &timer_all().fake_timers;
     let vm = global.bun_vm();
     if !this.active.get() {
-        this.from_preload.set(vm.is_in_preload.get());
+        this.from_preload.set(JSMock__isInPreloadForAllTestFiles(global));
         return;
     }
     if ms.is_nan() {
@@ -713,7 +714,7 @@ impl FakeTimers {
         self.faked.set(options.faked);
         self.fakes_abort_signal_timeout
             .set(options.fakes_abort_signal_timeout);
-        self.from_preload.set(global.bun_vm().is_in_preload.get());
+        self.from_preload.set(JSMock__isInPreloadForAllTestFiles(global));
         self.installs.update(|installs| installs.wrapping_add(1));
         self.loop_limit.set(options.loop_limit);
         self.now.set(Timespec::EPOCH);
@@ -816,9 +817,8 @@ impl FakeTimers {
             });
         }
         for Replaced { api, original, .. } in uninstalled {
-            // Restored while the clock was faked, it has already put back what it replaced.
-            if matches!(api, Api::Date | Api::Performance) && JSMock__isRestoredSpy(original.get())
-            {
+            // Restored while the timers were faked, it has already put back what it replaced.
+            if JSMock__isRestoredSpy(original.get()) {
                 continue;
             }
             api.put(global, original.get());
@@ -873,14 +873,17 @@ impl FakeTimers {
                 continue;
             }
             let replaced_now = this.replaced.with_taken(|replaced| {
-                Some(replaced.iter().find(|replaced| replaced.api == api)?.original.get())
+                let original = replaced.iter().find(|replaced| replaced.api == api)?.original.get();
+                (!JSMock__isRestoredSpy(original)).then_some(original)
             });
             let original = match replaced_now {
                 Some(original) => original,
                 None => {
                     let installed = api.owner(global).get(global, api.property())?;
                     let installed = installed.unwrap_or(JSValue::UNDEFINED);
-                    original_of(originals, installed).unwrap_or(installed)
+                    original_of(originals, installed)
+                        .filter(|&original| !JSMock__isRestoredSpy(original))
+                        .unwrap_or(installed)
                 }
             };
             // Only a DOM library defines these two.
@@ -918,7 +921,7 @@ impl FakeTimers {
     }
 
     /// Swaps any stale fake that was put back on a global for its original. Runs no JS.
-    fn take_off_stale_fakes(global: &JSGlobalObject) {
+    pub(crate) fn take_off_stale_fakes(global: &JSGlobalObject) {
         let Some(originals) = timer_all().fake_timers.originals.get() else {
             return;
         };
@@ -931,6 +934,8 @@ impl FakeTimers {
             let installed = Bun__FakeTimers__getDirect(global, owner, &name);
             if !timer_all().fake_timers.is_installed(installed)
                 && let Some(original) = original_of(originals, installed)
+                // It may return `undefined`. A stale fake sets real timers.
+                && !JSMock__isRestoredSpy(original)
             {
                 api.put(global, original);
             }
@@ -1580,6 +1585,7 @@ fn advance(global: &JSGlobalObject, ms: f64) -> Result<JSValue, Stop> {
     FakeTimers::run_until(global, now.add_ms_float(ms))
 }
 
+/// Undoing stubs and spies afterwards can put a stale fake back, so call `take_off_stale_fakes` after that.
 pub(crate) fn on_test_file_end(global: &JSGlobalObject) {
     let this = &timer_all().fake_timers;
     let mocked =
@@ -1589,6 +1595,10 @@ pub(crate) fn on_test_file_end(global: &JSGlobalObject) {
         // Dropping the drives leaves their `…Async` promises pending, like anything else still pending at file end.
         drop(FakeTimers::uninstall(global, Restore::WhereStillInstalled));
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__FakeTimers__takeOffStaleFakes(global: &JSGlobalObject) {
     FakeTimers::take_off_stale_fakes(global);
 }
 

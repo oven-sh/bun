@@ -16,6 +16,7 @@
 #endif
 
 extern "C" bool JSMock__isInPreload(Zig::GlobalObject*);
+extern "C" bool JSMock__isRestoredSpy(JSC::EncodedJSValue);
 extern "C" bool ViUtils__isLoadingPreload(Zig::GlobalObject*);
 
 namespace Bun {
@@ -98,6 +99,9 @@ static void restoreGlobal(JSGlobalObject* globalObject, JSObject* target, JSValu
     PropertyDescriptor descriptor;
     toPropertyDescriptor(globalObject, original, descriptor);
     RETURN_IF_EXCEPTION(scope, );
+    // Restored after the stub replaced it, the spy has already put back its original.
+    if (descriptor.isDataDescriptor() && JSMock__isRestoredSpy(JSValue::encode(descriptor.value())))
+        return;
     scope.release();
     target->methodTable()->defineOwnProperty(target, globalObject, name, descriptor, true);
 }

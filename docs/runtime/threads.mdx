@@ -591,7 +591,7 @@ To avoid it, load those modules before you start the threads, with an `import` s
 
 The modules that are waiting for a top-level `await` run on the thread where it ends, like [any code after an `await`](#promises). That includes your entry point. An `await` can end on a `Thread` if that thread settles its promise, or if the thread is the first to import the module. With several, the last to end decides. A module that a thread also imports can run on that thread instead.
 
-An entry point that runs there gets a `ConcurrentAccessError` from `process.chdir()` and the other APIs of the main thread, and from a server or database that the main thread opened. It can't join the thread that it runs on, and it doesn't start until that thread returns to its event loop. In a test file, `test()` throws `Expected callee to be ScopeFunctions`. In a compiled program, the `fetch` handler of its default export still runs on the main thread, where it can't use a database that the entry point opened.
+An entry point that runs there gets a `ConcurrentAccessError` from `process.chdir()` and the other APIs of the main thread, and from a server or `node:sqlite` database that the main thread opened. It can't join the thread that it runs on, and it doesn't start until that thread returns to its event loop. In a test file, `test()` throws `Expected callee to be ScopeFunctions`. In a compiled program, the `fetch` handler of its default export still runs on the main thread, where it can't use a database that the entry point opened.
 
 To stay on the main thread, wait for a thread's result with `asyncJoin()`. That waits for the thread to end, so it never settles if the thread keeps a server or an interval running.
 
@@ -856,7 +856,16 @@ Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`
 
 A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. The promises of `read()`, `write()`, `close()`, `abort()` and `cancel()` settle there too, so they wait while that thread is blocked. If it has ended, they settle on the thread that takes its place. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But if code in such a context awaits a promise that another thread settles, it continues on that thread, outside of any evaluation and its `timeout`.
 
-Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
+Any thread can use a `bun:sqlite` `Database` that the main thread opened, and its statements. Threads take turns: one call runs at a time, and a thread keeps the connection while it has a transaction or an `iterate()` open. The others block meanwhile. Functions and hooks run on the thread that runs the statement.
+
+Each thread has its own `db.query()` cache and its own last inserted rowid. Everything else is shared, including pragmas, temporary tables, and the `as()` and `safeIntegers()` of a statement that several threads use. A call throws a `ConcurrentAccessError` in these cases:
+
+- **Another thread keeps the connection too long.** The limit for a transaction or an iterator is `PRAGMA busy_timeout`, or 5 seconds if that isn't set. So finish one on the thread that began it, and don't wait inside it for a thread that needs the connection. A single query has no limit, unless the connection has a function or hook. Then it has the same limit, but at least 5 seconds.
+- **A thread has ended in the middle of a transaction.** Bun undoes its changes, and every statement on that `Database` throws from then on, including `ROLLBACK`. `close()` and `serialize()` still work. The same happens if a thread leaves the iterator of a write open and Bun can't commit it. Use `db.transaction()`, which leaves no transaction open.
+- **The call would use what another thread left behind.** That's a statement that you call without values after another thread has passed some, or SQL's `changes()` after another thread has written. In a view, a trigger or `CREATE TABLE ... AS`, `changes()` doesn't throw and can count another thread's rows, so use a transaction.
+- **The connection may have a shared cache.** Only the main thread can use it then. That includes a connection on which the main thread has prepared an `ATTACH` whose file is a parameter or an expression. For such a `VACUUM INTO`, only that statement is kept to the main thread. Bun doesn't notice a shared cache that an extension turned on with `sqlite3_enable_shared_cache()`, and using such a connection on a `Thread` can hang.
+
+To run queries in parallel, open one connection for each thread. A connection that a `Thread` opened is kept to that thread, and Bun closes it when the thread ends. Every `node:sqlite` connection is kept to its thread too. Another thread that uses such a connection or its statements gets a `ConcurrentAccessError`.
 
 ```ts
 import { Database } from "bun:sqlite";

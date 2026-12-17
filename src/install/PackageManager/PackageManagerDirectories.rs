@@ -532,7 +532,11 @@ pub fn cached_git_folder_name_print<'a>(
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
     w.put(b"@G@");
-    w.put(resolved);
+    // Nothing else is ever checked out, so anything else gets a name that no entry has.
+    if crate::repository::is_object_id(resolved) {
+        w.put(resolved);
+    }
+    w.put_cache_version(Some(CacheVersion::CURRENT));
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -544,29 +548,6 @@ pub fn cached_git_folder_name<'a>(
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     cached_git_folder_name_print(buf, this.lockfile.str(&repository.resolved), patch_hash)
-}
-
-pub fn cached_git_folder_name_print_auto<'a>(
-    this: &PackageManager,
-    buf: &'a mut [u8],
-    repository: &Repository,
-    patch_hash: Option<u64>,
-) -> &'a ZStr {
-    if !repository.resolved.is_empty() {
-        return cached_git_folder_name(this, buf, repository, patch_hash);
-    }
-
-    if !repository.repo.is_empty() && !repository.committish.is_empty() {
-        let string_buf = this.lockfile.buffers.string_bytes.as_slice();
-        let mut w = ByteCursor::new(buf);
-        w.put(b"@G@");
-        w.put(repository.committish.slice(string_buf));
-        w.put_cache_version(Some(CacheVersion::CURRENT));
-        w.put_patch_hash(patch_hash);
-        return w.finish_z();
-    }
-
-    ZStr::EMPTY
 }
 
 pub(crate) fn cached_github_folder_name_print<'a>(

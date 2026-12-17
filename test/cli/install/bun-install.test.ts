@@ -224,7 +224,7 @@ async function createDumbHttpGitRepo(
  * The bare clone of a git dependency is kept in the cache under a name derived from its clone task id, whose top bits
  * make the name start with 8 or 9, so it always sorts before the `@G@<sha>` checkout folders listed next to it.
  */
-const gitMirrorFolder = expect.stringMatching(/^[89][0-9a-f]{15}\.git$/);
+const gitMirrorFolder = expect.stringMatching(/^[89][0-9a-f]{15}\.v1\.git$/);
 
 /**
  * A package in a git repository served over dumb HTTP, standing in for a real hosted repository: its single commit is
@@ -7748,7 +7748,7 @@ describe.concurrent("bun-install", () => {
     expect(await readdirSorted(join(ctx.package_dir, "node_modules"))).toEqual([".cache", "install-test2"]);
     expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
       gitMirrorFolder,
-      `@G@${sha}`,
+      `@G@${sha}@@@1`,
     ]);
     expect(await readdirSorted(join(ctx.package_dir, "node_modules", "install-test2"))).toEqual([
       ".bun-tag",
@@ -7878,7 +7878,7 @@ describe.concurrent("bun-install", () => {
       // The cache holds the bare clone (named after a hash of the URL) and the checkout of the resolved commit.
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
         gitMirrorFolder,
-        `@G@${repo.sha}`,
+        `@G@${repo.sha}@@@1`,
       ]);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "uglify"))).toEqual(repo.files);
       expect(await file(join(ctx.package_dir, "node_modules", "uglify", ".bun-tag")).text()).toBe(repo.sha);
@@ -7921,7 +7921,7 @@ describe.concurrent("bun-install", () => {
       const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(err).toContain("Saved lockfile");
       expect(out).toContain("1 package installed");
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}`))).toEqual([
+      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}@@@1`))).toEqual([
         ".bun-tag",
         "package.json",
       ]);
@@ -7968,11 +7968,11 @@ describe.concurrent("bun-install", () => {
       expect(err).toContain("Saved lockfile");
       expect(out).toContain("1 package installed");
       expect(readFileSync(target, "utf8")).toBe("original\n");
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}`))).toEqual([
+      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}@@@1`))).toEqual([
         ".bun-tag",
         "package.json",
       ]);
-      expect(await file(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}`, ".bun-tag")).text()).toBe(sha);
+      expect(await file(join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}@@@1`, ".bun-tag")).text()).toBe(sha);
       expect(await file(join(ctx.package_dir, "node_modules", "has-bun-tag", "package.json")).json()).toEqual({
         name: "has-bun-tag",
         version: "1.0.0",
@@ -8011,7 +8011,7 @@ describe.concurrent("bun-install", () => {
       const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(err).toContain("Saved lockfile");
       expect(out).toContain("1 package installed");
-      const cacheFolder = join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}`);
+      const cacheFolder = join(ctx.package_dir, "node_modules", ".cache", `@G@${sha}@@@1`);
       expect(await readdirSorted(cacheFolder)).toEqual([".bun-tag", "package.json"]);
       expect(await file(join(cacheFolder, ".bun-tag")).text()).toBe(sha);
       expect(urls).toBeEmpty();
@@ -8052,14 +8052,14 @@ describe.concurrent("bun-install", () => {
       const cache = join(ctx.package_dir, "node_modules", ".cache");
 
       expect(await install()).toMatchObject({ exitCode: 0 });
-      expect(await readdirSorted(join(cache, `@G@${sha}`))).toEqual([".bun-tag", "package.json"]);
+      expect(await readdirSorted(join(cache, `@G@${sha}@@@1`))).toEqual([".bun-tag", "package.json"]);
       const mirror = (await readdirSorted(cache)).find(entry => entry.endsWith(".git"))!;
 
       // `git log` during resolution does not need the tree object, but the checkout cannot list it without it.
       const treeObject = join(cache, mirror, "objects", treeSha.slice(0, 2), treeSha.slice(2));
       const treeBytes = await file(treeObject).bytes();
       await rm(treeObject);
-      await rm(join(cache, `@G@${sha}`), { recursive: true });
+      await rm(join(cache, `@G@${sha}@@@1`), { recursive: true });
       await rm(join(ctx.package_dir, "node_modules", "checkout-fails"), { recursive: true });
       const failed = await install();
       expect(failed.err).toContain('"git ls-tree" for "checkout-fails" failed');
@@ -8068,14 +8068,14 @@ describe.concurrent("bun-install", () => {
 
       await write(treeObject, treeBytes);
       expect(await install()).toMatchObject({ exitCode: 0 });
-      expect(await readdirSorted(join(cache, `@G@${sha}`))).toEqual([".bun-tag", "package.json"]);
+      expect(await readdirSorted(join(cache, `@G@${sha}@@@1`))).toEqual([".bun-tag", "package.json"]);
 
       // A folder at the cache name without `.bun-tag` (left by older versions) is not a cache hit.
-      await rm(join(cache, `@G@${sha}`), { recursive: true });
-      await mkdir(join(cache, `@G@${sha}`));
+      await rm(join(cache, `@G@${sha}@@@1`), { recursive: true });
+      await mkdir(join(cache, `@G@${sha}@@@1`));
       await rm(join(ctx.package_dir, "node_modules", "checkout-fails"), { recursive: true });
       expect(await install()).toMatchObject({ exitCode: 0 });
-      expect(await readdirSorted(join(cache, `@G@${sha}`))).toEqual([".bun-tag", "package.json"]);
+      expect(await readdirSorted(join(cache, `@G@${sha}@@@1`))).toEqual([".bun-tag", "package.json"]);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "checkout-fails"))).toEqual([
         ".bun-tag",
         "package.json",
@@ -8272,7 +8272,7 @@ describe.concurrent("bun-install", () => {
       // One bare clone and one checkout serve both names.
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
         gitMirrorFolder,
-        `@G@${repo.sha}`,
+        `@G@${repo.sha}@@@1`,
       ]);
       for (const name of ["uglify-hash", "uglify-ver"]) {
         expect(await readdirSorted(join(ctx.package_dir, "node_modules", name))).toEqual(repo.files);
@@ -8331,7 +8331,7 @@ describe.concurrent("bun-install", () => {
         // node_modules/.cache, which is what the third install below re-links from.
         expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
           gitMirrorFolder,
-          `@G@${repo.sha}`,
+          `@G@${repo.sha}@@@1`,
           "bar",
           expect.stringMatching(/^bar@0\.0\.2@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/),
         ]);

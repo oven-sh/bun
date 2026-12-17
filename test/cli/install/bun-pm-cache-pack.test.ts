@@ -148,7 +148,7 @@ const populatedCache: DirectoryTree = {
   "present@1.0.0@@@1": { "package.json": `{"name":"present","version":"1.0.0"}`, "index.js": "original" },
   "@scope": { "present@1.0.0@@@1": { "package.json": "{}" } },
   "@T@85f77fa09e18a07f@@@1": { "package.json": "{}" },
-  [`@G@${sha}`]: { ".bun-tag": sha, "package.json": "{}" },
+  [`@G@${sha}@@@1`]: { ".bun-tag": sha, "package.json": "{}" },
   "@GH@owner-repo-0123456@@@1": { ".bun-tag": "owner-repo-0123456", "package.json": "{}" },
   present: {},
   links: { "keep.txt": "" },
@@ -240,7 +240,7 @@ const hostile: Hostile[] = [
     "@GH@-rf@@@1",
     "@GH@owner-repo-0123456",
     "@G@",
-    `@G@${sha}@@@1`,
+    `@G@${sha}@@@x`,
   ].map(name => badName(name)),
   ...["x@", "x@1.0.0", "x@1.0@@@1", "x@1.0.0.0@@@1", "x@latest@@@1", "x@1.0.0@@@", "x@1.0.0@@@x", "x@1.0.0@@@1x"].map(
     name => badName(name),
@@ -367,7 +367,7 @@ const hostile: Hostile[] = [
     error: "package is incomplete",
   },
   { title: "an empty npm package", packages: [pkg(evil, [])], error: "package is incomplete" },
-  { title: "a git package without .bun-tag", packages: [pkg("@G@abcdef")], error: "package is incomplete" },
+  { title: "a git package without .bun-tag", packages: [pkg("@G@abcdef@@@1")], error: "package is incomplete" },
 
   // Lengths that are not true.
   {
@@ -757,7 +757,7 @@ describe("bun pm cache unpack", () => {
     writeFileSync(
       box.at("some.pack"),
       packOf(
-        pkg(`@G@${sha}`, [file(".bun-tag", "other"), file("pwned")]),
+        pkg(`@G@${sha}@@@1`, [file(".bun-tag", "other"), file("pwned")]),
         pkg("@GH@owner-repo-0123456@@@1", [file("package.json", "other"), file("pwned")]),
         pkg("@T@85f77fa09e18a07f@@@1", [file("package.json", "other"), file("pwned")]),
         pkg("@scope/new@1.0.0@@@1"),

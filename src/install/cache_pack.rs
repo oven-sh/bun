@@ -191,10 +191,10 @@ fn entry_tag(name: &[u8]) -> Option<ResolutionTag> {
     } else if let Some(rest) = name.strip_prefix(b"@GH@") {
         (
             ResolutionTag::Github,
-            without_cache_version(without_content_key(rest))?,
+            without_cache_version(ContentKey::strip_from(rest))?,
         )
     } else if let Some(rest) = name.strip_prefix(b"@G@") {
-        (ResolutionTag::Git, rest)
+        (ResolutionTag::Git, without_cache_version(rest)?)
     } else {
         let at = strings::index_of_char_pos(name, b'@', 1)?;
         return (is_npm_entry_package_name(&name[..at]) && is_npm_entry_version(&name[at + 1..]))

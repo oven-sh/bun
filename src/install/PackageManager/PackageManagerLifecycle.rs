@@ -125,9 +125,9 @@ impl PackageManager {
 
                 let mut buf = bun_paths::path_buffer_pool::get();
                 let folder_path: &ZStr = match pkg.resolution.kind() {
-                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
-                        self, &mut buf, git, patch_hash,
-                    ),
+                    ResolutionKind::Git(git) => {
+                        directories::cached_git_folder_name(self, &mut buf, git, patch_hash)
+                    }
                     ResolutionKind::Github(github) => directories::cached_github_folder_name(
                         self,
                         &mut buf,

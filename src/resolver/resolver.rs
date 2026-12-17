@@ -1294,6 +1294,8 @@ impl<'a> Resolver<'a> {
                 }
                 // A library's "sideEffects" is about its output, and does not drop its `import "@/setup"`.
                 result.primary_side_effects_data = SideEffects::HasSideEffects;
+                // With Node's interop, as in esbuild, it would lose the default export of a dual package.
+                result.module_type = options::ModuleType::Unknown;
                 return ResultUnion::Success(result);
             }
         }

@@ -140,9 +140,8 @@ export function getStdinStream(
   // if true, while the stream is own()ed it will not
   let forceUnref = false;
 
-  function own() {
-    // A destroyed stdin holds no reader. The 'resume' listener reopens the stream before it takes one.
-    if (stream.destroyed) return;
+  // Takes the native reader and refs the event loop. The caller has looked at `destroyed`.
+  function acquire() {
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
@@ -155,6 +154,11 @@ export function getStdinStream(
       needsInternalReadRefresh = false;
       internalRead(stream);
     }
+  }
+
+  // A destroyed stdin holds no reader. Only resume() reopens it.
+  function own() {
+    if (!stream.destroyed) acquire();
   }
 
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
@@ -181,7 +185,6 @@ export function getStdinStream(
 
   const originalOn = stream.on;
 
-  let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (event, listener) {
     // Streams don't generally required to present any data when only
@@ -201,12 +204,21 @@ export function getStdinStream(
 
   stream.fd = fd;
 
+  // An 'error' that no listener takes throws, and 'close' does not follow it. True once the tick that emitted it is over.
+  let isErrorTickOver = false;
+  function endErrorTick() {
+    isErrorTickOver = true;
+  }
+
   // The descriptor belongs to the process and children inherit it. Destroying
-  // stdin, which the 'end' handler below does, must not close it.
+  // stdin, which the 'end' handler below does, must not close it. The reader is
+  // released here and not from a listener, which removeAllListeners() drops.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
-    // Here and not only in the 'close' listener, which removeAllListeners() drops.
     disown();
+    isErrorTickOver = false;
     cb(err);
+    // Behind the tick that cb() queued, which emits 'error'.
+    if (err) process.nextTick(endErrorTick);
   };
 
   // tty.ReadStream is supposed to extend from net.Socket.
@@ -232,7 +244,20 @@ export function getStdinStream(
 
   const originalResume = stream.resume;
   stream.resume = function () {
-    own();
+    if (this.destroyed) {
+      // In Node.js a destroyed stdin stays destroyed. Bun programs destroy it after one prompt and read it again at the next.
+      // A resume() that comes after 'close' reopens it. One that was queued before destroy(), or that runs in its turn, does not.
+      const state = this._readableState;
+      if ((state.closeEmitted || isErrorTickOver) && state.flowing !== true && !stream_reachedEof) {
+        // First: when another reader holds the source this throws to the caller, and stdin stays destroyed.
+        acquire();
+        this._undestroy();
+        // removeAllListeners() dropped it, and pause() would release nothing.
+        if (this.listenerCount("pause", onPause) === 0) originalOn.$call(this, "pause", onPause);
+      }
+    } else {
+      acquire();
+    }
     return originalResume.$call(this);
   };
 
@@ -242,7 +267,7 @@ export function getStdinStream(
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
-    if (size !== 0 && reader === undefined && !stream_destroyed) {
+    if (size !== 0 && reader === undefined) {
       own();
     }
     return ret;
@@ -307,19 +332,9 @@ export function getStdinStream(
   }
   stream._read = triggerRead;
 
-  stream.on("resume", () => {
-    if (stream.isPaused()) return; // fake resume
-    // After EOF, _undestroy() would clear `ended` and 'end' would never be emitted.
-    if (stream_reachedEof) return;
-    $debug('on("resume");');
-    stream._undestroy();
-    own();
-    stream_destroyed = false;
-  });
-
   stream._readableState.reading = false;
 
-  stream.on("pause", () => {
+  function onPause() {
     const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
       // Only disown if the stream is still paused (not resumed in the meantime)
@@ -328,27 +343,16 @@ export function getStdinStream(
         disown(wasHeldByAnotherReader);
       }
     });
-  });
+  }
+  stream.on("pause", onPause);
 
   // The stream is created with autoClose: false so autoDestroy is off; match
   // Node by destroying stdin once 'end' has emitted ('close' follows 'end').
+  function destroyAfterEnd() {
+    stream.destroy();
+  }
   stream.on("end", () => {
-    if (!stream_destroyed) {
-      stream_destroyed = true;
-      process.nextTick(() => {
-        stream.destroy();
-      });
-    }
-  });
-
-  stream.on("close", () => {
-    if (!stream_destroyed) {
-      stream_destroyed = true;
-      process.nextTick(() => {
-        stream.destroy();
-        disown();
-      });
-    }
+    process.nextTick(destroyAfterEnd);
   });
 
   return stream;

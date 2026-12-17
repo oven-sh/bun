@@ -53,22 +53,23 @@ function makePortReadable(
       // on receipt (node's STDIO_WANTS_MORE_DATA).
       if (ended === false) port.postMessage(true);
     },
+    // Natural EOF ends here too. Release the read-time ref and drop the listener,
+    // so a destroyed captured stream can't pin an unref'd worker.
+    destroy(err: Error | null, cb: $Node.ErrorCallback) {
+      ended = true;
+      port.removeEventListener("message", onMessage);
+      if (startedReading && incrementsPortRef) {
+        startedReading = false;
+        port.unref();
+      }
+      cb(err);
+    },
   });
   // Attach eagerly so the peer's writev is ack'd (via push -> maybeReadMore ->
   // _read) even when no one consumes this stream; unref immediately so an
   // unconsumed captured stream never pins the loop on its own (node's model).
   port.addEventListener("message", onMessage);
   port.unref();
-  // 'close' covers natural EOF and destroy(); release the read-time ref and
-  // drop the listener so a destroyed captured stream can't pin an unref'd worker.
-  stream.on("close", () => {
-    ended = true;
-    port.removeEventListener("message", onMessage);
-    if (startedReading && incrementsPortRef) {
-      startedReading = false;
-      port.unref();
-    }
-  });
   // Lets the parent end worker.stdout/stderr when the worker exits. What the worker
   // wrote and the port still holds comes first (node's kOnExit drains its port).
   stream.endFromOwner = function () {

@@ -1016,7 +1016,12 @@ function pipeOnDrain(src, dest) {
       state.awaitDrainWriters.delete(dest);
     }
 
-    if ((!state.awaitDrainWriters || state.awaitDrainWriters.size === 0) && (state[kState] & kDataListening) !== 0) {
+    // Not for a stream that is destroyed and closed: Node's resume() returns for it, and a resume() that a stream defines may reopen it.
+    if (
+      (!state.awaitDrainWriters || state.awaitDrainWriters.size === 0) &&
+      (state[kState] & kDataListening) !== 0 &&
+      (state[kState] & (kDestroyed | kClosed)) !== (kDestroyed | kClosed)
+    ) {
       src.resume();
     }
   };
@@ -1138,7 +1143,8 @@ function updateReadableListening(self) {
 
     // Crude way to check if we should resume.
   } else if ((state[kState] & kDataListening) !== 0) {
-    self.resume();
+    // Not for a stream that is destroyed and closed, as in pipeOnDrain.
+    if ((state[kState] & (kDestroyed | kClosed)) !== (kDestroyed | kClosed)) self.resume();
   } else if ((state[kState] & kReadableListening) === 0) {
     state[kState] &= ~(kHasFlowing | kFlowing);
   }

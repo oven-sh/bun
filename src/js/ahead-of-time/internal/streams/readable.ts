@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 187149b53a9f2817dfa45fdb83095da5cf50ca1a44dfe0a8bc21c06681f11625.
+// Written against that file with the SHA-256 f8959c18295744ee2f78ad899f800080d790dad565299befd4c0f9eba8dcab03.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1356,9 +1356,11 @@ function pipeOnDrain(src: $Node.Readable, dest: $Node.AnyStream) {
       (state.awaitDrainWriters as Set<$Node.AnyStream>).delete(dest);
     }
 
+    // Not for a stream that is destroyed and closed: Node's resume() returns for it, and a resume() that a stream defines may reopen it.
     if (
       (!state.awaitDrainWriters || (state.awaitDrainWriters as Set<$Node.AnyStream>).size === 0) &&
-      (state[kState] & Flag.DataListening) !== 0
+      (state[kState] & Flag.DataListening) !== 0 &&
+      (state[kState] & (Flag.Destroyed | Flag.Closed)) !== (Flag.Destroyed | Flag.Closed)
     ) {
       src.resume();
     }
@@ -1504,7 +1506,8 @@ function updateReadableListening(self: $Node.Readable) {
 
     // Crude way to check if we should resume.
   } else if ((state[kState] & Flag.DataListening) !== 0) {
-    self.resume();
+    // Not for a stream that is destroyed and closed, as in pipeOnDrain.
+    if ((state[kState] & (Flag.Destroyed | Flag.Closed)) !== (Flag.Destroyed | Flag.Closed)) self.resume();
   } else if ((state[kState] & Flag.ReadableListening) === 0) {
     state[kState] &= ~(Flag.HasFlowing | Flag.Flowing);
   }

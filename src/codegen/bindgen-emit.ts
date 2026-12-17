@@ -1008,6 +1008,16 @@ function cppExtraMemorySize(type: ClassType, caller: "heapSnapshot" | "gc"): str
   ].join(" + ");
 }
 
+/** A C++ expression for the `Bun::Bindgen::SharedPayload` of `wrapped`. */
+const cppSharedPayload = (type: ClassType, wrapped: string) => `${symbolName(type, "sharedPayload")}(${wrapped})`;
+
+/** What a heap snapshot adds for a `sharedPayload`: each object that holds the bytes shows them. */
+function cppSharedPayloadBytes(type: ClassType): string {
+  return type.sharedPayload
+    ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->bytes.load(std::memory_order_relaxed)`
+    : "";
+}
+
 /** The C++ type of an argument or a result that is passed between C++ and Rust without conversion. */
 const cppMemberFunctionType = (type: Type) =>
   type instanceof UnitType
@@ -1084,7 +1094,13 @@ extern "C" void ${classSymbolName(type, "finalize")}(void*);
 }${(["memoryCost", "estimatedSize"] as const)
     .filter(key => type[key])
     .map(key => `extern "C" size_t ${symbolName(type, key)}(void*);\n`)
-    .join("")}${[
+    .join("")}${
+    type.sharedPayload && type.hasOwnStruct
+      ? `extern "C" const Bun::Bindgen::SharedPayload* ${symbolName(type, "sharedPayload")}(void*);
+extern "C" size_t ${symbolName(type, "claimSharedPayload")}(void*);
+`
+      : ""
+  }${[
     ...Map.groupBy(new Set(type.internalFieldClasses.values().map(cell => cell.cpp)), cpp =>
       cpp.slice(0, cpp.lastIndexOf("::")),
     ),
@@ -1232,7 +1248,13 @@ void ${cpp}::initializePayload(JSC::JSGlobalObject* globalObject)
 void ${cpp}::finishCreation(JSC::VM& vm)
 {
     Base::finishCreation(vm);
-    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped));
+${
+  type.sharedPayload
+    ? `    // Before \`estimated_size\`: the struct can work out both here.
+    size_t unclaimed = ${symbolName(type, "claimSharedPayload")}(m_wrapped);
+    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped) + unclaimed);`
+    : "    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped));"
+}
 }
 `
       : ""
@@ -1261,7 +1283,7 @@ void ${cpp}::destroy(JSC::JSCell* cell)
       ? `
 size_t ${cpp}::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
-    ${type.memoryCost || type.estimatedSize ? `auto* thisObject = uncheckedDowncast<${cpp}>(cell);\n    ` : ""}return Base::estimatedSize(cell, vm) + ${cppExtraMemorySize(type, "heapSnapshot")};
+    ${type.memoryCost || type.estimatedSize ? `auto* thisObject = uncheckedDowncast<${cpp}>(cell);\n    ` : ""}return Base::estimatedSize(cell, vm) + ${cppExtraMemorySize(type, "heapSnapshot")}${cppSharedPayloadBytes(type)};
 }
 `
       : ""
@@ -1279,7 +1301,7 @@ ${
     ? `    // Hidden: \`analyzeHeap\` reports them by name.
 ${type.internalFields.map(field => `    visitor.appendHidden(thisObject->m_${field});\n`).join("")}`
     : ""
-}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")});\n` : ""}}
+}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")});\n` : ""}${type.sharedPayload ? `    ${cppSharedPayload(type, "thisObject->wrapped()")}->visit(visitor);\n` : ""}}
 
 DEFINE_VISIT_CHILDREN(${cpp});
 `
@@ -2714,6 +2736,18 @@ pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
 `,
     )
     .join("")}${
+    type.sharedPayload && type.hasOwnStruct
+      ? `#[unsafe(no_mangle)]
+pub extern "C" fn ${symbolName(type, "sharedPayload")}(this: &${rustPath}) -> &bindgen::SharedPayload {
+    <${rustTarget}>::shared_payload(this)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ${symbolName(type, "claimSharedPayload")}(this: &${rustPath}) -> usize {
+    <${rustTarget}>::claim_shared_payload(this)
+}
+`
+      : ""
+  }${
     type.passStructure
       ? `// SAFETY: \`create_with_structure\` creates an instance of this class.
 unsafe impl bindgen::JsCreateWithStructure for ${rustPath} {

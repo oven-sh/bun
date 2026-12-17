@@ -4,7 +4,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bun_core::Environment;
 
@@ -1373,6 +1373,45 @@ impl core::ops::Deref for PinnedBytes {
 }
 
 // ───────────────────────────── classes ─────────────────────────────
+
+/// Bytes that more than one object can hold, for a class with `sharedPayload`. Every object that holds them publishes
+/// the same key, and a collection counts the bytes for the first of these that it marks. Marking threads read it.
+#[repr(C)]
+#[derive(Default)]
+pub struct SharedPayload {
+    key: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl SharedPayload {
+    /// The key for what `payload` points to. It is odd, so it is not an address that the collector looks up among
+    /// its opaque roots.
+    #[inline]
+    pub fn key_of<T>(payload: *const T) -> usize {
+        const { assert!(align_of::<T>() > 1) };
+        payload.addr() | 1
+    }
+
+    /// `None` if the object holds no such bytes now. Only the JavaScript thread calls it.
+    #[inline]
+    pub fn publish(&self, payload: Option<(usize, usize)>) {
+        // A marking thread reads `key`, `bytes`, then `key` again.
+        self.key.store(0, Ordering::Release);
+        if let Some((key, bytes)) = payload {
+            self.bytes.store(bytes, Ordering::Release);
+            self.key.store(key, Ordering::Release);
+        }
+    }
+
+    /// What a marking thread would count.
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        if self.key.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
 
 /// The Rust struct of a generated class, stored inside its JS wrapper and dropped by the sweeper.
 ///

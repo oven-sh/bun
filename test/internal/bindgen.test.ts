@@ -3140,6 +3140,44 @@ describe("classes", () => {
     });
   });
 
+  describe("TestSharedNote", () => {
+    const { TestSharedNote } = bindgen as any;
+
+    it("the GC counts a shared payload once for all the objects that hold it", () => {
+      Bun.gc(true);
+      // More than everything else together, of which the next collection can free a part.
+      const size = heapStats().extraMemorySize + 512 * 1024 * 1024;
+      const notes = [new TestSharedNote(size)];
+      for (let i = 0; i < 100; i++) notes.push(notes[0].share());
+      Bun.gc(true);
+      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
+      expect(heapStats().extraMemorySize).toBeLessThan(2 * size);
+
+      // The object that reported the payload is not the one that stays.
+      notes.splice(0, 100);
+      Bun.gc(true);
+      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
+      expect(heapStats().extraMemorySize).toBeLessThan(2 * size);
+      expect(notes.length).toBe(1);
+    });
+
+    it("a heap snapshot shows the payload for each object that holds it", () => {
+      const note = new TestSharedNote(1000);
+      expect(estimateShallowMemoryUsageOf(note.share())).toBe(estimateShallowMemoryUsageOf(note));
+      expect(estimateShallowMemoryUsageOf(note)).toBeGreaterThanOrEqual(1000);
+      expect(estimateShallowMemoryUsageOf(note)).toBeLessThan(1100);
+    });
+
+    it("only the first object to hold a payload reports it as allocated", () => {
+      const note = new TestSharedNote(8 * 1024 * 1024);
+      Bun.gc(true);
+      const before = heapStats().objectTypeCounts.TestSharedNote;
+      // Far more than the 8 MB would let live if each share reported them.
+      for (let i = 0; i < 256; i++) note.share();
+      expect(heapStats().objectTypeCounts.TestSharedNote).toBe(before + 256);
+    });
+  });
+
   describe("forBind", () => {
     const { TestBoundThis } = bindgen as any;
     const bound = (value: number) =>

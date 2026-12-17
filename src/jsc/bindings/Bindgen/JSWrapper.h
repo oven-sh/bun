@@ -61,6 +61,27 @@ inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classI
     return createSubspaceForClass(vm, classIndex, cellSize);
 }
 
+// `bindgen::SharedPayload` in Rust: bytes that more than one object can hold. Each of them has the same `key`.
+struct SharedPayload {
+    std::atomic<void*> key;
+    std::atomic<size_t> bytes;
+
+    // Reports the bytes for the first object that a collection marks with this key. The heap forgets its opaque roots
+    // where it zeroes the extra memory it has visited: at the start of a full collection.
+    template<typename Visitor>
+    ALWAYS_INLINE void visit(Visitor& visitor) const
+    {
+        void* root = key.load(std::memory_order_acquire);
+        if (!root) [[likely]]
+            return;
+        size_t size = bytes.load(std::memory_order_acquire);
+        // The JavaScript thread clears `key` before it writes `bytes`. A later mark of the object adds nothing to
+        // the extra memory, so it leaves the root for an object that does.
+        if (key.load(std::memory_order_acquire) == root && visitor.isFirstVisit() && visitor.addOpaqueRoot(root))
+            visitor.reportExtraMemoryVisited(size);
+    }
+};
+
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
 // And what it holds, which it does not report itself.

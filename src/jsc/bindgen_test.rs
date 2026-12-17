@@ -16,7 +16,7 @@ use crate::generated_bindgen::bindgen_test::{
     TestNodeOptions, TestObjectOrRest, TestOptions, TestOptionsEcho, TestOtherAsNullOptions,
     TestOuter, TestPrivateOptions, TestTextOrBytes, TestValue, cpp_TestNative, js_TestAnimal,
     js_TestCounter, js_TestDog, js_TestError, js_TestMemberFunctions, js_TestNonFinal, js_TestNote,
-    js_TestRefCounted, js_TestRefCountedNote, js_TestShape, js_TestSquare,
+    js_TestRefCounted, js_TestRefCountedNote, js_TestShape, js_TestSharedNote, js_TestSquare,
 };
 use crate::{
     JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsClass, JsRef, JsResult,
@@ -738,6 +738,55 @@ impl TestRefCountedNote {
 
     pub(crate) fn estimated_size(&self) -> usize {
         self.size
+    }
+}
+
+struct TestSharedBytes {
+    size: usize,
+    claimed: Cell<bool>,
+}
+
+#[derive(bun_ptr::CellRefCounted)]
+pub(crate) struct TestSharedNote {
+    ref_count: Cell<u32>,
+    bytes: Rc<TestSharedBytes>,
+    payload: bindgen::SharedPayload,
+}
+
+impl TestSharedNote {
+    fn holding(bytes: Rc<TestSharedBytes>) -> RefPtr<Self> {
+        RefPtr::new(Self {
+            ref_count: Cell::new(1),
+            bytes,
+            payload: bindgen::SharedPayload::default(),
+        })
+    }
+
+    pub(crate) fn constructor(size: usize) -> RefPtr<Self> {
+        let claimed = Cell::new(false);
+        Self::holding(Rc::new(TestSharedBytes { size, claimed }))
+    }
+
+    pub(crate) fn share<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
+        js_TestSharedNote::create(heap, Self::holding(self.bytes.clone()))
+    }
+
+    pub(crate) fn estimated_size(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn shared_payload(&self) -> &bindgen::SharedPayload {
+        &self.payload
+    }
+
+    pub(crate) fn claim_shared_payload(&self) -> usize {
+        let key = bindgen::SharedPayload::key_of(Rc::as_ptr(&self.bytes));
+        self.payload.publish(Some((key, self.bytes.size)));
+        if self.bytes.claimed.replace(true) {
+            0
+        } else {
+            self.bytes.size
+        }
     }
 }
 

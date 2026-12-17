@@ -203,9 +203,8 @@ pub(crate) struct File {
     format: Format,
     file: Option<bun_sys::File>,
     dirty: bool,
-    /// Older versions of Bun appended entries in their own format to Jest's and Vitest's files.
-    /// Jest and Vitest keep their files sorted, so a file whose keys are in order has none.
-    may_hold_entries_of_bun: bool,
+    /// The names of all tests of the file, in `format`. Only collected for `key_in_file`.
+    names_of_tests: Option<StringArrayHashMap<()>>,
 }
 
 #[optimize(size)]
@@ -336,17 +335,43 @@ impl Snapshots {
         if format != Format::Bun {
             self.file_buf = Vec::new();
         }
-        let may_hold_entries_of_bun = format == Format::Bun || !self.keys_are_sorted();
-        self._current_file = Some(File { test_file, format, file: None, dirty: false, may_hold_entries_of_bun });
+        self._current_file = Some(File { test_file, format, file: None, dirty: false, names_of_tests: None });
         Ok(format)
     }
 
-    fn keys_are_sorted(&self) -> bool {
-        self.values.keys().is_sorted_by(|a, b| natural_compare(a, b).is_le())
+    /// Returns the key that the snapshot has in the file. Older versions of Bun added entries with their own keys, and in
+    /// their own format, to Jest's and Vitest's files.
+    #[optimize(size)]
+    fn key_in_file(&mut self, expect: &Expect, format: Format, hint: &[u8], key: &[u8], count: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        if self.values.contains(key) {
+            return Ok(Some(key.to_vec()));
+        }
+        if format == Format::Bun {
+            return Ok(None);
+        }
+        let name = Self::name_of(expect, Format::Bun, hint)?;
+        let key_of_bun = [&name, &b" "[..], count].concat();
+        if !self.values.contains(&key_of_bun) {
+            return Ok(None);
+        }
+        let (Some(file), Some(buntest)) = (self._current_file.as_mut(), expect.bun_test()) else { return Ok(None) };
+        let names = file.names_of_tests.get_or_insert_with(|| Self::names_of_tests(format, &buntest, Vec::new()));
+        // To Vitest, "a > b" and "a b" are two tests.
+        Ok(if names.contains_key(&name) { None } else { Some(key_of_bun) })
     }
 
-    pub(crate) fn may_hold_entries_of_bun(&self) -> bool {
-        self._current_file.as_ref().is_some_and(|file| file.may_hold_entries_of_bun)
+    /// Returns what the file has for the next snapshot of the test, unless it's to be updated. Doesn't count the snapshot.
+    #[optimize(size)]
+    pub(crate) fn next_saved(&mut self, expect: &Expect, hint: &[u8]) -> Option<Box<[u8]>> {
+        if self.update_snapshots {
+            return None;
+        }
+        let format = self._current_file.as_ref()?.format;
+        let name = Self::name_of(expect, format, hint).ok()?;
+        let count = (self.counts.get(name.as_slice()).copied().unwrap_or(0) + 1).to_string();
+        let key = [&name, &b" "[..], count.as_bytes()].concat();
+        let key = self.key_in_file(expect, format, hint, &key, count.as_bytes()).ok()??;
+        self.values.get(&key).map(|entry| entry.value.clone())
     }
 
     pub(crate) fn match_or_write(
@@ -368,17 +393,7 @@ impl Snapshots {
 
         // `--update-snapshots` doesn't read a file in Bun's format, so an entry that's already there is from this run.
         let mut written_by_earlier_attempt: Option<Box<[u8]>> = None;
-        let mut key_in_file = None;
-        if self.values.contains(&key) {
-            key_in_file = Some(key.clone());
-        } else if format != Format::Bun && self.may_hold_entries_of_bun() {
-            let mut key_of_bun = Self::name_of(expect, Format::Bun, hint)?;
-            key_of_bun.push(b' ');
-            key_of_bun.extend_from_slice(counter);
-            key_in_file = Some(key_of_bun).filter(|key| self.values.contains(key));
-        }
-
-        if let Some(key_in_file) = key_in_file
+        if let Some(key_in_file) = self.key_in_file(expect, format, hint, &key, counter)?
             && let Some(entry) = self.values.get_mut(&key_in_file)
         {
             entry.checked = true;
@@ -526,13 +541,8 @@ impl Snapshots {
         self.values.retain(|_, entry| entry.checked || entry.stays);
     }
 
-    /// Sets `stays` on the entries of every test of `buntest` that isn't in `except`.
-    fn keep_entries_of_tests(
-        values: &mut StringArrayHashMap<Entry>,
-        format: Format,
-        buntest: &BunTest,
-        mut except: Vec<EntryId>,
-    ) {
+    /// The names of the tests of `buntest` that aren't in `except`, as `format` has them in keys.
+    fn names_of_tests(format: Format, buntest: &BunTest, mut except: Vec<EntryId>) -> StringArrayHashMap<()> {
         index_sort::sort_slice_unstable_by(&mut except, |a, b| a.cmp(b));
         let mut names: StringArrayHashMap<()> = StringArrayHashMap::new();
         let mut scopes = vec![ScopeId::ROOT];
@@ -552,7 +562,17 @@ impl Snapshots {
                 }
             });
         }
+        names
+    }
 
+    /// Sets `stays` on the entries of every test of `buntest` that isn't in `except`.
+    fn keep_entries_of_tests(
+        values: &mut StringArrayHashMap<Entry>,
+        format: Format,
+        buntest: &BunTest,
+        except: Vec<EntryId>,
+    ) {
+        let names = Self::names_of_tests(format, buntest, except);
         let separator = format.hint_separator();
         for i in 0..values.len() {
             // Keys look like `<test name>[<separator><hint>] <count>`.
@@ -673,10 +693,8 @@ impl Snapshots {
         let keys = self.values.keys();
         // Insertion sort: `natural_compare` may not be a total order, and `sort_by` can panic on one that isn't.
         let mut order: Vec<usize> = Vec::with_capacity(keys.len());
-        // Unchecked entries may be an older Bun's. Stay unsorted so the next run still sets `may_hold_entries_of_bun`.
-        let stays_as_it_is = file.may_hold_entries_of_bun && self.values.values().iter().any(|entry| !entry.checked);
         for (i, key) in keys.iter().enumerate() {
-            let at = if stays_as_it_is { i } else { order.partition_point(|other| natural_compare(&keys[*other], key).is_le()) };
+            let at = order.partition_point(|other| natural_compare(&keys[*other], key).is_le());
             order.insert(at, i);
         }
 

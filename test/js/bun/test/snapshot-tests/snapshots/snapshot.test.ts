@@ -424,6 +424,275 @@ Received: Wrapper {
 `);
 });
 
+describe("a React element", () => {
+  const typed = (name: string) => Symbol.for(name);
+  const element = (type: unknown, props: object = {}, $$typeof = typed("react.transitional.element")) => ({
+    $$typeof,
+    type,
+    key: null,
+    props,
+  });
+  const td = (children: unknown) => element("td", { children });
+  function Component() {}
+
+  test("prints a lone child, whatever it is", () => {
+    expect([1, 0, -1.5, 10n, "text"].map(td)).toMatchInlineSnapshot(`
+      [
+        <td>1</td>,
+        <td>0</td>,
+        <td>-1.5</td>,
+        <td>10n</td>,
+        <td>text</td>,
+      ]
+    `);
+    expect([{ a: 1 }, Component, element("b"), [1, "a"]].map(td)).toMatchInlineSnapshot(`
+      [
+        <td>
+          {
+            "a": 1,
+          }
+        </td>,
+        <td>
+          [Function: Component]
+        </td>,
+        <td>
+          <b />
+        </td>,
+        <td>
+          1
+          a
+        </td>,
+      ]
+    `);
+    expect([null, undefined, true, false, "", []].map(td)).toMatchInlineSnapshot(`
+      [
+        <td />,
+        <td />,
+        <td />,
+        <td />,
+        <td />,
+        <td />,
+      ]
+    `);
+  });
+
+  test("shows in a diff that a number differs", () => {
+    let message = "";
+    try {
+      expect(td(1)).toEqual(td(2));
+    } catch (error) {
+      message = Bun.stripANSI((error as Error).message);
+    }
+    expect(message).toContain("Expected: <td>2</td>\nReceived: <td>1</td>");
+  });
+
+  test("prints the name of a type that is no function", () => {
+    const types = [
+      { $$typeof: typed("react.memo"), type: Component },
+      { $$typeof: typed("react.memo"), type: Component, displayName: "Named" },
+      { $$typeof: typed("react.forward_ref"), render: Component },
+      { $$typeof: typed("react.context") },
+      { $$typeof: typed("react.consumer") },
+      { $$typeof: typed("unknown") },
+      typed("react.suspense"),
+      typed("react.strict_mode"),
+      typed("react.profiler"),
+      Component,
+    ];
+    expect(types.map(type => element(type, { children: "x" }))).toMatchInlineSnapshot(`
+      [
+        <Memo(Component)>x</Memo(Component)>,
+        <Memo(Named)>x</Memo(Named)>,
+        <ForwardRef(Component)>x</ForwardRef(Component)>,
+        <Context.Provider>x</Context.Provider>,
+        <Context.Consumer>x</Context.Consumer>,
+        <NoName>x</NoName>,
+        <React.Suspense>x</React.Suspense>,
+        <React.StrictMode>x</React.StrictMode>,
+        <React.Profiler>x</React.Profiler>,
+        <Component>x</Component>,
+      ]
+    `);
+    expect(element(typed("react.fragment"), { children: "x" })).toMatchInlineSnapshot(`<>x</>`);
+  });
+
+  test("of React 18 still passes as an older Bun printed it", () => {
+    const legacy = typed("react.element");
+    const older = [
+      element("td", { children: 1 }, legacy),
+      element({ $$typeof: typed("react.memo"), type: Component }, {}, legacy),
+      element(typed("react.suspense"), { children: "x" }, legacy),
+    ];
+    expect(older).toMatchInlineSnapshot(`
+      [
+        <td />,
+        <NoName />,
+        <>x</>,
+      ]
+    `);
+    expect(() =>
+      expect(older).toMatchInlineSnapshot(`
+      [
+        <td />,
+        <NoName />,
+        <>y</>,
+      ]
+    `),
+    ).toThrow("<td>1</td>");
+  });
+
+  test("has its children in the title of a test", async () => {
+    using dir = tempDir("title-of-element", {
+      "a.test.js": `
+        const element = (type, props) => ({ $$typeof: Symbol.for("react.transitional.element"), type, key: null, props });
+        const p = children => element("p", { children });
+        test.each([[p("a")], [p("b")], [p([p("c"), "d"])], [p("")], [p([])], [p(p("e".repeat(200)))]])("renders %p", () => {});
+      `,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), { CI: "true" });
+    expect(stderr.match(/renders .*(?= \[)/g)).toEqual([
+      "renders <p>a</p>",
+      "renders <p>b</p>",
+      "renders <p><p>c</p>d</p>",
+      "renders <p />",
+      "renders <p />",
+      `renders <p><p>${"e".repeat(200)}</p></p>`,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("property matchers are printed in place of what they matched", () => {
+  const string = expect.any(String);
+  const number = expect.any(Number);
+  class Private {
+    #secret = 1;
+    id = Math.random();
+    get [Symbol.toStringTag]() {
+      return "Private" + this.#secret;
+    }
+  }
+  const snapshotOf = (value: object, matchers: object, snapshot: string) =>
+    expect(value).toMatchInlineSnapshot(matchers, snapshot);
+
+  test("in an error, whose message differs each time", () => {
+    const error = new Error(`request ${Math.random()}`);
+    snapshotOf(error, { message: string }, "[Error: [object ExpectAny]]");
+    snapshotOf(
+      { e: error, n: 1 },
+      { e: { message: string } },
+      `
+      {
+        "e": [Error: [object ExpectAny]],
+        "n": 1,
+      }
+    `,
+    );
+    expect(error.message).toStartWith("request 0.");
+  });
+
+  test("where the object has no such property of its own, which it hasn't afterwards either", () => {
+    const url = new URL("http://example.com/path");
+    snapshotOf(url, { href: string }, 'URL \nURL {\n  "href": Any<String>,\n}\n');
+    expect(Object.getOwnPropertyNames(url)).toEqual([]);
+    expect(url.href).toBe("http://example.com/path");
+  });
+
+  test("in an object that leads to itself", () => {
+    const self: Record<string, unknown> = { id: Math.random(), k: 1 };
+    self.self = self;
+    snapshotOf(
+      self,
+      { id: number },
+      `
+      {
+        "id": Any<Number>,
+        "k": 1,
+        "self": [Circular],
+      }
+    `,
+    );
+    expect(self).toEqual({ id: expect.closeTo(0.5, 0), k: 1, self: expect.any(Object) });
+  });
+
+  test("in an object whose getters read private fields", () => {
+    const value = new Private();
+    snapshotOf(value, { id: number }, 'Private1 \nPrivate {\n  "id": Any<Number>,\n}\n');
+    expect(value.id).toBeNumber();
+    expect(() => expect(value).toMatchObject({ id: number, z: 1 })).toThrow('"id": Any<Number>');
+    expect(value.id).toBeNumber();
+  });
+
+  test("but getters that the printer calls don't see them", () => {
+    const value: any = {
+      id: 5,
+      get twice() {
+        Object.defineProperty(this, "twice", { value: this.id * 2, enumerable: true });
+        Object.freeze(this.list);
+        // Prints another object with a getter.
+        expect(() =>
+          expect({
+            get other() {
+              return 1;
+            },
+          }).toEqual({ other: 2 }),
+        ).toThrow("other");
+        this.seen = this.id;
+        return this.twice;
+      },
+      list: [1, 2],
+    };
+    expect(value).toMatchInlineSnapshot(
+      { id: number, list: [1, number] },
+      `
+      {
+        "id": Any<Number>,
+        "list": [
+          1,
+          Any<Number>,
+        ],
+        "twice": 10,
+      }
+    `,
+    );
+    expect(value).toEqual({ id: 5, twice: 10, list: [1, 2], seen: 5 });
+  });
+
+  test("and the object is as it was afterwards, whatever its properties are", () => {
+    const symbol = Symbol("symbol");
+    const prototype = { inherited: 1 };
+    const object: any = Object.create(prototype, {
+      plain: { value: 1, writable: true, enumerable: true, configurable: true },
+      readonly: { value: 2, enumerable: true },
+      accessor: { get: () => 3, set() {}, enumerable: true, configurable: true },
+      [symbol]: { value: 4, writable: true, configurable: true, enumerable: true },
+      list: { value: [5, { deep: 6 }], writable: true, enumerable: true, configurable: true },
+      frozen: { value: Object.freeze({ a: 7 }), writable: true, enumerable: true, configurable: true },
+      7: { value: 8, writable: true, enumerable: true, configurable: true },
+    });
+    const { list, frozen } = object;
+    const before = Object.getOwnPropertyDescriptors(object);
+    const matchers = {
+      7: number,
+      plain: number,
+      readonly: number,
+      accessor: number,
+      inherited: number,
+      [symbol]: number,
+      list: [number, { deep: number }],
+      frozen: { a: number },
+    };
+    expect(() => expect(object).toMatchInlineSnapshot(matchers, "other")).toThrow('"deep": Any<Number>');
+    expect(() => expect(object).toMatchObject({ ...matchers, missing: 1 })).toThrow('"missing": 1');
+    expect(Object.getOwnPropertyDescriptors(object)).toEqual(before);
+    expect(Reflect.ownKeys(object)).toHaveLength(7);
+    expect(object.list).toBe(list);
+    expect(object.frozen).toBe(frozen);
+    expect([list, frozen]).toEqual([[5, { deep: 6 }], { a: 7 }]);
+    expect(Object.isFrozen(frozen)).toBe(true);
+  });
+});
+
 describe("an own accessor prints as what its getter returns", () => {
   const messageOf = (fn: () => void) => {
     try {
@@ -1527,7 +1796,19 @@ describe.concurrent("the first line of a snapshot file says whose format it has"
         });
         const added = await runTests(String(dir), { CI: "false" }, "-t", "a new");
         expect(added.stderr).toContain("+1 added");
-        expect(snap(dir)).toBe(appendedTo + "\nexports[`a new 1`] = `[Function]`;\n");
+        expect(snap(dir)).toContain("\nexports[`a new 1`] = `[Function]`;\n");
+        const all = await runTests(String(dir), { CI: "true" });
+        expect({ pass: all.pass, stderr: all.pass === 3 ? "" : all.stderr }).toEqual({ pass: 3, stderr: "" });
+        expect([added.exitCode, all.exitCode]).toEqual([0, 0]);
+      });
+
+      test("is still known for what it is after a run that adds an entry and sees all others", async () => {
+        using dir = tempDir("snapshot-appended-to", {
+          "a.test.js": tests + `test("a new", () => { expect(() => {}).toMatchSnapshot(); });`,
+          "__snapshots__/a.test.js.snap": appendedTo,
+        });
+        const added = await runTests(String(dir), { CI: "false" });
+        expect(added.stderr).toContain("4 passed, 1 added");
         const all = await runTests(String(dir), { CI: "true" });
         expect({ pass: all.pass, stderr: all.pass === 3 ? "" : all.stderr }).toEqual({ pass: 3, stderr: "" });
         expect([added.exitCode, all.exitCode]).toEqual([0, 0]);
@@ -1543,17 +1824,32 @@ describe.concurrent("the first line of a snapshot file says whose format it has"
         expect(exitCode).toBe(0);
       });
 
-      test("is not looked for in a file whose keys are in the runner's order, which Bun has not appended to", async () => {
+      test("still passes in a file whose keys are in the runner's order", async () => {
         const sorted = headers[format] + entries[format].replace("[Function]", "[Function: named]");
         using dir = tempDir("snapshot-sorted", { "a.test.js": body, "__snapshots__/a.test.js.snap": sorted });
-        const { fail, stderr, exitCode } = await runTests(String(dir), { CI: "true" });
-        expect(fail).toBe(1);
-        expect(stderr).toContain('-   "f": [Function: named],\n+   "f": [Function],');
+        const { pass, stderr, exitCode } = await runTests(String(dir), { CI: "true" });
+        expect({ pass, stderr: pass ? "" : stderr }).toEqual({ pass: 1, stderr: "" });
         expect(snap(dir)).toBe(sorted);
-        expect(exitCode).toBe(1);
+        expect(exitCode).toBe(0);
       });
     },
   );
+
+  test("a file of vitest: a test doesn't take the entry of another whose name is what Bun's key would be", async () => {
+    using dir = tempDir("snapshot-same-key", {
+      "a.test.js": `
+        test("a b", () => { expect("of a b").toMatchSnapshot(); });
+        describe("a", () => { test("b", () => { expect("of b in a").toMatchSnapshot(); }); });
+      `,
+      "__snapshots__/a.test.js.snap": headers.vitest + '\nexports[`a b 1`] = `"of a b"`;\n',
+    });
+    const { stderr, exitCode } = await runTests(String(dir), { CI: "false" });
+    expect(stderr).toContain("1 passed, 1 added");
+    expect(snap(dir)).toBe(
+      headers.vitest + '\nexports[`a > b 1`] = `"of b in a"`;\n\nexports[`a b 1`] = `"of a b"`;\n',
+    );
+    expect(exitCode).toBe(0);
+  });
 
   test("`fn.mock` has the members it has in the runner of the file", async () => {
     const files = (format: "bun" | "jest" | "vitest", lib: string, ofCalled: string, ofNew: string) => ({
@@ -2480,6 +2776,114 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
   });
 
+  test("passes when it is what an older Bun wrote for getters that can't be called without consequences", async () => {
+    const printed = {
+      caching: `{\n  "shape": [native code],\n}`,
+      rejecting: `{\n  "lazy": [native code],\n}`,
+      endless: `{\n  "a": [native code],\n  "b": [native code],\n}`,
+    };
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          const endless = () => ({ get a() { return endless(); }, get b() { return endless(); } });
+          const make = {
+            caching: () => ({
+              get shape() {
+                Object.defineProperty(this, "shape", { value: { a: 1 }, enumerable: true });
+                return this.shape;
+              },
+            }),
+            rejecting: () => ({ get lazy() { return Promise.reject(new Error("lazy rejection")); } }),
+            endless,
+          };
+          test("in a file", () => { for (const name in make) expect(make[name]()).toMatchSnapshot(name); });
+          test("inline", () => {
+            expect(make.caching()).toMatchInlineSnapshot(\`\n${printed.caching}\n\`);
+            expect(make.rejecting()).toMatchInlineSnapshot(\`\n${printed.rejecting}\n\`);
+            expect(make.endless()).toMatchInlineSnapshot(\`\n${printed.endless}\n\`);
+          });
+        `,
+      "__snapshots__/a.test.js.snap":
+        headers.bun +
+        Object.entries(printed)
+          .map(([name, text]) => `\nexports[\`in a file: ${name} 1\`] = \`\n${text}\n\`;\n`)
+          .join(""),
+    });
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
+  });
+
+  test("is a RangeError when getters make new objects without end", async () => {
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          ${firstLine}
+          const endless = () => ({ get a() { return endless(); }, get b() { return endless(); } });
+          test("t", () => {
+            console.log(firstLine(() => expect(endless()).toMatchInlineSnapshot(\`other\`)));
+            console.log(firstLine(() => expect(endless()).toMatchSnapshot()));
+          });
+        `,
+    });
+    expect(log).toEqual(["Maximum call stack size exceeded.", "Maximum call stack size exceeded."]);
+    expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test("passes when it is what an older Bun wrote for a matcher that didn't stick, though a getter changes the value", async () => {
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          const make = () => ({
+            get a() { return { n: 5 }; },
+            get b() { Object.defineProperty(this, "b", { value: 2, enumerable: true }); return 2; },
+          });
+          test("t", () => { expect(make()).toMatchSnapshot({ a: { n: expect.any(Number) } }); });
+        `,
+      "__snapshots__/a.test.js.snap":
+        headers.bun + '\nexports[`t 1`] = `\n{\n  "a": [native code],\n  "b": [native code],\n}\n`;\n',
+    });
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
+  });
+
+  test("of an element with no child in a file of Jest's fails if it has one", async () => {
+    const { stderr, exitCode } = await logOf({
+      "a.test.js": `
+          const td = children => ({ $$typeof: Symbol.for("react.element"), type: "td", key: null, props: { children } });
+          test("t", () => { expect(td(null)).toMatchSnapshot(); expect(td(5)).toMatchSnapshot(); });
+        `,
+      "__snapshots__/a.test.js.snap": headers.jest + "\nexports[`t 1`] = `<td />`;\n\nexports[`t 2`] = `<td />`;\n",
+    });
+    expect(stderr).toContain("snapshots: 1 passed, 1 failed");
+    expect(exitCode).toBe(1);
+  });
+
+  test("passes when it is what an older Bun wrote for a Response", async () => {
+    const response = (indent: string) =>
+      [
+        "Response (1 bytes) {",
+        "  ok: true,",
+        '  url: "",',
+        "  status: 200,",
+        '  statusText: "",',
+        "  headers: Headers {},",
+        "  redirected: false,",
+        "  bodyUsed: false,",
+        "  Blob (1 bytes)",
+        "}Response ",
+      ].join("\n" + indent);
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          test("t", () => {
+            expect(new Response("x")).toMatchSnapshot();
+            expect({ a: new Response("x") }).toMatchSnapshot();
+            expect(new Response("x")).toMatchSnapshot({ status: expect.any(Number) });
+          });
+        `,
+      "__snapshots__/a.test.js.snap":
+        headers.bun +
+        `\nexports[\`t 1\`] = \`${response("")}{}\`;\n` +
+        `\nexports[\`t 2\`] = \`\n{\n  "a": ${response("  ")}{},\n}\n\`;\n` +
+        `\nexports[\`t 3\`] = \`${response("")}\nResponse {\n  "status": Any<Number>,\n}\n\`;\n`,
+    });
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({ log: [], stderr: "", exitCode: 0 });
+  });
+
   test("what an older Bun wrote counts as passed, stays as it is, and --update-snapshots rewrites it once", async () => {
     const older = headers.bun + `\nexports[\`in a file 1\`] = \`\n${olderBun}\n\`;\n`;
     using dir = tempDir("snapshot-older-bun", {
@@ -2590,12 +2994,13 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     const { log, stderr, exitCode } = await logOf({
       "a.test.js": `
           ${firstLine}
-          const secondTime = (first = 1) => { let calls = 0; return () => { if (++calls > first) throw new RangeError("the second time"); }; };
+          // The value is printed as an older Bun did before it is printed as it is now, and as Jest does after that.
+          const throwsAt = call => { let calls = 0; return () => { if (++calls === call) throw new RangeError("call " + call); }; };
           const hostile = {
-            toJSON() { const check = secondTime(); return new Proxy({}, { get(target, key) { if (key === "toJSON") check(); } }); },
-            toStringTag() { const check = secondTime(2); return { get [Symbol.toStringTag]() { check(); return "Tag"; } }; },
-            ownKeys() { const check = secondTime(); return { inside: new Proxy({}, { ownKeys() { check(); return []; } }) }; },
-            getPrototypeOf() { const check = secondTime(); return [new Proxy({}, { getPrototypeOf() { check(); return null; } })]; },
+            toJSON() { const check = throwsAt(1); return new Proxy({}, { get(target, key) { if (key === "toJSON") check(); } }); },
+            toStringTag() { const check = throwsAt(1); return { get [Symbol.toStringTag]() { check(); return "Tag"; } }; },
+            ownKeys() { const check = throwsAt(2); return { inside: new Proxy({}, { ownKeys() { check(); return []; } }) }; },
+            getPrototypeOf() { const check = throwsAt(1); return [new Proxy({}, { getPrototypeOf() { check(); return null; } })]; },
           };
           test("t", () => {
             for (const [name, make] of Object.entries(hostile)) {

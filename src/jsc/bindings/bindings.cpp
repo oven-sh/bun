@@ -3287,55 +3287,216 @@ static JSObject* shallowCopyForDeepMatch(JSGlobalObject* globalObject, ThrowScop
     return copy;
 }
 
-// Returns `root` with matched properties replaced by their asymmetric matchers, copying only the objects that change.
-static JSValue replaceMatchedProperties(JSGlobalObject* globalObject, ThrowScope& scope, Bun::DeepMatchState& state, JSValue root, JSValue rootPattern)
+// Puts asymmetric matchers into objects and takes them out again, without running script.
+// Getters that run in between see what the objects really hold: see WithoutMatchers.
+class MatcherSubstitution {
+    WTF_MAKE_NONCOPYABLE(MatcherSubstitution);
+
+public:
+    MatcherSubstitution()
+        : m_outer(std::exchange(s_current, this))
+    {
+    }
+
+    ~MatcherSubstitution()
+    {
+        s_current = m_outer;
+    }
+
+    static MatcherSubstitution* current() { return s_current; }
+
+    static bool isPossible(VM& vm, JSObject* holder, const Identifier& name)
+    {
+        JSC::JSType type = holder->type();
+        if (type == ProxyObjectType || type == GlobalProxyType || type == GlobalObjectType || type == ModuleNamespaceObjectType || isTypedArrayType(type)
+            || JSC::AOT::PropertyWalk::isCompiledObject(holder))
+            return false;
+        Structure* structure = holder->structure();
+        if (auto index = parseIndex(name))
+            return holder->canGetIndexQuickly(*index) && !structure->hasImmutableIndexedProperties();
+        if (holder->getDirect(vm, name))
+            return !structure->isImmutableProperty(name.impl());
+        return structure->isStructureExtensible();
+    }
+
+    void add(JSObject* holder, const Identifier& name, JSValue value)
+    {
+        m_cells.append(holder);
+        m_cells.append(value);
+        m_properties.append({ name });
+    }
+
+    // Skips what can't be changed anymore.
+    void apply(JSGlobalObject* globalObject)
+    {
+        if (std::exchange(m_isApplied, true))
+            return;
+        auto& vm = JSC::getVM(globalObject);
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        for (size_t i = 0; i < m_properties.size(); i++) {
+            auto& [name, isReplaced, attributes] = m_properties[i];
+            JSObject* holder = asObject(m_cells.at(i * 2));
+            isReplaced = isPossible(vm, holder, name);
+            JSValue previous;
+            if (isReplaced) {
+                attributes = std::nullopt;
+                if (auto index = parseIndex(name)) {
+                    previous = holder->getIndexQuickly(*index);
+                    attributes = 0;
+                } else {
+                    unsigned found = 0;
+                    previous = holder->getDirect(vm, name, found);
+                    if (previous)
+                        attributes = found;
+                }
+                holder->putDirectMayBeIndex(globalObject, name, m_cells.at(i * 2 + 1));
+                (void)scope.tryClearException();
+            }
+            m_previous.append(previous ? previous : jsUndefined());
+        }
+    }
+
+    // Returns false if the matchers were not there.
+    bool undo(JSGlobalObject* globalObject)
+    {
+        if (!std::exchange(m_isApplied, false))
+            return false;
+        auto& vm = JSC::getVM(globalObject);
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        for (size_t i = m_properties.size(); i-- > 0;) {
+            const auto& [name, isReplaced, attributes] = m_properties[i];
+            if (!isReplaced)
+                continue;
+            JSObject* holder = asObject(m_cells.at(i * 2));
+            JSValue previous = m_previous.at(i);
+            if (!attributes) {
+                DeletePropertySlot slot;
+                JSObject::deleteProperty(holder, globalObject, name, slot);
+            } else if (*attributes & PropertyAttribute::Accessor) {
+                holder->putDirectNonIndexAccessor(vm, name, uncheckedDowncast<GetterSetter>(previous.asCell()), *attributes);
+            } else if (*attributes & PropertyAttribute::CustomAccessorOrValue) {
+                holder->putDirectCustomAccessor(vm, name, previous, *attributes);
+            } else if (parseIndex(name)) {
+                holder->putDirectMayBeIndex(globalObject, name, previous);
+            } else {
+                holder->putDirect(vm, name, previous, *attributes);
+            }
+            (void)scope.tryClearException();
+        }
+        m_previous.clear();
+        return true;
+    }
+
+private:
+    static thread_local MatcherSubstitution* s_current;
+
+    struct Property {
+        Identifier name;
+        bool isReplaced { false };
+        // Empty if the object had no such property of its own.
+        std::optional<unsigned> attributes {};
+    };
+    Vector<Property> m_properties;
+    // The object and the matcher, or the object that holds matchers, for each of `m_properties`.
+    JSC::MarkedVector<JSC::JSValue> m_cells;
+    // What the property held, for each of `m_properties`, while the matchers are there.
+    JSC::MarkedVector<JSC::JSValue> m_previous;
+    MatcherSubstitution* m_outer;
+    bool m_isApplied { false };
+};
+
+thread_local MatcherSubstitution* MatcherSubstitution::s_current = nullptr;
+
+// Takes the matchers out while a getter runs, which may keep what it reads or change the object.
+// No exception may be pending at either end.
+class WithoutMatchers {
+    WTF_MAKE_NONCOPYABLE(WithoutMatchers);
+
+public:
+    explicit WithoutMatchers(JSGlobalObject* globalObject)
+        : m_globalObject(globalObject)
+        , m_substitution(MatcherSubstitution::current())
+    {
+        // In a getter that itself prints something, they are out already.
+        if (m_substitution && !m_substitution->undo(globalObject)) [[unlikely]]
+            m_substitution = nullptr;
+    }
+
+    ~WithoutMatchers()
+    {
+        if (m_substitution) [[unlikely]]
+            m_substitution->apply(m_globalObject);
+    }
+
+private:
+    JSGlobalObject* m_globalObject;
+    MatcherSubstitution* m_substitution;
+};
+
+// Puts the asymmetric matchers of the pattern in place of what they matched, and returns what to print for `root`.
+// An object that can't be changed is copied. The caller applies the substitution and undoes it.
+static JSValue substituteMatchers(JSGlobalObject* globalObject, ThrowScope& scope, Bun::DeepMatchState& state, MatcherSubstitution& substitution, JSValue root, JSValue rootPattern)
 {
     using Pair = std::pair<EncodedJSValue, EncodedJSValue>;
+    auto& vm = JSC::getVM(globalObject);
     auto pairAt = [&](size_t index) { return Pair { JSValue::encode(state.recorded.at(index)), JSValue::encode(state.recorded.at(index + 1)) }; };
     auto matchedMatcher = [&](size_t record) { return state.recorded.at(record * 4 + 3).isUndefined(); };
     size_t records = state.recordedNames.size();
 
     // Keyed by (object, pattern), since an object that appears twice can meet a different pattern in each place.
-    std::map<Pair, JSObject*> copies;
+    // The value is the copy, if there is one.
+    std::map<Pair, JSObject*> changed;
     for (size_t i = 0; i < records; i++) {
         if (matchedMatcher(i))
-            copies.emplace(pairAt(i * 4), nullptr);
+            changed.emplace(pairAt(i * 4), nullptr);
     }
-    // Also copy every object that leads to one of those. Runs to a fixed point because of cycles.
-    for (bool changed = true; changed;) {
-        changed = false;
+    // Also every object that leads to one of those. Runs to a fixed point because of cycles.
+    for (bool changedMore = true; changedMore;) {
+        changedMore = false;
         for (size_t i = records; i-- > 0;) {
-            if (!matchedMatcher(i) && copies.contains(pairAt(i * 4 + 2)) && copies.emplace(pairAt(i * 4), nullptr).second)
-                changed = true;
+            if (!matchedMatcher(i) && changed.contains(pairAt(i * 4 + 2)) && changed.emplace(pairAt(i * 4), nullptr).second)
+                changedMore = true;
         }
     }
 
     MarkedArgumentBuffer keepAlive;
-    for (auto& [pair, copy] : copies) {
-        copy = shallowCopyForDeepMatch(globalObject, scope, asObject(JSValue::decode(pair.first)));
+    for (size_t i = 0; i < records; i++) {
+        auto holder = changed.find(pairAt(i * 4));
+        if (holder == changed.end() || holder->second || (!matchedMatcher(i) && !changed.contains(pairAt(i * 4 + 2))))
+            continue;
+        JSObject* object = asObject(state.recorded.at(i * 4));
+        if (MatcherSubstitution::isPossible(vm, object, state.recordedNames[i]))
+            continue;
+        holder->second = shallowCopyForDeepMatch(globalObject, scope, object);
         RETURN_IF_EXCEPTION(scope, {});
-        if (copy)
-            keepAlive.append(copy);
+        if (holder->second)
+            keepAlive.append(holder->second);
     }
     for (size_t i = 0; i < records; i++) {
-        auto holder = copies.find(pairAt(i * 4));
-        if (holder == copies.end() || !holder->second)
+        auto holder = changed.find(pairAt(i * 4));
+        if (holder == changed.end())
             continue;
         JSValue value = state.recorded.at(i * 4 + 2);
         if (!matchedMatcher(i)) {
-            auto nested = copies.find(pairAt(i * 4 + 2));
-            if (nested == copies.end() || !nested->second)
+            auto nested = changed.find(pairAt(i * 4 + 2));
+            if (nested == changed.end())
                 continue;
-            value = nested->second;
+            if (nested->second)
+                value = nested->second;
         }
-        holder->second->putDirectMayBeIndex(globalObject, state.recordedNames[i], value);
+        const Identifier& name = state.recordedNames[i];
+        if (holder->second) {
+            holder->second->putDirectMayBeIndex(globalObject, name, value);
+        } else {
+            substitution.add(asObject(state.recorded.at(i * 4)), name, value);
+        }
         RETURN_IF_EXCEPTION(scope, {});
     }
-    auto copyOfRoot = copies.find({ JSValue::encode(root), JSValue::encode(rootPattern) });
-    return copyOfRoot != copies.end() && copyOfRoot->second ? JSValue(copyOfRoot->second) : root;
+    auto changedRoot = changed.find({ JSValue::encode(root), JSValue::encode(rootPattern) });
+    return changedRoot != changed.end() && changedRoot->second ? JSValue(changedRoot->second) : root;
 }
 
-bool JSC__JSValue__jestDeepMatch(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* globalObject, bool replaceWhen, JSC::EncodedJSValue* replaced)
+bool JSC__JSValue__jestDeepMatch(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* globalObject, bool replaceWhen, void* ctx, void (*show)(void* ctx, bool matched, JSC::EncodedJSValue shown))
 {
     JSValue obj = JSValue::decode(JSValue0);
     JSValue subset = JSValue::decode(JSValue1);
@@ -3343,15 +3504,36 @@ bool JSC__JSValue__jestDeepMatch(JSC::EncodedJSValue JSValue0, JSC::EncodedJSVal
     ThrowScope scope = DECLARE_THROW_SCOPE(globalObject->vm());
 
     Bun::DeepMatchState state;
-    state.records = !!replaced;
+    state.records = true;
     bool matched = Bun__deepMatch<true>(obj, subset, globalObject, scope, state, false);
     RETURN_IF_EXCEPTION(scope, false);
-    if (replaced) {
-        JSValue shown = matched == replaceWhen ? replaceMatchedProperties(globalObject, scope, state, obj, subset) : obj;
-        RETURN_IF_EXCEPTION(scope, false);
-        *replaced = JSValue::encode(shown);
+
+    MatcherSubstitution substitution;
+    JSValue shown = matched == replaceWhen ? substituteMatchers(globalObject, scope, state, substitution, obj, subset) : obj;
+    RETURN_IF_EXCEPTION(scope, false);
+    JSC::Exception* thrown;
+    {
+        auto topScope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        substitution.apply(globalObject);
+        show(ctx, matched, JSValue::encode(shown));
+        thrown = topScope.exception();
+        if (thrown)
+            (void)topScope.tryClearException();
+        substitution.undo(globalObject);
+    }
+    if (thrown) {
+        if (!scope.exception())
+            throwException(globalObject, scope, thrown);
+        return false;
     }
     return matched;
+}
+
+// Calls `callback` while the objects hold what they really hold. It leaves no exception pending but a termination.
+extern "C" void JSC__JSGlobalObject__withoutSubstitutedMatchers(JSC::JSGlobalObject* globalObject, void* ctx, void (*callback)(void* ctx))
+{
+    WithoutMatchers withoutMatchers(globalObject);
+    callback(ctx);
 }
 
 extern "C" bool Bun__JSValue__isAsyncContextFrame(JSC::EncodedJSValue value)
@@ -5860,6 +6042,14 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSC__isBigIntInInt64Range(JSC::EncodedJS
     return high == JSBigInt::ComparisonResult::LessThan || high == JSBigInt::ComparisonResult::Equal;
 }
 
+// A getter that fails for want of stack is taken for one that throws, and what comes after it is printed all the same.
+// If each object has two getters that make another such object, that never ends, so give up before getters start to fail.
+static bool isNearEndOfStack(VM& vm)
+{
+    constexpr size_t enoughForGetter = 256 * KB;
+    return currentStackPointer() < static_cast<char*>(vm.softStackLimit()) + enoughForGetter;
+}
+
 static void forEachPropertyOrderedImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol), bool callGetters, bool withNonEnumerable = false)
 {
     JSC::JSValue value = JSC::JSValue::decode(JSValue0);
@@ -5910,6 +6100,14 @@ static void forEachPropertyOrderedImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlob
         };
         if ((slot.attributes() & PropertyAttribute::Accessor) != 0) {
             if (callGetters) {
+                if (isNearEndOfStack(vm)) [[unlikely]] {
+                    {
+                        auto throwScope = DECLARE_THROW_SCOPE(vm);
+                        throwStackOverflowError(globalObject, throwScope);
+                    }
+                    RETURN_IF_EXCEPTION(scope, );
+                }
+                WithoutMatchers withoutMatchers(globalObject);
                 propertyValue = slot.getValue(globalObject, property);
                 if (scope.exception()) [[unlikely]] {
                     if (!scope.tryClearException())
@@ -5943,13 +6141,9 @@ void JSC__JSValue__forEachPropertyOrdered(JSC::EncodedJSValue JSValue0, JSC::JSG
     forEachPropertyOrderedImpl(JSValue0, globalObject, arg2, iter, false);
 }
 
-// Returns true if JSC__JSValue__forEachPropertyOrderedWithNonEnumerable is sure to visit the same properties.
-extern "C" bool JSC__JSValue__forEachPropertyOrderedCallingGetters(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
+extern "C" void JSC__JSValue__forEachPropertyOrderedCallingGetters(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))
 {
-    JSC::JSObject* object = JSC::JSValue::decode(JSValue0).getObject();
-    bool hasOnlyEnumerableValues = object && object->structure()->canPerformFastPropertyEnumeration() && !object->structure()->hasNonEnumerableProperties();
     forEachPropertyOrderedImpl(JSValue0, globalObject, arg2, iter, true);
-    return hasOnlyEnumerableValues;
 }
 
 extern "C" void JSC__JSValue__forEachPropertyOrderedWithNonEnumerable(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol))

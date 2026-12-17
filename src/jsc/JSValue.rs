@@ -2413,9 +2413,8 @@ for_each_property_methods! {
     #[inline(always)]
     pub(crate) fn for_each_property_ordered = JSC__JSValue__forEachPropertyOrdered -> ();
     /// Like `for_each_property_ordered`, but passes what a getter returns, or the accessor itself if the getter throws.
-    /// Returns true if `for_each_property_ordered_with_non_enumerable` is sure to visit the same properties.
     #[inline(always)]
-    pub fn for_each_property_ordered_calling_getters = JSC__JSValue__forEachPropertyOrderedCallingGetters -> bool;
+    pub fn for_each_property_ordered_calling_getters = JSC__JSValue__forEachPropertyOrderedCallingGetters -> ();
     /// Also visits own non-enumerable properties, to reproduce what older versions of `bun:test` printed.
     #[inline(always)]
     pub fn for_each_property_ordered_with_non_enumerable = JSC__JSValue__forEachPropertyOrderedWithNonEnumerable -> ();
@@ -2655,19 +2654,48 @@ impl JSValue {
         })
     }
     /// `JSValue.jestDeepMatch` — `expect(a).toMatchObject(b)` /
-    /// snapshot-property-matcher subset comparison. Also returns the value to print for `self`. If the result
-    /// equals `replace_when`, that's a copy with `subset`'s asymmetric matchers in place of what they matched.
-    pub fn jest_deep_match(
+    /// snapshot-property-matcher subset comparison. Calls `show` with the result and the value to print for `self`.
+    /// If the result equals `replace_when`, `subset`'s asymmetric matchers are in place of what they matched until
+    /// `show` returns, except in `without_substituted_matchers`.
+    pub fn jest_deep_match<R>(
         self,
         subset: JSValue,
         global: &JSGlobalObject,
         replace_when: bool,
-    ) -> JsResult<(bool, JSValue)> {
-        let mut shown = self;
-        let matched = host_fn::from_js_host_call_generic(global, || {
-            JSC__JSValue__jestDeepMatch(self, subset, global, replace_when, &mut shown)
+        mut show: impl FnMut(bool, JSValue) -> JsResult<R>,
+    ) -> JsResult<R> {
+        extern "C" fn call(ctx: *mut c_void, matched: bool, shown: JSValue) {
+            // SAFETY: `ctx` points to `callback` below, which outlives the call that calls this.
+            let callback = unsafe { &mut *ctx.cast::<&mut dyn FnMut(bool, JSValue)>() };
+            callback(matched, shown);
+        }
+        let mut result: Option<JsResult<R>> = None;
+        let mut callback = |matched, shown| result = Some(show(matched, shown));
+        let mut callback: &mut dyn FnMut(bool, JSValue) = &mut callback;
+        let ctx = (&raw mut callback).cast();
+        host_fn::from_js_host_call_generic(global, || {
+            JSC__JSValue__jestDeepMatch(self, subset, global, replace_when, ctx, call)
         })?;
-        Ok((matched, shown))
+        // It is only `None` after an exception, which the line above returns.
+        result.unwrap_or(Err(crate::JsError::Thrown))
+    }
+
+    /// Calls `f` while the objects hold what they held before the `jest_deep_match` that is under way.
+    /// `f` clears what it throws, except a termination.
+    pub fn without_substituted_matchers<R>(global: &JSGlobalObject, f: impl FnOnce() -> R) -> R {
+        extern "C" fn call(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to `callback` below, which outlives the call that calls this.
+            let callback = unsafe { &mut *ctx.cast::<&mut dyn FnMut()>() };
+            callback();
+        }
+        let mut f = Some(f);
+        let mut result = None;
+        let mut callback = || result = f.take().map(|f| f());
+        let mut callback: &mut dyn FnMut() = &mut callback;
+        let ctx = (&raw mut callback).cast();
+        // SAFETY: `call` gets the pointer that it expects, and is called once.
+        unsafe { JSC__JSGlobalObject__withoutSubstitutedMatchers(global, ctx, call) };
+        result.expect("the callback is always called")
     }
 
     // ── BigInt ordering. ────────────────────────────────
@@ -2779,8 +2807,14 @@ unsafe extern "C" {
         subset: JSValue,
         global: &JSGlobalObject,
         replace_when: bool,
-        shown: &mut JSValue,
+        ctx: *mut c_void,
+        show: extern "C" fn(*mut c_void, bool, JSValue),
     ) -> bool;
+    fn JSC__JSGlobalObject__withoutSubstitutedMatchers(
+        global: &JSGlobalObject,
+        ctx: *mut c_void,
+        callback: extern "C" fn(*mut c_void),
+    );
     safe fn JSC__JSValue__asBigIntCompare(this: JSValue, other: JSValue) -> ComparisonResult;
     safe fn JSC__JSValue__keys(global: &JSGlobalObject, value: JSValue) -> JSValue;
     safe fn JSC__JSValue__values(global: &JSGlobalObject, value: JSValue) -> JSValue;

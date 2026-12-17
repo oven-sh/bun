@@ -1,0 +1,178 @@
+// dir.test.ts runs one case in a process of its own: a case changes the working directory, counts the
+// descriptors of the process, or waits for the garbage collector. Each case prints one JSON value.
+import fs from "node:fs";
+import path from "node:path";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+
+const [name, given] = isMainThread ? process.argv.slice(2) : workerData;
+// /proc/self/fd names a descriptor by the path without symlinks.
+const root = fs.realpathSync(given);
+
+type Dir = fs.Dir;
+
+const opens: Record<string, (target: string, options?: fs.OpenDirOptions) => Promise<Dir>> = {
+  opendirSync: async (target, options) => fs.opendirSync(target, options),
+  "opendir(cb)": (target, options) =>
+    new Promise((resolve, reject) => fs.opendir(target, options!, (err, dir) => (err ? reject(err) : resolve(dir)))),
+  "promises.opendir": (target, options) => fs.promises.opendir(target, options),
+};
+
+const reads: Record<string, (dir: Dir) => Promise<string | null>> = {
+  readSync: async dir => dir.readSync()?.name ?? null,
+  "read()": async dir => (await dir.read())?.name ?? null,
+  "read(cb)": dir =>
+    new Promise((resolve, reject) => dir.read((err, entry) => (err ? reject(err) : resolve(entry?.name ?? null)))),
+  "for await": async dir => {
+    for await (const entry of dir) return entry.name;
+    return null;
+  },
+};
+
+/** The descriptors of this process that are open on `directory` or on something below it. Linux only. */
+function descriptorsBelow(directory: string) {
+  let count = 0;
+  for (const fd of fs.readdirSync("/proc/self/fd")) {
+    let target: string;
+    try {
+      target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+      continue;
+    }
+    if (target === directory || target.startsWith(directory + path.sep)) count++;
+  }
+  return count;
+}
+
+const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const cases: Record<string, () => Promise<unknown>> = {
+  // `root` has a/sub/in-a.txt and b/sub/in-b.txt. Every Dir is opened as "sub" in `a` and read in `b`.
+  async chdir() {
+    const out: Record<string, string | null> = {};
+    for (const [openName, open] of Object.entries(opens)) {
+      for (const [readName, read] of Object.entries(reads)) {
+        process.chdir(path.join(root, "a"));
+        const dir = await open("sub");
+        process.chdir(path.join(root, "b"));
+        out[`${openName}, ${readName}`] = await read(dir).catch(err => `${err.code}: ${err.syscall}`);
+        try {
+          dir.closeSync();
+        } catch {}
+      }
+    }
+    return out;
+  },
+
+  // `root` has a/sub/in-a.txt, a/sub/deep/deep-a.txt and b/sub/in-b.txt.
+  async "chdir-recursive"() {
+    const out: Record<string, string[] | string> = {};
+    const join = (entry: fs.Dirent) => path.join(entry.parentPath, entry.name).replaceAll("\\", "/");
+    for (const [openName, open] of Object.entries(opens)) {
+      process.chdir(path.join(root, "a"));
+      const sync = await open("sub", { recursive: true });
+      const async = await open("sub", { recursive: true });
+      process.chdir(path.join(root, "b"));
+      try {
+        const names: string[] = [];
+        for (let entry; (entry = sync.readSync()); ) names.push(join(entry));
+        sync.closeSync();
+        out[`${openName}, readSync`] = names.sort();
+      } catch (err: any) {
+        out[`${openName}, readSync`] = `${err.code}: ${err.syscall}`;
+      }
+      try {
+        const names: string[] = [];
+        for await (const entry of async) names.push(join(entry));
+        out[`${openName}, for await`] = names.sort();
+      } catch (err: any) {
+        out[`${openName}, for await`] = `${err.code}: ${err.syscall}`;
+      }
+    }
+    return out;
+  },
+
+  // `root` has three files and the folder `nested`, which has one file.
+  async descriptors() {
+    const out: Record<string, number> = {};
+    const held = () => descriptorsBelow(root);
+
+    const dir = fs.opendirSync(root, { bufferSize: 1 });
+    out["opendirSync"] = held();
+    dir.readSync();
+    out["first readSync of bufferSize 1"] = held();
+    while (dir.readSync() !== null);
+    out["readSync that returned null"] = held();
+    dir.closeSync();
+    out["closeSync"] = held();
+
+    const unread = fs.opendirSync(root);
+    unread.closeSync();
+    out["closeSync of a Dir that was never read"] = held();
+
+    const partly = fs.opendirSync(root, { bufferSize: 1 });
+    partly.readSync();
+    await partly.close();
+    out["close() of a Dir that was read in part"] = held();
+
+    const iterated = await fs.promises.opendir(root);
+    out["promises.opendir"] = held();
+    for await (const _ of iterated);
+    out["for await"] = held();
+
+    const recursive = fs.opendirSync(root, { recursive: true });
+    out["recursive opendirSync"] = held();
+    while (recursive.readSync() !== null);
+    out["recursive readSync that returned null"] = held();
+    recursive.closeSync();
+    out["recursive closeSync"] = held();
+    return out;
+  },
+
+  async "collected-while-open"() {
+    const warnings: string[] = [];
+    process.on("warning", warning => warnings.push(`${warning.name}: ${warning.message}`));
+    (() => {
+      for (let i = 0; i < 4; i++) fs.opendirSync(root);
+      fs.opendirSync(root).closeSync();
+      // The close is still on its way when the Dir is collected.
+      fs.opendirSync(root).close();
+    })();
+    for (let i = 0; i < 100 && warnings.length < 4; i++) {
+      Bun.gc(true);
+      await turn();
+    }
+    // One more, for a warning that must not come.
+    Bun.gc(true);
+    await turn();
+    return warnings;
+  },
+
+  // A worker opens 8 Dirs and keeps them. It is terminated with all of them open.
+  async "worker-terminated"() {
+    const worker = new Worker(import.meta.filename, { workerData: ["worker-holds-dirs", root] });
+    await new Promise<void>((resolve, reject) => {
+      worker.once("message", () => resolve());
+      worker.once("error", reject);
+    });
+    const whileOpen = descriptorsBelow(root);
+    await worker.terminate();
+    let afterTerminate = descriptorsBelow(root);
+    for (let i = 0; i < 100 && afterTerminate !== 0; i++) {
+      await turn();
+      afterTerminate = descriptorsBelow(root);
+    }
+    return { whileOpen, afterTerminate };
+  },
+
+  async "worker-holds-dirs"() {
+    const dirs: Dir[] = [];
+    for (let i = 0; i < 8; i++) dirs.push(fs.opendirSync(root));
+    (globalThis as any).dirs = dirs;
+    parentPort!.postMessage("open");
+    setInterval(() => {}, 1 << 30);
+    await new Promise(() => {});
+  },
+};
+
+const result = await cases[name]();
+if (isMainThread) console.log(JSON.stringify(result));

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -241,5 +242,208 @@ describe("Dir explicit resource management", () => {
     dir.closeSync();
     expect(() => dir[Symbol.dispose]()).not.toThrow();
     await expect(dir[Symbol.asyncDispose]()).resolves.toBeUndefined();
+  });
+});
+
+// As in node, `opendir` opens the directory and the Dir owns that handle. What happens to the path
+// afterwards does not change what the Dir reads.
+describe("a Dir reads the directory that opendir opened", () => {
+  const fixture = path.join(import.meta.dir, "dir-opened-directory-fixture.ts");
+
+  /** One case of the fixture, in a process of its own. */
+  async function runCase(name: string, root: string) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), fixture, name, root],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    let result: unknown;
+    try {
+      result = JSON.parse(stdout);
+    } catch {
+      result = { stdout, stderr };
+    }
+    return { result, exitCode };
+  }
+
+  const opens: [string, (target: fs.PathLike, options?: fs.OpenDirOptions) => Promise<fs.Dir>][] = [
+    ["opendirSync", async (target, options) => fs.opendirSync(target, options)],
+    [
+      "opendir(cb)",
+      (target, options) =>
+        new Promise((resolve, reject) =>
+          fs.opendir(target, options!, (err, dir) => (err ? reject(err) : resolve(dir))),
+        ),
+    ],
+    ["promises.opendir", (target, options) => fs.promises.opendir(target, options)],
+  ];
+
+  const names = async (dir: fs.Dir) => {
+    const found: string[] = [];
+    for await (const entry of dir) found.push(entry.name);
+    return found.sort();
+  };
+
+  it.concurrent("when the working directory changes after the open", async () => {
+    using dir = tempDir("dir-chdir", { a: { sub: { "in-a.txt": "" } }, b: { sub: { "in-b.txt": "" } } });
+    const { result, exitCode } = await runCase("chdir", String(dir));
+    expect(result).toEqual({
+      "opendirSync, readSync": "in-a.txt",
+      "opendirSync, read()": "in-a.txt",
+      "opendirSync, read(cb)": "in-a.txt",
+      "opendirSync, for await": "in-a.txt",
+      "opendir(cb), readSync": "in-a.txt",
+      "opendir(cb), read()": "in-a.txt",
+      "opendir(cb), read(cb)": "in-a.txt",
+      "opendir(cb), for await": "in-a.txt",
+      "promises.opendir, readSync": "in-a.txt",
+      "promises.opendir, read()": "in-a.txt",
+      "promises.opendir, read(cb)": "in-a.txt",
+      "promises.opendir, for await": "in-a.txt",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // node opens a folder of a recursive Dir by its path when the entry of the folder is read, and fails
+  // here with ENOENT. The walk of a recursive Dir starts at the directory that was opened.
+  it.concurrent("with `recursive`, when the working directory changes after the open", async () => {
+    using dir = tempDir("dir-chdir-recursive", {
+      a: { sub: { "in-a.txt": "", deep: { "deep-a.txt": "" } } },
+      b: { sub: { "in-b.txt": "" } },
+    });
+    const { result, exitCode } = await runCase("chdir-recursive", String(dir));
+    const tree = ["sub/deep", "sub/deep/deep-a.txt", "sub/in-a.txt"];
+    expect(result).toEqual({
+      "opendirSync, readSync": tree,
+      "opendirSync, for await": tree,
+      "opendir(cb), readSync": tree,
+      "opendir(cb), for await": tree,
+      "promises.opendir, readSync": tree,
+      "promises.opendir, for await": tree,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  describe.each(opens)("%s", (_, open) => {
+    it.concurrent("when the directory is renamed and another one is made at its path", async () => {
+      using root = tempDir("dir-renamed", { d: { "old.txt": "" } });
+      const target = path.join(String(root), "d");
+      const dir = await open(target);
+      fs.renameSync(target, path.join(String(root), "moved"));
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, "new.txt"), "");
+      expect(await names(dir)).toEqual(["old.txt"]);
+    });
+
+    // An open directory cannot be removed on Windows.
+    it.skipIf(isWindows).concurrent("when the directory is removed, it has no entries", async () => {
+      using root = tempDir("dir-removed", { d: { "old.txt": "" } });
+      const target = path.join(String(root), "d");
+      const dir = await open(target);
+      fs.rmSync(target, { recursive: true });
+      expect(await names(dir)).toEqual([]);
+    });
+
+    it.concurrent("when the bytes of a Buffer path change after the call", async () => {
+      using root = tempDir("dir-buffer-path", { aa: { "in-aa.txt": "" }, bb: { "in-bb.txt": "" } });
+      const target = Buffer.from(path.join(String(root), "aa"));
+      const opening = open(target);
+      target.write("bb", target.length - 2);
+      const dir = await opening;
+      expect(await names(dir)).toEqual(["in-aa.txt"]);
+    });
+
+    it.concurrent("with the options it was opened with", async () => {
+      using root = tempDir("dir-options", { "old.txt": "", nested: { "inner.txt": "" } });
+      const options: fs.OpenDirOptions = { encoding: "utf8", recursive: false };
+      const dir = await open(String(root), options);
+      options.encoding = "hex";
+      options.recursive = true;
+      expect(await names(dir)).toEqual(["nested", "old.txt"]);
+    });
+  });
+
+  // What is read of a directory is the entries of one read of the operating system, not the whole directory.
+  it.skipIf(!isLinux)("reads a part of the directory at a time", () => {
+    const tree: Record<string, string> = {};
+    // Names this long leave room for fewer than 40 entries in one read of the operating system.
+    for (let i = 0; i < 200; i++) tree[Buffer.alloc(200, "f").toString() + i] = "";
+    using root = tempDir("dir-bounded", tree);
+    const dir = fs.opendirSync(String(root));
+    expect(dir.readSync()).not.toBeNull();
+    for (const name of Object.keys(tree)) fs.unlinkSync(path.join(String(root), name));
+    let afterFirst = 0;
+    while (dir.readSync() !== null) afterFirst++;
+    dir.closeSync();
+    expect(afterFirst).toBeLessThan(100);
+  });
+
+  it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {
+    using root = tempDir("dir-descriptors", { "1.txt": "", "2.txt": "", "3.txt": "", nested: { "4.txt": "" } });
+    const { result, exitCode } = await runCase("descriptors", String(root));
+    expect(result).toEqual({
+      "opendirSync": 1,
+      "first readSync of bufferSize 1": 1,
+      "readSync that returned null": 0,
+      "closeSync": 0,
+      "closeSync of a Dir that was never read": 0,
+      "close() of a Dir that was read in part": 0,
+      "promises.opendir": 1,
+      "for await": 0,
+      "recursive opendirSync": 1,
+      "recursive readSync that returned null": 0,
+      "recursive closeSync": 0,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  it.concurrent("closes a Dir that is collected while it is open, with node's warning", async () => {
+    using root = tempDir("dir-collected", { "entry.txt": "" });
+    const { result, exitCode } = await runCase("collected-while-open", String(root));
+    expect(result).toEqual(new Array(4).fill("Warning: Closing directory handle on garbage collection"));
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isLinux).concurrent("closes the Dirs that a terminated Worker had open", async () => {
+    using root = tempDir("dir-worker", { "entry.txt": "" });
+    const { result, exitCode } = await runCase("worker-terminated", String(root));
+    expect(result).toEqual({ whileOpen: 8, afterTerminate: 0 });
+    expect(exitCode).toBe(0);
+  });
+
+  // node gives the Dir whatever it is constructed with, and fails when the Dir uses it as a handle.
+  it("does not use a number it is constructed with as a descriptor", () => {
+    using root = tempDir("dir-foreign-handle", { "file.txt": "x" });
+    const fd = fs.openSync(path.join(String(root), "file.txt"), "r");
+    try {
+      const dir = new fs.Dir(fd as any, String(root));
+      expect(() => dir.readSync()).toThrow(TypeError);
+      expect(() => dir.closeSync()).toThrow(TypeError);
+      expect(fs.fstatSync(fd).isFile()).toBe(true);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it("reports a path that is too long as a failure of opendir", async () => {
+    // Longer than a path can be on any platform.
+    const tooLong = (isWindows ? "C:\\" : "/") + Buffer.alloc(isWindows ? 100_000 : 5_000, "a").toString();
+    const expected = { code: "ENAMETOOLONG", syscall: "opendir", path: tooLong };
+    expect(() => fs.opendirSync(tooLong)).toThrow(expect.objectContaining(expected));
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    fs.opendir(tooLong, resolve);
+    expect(await promise).toEqual(expect.objectContaining(expected));
+    await expect(fs.promises.opendir(tooLong)).rejects.toEqual(expect.objectContaining(expected));
+  });
+
+  it("is a data property of node:fs", () => {
+    expect(Object.getOwnPropertyDescriptor(fs, "Dir")).toEqual({
+      value: expect.any(Function),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   });
 });

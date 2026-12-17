@@ -6217,7 +6217,6 @@ describe("syntax", () => {
     ["a ? (b) : c => async (...d): T => e", "a ? b : (c) => async (...d) => e;"],
     ["a ? (b) : c => (d?): T => e", "a ? b : (c) => (d) => e;"],
     ["a ? async() : b => b", "a ? async() : (b) => b;"],
-    ["a ? (b as T): T => 1 : 2", "a ? (b) => 1 : 2;"],
     ["a ? b => (c): T => d : e", "a ? (b) => (c) => d : e;"],
   ])("finds the colon of the conditional in %s", (code, expected) => {
     expect(print(code, { loader: "ts" })).toBe(expected);

@@ -1891,6 +1891,26 @@ describe("bundler", () => {
     });
   }
 
+  for (const [name, value] of Object.entries({
+    SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
+    SymbolKeyOfClass: `class { [Symbol["iterator"]]() {} }`,
+    NegativeBigInt: `-1n`,
+    SpreadArray: `[...[1]]`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWith${name}`, {
+      files: {
+        "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+        "/first.js": `export { value } from "./natives.js"`,
+        "/second.js": `import "./patch.js"`,
+        "/natives.js": `export const value = ${value}, native = setTimeout`,
+        "/patch.js": `globalThis.setTimeout = function patched() {}`,
+      },
+      entryPoints: ["/both.js", "/first.js", "/second.js"],
+      splitting: true,
+      run: { file: "/out/both.js", stdout: "setTimeout" },
+    });
+  }
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

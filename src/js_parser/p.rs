@@ -5493,6 +5493,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .then_some(symbol.original_name)
     }
 
+    /// The linker runs a chunk whose parts are all removable in any order.
+    #[inline]
+    fn affects_chunk_order(&self) -> bool {
+        self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+    }
+
     /// `Symbol.iterator` or `Symbol["iterator"]`
     fn is_symbol_instance(&self, expr: &Expr) -> bool {
         let is_symbol = |target| self.unbound_name(target) == Some(b"Symbol");
@@ -5513,8 +5519,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `bun run` makes every call that is not written with `@__PURE__`. So does a function that is not mangled: libraries read `fn.toString()`.
     #[inline]
     pub(crate) fn infers_pure_calls(&self) -> bool {
-        // The linker runs a chunk whose parts are all removable in any order
-        if self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow {
+        if self.affects_chunk_order() {
             return false;
         }
         self.should_mangle()
@@ -5665,7 +5670,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         | js_ast::ExprData::EDot(_)
                 );
                 if !key.is_primitive_literal()
-                    && !self.is_symbol_instance(&key)
+                    && (!self.is_symbol_instance(&key) || self.affects_chunk_order())
                     && !(is_reference
                         && !self.classes_may_throw
                         && self.expr_can_be_removed_if_unused_without_dce_check(&key))
@@ -5805,6 +5810,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Spread of an inline array such as "[...[x]]" is side-effect free
                     if let js_ast::ExprData::ESpread(spread) = &item.data
                         && matches!(spread.value.data, js_ast::ExprData::EArray(_))
+                        && !self.affects_chunk_order()
                     {
                         item = &spread.value;
                     }
@@ -5824,7 +5830,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         || (property.flags.contains(Flags::Property::IsComputed)
                             && !property.key.is_some_and(|key| {
                                 key.unwrap_inlined().is_primitive_literal()
-                                    || self.is_symbol_instance(&key)
+                                    || (self.is_symbol_instance(&key)
+                                        && !self.affects_chunk_order())
                             }))
                         || property.flags.contains(Flags::Property::IsSpread)
                     {
@@ -5883,7 +5890,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return self.expr_can_be_removed_if_unused_without_dce_check(&ex.value);
                 }
 
-                js_ast::op::Code::UnNeg => {
+                js_ast::op::Code::UnNeg if !self.affects_chunk_order() => {
                     return matches!(ex.value.data, js_ast::ExprData::EBigInt(_));
                 }
 

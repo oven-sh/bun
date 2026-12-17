@@ -85,6 +85,7 @@ fn shown(pixel: [u8; 4]) -> [u8; 4] {
 }
 
 /// The palette when the image has at most `want` colours, in first-seen order. Fills `indices`.
+#[inline(never)]
 fn exact_palette(pixels: &[[u8; 4]], want: usize, indices: &mut [u8]) -> Option<Vec<u8>> {
     let mut seen: Vec<[u8; 4]> = Vec::with_capacity(want);
     // An open-addressing table of indices into `seen`. `want` ≤ 256 of them in 512 slots: the
@@ -205,6 +206,8 @@ impl ColorBox {
 }
 
 /// Split the pixels into `want` boxes (fewer if each is one colour). Each box gives one entry.
+// Out of line, like `exact_palette`: in one function with it, an 80×70 image took 20% longer.
+#[inline(never)]
 fn split_boxes(pixels: &[[u8; 4]], want: usize) -> Vec<u8> {
     // The boxes are ranges of a copy. A cut is a value of a channel: equal colours stay together.
     let mut pixels: Vec<[u8; 4]> = pixels.iter().map(|&pixel| shown(pixel)).collect();

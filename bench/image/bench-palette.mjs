@@ -6,10 +6,11 @@
 // screenshot-like image (flat areas, antialiased text, a gradient banner), the
 // same with a banner of one colour per column (under 256 colours, so it fits
 // the default palette), a photo-like one (gradients with noise), a thumbnail
-// of it, a flat image with sparse marks (opaque and with alpha) and a sprite
-// on a transparent background. Pass PNG/JPEG paths to measure real files
-// instead. Run with --sharp to add a sharp column (requires `bun install` in
-// this dir first) and with --rounds=N for N timed rounds per row (default 7).
+// of it, a flat image with sparse marks (opaque and with alpha), a sprite on a
+// transparent background and faint greys. Pass PNG/JPEG paths to measure real
+// files instead. Run with --sharp to add a sharp column (requires `bun install`
+// in this dir first) and with --rounds=N for N timed rounds per row (default
+// 7).
 //
 // `error` is the mean squared difference per channel between the output and
 // the pixels Bun.Image decodes from the input, with colour multiplied by
@@ -121,6 +122,15 @@ const marks = alpha => (x, y, px) => {
   for (let o = 0, bit = 0; o < channels; o++) if (o !== ch) c[o] += ((i / (channels * 10)) >> bit++) & 1;
   c[ch] = 127 + ((k / channels) & 1 ? 1 : -1) * [127, 50, 20, 8, 3][(k / (channels * 2)) | 0];
   return set(px, c[0], c[1], c[2], c[3]);
+};
+// Faint greys: rows 0 to 46 are fully transparent, and below them grey 30 to
+// 240 runs across under alpha 0 to 48 down. A shadow or a glow on its own
+// layer looks like this.
+const faint = (x, y, px) => {
+  const u = x / 127;
+  const v = Math.round(u < 0.5 ? 30 + 98 * 2 * u : 128 + 112 * (2 * u - 1));
+  const a = y < 47 ? 0 : Math.round(48 * Math.sqrt((y - 47) / 80));
+  return a === 0 ? set(px, 0, 0, 0, 0) : set(px, v, v, v, a);
 };
 // A round sprite on a fully transparent background: a body with a gradient,
 // an antialiased edge and a soft shadow below it.
@@ -237,6 +247,7 @@ const fixtures = paths.length
       ["flat with sparse marks 1920×1080", makePng(1920, 1080, marks(false)), 1],
       ["flat with sparse marks 1920×1080, with alpha", makePng(1920, 1080, marks(true)), 1],
       ["sprite 1024×1024, with alpha", makePng(1024, 1024, sprite), 1],
+      ["faint greys 128×128, with alpha", makePng(128, 128, faint), 20],
     ];
 
 let sharp = null;
@@ -288,9 +299,9 @@ for (const [name, buf, calls] of fixtures) {
       const different = new Set(entries.map(e => e.join())).size;
       bun.error = errorOf(source, rgba);
       bun.entries = different === entries.length ? `${different}` : `${different} of ${entries.length}`;
-      // sharp rounds colours up to 2, 4, 16 or 256.
+      // sharp 0.35 rounds `colours` up to 2, 4, 16 or 256: at 32 and 64 it writes its 256-colour file.
       const other =
-        sharp && colors !== 64
+        sharp && [2, 16, 256].includes(colors)
           ? await measure(
               () =>
                 sharp(buf)

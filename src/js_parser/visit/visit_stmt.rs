@@ -1316,14 +1316,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // If we're dropping this statement, consider control flow to be dead
         let should_drop_label = p.define.drop_labels.iter().any(|label| **label == *name);
-        let old_is_control_flow_dead = p.is_control_flow_dead;
-        p.is_control_flow_dead |= should_drop_label;
+        let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
+        if should_drop_label {
+            p.enter_dead_branch();
+        }
 
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
         p.pop_scope();
 
         if should_drop_label {
-            p.is_control_flow_dead = old_is_control_flow_dead;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             // Unlike in esbuild, a "var" inside stays declared
             if SideEffects::should_keep_stmt_in_dead_control_flow(data.stmt, p.arena) {
                 let test = p.new_expr(E::Boolean { value: false }, stmt.loc);
@@ -1724,10 +1726,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
         if effects.is_some_and(|k| !k.value) {
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         } else {
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
         }
@@ -1735,10 +1736,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The "else" clause is optional
         if let Some(no) = data.no {
             if effects.is_some_and(|k| k.value) {
-                let old = p.is_control_flow_dead;
-                p.is_control_flow_dead = true;
+                let was_dead = p.enter_dead_branch();
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
-                p.is_control_flow_dead = old;
+                (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             } else {
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
             }
@@ -1779,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SBlock(yes) => yes.stmts.is_empty(),
                 _ => false,
             };
-            if is_empty && data.no.is_none() && p.expr_can_be_removed_if_unused(&data.test) {
+            if is_empty && data.no.is_none() && p.can_skip_evaluating(&data.test) {
                 return;
             }
         }
@@ -1976,6 +1976,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         p.pop_scope();
         stmts.push(*stmt);
+    }
+
+    /// For code that a constant condition or "--drop" rules out, like "a" in "0 && a". Such code never decides whether the
+    /// file is CommonJS, also inside a dead clause. Returns what to restore.
+    pub(super) fn enter_dead_branch(&mut self) -> (bool, bool) {
+        let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+        (self.is_control_flow_dead, self.is_in_dead_clause) = (true, false);
+        was_dead
     }
 
     fn enter_dead_clause(&mut self) {

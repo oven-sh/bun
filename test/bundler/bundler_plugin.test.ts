@@ -1499,6 +1499,7 @@ describe("bundler", () => {
           };
         });
       },
+      run: { stdout: "this" },
     };
   });
   itBundled("plugin/EntrypointResolve", ({ root }) => {
@@ -1604,12 +1605,9 @@ describe("bundler", () => {
       });
     },
     onAfterBundle(api) {
-      // Verify the build succeeded and files were created
-      api.assertFileExists("index.html");
-      // The image should be copied with a hashed name
-      const html = api.readFile("index.html");
-      expect(html).toContain('src="');
-      expect(html).toContain('.jpeg"');
+      const [, src] = api.readFile("out/index.html").match(/<img src="(.*?)"/)!;
+      expect(src).toMatch(/^\.\/image-\w+\.jpeg$/);
+      api.expectFile(join("out", src)).toBe("custom image contents");
     },
   });
 
@@ -1636,15 +1634,14 @@ describe("bundler", () => {
       });
     },
     run: {
-      stdout: /\.(png|wasm)/,
+      stdout: /^\.\/image-\w+\.png \.\/module-\w+\.wasm$/,
     },
     onAfterBundle(api) {
-      // Verify the build succeeded and files were created
-      api.assertFileExists("index.js");
-      const js = api.readFile("index.js");
-      // Should contain references to the copied files
-      expect(js).toContain('.png"');
-      expect(js).toContain('.wasm"');
+      const assets = api.readFile("out/index.js").match(/\.\/[\w-]+\.(png|wasm)/g)!;
+      expect(assets.map(asset => api.readFile(join("out", asset)))).toEqual([
+        "custom png contents",
+        "custom wasm contents",
+      ]);
     },
   });
 
@@ -2512,7 +2509,6 @@ describe("bundler", () => {
 
   itBundled("plugin/OnEndWithThrowOnErrorTrue", ({ root }) => {
     let onEndCalled = false;
-    let onEndCalledBeforePromiseResolved = false;
 
     return {
       files: {
@@ -2535,9 +2531,8 @@ describe("bundler", () => {
           expect(result.logs.length).toBeGreaterThan(0);
         });
       },
-      onAfterBundle() {
+      onAfterApiBundle() {
         expect(onEndCalled).toBe(true);
-        expect(onEndCalledBeforePromiseResolved).toBe(true);
       },
     };
   });
@@ -2571,7 +2566,7 @@ describe("bundler", () => {
           expect(result.logs.length).toBeGreaterThan(0);
         });
       },
-      onAfterBundle(api) {
+      onAfterApiBundle() {
         promiseResolved = true;
         // Verify onEnd was called before the promise resolved
         expect(onEndCalled).toBe(true);
@@ -2624,10 +2619,14 @@ describe("bundler", () => {
         "index.ts": `
           // This will cause a build error
           import { missing } from "./missing-module";
+          console.log(missing);
         `,
       },
       outdir: "/out",
       throw: false, // Let the build continue so we can check callbacks
+      bundleErrors: {
+        "/index.ts": [`Could not resolve: "./missing-module"`],
+      },
       plugins(builder) {
         builder.onEnd(() => {
           callOrder.push("first");
@@ -2642,7 +2641,7 @@ describe("bundler", () => {
           expect(promiseResolved).toBe(false);
         });
       },
-      onAfterBundle(api) {
+      onAfterApiBundle() {
         promiseResolved = true;
         expect(callOrder).toEqual(["first", "second", "third"]);
       },
@@ -2670,7 +2669,7 @@ describe("bundler", () => {
       bundleErrors: {
         "/index.ts": [`Could not resolve: "./does-not-exist.ts"`],
       },
-      onAfterBundle(api) {
+      onAfterApiBundle() {
         expect(onEndCalled).toBe(true);
         expect(onEndError).toBeTruthy();
       },
@@ -2699,7 +2698,7 @@ describe("bundler", () => {
       bundleErrors: {
         "/index.ts": [`Could not resolve: "./does-not-exist.ts"`],
       },
-      onAfterBundle(api) {
+      onAfterApiBundle() {
         expect(onEndCalled).toBe(true);
         expect(asyncCompleted).toBe(true);
       },
@@ -2728,7 +2727,7 @@ describe("bundler", () => {
       bundleErrors: {
         "/index.ts": [`Could not resolve: "./does-not-exist.ts"`],
       },
-      onAfterBundle(api) {
+      onAfterApiBundle() {
         expect(onEndCalled).toBe(true);
         expect(asyncCompleted).toBe(true);
       },

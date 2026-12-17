@@ -1082,6 +1082,7 @@ bun_core::comptime_string_map! {
 
 /// What `BundleOptions::type_check` checks.
 pub struct TypeChecked<'a, 'i> {
+    pub threads: usize,
     pub cwd: &'a [u8],
     /// `tsconfig_override`, which the resolver reads in place of every other.
     pub tsconfig: Option<&'a [u8]>,
@@ -1266,6 +1267,7 @@ pub struct BundleOptions<'a> {
     /// anything is linked. `bun_runtime` provides it: the bundler does not depend on the type
     /// checker.
     pub type_check: Option<TypeCheck>,
+    pub type_check_threads: usize,
     /// `--conditions`, `conditions`: those of `conditions` that are not there by default.
     pub custom_conditions: Vec<Box<[u8]>>,
 
@@ -1482,6 +1484,7 @@ impl<'a> BundleOptions<'a> {
             fold_chunks: self.fold_chunks,
             module_preload: self.module_preload,
             type_check: self.type_check,
+            type_check_threads: self.type_check_threads,
             custom_conditions: self.custom_conditions.clone(),
             ignore_dce_annotations: self.ignore_dce_annotations,
             emit_dce_annotations: self.emit_dce_annotations,
@@ -1712,6 +1715,7 @@ impl<'a> BundleOptions<'a> {
             fold_chunks: true,
             module_preload: true,
             type_check: None,
+            type_check_threads: 0,
             custom_conditions: transform.conditions.clone(),
             drop: transform.drop.clone().into_boxed_slice(),
             drop_labels: Box::default(),

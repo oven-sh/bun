@@ -2378,6 +2378,7 @@ pub mod bv2_impl {
                 }
             };
             let checked = options::TypeChecked {
+                threads: self.transpiler.options.type_check_threads,
                 cwd: Fs::FileSystem::get().top_level_dir(),
                 tsconfig: self.transpiler.options.tsconfig_override.as_deref(),
                 conditions: &self.transpiler.options.custom_conditions,

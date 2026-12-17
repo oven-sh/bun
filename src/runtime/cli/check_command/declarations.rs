@@ -155,6 +155,7 @@ fn emit_declarations(
     content_mappers: Option<&KillSwitch>,
 ) -> bool {
     let TypeChecked {
+        threads: _,
         cwd,
         tsconfig,
         conditions,

@@ -725,7 +725,12 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let more = arguments.iter().map(|it| &it[..]).filter(is_page);
         let more = more.filter(|_| is_page(&path)).map(EntryPoint::file);
         let entry_points: Vec<EntryPoint> = std::iter::once(main).chain(more).collect();
-        check_before(&ctx.args, &entry_points, before_read)
+        check_before(
+            &ctx.args,
+            ctx.runtime_options.check_options,
+            &entry_points,
+            before_read,
+        )
     }
 
     /// What the module loader loads the main module at `path` with, where `boot` is given `loader`.
@@ -914,7 +919,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             );
             // It has no entry point to start from, like a script of a package.json.
             if ctx.runtime_options.check
-                && !crate::cli::check_command::check_project_before(&ctx.args, None)
+                && !crate::cli::check_command::check_project_before(
+                    &ctx.args,
+                    ctx.runtime_options.check_options,
+                    None,
+                )
             {
                 Global::exit(1);
             }
@@ -1469,7 +1478,11 @@ impl Run<'_> {
                 let watching = bun_removable_features::removable_body_behind_value!(Check, {
                     crate::cli::check_command::watching(vm)
                 });
-                !crate::cli::check_command::check_project_before(&ctx.args, watching)
+                !crate::cli::check_command::check_project_before(
+                    &ctx.args,
+                    ctx.runtime_options.check_options,
+                    watching,
+                )
             }
         };
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
@@ -2355,7 +2368,11 @@ impl RunCommand {
                         );
                         // A script has no entry point to start from: the project is checked, as by `bun check`.
                         if ctx.runtime_options.check
-                            && !crate::cli::check_command::check_project_before(&ctx.args, None)
+                            && !crate::cli::check_command::check_project_before(
+                                &ctx.args,
+                                ctx.runtime_options.check_options,
+                                None,
+                            )
                         {
                             Global::exit(1);
                         }
@@ -2544,7 +2561,11 @@ impl RunCommand {
                     );
                     // It has no entry point to start from, like a script of a package.json.
                     if ctx.runtime_options.check
-                        && !crate::cli::check_command::check_project_before(&ctx.args, None)
+                        && !crate::cli::check_command::check_project_before(
+                            &ctx.args,
+                            ctx.runtime_options.check_options,
+                            None,
+                        )
                     {
                         Global::exit(1);
                     }

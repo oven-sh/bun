@@ -3124,7 +3124,12 @@ impl TestCommand {
         let has_type_errors = ctx.runtime_options.check && {
             use crate::cli::check_command::{EntryPoint, check_before, watching};
             let paths = test_files.iter().map(|path| EntryPoint::file(path));
-            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
+            !check_before(
+                &ctx.args,
+                ctx.runtime_options.check_options,
+                &paths.collect::<Vec<_>>(),
+                watching(vm),
+            )
         };
         if has_type_errors {
             // No test is run.

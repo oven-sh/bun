@@ -969,6 +969,22 @@ describe.concurrent("--check", () => {
     return { stdout, output: stdout + stderr, exitCode };
   }
 
+  test.each([
+    ["--runExternalCode", false],
+    ["--", true],
+  ] as const)("standalone check respects consumed project value %s", async (value, allowed) => {
+    using dir = project({ mapper, files });
+    await Bun.write(join(String(dir), value), readFileSync(join(String(dir), "tsconfig.json")));
+    const { output, exitCode } = await run(
+      dir,
+      ["check", "--no-pretty", "--project", value, ...(allowed ? ["--runExternalCode"] : [])],
+      { BUN_OPTIONS: "--runExternalCode" },
+    );
+    expect(namesOf(dir).length).toBe(allowed ? 1 : 0);
+    expect(exitCode).toBe(allowed ? 0 : 1);
+    if (!allowed) expect(output).toContain(notAllowed);
+  });
+
   // Each command, given the flags to put next to `--check`, and what follows its last argument.
   const commands: [string, (flags: string[], rest?: string[]) => string[]][] = [
     ["bun --check main.ts", (flags, rest = []) => ["--check", ...flags, "main.ts", ...rest]],
@@ -984,6 +1000,20 @@ describe.concurrent("--check", () => {
     stdout.includes("ran 1") || existsSync(join(String(dir), "out/main.js"));
 
   describe.each(commands)("%s", (name, command) => {
+    test.skipIf(name === "bun build --dts").each([
+      ["--runExternalCode", false],
+      ["--", true],
+    ] as const)("consumed project value %s does not change external-code permission", async (value, allowed) => {
+      using dir = project({ mapper, files });
+      await Bun.write(join(String(dir), value), readFileSync(join(String(dir), "tsconfig.json")));
+      const flags = ["--project", value, ...(allowed ? ["--runExternalCode"] : [])];
+      const { stdout, output, exitCode } = await run(dir, command(flags), { BUN_OPTIONS: "--runExternalCode" });
+      expect(namesOf(dir).length).toBe(allowed ? 1 : 0);
+      expect(hasRun(dir, stdout)).toBe(allowed);
+      expect(exitCode).toBe(allowed ? 0 : 1);
+      if (!allowed) expect(output).toContain(notAllowed);
+    });
+
     test("with --runExternalCode, it goes on if there are no errors", async () => {
       using dir = project({ mapper, files });
       const { stdout, output, exitCode } = await run(dir, command(["--runExternalCode"]));

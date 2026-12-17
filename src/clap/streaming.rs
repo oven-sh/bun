@@ -62,6 +62,8 @@ pub struct StreamingClap<'p, 'a, Id, ArgIterator> {
     pub(crate) state: State<'p, 'a, Id>,
     pub(crate) positional: Option<&'p clap::Param<Id>>,
     pub(crate) diagnostic: Option<&'p mut clap::Diagnostic>,
+    pub(crate) suppress_warnings: bool,
+    pub(crate) optional_booleans: &'static [&'static [u8]],
     pub(crate) short_aliases: &'static [(&'static [u8], &'static [u8])],
     pub(crate) unknown_long_flags_are_positional: bool,
     pub(crate) unknown_long_flags_are_errors: bool,
@@ -130,7 +132,19 @@ where
 
                         return Ok(Some(Arg {
                             param,
-                            value: maybe_value,
+                            value: maybe_value.or_else(|| {
+                                if self.optional_booleans.contains(&name)
+                                    && self
+                                        .iter
+                                        .remain()
+                                        .next()
+                                        .is_some_and(|value| matches!(value, b"true" | b"false"))
+                                {
+                                    self.iter.next()
+                                } else {
+                                    None
+                                }
+                            }),
                         }));
                     }
 
@@ -183,7 +197,8 @@ where
                 // unrecognized command
                 // if flag else arg
                 if arg_info.kind == ArgKind::Long || arg_info.kind == ArgKind::Short {
-                    if WARN_ON_UNRECOGNIZED_FLAG.load(Ordering::Relaxed) {
+                    if !self.suppress_warnings && WARN_ON_UNRECOGNIZED_FLAG.load(Ordering::Relaxed)
+                    {
                         bun_core::warn!(
                             "unrecognized flag: {}{}\n",
                             if arg_info.kind == ArgKind::Long {
@@ -200,7 +215,7 @@ where
                     return self.next();
                 }
 
-                if WARN_ON_UNRECOGNIZED_FLAG.load(Ordering::Relaxed) {
+                if !self.suppress_warnings && WARN_ON_UNRECOGNIZED_FLAG.load(Ordering::Relaxed) {
                     bun_core::warn!("unrecognized argument: {}\n", bstr::BStr::new(name));
                     Output::flush();
                 }
@@ -417,6 +432,8 @@ impl<'p, 'a, Id> StreamingClap<'p, 'a, Id, crate::args::SliceIterator<'a>> {
             state: State::Normal,
             positional: None,
             diagnostic: None,
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases,
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
@@ -440,6 +457,8 @@ mod tests {
             remain: args_strings,
         };
         let mut c = StreamingClap::<u8, args::SliceIterator> {
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases: &[],
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
@@ -477,6 +496,8 @@ mod tests {
             remain: args_strings,
         };
         let mut c = StreamingClap::<u8, args::SliceIterator> {
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases: &[],
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,
@@ -953,6 +974,8 @@ mod tests {
         let args: &[&[u8]] = &[b"--q", b"x", b"--aa", b"--q=1", b"--", b"--aa"];
         let mut iter = args::SliceIterator { remain: args };
         let mut c = StreamingClap::<u8, args::SliceIterator> {
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases: &[],
             unknown_long_flags_are_positional: true,
             unknown_long_flags_are_errors: false,
@@ -1001,6 +1024,8 @@ mod tests {
         ];
         let mut iter = args::SliceIterator { remain: args };
         let mut c = StreamingClap::<u8, args::SliceIterator> {
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases: &[
                 (b"--b", b"--aa"),
                 (b"--c=1", b"--aa"),
@@ -1054,6 +1079,8 @@ mod tests {
             let mut diag = clap::Diagnostic::default();
             let mut iter = args::SliceIterator { remain: args };
             let mut c = StreamingClap::<u8, args::SliceIterator> {
+                suppress_warnings: false,
+                optional_booleans: &[],
                 short_aliases: &[],
                 unknown_long_flags_are_positional: false,
                 unknown_long_flags_are_errors: true,
@@ -1130,6 +1157,8 @@ mod tests {
         unknown_long_flags: Option<&mut Vec<clap::UnknownLongFlag<'a>>>,
     ) -> Vec<(u8, Option<&'a [u8]>)> {
         let mut c = StreamingClap::<u8, I> {
+            suppress_warnings: false,
+            optional_booleans: &[],
             short_aliases: &[],
             unknown_long_flags_are_positional: false,
             unknown_long_flags_are_errors: false,

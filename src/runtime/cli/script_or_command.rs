@@ -124,6 +124,14 @@ fn has_flag(command: &[u8], flag: &[u8]) -> bool {
 /// Where the first of `args` is that is neither a flag of `bun` nor the value of one: the command, or what to run.
 /// There is none with `--eval` and `--print`.
 fn place_of_first_word(args: &[&[u8]]) -> Option<usize> {
+    if let Some(parsed) = super::arguments::checked_auto_arguments() {
+        let parsed = parsed?;
+        if parsed.option(b"--eval").is_some() || parsed.option(b"--print").is_some() {
+            return None;
+        }
+        let word = *parsed.positionals().first()?;
+        return args.iter().position(|arg| core::ptr::eq(*arg, word));
+    }
     let mut at = 1;
     while let Some(arg) = args.get(at).copied() {
         if !arg.starts_with(b"-") || arg == b"-" {
@@ -159,6 +167,22 @@ pub(crate) fn arguments_before(command: &[u8]) -> Vec<&'static [u8]> {
     args
 }
 
+/// Prefix flags without values consumed by checker options, including overwritten values.
+pub(crate) fn flags_before(command: &[u8]) -> Vec<&'static bun_core::ZStr> {
+    let argv = bun_core::argv().to_vec();
+    let at = place_of_command(command).unwrap_or(argv.len());
+    let values = super::arguments::checked_option_values(command);
+    argv.into_iter()
+        .take(at)
+        .skip(1)
+        .filter(|arg| {
+            !values
+                .iter()
+                .any(|value| core::ptr::eq(arg.as_bytes(), *value))
+        })
+        .collect()
+}
+
 /// How many of `positionals`, which are arguments of this process, stand before the command. In
 /// `bun --preload a.ts compile`, the parser of `compile` doesn't know that `a.ts` is the value of a flag.
 pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
@@ -171,9 +195,14 @@ pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
 /// Whether `long`, a part of an argument of this process, is a flag of `bun` before the command, as in `bun --smol compile`.
 pub(crate) fn is_flag_of_bun_before_command(long: &[u8]) -> bool {
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
-    let mut before = args[..place_of_first_word(&args).unwrap_or(0)].iter();
+    let Some(command) = args.get(place_of_first_word(&args).unwrap_or(args.len())) else {
+        return false;
+    };
+    let before = flags_before(command);
     values_of(&|names| names.matches_long(long)).is_some()
-        && before.any(|arg| arg.as_ptr_range().contains(&long.as_ptr()))
+        && before
+            .iter()
+            .any(|arg| arg.as_bytes().as_ptr_range().contains(&long.as_ptr()))
 }
 
 /// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
@@ -191,7 +220,10 @@ pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
 }
 
 /// `args` up to `--`, without the values of flags of `bun` and `bun build`.
-fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+fn without_values<'a>(
+    args: &'a [&'a [u8]],
+    consumed: &'a [&'a [u8]],
+) -> impl Iterator<Item = &'a [u8]> {
     let of_build = |long: &[u8]| {
         let mut flags = super::arguments::BUILD_ONLY_PARAMS.iter();
         flags
@@ -205,7 +237,10 @@ fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
     };
     let mut args = args.iter().copied();
     core::iter::from_fn(move || {
-        let arg = args.next().filter(|arg| *arg != b"--")?;
+        let arg = args
+            .by_ref()
+            .find(|arg| !consumed.iter().any(|value| core::ptr::eq(*arg, *value)))
+            .filter(|arg| *arg != b"--")?;
         if has_value_in_next_argument(arg) || arg.strip_prefix(b"--").is_some_and(of_build) {
             args.next();
         }
@@ -214,7 +249,7 @@ fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
 }
 
 fn has_library(args: &[&[u8]]) -> bool {
-    without_values(args).any(|arg| name_of(arg) == b"--library")
+    without_values(args, &[]).any(|arg| name_of(arg) == b"--library")
 }
 
 /// What `bun` is asked for by a line that starts with flags and then reads like `bun build`. In
@@ -229,16 +264,18 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
     }
     let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
     match after.first().copied().unwrap_or_default() {
-        b"build" | b"bun" if !(has_library(after) && chooses_packages(before)) => Tag::BuildCommand,
+        b"build" | b"bun" if !(has_library(after) && chooses_packages(&before, &[])) => {
+            Tag::BuildCommand
+        }
         b"run" => Tag::RunCommand,
         _ => Tag::AutoCommand,
     }
 }
 
 /// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
-fn chooses_packages(before: &[&[u8]]) -> bool {
+fn chooses_packages(before: &[&[u8]], consumed: &[&[u8]]) -> bool {
     let typed = before.get(1 + bun_core::bun_options_argc()..);
-    let typed = || without_values(typed.unwrap_or_default());
+    let typed = || without_values(typed.unwrap_or_default(), consumed);
     let chooses = |flag: &[u8]| {
         matches!(name_of(flag), b"--filter" | b"--workspaces")
             || short_with_value(flag) == Some(b'F')
@@ -292,7 +329,11 @@ pub(crate) fn is_of_the_project(command: FormerScript) -> bool {
     let Some(at) = place_of_command(command.name()) else {
         return true;
     };
-    let (before, of_command) = args.split_at(at);
+    let of_command = &args[at..];
+    let before: Vec<_> = flags_before(command.name())
+        .into_iter()
+        .map(|arg| arg.as_bytes())
+        .collect();
     // `bun --no-script lint`: the flags of these commands count before them too.
     let asks = |arg: &&[u8]| {
         matches!(name_of(arg), b"--no-script" | b"--library") && asks_the_command(command, arg)
@@ -301,7 +342,9 @@ pub(crate) fn is_of_the_project(command: FormerScript) -> bool {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(before);
+    let consumed = super::arguments::checked_option_values(command.name());
+    let is_for_scripts =
+        |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&args[..at], &consumed);
     if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }
@@ -330,21 +373,34 @@ pub(crate) fn directory_of_cwd(given: &[u8]) -> bun_paths::Path {
 
 /// Decides what `bun <command>` runs, without looking at `command`'s own arguments.
 pub(crate) fn runs(command: FormerScript) -> Result<Runs, Unparsable> {
-    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
-    // What follows the name of a script is for the script.
-    let before = place_of_first_word(&args).map_or(&args[..], |at| &args[..at]);
-    let mut before = before.iter().copied();
     let mut given = None;
-    while let Some(arg) = before.next() {
-        if is_about_scripts(arg) {
+    if let Some(args) = super::arguments::checked_command_arguments(command.name()) {
+        if args.flag(b"--workspaces")
+            || args.flag(b"--parallel")
+            || args.flag(b"--sequential")
+            || args.flag(b"--if-present")
+            || !args.options(b"--filter").is_empty()
+        {
             return Ok(Runs::Other);
         }
-        let value = match arg.strip_prefix(b"--cwd") {
-            Some(b"") => before.next(),
-            Some(rest) => rest.strip_prefix(b"="),
-            None => None,
-        };
-        given = value.or(given);
+        given = args.option(b"--cwd");
+    } else {
+        let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+        // What follows the name of a script is for the script.
+        let before = place_of_first_word(&args).map_or(&args[..], |at| &args[..at]);
+        let mut before = before.iter().copied();
+        while let Some(arg) = before.next() {
+            // These are about scripts: those of several packages, whatever this one has, or none.
+            if is_about_scripts(arg) {
+                return Ok(Runs::Other);
+            }
+            let value = match arg.strip_prefix(b"--cwd") {
+                Some(b"") => before.next(),
+                Some(rest) => rest.strip_prefix(b"="),
+                None => None,
+            };
+            given = value.or(given);
+        }
     }
     let cwd = match given {
         Some(given) => {

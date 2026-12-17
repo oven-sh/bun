@@ -235,6 +235,7 @@ impl BuildCommand {
             let external = &this_transpiler.resolver.opts.external;
             let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
             let checked = options::TypeChecked {
+                threads: ctx.runtime_options.check_options.threads,
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
@@ -258,6 +259,7 @@ impl BuildCommand {
             }
         } else {
             this_transpiler.options.type_check = type_check;
+            this_transpiler.options.type_check_threads = ctx.runtime_options.check_options.threads;
         }
 
         this_transpiler.options.source_map =

@@ -9,8 +9,9 @@ describe("bundler", () => {
       "/a.js": `console.log("Hello, world!")`,
     },
     onAfterBundle(api) {
-      api.expectFile("out.js").toEndWith('// developed with love in SF"\n');
+      api.expectFile("out.js").toEndWith("\n// developed with love in SF\n");
     },
+    run: { stdout: "Hello, world!" },
   });
   itBundled("footer/MultilineFooter", {
     footer: `/**
@@ -22,10 +23,11 @@ describe("bundler", () => {
       "index.js": `console.log("Hello, world!")`,
     },
     onAfterBundle(api) {
-      api.expectFile("out.js").toEndWith(`/**
+      api.expectFile("out.js").toEndWith(`\n/**
  * This is copyright of [...] ${new Date().getFullYear()}
  * do not redistribute without consent of [...]
-*/\"\n`);
+*/\n`);
     },
+    run: { stdout: "Hello, world!" },
   });
 });

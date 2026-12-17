@@ -54,6 +54,11 @@ struct us_internal_loop_data_t {
     uint64_t sweep_time_ms;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;
+    /* The time spent waiting for events while there were listeners. */
+    uint64_t slept_ns;
+    /* us_internal_monotonic_ns() less the two above, at the poll of the tick before this one: it found an accept queue empty, or a batch followed. */
+    uint64_t previous_poll_ns;
+    size_t num_listeners;
     struct us_internal_async *wakeup_async;
     struct us_socket_group_t *head;
     /* QUIC engines on this loop. us_quic_loop_process walks the list from

@@ -361,10 +361,16 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     if (ssl_ctx) us_internal_ssl_ctx_up_ref(ssl_ctx);
     ls->server_names = NULL;
     ls->last_batch_ns = 0;
+    ls->last_batch_awake_ns = 0;
     ls->socket_ext_size = socket_ext_size;
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
+
+    struct us_internal_loop_data_t *data = &group->loop->data;
+    if (!data->num_listeners++) {
+        data->previous_poll_ns = us_internal_monotonic_ns() - data->accept_batches_ns - data->slept_ns;
+    }
 
     /* Link into the group so close_all() / test-isolation can find it. */
     ls->next = group->head_listen_sockets;
@@ -406,7 +412,7 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
     }
     /* Validate with listen(2) before touching the descriptor's flags: on failure the caller keeps
      * the fd (it may be its stdio), and a non-socket must come back untouched. */
-    if (listen(fd, backlog > 0 ? backlog : 512)) {
+    if (listen(fd, backlog > 0 ? backlog : LIBUS_LISTEN_BACKLOG)) {
         int listen_err = LIBUS_ERR;
         /* Windows rejects listen() on a duplicate of an already-listening socket, where POSIX
          * no-ops it; cluster workers each listen on their own dup of one shared fd. */
@@ -470,6 +476,7 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
         bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
         us_internal_listen_socket_ssl_free(ls);
+        loop->data.num_listeners--;
 
         /* Unlink from group->head_listen_sockets (singly-linked). */
         for (struct us_listen_socket_t **pp = &group->head_listen_sockets; *pp; pp = &(*pp)->next) {

@@ -1042,10 +1042,10 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
 
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
 #if defined(__linux__)
-    struct tcp_info info;
+    struct tcp_info info = {};
     socklen_t len = sizeof(info);
-    /* tcp_get_info() puts it there for a listener. */
-    return getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 ? (int) info.tcpi_unacked : -1;
+    /* tcp_get_info() puts it there for a listener, and the backlog in tcpi_sacked. gVisor leaves both at 0. */
+    return getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 && info.tcpi_sacked ? (int) info.tcpi_unacked : -1;
 #elif defined(SO_LISTENQLEN)
     int length;
     socklen_t len = sizeof(length);
@@ -1338,7 +1338,7 @@ static inline __attribute__((always_inline)) LIBUS_SOCKET_DESCRIPTOR bsd_bind_li
     }
 #endif
 
-    if (us_internal_bind_and_listen(listenFd, listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen, 512, error)) {
+    if (us_internal_bind_and_listen(listenFd, listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen, LIBUS_LISTEN_BACKLOG, error)) {
         return LIBUS_SOCKET_ERROR;
     }
 
@@ -1768,7 +1768,7 @@ static us_fd_t bsd_bind_socket_unix(const char *path, size_t len, int backlog, i
 }
 
 us_fd_t bsd_create_listen_socket_unix(const char *path, size_t len, int* error) {
-    return bsd_bind_socket_unix(path, len, 512, error);
+    return bsd_bind_socket_unix(path, len, LIBUS_LISTEN_BACKLOG, error);
 }
 
 LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket_unix(const char *path, size_t len, int* error) {

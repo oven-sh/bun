@@ -634,6 +634,8 @@ struct us_listen_socket_t {
   struct us_server_names_t *server_names;
   /* On a clock that stands still during accept batches: us_internal_monotonic_ns() less loop->data.accept_batches_ns. */
   uint64_t last_batch_ns;
+  /* The same less loop->data.slept_ns. */
+  uint64_t last_batch_awake_ns;
   unsigned int socket_ext_size;
   /* kind to stamp on accepted sockets. */
   unsigned char accept_kind;

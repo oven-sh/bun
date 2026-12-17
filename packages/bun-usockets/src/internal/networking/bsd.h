@@ -44,6 +44,8 @@
 #define LIBUS_SOCKET_ERROR -1
 #endif
 
+#define LIBUS_LISTEN_BACKLOG 512
+
 #define LIBUS_UDP_MAX_SIZE (64 * 1024)
 
 struct bsd_addr_t {

@@ -272,11 +272,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 needs_async_loc: loc,
                 ..Default::default()
             };
-            let arrow_result = p.parse_arrow_body(
-                args,
-                &mut fn_or_arrow_data,
-                flags == EFlags::AfterQuestionAndBeforeColon,
-            );
+            let arrow_result = p.parse_arrow_body(args, &mut fn_or_arrow_data);
             p.pop_scope();
             return Ok(p.new_expr(arrow_result?, loc));
         }

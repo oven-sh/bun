@@ -23,6 +23,7 @@ const moduleLoaders = [
   "%PrivateGlobals%.createInternalModuleById",
   "Bun.ModuleGraph",
   "Bun.plugin",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportDeferredByName",
   "node:module._extensions",
   "node:module._load",
   "node:module.runMain",
@@ -42,7 +43,6 @@ const nativeCodeOfLoaders = [
   "%PrivateGlobals%.loadEsmIntoCjs",
   "%PrivateGlobals%.requireCommonJS",
   "%PrivateGlobals%.requireESM",
-  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportDeferredByName",
 ];
 
 // A worker has a heap of its own and starts with an entry point of the build: the loader of its realm refuses everything else.

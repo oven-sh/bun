@@ -2369,6 +2369,13 @@ describe("an input encoding", () => {
       });
     });
   });
+  describe.each(["sha1", "shake128"])("for crypto.hash(%j)", algorithm => {
+    it.each(Object.keys(representations))("reads a string %s as Buffer.from() does", representation => {
+      expect(texts.map(text => crypto.hash(algorithm, representations[representation](text)))).toEqual(
+        texts.map(text => crypto.hash(algorithm, Buffer.from(text))),
+      );
+    });
+  });
 });
 
 describe("crypto.diffieHellman()", () => {

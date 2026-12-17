@@ -12,10 +12,10 @@ use bun_boringssl_sys::{
 };
 use bun_core::{EncodedSlice, SensitiveBytes};
 use bun_crypto::digest;
-use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
+use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes};
 use bun_jsc::{ErrorCode, JSArray, JSObject};
 
-use super::byte_source::{ByteSource, Caller};
+use super::byte_source::{ByteSource, Bytes, Caller};
 use super::cell::{HeapBoundCell, TakeCell};
 use super::key_input::PreparedSecretKey;
 use super::util::{
@@ -298,7 +298,7 @@ impl Hash {
 pub(crate) fn one_shot_digest<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
-    input: &[u8],
+    input: StringOrJsBytes<'a>,
     encoding: Text<'a>,
     output_length: Option<u32>,
     has_digest_options: bool,
@@ -324,10 +324,11 @@ pub(crate) fn one_shot_digest<'a>(
     if has_digest_options {
         return Err(heap.error(format_args!("Digest options are not supported")));
     }
+    let input = Bytes::from_argument(heap, input)?;
     match algorithm {
-        HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
+        HashBackend::Evp(md) => encode(heap, &md.digest(input.as_racy_bytes()), encoding),
         HashBackend::RustCrypto(mut hasher) => {
-            hasher.update(input);
+            hasher.update(input.as_slice());
             encode(heap, &finish_to_bytes(&mut hasher, length)?, encoding)
         }
     }

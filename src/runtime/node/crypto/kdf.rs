@@ -186,10 +186,7 @@ fn read_input<'h, 'a>(
     input: StringOrJsBytes<'a>,
     size_error: &str,
 ) -> Result<'a, Bytes<'h, 'a>> {
-    let bytes = match input {
-        StringOrJsBytes::String(text) => Bytes::from_string(text)?,
-        StringOrJsBytes::Bytes(bytes) => Bytes::Borrowed(bytes.get(heap)),
-    };
+    let bytes = Bytes::from_argument(heap, input)?;
     check_size_int32(heap, bytes.len(), size_error)?;
     Ok(bytes)
 }

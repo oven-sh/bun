@@ -230,7 +230,7 @@ export const crypto = b.namespace({
     args: {
       algorithm: b.string.local,
       /** Only Bun takes a Blob. */
-      input: b.bytes({ from: ["string", "buffer", "blob"] }),
+      input: b.bytes({ from: ["string", "buffer", "blob"], string: "asIs", held: "handle" }),
       encoding: b.string.local,
       outputLength: b.u32.optional,
       hasDigestOptions: b.bool.default(false),

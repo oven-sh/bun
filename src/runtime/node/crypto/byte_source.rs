@@ -11,7 +11,7 @@ use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, secure_zero_uninit};
 use bun_crypto::decode_base64;
-use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
+use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes};
 use bun_jsc::js_array_buffer::BorrowedBytes;
 use bun_jsc::{JSArrayBufferView, JSString, JSStringView};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
@@ -429,8 +429,15 @@ pub(super) enum Bytes<'h, 'a> {
     Owned(SensitiveBytes),
 }
 
-impl<'a> Bytes<'_, 'a> {
-    pub(super) fn from_string(text: bun_core::String) -> core::result::Result<Self, AllocError> {
+impl<'h, 'a> Bytes<'h, 'a> {
+    pub(super) fn from_argument(
+        heap: &'h JsHeap<'a>,
+        input: StringOrJsBytes<'a>,
+    ) -> core::result::Result<Self, AllocError> {
+        let text = match input {
+            StringOrJsBytes::String(text) => text,
+            StringOrJsBytes::Bytes(bytes) => return Ok(Self::Borrowed(bytes.get(heap))),
+        };
         let units = text.to_encoded_slice();
         if is_encoded_as(units, Encoding::Utf8) {
             return Ok(Self::Ascii(text));

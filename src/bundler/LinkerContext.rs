@@ -107,6 +107,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
+    /// See `find_copied_css_stubs`. Its length is 0 if there are none.
+    pub(crate) copied_css_stubs: bun_collections::DynamicBitSet,
     /// Files whose only top-level effect, `init_x()` / `require_x()` calls,
     /// `merge_small_chunks` proved to be no-ops where it moved them: a chunk
     /// their chunk imports makes the same calls first.
@@ -396,6 +398,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             renamer_rows: None,
             compile_results: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
+            copied_css_stubs: Default::default(),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
         };
@@ -450,6 +453,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 .create_batch(self.bundle, &self.graph, reachable);
         let mut files = reachable.to_vec();
         files.retain(|index| !self.expects_contents_from_map(index.get()));
+        if self.options.css_source_maps == SourceMapOption::None {
+            files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
+        }
         batch.push((self.source_maps.quoted_contents).create_batch(
             self.bundle,
             &self.graph,
@@ -686,7 +692,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
 
             // after validation propagate async through all importers.
-            self.graph.propagate_async_dependencies()?;
+            self.graph.propagate_async_dependencies();
         }
 
         scan_imports_and_exports(self, log)?;
@@ -945,16 +951,26 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn generate_source_map_for_chunk(
         &self,
+        chunks: &[Chunk],
         chunk: &Chunk,
         output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
+        let has_map_file = chunk.content.sourcemap(&self.options).has_external_files();
+        let is_in_html = self.options.compile_mode.is_standalone_html();
+
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
             chunk_abs_dir.set(dir);
+            // An inline map ends up in the page.
+            let pages = (is_in_html && !has_map_file).then_some(chunks);
+            let page = pages.into_iter().flatten().find(|it| {
+                matches!(it.content, crate::chunk::Content::Html)
+                    && it.entry_point.entry_point_id() == chunk.entry_point.entry_point_id()
+            });
             // The final hash is not known yet, but any hash gives as many directories.
-            let mut template = chunk.template.clone();
+            let mut template = page.map_or(&chunk.template, |it| &it.template).clone();
             template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
@@ -964,9 +980,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         results.generate_source_map(
             &|source_index| self.data_for_source_map(source_index),
             SourceMapOptions {
-                omit_contents: self.writes_to_disk()
-                    && !self.options.compile_mode.is_standalone_html()
-                    && chunk.content.sourcemap(&self.options).has_external_files(),
+                omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
                 debug_id: output.debug_id(chunk),
@@ -1470,6 +1484,11 @@ impl<'a> LinkerContext<'_, 'a> {
         hasher.write(&output.source_map.prefix);
         hasher.write(&output.source_map.mappings);
         hasher.write(&output.source_map.suffix);
+        for &index in &output.source_map.omitted_contents {
+            hasher.write(&self.get_source(index).contents);
+            let originals = (self.input_source_map(index).into_iter()).flat_map(|it| &it.sources);
+            (originals.flat_map(|it| &it.quoted_contents)).for_each(|it| hasher.write(it));
+        }
 
         if !output.external_legal_comments.is_empty() {
             hasher.write(&output.external_legal_comments);
@@ -1893,6 +1912,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
             to_esm_ref,
             to_commonjs_ref,
+            import_once_ref: self.runtime_function(b"__importOnce"),
             module_preload_ref: if self.module_preload() {
                 self.preload_runtime_ref
             } else {
@@ -4247,14 +4267,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module, or of an `import()`ed file with exports of one, exports its namespace object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,
     ) -> bool {
-        meta_flags.needs_synthetic_default_export
-            && meta_flags.wrap != WrapKind::Cjs
-            && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+        meta_flags.default_export_is_namespace
+            || (meta_flags.needs_synthetic_default_export
+                && meta_flags.wrap != WrapKind::Cjs
+                && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
     }
 
     /// Resolves every named import in one file to its matching export,
@@ -4874,7 +4895,7 @@ impl InsideWrapperPrefix {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
             return if is_async || self.has_async_dependency {
-                self.append_async_dependency(call_expr, promise_all_ref)
+                self.append_to_awaited(call_expr, is_async, promise_all_ref)
             } else {
                 self.append_sync_dependency(call_expr)
             };
@@ -4894,7 +4915,18 @@ impl InsideWrapperPrefix {
         ))
     }
 
+    /// `init_foo()` can throw if it isn't async. `__promiseAll([init_bar(), init_foo])` then still handles the promise of
+    /// `init_bar()`. What stands behind `init_foo` has to be called after it.
+    fn called_by_promise_all(call_expr: Expr) -> Expr {
+        let call = call_expr.data.e_call();
+        call.expect("infallible: variant checked").target
+    }
+
     fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
+        self.append_to_awaited(call_expr, true, promise_all_ref)
+    }
+
+    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4936,15 +4968,17 @@ impl InsideWrapperPrefix {
             .eql(promise_all_ref)
         {
             // `await __promiseAll` already in place, append to the array argument
-            call.args
-                .mut_(0)
-                .data
-                .e_array_mut()
-                .expect("infallible: variant checked")
-                .items
-                .push(call_expr);
+            let array = call.args.mut_(0).data.e_array_mut();
+            let items = &mut array.expect("infallible: variant checked").items;
+            if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
+            items.push(call_expr);
         } else {
             // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
+            if !is_async {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
 
             let promise_all = Expr::init(
                 E::Identifier {

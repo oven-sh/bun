@@ -3,7 +3,9 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, ExprOut, RelocateVars, RelocateVarsMode, UsedAs};
+use crate::parser::{
+    self as js_parser, DroppedCalls, ExprOut, RelocateVars, RelocateVarsMode, UsedAs,
+};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
@@ -432,10 +434,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
                                     return None;
                                 }
-                                // Keeps the file CommonJS
-                                p.record_usage(p.require_ref);
                             }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
                             if p.is_module_hidden {
@@ -838,7 +840,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if name == b"accept" {
                             if !enabled {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,
@@ -872,7 +874,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 ));
                             } else {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,

@@ -49,6 +49,8 @@ struct BindingsOfThread {
     // WeakMaps, for Bindgen/OwningThread.cpp.
     JSC::Strong<JSC::JSObject> standInsOfClasses;
     JSC::Strong<JSC::JSObject> standInsOfSignals;
+    // A WeakMap. The mailbox that takes a rejection to another Thread of this VM holds only the promise.
+    JSC::Strong<JSC::JSObject> asyncContextsOfRejections;
     std::unique_ptr<SecureContextCache> secureContextCache;
     bool isInsideErrorPrepareStackTraceCallback { false };
 };

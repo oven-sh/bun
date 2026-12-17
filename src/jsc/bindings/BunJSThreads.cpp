@@ -277,6 +277,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         for (auto& entry : held) {
             keep(entry.promise.get());
             keep(entry.rejectionOwner.get());
+            keep(entry.asyncContext.get());
         }
         setCallsAside(vm, function);
         auto leftByOthers = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));

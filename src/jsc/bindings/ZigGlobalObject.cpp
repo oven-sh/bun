@@ -3,6 +3,7 @@
 #include "ZigGlobalObject.h"
 #include <wtf/Scope.h>
 #include "CodeGenerationFromStrings.h"
+#include "BindingsOfThread.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
 #include "IsolatedModuleCache.h"
@@ -61,6 +62,7 @@
 #include "JavaScriptCore/JSSourceCode.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/JSWeakMap.h"
+#include "JavaScriptCore/JSWeakMapInlines.h"
 #include "JavaScriptCore/LazyClassStructure.h"
 #include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -1812,24 +1814,35 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 }
 
 // When another thread rejects a promise, the one that made it can be just about to add a handler.
-static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
+static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner, JSValue& asyncContext)
 {
     VM& vm = globalObject->vm();
+    auto& asyncContexts = Bun::BindingsOfThread::of(vm).asyncContextsOfRejections;
+    if (auto* map = static_cast<JSWeakMap*>(asyncContexts.get()); map && map->has(promise)) {
+        asyncContext = map->get(promise);
+        map->remove(promise);
+    }
     // Otherwise it would be posted to the joiner that has reported it, again and again.
     if (promise->owningVM().isThreadVM() && queueOfRealm.wasReported(promise))
         return true;
     bool isOfJoiner = Bun::Bindgen::hasTakenOverRejection(promise);
     if (isOfJoiner || !Bun::isInHeapOfAnotherVM(promise)) {
-        if (!isOfJoiner && ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
+        if (!isOfJoiner && ThreadScheduler::tryLeaveRejectionToMaker(vm, promise)) {
+            if (!asyncContext.isUndefined()) {
+                if (!asyncContexts)
+                    asyncContexts.set(vm, JSWeakMap::create(vm, globalObject->weakMapStructure()));
+                uncheckedDowncast<JSWeakMap>(asyncContexts.get())->set(vm, promise, asyncContext);
+            }
             return true;
+        }
         if (vm.isThreadVM() && Bun::Bun__JSThreads__isExcusedError(JSValue::encode(promise->result())))
             return true;
         Bun::markAsOfThisThread(globalObject, promise);
         return false;
     }
-    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner), asyncContext = Strong<Unknown>(vm, asyncContext)] {
         auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
-        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get(), jsUndefined());
+        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get(), asyncContext.get());
     });
     return true;
 }
@@ -4218,14 +4231,14 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject())) [[unlikely]]
+            JSValue asyncContext = asyncContexts.at(i);
+            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject(), asyncContext)) [[unlikely]]
                 continue;
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
                 continue;
 
             // As in Node.js, 'unhandledRejection' runs in the context that the promise was rejected in.
-            JSValue asyncContext = asyncContexts.at(i);
             if (m_moduleGraphs && !asyncContext.isUndefined()) [[unlikely]]
                 asyncContext = Bun::asyncContextWithoutModuleGraphs(this, asyncContext);
             asyncContextData->putInternalField(virtual_machine, 0, asyncContext.isUndefined() ? outerAsyncContext : asyncContext);

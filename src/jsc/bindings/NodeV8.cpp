@@ -21,6 +21,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSString.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/PreventCollectionScope.h>
 #include <wtf/StdLibExtras.h>
 
 extern "C" void Bun__zeroStackBelow();
@@ -217,6 +218,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject,
     auto& vm = JSC::getVM(globalObject);
     size_t limit = heapSizeLimit(vm);
     auto* clientData = WebCore::clientData(vm);
+    // The young limit only starts a concurrent collection, and the engine does not pace script by it.
+    // The wait grows with the heap, so only a small one is waited for.
+    size_t youngLimit = clientData->heapLimit.maxYoungGenerationSize;
+    size_t young = vm.heap.bytesAllocatedSinceLastCollection();
+    bool isSmall = vm.heap.bytesCountedTowardSizeLimit() + young < 32 * MB;
+    if (youngLimit && isSmall && young > youngLimit * Options::concurrentGCMaxHeadroom() && !vm.heap.isDeferred()) {
+        PreventCollectionScope waitForCollection(vm.heap);
+    }
     // The same as process.memoryUsage().heapUsed: heap.size() walks every block.
     size_t used = clientData->heapSizeAfterLastCollection();
     if (!used)

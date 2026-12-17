@@ -524,3 +524,13 @@ test.concurrent("nothing runs behind a promise hook that ends its Worker", async
       Promise.resolve("handler\\n").then(require("fs").writeSync.bind(null, 1));`),
   ).toSpawn("7");
 });
+
+test.concurrent("a small Worker that reads its heap statistics does not outrun the collector", async () => {
+  const source = `
+    for (let round = 0, list; round < 100; round++) {
+      for (let i = 0; i < 200; i++) list = new Array(128).fill(list);
+      const { space_size } = require("v8").getHeapSpaceStatistics().find(it => it.space_name === "new_space");
+      require("assert")(space_size < 8 * 2 ** 20);
+    }`;
+  expect(await runInWorker(source, { maxYoungGenerationSizeMb: 4 })).toSpawn("0");
+});

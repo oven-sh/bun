@@ -3666,39 +3666,86 @@ struct ModulesToEvict {
 #endif
 };
 
-// Collects the importers that the module registry knows of the modules `keys`, or of every module if it's null.
-static void collectRegisteredImporters(JSC::VM& vm, JSC::JSModuleLoader* loader, ModuleImporters& importersOf, const HashSet<String>* keys)
+// A snapshot of the importers that the module registry knows. Few modules are asked about, so none has an allocation of its own.
+class RegisteredImporters {
+public:
+    RegisteredImporters(JSC::VM&, JSC::JSModuleLoader*);
+
+    Vector<String> of(const String& key) const
+    {
+        Vector<String> importers;
+        if (auto index = m_indexOfKey.getOptional(key)) {
+            for (size_t i = m_modules[*index].lastImport; i != notFound; i = m_imports[i].previous)
+                importers.append(m_modules[m_imports[i].importer].key);
+        }
+        importers.reverse();
+        return importers;
+    }
+
+private:
+    struct Module {
+        String key;
+        size_t lastImport { notFound };
+    };
+    struct Import {
+        size_t importer;
+        // The previous import of the same module.
+        size_t previous;
+    };
+
+    size_t ensureModule(String&& key)
+    {
+        auto result = m_indexOfKey.add(key, m_modules.size());
+        if (result.isNewEntry)
+            m_modules.append({ WTF::move(key) });
+        return result.iterator->value;
+    }
+
+    HashMap<String, size_t> m_indexOfKey;
+    Vector<Module> m_modules;
+    Vector<Import> m_imports;
+};
+
+RegisteredImporters::RegisteredImporters(JSC::VM& vm, JSC::JSModuleLoader* loader)
 {
     // After moveLoadedModule() a record's own key is not the one it is registered under.
-    HashMap<JSC::AbstractModuleRecord*, String> registeredKeys;
-    for (auto& [mapKey, entry] : loader->moduleMap()) {
-        if (auto* record = entry->record(); record && (!keys || keys->contains(String(mapKey.first))))
-            registeredKeys.add(record, String(mapKey.first));
-    }
+    HashMap<JSC::AbstractModuleRecord*, size_t> indexOfRecord;
+    Vector<std::pair<JSC::AbstractModuleRecord*, size_t>> records;
+    unsigned moduleCount = loader->moduleMap().size();
+    indexOfRecord.reserveInitialCapacity(moduleCount);
+    records.reserveInitialCapacity(moduleCount);
+    m_indexOfKey.reserveInitialCapacity(moduleCount);
+    m_modules.reserveInitialCapacity(moduleCount);
+    size_t importCount = 0;
     for (auto& [mapKey, entry] : loader->moduleMap()) {
         auto* record = entry->record();
         if (!record)
             continue;
-        String key(mapKey.first);
-        auto add = [&](const String& imported) {
-            if (!keys || keys->contains(imported))
-                addImporter(importersOf, key, imported);
+        size_t index = ensureModule(String(mapKey.first));
+        indexOfRecord.add(record, index);
+        records.append({ record, index });
+        importCount += record->loadedModules().size();
+    }
+    m_imports.reserveInitialCapacity(importCount);
+    for (auto [record, importer] : records) {
+        auto add = [&](size_t imported) {
+            m_imports.append({ importer, std::exchange(m_modules[imported].lastImport, m_imports.size()) });
         };
-        if (String mocked = specifierOfUnwaitedModuleMockKey(key); !mocked.isNull())
-            add(mocked);
+        if (String mocked = specifierOfUnwaitedModuleMockKey(m_modules[importer].key); !mocked.isNull())
+            add(ensureModule(WTF::move(mocked)));
         for (auto& resolved : record->resolvedRequests().values())
-            add(String { resolved.get() });
+            add(ensureModule(String { resolved.get() }));
         for (auto& loaded : record->loadedModules().values()) {
             auto* imported = loaded.m_module.get();
             // An importer that has the module source keeps it. One that found none, as in a mock, has not linked and is loaded again with the module.
             if (isSourcePhaseImportOnly(record, loaded) && imported->environmentForBinding(vm.propertyNames->starSourcePrivateName))
                 continue;
+            if (auto index = indexOfRecord.getOptional(imported))
+                add(*index);
 #if ENABLE(AOT)
-            if (!keys && vm.hasCompiledCode() && !registeredKeys.contains(imported) && JSC::AOT::isCompiledModuleRecord(imported))
-                add(imported->moduleKey().string());
+            else if (vm.hasCompiledCode() && JSC::AOT::isCompiledModuleRecord(imported))
+                add(ensureModule(String { imported->moduleKey().string() }));
 #endif
-            if (auto registered = registeredKeys.find(imported); registered != registeredKeys.end())
-                add(registered->value);
         }
     }
 }
@@ -3928,7 +3975,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         keys.append(key);
     }
 
-    ModuleImporters importersOf;
+    ModuleImporters requirersOf;
     HashMap<String, JSC::JSPromise*> loading;
     MarkedArgumentBuffer pendingLoads;
     Vector<std::pair<JSC::AbstractModuleRecord*, JSC::JSPromise*>> asking;
@@ -3969,22 +4016,18 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     }
 
     // Compiled code may take a module out of the registry below, so its importers are collected beforehand.
-    bool hasImportersOfAll = evict.all;
-    if (vm.hasCompiledCode() && !evict.all) {
-        collectRegisteredImporters(vm, loader, importersOf, nullptr);
-        hasImportersOfAll = true;
-    }
-    HashSet<String> collected;
-    auto collectImportersOf = [&](std::span<const String> modules) {
-        if (hasImportersOfAll)
-            return;
-        HashSet<String> uncollected;
-        for (auto& module : modules) {
-            if (collected.add(module).isNewEntry)
-                uncollected.add(module);
-        }
-        if (!uncollected.isEmpty())
-            collectRegisteredImporters(vm, loader, importersOf, &uncollected);
+    std::optional<RegisteredImporters> registeredImporters;
+    if (vm.hasCompiledCode() && !evict.all)
+        registeredImporters.emplace(vm, loader);
+    auto importersOf = [&](const String& key) -> Vector<String> {
+        if (evict.all)
+            return {};
+        if (!registeredImporters)
+            registeredImporters.emplace(vm, loader);
+        Vector<String> importers = registeredImporters->of(key);
+        if (auto requirers = requirersOf.find(key); requirers != requirersOf.end())
+            importers.appendVector(requirers->value);
+        return importers;
     };
 
     // A pending load also pins what it has requested: the module's imports, and transitively those of imports still at Status::New.
@@ -4036,18 +4079,18 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (!commonJSModule)
             continue;
         // The wrapper of a require()d ES module isn't in its requirer's m_children, so only its parent links the two.
-        addRequirer(globalObject, importersOf, requireKeys, commonJSModule->m_parent.get(), commonJSModule->parentFilename(), commonJSModule);
+        addRequirer(globalObject, requirersOf, requireKeys, commonJSModule->m_parent.get(), commonJSModule->parentFilename(), commonJSModule);
         RETURN_IF_EXCEPTION(scope, );
         SharedCellLocker threadLocker { commonJSModule };
         for (auto& child : commonJSModule->m_children) {
-            addRequirer(globalObject, importersOf, requireKeys, commonJSModule, commonJSModule->filename(), child.get());
+            addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), child.get());
             RETURN_IF_EXCEPTION(scope, );
         }
         if (auto* children = commonJSModule->m_childrenValue ? dynamicDowncast<JSC::JSArray>(commonJSModule->m_childrenValue.get()) : nullptr) {
             SharedCellLocker childrenLocker { children };
             for (unsigned i = 0; i < children->length(); ++i) {
                 // canGetIndexQuickly() skips accessors, so no script runs here.
-                addRequirer(globalObject, importersOf, requireKeys, commonJSModule, commonJSModule->filename(), children->canGetIndexQuickly(i) ? children->getIndexQuickly(i) : JSValue());
+                addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), children->canGetIndexQuickly(i) ? children->getIndexQuickly(i) : JSValue());
                 RETURN_IF_EXCEPTION(scope, );
             }
         }
@@ -4058,7 +4101,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         plugins.requirersOfCompiledFiles.clear();
     for (auto& [required, requirer] : plugins.requirersOfCompiledFiles) {
         if (!requireKeys.loadedFromSource.contains(required))
-            addImporter(importersOf, requirer, required);
+            addImporter(requirersOf, requirer, required);
     }
 #endif
 
@@ -4071,15 +4114,8 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             keys.append(key);
         }
     }
-    for (size_t i = 0, end = 0; i < neverLoads.size(); ++i) {
-        if (i == end) {
-            end = neverLoads.size();
-            collectImportersOf(neverLoads.span().subspan(i));
-        }
-        auto importers = importersOf.find(neverLoads[i]);
-        if (importers == importersOf.end())
-            continue;
-        for (auto& importer : importers->value) {
+    for (size_t i = 0; i < neverLoads.size(); ++i) {
+        for (auto& importer : importersOf(neverLoads[i])) {
             if (loading.remove(importer))
                 neverLoads.append(importer);
         }
@@ -4096,11 +4132,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
     };
 #endif
-    for (size_t i = 0, end = 0; i < keys.size(); ++i) {
-        if (i == end) {
-            end = keys.size();
-            collectImportersOf(keys.span().subspan(i));
-        }
+    for (size_t i = 0; i < keys.size(); ++i) {
         String key = keys[i];
         bool stays = staysInRegistry.contains(key) || staysInRequireCache.contains(key);
 #if ENABLE(AOT)
@@ -4109,10 +4141,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (entry && entry->record() && entry->record()->hasLiveExports() && JSC::AOT::releaseAbsentModuleImporters(globalObject, key, stays && evict.onlyImportersFromEarlierTestFiles))
             evictReleased();
 #endif
-        auto importers = importersOf.find(key);
-        if (importers == importersOf.end())
-            continue;
-        for (auto& importer : importers->value) {
+        for (auto& importer : importersOf(key)) {
             unsigned testFile = plugins.testFileOfModule.get(importer);
             // It imports the real package whether or not vi.mock() mocks it.
             if (isExternalizedByVitest(globalObject, importer) && (evict.packagesToRestore.contains(key) || evict.packagesToStash.contains(key)))

@@ -45,6 +45,9 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     }
     finder.add_defined_names();
     finder.end_prologues();
+    // The printer finds a text by its span, and a defined name can be all of a dead branch.
+    let mut spans = FxHashSet::default();
+    (finder.replaced).retain(|it| it.start == it.end || spans.insert((it.start, it.end)));
     finder.replaced
 }
 

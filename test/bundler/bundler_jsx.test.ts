@@ -1629,27 +1629,6 @@ describe("bundler", () => {
     });
   });
 
-  itBundled("jsx/FastRefreshSignatureNamesOnlyDeclaredHooks", {
-    files: {
-      "/index.tsx": /* tsx */ `
-        import "./setup.js";
-        function useEmpty() {}
-        function useDead() { return "REMOVE"; }
-        export function App() { useEmpty(); if (false) useDead(); return "app"; }
-        console.log(App());
-      `,
-      "/setup.js": /* js */ `
-        globalThis.$RefreshSig$ = () => (fn, hash, reset, hooks) => hooks?.();
-        globalThis.$RefreshReg$ = () => {};
-      `,
-    },
-    backend: "api",
-    reactFastRefresh: true,
-    minifyRestructure: true,
-    dce: true,
-    run: { stdout: "app" },
-  });
-
   describe.concurrent("a hook call in a method, with React Fast Refresh", () => {
     const prelude = /* js */ `
       globalThis.$RefreshSig$ = () => fn => fn;

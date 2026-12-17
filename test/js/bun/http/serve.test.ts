@@ -2993,10 +2993,18 @@ describe("should support Content-Range with Bun.file()", () => {
     });
   }
 
+  it("a negative start counts back from the end of the file", async () => {
+    await getServer(async server => {
+      const start = -(full.byteLength / 2) | 0;
+      const response = await fetch(`${server.url.origin}/?start=${start}&end=Infinity`);
+      expect(await response.arrayBuffer()).toEqual(full.buffer.slice(start));
+      expect(response.status).toBe(206);
+    });
+  });
+
   const badRanges = [
     [10, NaN],
     [10, -Infinity],
-    [-(full.byteLength / 2) | 0, Infinity],
     [-(full.byteLength / 2) | 0, -Infinity],
     [full.byteLength + 100, full.byteLength],
     [full.byteLength + 100, full.byteLength + 100],

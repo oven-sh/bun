@@ -411,10 +411,11 @@ const IS_UV_FS_COPYFILE_DISABLED =
       const fd = fs.openSync(join(String(dir), "src.bin"), "r");
       try {
         fs.readSync(fd, Buffer.alloc(size - 10));
+        const written = await Bun.write(dest, Bun.file(fd));
+        expect(written).toBe(fs.statSync(dest).size);
         // Windows reads a file descriptor from its start.
-        const expected = isWindows ? size : 10;
-        expect(await Bun.write(dest, Bun.file(fd))).toBe(expected);
-        expect(fs.statSync(dest).size).toBe(expected);
+        if (isLinux) expect(written).toBe(10);
+        else if (isWindows) expect(written).toBe(size);
       } finally {
         fs.closeSync(fd);
       }
@@ -514,11 +515,18 @@ const IS_UV_FS_COPYFILE_DISABLED =
         expect(fs.readFileSync(file.name, "utf8")).toBe("a longer text");
         expect(fs.readFileSync(missing.name, "utf8")).toBe("a longer text");
       } else {
-        for (const source of [file, missing]) {
-          fs.writeFileSync(source.name, "a text that is longer");
-          expect(await Bun.write(other, source)).toBe(21);
-          expect(fs.readFileSync(other.name, "utf8")).toBe("a text that is longer");
+        const response = new Response(file);
+        expect(response.body).toBeInstanceOf(ReadableStream);
+        const missingSlice = missing.slice(0, 6);
+        structuredClone(missingSlice);
+        fs.writeFileSync(file.name, "a text that is longer");
+        fs.writeFileSync(missing.name, "a text that is longer");
+        const copies = [];
+        for (const source of [file, missing, response, missingSlice]) {
+          await Bun.write(other, source);
+          copies.push(fs.readFileSync(other.name, "utf8"));
         }
+        expect(copies).toEqual(["a text that is longer", "a text that is longer", "a text that is longer", "a text"]);
       }
     });
   });

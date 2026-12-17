@@ -38,6 +38,8 @@ pub struct FileReader {
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
+    /// `Blob::size_is_from_stat` of the Blob that `max_size` is from.
+    pub(crate) max_size_is_from_stat: bool,
     pub(crate) flow: Cell<Flow>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
@@ -64,6 +66,7 @@ impl Default for FileReader {
             pending_value: Strong::empty(),
             start_offset: None,
             max_size: None,
+            max_size_is_from_stat: false,
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).

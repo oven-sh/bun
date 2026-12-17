@@ -542,7 +542,13 @@ impl BlobExt for Blob {
                 // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
                 // on the wire and the receiver stats it locally, like v3.
                 writer.write_int_le::<u64>(self.sliced_size())?;
-                self.resolve_size();
+                if file.seekable().is_none() {
+                    resolve_file_stat(file);
+                }
+                // A slice of a missing file keeps its end.
+                if file.seekable().is_some() {
+                    self.resolve_size();
+                }
                 file.serialize(writer)?;
             }
         }
@@ -4382,7 +4388,7 @@ fn current_size(blob: &Blob) -> SizeType {
             file_size.saturating_sub(blob.offset.get()),
         );
     }
-    blob.size.get()
+    blob.sliced_size()
 }
 
 fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {

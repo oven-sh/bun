@@ -1,7 +1,5 @@
 //! blocking, but off the main thread
 
-use core::cell::Cell;
-
 use crate::node::fs as node_fs;
 use crate::webcore::blob::MAX_SIZE;
 use crate::webcore::blob::creating_parents;
@@ -143,33 +141,29 @@ impl CopyFile {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let syscall = self.kernel_copy(stat.st_mode as Mode)?;
 
-        let is_source_file = Cell::new(false);
         let destination = match destination_file {
             PathOrFileDescriptor::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),
             PathOrFileDescriptor::Path(path) => {
                 let path = &Path::from(path.slice());
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
-                let open = || {
-                    is_source_file.set(
-                        bun_sys::S::ISREG(stat.st_mode as Mode)
-                            && bun_sys::stat(path).is_ok_and(|destination| {
-                                (destination.st_dev, destination.st_ino)
-                                    == (stat.st_dev, stat.st_ino)
-                            }),
-                    );
-                    // O_TRUNC would empty the source before it is read.
-                    let truncate = if is_source_file.get() {
-                        0
-                    } else {
-                        bun_sys::O::TRUNC
-                    };
-                    File::open(path, OPEN_DESTINATION_FLAGS | truncate, mode)
-                };
+                let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
                 creating_parents(&mut self.mkdirp, path.as_bytes(), open)?.into()
             }
         };
 
-        let copied = if is_source_file.get() {
+        let mut is_source_file = false;
+        if self.opens_destination() {
+            let existing = bun_sys::fstat(destination.fd())?;
+            if bun_sys::S::ISREG(existing.st_mode as Mode) {
+                is_source_file = (existing.st_dev, existing.st_ino) == (stat.st_dev, stat.st_ino);
+                // Not O_TRUNC, which would empty the source too if it is this file.
+                if !is_source_file && existing.st_size > 0 {
+                    bun_sys::ftruncate(destination.fd(), 0)?;
+                }
+            }
+        }
+
+        let copied = if is_source_file {
             self.copy_within(source.fd(), destination.fd(), &stat)?
         } else {
             self.copy_opened(
@@ -281,7 +275,15 @@ impl CopyFile {
                     ..Default::default()
                 };
                 match bun_sys::fcopyfile(src, dest, data.bits()) {
-                    Ok(()) => copied = size,
+                    // A descriptor may be past its start.
+                    Ok(()) => {
+                        copied = match bun_sys::fstat(dest) {
+                            Ok(stat) if bun_sys::S::ISREG(stat.st_mode as Mode) => {
+                                size_of_file(&stat)
+                            }
+                            _ => size,
+                        }
+                    }
                     // The file cannot seek: `bun test bun-write.test | xargs echo`
                     Err(err) if err.get_errno() == bun_sys::E::EBADF => {
                         read_write_loop(src, dest, 0, &mut copied)?

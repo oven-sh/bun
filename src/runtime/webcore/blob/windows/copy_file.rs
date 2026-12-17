@@ -101,7 +101,8 @@ impl CopyFile {
 
     /// `None` if the copy needs the read/write loop.
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
-        if self.offset > 0 {
+        // `CopyFileW` copies the whole file.
+        if self.offset > 0 || self.max_length != MAX_SIZE {
             return None;
         }
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
@@ -119,9 +120,7 @@ impl CopyFile {
         }
         let to = to?;
         let source = match &self.source {
-            Target::Fd(source) if w::is_disk_file(*source) && self.max_length == MAX_SIZE => {
-                sys::File::borrow(source)
-            }
+            Target::Fd(source) if w::is_disk_file(*source) => sys::File::borrow(source),
             _ => return Some(self.copy_file(from?, to, None)),
         };
         let stat = (source.stat().ok()).filter(|stat| sys::S::ISREG(stat.st_mode as _))?;
@@ -185,12 +184,7 @@ impl CopyFile {
         }
 
         let with_path = |err: sys::Error| err.with_path(original_to);
-        let mut size = sys::stat(to).map_err(with_path)?.st_size;
-        if size > self.max_length && self.max_length != MAX_SIZE {
-            size = self.max_length;
-            let _ = sys::File::open(to, O::WRONLY, 0)
-                .and_then(|file| sys::ftruncate(file.fd(), size as i64));
-        }
+        let size = sys::stat(to).map_err(with_path)?.st_size;
         if let Some(mode) = self.destination_mode {
             sys::chmod(to, mode).map_err(with_path)?;
         }

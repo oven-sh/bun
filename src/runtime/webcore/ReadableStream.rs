@@ -203,6 +203,7 @@ impl ReadableStream {
                 }
                 if let Some(size) = blobby.max_size {
                     blob.size.set(size as webcore::blob::SizeType);
+                    blob.size_is_from_stat.set(blobby.max_size_is_from_stat);
                 }
                 // it should be lazy, file shouldn't have opened yet.
                 debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
@@ -551,6 +552,7 @@ impl ReadableStream {
                         } else {
                             None
                         },
+                        max_size_is_from_stat: blob.size_is_from_stat.get(),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },

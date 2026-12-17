@@ -175,8 +175,8 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     bool wouldErrorBeFatal(JSGlobalObject* realm, bool isRejection) final
     {
-        // The onError of a graph may take it.
-        return !defaultGlobalObject(realm)->hasModuleGraphs() && Bun__JSThreads__wouldErrorBeFatal(Bun__getVM(), isRejection);
+        // The onError of a graph may take it. A rejection comes with its owner.
+        return (isRejection || !defaultGlobalObject(realm)->hasModuleGraphs()) && Bun__JSThreads__wouldErrorBeFatal(Bun__getVM(), isRejection);
     }
 
     void postFatalErrors(VM& vm) final

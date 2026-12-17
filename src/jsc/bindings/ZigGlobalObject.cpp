@@ -4222,8 +4222,10 @@ NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromi
                 return;
         }
     };
-    DeferredErrors::defer(globalObject, Vector { cells }, [judge = WTF::move(judge)] {
-        [](const ScopedLambda<void()>& function) { Bun__JSThreads__reportDeferred(&function); }([&] { judge(); });
+    DeferredErrors::defer(globalObject, Vector { cells }, [judge = WTF::move(judge), isOfReaction = DeferredErrors::isInReaction(globalObject->vm())] {
+        if (!isOfReaction)
+            return judge();
+        [](const ScopedLambda<void()>& function) { Bun__JSThreads__reportForReaction(&function); }([&] { judge(); });
     });
 }
 

@@ -9,7 +9,7 @@
 
 // Does not return if another thread has called process.exit() and this is the main thread.
 extern "C" void Bun__JSThreads__didStopRunningScript(void* bunVM);
-extern "C" void Bun__JSThreads__reportDeferred(const void* scopedLambda);
+extern "C" void Bun__JSThreads__reportForReaction(const void* scopedLambda);
 extern "C" bool Bun__JSThreads__isEnding(void* bunVM);
 extern "C" bool Bun__JSThreads__takeTurnToExit(void* bunVM);
 extern "C" void Bun__JSThreads__didNotExit(void* bunVM);

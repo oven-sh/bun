@@ -1209,19 +1209,22 @@ fn report_as_thread(vm: &VirtualMachine, report: &dyn Fn()) {
     }
 }
 
-/// It has waited long enough, so the root does not put off its exit too.
+/// For rejections in a turn that ran what a Thread has settled. A top-level `await` can be waiting for that code.
 ///
 /// # Safety
 /// `function` is a `ScopedLambda<void()>`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__reportDeferred(function: *const c_void) {
+unsafe extern "C" fn Bun__JSThreads__reportForReaction(function: *const c_void) {
     // SAFETY: fn contract.
     let report = || unsafe { Bun__JSThreads__call(function) };
     match VirtualMachine::get() {
-        vm if vm.is_js_thread() || vm.is_watcher_enabled() => report(),
+        vm if vm.is_js_thread() || !puts_off_exit(vm) => report(),
         vm => report_as_thread(vm, &report),
     }
 }
+
+/// Its main thread blocks at the prompt, and outlives its errors.
+pub static IS_REPL: AtomicBool = AtomicBool::new(false);
 
 /// As `unhandled_rejection_owned` and `uncaught_exception` would find.
 // HOST_EXPORT(Bun__JSThreads__wouldErrorBeFatal, c)
@@ -1229,8 +1232,10 @@ pub fn would_error_be_fatal(vm: &VirtualMachine, is_rejection: bool) -> bool {
     use bun_options_types::schema::api::UnhandledRejections as Mode;
 
     let group = vm.js_thread_group().expect("it has started a thread");
-    if vm.worker_ref().is_none()
-        && (group.root_outlives_errors || isBunTest.load(Ordering::Relaxed))
+    if isBunTest.load(Ordering::Relaxed) {
+        return vm.worker_ref().is_some();
+    }
+    if vm.worker_ref().is_none() && (group.root_outlives_errors || IS_REPL.load(Ordering::Relaxed))
     {
         return false;
     }
@@ -1299,8 +1304,8 @@ pub(crate) fn report_rejection(
     if !vm.is_js_thread()
         && vm.js_thread_group().is_some()
         && (Bun__JSThreads__hasTakenOverRejection(promise)
-            || vm.worker_ref().is_some()
-            || (puts_off_exit(vm) && Bun__JSThreads__isRejectedForThread(promise)))
+            || ((vm.worker_ref().is_some() || puts_off_exit(vm))
+                && Bun__JSThreads__isRejectedForThread(promise)))
     {
         return report_as_thread(vm, &report);
     }

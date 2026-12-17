@@ -1177,6 +1177,14 @@ static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requi
     return Bun::hasCompiledModules() && moduleLoaderOfRequirer(globalObject, requirer) == globalObject->moduleLoader();
 }
 
+// A script that doesn't find a module in require.cache takes it as removed.
+static void didMissInRequireCache(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSModuleLoader* loader, const String& key)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    if (globalObject->onLoadPlugins.evictedHeldModules.contains(key) && loader == Bun::testFileModuleLoader(globalObject)) [[unlikely]]
+        Bun::didRemoveModuleInTest(globalObject, key);
+}
+
 // A key that is not an atom already names no module, and does not become one.
 static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
 {
@@ -1189,7 +1197,10 @@ static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* glo
     if (!loader)
         return nullptr;
     auto* entry = loader->registryEntry(JSC::Identifier::fromUid(globalObject->vm(), atom.data));
-    return entry && isModuleEvaluated(entry->record()) ? entry->record() : nullptr;
+    if (entry && isModuleEvaluated(entry->record()))
+        return entry->record();
+    didMissInRequireCache(globalObject, loader, String { atom.data });
+    return nullptr;
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -1243,6 +1254,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
         if (mapKey.first == key.impl() && entry && !isModuleLoadSettled(entry.get()))
             return JSValue::encode(jsBoolean(false));
     }
+    didMissInRequireCache(globalObject, moduleLoader, key.string());
+    RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsBoolean(moduleLoader->removeEntry(key))); // takes the loader's cellLock itself
 }
 
@@ -1318,6 +1331,12 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
             keys.append(jsString(vm, key));
     };
     if (auto* loader = moduleLoaderOfRequirer(globalObject, callFrame->argument(0))) {
+        for (auto& key : copyToVector(defaultGlobalObject(globalObject)->onLoadPlugins.evictedHeldModules.keys())) {
+            if (loader->registryEntry(JSC::Identifier::fromString(vm, key)))
+                continue;
+            didMissInRequireCache(globalObject, loader, key);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
             if (isModuleEvaluated(entry->record()) && !Bun::isRecordOfCompiledFile(entry->record()))
                 add(String { specifier });
@@ -4110,6 +4129,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (!useImportMap)
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
+    bool holdsForTestFile = globalObject->onLoadPlugins.testFile > 1 && loader == Bun::testFileModuleLoader(globalObject);
     WTF::String keyString;
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
@@ -4124,8 +4144,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
                 chars = narrowed.span();
             }
             if (chars.data()) {
-                if (int index = ModuleLoader__builtinAliasIndex(chars.data(), chars.size()); index >= 0)
+                if (int index = ModuleLoader__builtinAliasIndex(chars.data(), chars.size()); index >= 0) {
+                    if (holdsForTestFile) [[unlikely]]
+                        Bun::holdModuleForTestFile(globalObject, Bun::builtinModuleKeys[index], String());
                     return Identifier::fromString(vm, Bun::builtinModuleKeys[index]);
+                }
             }
         }
         if (moduleName->startsWith("file://"_s)) {
@@ -4153,12 +4176,8 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
 
     // Not implied by hasVirtualModules(), since a factory keeps running after Bun.plugin.clearAll() removes every mock.
     bool moduleMocksRun = !globalObject->onLoadPlugins.runningModuleMocks.isEmpty();
-    if (!isImportCall && !keyString.isEmpty() && !keyString[0] && Bun::moduleMockImportsByKey(globalObject, referrerString)) [[unlikely]] {
-        WTF::String given = moduleMocksRun ? Bun::keyOfImportWhileModuleMocksRun(globalObject, keyString.substring(1), referrerString, true) : keyString.substring(1);
-        if (globalObject->onLoadPlugins.hasEarlierTestFile())
-            Bun::holdModuleForTestFile(globalObject, given);
-        return Identifier::fromString(vm, given);
-    }
+    if (!isImportCall && !keyString.isEmpty() && !keyString[0] && Bun::moduleMockImportsByKey(globalObject, referrerString)) [[unlikely]]
+        return Identifier::fromString(vm, moduleMocksRun ? Bun::keyOfImportWhileModuleMocksRun(globalObject, keyString.substring(1), referrerString, true) : keyString.substring(1));
     WTF::String resolved;
     bool hasModuleMocks = globalObject->onLoadPlugins.hasVirtualModules();
     if (hasModuleMocks) {
@@ -4195,8 +4214,8 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         Bun::evictModuleThatNothingFetches(globalObject, resolvedKey);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    if (globalObject->onLoadPlugins.hasEarlierTestFile()) [[unlikely]]
-        Bun::holdModuleForTestFile(globalObject, resolved);
+    if (holdsForTestFile) [[unlikely]]
+        Bun::holdModuleForTestFile(globalObject, resolved, referrerString);
     // Only module mocks need these, and only the end of a test file is sure to clear them.
     if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;

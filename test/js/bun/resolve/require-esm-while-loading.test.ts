@@ -108,25 +108,22 @@ test.concurrent("an ES module that is being loaded and that throws", async () =>
   expect({ lines, exitCode }).toEqual({ lines: ["b", "c caught from b"], exitCode: 1 });
 });
 
-test.concurrent(
-  "an ES module that is being loaded and that awaits is refused, and its graph runs once",
-  async () => {
-    const { lines, exitCode } = await run({
-      "main.mjs": `import "./c.cjs"; import "./b.mjs"; console.log("main");`,
-      "c.cjs": `try { require("./x.mjs"); } catch { console.log("c"); }`,
-      "x.mjs": `import "./b.mjs"; import "./e.cjs"; console.log("x");`,
-      "e.cjs": `try { require("./b.mjs"); console.log("not refused"); } catch (e) { console.log("e", e.code); }`,
-      "b.mjs": `import "./d.mjs"; console.log("b"); await 0; console.log("b after");`,
-      "d.mjs": `console.log("d");`,
-    });
-    // Whether "d" and "b" come before the refusal depends on whether b.mjs has finished loading by then.
-    expect({ lines: lines.toSorted(), last: lines.at(-1), exitCode }).toEqual({
-      lines: ["b", "b after", "c", "d", "e ERR_REQUIRE_ASYNC_MODULE", "main", "x"],
-      last: "main",
-      exitCode: 0,
-    });
-  },
-);
+test.concurrent("an ES module that is being loaded and that awaits is refused, and its graph runs once", async () => {
+  const { lines, exitCode } = await run({
+    "main.mjs": `import "./c.cjs"; import "./b.mjs"; console.log("main");`,
+    "c.cjs": `try { require("./x.mjs"); } catch { console.log("c"); }`,
+    "x.mjs": `import "./b.mjs"; import "./e.cjs"; console.log("x");`,
+    "e.cjs": `try { require("./b.mjs"); console.log("not refused"); } catch (e) { console.log("e", e.code); }`,
+    "b.mjs": `import "./d.mjs"; console.log("b"); await 0; console.log("b after");`,
+    "d.mjs": `console.log("d");`,
+  });
+  // Whether "d" and "b" come before the refusal depends on whether b.mjs has finished loading by then.
+  expect({ lines: lines.toSorted(), last: lines.at(-1), exitCode }).toEqual({
+    lines: ["b", "b after", "c", "d", "e ERR_REQUIRE_ASYNC_MODULE", "main", "x"],
+    last: "main",
+    exitCode: 0,
+  });
+});
 
 test.concurrent(
   "an ES module that is being loaded and that leads back to a CommonJS file that is running is refused",
@@ -239,5 +236,45 @@ describe("an ES module that has to wait for the module that require()s it", () =
       "main.mjs": main,
     });
     expect(result).toEqual({ lines: ["old refused", "plugin refused", "app", "main"], stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["an import()", `await import("./app.mjs"); console.log("main");`],
+    ["an import statement", `import "./app.mjs"; console.log("main");`],
+  ])("runs when %s has asked for both before the second require()", async (_, main) => {
+    const result = await run({
+      ...refusedTwice,
+      "app.mjs": `import "./one.cjs"; import "./two.cjs"; import "./plugin.mjs"; console.log("app");`,
+      "one.cjs": `require("./two.cjs");`,
+      "two.cjs": `require("./old.cjs");`,
+      "awaits.mjs": `import "./one.cjs"; await 0; await 0;`,
+      "main.mjs": main,
+    });
+    expect(result).toEqual({ lines: ["old refused", "plugin refused", "app", "main"], stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("runs when an import() asks for it before the body that it waits for ends", async () => {
+    const result = await run({
+      ...refusedTwice,
+      "plugin.mjs": `
+        import "./awaits.mjs";
+        import { createRequire } from "node:module";
+        import { drainMicrotasks } from "bun:jsc";
+        try {
+          createRequire(import.meta.url)("./app.mjs");
+        } catch {
+          console.log("plugin refused");
+        }
+        globalThis.loaded = import("./app.mjs").then(() => console.log("loaded"));
+        drainMicrotasks();
+        console.log("plugin");
+      `,
+      "main.mjs": `await import("./plugin.mjs"); await globalThis.loaded; console.log("main");`,
+    });
+    expect(result).toEqual({
+      lines: ["old refused", "plugin refused", "plugin", "app", "loaded", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });

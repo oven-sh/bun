@@ -4238,8 +4238,8 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EIf(e) => {
-                    if expr.loc.is_empty() && self.is_dotted_type_without_value(e) {
-                        return self.print_expr(e.yes, level, flags);
+                    if expr.loc.is_empty() && self.try_to_print_dotted_type(e, level, flags) {
+                        return;
                     }
 
                     let wrap = level.gte(Level::Conditional);
@@ -4719,12 +4719,6 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EUnary(e) => {
-                    if e.flags.contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
-                        && self.has_import_member_bindings(e.value)
-                    {
-                        return self.print(b"\"object\"");
-                    }
-
                     let entry: &'static OpInfo = Op::TABLE.get_ptr_const(e.op);
                     let wrap = level.gte(entry.level);
 
@@ -7094,16 +7088,41 @@ pub(crate) mod __gated_printer {
             Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
         }
 
-        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker found no `X.a.b`.
+        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker looked into `X`.
         #[cold]
-        fn is_dotted_type_without_value(&self, e: &E::If) -> bool {
+        fn try_to_print_dotted_type(
+            &mut self,
+            e: &E::If,
+            level: Level,
+            flags: ExprFlagSet,
+        ) -> bool {
             let mut guard = e.test;
             while let ExprData::EBinary(binary) = guard.data {
                 guard = binary.left;
             }
-            matches!(guard.data, ExprData::EUnary(type_of)
-                if type_of.flags.contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
-                    && self.import_member_binding(type_of.value, &js_ast::dotted_type::key(e.no)).is_some())
+            let ExprData::EUnary(type_of) = guard.data else {
+                return false;
+            };
+            if !(type_of.flags).contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
+                || !self.has_import_member_bindings(type_of.value)
+            {
+                return false;
+            }
+
+            let key = js_ast::dotted_type::key(e.no);
+            let names_no_value = self.import_member_binding(type_of.value, &key).is_some();
+            if names_no_value {
+                self.print_expr(e.yes, level, flags);
+                return true;
+            }
+
+            // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
+            debug_assert!(level.lt(Level::Conditional));
+            self.print_whitespacer(ws!(b"(() => { try { return "));
+            self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            self.print_whitespacer(ws!(b" } catch {} })() ?? "));
+            self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
+            true
         }
 
         #[cold]

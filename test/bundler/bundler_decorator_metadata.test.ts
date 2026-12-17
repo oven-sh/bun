@@ -1430,6 +1430,36 @@ describe("bundler", () => {
       run: { stdout: "Object,Object,Issue" },
     });
 
+    for (const minify of [false, true]) {
+      itBundled(`decorator_metadata/DottedTypeInImportCycle${minify ? "Minified" : ""}`, {
+        files: {
+          ...entry(`import "./users"; import { later } from "./controller"; later();`),
+          "/other.ts": `import "./controller";`,
+          "/controller.ts": /* ts */ `
+            import { dec } from "./dec.js";
+            import { Services, App } from "./lib";
+            class A { @dec method(a: Services.Users, b: App.Services.Users) {} }
+            export function later() {
+              class B { @dec method(a: Services.Users, b: App.Services.Users) {} }
+            }
+          `,
+          "/lib.ts": `export * as Services from "./users"; export * as App from "./app";`,
+          "/app.ts": `export * as Services from "./users";`,
+          "/users.ts": `import "./controller"; export class Users { static name = "Users"; static { console.log("defined") } }`,
+        },
+        entryPoints: ["/entry.ts", "/other.ts"],
+        outdir: "/out",
+        target: "bun",
+        minifySyntax: minify,
+        minifyIdentifiers: minify,
+        minifyWhitespace: minify,
+        run: [
+          { file: "/out/entry.js", stdout: "Object,Object\ndefined\nUsers,Users" },
+          { file: "/out/other.js", stdout: "defined\nUsers,Users" },
+        ],
+      });
+    }
+
     itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
       files: {
         ...entry(`

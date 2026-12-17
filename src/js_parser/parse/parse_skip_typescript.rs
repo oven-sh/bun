@@ -368,6 +368,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     self.lexer.expect(T::TCloseParen)?;
+
+                    if !self.lexer.has_newline_before {
+                        let _ =
+                            self.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                    }
                 }
                 T::TNew => {
                     // "new () => Foo"

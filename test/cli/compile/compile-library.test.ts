@@ -217,6 +217,7 @@ describe.concurrent("bun build --library", () => {
   const nine = ["src/index.ts", ...more(8, inSrc)];
   const namesIn = (folder: string) => Object.fromEntries(more(8, it => folder + it).map(it => [`./${it}`, it]));
   const ofNine = { ".": "index", ...namesIn("") };
+  const fromAbove = { "./src": "src/index", ...namesIn("src/") };
   const { "./more7": _last, ...ofEight } = ofNine as Record<string, string>;
   const { "./more3": _main, ...besideMain } = namesIn("");
   // "helpers/" is as long as "index.ts".
@@ -251,14 +252,13 @@ describe.concurrent("bun build --library", () => {
     ],
     ["nine in two levels", nested, nested, ofNested],
     ["nine in two levels of src", nested.map(file => `src/${file}`), ["src/**/*.ts"], ofNested],
-    // Not the common ancestor, but what fewer get too.
     ...[1, 9].map((count): [string, string[], string[], Record<string, string>] => [
       `${count} and a folder whose name begins alike`,
       [...nine.slice(0, count), "src-cli/main.ts"],
       ["./src/*.ts", "./src-cli/main.ts"],
-      { ...Object.fromEntries(Object.entries(ofNine).slice(0, count)), "./_.._/src-cli/main": "_.._/src-cli/main" },
+      { ...Object.fromEntries(Object.entries(fromAbove).slice(0, count)), "./src-cli/main": "src-cli/main" },
     ]),
-    ["nine and --root", nine, [...nine, "--root=."], { "./src": "src/index", ...namesIn("src/") }],
+    ["nine and --root", nine, [...nine, "--root=."], fromAbove],
   ])("the names in exports: %s", async (_, files, typed, expected, from = "", fields = {}) => {
     using dir = projectWith(files, fields, { "scripts/.keep": "", "src/empty/.keep": "" });
     const dist = join(String(dir), "dist");
@@ -298,11 +298,11 @@ describe.concurrent("bun build --library", () => {
     expect(json(join(String(dir), "dist/package.json")).exports["./more0"]).toEqual(conditions("more0"));
   });
 
-  test("--dts alone still names nine entry points from the working directory", async () => {
+  test("--dts alone names nine entry points from their folder too", async () => {
     using dir = projectWith(nine, { compilerOptions: { strict: true, lib: ["esnext"] } });
     const built = await bun(String(dir), "build", "--dts", ...nine, "--outdir", "dist");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    const written = nine.flatMap(file => Object.values(conditions(file.slice(0, -3))).map(it => it.slice(2)));
+    const written = Object.values(ofNine).flatMap(name => Object.values(conditions(name)).map(it => it.slice(2)));
     expect(filesIn(join(String(dir), "dist"))).toEqual(written.sort());
   });
 

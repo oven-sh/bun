@@ -83,21 +83,38 @@ describe("bundler", () => {
     },
     Nine: {
       entryPoints: numbered(9, i => `./pages/p${i}.js`),
-      outputs: numbered(9, i => `pages/p${i}.js`),
+      outputs: numbered(9, i => `p${i}.js`),
     },
-    NineInPackage: {
-      entryPoints: numbered(9, i => `pkg/p${i}.js`),
-      files: numbered(9, i => `node_modules/pkg/p${i}.js`),
-      outputs: numbered(9, i => `node_modules/pkg/p${i}.js`),
+    // "app.js" is as long as "pages/".
+    NineInTwoLevels: {
+      entryPoints: [...numbered(8, i => `pages/p${i}.js`), "app.js"],
+      outputs: ["app.js", ...numbered(8, i => `pages/p${i}.js`)],
     },
     Directory: {
       entryPoints: ["./pub", "./pub/a.js"],
       files: ["pub/index.js", "pub/a.js"],
       outputs: ["a.js", "index.js"],
     },
+    NineWithDirectory: {
+      entryPoints: ["./pub", ...numbered(8, i => `./pub/a${i}.js`)],
+      files: ["pub/index.js", ...numbered(8, i => `pub/a${i}.js`)],
+      outputs: [...numbered(8, i => `a${i}.js`), "index.js"],
+    },
     NameStartsWithTheOther: {
       entryPoints: ["./ab/x.js", "./abc/y.js"],
-      outputs: ["_.._/abc/y.js", "x.js"],
+      outputs: ["ab/x.js", "abc/y.js"],
+    },
+    NineWhereNameStartsWithTheOther: {
+      entryPoints: [...numbered(8, i => `./ab/x${i}.js`), "./abc/y.js"],
+      outputs: [...numbered(8, i => `ab/x${i}.js`), "abc/y.js"],
+    },
+    FileBesideItsFolder: {
+      entryPoints: ["./cli.js", "./cli/w.js"],
+      outputs: ["cli.js", "cli/w.js"],
+    },
+    NineWithFileBesideItsFolder: {
+      entryPoints: ["./cli.js", ...numbered(8, i => `./cli/w${i}.js`)],
+      outputs: ["cli.js", ...numbered(8, i => `cli/w${i}.js`)],
     },
     ...(isWindows && {
       CaseDiffers: {
@@ -119,6 +136,25 @@ describe("bundler", () => {
         },
       });
     }
+  }
+  for (const count of [2, 9]) {
+    const inPackage = {
+      skipOnEsbuild: true,
+      backend: "cli",
+      files: Object.fromEntries(numbered(count, i => `/node_modules/pkg/p${i}.js`).map(it => [it, `console.log(1);`])),
+      entryPointsRaw: numbered(count, i => `pkg/p${i}.js`),
+    } as const;
+    itBundled(`naming/ImplicitOutbaseInPackage${count}`, {
+      ...inPackage,
+      bundleErrors: { "<bun>": [`could not open the root directory "pkg/": ENOENT`] },
+    });
+    itBundled(`naming/ExplicitOutbaseInPackage${count}`, {
+      ...inPackage,
+      root: "/",
+      onAfterBundle(api) {
+        expect(readdirSync(api.join("out/node_modules/pkg")).sort()).toEqual(numbered(count, i => `p${i}.js`));
+      },
+    });
   }
   itBundled("naming/ImplicitOutbaseTrailingSlash", {
     skipOnEsbuild: true,

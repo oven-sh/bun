@@ -550,11 +550,7 @@ impl BuildCommand {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                let entry_points = &this_transpiler.options.entry_points;
-                match ctx.bundler_options.library {
-                    true => options::default_root_dir_of_library(entry_points),
-                    false => options::default_root_dir(entry_points),
-                }
+                options::default_root_dir(&this_transpiler.options.entry_points)
             };
 
             // `bun_sys::Dir` is the owning RAII
@@ -894,7 +890,8 @@ impl BuildCommand {
             let mut max_path_len: usize = 0;
             let mut size_padding: usize = 0;
 
-            let is_narrow = summary_ignores_dot_slash(output_files);
+            // Otherwise the column of names is one wider.
+            let is_narrow = (output_files.iter()).all(|f| f.dest_path.starts_with(b"./"));
 
             for f in output_files.iter() {
                 let padding = 2 + usize::from(f.dest_path.starts_with(b"./") && !is_narrow);
@@ -1297,22 +1294,6 @@ impl BuildCommand {
             ctx.debug.hot_reload == HotReload::Watch,
         );
     }
-}
-
-/// Otherwise the column of names is one wider.
-fn summary_ignores_dot_slash(outputs: &[options::OutputFile]) -> bool {
-    let paths = || outputs.iter().map(|f| &f.dest_path[..]);
-    if outputs.len() <= 8 {
-        return paths().all(|path| path.starts_with(b"./"));
-    }
-    let (first, mut index) = (&outputs[0].dest_path, 0);
-    let shortest = paths().map(<[u8]>::len).min().unwrap_or(0);
-    paths().skip(1).any(|other| {
-        while index + 1 < shortest && first[index] == other[index] {
-            index += 1;
-        }
-        index > 0 && bun_paths::is_sep(first[index])
-    })
 }
 
 pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {

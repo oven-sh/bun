@@ -33,27 +33,11 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
-    find_root_dir(entry_points, NineOrMore::Differ)
-}
-
-/// A ninth entry point must not rename what a package exports.
-pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
-    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum NineOrMore {
-    /// They nearly always get the working directory, and builds depend on that.
-    Differ,
-    AreLikeFewer,
-}
-
-fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
+        [first, rest @ ..] => shared_root_dir(first, rest),
     };
     match root {
         None => b".",
@@ -64,32 +48,25 @@ fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] 
 }
 
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(
-    first: &'a [u8],
-    rest: &'a [Box<[u8]>],
-    nine_or_more: NineOrMore,
-) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
+    if shortest == 0 {
+        return Some(bun_paths::SEP_STR.as_bytes());
+    }
     let shared_len = |other: &[u8]| {
         (first[..shortest].iter().zip(other))
             .take_while(|(a, b)| a == b)
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
-    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
-        return Some(bun_paths::SEP_STR.as_bytes());
-    }
-    if differs {
-        let start = &first[..shortest];
-        let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
-        return is_dir.then_some(start);
-    }
     let sep = first[..shared]
         .iter()
         .rposition(|&c| bun_paths::is_sep(c))?;
-    match all().find(|it| bun_paths::has_leading_sep(&it[shared..])) {
+    // `./a ./a/x.js` share `./a`. `./a/x.js ./ab/y.js` do not.
+    let is_below = |it: &[u8]| bun_paths::has_leading_sep(&it[shared..]);
+    let is_whole_name = all().all(|it| it.len() == shared || is_below(it));
+    match all().find(|it| is_whole_name && is_below(it)) {
         Some(it) => Some(&it[..=shared]),
         None => Some(&first[..=sep]),
     }

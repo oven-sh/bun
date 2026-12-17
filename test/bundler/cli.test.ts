@@ -470,7 +470,7 @@ test("log with an entry point below --root and an asset", async () => {
 });
 
 test.skipIf(isWindows).each([
-  ["a", "long-name.js  16 bytes"],
+  ["a", "long-name.js   16 bytes"],
   ["a-b", "long-name.js   16 bytes"],
 ])("log with nine outputs, the first below %s", async (first, row) => {
   const names = [...Array.from({ length: 8 }, (_, i) => `${i ? "a-b" : first}/x${i}`), "long-name"];

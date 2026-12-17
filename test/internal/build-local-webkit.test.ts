@@ -280,7 +280,6 @@ const checkout = {
     set(JavaScriptCore_OBJECT_LUT_SOURCES runtime/MapPrototype.cpp)
     list(APPEND JavaScriptCore_SOURCES \${JavaScriptCore_DERIVED_SOURCES_DIR}/JSCBuiltins.cpp)
     set(LLINT_ASM llint/LowLevelInterpreter.asm)
-    set(GENERATOR generator/main.rb)
     set(JavaScriptCore_BUILTINS_SOURCES \${JAVASCRIPTCORE_DIR}/builtins/MapPrototype.js)
     set(JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS API/JSBase.h)
     set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS \${JavaScriptCore_DERIVED_SOURCES_DIR}/Bytecodes.h runtime/JSObject.h)
@@ -351,8 +350,8 @@ const checkout = {
   "Source/JavaScriptCore/inspector/scripts/generate-inspector-protocol-bindings.py": "",
   "Source/JavaScriptCore/inspector/scripts/codegen/models.py": "",
   "Source/JavaScriptCore/inspector/scripts/codegen/preprocess.pl": "",
-  "Source/JavaScriptCore/offlineasm/asm.rb": "",
-  "Source/JavaScriptCore/offlineasm/generate_offset_extractor.rb": "",
+  "Source/JavaScriptCore/offlineasm/asm.ts": "",
+  "Source/JavaScriptCore/offlineasm/generate_offset_extractor.ts": "",
   "Source/JavaScriptCore/aot/tests/AOTShell.cpp": "",
   "Source/JavaScriptCore/aot/tests/host/AOTNativeTestsOfStandInHost.cpp": "",
   "Source/JavaScriptCore/aot/tests/testaot.cpp": "",
@@ -676,7 +675,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(short(facts.cmd.at(-1)!)).toBe("JSC/jit/Alone.cpp");
     const inputsOf = (output: string) =>
       spec.steps!.flatMap(s => (s.kind !== "exe" && s.outputs.some(o => basename(o) === output) ? s.inputs : []));
-    expect(inputsOf("LLIntAssembly.h").map(short)).toContain("JSC/offlineasm/generate_offset_extractor.rb");
+    expect(inputsOf("LLIntAssembly.h").map(short)).toContain("JSC/offlineasm/generate_offset_extractor.ts");
     expect(inputsOf("InspectorProtocolObjects.h").map(short)).toEqual(
       expect.arrayContaining([
         "JSC/inspector/scripts/codegen/models.py",
@@ -686,6 +685,23 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     // bun's own compiles wait for the generated headers, not for the LLInt chain or any object.
     expect(spec.consumerOutputs!.map(short)).toContain("B/JavaScriptCore/DerivedSources/Bytecodes.h");
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");
+  });
+
+  test("bun runs the generators that upstream WebKit has in Ruby", () => {
+    using local = checkOut({}, checkout);
+    const { cfg, short } = local;
+    const steps = (webkit.build(cfg) as DirectBuild).steps!.filter((s): s is GenStep => s.kind !== "exe");
+    expect(steps.map(s => s.cmd[0])).not.toContain("ruby");
+    expect(
+      Object.fromEntries(steps.filter(s => s.cmd[0] === cfg.bun).map(s => [s.desc, short(s.cmd[1])])),
+    ).toMatchObject({
+      "Bytecodes": "JSC/generator/main.ts",
+      "AirOpcode": "JSC/b3/air/opcode_generator.ts",
+      "JSCWebPreferenceOptions.h": "JSC/Scripts/generate-web-preference-options.ts",
+      "LLIntDesiredSettings.h": "JSC/offlineasm/generate_settings_extractor.ts",
+      "LLIntDesiredOffsets.h": "JSC/offlineasm/generate_offset_extractor.ts",
+      "LLIntAssembly.h": "JSC/offlineasm/asm.ts",
+    });
   });
 
   test("what Bun's generators read and write in the checkout comes from its lists", () => {
@@ -742,6 +758,13 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(configureError(checkoutWith({ "aot/AOT.cmake": undefined }))).toEqual({
       message: "this WebKit checkout has no aot/AOT.cmake",
       hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+    });
+  });
+
+  test("a checkout whose generators are only in Ruby says so", () => {
+    expect(configureError(checkoutWith({ "offlineasm/asm.ts": undefined }))).toEqual({
+      message: "this WebKit checkout has no offlineasm/asm.ts",
+      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
     });
   });
 

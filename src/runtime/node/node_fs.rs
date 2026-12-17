@@ -3434,9 +3434,6 @@ pub(crate) mod args {
         }
     }
 
-    pub(crate) struct Readdir<'a> {
-        pub path: PathLike<'a>,
-        pub(crate) encoding: Encoding,
     /// `fs.Dir` keeps the options of `opendir`, and checks them.
     pub(crate) struct Opendir<'a> {
         pub path: PathLike<'a>,
@@ -3460,6 +3457,9 @@ pub(crate) mod args {
         }
     }
 
+    pub(crate) struct Readdir<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
     }
@@ -4618,9 +4618,6 @@ pub(crate) mod ret {
     pub(crate) type Readv = Read;
     pub(crate) type StatFS = node::StatFS;
 
-    pub(crate) struct Read {
-        pub(crate) bytes_read: u64, /* u52 */
-    }
     /// What `opendir` opened, until the JS thread makes the `DirHandle` of it. A completion that is released drops it, which closes the directory.
     pub(crate) struct Opendir {
         /// `Disk` without a cursor, or `Graph`.
@@ -4629,6 +4626,9 @@ pub(crate) mod ret {
         pub(crate) path: Box<[u8]>,
     }
 
+    pub(crate) struct Read {
+        pub(crate) bytes_read: u64, /* u52 */
+    }
     impl Read {
         pub(crate) fn to_js(&self, _: &JSGlobalObject) -> JSValue {
             JSValue::js_number_from_uint64(self.bytes_read)
@@ -5876,9 +5876,6 @@ impl NodeFS {
         .map(sys::File::from_fd)
     }
 
-    fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
-        debug_assert!(args.position.is_none());
-        // `ArrayBuffer` is a `Copy` descriptor over JSC-owned heap bytes; copy the
     /// Opens what `readdir` lists, and keeps it open: an `fs.Dir` reads the directory that the path named here.
     pub(crate) fn opendir(&mut self, args: &args::Opendir, _: Flavor) -> Maybe<ret::Opendir> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
@@ -5929,6 +5926,9 @@ impl NodeFS {
         }
     }
 
+    fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+        debug_assert!(args.position.is_none());
+        // `ArrayBuffer` is a `Copy` descriptor over JSC-owned heap bytes; copy the
         // descriptor locally and use the existing safe `byte_slice_mut` accessor
         // instead of rebuilding a `&mut [u8]` from a `&[u8]` borrow by hand.
         let mut view = *args.buffer;
@@ -8519,10 +8519,10 @@ node_fs_ops! {
     Mkdir => mkdir, args::Mkdir<'static>, ret::Mkdir;
     Mkdtemp => mkdtemp, args::MkdirTemp<'static>, ret::Mkdtemp;
     Open => open, args::Open<'static>, ret::Open;
+    Opendir => opendir, args::Opendir<'static>, ret::Opendir;
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
-    Opendir => opendir, args::Opendir<'static>, ret::Opendir;
     ReadFile => read_file_sync, args::ReadFile<'static>, ret::ReadFileSync;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv;
@@ -9363,10 +9363,10 @@ pub(crate) enum NodeFSFunctionEnum {
     Mkdir,
     Mkdtemp,
     Open,
+    Opendir,
     Read,
     Readdir,
     ReadFile,
-    Opendir,
     Readlink,
     Readv,
     Realpath,

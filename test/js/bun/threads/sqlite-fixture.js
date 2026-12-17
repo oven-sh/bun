@@ -126,8 +126,42 @@ const cases = {
       db.run("insert into t (n) values (1), (2)");
       same(db.query("select changes()").values(), [[2]]);
     });
-    refused(() => db.query("select CHANGES ( )").get(), /^changes\(\)/);
+    for (const name of ["CHANGES", '"changes"', "`changes`", "[changes]"])
+      refused(() => db.query(`select ${name} ( )`).get(), /^changes\(\)/);
+    for (const inside of ["*", "all", "distinct", "order by 1"])
+      refused(() => db.query(`select changes(${inside})`).get(), /^changes\(\)/);
     same(db.query("select 'changes()' as changes").values(), [["changes()"]]);
+  },
+
+  "a failed bind does not take over the values of another thread"() {
+    using db = open();
+    const statement = db.prepare("select ? as n");
+    const isRefused = () => refused(() => statement.get(), /another thread has bound/);
+    const withGetter = get => Object.defineProperty([], 0, { get });
+    for (const [bind, message] of [
+      [() => statement.native.get(5), /^Expected object or array/],
+      [() => statement.native.get(withGetter(assert.fail)), /^Failed/],
+      [() => statement.get(1, 2), /expected 1 values/],
+      [() => statement.get(Symbol()), /^Binding expected/],
+    ]) {
+      statement.get("main");
+      elsewhere(() => (assert.throws(bind, { message }), isRefused()));
+      isRefused();
+    }
+    statement.get("main");
+    elsewhere(() =>
+      same([statement.native.get(withGetter(() => (isRefused(), 1))), statement.get()], [{ n: 1 }, { n: 1 }]),
+    );
+  },
+
+  "toString() does not show the values of another thread"() {
+    using db = open();
+    const statement = db.prepare("select ?");
+    statement.get("main");
+    elsewhere(() => same([statement.toString(), statement.toJSON().sql], ["select ?", "select ?"]));
+    same(statement.toString(), "select 'main'");
+    statement.finalize();
+    elsewhere(() => same(statement.toString(), ""));
   },
 
   async "a transaction that waits for a waiter does not hang"() {

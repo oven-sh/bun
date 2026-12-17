@@ -10,6 +10,8 @@ const cases = [
   "an iterator keeps the connection",
   "each thread has its own cached statements",
   "what another thread has left behind is refused",
+  "a failed bind does not take over the values of another thread",
+  "toString() does not show the values of another thread",
   "a transaction that waits for a waiter does not hang",
   "a transaction does not go on without its thread",
   "a transaction goes on after an await, but only on its thread",

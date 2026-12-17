@@ -3456,6 +3456,23 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         .get(&tracker.import_ref)
                         .unwrap();
 
+                    if status == ImportTrackerStatus::External
+                        && self.is_default_import_of_bun(
+                            tracker.import_ref,
+                            named_import,
+                            prev_source_index,
+                        )
+                    {
+                        result = MatchImport {
+                            kind: MatchImportKind::Normal,
+                            source_index: prev_source_index,
+                            r#ref: named_import.namespace_ref,
+                            name_loc: named_import.alias_loc,
+                            ..Default::default()
+                        };
+                        break 'loop_;
+                    }
+
                     if named_import.namespace_ref.is_valid() {
                         if result.kind == MatchImportKind::Normal {
                             result.kind = MatchImportKind::NormalAndNamespace;
@@ -3790,6 +3807,30 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             && !(record.kind == ImportKind::Require
                 && self.resolved_exports[record.source_index.get() as usize]
                     .contains(b"module.exports"))
+    }
+
+    /// "bun" is printed as `globalThis.Bun`, which is its own default export but has
+    /// no `default` property: bind the import like `import * as X`. `ns.default` on
+    /// `import * as ns` (a generated item) stays a property access, as in ESM output.
+    fn is_default_import_of_bun(
+        &self,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        source_index: crate::IndexInt,
+    ) -> bool {
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [named_import.import_record_index as usize];
+        self.output_format != Format::InternalBakeDev
+            && record.tag == bun_ast::ImportRecordTag::Bun
+            && record.phase == bun_ast::ImportPhase::Evaluation
+            && named_import.namespace_ref.is_valid()
+            && named_import
+                .alias
+                .is_some_and(|alias| alias.slice() == b"default")
+            && !self
+                .symbols
+                .get_const(import_ref)
+                .is_some_and(|symbol| symbol.import_item_status == ImportItemStatus::Generated)
     }
 
     /// Whether the export an item of such a record matched can stand in for it.

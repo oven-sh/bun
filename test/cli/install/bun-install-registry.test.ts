@@ -2727,6 +2727,40 @@ describe.concurrent("bundledDependencies", () => {
     },
   );
 
+  // An older Bun gives a peer on the name an entry for a copy that nothing ships. Only the entry
+  // of the package that depends on the name is a shipped copy.
+  test("bun.lock from an older Bun with an entry for a peer on the shipped copy", async () => {
+    using registry = await shippingRegistry([
+      { ...outer, name: "host", dependencies: { bd: "1.0.0", plugin: "1.0.0" } },
+      {
+        name: "plugin",
+        version: "1.0.0",
+        peerDependencies: { bd: "*" },
+        peerDependenciesMeta: { bd: { optional: true } },
+      },
+      { name: "published", version: "1.0.0" },
+    ]);
+    const { packageDir, packageJson, env } = await projectOn(registry, { host: "1.0.0" });
+    const lockfile = join(packageDir, "bun.lock");
+    const entry = `"host/bd": ["bd@file:node_modules/bd", { "bundled": true }],\n`;
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    const written = await file(lockfile).text();
+    expect(written).toContain(entry);
+    await write(lockfile, written.replace(entry, `${entry}\n    "plugin/bd": ["bd@file:node_modules/bd", {}],\n`));
+    await install(packageDir, env, ["--frozen-lockfile"]);
+
+    // A new dependency makes bun write bun.lock again.
+    await write(packageJson, JSON.stringify({ name: "root", dependencies: { host: "1.0.0", published: "1.0.0" } }));
+    await install(packageDir, env, []);
+    expect(await lockedPackages(packageDir)).toEqual({
+      "host": "host@1.0.0",
+      "plugin": "plugin@1.0.0",
+      "published": "published@1.0.0",
+      "host/bd": "bd@file:node_modules/bd",
+    });
+  });
+
   // Only "the registry does not have it" means that the tarball has the only copy.
   test.each([401, 403, 500])(
     "a bundled dependency that the registry answers %d for fails the install",
@@ -2809,6 +2843,27 @@ describe.concurrent("bundledDependencies", () => {
       "host/published": "published@file:node_modules/published",
     });
     await expectReinstallIsNoop(packageDir, env);
+  });
+
+  // No version of `published` satisfies `plugin`. It takes the 1.0.0 that `other` installs, as it does without `host`.
+  test("a shipped copy does not hide an installed version from a peer that no version satisfies", async () => {
+    using registry = await shippingRegistry([
+      {
+        name: "host",
+        version: "1.0.0",
+        dependencies: { published: "2.0.0" },
+        bundledDependencies: ["published"],
+        ships: ["published"],
+      },
+      { name: "other", version: "1.0.0", dependencies: { published: "1.0.0" } },
+      { name: "plugin", version: "1.0.0", peerDependencies: { published: "^3.0.0" } },
+      { name: "published", version: "1.0.0" },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { host: "1.0.0", other: "1.0.0", plugin: "1.0.0" });
+
+    const { err } = await install(packageDir, env, ["--save-text-lockfile"]);
+    expect(err).not.toContain("warn:");
+    expect(await loaded(packageDir, ["plugin"], "published")).toBe("1.0.0");
   });
 
   // The project says what the name is. The copy in the tarball does not stand in for a mistake there.

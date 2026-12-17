@@ -4470,15 +4470,16 @@ fn highest_peer_candidate(
     name_hash: PackageNameHash,
     version: &dependency::Version,
 ) -> Option<PackageID> {
-    let &highest = lockfile.packages_named(name_hash).first()?;
-    let resolution = lockfile.packages.items_resolution().get(highest)?;
-    let same_kind = matches!(
-        (resolution.tag, version.tag()),
-        (ResolutionTag::Npm, dependency::version::Tag::Npm)
-            | (ResolutionTag::Git, dependency::version::Tag::Git)
-            | (ResolutionTag::Github, dependency::version::Tag::Github)
-    );
-    same_kind.then_some(highest)
+    let resolutions = lockfile.packages.items_resolution();
+    let same_kind = |&id: &PackageID| {
+        matches!(
+            (resolutions[id].tag, version.tag()),
+            (ResolutionTag::Npm, dependency::version::Tag::Npm)
+                | (ResolutionTag::Git, dependency::version::Tag::Git)
+                | (ResolutionTag::Github, dependency::version::Tag::Github)
+        )
+    };
+    (lockfile.packages_named(name_hash).iter().copied()).find(same_kind)
 }
 
 /// Returns true if only the peer dependencies of non-root packages resolve to `package_id`, which

@@ -1621,13 +1621,22 @@ impl<T> PkgMap<T> {
     }
 }
 
-/// `<name>@file:node_modules/<alias>` at `<dependent>/<alias>`: only the dependent's tarball fills it.
-fn is_folder_at_own_place(pkg_path: &[u8], resolved: &[u8]) -> bool {
-    strings::split_once(resolved, b"@file:node_modules/").is_some_and(|(_, alias)| {
-        pkg_path.len() > alias.len()
-            && pkg_path.ends_with(alias)
-            && pkg_path[pkg_path.len() - alias.len() - 1] == b'/'
-    })
+/// `<name>@file:node_modules/<alias>` at `<dependent>/<alias>`: a dependency that only `<dependent>` ships.
+fn is_shipped_copy_entry(
+    pkg_rows: &[JSON::E::PropertyJSON],
+    pkg_path: &[u8],
+    resolved: &[u8],
+) -> bool {
+    let Some((_, alias)) = strings::split_once(resolved, b"@file:node_modules/") else {
+        return false;
+    };
+    let dependent = (pkg_path.strip_suffix(alias)).and_then(|path| path.strip_suffix(b"/"));
+    (pkg_rows.iter())
+        .find(|row| Some(row.key.slice()) == dependent)
+        .and_then(|row| row.value.as_array())
+        .and_then(|info| info.items().iter().find_map(|item| item.as_object()))
+        .and_then(|info| info.get(b"dependencies")?.as_object())
+        .is_some_and(|dependencies| dependencies.get(alias).is_some())
 }
 
 fn object_rows(expr: &Expr) -> &[JSON::E::PropertyJSON] {
@@ -2332,7 +2341,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 Some(&JSON::E::JsonValue::Boolean(bundled)) => bundled,
                 // Bun 1.4.2 and older rewrite the entry of a shipped copy without the flag.
                 _ => matches!(pkg_info.items(), [resolved, _] if resolved.as_str()
-                    .is_some_and(|resolved| is_folder_at_own_place(pkg_path, resolved))),
+                    .is_some_and(|resolved| is_shipped_copy_entry(pkg_rows, pkg_path, resolved))),
             };
             if !bundled {
                 continue;

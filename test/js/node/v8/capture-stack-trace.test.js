@@ -1186,6 +1186,152 @@ test("a name that throws: the default Error.prepareStackTrace throws, error.stac
   });
 });
 
+// https://github.com/oven-sh/bun/issues/41151
+test.each([
+  ["both arguments", (error, callSites) => origPrepareStackTrace(error, callSites)],
+  ["the first argument alone", error => origPrepareStackTrace(error)],
+])(
+  "Error.captureStackTrace on an object that inherits from an Error, with a callback that passes on %s",
+  (_, callback) => {
+    Error.prepareStackTrace = callback;
+    function CustomError() {
+      Error.captureStackTrace(this, this.constructor);
+    }
+    CustomError.prototype = new Error();
+    // `this.constructor` is Error, which is not on the stack, so no frame is left.
+    expect(new CustomError().stack).toBe("Error");
+  },
+);
+
+// How follow-redirects makes its error types. A derived type constructs its base while the module loads.
+function createErrorType(code, message, baseClass) {
+  function CustomError() {
+    Error.captureStackTrace(this, this.constructor);
+    this.code = code;
+    this.message = message;
+  }
+  CustomError.prototype = new baseClass();
+  Object.defineProperties(CustomError.prototype, {
+    constructor: { value: CustomError },
+    name: { value: `Error [${code}]` },
+  });
+  return CustomError;
+}
+
+test("the error types of follow-redirects, with a callback that calls the default", () => {
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const Derived = createErrorType("ERR_DERIVED", "derived", createErrorType("ERR_BASE", "base", Error));
+  function constructs() {
+    const error = new Derived();
+    return error;
+  }
+  const error = constructs();
+  expect(String(error)).toBe("Error [ERR_DERIVED]: derived");
+  const [header, frame] = error.stack.split("\n");
+  expect(header).toStartWith("Error [ERR_DERIVED]: ");
+  expect(frame).toStartWith(`    at constructs (${import.meta.path}:`);
+
+  // @babel/core hands the default a list of its own, with frames that are not CallSite objects.
+  Error.prepareStackTrace = (error, callSites) =>
+    origPrepareStackTrace(error, [{ toString: () => "virtual.js" }, callSites[0].getFunctionName()]);
+  expect(constructs().stack.split("\n").slice(1)).toEqual(["    at virtual.js", "    at constructs"]);
+});
+
+// The header is "Error [ERR_DERIVED]: base": the stack of an object that is not an Error is formatted at the capture, and V8 formats it at the first read.
+test.todo("the stack of an object that is not an Error has the message that is assigned after the capture", () => {
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const Derived = createErrorType("ERR_DERIVED", "derived", createErrorType("ERR_BASE", "base", Error));
+  expect(new Derived().stack.split("\n")[0]).toBe("Error [ERR_DERIVED]: derived");
+});
+
+test.each([
+  ["an empty object", () => ({}), "Error"],
+  ["an object with no prototype", () => Object.create(null), "Error"],
+  ["a name and a message", () => ({ name: "Named", message: "boom" }), "Named: boom"],
+  ["a message alone", () => ({ message: "boom" }), "Error: boom"],
+  ["an empty name", () => ({ name: "", message: "boom" }), "boom"],
+  ["an empty name and message", () => ({ name: "", message: "" }), ""],
+  ["a null name and message", () => ({ name: null, message: null }), "null: null"],
+  ["a toString() of its own", () => ({ name: "Named", toString: () => "not called" }), "Named"],
+  ["Object.create(RangeError.prototype)", () => Object.create(RangeError.prototype), "RangeError"],
+  ["an object that inherits from an Error", () => Object.create(new TypeError("boom")), "TypeError: boom"],
+  ["a function", () => function fn() {}, "fn"],
+  ["an array", () => [], "Error"],
+  ["a DOMException", () => new DOMException("boom", "AbortError"), "AbortError: boom"],
+])("the default Error.prepareStackTrace formats an object that is not an Error: %s", (_, make, header) => {
+  const byHand = make();
+  const keys = Reflect.ownKeys(byHand);
+  expect(origPrepareStackTrace(byHand, [])).toBe(header);
+  expect(origPrepareStackTrace(byHand, ["a", "b"])).toBe(`${header}\n    at a\n    at b`);
+  expect(Reflect.ownKeys(byHand)).toEqual(keys);
+
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const captured = make();
+  function captures() {
+    Error.captureStackTrace(captured);
+  }
+  captures();
+  expect(captured.stack).toStartWith(`${header}\n    at captures (${import.meta.path}:`);
+});
+
+test("the default Error.prepareStackTrace formats objects that Error.captureStackTrace rejects", () => {
+  const reads = [];
+  const proxy = new Proxy(new TypeError("boom"), { get: (target, key) => (reads.push(key), target[key]) });
+  expect({
+    proxy: origPrepareStackTrace(proxy, ["a"]),
+    reads,
+    wasmStruct: origPrepareStackTrace(createWasmStruct(), ["a"]),
+  }).toEqual({
+    proxy: "TypeError: boom\n    at a",
+    reads: ["name", "message"],
+    wasmStruct: "Error\n    at a",
+  });
+});
+
+test("the default Error.prepareStackTrace formats an object of a node:vm context", () => {
+  const object = runInContext(
+    `Error.prepareStackTrace = (error, callSites) => "in the context: " + original(error, callSites);
+     ({ name: "Named", message: "boom" })`,
+    createContext({ original: origPrepareStackTrace }),
+  );
+  function captures() {
+    Error.captureStackTrace(object);
+  }
+  captures();
+  expect(object.stack).toStartWith(`in the context: Named: boom\n    at captures (${import.meta.path}:`);
+});
+
+test.each(["name", "message"])(
+  "the default Error.prepareStackTrace throws what the %s getter of an object that is not an Error throws",
+  key => {
+    const thrown = new RangeError(`from ${key}`);
+    const object = Object.defineProperty({}, key, {
+      get() {
+        throw thrown;
+      },
+    });
+    let caught;
+    try {
+      origPrepareStackTrace(object, []);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(thrown);
+  },
+);
+
+test.each([[undefined], [null], [true], [1], [1n], ["a string"], [Symbol("a symbol")]])(
+  "the default Error.prepareStackTrace throws a TypeError for %p",
+  primitive => {
+    expect(() => origPrepareStackTrace(primitive, [])).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        message: "Error.prepareStackTrace requires the first argument be an object",
+      }),
+    );
+  },
+);
+
 test("CallFrame.p.getScriptNameOrSourceURL inside eval", () => {
   let prevPrepareStackTrace = Error.prepareStackTrace;
   const prepare = mock((e, s) => {
@@ -2257,7 +2403,7 @@ test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", (
   });
 });
 
-test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
+function createWasmStruct() {
   // (type $s (struct (field (mut i32))))
   // (func (export "mk") (result (ref null $s)) struct.new_default $s)
   // prettier-ignore
@@ -2268,7 +2414,11 @@ test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
     7, 6, 1, 2, 0x6d, 0x6b, 0, 0,
     10, 7, 1, 5, 0, 0xfb, 1, 0, 0x0b,
   ]);
-  const struct = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.mk();
+  return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.mk();
+}
+
+test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
+  const struct = createWasmStruct();
   expect(() => Error.captureStackTrace(struct)).toThrow(new TypeError("invalid_argument"));
 });
 

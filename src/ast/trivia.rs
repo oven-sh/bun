@@ -74,8 +74,7 @@ pub struct Trivia<'a> {
     /// The comments around the first argument of `import()`, by the location of `import`. They mean
     /// something to other bundlers: https://webpack.js.org/api/module-methods/#magic-comments
     pub import_comments: ExprComments<'a>,
-    /// The comments that [`is_magic_comment`] accepts, by the location of the next token, and all in
-    /// front of an expression in preserved JSX, by its location.
+    /// The comments that [`is_magic_comment`] accepts, by the location of the next token.
     pub expr_comments: ExprComments<'a>,
 }
 

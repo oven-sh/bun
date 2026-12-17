@@ -1882,7 +1882,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     return Ok(crate::Result::Ast(Box::new(js_ast::Ast {
                                         import_records: p.import_records.move_to_baby_list(p.arena),
                                         redirect_import_record_index: Some(id),
-                                        trivia: p.take_trivia(),
                                         named_imports: core::mem::take(&mut p.named_imports),
                                         named_exports: core::mem::take(&mut p.named_exports),
                                         ..js_ast::Ast::empty_in(p.arena)

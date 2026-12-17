@@ -174,7 +174,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => {
                     // Use Expect() not ExpectInsideJSXElement() so we can parse expression tokens
                     p.lexer.expect(T::TOpenBrace)?;
-                    let value = p.parse_jsx_expr(Level::Lowest)?;
+                    let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_inside_jsx_element(T::TCloseBrace)?;
                     value
                 }
@@ -187,15 +187,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             flags,
             ..Default::default()
         }))
-    }
-
-    /// A comment in front of it can be meant for the compiler of preserved JSX, such as Solid's `/*@once*/`.
-    #[inline]
-    fn parse_jsx_expr(&mut self, level: Level) -> crate::CrateResult<Expr> {
-        match self.options.jsx.preserve {
-            true => self.parse_expr_and_save_comments(level),
-            false => self.parse_expr(level),
-        }
     }
 
     fn warn_about_duplicate_jsx_attributes(&self, properties: &[G::Property]) {
@@ -299,7 +290,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         match p.lexer.token {
                             T::TDotDotDot => {
                                 p.lexer.next()?;
-                                let value = p.parse_jsx_expr(Level::Comma)?;
+                                let value = p.parse_expr(Level::Comma)?;
                                 props.push(G::Property {
                                     value: Some(value),
                                     kind: G::PropertyKind::Spread,
@@ -313,7 +304,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             T::TIdentifier => {
                                 // we need to figure out what the key they mean is
                                 // to do that, we must determine the key name
-                                let expr = p.parse_jsx_expr(Level::Lowest)?;
+                                let expr = p.parse_expr(Level::Lowest)?;
 
                                 let key = 'brk: {
                                     match &expr.data {
@@ -476,13 +467,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     // The expression is optional, and may be absent
                     if is_spread || p.lexer.token != T::TCloseBrace {
-                        let mut item = p.parse_jsx_expr(Level::Lowest)?;
+                        let mut item = p.parse_expr(Level::Lowest)?;
                         if is_spread {
-                            let loc = if p.options.jsx.preserve {
-                                item.loc
-                            } else {
-                                loc
-                            };
                             item = p.new_expr(E::Spread { value: item }, loc);
                         }
                         children.push(item);

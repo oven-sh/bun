@@ -1241,7 +1241,7 @@ fn step_sequence_one(
                     TestContext::abort_signal(context, global_this);
                 }
                 report_around_timeout(buntest, global_this, next_item, &callback_data)?;
-            } else if sequence.waits_for_matchers() {
+            } else if BunTest::waits_for_errors_of_threads(buntest, global_this, callback_data) || sequence.waits_for_matchers() {
                 return Ok(Some(AdvanceSequenceStatus::Execute {
                     timeout: next_entry.timespec.get(),
                 }));

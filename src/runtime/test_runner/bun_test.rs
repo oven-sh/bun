@@ -927,8 +927,41 @@ impl BunTest {
             this.adopt_teardown(&refdata.phase, result);
         }
 
+        if Self::waits_for_errors_of_threads(&this, global_this, refdata.phase) {
+            return;
+        }
         this.add_result(refdata.phase);
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
+    }
+
+    /// A Thread that has let a test end can fail later in the same turn. If true, this adds the result after that.
+    pub(crate) fn waits_for_errors_of_threads(this: &BunTestPtr, global_this: &JSGlobalObject, data: RefDataValue) -> bool {
+        extern "C" fn add_result(global_this: &JSGlobalObject, key: *const core::ffi::c_void) {
+            if let Some(refdata) = Jest::runner().and_then(|runner| runner.bun_test_root.take_pending_then_ref(key.cast()))
+                && let Some(this) = refdata.buntest_weak.upgrade()
+            {
+                this.add_result(refdata.phase);
+                BunTest::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
+            }
+        }
+        if !jsc::js_threads::enabled() {
+            return false;
+        }
+        let Some(entry) = data.entry(this) else {
+            return false;
+        };
+        // It must not make the test time out.
+        let seconds = match this.sequence_entry(entry).timespec.get() {
+            timeout if timeout == Timespec::EPOCH => f64::INFINITY,
+            timeout => (timeout.ns() as f64 - Timespec::now_force_real_time().ns() as f64) / 2e9,
+        };
+        let refdata = Self::ref_(this, data);
+        let waits = seconds > 0.01
+            && jsc::js_threads::runner::Bun__JSThreads__tryCallWhenErrorsAreJudged(global_this, seconds, add_result, refdata.as_ptr().cast());
+        if waits {
+            this.reporter.jest.bun_test_root.pending_then_refs.with_taken(|pending| pending.push(refdata));
+        }
+        waits
     }
 
     pub(crate) fn bun_test_then(
@@ -1020,6 +1053,9 @@ impl BunTest {
         let Some(strong): Option<BunTestPtr> = ref_in.buntest_weak.upgrade() else {
             return Ok(());
         };
+        if Self::waits_for_errors_of_threads(&strong, global_this, ref_in.phase) {
+            return Ok(());
+        }
         strong.add_result(ref_in.phase);
         Self::run_next_tick(&ref_in.buntest_weak, global_this, ref_in.phase);
 
@@ -1108,7 +1144,6 @@ impl BunTest {
         while let Some(result) = this.result_queue.with_taken(VecDeque::pop_front) {
             global_this.clear_termination_exception();
             if jsc::js_threads::enabled() {
-                jsc::js_threads::runner::wait_for_rejections_of_threads(global_this.bun_vm());
                 jsc::js_threads::runner::report_errors_to_test_runner(global_this);
             }
             let step_result: StepResult = match this.phase.get() {

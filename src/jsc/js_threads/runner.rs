@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -47,8 +47,17 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
     safe fn Bun__JSThreads__isStillAwaiting(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, has_work_left: bool, wait: extern "C" fn());
+    safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, work: UnrefedWork, wait: extern "C" fn());
     safe fn Bun__JSThreads__endDormant(vm: &VM);
+    safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM);
+    safe fn Bun__JSThreads__warnOfDeferredErrors(vm: &VM);
+    /// See `JSC::DeferredErrors`. False if there is nothing to wait for.
+    pub safe fn Bun__JSThreads__tryCallWhenErrorsAreJudged(
+        global: &JSGlobalObject,
+        seconds: f64,
+        function: extern "C" fn(&JSGlobalObject, *const c_void),
+        key: *const c_void,
+    ) -> bool;
     safe fn Bun__JSThreads__areAllDormant(vm: &VM) -> bool;
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
@@ -91,7 +100,6 @@ pub struct Group {
     unrefd_waits_begun: AtomicU64,
     unrefd_waits_ended: AtomicU64,
     wakers_of_heirs: Arc<()>,
-    threads_reporting_rejections: AtomicI32,
 }
 
 struct SharedError {
@@ -161,7 +169,6 @@ impl Group {
             unrefd_waits_begun: AtomicU64::new(0),
             unrefd_waits_ended: AtomicU64::new(0),
             wakers_of_heirs: Arc::new(()),
-            threads_reporting_rejections: AtomicI32::new(0),
             errors_for_test_runner: Guarded::default(),
         }
     }
@@ -340,6 +347,7 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
+            Bun__JSThreads__judgeDeferredErrors(self.jsc_vm());
             Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
@@ -442,31 +450,16 @@ fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
     true
 }
 
-// HOST_EXPORT(Bun__JSThreads__countReporterOfRejections, c)
-pub fn count_reporter_of_rejections(vm: &VirtualMachine, delta: i32) {
-    let group = vm.js_thread_group().expect("a thread has a group");
-    (group.threads_reporting_rejections).fetch_add(delta, Ordering::SeqCst);
-}
-
-/// Before the root exits or ends a test. A Thread can hold one back for a moment: see `waitForDeliveries()`.
-#[inline(never)]
-pub fn wait_for_rejections_of_threads(vm: &VirtualMachine) {
-    let Some(group) = vm.js_thread_group().filter(|_| !vm.is_js_thread()) else {
-        return;
-    };
-    let is_done = || {
-        group.threads_reporting_rejections.load(Ordering::SeqCst) == 0
-            || is_any_exiting(vm)
-            || !vm.script_allowed()
-    };
-    if !is_done() {
-        // A listener can be waiting for the root.
-        wait_until(Duration::from_secs(1), &is_done);
+/// For `process.exit()`, which errors that have been put off for other threads get ahead of.
+// HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
+pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
+    if vm.js_thread_group().is_some() && vm.script_allowed() && !is_any_exiting(vm) {
+        report_as_thread(vm, &|| Bun__JSThreads__judgeDeferredErrors(vm.jsc_vm()));
     }
+    take_turn_to_exit(vm)
 }
 
 /// Waits while another thread is exiting, until that terminates this one. False if it is this thread's turn already.
-// HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
 pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     // An `exit` listener can be waiting for this thread.
     const PATIENCE: Duration = Duration::from_secs(5);
@@ -478,7 +471,6 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     if exiting.load(Ordering::Relaxed) == this {
         return false;
     }
-    wait_for_rejections_of_threads(vm);
     let may_go_on = || {
         !vm.script_allowed()
             || (exiting.compare_exchange(NO_THREAD, this, Ordering::Acquire, Ordering::Relaxed))
@@ -487,6 +479,7 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
         exiting.store(this, Ordering::Relaxed);
     }
+    Bun__JSThreads__warnOfDeferredErrors(vm.jsc_vm());
     if vm.is_js_thread() && vm.script_allowed() {
         fence(Ordering::SeqCst);
         vm.keep_failure();
@@ -993,6 +986,14 @@ fn run_event_loop(vm: &VirtualMachine) {
     }
 }
 
+/// `JSC::ThreadScheduler::UnrefedWork`
+#[repr(u8)]
+enum UnrefedWork {
+    None,
+    Some,
+    OpenHandles,
+}
+
 fn wait_while_dormant(vm: &VirtualMachine) {
     extern "C" fn wait() {
         let vm = VirtualMachine::get();
@@ -1011,14 +1012,17 @@ fn wait_while_dormant(vm: &VirtualMachine) {
     }
     seats::give_up_poller_if_empty(vm);
     // `has_work_left` takes the idle polls of all Threads of the VM off this loop's count.
-    let has_work_left = vm.uws_loop().poll_count() > 0
-        || vm.has_work_left()
-        || crate::cpp::Bun__FFI__hasThreadsafeCallbacks();
-    let Some(group) = vm.js_thread_group().filter(|_| has_work_left) else {
-        return Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), false, wait);
+    let has_handles = vm.uws_loop().poll_count() > 0 || vm.has_handles_off_the_loop();
+    let work = if has_handles {
+        UnrefedWork::OpenHandles
+    } else if vm.has_work_left() || crate::cpp::Bun__FFI__hasThreadsafeCallbacks() {
+        UnrefedWork::Some
+    } else {
+        return Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), UnrefedWork::None, wait);
     };
+    let group = vm.js_thread_group().expect("a thread has a group");
     group.unrefd_waits_begun.fetch_add(1, Ordering::SeqCst);
-    Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), true, wait);
+    Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), work, wait);
     group.unrefd_waits_ended.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -1046,15 +1050,20 @@ pub fn may_wake_thread(root: &VirtualMachine) -> bool {
     let group = root.js_thread_group().expect("it has started a thread");
     let count = Arc::strong_count(&group.wakers_of_heirs);
     fence(Ordering::SeqCst);
+    #[cfg(unix)]
+    if bun_spawn::process::WaiterThread::is_watching() {
+        return true;
+    }
     // An unref'd channel is nobody's work, and a Worker can post to it.
-    count > 1 || crate::webcore::BroadcastChannel::is_any_open()
+    count > 1
+        || crate::webcore::BroadcastChannel::is_any_open()
+        || crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
 }
 
 // HOST_EXPORT(Bun__JSThreads__onlyWaitsForThreads, c)
 pub fn only_waits_for_threads(root: &VirtualMachine, async_joins: u32) -> bool {
     root.is_driven_by_event_loop_alone.get()
         && !root.is_inspector_enabled()
-        && !crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
         && !crate::cpp::Bun__hasJobsForCheckpoint(root.global())
         // All Threads together have one reference.
         && !root.has_work_left_besides(1 + async_joins)

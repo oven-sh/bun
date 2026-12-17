@@ -12,6 +12,9 @@ const deferred = () => Promise.withResolvers();
 const onThread = (run, ...args) => new Thread(run, ...args).asyncJoin();
 const times = (count, run) => Promise.all(Array.from({ length: count }, (_, i) => run(i)));
 const nextTask = () => new Promise(resolve => setImmediate(resolve));
+const compute = ms => {
+  for (const end = performance.now() + ms; performance.now() < end;);
+};
 const deadlock = { message: /^Deadlock: / };
 
 function createGate() {
@@ -236,6 +239,17 @@ const cases = {
     eq(await times(1000, i => pool.run(() => i)), [...Array(1000).keys()]);
     for (const word of "abc") eq(await pool.run(() => nextTask().then(() => word)), word);
   },
+
+  "the error of an async job can be caught": () =>
+    everywhere(async () => {
+      for (const job of [async () => JSON.parse("{"), () => nextTask().then(() => JSON.parse("{"))]) {
+        for (let round = 0; round < 10; round++) {
+          await rejects(onThread(job), SyntaxError);
+          await rejects(new Promise(resolve => new Thread(() => resolve(job()))), SyntaxError);
+          await rejects(new Thread(job).join(), SyntaxError);
+        }
+      }
+    }),
 
   async "a pool behind a server"() {
     await using pool = createPool(take => {
@@ -741,55 +755,139 @@ const cases = {
     throws(() => new Thread(() => deferred().promise).join(), deadlock);
   },
 
-  "a rejection is not unhandled before the reactions on their way have run": () =>
+  "is handled: a promise that is awaited after one that another thread has cached": () =>
     everywhere(async () => {
-      // In the turn that sends them, and in a later one.
-      for (const parse of [JSON.parse, text => nextTask().then(() => JSON.parse(text))]) {
-        for (const past of pasts) {
-          const [text, added] = [deferred(), createGate()];
-          const json = text.promise.then(parse);
+      for (const run of [setImmediate, reject => new Thread(reject)]) {
+        const [source, cache] = [deferred(), deferred()];
+        const done = onThread(() => {
+          const cached = source.promise.finally(() => compute(5));
+          cache.resolve([cached]);
+          return cached.catch(id);
+        });
+        const promises = [...(await cache.promise), source.promise.then(id)];
+        run(() => source.reject(new RangeError()));
+        for (const promise of promises) await rejects(promise, RangeError);
+        await done;
+      }
+    }),
+
+  "is handled: a batch that is settled in another order than it is awaited in": () =>
+    everywhere(async () => {
+      for (const [length, pause] of [
+        [2, compute],
+        [2, Bun.sleepSync],
+        [1100, compute],
+      ]) {
+        const batch = Array.from({ length }, deferred);
+        const results = batch.map(it => it.promise.then(id));
+        new Thread(() => (batch.slice(1).forEach(it => it.reject(1)), pause(5), batch[0].reject(1)));
+        for (const result of results) eq(await result.catch(Number), 1);
+      }
+    }),
+
+  "is handled: the failure of a Thread that is handed to a supervisor": () =>
+    everywhere(async () => {
+      for (const fail of [() => JSON.parse("{"), async () => JSON.parse("{")]) {
+        for (const start of [
+          hand => hand(new Thread(fail)),
+          hand => new Thread(() => (hand(Thread.current), fail())),
+        ]) {
+          const [handed, added] = [deferred(), createGate()];
           const done = onThread(async () => {
-            await past();
             queueMicrotask(added.open);
-            await text.promise;
-            while (Bun.peek.status(json) === "pending");
-            for (const end = performance.now() + 5; performance.now() < end;);
-            await rejects(json, SyntaxError);
+            const thread = await handed.promise;
+            compute(5);
+            await rejects(thread.asyncJoin(), SyntaxError);
           });
           added.wait();
-          text.resolve("{");
+          start(handed.resolve);
           await done;
         }
       }
     }),
 
-  async "a rejection is not unhandled while a third thread is sending them"() {
-    for (let round = 0; round < 300; round++) {
-      const [text, added] = [deferred(), createGate()];
-      const json = text.promise.then(JSON.parse);
-      const done = onThread(async () => {
-        queueMicrotask(added.open);
-        await text.promise;
-        await rejects(json, SyntaxError);
+  "is handled: a promise that another thread awaits next": () =>
+    everywhere(async () => {
+      for (const settle of [
+        (first, second) => (first(), second()),
+        (first, second) => (first(), setTimeout(second, 1)),
+        (first, second) => new Thread(() => (first(), second())),
+      ]) {
+        for (const past of pasts) {
+          const [first, second, added] = [deferred(), deferred(), createGate()];
+          const done = onThread(async () => {
+            await past();
+            queueMicrotask(added.open);
+            await first.promise;
+            while (Bun.peek.status(second.promise) === "pending") Bun.sleepSync(1);
+            compute(5);
+            await rejects(second.promise, RangeError);
+          });
+          added.wait();
+          settle(first.resolve, () => second.reject(new RangeError()));
+          await done;
+        }
+      }
+    }),
+
+  async "is handled: rejected promises that two threads hand each other"() {
+    const [boxes, added] = [[deferred(), deferred()], { count: 0 }];
+    await times(2, i =>
+      onThread(() => {
+        const caught = boxes[i].promise.then(([rejected]) => (compute(5), rejected.catch(id)));
+        Atomics.add(added, "count", 1);
+        while (Atomics.load(added, "count") < 2) Bun.sleepSync(1);
+        boxes[1 - i].resolve([Promise.reject(i)]);
+        return caught;
+      }),
+    );
+  },
+
+  "is reported without the deadline: after the reactions of its turn": () =>
+    everywhere(async () => {
+      const [source, state, reported] = [deferred(), { added: 0, ran: 0 }, once(process, "unhandledRejection")];
+      const react = () => (compute(5), Atomics.add(state, "ran", 1));
+      const done = times(4, () => onThread(() => [source.promise.then(react), Atomics.add(state, "added", 1)][0]));
+      while (Atomics.load(state, "added") < 4) await nextTask();
+      source.resolve();
+      Promise.reject("lost");
+      eq([(await reported)[0], state.ran], ["lost", 4]);
+      await done;
+    }),
+
+  "is reported without the deadline: after a result of a worker that blocks": () =>
+    everywhere(async () => {
+      const [source, reported] = [deferred(), once(process, "unhandledRejection")];
+      source.promise.then(id);
+      eq((await whileSettlerBlocks(reported, () => source.reject("lost")))[0], "lost");
+    }),
+
+  async "is reported without the deadline: after a result of an event loop that goes to sleep"() {
+    for (const later of [setImmediate, setTimeout, queueMicrotask]) {
+      const [source, reported] = [deferred(), once(process, "unhandledRejection")];
+      source.promise.then(id);
+      await onThread(async () => {
+        using _server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        later(() => source.reject("lost"));
+        eq((await reported)[0], "lost");
       });
-      added.wait();
-      await Promise.all([done, onThread(text.resolve, "{")]);
     }
   },
 
-  async "a rejection is not unhandled while its handler's thread is reporting another"() {
-    const [reported, handed, added, sent] = [[], deferred(), createGate(), createGate()];
-    process.on("unhandledRejection", reason => (reported.push(reason), Bun.sleepSync(5)));
-    const done = onThread(() => {
-      const caught = handed.promise.then(([rejected]) => rejected.catch(id));
-      (added.open(), sent.wait(), Promise.reject("own"));
-      return caught;
+  async "is reported without the deadline: amid steady traffic, beside a Thread that computes"() {
+    const state = { reports: 0, next: deferred() };
+    process.on("unhandledRejection", () => Atomics.add(state, "reports", 1));
+    new Thread(() => {
+      while (!Atomics.load(state, "reports"));
     });
-    added.wait();
-    handed.resolve([Promise.reject("handed over")]);
-    sent.open();
-    await done;
-    eq(reported, ["own"]);
+    new Thread(async () => {
+      for (let answer; (answer = await state.next.promise); answer()) state.next = deferred();
+    });
+    for (let round = 0; !Atomics.load(state, "reports"); round++) {
+      await new Promise(state.next.resolve);
+      if (round === 10) Promise.reject();
+    }
+    state.next.resolve();
   },
 
   "no deadlock while a listener for a rejection has left a job"() {
@@ -802,26 +900,7 @@ const cases = {
     }
   },
 
-  "a rejection is not unhandled any later than that": () =>
-    everywhere(async () => {
-      const [source, state, reported] = [deferred(), { added: 0, ran: 0 }, once(process, "unhandledRejection")];
-      const done = times(4, () =>
-        onThread(
-          () =>
-            [
-              source.promise.then(() => (Bun.sleepSync(5), Atomics.add(state, "ran", 1))),
-              Atomics.add(state, "added", 1),
-            ][0],
-        ),
-      );
-      while (Atomics.load(state, "added") < 4) await nextTask();
-      source.resolve();
-      Promise.reject("lost");
-      eq([(await reported)[0], state.ran], ["lost", 4]);
-      await done;
-    }),
-
-  "a rejection is reported although a reaction is stuck": () =>
+  "is reported without the deadline: beside a reaction that is stuck": () =>
     everywhere(async () => {
       // Into a task. After an immediate or a timer, a busy event loop can sleep before the listener's jobs.
       await new Promise(resolve => setImmediate(() => new Thread(resolve)));
@@ -870,6 +949,19 @@ const cases = {
       throws(() => failing.join(), { message: "failed" });
       await joined;
       eq(order, ["settled", "joined"]);
+    }),
+
+  "nor does asyncJoin() of a Thread that has finished": () =>
+    everywhere(async () => {
+      const [source, seen] = [deferred(), []];
+      source.promise
+        .then(Number)
+        .then(Math.abs)
+        .then(value => seen.push(value));
+      const child = new Thread(source.resolve, "-1");
+      child.join();
+      await child.asyncJoin();
+      eq(seen, [1]);
     }),
 
   "a child's failure is checked after the callbacks of what it has settled": () =>

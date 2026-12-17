@@ -1641,7 +1641,7 @@ impl VirtualMachine {
 
     /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function, the bundle of
     /// a dev server.
-    fn has_handles_off_the_loop(&self) -> bool {
+    pub(crate) fn has_handles_off_the_loop(&self) -> bool {
         !self.child_workers.get().is_empty()
             || self.dev_server_bundles.get() > 0
             || !self.root_context.owns_nothing_that_runs_script()

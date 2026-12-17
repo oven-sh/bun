@@ -138,7 +138,7 @@ For types, install `@types/bun` and add this line to one file of your project:
 
 If `fn` is async, wait for it with `asyncJoin()`. `join()` blocks your thread, so it [can't end](#promises) if `fn` awaits anything that your thread has yet to settle.
 
-Each thread has its own event loop. It finishes when `fn` has returned, the promise that `fn` returned (if any) has settled, and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished or only awaits promises. If the promise never settles, the thread keeps its memory and connections until the process exits. Its unref'd timers keep firing meanwhile, and the process only exits at a moment when none of their callbacks is running or due.
+Each thread has its own event loop. It finishes when `fn` has returned, the promise that `fn` returned (if any) has settled, and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished or only awaits promises, and for as long as an `asyncJoin()` is pending. If the promise never settles, the thread keeps its memory and connections until the process exits, also across `--hot` reloads. A thread doesn't stay for a promise of a `Promise` subclass. Its unref'd timers keep firing meanwhile, and the process only exits at a moment when none of their callbacks is running or due.
 
 An SQL query only starts when its own thread awaits it. To return one, make `fn` async: ``new Thread(async () => sql`SELECT 1`)``. Otherwise the query never runs, and `asyncJoin()` rejects with a `ConcurrentAccessError`. A `Bun.$` command that `fn` returns starts when you call `asyncJoin()`. Call methods such as `text()` inside `fn`.
 
@@ -428,7 +428,7 @@ const answer = await new Promise(resolve => new Thread(() => resolve(42)));
 console.log(answer, Thread.current.id); // 42 0
 ```
 
-When another thread settles the promise, the result arrives through your thread's event loop, like the result of I/O. Each thread runs its callbacks for a promise in the order it added them. The callbacks of different threads can run at the same time. There is no order between two promises: if another thread settles `a` and then `b`, your `await b` can continue before your earlier `a.then()` callback has run.
+When another thread settles the promise, the result arrives through your thread's event loop, like the result of I/O. Each thread runs its callbacks for a promise in the order it added them. The callbacks of different threads can run at the same time. There is no order between two promises: if another thread settles `a` and then `b`, your `await b` can continue before your earlier `a.then()` callback has run. Results stay in memory until your thread returns to its event loop, even if the callback is only `catch(() => {})`.
 
 <Warning>
   **A blocked thread runs no callbacks.** They wait while it's in `join()`, `hold()`, `Atomics.wait()` or a
@@ -444,9 +444,9 @@ const thread = new Thread(async () => use(await config));
 await thread.asyncJoin();
 ```
 
-The main thread gets that error from `join()` or `hold()` once every other thread is blocked or only awaits promises. If another thread is stuck in such a `join()` and the main thread has nothing left but to wait for threads, it's an uncaught error. The errors of threads that have failed meanwhile are printed first.
+The main thread gets that error from `join()` or `hold()` once every other thread is blocked or only awaits promises. If another thread is stuck in such a `join()` and the main thread has nothing left but to wait for threads, it's an uncaught error, and the threads stay stuck if a listener handles that. The errors of threads that have failed meanwhile are printed first.
 
-Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer, a server or a signal listener, while a `BroadcastChannel` is open, or while an ended thread has left a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`.
+Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer or a server, while the main thread is idle and there is a signal listener, while a `BroadcastChannel` or a threadsafe `JSCallback` is open, or while an ended thread has left a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`. If a thread has failed behind such a `join()`, Bun prints its error as a warning after 5 seconds.
 
 Steps that run none of your code wait too: those of `Promise.all()`, `allSettled()`, `any()` and `race()`, and of resolving one promise with another. So a worker that calls `resolve(asyncJob())` and then blocks for its next job leaves the promise pending, without an error. Call `resolve(await asyncJob())`.
 
@@ -460,7 +460,12 @@ A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or
 
 Register a bundler plugin's callbacks from one thread at a time, or one can be lost. The thread of the build copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with. What `share()` and `broadcast()` of `node:stream/iter` return is kept to its thread. `shareSync()` has no such check: use it on one thread at a time.
 
-Before a thread reports a rejection as unhandled, it waits for the callbacks that other threads have been woken for, since one of them may handle it. It blocks meanwhile, for about 100 ms at most, and runs none of its own callbacks. Once such a wait has run out, no thread waits for the next second. To be safe when you hand a promise to another thread, add a handler first: `promise.catch(() => {})`.
+A callback on another thread may be about to handle an error. So if your thread has just settled a promise for other threads, or is running callbacks for one that they settled, Bun puts off reporting an unhandled rejection or a failed `Thread`. It reports the error once those threads have finished that turn of their event loops or begun to wait, and after 1 second at the latest. Your thread keeps running meanwhile, and later errors can be reported first.
+
+- A handler is still too late if it's added after that second, after its thread or the settling thread has waited in `join()`, `Atomics.wait()` or a `Condition`, or only after the result has been passed on to yet another thread. To be safe, add one before you share a promise: `promise.catch(() => {})`. Awaiting the promise still throws.
+- If your thread is blocked or busy when the second is over, Bun prints a warning with the error. Listeners run, or the process exits, once your thread is back in its event loop.
+- `process.exit()` reports such errors first. Those of a blocked thread only get the warning, as all do at a fatal error or `worker.terminate()`. A signal, or the exit of a `Worker`'s parent, can drop them.
+- Under `bun test`, the end of a test or hook waits in the same way, so that the error fails the right test. If a thread lets a test end and then keeps computing, the test takes up to 1 second longer.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
 

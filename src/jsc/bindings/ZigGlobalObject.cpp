@@ -323,8 +323,8 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "jsThreadsKeptApart"_s,
         "jsThreadStacksPerCarrier"_s,
         "jsThreadStealDelay"_s,
+        "jsThreadErrorDeadline"_s,
         "jsThreadTimeSlice"_s,
-        "jsThreadWaitForHandlers"_s,
         "largeHeapSize"_s,
         "logJSThreadScheduler"_s,
         "mediumHeapSize"_s,
@@ -1827,6 +1827,7 @@ static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* global
         Bun::markAsOfThisThread(globalObject, promise);
         return false;
     }
+    JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::DeferredErrors::willLeaveToOtherThread>(vm, promise);
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
         auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
         queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get());
@@ -4187,20 +4188,54 @@ void GlobalObject::releaseRejectedPromises(size_t mark)
     queue.release(owner, mark);
 }
 
+// False at a termination.
+static ALWAYS_INLINE bool reportRejection(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, TopExceptionScope& scope, JSPromise* promise, JSValue rejectionOwner)
+{
+    // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
+    if (!queueOfRealm.markReported(globalObject, promise))
+        return true;
+
+    Bun__handleRejectedPromise(globalObject, promise, JSValue::encode(rejectionOwner));
+    if (auto ex = scope.exception()) {
+        if (scope.vm().isTerminationException(ex)) [[unlikely]]
+            return false;
+        (void)scope.tryClearException();
+        globalObject->reportUncaughtExceptionAtEventLoop(globalObject, ex);
+    }
+    return true;
+}
+
+// Script that asks for the reports, as toThrow() does, needs them now. So does a Thread that is closing its event loop.
+NEVER_INLINE bool shouldDeferRejection(VM& vm, JSPromise* promise)
+{
+    return !vm.entryScope && DeferredErrors::shouldDefer(vm, promise) && !Bun__JSThreads__isEnding(WebCore::clientData(vm)->bunVM);
+}
+
+// Each promise is followed by the owner of its rejection, or else by the realm.
+NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, const Vector<JSCell*>& cells)
+{
+    DeferredErrors::defer(globalObject, Vector { cells }, [globalObject, &queueOfRealm, cells] {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        for (size_t i = 0; i < cells.size(); i += 2) {
+            auto* promise = uncheckedDowncast<JSPromise>(cells[i]);
+            if (!promise->isHandled() && !reportRejection(globalObject, queueOfRealm, scope, promise, cells[i + 1] == globalObject ? jsNull() : cells[i + 1]))
+                return;
+        }
+    });
+}
+
 void GlobalObject::handleRejectedPromises()
 {
+    auto endTurn = [&] ALWAYS_INLINE_LAMBDA {
+        if (JSC::threadsEnabled() && !vm().entryScope) [[unlikely]]
+            JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::DeferredErrors::endTurn>(vm());
+    };
     auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
     if (queue.isEmpty()) [[likely]]
-        return;
+        return endTurn();
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
-    auto countAsReporter = [&](int delta) {
-        if (virtual_machine.isThreadVM()) [[unlikely]]
-            Bun__JSThreads__countReporterOfRejections(WebCore::clientData(virtual_machine)->bunVM, delta);
-    };
-    countAsReporter(1);
-    auto uncount = makeScopeExit([&] { countAsReporter(-1); });
     do {
         // Move the whole list out under one cellLock, then iterate linearly —
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
@@ -4209,6 +4244,7 @@ void GlobalObject::handleRejectedPromises()
         JSC::MarkedArgumentBuffer rejectionOwners;
         queue.drainTo(owner, promises, rejectionOwners);
         RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
+        Vector<JSCell*> deferred;
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
@@ -4216,28 +4252,20 @@ void GlobalObject::handleRejectedPromises()
             if (JSC::threadsEnabled()) [[unlikely]] {
                 if (tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject()))
                     continue;
-                JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ThreadScheduler::waitForDeliveries>(virtual_machine, promise);
-                // This thread is being terminated. Nothing else ends that wait with an exception.
-                if (scope.exception())
-                    return;
-                if (promise->isHandled())
+                if (JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, shouldDeferRejection>(virtual_machine, promise)) {
+                    deferred.appendList<JSCell*>({ promise, rejectionOwners.at(i).getObject() ?: this });
                     continue;
+                }
             }
-            // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
-            if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
-                continue;
-
-            Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
-            if (auto ex = scope.exception()) {
-                if (virtual_machine.isTerminationException(ex)) [[unlikely]]
-                    return;
-                (void)scope.tryClearException();
-                this->reportUncaughtExceptionAtEventLoop(this, ex);
-            }
+            if (!reportRejection(this, m_aboutToBeNotifiedRejectedPromises, scope, promise, rejectionOwners.at(i)))
+                return;
         }
+        if (!deferred.isEmpty()) [[unlikely]]
+            JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, deferRejections>(this, m_aboutToBeNotifiedRejectedPromises, deferred);
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
     } while (!queue.isEmpty());
+    endTurn();
     // The loop may go to sleep without another microtask checkpoint.
     if (m_errorSettings && !virtual_machine.entryScope) [[unlikely]]
         JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ErrorSettings::endTurn>(virtual_machine);

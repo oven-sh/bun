@@ -27,7 +27,7 @@
 
 const { domainToASCII, domainToUnicode, idnaToASCII, isURL, urlToHttpOptions } = require("internal/url");
 const { validateString, validateObject } = require("internal/validators");
-const ObjectSetPrototypeOf = Object.setPrototypeOf;
+const StringPrototypeIndexOf = String.prototype.indexOf;
 
 declare global {
   namespace $Node {
@@ -245,7 +245,7 @@ Url.prototype.parse = function parse(
       if (simplePath[2]) {
         this.search = simplePath[2];
         if (parseQueryString) {
-          this.query = ObjectSetPrototypeOf(new URLSearchParams(this.search.slice(1)).toJSON(), null);
+          this.query = require("node:querystring").parse(this.search.slice(1));
         } else {
           this.query = this.search.slice(1);
         }
@@ -456,8 +456,7 @@ Url.prototype.parse = function parse(
     this.search = rest.substring(qm);
     this.query = rest.substring(qm + 1);
     if (parseQueryString) {
-      const query = this.query;
-      this.query = ObjectSetPrototypeOf(new URLSearchParams(query).toJSON(), null);
+      this.query = require("node:querystring").parse(this.query);
     }
     rest = rest.slice(0, qm);
   } else if (parseQueryString) {
@@ -710,8 +709,8 @@ Url.prototype.format = function format(this: $Node.Url) {
   }
 
   const thisQuery = this.query;
-  if (thisQuery && typeof thisQuery === "object" && Object.keys(thisQuery).length) {
-    query = new URLSearchParams(thisQuery).toString();
+  if (thisQuery && typeof thisQuery === "object") {
+    query = require("node:querystring").stringify(thisQuery);
   }
 
   var search = this.search || (query && "?" + query) || "";
@@ -740,10 +739,18 @@ Url.prototype.format = function format(this: $Node.Url) {
     search = "?" + search;
   }
 
-  pathname = pathname.replace(/[?#]/g, function (match) {
-    return encodeURIComponent(match);
-  });
-  search = search.replace(/#/g, "%23");
+  if (
+    typeof pathname !== "string" ||
+    StringPrototypeIndexOf.$call(pathname, "?") !== -1 ||
+    StringPrototypeIndexOf.$call(pathname, "#") !== -1
+  ) {
+    pathname = pathname.replace(/[?#]/g, function (match) {
+      return encodeURIComponent(match);
+    });
+  }
+  if (typeof search !== "string" || StringPrototypeIndexOf.$call(search, "#") !== -1) {
+    search = search.replace(/#/g, "%23");
+  }
 
   return protocol + host + pathname + search + hash;
 };

@@ -2142,6 +2142,25 @@ describe("bundler", () => {
       expect(seen).toEqual(["page"]);
     });
 
+    test.each([
+      [`import "page"; import text from "page?raw" with { type: "text" }`, ["html page", "text undefined"]],
+      [`import text from "page" with { type: "text" }; import "page?raw"`, ["html undefined", "text page"]],
+    ])("a page and its text do not share pluginData: %s", async (imports, expected) => {
+      const seen: string[] = [];
+      await build({ "entry.js": `${imports}; f(text)`, "a.html": `` }, (build, root) => {
+        build.onResolve({ filter: /^page/ }, ({ path }) => ({
+          path: join(root, "a.html"),
+          suffix: path.slice(4),
+          pluginData: path,
+        }));
+        build.onLoad({ filter: /\.html$/ }, args => {
+          seen.push(`${args.with?.type ?? "html"} ${args.pluginData}`);
+          return { contents: "export default 1", loader: "js" };
+        });
+      });
+      expect(seen.sort()).toEqual(expected);
+    });
+
     test("the server and the browser each get their own pluginData for one file", async () => {
       const files = {
         "entry.js": `import page from "./index.html"; import "./shared.js"; console.log(page)`,

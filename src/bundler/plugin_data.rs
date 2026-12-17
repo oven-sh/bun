@@ -6,7 +6,9 @@ use bun_resolver::PluginData;
 use bun_resolver::fs::PathResolverExt as _;
 use bun_threading::Guarded;
 
-use crate::bundle_v2::api::JSBundler::{Load, LoadOwner, Resolve, ResolveOwner, ResolveValue};
+use crate::bundle_v2::api::JSBundler::{
+    Load, LoadOwner, Resolve, ResolveOwner, ResolveValue, With,
+};
 
 #[derive(Default)]
 pub struct PluginDataSlots {
@@ -24,6 +26,13 @@ fn key(namespace: &[u8], path: &[u8]) -> Vec<u8> {
     match namespace {
         b"" => [b"file\0", path].concat(),
         _ => [namespace, b"\0", path].concat(),
+    }
+}
+
+fn append_attributes(key: &mut Vec<u8>, with: &With) {
+    for text in with.iter().flat_map(|(name, value)| [name, value]) {
+        key.push(0);
+        key.extend_from_slice(text);
     }
 }
 
@@ -48,14 +57,11 @@ impl PluginDataSlots {
             return;
         }
 
-        let path_len = key.len();
         let record = &resolve.import_record;
+        append_attributes(&mut key, &record.with);
+        let page_key_len = key.len();
         key.extend_from_slice(&[0, record.original_target as u8, record.kind as u8]);
         key.extend_from_slice(&answer.suffix);
-        for text in record.with.iter().flat_map(|(name, value)| [name, value]) {
-            key.push(0);
-            key.extend_from_slice(text);
-        }
         let mut first_answers = self.first_answers.lock();
         match first_answers.get(&key[..]) {
             Some(&first) => *self.free.lock() = resolve.returned_data.replace(first),
@@ -64,7 +70,7 @@ impl PluginDataSlots {
                 if answer.suffix.is_empty()
                     && bun_paths::fs::Path::init(&answer.path).loader(loaders) == Some(Loader::Html)
                 {
-                    self.resolved.lock().put(&key[..path_len], data);
+                    self.resolved.lock().put(&key[..page_key_len], data);
                 }
             }
         }
@@ -104,7 +110,10 @@ impl Load<'_> {
             return task.plugin_data;
         }
         let path = self.owner.path();
-        let key = key(path.namespace, path.text);
+        let mut key = key(path.namespace, path.text);
+        if matches!(self.owner, LoadOwner::Bundle(_)) {
+            append_attributes(&mut key, &self.owner.with().unwrap_or_default());
+        }
         slots.resolved.lock().get(&key[..]).copied()
     }
 }

@@ -558,6 +558,17 @@ describe.concurrent("an error beside a Thread that computes", () => {
     expect(await runProgram({ "main.mjs": start + main }, noTimer)).toEqual(ok);
   });
 
+  test("ends a Worker with code 1", async () => {
+    const main = `
+      if (isMainThread) {
+        const worker = new Worker(import.meta.filename);
+        worker.on("error", error => console.log(error.message)).on("exit", code => console.log(code));
+      } else {
+        (async () => (await new Promise(resolve => new Thread(() => setTimeout(resolve, 1))), fail()))();
+      }`;
+    expect(await runProgram({ "main.mjs": start + main })).toEqual({ stdout: "leaked\n1", stderr: "", exitCode: 0 });
+  });
+
   test("has its listener's jobs run on a Thread that awaits an import()", async () => {
     const main = `
       globalThis.loaded = Promise.withResolvers();

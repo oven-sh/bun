@@ -1099,6 +1099,11 @@ pub(crate) fn on_unhandled_rejection(
         return;
     }
 
+    // As on its Threads, where the same code may have run.
+    if vm.js_thread_group().is_some() {
+        vm.exit_handler.exit_code.set(1);
+    }
+
     // The realm that raised the error may be a node:vm context.
     let global_object = vm.global();
 

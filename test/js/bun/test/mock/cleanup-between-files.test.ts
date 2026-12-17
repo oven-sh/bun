@@ -383,6 +383,19 @@ describe("a spy that is restored while fake timers are on", () => {
     expect(globalThis[name].now()).toBe(5);
   });
 
+  test("useRealTimers() works after the test deleted `Date.prototype.constructor`", () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Date.prototype, "constructor")!;
+    const spy = spyOn(Date, "now");
+    jest.useFakeTimers();
+    spy.mockRestore();
+    delete (Date.prototype as any).constructor;
+    try {
+      expect(jest.useRealTimers()).toBe(jest);
+    } finally {
+      Object.defineProperty(Date.prototype, "constructor", descriptor);
+    }
+  });
+
   test("a spy that isn't restored comes back", () => {
     const spy = spyOn(globalThis, "setTimeout");
     jest.useFakeTimers();
@@ -394,24 +407,33 @@ describe("a spy that is restored while fake timers are on", () => {
 describe.each(["fetch", "crypto"] as const)("unstubAllGlobals() puts back what a restored spy on %s replaced", name => {
   test.each([1, 2])("after %d stubGlobal() call(s)", calls => {
     const real = globalThis[name];
-    const spy = spyOn(globalThis, name);
-    vi.stubGlobal(name, {});
-    spy.mockRestore();
-    if (calls === 2) vi.stubGlobal(name, {});
-    expect(vi.unstubAllGlobals()).toBe(vi);
-    expect(globalThis[name]).toBe(real);
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name)!;
+    try {
+      const spy = spyOn(globalThis, name);
+      vi.stubGlobal(name, {});
+      spy.mockRestore();
+      if (calls === 2) vi.stubGlobal(name, {});
+      expect(vi.unstubAllGlobals()).toBe(vi);
+      expect(globalThis[name]).toBe(real);
+    } finally {
+      Object.defineProperty(globalThis, name, descriptor);
+    }
   });
 });
 
 test.each([1, 2])(
   "unstubAllGlobals() removes a global that a restored spy added, after %d stubGlobal() call(s)",
   calls => {
-    const spy = spyOn(globalThis as any, "missingGlobal");
-    vi.stubGlobal("missingGlobal", {});
-    spy.mockRestore();
-    if (calls === 2) vi.stubGlobal("missingGlobal", {});
-    vi.unstubAllGlobals();
-    expect("missingGlobal" in globalThis).toBe(false);
+    try {
+      const spy = spyOn(globalThis as any, "missingGlobal");
+      vi.stubGlobal("missingGlobal", {});
+      spy.mockRestore();
+      if (calls === 2) vi.stubGlobal("missingGlobal", {});
+      vi.unstubAllGlobals();
+      expect("missingGlobal" in globalThis).toBe(false);
+    } finally {
+      delete (globalThis as any).missingGlobal;
+    }
   },
 );
 

@@ -830,8 +830,11 @@ impl FakeTimers {
             };
             // The spy put the real clock back when it was restored, and the test may have replaced that since.
             if matches!(api, Api::Date | Api::Performance) && real != original.get() {
+                let owner = api.owner(global);
                 let name = bun_core::String::static_(api.property());
-                if Bun__FakeTimers__getDirect(global, api.owner(global), &name) != fake.get() {
+                if !owner.is_object()
+                    || Bun__FakeTimers__getDirect(global, owner, &name) != fake.get()
+                {
                     continue;
                 }
             }

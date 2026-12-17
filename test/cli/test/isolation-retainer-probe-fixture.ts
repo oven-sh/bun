@@ -261,7 +261,7 @@ async function sampleStack() {
     const isInterior = ([, { word }]: (typeof candidates)[number]) =>
       Number(!holders.some(cell => cell.start === word));
     for (const [key, { address, word, times }] of candidates
-      .slice(0, 10)
+      .slice(0, 16)
       .sort((a, b) => isInterior(a) - isInterior(b))) {
       if (child.exitCode !== null) break;
       // A rare word is one that the collector was working on.

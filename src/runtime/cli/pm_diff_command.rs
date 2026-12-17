@@ -1312,7 +1312,7 @@ fn is_binary(path: &[u8], bytes: &[u8]) -> bool {
         && !path.ends_with(b".sh")
         && match bun_bundler::options::DEFAULT_LOADERS.get(bun_paths::extension(path)) {
             Some(loader) => matches!(loader, Loader::Wasm | Loader::Napi),
-            None => normalize::normalize(b"as.js", bytes, Default::default()).is_none(),
+            None => !normalize::can_run_as_js(bytes),
         }
 }
 

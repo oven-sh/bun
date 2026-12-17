@@ -5,6 +5,7 @@ use super::pm_diff_command::Threads;
 use super::pm_diff_relayout::relayout;
 use bun_alloc::Arena;
 use bun_ast::Symbol;
+use bun_js_parser::Purpose;
 use bun_sort::{SharedSort, SortByNumber};
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -137,6 +138,18 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
         was_minified: false,
         comments: Vec::new(),
     })
+}
+
+/// Each purpose rejects some files that can run.
+pub(crate) fn can_run_as_js(bytes: &[u8]) -> bool {
+    let _store = StoreScope::enter();
+    let arena = Arena::new();
+    let source = bun_ast::Source::init_path_string(b"as.js", bytes);
+    let (loader, options) = (bun_ast::Loader::Jsx, Options::default());
+    bytes.len() <= MAX_BYTES
+        && [Purpose::Compare { comments: None }, Purpose::Run]
+            .into_iter()
+            .any(|purpose| parse_for(purpose, &arena, &source, loader, options).is_some())
 }
 
 pub(crate) enum Pair {
@@ -545,6 +558,18 @@ fn parse_js<'a>(
     options: Options,
     comments: &'a Comments,
 ) -> Option<Box<bun_ast::Ast<'a>>> {
+    let comments = (options.relayout && options.source_map).then_some(comments);
+    let purpose = Purpose::Compare { comments };
+    parse_for(purpose, arena, source, loader, options)
+}
+
+fn parse_for<'a>(
+    purpose: Purpose<'a>,
+    arena: &'a Arena,
+    source: &'a bun_ast::Source<'a>,
+    loader: bun_ast::Loader,
+    options: Options,
+) -> Option<Box<bun_ast::Ast<'a>>> {
     let mut opts = bun_js_parser::ParserOptions::init(Default::default(), loader);
     // Print what is there: no dead-code removal, no macro execution, no import trimming.
     opts.features.dead_code_elimination = options.dce;
@@ -553,9 +578,7 @@ fn parse_js<'a>(
     opts.features.minify_syntax = options.minify_syntax;
     // A call marked `@__PURE__` still runs unless a bundler removes it, so it is not dead code.
     opts.ignore_dce_annotations = true;
-    opts.purpose = bun_js_parser::Purpose::Compare {
-        comments: (options.relayout && options.source_map).then_some(comments),
-    };
+    opts.purpose = purpose;
     // Accept the same syntax as the runtime.
     opts.features.top_level_await = true;
     opts.features.standard_decorators = !loader.is_typescript();

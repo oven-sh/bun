@@ -1720,7 +1720,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
   test("a NUL byte doesn't turn a file that's read as text into a binary file", async () => {
     const line = "exports.a = 1;\n";
     const more = `exports.b = require("child_process");\n`;
-    const text: Record<string, [string, string]> = {
+    const text: Record<string, string[]> = {
       "first.js": [line, "/* \0 */\n" + line + more],
       "both.js": ["// \0\n" + line, "// \0\n" + line + more],
       "types.d.ts": ["// \0\n", "// \0\nexport {};\n"],
@@ -1729,6 +1729,10 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "bin/run": ["#!/bin/sh\n# \0\n", "#!/bin/sh\n# \0\necho more\n"],
       // JavaScript, whatever the name says.
       "data.bin": ["/* \0 */ " + line, "/* \0 */ " + line + more],
+      "await-name.bin": ["/* \0 */ var await;" + line, "/* \0 */ var await;" + line + more],
+      "await-regex.bin": ["/* \0 */ await /a/;" + line, "/* \0 */ await /a/;" + line + more],
+      "html.bin": ["/* \0 */ <!--\n" + line, "/* \0 */ <!--\n" + line + more],
+      "macro.bin": [line, line + more].map(it => `/* \0 */ import a from "a" with { type: "macro" }; a();` + it),
       "notes.map": [`{"version";${line.trim()}}\n`, `{"version";${line.trim()}${more.trim()}}\n`],
     };
     const binary: Record<string, [string, string]> = {
@@ -1753,6 +1757,10 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "setup.sh": "+echo more",
       "bin/run": "+echo more",
       "data.bin": "+" + more.trim(),
+      "await-name.bin": "+" + more.trim(),
+      "await-regex.bin": "+" + more.trim(),
+      "html.bin": "+" + more.trim(),
+      "macro.bin": "+" + more.trim(),
       "notes.map": `+{"version";${line.trim()}${more.trim()}}`,
       "real.bin": true,
       "real.wasm": true,

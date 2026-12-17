@@ -484,13 +484,13 @@ describe.concurrent("WriteStream with a custom _write()", () => {
   it("may call the original without a callback", async () => {
     const script = `
       stream._write = function (chunk, encoding, callback) {
-        original.call(this, chunk, encoding);
+        original.call(this, chunk.toUpperCase(), encoding);
         callback();
       };
       stream.write("a");
       stream.write("b", logCallback("b"));
     `;
-    expect(await run(script)).toEqual({ stdout: "ab", log: ["b ok"], exitCode: 0 });
+    expect(await run(script)).toEqual({ stdout: "AB", log: ["b ok"], exitCode: 0 });
   });
 
   // Node aborts at the number.
@@ -534,10 +534,10 @@ describe.concurrent("WriteStream with a custom _write()", () => {
 
   it.each([`""`, `undefined`, `"utf8"`])("may call the original with the encoding %s", async encoding => {
     const script = `
-      stream._write = function (chunk, _, callback) { original.call(this, chunk, ${encoding}, callback); };
+      stream._write = function (chunk, _, callback) { original.call(this, chunk + chunk, ${encoding}, callback); };
       stream.write("\\u00e9", logCallback("written"));
     `;
-    expect(await run(script)).toEqual({ stdout: "\u00e9", log: ["written ok"], exitCode: 0 });
+    expect(await run(script)).toEqual({ stdout: "\u00e9\u00e9", log: ["written ok"], exitCode: 0 });
   });
 
   // Node writes them to the descriptor, through the _writev() of net.Socket.
@@ -632,6 +632,14 @@ describe.concurrent("WriteStream with a custom _write()", () => {
       ["error ERR_MULTIPLE_CALLBACK", "false"],
     ],
     [
+      "refuses a chunk that write() has not seen",
+      `stream._write = (chunk, encoding, callback) => setImmediate(callback, new Error("refused"));
+       require("stream").Writable.prototype.write.call(stream, "a", logCallback("a"));
+       stream.write("b", logCallback("b"));
+       await closed();`,
+      ["a refused", "b refused", "error refused", "false"],
+    ],
+    [
       "has refused the chunk of end()",
       `stream._write = (chunk, encoding, callback) => callback(new Error("refused"));
        stream.end("a");
@@ -650,51 +658,85 @@ describe.concurrent("WriteStream with a custom _write()", () => {
       `stream.write(chunk)`,
       `stream._write(chunk)`,
       `require("stream").Writable.prototype.write.call(stream, chunk)`,
-    ])("when the reader closes while a %s is pending", write => {
-    async function runAndCloseReader(beforeClose: string, afterClose: string) {
-      const script = `const chunk = Buffer.alloc(8 * 1024 * 1024); ${write}; ${beforeClose} log("pending"); ${afterClose}`;
-      const child = spawn(bunExe(), ["-e", program(script)], { stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
+    ])("while a %s is pending", write => {
+    async function runWithReader(action: "resume" | "destroy", before: string, after = "") {
+      const script = `const chunk = Buffer.alloc(4 * 1024 * 1024); ${write}; ${before} log("pending"); ${after}`;
+      using child = spawn(bunExe(), ["-e", program(script)], { stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
       const closed = once(child, "close");
       const log: string[] = [];
       for await (const line of createInterface({ input: child.stderr })) {
         log.push(line);
-        if (line === "pending") child.stdout.destroy();
+        if (line === "pending") child.stdout[action]();
       }
       return { log, exitCode: (await closed)[0] };
     }
     const error = expect.stringMatching(/^error (EPIPE|ENOTCONN|ECONNRESET)$/);
 
-    it("is destroyed if it was stored since", async () => {
+    it("is destroyed when the reader closes", async () => {
       expect(
-        await runAndCloseReader(
+        await runWithReader(
+          "destroy",
           `stream._write = (chunk, encoding, callback) => callback(); stream.write("a");`,
           `await closed(); stream.write("b", logCallback("b"));`,
         ),
       ).toEqual({ log: ["pending", error, "b ERR_STREAM_DESTROYED"], exitCode: 0 });
     });
 
-    it("is not destroyed if there is none", async () => {
-      expect(await runAndCloseReader(``, `process.on("exit", () => log(stream.destroyed));`)).toEqual({
+    it("is not destroyed when the reader closes if there is none", async () => {
+      expect(await runWithReader("destroy", `process.on("exit", () => log(stream.destroyed));`)).toEqual({
         log: ["pending", error, "false"],
         exitCode: 0,
       });
     });
+
+    it.each([
+      ["a chunk that goes to the original", `${passOn} stream.write(chunk); stream.write(chunk);`],
+      [
+        "a small chunk that it keeps",
+        `stream._write = (chunk, _, callback) => (release = callback); stream.write("a");`,
+      ],
+      ["no chunk", `stream._write = (chunk, _, callback) => callback(); stream.write("a");`],
+    ])("emits 'drain' once it holds nothing, with %s behind it", async (_, writeMore) => {
+      const { log, exitCode } = await runWithReader(
+        "resume",
+        `let release;
+         stream.on("drain", () => log("drain " + stream.writableLength));
+         process.once("beforeExit", () => release?.());
+         ${writeMore}`,
+      );
+      expect([...new Set(log)]).toEqual(["pending", "drain 0"]);
+      expect(exitCode).toBe(0);
+    });
   });
 
-  it("is not destroyed by 'finish'", async () => {
+  it.each(["end", "close"])("runs the callback of %s() when a write follows it", async end => {
+    const script = `
+      stream._write = function (...args) { setImmediate(() => original.apply(this, args)); };
+      stream.write("a");
+      const called = new Promise(resolve => stream.${end}(resolve));
+      stream.write("b", logCallback("b"));
+      await called;
+      log(stream.destroyed);
+    `;
+    const { log, ...rest } = await run(script);
+    expect(rest).toEqual({ stdout: "", exitCode: 0 });
+    expect(log.toSorted()).toEqual(["b ERR_STREAM_WRITE_AFTER_END", "error ERR_STREAM_WRITE_AFTER_END", "true"]);
+  });
+
+  // In Node 'finish' does not destroy it.
+  it.each([
+    `new Promise(resolve => stream.on("close", resolve).end("b"))`,
+    `new Promise(resolve => { stream.write("b"); stream.close(resolve); })`,
+    `require("stream/promises").pipeline(["b"], stream)`,
+  ])("is destroyed after %s, and leaves the descriptor open", async end => {
     const script = `
       ${passOn}
       stream.write("61", "hex");
-      await new Promise(resolve => stream.end(resolve));
-      await new Promise(resolve => setImmediate(resolve));
+      await ${end};
       log(stream.destroyed);
-      stream.write("b", logCallback("b"));
+      fs.writeSync(1, "c");
     `;
-    expect(await run(script)).toEqual({
-      stdout: "a",
-      log: ["false", "b ERR_STREAM_WRITE_AFTER_END", "error ERR_STREAM_WRITE_AFTER_END"],
-      exitCode: 0,
-    });
+    expect(await run(script)).toEqual({ stdout: "abc", log: ["true"], exitCode: 0 });
   });
 
   // Node says ERR_SOCKET_CLOSED.
@@ -772,6 +814,21 @@ describe.concurrent("WriteStream with a custom _write()", () => {
       pipeline(Readable.from(["b"]), process.stdout, logCallback("pipeline"));
     `;
     expect(await run(script)).toMatchObject({ log: ["pipeline ok"], exitCode: 0 });
+  });
+
+  // Node aborts at the number.
+  it("is not needed for process.stdout._write() to tell only its callback of a failure", async () => {
+    const script = `
+      process.stdout.on("error", logCallback("error"));
+      process.stdout._write(123, "buffer", logCallback("_write"));
+      log("returned");
+      process.stdout.write("a", logCallback("a"));
+    `;
+    expect(await run(script)).toEqual({
+      stdout: "a",
+      log: ["_write ERR_INVALID_ARG_TYPE", "returned", "a ok"],
+      exitCode: 0,
+    });
   });
 
   it("on the stdin of a child loses no chunk at destroy()", async () => {

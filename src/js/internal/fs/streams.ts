@@ -18,7 +18,17 @@ type FSStream = Omit<import("node:fs").ReadStream & import("node:fs").WriteStrea
   path: string | null | undefined;
   _write: import("node:fs").WriteStream["_write"] | null;
   _writev: import("node:fs").WriteStream["_writev"] | null;
-  _writableState?: { ending: boolean; destroyed: boolean };
+  _writableState?: {
+    ending: boolean;
+    destroyed: boolean;
+    errored: Error | null;
+    length: number;
+    needDrain: boolean;
+    autoDestroy: boolean;
+    decodeStrings: boolean;
+    onwrite: (err?: Error | null) => void;
+  };
+  _isStdio?: boolean;
   flags: string;
   mode: number;
   start: number;
@@ -605,14 +615,10 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
 function emitDrain(stream: FSStream) {
   const state = stream._writableState;
   if (state === undefined || !(state.ending || state.destroyed)) {
-    stream.emit("drain");
+    // Writable can have taken over meanwhile. It emits 'drain' once it holds nothing.
+    if (stream[kWriteMonkeyPatchDefense] && state!.length > 0) state!.needDrain = true;
+    else stream.emit("drain");
   }
-}
-
-function failPendingWrite(stream: FSStream, err) {
-  // Writable can have taken over meanwhile, and holds every later chunk of an errored stream that is not destroyed.
-  if (stream[kWriteMonkeyPatchDefense]) stream.destroy(err);
-  else require("internal/streams/destroy").errorOrDestroy(stream, err);
 }
 
 function toBuffer(chunk, encoding) {
@@ -690,7 +696,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
         },
         err => {
           if (cb) cb(err);
-          failPendingWrite(this, err);
+          require("internal/streams/destroy").errorOrDestroy(this, err);
         },
       );
       return false;
@@ -764,7 +770,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
           cb(err);
           // Node.js onwriteError: callback AND destroy are both invoked; the
           // callback is additive, not a replacement for the 'error' event.
-          failPendingWrite(this, err);
+          require("internal/streams/destroy").errorOrDestroy(this, err);
         },
       );
       return false; // Indicate backpressure
@@ -784,19 +790,13 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
 }
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
-function handWritesToWritable(stream: any, state: any) {
+function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"]) {
   // TODO: process.stdout, process.stderr and the stdin of a child process, which has no fd.
   if (state === undefined || stream._isStdio || stream.fd === null) return false;
   stream[kWriteMonkeyPatchDefense] = true;
-
-  // As on node's net.Socket: strings stay strings, and a failed write destroys the stream while 'finish' does not.
   state.decodeStrings = false;
-  const onwrite = state.onwrite;
-  state.onwrite = err => {
-    // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.
-    if (err || !state.writing) state.autoDestroy = true;
-    onwrite(err);
-  };
+  // An errored Writable that is not destroyed holds every later chunk forever.
+  state.autoDestroy = true;
   const errored = state.errored;
   if (errored) stream.destroy(errored);
   return true;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9f1306e11ba34c189ede8ff52ca6378b627ab59b9c3752f598d7d883739cfc90.
+// Written against that file with the SHA-256 b2bcaf42d1059300878ec6c47dedc64de6db893d3b9b84de78f4b5209a0f5d8d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -96,7 +96,6 @@ declare global {
       flush: boolean;
       bytesWritten: number;
       destroySoon: Writable["end"];
-      _isStdio?: boolean;
       [kWriteMonkeyPatchDefense]?: boolean;
     }
   }
@@ -766,14 +765,10 @@ function writevAll(
 function emitDrain(stream: $Node.WriteStream) {
   const state = stream._writableState;
   if (state === undefined || !(state.ending || state.destroyed)) {
-    stream.emit("drain");
+    // Writable can have taken over meanwhile. It emits 'drain' once it holds nothing.
+    if (stream[kWriteMonkeyPatchDefense] && state!.length > 0) state!.needDrain = true;
+    else stream.emit("drain");
   }
-}
-
-function failPendingWrite(stream: $Node.WriteStream, err: Error) {
-  // Writable can have taken over meanwhile, and holds every later chunk of an errored stream that is not destroyed.
-  if (stream[kWriteMonkeyPatchDefense]) stream.destroy(err);
-  else require("internal/streams/destroy").errorOrDestroy(stream, err);
 }
 
 function toBuffer(chunk: unknown, encoding: string) {
@@ -852,7 +847,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
         },
         err => {
           if (cb) cb(err);
-          failPendingWrite(this, err);
+          require("internal/streams/destroy").errorOrDestroy(this, err);
         },
       );
       return false;
@@ -936,7 +931,7 @@ function writeFast(
           cb(err);
           // Node.js onwriteError: callback AND destroy are both invoked; the
           // callback is additive, not a replacement for the 'error' event.
-          failPendingWrite(this, err);
+          require("internal/streams/destroy").errorOrDestroy(this, err);
         },
       );
       return false; // Indicate backpressure
@@ -961,15 +956,9 @@ function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStrea
   // TODO: process.stdout, process.stderr and the stdin of a child process, which has no fd.
   if (state === undefined || stream._isStdio || stream.fd === null) return false;
   stream[kWriteMonkeyPatchDefense] = true;
-
-  // As on node's net.Socket: strings stay strings, and a failed write destroys the stream while 'finish' does not.
   state.decodeStrings = false;
-  const onwrite = state.onwrite;
-  state.onwrite = err => {
-    // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.
-    if (err || !state.writing) state.autoDestroy = true;
-    onwrite(err);
-  };
+  // An errored Writable that is not destroyed holds every later chunk forever.
+  state.autoDestroy = true;
   const errored = state.errored;
   if (errored) stream.destroy(errored);
   return true;

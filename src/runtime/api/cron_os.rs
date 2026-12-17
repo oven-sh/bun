@@ -12,8 +12,8 @@ use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    EncodedSliceJsc as _, EventLoopHandle, GlobalRef, JSGlobalObject, JSPromiseStrong, JSValue,
-    JsCell, JsResult,
+    EncodedSliceJsc as _, EventLoopHandle, JSGlobalObject, JSPromiseStrong, JSValue, JsCell,
+    JsResult,
 };
 use bun_paths::Path;
 use bun_ptr::RefPtr;
@@ -192,7 +192,6 @@ impl OsJobs {
 pub(crate) struct OsJob {
     ref_count: Cell<u32>,
     promise: Cell<JSPromiseStrong>,
-    global: GlobalRef,
     _keep_alive: JsKeepAlive,
     /// Taken once the job has its turn.
     first: Cell<Option<Result<Command, Failure>>>,
@@ -219,7 +218,6 @@ impl OsJob {
         let job = RefPtr::new(OsJob {
             ref_count: Cell::new(1),
             promise: Cell::new(promise),
-            global: GlobalRef::from(global),
             _keep_alive: JsKeepAlive::active(),
             first: Cell::new(Some(first)),
             step: Cell::new(None),
@@ -370,14 +368,15 @@ impl OsJob {
         }) else {
             return;
         };
-        let global = job.global;
         let mut promise = job.promise.take();
+        let promise = promise.swap();
+        let global = promise.global();
         let _ = match result {
-            Ok(()) => promise.resolve(&global, JSValue::UNDEFINED),
+            Ok(()) => promise.resolve(global, JSValue::UNDEFINED),
             Err(failure) => {
                 let message = failure.to_string();
-                let error = EncodedSlice::utf8(message.as_bytes()).to_error_instance(&global);
-                promise.reject_with_async_stack(&global, Ok(error))
+                let error = EncodedSlice::utf8(message.as_bytes()).to_error_instance(global);
+                promise.reject_with_async_stack(global, Ok(error))
             }
         };
         if backend::EDITS_ONE_TABLE

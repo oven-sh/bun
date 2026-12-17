@@ -42,8 +42,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             f.set(SocketFlags::REJECT_UNAUTHORIZED, reject_unauthorized);
             f.insert(SocketFlags::NO_DELAY | SocketFlags::HELD_BY_SERVER);
         });
-        let global = config.handlers.global_object;
-        Self::data_set_cached(this.get_this_value(&global), &global, config.data);
+        let global = config.handlers.global();
+        Self::data_set_cached(this.get_this_value(global), global, config.data);
         this.as_ptr().cast()
     }
 
@@ -167,8 +167,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             return Ok(None);
         };
         // SAFETY: its ext holds only the ref on this socket. `forgetWebSocket` detaches it.
-        let adopted =
-            unsafe { adopt_into_web_socket(SSL, s, self.as_ctx_ptr().cast(), server, upgrade) };
+        let adopted = unsafe {
+            adopt_into_web_socket(global, SSL, s, self.as_ctx_ptr().cast(), server, upgrade)
+        };
         let Some(ws) = adopted else {
             return Ok(None);
         };
@@ -187,6 +188,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
 /// SAFETY: `s` is from `socket_for_web_socket`. Its ext holds only the ref on `handle`, which the WebSocket keeps as its socket data. `None` with nothing written.
 unsafe fn adopt_into_web_socket(
+    global: &JSGlobalObject,
     ssl: bool,
     s: &us_socket_t,
     handle: *mut c_void,
@@ -195,7 +197,8 @@ unsafe fn adopt_into_web_socket(
 ) -> Option<JSValue> {
     let handler = server.ws_package_handler()?;
     let context = server.ws_package_context(upgrade.behavior)?;
-    let ws = ServerWebSocket::init_for_ws_package(handler.get(), upgrade.websocket).payload_guard();
+    let ws = ServerWebSocket::init_for_ws_package(global, handler.get(), upgrade.websocket)
+        .payload_guard();
     // SAFETY: the caller's contract. `context` is for `WsPackageSocket`, a transparent wrapper of the type of `ws`.
     // `ws` is rooted by `init` until `on_close`, then by the stack frame of any event that `Close` is nested in.
     unsafe {
@@ -271,7 +274,7 @@ pub(crate) extern "C" fn Bun__NodeHTTPSocket__globalObject(
     handle: &SocketHandleRef,
 ) -> *const JSGlobalObject {
     with_handle!(handle, |this| core::ptr::from_ref::<JSGlobalObject>(
-        &this.get_handlers().global_object
+        this.get_handlers().global()
     ))
 }
 

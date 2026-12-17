@@ -101,8 +101,8 @@ impl PostgresSQLQuery {
     }
 
     /// Does nothing a second time.
-    pub(crate) fn reject(self: RefPtr<Self>, err: JSValue, global_object: &JSGlobalObject) {
-        let Some(this_value) = self.this_value.try_get() else {
+    pub(crate) fn reject(self: RefPtr<Self>, err: JSValue) {
+        let Some((this_value, global_object)) = self.this_value.try_wrapper_and_global() else {
             return;
         };
         let _downgrade = scopeguard::guard((), |_| self.this_value.downgrade());
@@ -319,7 +319,8 @@ impl PostgresSQLQuery {
         }
         // That code can have called `cancel()` or `run()`.
         if !matches!(self.place.get(), Place::New) {
-            return Err(global_object.throw_value(connection.cancelled_error(None)));
+            let error = PostgresSQLConnection::cancelled_error(global_object, None);
+            return Err(global_object.throw_value(error));
         }
 
         // A connection that failed or closed answers nothing: a query queued on it would hold the
@@ -347,9 +348,9 @@ impl PostgresSQLQuery {
         Ok(())
     }
 
-    pub fn cancel(&self, _: &mut JsScope<'_>) {
+    pub fn cancel(&self, cx: &mut JsScope<'_>) {
         match self.seat() {
-            Some(seat) => seat.cancel(),
+            Some(seat) => seat.cancel(cx.global()),
             // `run` refuses it from here on.
             None => self.place.set(Place::Ended),
         }

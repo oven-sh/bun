@@ -3932,7 +3932,6 @@ impl TestCommand {
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),
-                            global,
                             bun_test::ResultMsg::Start,
                         );
                     }

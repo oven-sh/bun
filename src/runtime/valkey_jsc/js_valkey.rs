@@ -12,8 +12,8 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::bun_string_jsc::create_utf8_for_js;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, GlobalRef, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue,
-    JsCell, JsResult, Strong,
+    self as jsc, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue, JsCell,
+    JsResult, Strong,
 };
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
@@ -206,8 +206,12 @@ impl JSValkeyClient {
         map.set(global_object, channel_name, handlers)
     }
 
-    fn on_message(&self, object: Object<'_>, data: &mut [RESPValue]) -> JsResult<()> {
-        let global_object = &self.global_object;
+    fn on_message(
+        &self,
+        global_object: &JSGlobalObject,
+        object: Object<'_>,
+        data: &mut [RESPValue],
+    ) -> JsResult<()> {
         let [channel, message, ..] = data else {
             return Ok(());
         };
@@ -251,8 +255,7 @@ pub(crate) struct JSValkeyClient {
     address: valkey::Address,
     tls: valkey::TLS,
     auto_flusher: AutoFlusher,
-    vm: &'static VirtualMachine,
-    pub(crate) global_object: GlobalRef,
+    pub(super) vm: &'static VirtualMachine,
     poll_ref: JsKeepAlive,
 
     /// `duplicate()` resolves with the client, `connect()` with the reply to HELLO.
@@ -383,7 +386,6 @@ impl JSValkeyClient {
             tls,
             auto_flusher: AutoFlusher::default(),
             vm: cx.global().bun_vm(),
-            global_object: GlobalRef::from(cx.global()),
             poll_ref: JsKeepAlive::default(),
             connection_promise_returns_client: Cell::new(false),
             _secure: JsCell::new(None),
@@ -663,7 +665,7 @@ impl JSValkeyClient {
     pub(crate) fn close(
         self: &RefPtr<Self>,
         this: JsWrapper<'_, Self>,
-        _: &mut JsScope<'_>,
+        cx: &mut JsScope<'_>,
     ) -> JsResult<()> {
         if self.client.get().is_dialing() {
             // From `checkServerIdentity`: TLS 1.3 has not sent the client certificate yet.
@@ -671,7 +673,7 @@ impl JSValkeyClient {
         }
         match self.client.with_mut(Client::close) {
             Close::Nothing => Ok(()),
-            Close::Socket => self.close_socket(uws::CloseCode::FastShutdown),
+            Close::Socket => self.close_socket(cx.global(), uws::CloseCode::FastShutdown),
             Close::Retry(attempt) => {
                 self.reconnect_timer.disarm();
                 self.on_lost(this.into(), attempt, None)
@@ -735,17 +737,20 @@ impl JSValkeyClient {
         if ms == 0 {
             return Ok(());
         }
+        let Some(hold) = self.dial.hold() else {
+            return Ok(());
+        };
         let (what, error) = if self.get_connected() {
             ("Idle", RedisError::IdleTimeout)
         } else {
             ("Connection", RedisError::ConnectionTimeout)
         };
         let message = format!("{what} timeout reached after {ms}ms");
-        self.fail_for_now(valkey_error_to_js(
-            &self.global_object,
-            message.as_bytes(),
-            error,
-        ))
+        let global = hold.object().global();
+        self.fail_for_now(
+            global,
+            valkey_error_to_js(global, message.as_bytes(), error),
+        )
     }
 
     /// The script that created the client is gone (its `Bun.ModuleGraph` was disposed).
@@ -782,11 +787,11 @@ impl JSValkeyClient {
         self.update_poll_ref(object);
         let hold = RefPtr::new(Hold::new(self, object));
         let dial = Dial {
-            hold: hold.as_non_null(),
+            hold: hold.clone(),
             attempt,
             failure: None,
         };
-        let Err((hold, failure)) = self.open_socket(hold) else {
+        let Err((hold, failure)) = self.open_socket(object.global(), hold) else {
             self.dial.set(dial);
             return self.reset_connection_timeout();
         };
@@ -798,11 +803,15 @@ impl JSValkeyClient {
             .enqueue_task(jsc::Task::from_boxed(task));
     }
 
-    fn dial_failure(&self, message: &str) -> Strong {
-        Strong::create(self.closed_error(message), &self.global_object)
+    fn dial_failure(global: &JSGlobalObject, message: &str) -> Strong {
+        Strong::create(Self::closed_error(global, message), global)
     }
 
-    fn open_socket(&self, hold: RefPtr<Hold>) -> Result<(), (RefPtr<Hold>, Option<Strong>)> {
+    fn open_socket(
+        &self,
+        global: &JSGlobalObject,
+        hold: RefPtr<Hold>,
+    ) -> Result<(), (RefPtr<Hold>, Option<Strong>)> {
         // What script of a disposed `Bun.ModuleGraph` starts does not start.
         if self.context_stopped() {
             return Err((hold, None));
@@ -831,9 +840,9 @@ impl JSValkeyClient {
                     self._secure.set(ctx.map(|ctx| (hash, ctx)));
                 }
                 let Some((_, secure)) = self._secure.get() else {
-                    let failure = self.dial_failure("Failed to create TLS context");
+                    let failure = Self::dial_failure(global, "Failed to create TLS context");
                     // Only the VM's termination fails a rejection, and that stays pending.
-                    let _ = self.fail(failure.get());
+                    let _ = self.fail(global, failure.get());
                     return Err((hold, Some(failure)));
                 };
                 Some(secure)
@@ -848,12 +857,15 @@ impl JSValkeyClient {
         };
         dialed.map_err(|hold| {
             let message = self.address.connect_error(bun_sys::last_error() as i32);
-            (hold, message.map(|message| self.dial_failure(&message)))
+            (
+                hold,
+                message.map(|message| Self::dial_failure(global, &message)),
+            )
         })
     }
 
     /// The close event has run when this returns; `Err` when it left a termination pending.
-    fn close_socket(&self, code: uws::CloseCode) -> JsResult<()> {
+    fn close_socket(&self, global: &JSGlobalObject, code: uws::CloseCode) -> JsResult<()> {
         let socket = self.socket.get();
         if socket.is_closed() {
             return Ok(());
@@ -864,7 +876,7 @@ impl JSValkeyClient {
         if code == uws::CloseCode::FastShutdown && !socket.is_closed() {
             socket.close(uws::CloseCode::Failure);
         }
-        if self.global_object.has_exception() {
+        if global.has_exception() {
             Err(bun_jsc::JsError::Thrown)
         } else {
             Ok(())
@@ -954,10 +966,11 @@ impl JSValkeyClient {
     }
 
     fn read(self: &RefPtr<Self>, object: Object<'_>, data: &[u8]) {
+        let global = object.global();
         let socket = *self.socket.get().socket();
         let mut input = self.client.with_mut(|client| client.feed(data));
         while let Some(event) = self.client.with_mut(|client| client.next_event(&mut input)) {
-            if let Err(err) = self.dispatch(object, event)
+            if let Err(err) = self.dispatch(global, object, event)
                 && jsc::task::report_error_or_terminate(self.vm.global(), err).is_err()
             {
                 return;
@@ -972,10 +985,10 @@ impl JSValkeyClient {
 
     fn dispatch(
         self: &RefPtr<Self>,
+        global: &JSGlobalObject,
         object: Object<'_>,
         event: Event<JSPromiseStrong>,
     ) -> JsResult<()> {
-        let global = &self.global_object;
         let _exit = match event {
             Event::Ignored | Event::Broken { .. } | Event::Busy(_) => None,
             _ => Some(self.vm.enter_event_loop_scope()),
@@ -984,11 +997,11 @@ impl JSValkeyClient {
             Event::Ignored | Event::PatternMessage => Ok(()),
             Event::Broken { message, error } => {
                 debug!("failed: {}: {:?}", bstr::BStr::new(&message), error);
-                self.fail(valkey_error_to_js(global, &message, error))
+                self.fail(global, valkey_error_to_js(global, &message, error))
             }
             Event::Busy(message) => {
                 let error = RedisError::ConnectionClosed;
-                self.fail_for_now(valkey_error_to_js(global, &message, error))
+                self.fail_for_now(global, valkey_error_to_js(global, &message, error))
             }
             Event::NotRestored { channel, message } => {
                 let (channel, message) = (bstr::BStr::new(&channel), bstr::BStr::new(&message));
@@ -1023,17 +1036,21 @@ impl JSValkeyClient {
                 let rejected = promise.reject(global, Ok(error));
                 undone.and(rejected)
             }
-            Event::Message(mut data) => self.on_message(object, &mut data),
+            Event::Message(mut data) => self.on_message(global, object, &mut data),
             Event::Subscribed(acked) => {
                 let count = object.subscription_count();
-                self.on_acked(acked, JSValue::js_number(f64::from(count)))
+                self.on_acked(global, acked, JSValue::js_number(f64::from(count)))
             }
-            Event::Unsubscribed(acked) => self.on_acked(acked, JSValue::UNDEFINED),
+            Event::Unsubscribed(acked) => self.on_acked(global, acked, JSValue::UNDEFINED),
         }
     }
 
-    fn on_acked(&self, acked: Acked<JSPromiseStrong>, for_channel: JSValue) -> JsResult<()> {
-        let global = &self.global_object;
+    fn on_acked(
+        &self,
+        global: &JSGlobalObject,
+        acked: Acked<JSPromiseStrong>,
+        for_channel: JSValue,
+    ) -> JsResult<()> {
         // Ahead of the microtasks that the caller's scope drains.
         self.send_next_command();
         match acked {
@@ -1055,7 +1072,7 @@ impl JSValkeyClient {
         // The channels to restore, ahead of the microtasks that the caller's scope drains.
         self.flush();
 
-        let global_object = &self.global_object;
+        let global_object = object.global();
         let this_value = object.to_js();
         let hello = match resp_value_to_js(hello, global_object) {
             Ok(hello) => hello,
@@ -1068,7 +1085,7 @@ impl JSValkeyClient {
                     Some(promise) => promise.reject(global_object, Ok(error)),
                     None => Ok(()),
                 };
-                let failed = self.fail(error);
+                let failed = self.fail(global_object, error);
                 return rejected.and(failed);
             }
         };
@@ -1089,37 +1106,41 @@ impl JSValkeyClient {
     }
 
     /// A rejection fails once the VM's termination is pending; the rest still has to go.
-    fn reject_all(&self, promises: Vec<JSPromiseStrong>, error: JSValue) -> JsResult<()> {
+    fn reject_all(
+        global: &JSGlobalObject,
+        promises: Vec<JSPromiseStrong>,
+        error: JSValue,
+    ) -> JsResult<()> {
         let mut result = Ok(());
         for mut promise in promises {
-            let rejected = promise.reject(&self.global_object, Ok(error));
+            let rejected = promise.reject(global, Ok(error));
             result = result.and(rejected);
         }
         result
     }
 
-    fn closed_error(&self, message: &str) -> JSValue {
+    fn closed_error(global: &JSGlobalObject, message: &str) -> JSValue {
         let error = RedisError::ConnectionClosed;
-        valkey_error_to_js(&self.global_object, message.as_bytes(), error)
+        valkey_error_to_js(global, message.as_bytes(), error)
     }
 
-    fn fail(&self, error: JSValue) -> JsResult<()> {
+    fn fail(&self, global: &JSGlobalObject, error: JSValue) -> JsResult<()> {
         let Some(pending) = self.client.with_mut(Client::fail) else {
             return Ok(());
         };
-        self.dial.fail(Strong::create(error, &self.global_object));
-        let rejected = self.reject_all(pending, error);
+        self.dial.fail(Strong::create(error, global));
+        let rejected = Self::reject_all(global, pending, error);
         // The one code whose close event has run when the call returns.
-        let closed = self.close_socket(uws::CloseCode::Failure);
+        let closed = self.close_socket(global, uws::CloseCode::Failure);
         rejected.and(closed)
     }
 
-    fn fail_for_now(&self, error: JSValue) -> JsResult<()> {
+    fn fail_for_now(&self, global: &JSGlobalObject, error: JSValue) -> JsResult<()> {
         if !self.client.with_mut(Client::abandon_handshake) {
-            return self.fail(error);
+            return self.fail(global, error);
         }
-        self.dial.fail(Strong::create(error, &self.global_object));
-        self.close_socket(uws::CloseCode::Failure)
+        self.dial.fail(Strong::create(error, global));
+        self.close_socket(global, uws::CloseCode::Failure)
     }
 
     fn on_lost(
@@ -1136,25 +1157,26 @@ impl JSValkeyClient {
             .with_mut(|client| client.lost(attempt, owner_is_gone));
         // It bounded the attempt that just ended.
         self.timer.disarm();
-        let closed = || self.closed_error("Connection closed");
+        let global = object.global();
+        let closed = || Self::closed_error(global, "Connection closed");
         match lost {
             Lost::ForGood {
                 reason,
                 pending,
                 undo,
             } => {
-                let undone = object.undo(&self.global_object, undo);
+                let undone = object.undo(global, undo);
                 let failure = || failure.map_or_else(closed, Strong::get);
                 let error = match reason {
                     Reason::Requested => closed(),
                     Reason::Final => failure(),
                     Reason::RetriesUsedUp => {
-                        let error = self.closed_error("Max reconnection attempts reached");
-                        error.put_non_enumerable(&self.global_object, b"cause", failure());
+                        let error = Self::closed_error(global, "Max reconnection attempts reached");
+                        error.put_non_enumerable(global, b"cause", failure());
                         error
                     }
                 };
-                self.reject_all(pending, error)?;
+                Self::reject_all(global, pending, error)?;
                 undone?;
                 self.on_closed(object, error)
             }
@@ -1163,9 +1185,9 @@ impl JSValkeyClient {
                 in_flight,
                 undo,
             } => {
-                let undone = object.undo(&self.global_object, undo);
+                let undone = object.undo(global, undo);
                 if !in_flight.is_empty() {
-                    self.reject_all(in_flight, closed())?;
+                    Self::reject_all(global, in_flight, closed())?;
                 }
                 undone?;
                 debug!("reconnect in {}ms", delay_ms);
@@ -1177,7 +1199,7 @@ impl JSValkeyClient {
     }
 
     fn on_closed(&self, object: Object<'_>, error: JSValue) -> JsResult<()> {
-        let global_object = &self.global_object;
+        let global_object = object.global();
         let this_value = object.to_js();
         if global_object.has_exception() {
             // `onclose` cannot be entered on top of what is already unwinding.
@@ -1334,9 +1356,8 @@ impl<const SSL: bool> SocketHandler<SSL> {
         bun_core::ip_address::strip_ipv6_brackets(hostname)
     }
 
-    fn fail_handshake_with_altname_error(this: &JSValkeyClient, hostname: &[u8]) -> JsResult<()> {
-        let err = this
-            .global_object
+    fn fail_handshake_with_altname_error(hold: &Hold, hostname: &[u8]) -> JsResult<()> {
+        let err = (hold.object().global())
             .err(
                 jsc::ErrorCode::TLS_CERT_ALTNAME_INVALID,
                 format_args!(
@@ -1345,7 +1366,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 ),
             )
             .to_js();
-        Self::fail_handshake(this, err)
+        Self::fail_handshake(hold, err)
     }
 
     fn on_handshake(
@@ -1381,7 +1402,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 // only reject the connection if reject_unauthorized == true
                 if ssl_error.error_no != 0 {
                     // Certificate chain validation failed.
-                    return Self::fail_handshake_with_verify_error(this, &ssl_error);
+                    return Self::fail_handshake_with_verify_error(hold, &ssl_error);
                 }
 
                 // Certificate chain is valid; verify the hostname matches the
@@ -1397,30 +1418,31 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 let identity_ok = hostname.is_empty()
                     || ssl.is_some_and(|ssl| uws::check_server_identity(ssl, hostname));
                 if !identity_ok {
-                    return Self::fail_handshake_with_altname_error(this, hostname);
+                    return Self::fail_handshake_with_altname_error(hold, hostname);
                 }
             }
             this.start();
         } else if let Some(in_flight) = this.client.with_mut(Client::session_broke) {
             // uSockets closes the socket next. No scope: script sees these once it has.
-            let global = &this.global_object;
+            let global = hold.object().global();
             let error = crate::socket::uws_jsc::verify_error_to_js(&ssl_error, global);
             this.dial.fail(Strong::create(error, global));
-            return this.reject_all(in_flight, error);
+            return JSValkeyClient::reject_all(global, in_flight, error);
         } else if ssl_error.error_no == uws::us_bun_verify_error_t::HOSTNAME_MISMATCH {
             // The same check, made inside the handshake (`server_identity`).
             let hostname = Self::configured_hostname(this);
-            return Self::fail_handshake_with_altname_error(this, hostname);
+            return Self::fail_handshake_with_altname_error(hold, hostname);
         } else if ssl_error.error_no == uws::us_bun_verify_error_t::PEER_DISCONNECTED {
             // How a full server looks over TLS.
-            let error = crate::socket::uws_jsc::verify_error_to_js(&ssl_error, &this.global_object);
+            let global = hold.object().global();
+            let error = crate::socket::uws_jsc::verify_error_to_js(&ssl_error, global);
             let _exit = this.vm.enter_event_loop_scope();
-            return this.fail_for_now(error);
+            return this.fail_for_now(global, error);
         } else {
             // if we are here is because the server rejected us, and the error_no is the cause of
             // this no matter if reject_unauthorized is false, because we were disconnected by the
             // server
-            return Self::fail_handshake_with_verify_error(this, &ssl_error);
+            return Self::fail_handshake_with_verify_error(hold, &ssl_error);
         }
         Ok(())
     }
@@ -1445,30 +1467,31 @@ impl<const SSL: bool> SocketHandler<SSL> {
             hostname
         };
         let socket = socket.into();
-        let verdict = server_identity::check(&this.global_object, callback, socket, ssl, hostname);
+        let global = hold.object().global();
+        let verdict = server_identity::check(global, callback, socket, ssl, hostname);
         // It closed this socket, and may have dialed the next.
-        if this.dial.hold() != Some(hold.into()) {
+        if this.dial.hold().map(|dial_hold| dial_hold.as_non_null()) != Some(hold.into()) {
             return Ok(());
         }
         match verdict {
             Ok(()) => this.start(),
-            Err(reason) => return Self::fail_handshake(this, reason.to_error().unwrap_or(reason)),
+            Err(reason) => return Self::fail_handshake(hold, reason.to_error().unwrap_or(reason)),
         }
         Ok(())
     }
 
     fn fail_handshake_with_verify_error(
-        this: &JSValkeyClient,
+        hold: &Hold,
         ssl_error: &uws::us_bun_verify_error_t,
     ) -> JsResult<()> {
         let ssl_js_value =
-            crate::socket::uws_jsc::verify_error_to_js(ssl_error, &this.global_object);
-        Self::fail_handshake(this, ssl_js_value)
+            crate::socket::uws_jsc::verify_error_to_js(ssl_error, hold.object().global());
+        Self::fail_handshake(hold, ssl_js_value)
     }
 
-    fn fail_handshake(this: &JSValkeyClient, err_value: JSValue) -> JsResult<()> {
-        let _exit = this.vm.enter_event_loop_scope();
-        this.fail(err_value)
+    fn fail_handshake(hold: &Hold, err_value: JSValue) -> JsResult<()> {
+        let _exit = hold.client.vm.enter_event_loop_scope();
+        hold.client.fail(hold.object().global(), err_value)
     }
 
     fn on_close(hold: &Hold, dial: Dial) -> JsResult<()> {
@@ -1488,7 +1511,8 @@ impl<const SSL: bool> SocketHandler<SSL> {
             code => this.address.lookup_error(code),
         };
         if let Some(message) = message {
-            dial.failure = Some(this.dial_failure(&message));
+            let global = hold.object().global();
+            dial.failure = Some(JSValkeyClient::dial_failure(global, &message));
         }
         Self::on_close(hold, dial)
     }

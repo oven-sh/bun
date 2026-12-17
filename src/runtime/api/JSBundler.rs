@@ -2318,7 +2318,7 @@ pub(crate) mod js_bundler {
             promise: strong,
             plugins: plugins.take(),
         };
-        JSBundleCompletionTask::schedule(config, log, global_this, context, owner, call);
+        JSBundleCompletionTask::schedule(config, log, global_this.bun_vm(), context, owner, call);
         Ok(promise)
     }
 

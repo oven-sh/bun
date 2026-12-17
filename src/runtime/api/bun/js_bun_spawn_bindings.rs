@@ -1098,7 +1098,6 @@ fn spawn_maybe_sync(
     // the struct once with its final field values, then fill in the
     // address-dependent fields (maxbufs, ipc_data on Windows) afterward.
     let subprocess_ref = bun_ptr::RefPtr::new(SubprocessT {
-        global_this: bun_ptr::BackRef::new(cx.global()),
         process,
         pid_rusage: Cell::new(None),
         // stdin/stdout/stderr are assigned immediately after this literal.

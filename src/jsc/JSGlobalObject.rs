@@ -28,52 +28,9 @@ use bun_core::{String as BunString, StringView};
 // ──────────────────────────────────────────────────────────────────────────────
 bun_opaque::opaque_handle! { pub struct JSGlobalObject; }
 
-/// VM-lifetime handle to a `JSGlobalObject`, stored as a raw pointer.
-///
-/// Replaces the `&'static`-lifetime `JSGlobalObject` borrows scattered across
-/// heap structs. `'static` was a lie — the global lives as long as its
-/// `VirtualMachine`, not the process — and the lie forced every constructor to
-/// erase a short-lived `&JSGlobalObject` to `'static`. `GlobalRef`
-/// centralises that one `unsafe` inside [`Deref`] (the global outlives any
-/// struct that holds a `GlobalRef`; see `LIFETIMES.tsv` JSC_BORROW), and the
-/// `From<&JSGlobalObject>` impl makes construction safe at every call site.
-///
-/// `Copy` so it drops in for the old reference fields; `!Send + !Sync` via
-/// `BackRef<JSGlobalObject>` (since `JSGlobalObject: !Sync`), matching
-/// `JSGlobalObject`'s own auto-traits (single JS thread).
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct GlobalRef(bun_ptr::BackRef<JSGlobalObject>);
-
-impl GlobalRef {
-    #[inline(always)]
-    pub fn new(global: &JSGlobalObject) -> Self {
-        Self(bun_ptr::BackRef::new(global))
-    }
-}
-
-impl core::ops::Deref for GlobalRef {
-    type Target = JSGlobalObject;
-    #[inline(always)]
-    fn deref(&self) -> &JSGlobalObject {
-        // Constructed only from a live `&JSGlobalObject`; the global is owned
-        // by the VM and outlives every JSC_BORROW holder (LIFETIMES.tsv).
-        // `BackRef::get` encapsulates the single deref for what was previously
-        // ~90 lifetime erasures to `'static`.
-        self.0.get()
-    }
-}
-
-impl From<&JSGlobalObject> for GlobalRef {
-    #[inline(always)]
-    fn from(g: &JSGlobalObject) -> Self {
-        Self::new(g)
-    }
-}
-
-impl core::fmt::Debug for GlobalRef {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("GlobalRef").field(&self.0).finish()
+impl AsRef<VM> for JSGlobalObject {
+    fn as_ref(&self) -> &VM {
+        self.vm()
     }
 }
 

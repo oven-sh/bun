@@ -129,8 +129,8 @@ impl crate::webcore::body::BodyOwnerJs for Request {
         js::stream_get_cached(this)
     }
     #[inline]
-    fn stream_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue) {
-        js::stream_set_cached(this, global, value)
+    fn stream_set_cached(this: JSValue, vm: &impl AsRef<bun_jsc::VM>, value: JSValue) {
+        js::stream_set_cached(this, vm, value)
     }
 }
 

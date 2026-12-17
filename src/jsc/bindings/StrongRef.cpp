@@ -48,18 +48,17 @@ static ALWAYS_INLINE StrongRootBlock* decodeStrongRefBlock(StrongRefImpl* ref)
     return reinterpret_cast<StrongRootBlock*>(slot - static_cast<uintptr_t>(decodeStrongRefIndex(ref)) * sizeof(StrongRootBlock::Slot) - StrongRootBlock::slotsOffset());
 }
 
-extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::VM& vm, JSC::EncodedJSValue encodedValue)
 {
-    auto& vm = JSC::getVM(globalObject);
     unsigned index;
     auto* block = StrongRootBlock::acquire(clientDataFast(vm), vm, index);
     block->set(vm, index, JSC::JSValue::decode(encodedValue));
     return encodeStrongRef(block, index);
 }
 
-extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::VM& vm, JSC::EncodedJSValue encodedValue)
 {
-    decodeStrongRefBlock(ref)->write(JSC::getVM(globalObject), decodeStrongRefIndex(ref), JSC::JSValue::decode(encodedValue));
+    decodeStrongRefBlock(ref)->write(vm, decodeStrongRefIndex(ref), JSC::JSValue::decode(encodedValue));
 }
 
 // The Rust caller (Strong.rs Impl::destroy) skips this call once

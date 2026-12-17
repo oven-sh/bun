@@ -465,13 +465,12 @@ impl FileSink {
         self.release_pipe_with(ReadableSinkController::detach);
     }
 
-    fn release_pipe_with(&self, detach: fn(JSValue, &JSGlobalObject) -> JsResult<()>) {
+    fn release_pipe_with(&self, detach: fn(JSValue) -> JsResult<()>) {
         let pipe = self.pipe.take();
         pipe.clear_slots();
-        let (Some(cell), Some(global)) = (pipe.cell(), self.js_global()) else {
-            return;
-        };
-        crate::dispatch::fold(detach(cell, global));
+        if let Some(cell) = pipe.cell() {
+            crate::dispatch::fold(detach(cell));
+        }
     }
 
     fn has_stream_error(&self) -> bool {
@@ -1137,6 +1136,9 @@ impl crate::webcore::sink::JsSinkType for FileSink {
 
     crate::impl_js_sink_forwarders!(start_takes_context);
 
+    fn end(&self, _: &JSGlobalObject) -> sys::Result<()> {
+        Self::end(self, None)
+    }
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         Self::end_from_js(self, cx)
     }
@@ -1333,7 +1335,7 @@ impl FileSink {
 
 impl FileSink {
     /// The JS pump finished: flush what it wrote and end. Does not ref or unref.
-    fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
+    fn handle_resolve_stream(&self) {
         if let Some(stream) = self.pipe.stream() {
             stream.done();
         }
@@ -1342,7 +1344,7 @@ impl FileSink {
             // A flush error is recorded in `stream_error` and reaches the done-promise.
             let _ = self.end(None);
         }
-        self.detach_js_controller(global_this);
+        self.detach_js_controller();
     }
 
     /// Does not ref or unref.
@@ -1358,24 +1360,24 @@ impl FileSink {
             self.done.set(true);
             self.writer.close(self);
         }
-        self.detach_js_controller(global_this);
+        self.detach_js_controller();
         aborted
     }
 
     /// The pump is over: a controller whose `onClose` could not run must not outlive this sink attached.
-    fn detach_js_controller(&self, global_this: &JSGlobalObject) {
+    fn detach_js_controller(&self) {
         if let streams::SourceHandle::JSController(cell) = self.source.get() {
             self.source.set(streams::SourceHandle::None);
-            crate::dispatch::fold(ReadableSinkController::detach(cell, global_this));
+            crate::dispatch::fold(ReadableSinkController::detach(cell));
         }
     }
 }
 
-pub(crate) fn on_resolve_stream(cx: &mut JsScope<'_>, _: JsLocal<'_>, context: *mut FileSink) {
+pub(crate) fn on_resolve_stream(_: &mut JsScope<'_>, _: JsLocal<'_>, context: *mut FileSink) {
     bun_core::scoped_log!(FileSink, "onResolveStream");
     // SAFETY: `pump_promise_ref` keeps `context` alive until a reaction takes it.
     let sink = unsafe { (*context).pump_promise_ref.take() }.expect("one reaction runs");
-    sink.handle_resolve_stream(cx.global());
+    sink.handle_resolve_stream();
 }
 
 pub(crate) fn on_reject_stream(
@@ -1525,7 +1527,7 @@ impl FileSink {
 
         let Some(promise) = promise_result.as_any_promise() else {
             // The pump ran to the end inside `assign_to_stream`.
-            self.handle_resolve_stream(global_this);
+            self.handle_resolve_stream();
             return Ok(promise_result);
         };
         match promise.status() {
@@ -1541,7 +1543,7 @@ impl FileSink {
             }
             bun_jsc::js_promise::Status::Fulfilled => {
                 // These don't ref().
-                self.handle_resolve_stream(global_this);
+                self.handle_resolve_stream();
             }
             bun_jsc::js_promise::Status::Rejected => {
                 // These don't ref().

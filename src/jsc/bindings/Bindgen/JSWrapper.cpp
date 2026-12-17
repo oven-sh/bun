@@ -142,6 +142,7 @@ extern "C" JSC::EncodedJSValue Bun__Bindgen__constructorForClass(JSC::JSGlobalOb
 
 extern "C" JSC::JSGlobalObject* Bun__Bindgen__globalObjectOf(JSC::JSObject* wrapper)
 {
+    ASSERT(wrapper->validateIsNotSweeping() && !wrapper->vm().heap.isShuttingDown());
     return wrapper->globalObject();
 }
 
@@ -153,15 +154,25 @@ extern "C" void Bun__Bindgen__notifyInitialized(JSC::JSGlobalObject* globalObjec
     vm.heap.reportExtraMemoryAllocated(cell, extraMemorySize);
 }
 
-extern "C" void Bun__Bindgen__setInternalField(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, uint32_t offset, JSC::EncodedJSValue value)
+extern "C" void Bun__Bindgen__setInternalField(JSC::VM& vm, JSC::JSCell* cell, uint32_t offset, JSC::EncodedJSValue value)
 {
     auto* field = reinterpret_cast<JSC::WriteBarrier<JSC::Unknown>*>(reinterpret_cast<uint8_t*>(cell) + offset);
-    field->set(JSC::getVM(globalObject), cell, JSC::JSValue::decode(value));
+    field->set(vm, cell, JSC::JSValue::decode(value));
 }
 
 extern "C" JSC::JSGlobalObject* Bun__Bindgen__defaultGlobalObject(JSC::JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject); }
 
-extern "C" JSC::JSGlobalObject* JSC__JSObject__realmMayBeNull(JSC::JSObject* object) { return object->realmMayBeNull(); }
+extern "C" JSC::JSGlobalObject* JSC__JSObject__realmMayBeNull(JSC::JSObject* object)
+{
+    ASSERT(object->validateIsNotSweeping() && !object->vm().heap.isShuttingDown());
+    return object->realmMayBeNull();
+}
+
+extern "C" JSC::JSGlobalObject* JSC__JSPromise__realm(JSC::JSPromise* promise)
+{
+    ASSERT(promise->validateIsNotSweeping() && !promise->vm().heap.isShuttingDown());
+    return promise->realm();
+}
 
 extern "C" bool Bun__Bindgen__mayHaveToStop(JSC::JSGlobalObject* globalObject)
 {

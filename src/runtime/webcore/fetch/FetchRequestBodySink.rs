@@ -1,7 +1,6 @@
 use core::cell::Cell;
 
 use bun_ptr::{CellExt as _, RefPtr};
-use bun_sys::Error as SysError;
 
 use crate::webcore::blob::SizeType as BlobSizeType;
 use crate::webcore::fetch::fetch_tasklet::FetchTasklet;
@@ -134,15 +133,14 @@ impl FetchRequestBodySink {
         ))
     }
 
-    pub(crate) fn end(&self, err: Option<SysError>) -> bun_sys::Result<()> {
-        let task = self.end_from_stream(err.map(StreamError::Error));
+    fn end(&self) {
+        let task = self.end_from_stream(None);
         debug_assert!(task.is_none());
-        bun_sys::Result::Ok(())
     }
 
     /// Native-path terminator called from `SinkHandle::end`. Carries the full
     /// `StreamError` so a JS-valued upstream error (e.g. fetch reset) reaches
-    /// `write_end_request(Some(js))` instead of being silently dropped to EOF.
+    /// the promise or the response body instead of being silently dropped to EOF.
     /// Returns the ref on the tasklet, which owns `self`. It can be the last ref.
     #[must_use]
     pub(crate) fn end_from_stream(&self, err: Option<StreamError>) -> Option<RefPtr<FetchTasklet>> {
@@ -159,7 +157,7 @@ impl FetchRequestBodySink {
             // it is still on the stack (FileReader.on_reader_error ref-leak).
             self.source.set(SourceHandle::None);
             let task = self.task.take()?;
-            task.write_end_request(err.map(|e| e.to_js(&task.global_this)));
+            task.write_end_request_from_stream(err);
             return Some(task);
         }
         // JS pump path: the assign_to_stream result handler releases `task`.
@@ -172,12 +170,12 @@ impl FetchRequestBodySink {
     }
 
     pub(crate) fn end_from_js(&self, _cx: &bun_jsc::JsThread<'_>) -> JSValue {
-        let _ = self.end(None);
+        self.end();
         JSValue::js_number(0.0)
     }
 
     /// HTTP-thread drain ack: resolves the pending write/flush promise and wakes source.ready().
-    pub(crate) fn on_drain(&self, _global_this: &JSGlobalObject) {
+    pub(crate) fn on_drain(&self) {
         bun_core::scoped_log!(FetchRequestBodySinkLog, "onDrain");
         self.pending_bytes.set(0);
         self.pending.run();
@@ -198,6 +196,10 @@ impl crate::webcore::sink::JsSinkType for FetchRequestBodySink {
 
     crate::impl_js_sink_forwarders!();
 
+    fn end(&self, _: &JSGlobalObject) -> bun_sys::Result<()> {
+        Self::end(self);
+        Ok(())
+    }
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
         Ok(Self::end_from_js(self, cx))
     }

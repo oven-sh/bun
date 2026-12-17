@@ -308,14 +308,14 @@ fn request_body_too_large() -> Body::ValueError {
 /// Fails an unread body that outgrew `maxRequestBodySize`, or a first read from an abort listener would find it empty.
 #[cold]
 #[inline(never)]
-fn fail_unread_oversized_body(body: Option<&mut Body::Value>, global_this: &JSGlobalObject) {
+fn fail_unread_oversized_body(body: Option<&mut Body::Value>) {
     if let Some(body) = body {
         let untouched = match body {
             Body::Value::Locked(locked) => !locked.has_consumer() && !locked.readable.has(),
             _ => false,
         };
         if untouched {
-            let _ = body.to_error_instance(request_body_too_large(), global_this);
+            let _ = body.to_error_instance(request_body_too_large());
         }
     }
 }
@@ -330,7 +330,7 @@ fn live_response<'r>(weak: &response::WeakRef) -> Option<&'r Response> {
 /// `Locked` body used. Non-generic and out of line: the eight `RequestContext`
 /// monomorphizations share one copy.
 #[inline(never)]
-fn release_body_stream(weak: &response::WeakRef, global_this: &JSGlobalObject) {
+fn release_body_stream(weak: &response::WeakRef) {
     let Some(mut response) = live_response(weak) else {
         return;
     };
@@ -340,7 +340,7 @@ fn release_body_stream(weak: &response::WeakRef, global_this: &JSGlobalObject) {
         return;
     }
     if let Some(stream) = response.get_body_readable_stream() {
-        response.detach_readable_stream(global_this);
+        response.detach_readable_stream(jsc::VirtualMachine::get());
         stream.done();
         // Settling a pending read allocates, which can collect the Response.
         let Some(live) = live_response(weak) else {
@@ -454,9 +454,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     pub(crate) fn set_signal_aborted(&self, reason: jsc::CommonAbortReason) {
         if let Some(signal) = self.signal.get() {
-            if let Some(server) = self.try_server() {
-                // server is a BACKREF — valid while this RequestContext is alive
-                let global = server.global_this();
+            // server is a BACKREF — valid while this RequestContext is alive
+            if let Some(server) = self.try_server()
+                && let Some(global) = server.js_value.try_global()
+            {
                 signal.signal(global, reason);
             }
         }
@@ -523,7 +524,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     /// Cancel the body of a Response the server will not transmit, unless a consumer or a reader holds it.
-    fn cancel_unread_body(response: &Response, global_this: &JSGlobalObject) {
+    fn cancel_unread_body(response: &Response) {
         match response.get_body_value() {
             // Nothing to release, and the handler can return this Response again.
             Body::Value::Null | Body::Value::Empty => return,
@@ -531,9 +532,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             _ => {}
         }
         if let Some(stream) = response.get_body_readable_stream() {
+            let global_this = stream.global();
             response.detach_readable_stream(global_this);
             // A locked stream belongs to its reader, which can be another Response's sink.
-            if !stream.is_locked(global_this) {
+            if !stream.is_locked() {
                 // Not `cancel()`: it skips a stream with no reader, which an unattached body is.
                 crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
             }
@@ -562,7 +564,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             None => value,
         };
         if let Some(response) = Response::from_js(&value) {
-            Self::cancel_unread_body(&response, global_this);
+            Self::cancel_unread_body(&response);
         }
     }
 
@@ -599,10 +601,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
     }
 
-    fn render_missing_invalid_response(&self, value: JSValue) {
-        let inspect_error = self
-            .try_server()
-            .and_then(|server| print_invalid_response_error(server.global_this(), value));
+    fn render_missing_invalid_response(&self, global_this: &JSGlobalObject, value: JSValue) {
+        let inspect_error = print_invalid_response_error(global_this, value);
         // Printing re-enters JS (getters, proxy
         // traps, Error.prepareStackTrace), which can synchronously abort or
         // end this request (e.g. AbortController.abort() inside a getter).
@@ -637,15 +637,15 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if value.is_empty_or_undefined_or_null() || !value.is_cell() {
-            self.render_missing_invalid_response(value);
+            self.render_missing_invalid_response(global_this, value);
             return;
         }
 
         let Some(response) = Response::from_js(&value) else {
-            self.render_missing_invalid_response(value);
+            self.render_missing_invalid_response(global_this, value);
             return;
         };
-        if self.reject_unsendable_response(response.status_code()) {
+        if self.reject_unsendable_response(global_this, response.status_code()) {
             return;
         }
         self.response_root.set(global_this, value);
@@ -656,12 +656,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     this: self,
                     response,
                 };
-                resp.run_corked_with_type(Self::do_render_head_response, &pair);
+                resp.run_corked_with_type(Self::do_render_head_response, &(pair, global_this));
             }
             return;
         }
 
-        self.render(response);
+        self.render(global_this, response);
     }
 
     #[inline]
@@ -763,7 +763,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // This is the owner's last exit: release it exactly like the settle paths do.
         if let Some(sink) = self.sink.take() {
             sink.finalize();
-            sink.source.take().detach(&sink.global_this.get());
+            sink.source.take().detach();
         }
 
         // Taken out to drop last: it can free the dev server, which `deferred_request` points into.
@@ -1349,10 +1349,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         let _base_ref = this.detach_response();
         let any_js_calls = core::cell::Cell::new(false);
-        let global_this = server.global_this();
         if reason == jsc::CommonAbortReason::RequestBodyTooLarge {
             this.flags.set_request_body_refused(true);
-            fail_unread_oversized_body(this.request_body_mut(), global_this);
+            fail_unread_oversized_body(this.request_body_mut());
             this.flags.set_has_written_status(true);
         }
         // This is a task in the event loop.
@@ -1370,6 +1369,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // if signal is not aborted, abort the signal
         if let Some(signal) = this.signal.take()
             && !signal.aborted()
+            && let Some(global_this) = server.js_value.try_global()
         {
             signal.signal(global_this, reason);
             any_js_calls.set(true);
@@ -1399,6 +1399,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
             if let Some(response) = this.response() {
                 if let Some(stream) = response.get_body_readable_stream() {
+                    let global_this = stream.global();
                     response.detach_readable_stream(global_this);
                     crate::dispatch::fold(stream.abort(global_this));
                     any_js_calls.set(true);
@@ -1420,7 +1421,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.unpipe();
         self.blob.with_mut(|b| b.detach());
         debug_assert!(self.server.is_some());
-        let global_this = self.server().global_this();
 
         #[cfg(debug_assertions)]
         {
@@ -1434,7 +1434,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // A stream pump that settles after this point finds no context
         // (`reclaim_promise_cell`), so its `handle_*_stream` cleanup never
         // runs: release the body's hold on the stream here.
-        release_body_stream(&self.response_weakref, global_this);
+        release_body_stream(&self.response_weakref);
 
         self.response_root.clear();
         self.response_weakref.set(response::WeakRef::EMPTY);
@@ -1454,6 +1454,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         if let Some(signal) = self.signal.take()
             && self.flags.aborted()
             && !signal.aborted()
+            && let Some(global_this) = self.server().js_value.try_global()
         {
             signal.signal(global_this, jsc::CommonAbortReason::ConnectionClosed);
         }
@@ -1631,15 +1632,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.end_request_streaming_and_drain();
     }
 
-    pub(crate) fn do_sendfile(&self, blob: Blob) {
+    pub(crate) fn do_sendfile(&self, global_this: &JSGlobalObject, blob: Blob) {
         let Some(resp) = self.resp_unless_aborted_or_ended() else {
             return;
         };
         if self.flags.has_sendfile_ctx() {
             return;
         }
-
-        let global_this = self.server().global_this();
 
         let (original_size, blob_offset) = (blob.size.get(), blob.offset.get());
         self.blob.set(AnyBlob::Blob(blob));
@@ -1784,7 +1783,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         });
     }
 
-    fn render_with_blob_from_body_value(&self) {
+    fn render_with_blob_from_body_value(&self, global_this: &JSGlobalObject) {
         if self.is_aborted_or_ended() {
             return;
         }
@@ -1794,7 +1793,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 if let AnyBlob::Blob(b) =
                     self.blob.replace(AnyBlob::InternalBlob(Default::default()))
                 {
-                    self.do_sendfile(b);
+                    self.do_sendfile(global_this, b);
                 }
             }
             return;
@@ -1817,7 +1816,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         stream_log!("aborted while attaching the stream");
         let _readable_ref = self.response_body_readable_stream_ref.take();
         if let Some(sink) = self.sink.take() {
-            sink.source.take().detach(global_this);
+            sink.source.take().detach();
             crate::dispatch::fold(stream.cancel(global_this));
             sink.mark_done();
             sink.finalize();
@@ -1865,12 +1864,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
     }
 
-    fn do_render_stream(pair: &StreamPair<'_, SSL_ENABLED, MUX>) {
+    fn do_render_stream(
+        &(ref pair, global_this): &(StreamPair<'_, SSL_ENABLED, MUX>, &JSGlobalObject),
+    ) {
         ctx_log!("doRenderStream");
         let this: &Self = pair.this;
         let stream = &pair.stream;
         debug_assert!(this.server.is_some());
-        let global_this = this.server().global_this();
 
         // Armed here, not in `to_async()`: `stop(true)` inside `pull()` must reach `on_abort`; see `end_already_responded_stream`.
         this.set_abort_handler();
@@ -1888,7 +1888,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // SAFETY: `on_abort` and `detach_response` clear the sink's `res`, and its `is_done()` is true once
             // the call in which the sink ends the response has returned.
             unsafe { uws::StoredResponse::new(resp) },
-            global_this,
         ));
         // SAFETY: the caller keeps the context alive until `source` is set. After that, `source` is detached
         // before the sink is dropped, and the sink is never dropped during a call from the controller.
@@ -1936,7 +1935,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // writing a second chunked last-chunk.
         if resp.has_responded() {
             stream_log!("done");
-            response_stream.source.take().detach(global_this);
+            response_stream.source.take().detach();
             this.sink.set(None);
             stream.done();
             this.response_body_readable_stream_ref
@@ -1947,7 +1946,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         if let Some(err_value) = assignment_result.to_error() {
             stream_log!("returned an error");
-            response_stream.source.take().detach(global_this);
+            response_stream.source.take().detach();
             this.sink.set(None);
             return this.handle_reject(err_value);
         }
@@ -2007,7 +2006,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         let body_value = this.response().unwrap().get_body_value();
                         *body_value = Body::Value::Locked(Body::PendingValue {
                             readable: readable_stream::Strong::init(*stream, global_this),
-                            ..Body::PendingValue::new(global_this)
+                            ..Default::default()
                         });
                         let cell = this.create_promise_cell(global_this);
                         effective_result.then_with_value(
@@ -2021,13 +2020,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     jsc::PromiseResult::Fulfilled(_) => {
                         stream_log!("promise Fulfilled");
                         let _readable_ref = this.response_body_readable_stream_ref.take();
-                        this.handle_resolve_stream();
+                        this.handle_resolve_stream(global_this);
                         stream.done();
                     }
                     jsc::PromiseResult::Rejected(err) => {
                         stream_log!("promise Rejected");
                         let _readable_ref = this.response_body_readable_stream_ref.take();
-                        this.handle_reject_stream(global_this, err);
+                        this.handle_reject_stream(err);
                         crate::dispatch::fold(stream.cancel(global_this));
                     }
                 }
@@ -2035,7 +2034,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             } else {
                 // if is not a promise we treat it as Error
                 stream_log!("returned an error");
-                response_stream.source.take().detach(global_this);
+                response_stream.source.take().detach();
                 this.sink.set(None);
                 return this.handle_reject(effective_result);
             }
@@ -2046,13 +2045,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let is_in_progress = response_stream.has_backpressure.get()
             || !(response_stream.wrote.get() == 0 && response_stream.buffer.len() == 0);
 
-        if !stream.is_locked(global_this) && !is_in_progress {
+        if !stream.is_locked() && !is_in_progress {
             if let Some(comparator) = WebCore::ReadableStream::from_js_direct(stream.value()) {
                 if core::mem::discriminant(&comparator.source().get())
                     == core::mem::discriminant(&stream.source().get())
                 {
                     stream_log!("is not locked");
-                    response_stream.source.take().detach(global_this);
+                    response_stream.source.take().detach();
                     response_stream.mark_done();
                     response_stream.finalize();
                     this.sink.set(None);
@@ -2064,7 +2063,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         stream_log!("is in progress, but did not return a Promise. Finalizing request context");
-        response_stream.source.take().detach(global_this);
+        response_stream.source.take().detach();
         crate::dispatch::fold(stream.cancel(global_this));
         response_stream.mark_done();
         response_stream.finalize();
@@ -2125,8 +2124,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // Reject a pending .text()/.json()/.blob()/... whose body never fully arrived.
         if let Some(body) = self.request_body_mut() {
             if matches!(body, Body::Value::Locked(_)) {
-                let global_this = self.server().global_this();
-                body.to_error_instance(self.request_body_error(), global_this)?;
+                body.to_error_instance(self.request_body_error())?;
                 any_js_calls = true;
             }
         }
@@ -2140,10 +2138,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 bytes.producer.set(WebCore::streams::SourceHandle::None);
                 // False unless `to_error_instance` above reached this same stream through the body.
                 if !bytes.has_received_last_chunk.get() {
-                    let global_this = self.server().global_this();
                     let mut err = self.request_body_error();
                     bytes.on_data(WebCore::streams::Result::Err(
-                        err.to_stream_error(global_this),
+                        err.to_stream_error(readable.global()),
                     ));
                     any_js_calls = true;
                 }
@@ -2189,7 +2186,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.resp.get().filter(|_| !self.is_aborted_or_ended())
     }
 
-    fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, MUX>) {
+    fn do_render_head_response(
+        &(ref pair, global_this): &(HeaderResponsePair<'_, SSL_ENABLED, MUX>, &JSGlobalObject),
+    ) {
         let this = pair.this;
         let response = &pair.response;
         let Some(resp) = this.resp.get() else {
@@ -2199,7 +2198,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         this.flags.set_needs_content_length(false);
         // Always this.renderMetadata() before sending the content-length or transfer-encoding header so status is sent first
 
-        this.set_response(response);
+        this.set_response(global_this, response);
 
         // `render` drops the body for a null-body status on GET, so HEAD must
         // not derive framing from that body (or the user headers) either
@@ -2209,13 +2208,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
-        let Some(server) = this.try_server() else {
+        if this.server.is_none() {
             // server detached?
             this.render_metadata();
             this.end_without_body(this.should_close_connection());
             return;
-        };
-        let global_this = server.global_this();
+        }
 
         // GET strips the handler's Content-Length / Transfer-Encoding and frames
         // from the body, so HEAD must too (RFC 9110 §9.3.2). Only a bodiless
@@ -2267,7 +2265,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 });
                 // `do_sendfile` opens the file like GET does and ends a HEAD response after the headers.
                 if this.blob.get().needs_to_read_file() {
-                    this.render_with_blob_from_body_value();
+                    this.render_with_blob_from_body_value(global_this);
                     return;
                 }
                 if this.range != RangeRequest::Raw::None && !this.honor_embedded_file_range() {
@@ -2282,7 +2280,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 this.render_metadata();
                 // HEAD never transmits the body.
                 if let Some(response) = this.response() {
-                    Self::cancel_unread_body(response, global_this);
+                    Self::cancel_unread_body(response);
                 }
                 let close_connection = this.should_close_connection();
                 this.end_head(|resp| resp.end_head_of_stream(close_connection));
@@ -2303,20 +2301,20 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// Drops the callback's result as for any aborted request; `set_abort_handler` delivers the missed close.
     #[cold]
-    fn on_connection_closed_during_dispatch(&self, this: &NewServer<SSL_ENABLED>, result: JSValue) {
+    fn on_connection_closed_during_dispatch(&self, global_this: &JSGlobalObject, result: JSValue) {
         ctx_log!("connection closed during dispatch");
-        self.discard_handler_result(this.global_this(), result);
+        self.discard_handler_result(global_this, result);
         self.set_abort_handler();
     }
 
     /// Ends `dispatch` with what the handler returned. `Some`: the request goes on asynchronously.
     pub(crate) fn respond(
         dispatch: Dispatch<SSL_ENABLED, MUX>,
-        server: &NewServer<SSL_ENABLED>,
+        global_this: &JSGlobalObject,
         request_value: JSValue,
         response_value: JSValue,
     ) -> Option<bun_ptr::BackRef<Self>> {
-        dispatch.on_response(server, request_value, response_value);
+        dispatch.on_response(global_this, request_value, response_value);
         if dispatch.flags.has_marked_complete() {
             return None;
         }
@@ -2347,7 +2345,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     // drain in the middle of the handler.
     fn on_response(
         &self,
-        this: &NewServer<SSL_ENABLED>,
+        global_this: &JSGlobalObject,
         request_value: JSValue,
         response_value: JSValue,
     ) {
@@ -2359,11 +2357,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
         if ctx.is_aborted_or_ended() {
-            ctx.discard_handler_result(this.global_this(), response_value);
+            ctx.discard_handler_result(global_this, response_value);
             return;
         }
         if ctx.resp.get().is_some_and(|resp| resp.is_closed()) {
-            ctx.on_connection_closed_during_dispatch(this, response_value);
+            ctx.on_connection_closed_during_dispatch(global_this, response_value);
             return;
         }
         // if you return a Response object or a Promise<Response>
@@ -2371,12 +2369,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // just ignore the Response object. It doesn't do anything.
         // it's better to do that than to throw an error
         if ctx.did_upgrade_web_socket() {
-            ctx.discard_handler_result(this.global_this(), response_value);
+            ctx.discard_handler_result(global_this, response_value);
             return;
         }
 
         if response_value.is_empty_or_undefined_or_null() {
-            ctx.render_missing_invalid_response(response_value);
+            ctx.render_missing_invalid_response(global_this, response_value);
             return;
         }
 
@@ -2386,7 +2384,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if let Some(response) = Response::from_js(&response_value) {
-            if ctx.reject_unsendable_response(response.status_code()) {
+            if ctx.reject_unsendable_response(global_this, response.status_code()) {
                 return;
             }
             ctx.response_root.clear();
@@ -2396,24 +2394,22 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         this: ctx,
                         response,
                     };
-                    resp.run_corked_with_type(Self::do_render_head_response, &pair);
+                    resp.run_corked_with_type(Self::do_render_head_response, &(pair, global_this));
                 }
                 return;
             } else {
-                ctx.protect_for_body_and_render(response);
+                ctx.protect_for_body_and_render(global_this, response);
             }
             return;
         }
 
-        let vm = this.vm();
-
         if let Some(promise) = response_value.as_any_promise() {
             // If we immediately have the value available, we can skip the extra event loop tick
-            match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+            match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
                 jsc::PromiseResult::Pending => {
-                    let cell = ctx.create_promise_cell(this.global_this());
+                    let cell = ctx.create_promise_cell(global_this);
                     response_value.then_with_value(
-                        this.global_this(),
+                        global_this,
                         cell,
                         Self::ON_RESOLVE,
                         Self::ON_REJECT,
@@ -2430,15 +2426,15 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     }
 
                     if fulfilled_value.is_empty_or_undefined_or_null() {
-                        ctx.render_missing_invalid_response(fulfilled_value);
+                        ctx.render_missing_invalid_response(global_this, fulfilled_value);
                         return;
                     }
                     let Some(response) = Response::from_js(&fulfilled_value) else {
-                        ctx.render_missing_invalid_response(fulfilled_value);
+                        ctx.render_missing_invalid_response(global_this, fulfilled_value);
                         return;
                     };
 
-                    if ctx.reject_unsendable_response(response.status_code()) {
+                    if ctx.reject_unsendable_response(global_this, response.status_code()) {
                         return;
                     }
 
@@ -2449,11 +2445,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                                 this: ctx,
                                 response,
                             };
-                            resp.run_corked_with_type(Self::do_render_head_response, &pair);
+                            resp.run_corked_with_type(
+                                Self::do_render_head_response,
+                                &(pair, global_this),
+                            );
                         }
                         return;
                     }
-                    ctx.protect_for_body_and_render(response);
+                    ctx.protect_for_body_and_render(global_this, response);
                     return;
                 }
                 jsc::PromiseResult::Rejected(err) => {
@@ -2466,10 +2465,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // A truthy non-Response, non-Error, non-Promise value (object, string,
         // number, ...). The async twin (`handle_resolve`) reports this via
         // `render_missing_invalid_response`; do the same on the sync path.
-        ctx.render_missing_invalid_response(response_value);
+        ctx.render_missing_invalid_response(global_this, response_value);
     }
 
-    pub(crate) fn handle_resolve_stream(&self) {
+    pub(crate) fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
         stream_log!("handleResolveStream");
 
         // endFromJS() can hit transport backpressure (common on QUIC right
@@ -2490,8 +2489,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     && self.resp.get().is_some()
                 {
                     stream_log!("handleResolveStream: waiting for pending flush");
-                    debug_assert!(self.server.is_some());
-                    let global_this = self.server().global_this();
                     let cell = self.create_promise_cell(global_this);
                     flush.then_with_value(
                         global_this,
@@ -2520,14 +2517,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             }
 
             sink.finalize();
-            sink.source.take().detach(&sink.global_this.get());
+            sink.source.take().detach();
         }
 
         debug_assert!(self.server.is_some());
-        // server is a BACKREF; `global_this()` returns a lifetime decoupled
-        // from `&self`.
-        let global_this = self.server().global_this();
-        release_body_stream(&self.response_weakref, global_this);
+        release_body_stream(&self.response_weakref);
         if let Some(resp) = self.response() {
             // Unlike the reject path: used whatever it held, not only when `Locked`.
             *resp.get_body_value() = Body::Value::Used;
@@ -2557,7 +2551,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     pub(crate) fn on_resolve_stream(
-        _: &mut JsScope<'_>,
+        cx: &mut JsScope<'_>,
         _: JsLocal<'_>,
         context: Option<RefPtr<Self>>,
     ) {
@@ -2566,11 +2560,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         };
         req.promise_cell.set(JSValue::ZERO);
-        req.handle_resolve_stream();
+        req.handle_resolve_stream(cx.global());
     }
 
     pub(crate) fn on_reject_stream(
-        cx: &mut JsScope<'_>,
+        _: &mut JsScope<'_>,
         err: JsLocal<'_>,
         context: Option<RefPtr<Self>>,
     ) {
@@ -2580,11 +2574,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         };
         req.promise_cell.set(JSValue::ZERO);
 
-        req.handle_reject_stream(cx.global(), err.to_js());
+        req.handle_reject_stream(err.to_js());
     }
 
     #[optimize(size)]
-    pub(crate) fn handle_reject_stream(&self, global_this: &JSGlobalObject, err: JSValue) {
+    pub(crate) fn handle_reject_stream(&self, err: JSValue) {
         stream_log!("handleRejectStream");
 
         let mut ended_response = false;
@@ -2601,10 +2595,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             let aborted = self.flags.aborted() || sink.is_aborted();
             self.flags.set_aborted(aborted);
             sink.finalize();
-            sink.source.take().detach(&sink.global_this.get());
+            sink.source.take().detach();
         }
 
-        release_body_stream(&self.response_weakref, global_this);
+        release_body_stream(&self.response_weakref);
 
         // aborted so call finalizeForAbort
         if self.is_aborted_or_ended() {
@@ -2672,10 +2666,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     #[cold]
-    fn refuse_used_body(&self) {
-        let js_err = self
-            .server()
-            .global_this()
+    fn refuse_used_body(&self, global_this: &JSGlobalObject) {
+        let js_err = global_this
             .err(
                 jsc::ErrorCode::BODY_ALREADY_USED,
                 format_args!(
@@ -2686,8 +2678,15 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.run_error_handler(js_err);
     }
 
-    pub(crate) fn do_render_with_body(
+    pub(crate) fn render_resolved_response_body(&self, value: &mut Body::Value) {
+        if let Some(global_this) = self.server().js_value.try_global() {
+            self.do_render_with_body(global_this, value, None);
+        }
+    }
+
+    fn do_render_with_body(
         &self,
+        global_this: &JSGlobalObject,
         value: *mut Body::Value,
         owned_readable: Option<WebCore::ReadableStream>,
     ) {
@@ -2700,7 +2699,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // A stream whose source finished in those microtasks is sent as bytes, with a Content-Length.
         value.lift_unread_stream();
-        let global_this = this.server().global_this();
         match value {
             Body::Value::Error(err_ref) => {
                 let js_err = err_ref.to_js(global_this);
@@ -2718,13 +2716,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 if this.is_aborted_or_ended() {
                     return;
                 }
-                this.refuse_used_body();
+                this.refuse_used_body(global_this);
                 return;
             }
             Body::Value::WTFStringImpl(_) | Body::Value::InternalBlob(_) | Body::Value::Blob(_) => {
                 // toBlobIfPossible checks for WTFString needing a conversion.
                 this.blob.set(value.use_as_any_blob_allow_non_utf8_string());
-                this.render_with_blob_from_body_value();
+                this.render_with_blob_from_body_value(global_this);
                 return;
             }
             Body::Value::Locked(lock) => {
@@ -2750,7 +2748,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 if let Some(stream) = readable_stream {
                     *value = Body::Value::Used;
 
-                    if stream.is_locked(global_this) {
+                    if stream.is_locked() {
                         stream_log!("was locked but it shouldn't be");
                         let err = jsc::SystemError {
                             code: BunString::static_(<&'static str>::from(
@@ -2793,7 +2791,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         | readable_stream::Source::JavaScript => {
                             if let Some(resp) = this.resp.get() {
                                 let pair = StreamPair { stream, this };
-                                resp.run_corked_with_type(Self::do_render_stream, &pair);
+                                resp.run_corked_with_type(
+                                    Self::do_render_stream,
+                                    &(pair, global_this),
+                                );
                             }
                             return;
                         }
@@ -2874,7 +2875,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
 
                 if lock.has_consumer() {
-                    this.refuse_used_body();
+                    this.refuse_used_body(global_this);
                     return;
                 }
 
@@ -2889,7 +2890,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         }
                     };
                     readable.ensure_still_alive();
-                    this.do_render_with_body(std::ptr::from_mut(value), None);
+                    this.do_render_with_body(global_this, std::ptr::from_mut(value), None);
                     return;
                 }
 
@@ -2898,7 +2899,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 let ctx = AnyRequestContextRef::new(AnyRequestContext::init(this.as_ctx_ptr()));
                 lock.set_on_receive_value(Body::OnReceiveValue::RenderResponse(
                     ctx,
-                    AnyRequestContextRef::do_render_with_body,
+                    AnyRequestContextRef::render_resolved_response_body,
                 ));
 
                 return;
@@ -2951,22 +2952,23 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
         if let Some(err) = err {
+            let Some(global_this) = this.server().js_value.try_global() else {
+                return this.close_incomplete_stream();
+            };
+            let js_err = err.to_js(global_this);
             // No status committed yet: the upstream producer (e.g. a
             // suspended `HTMLRewriter` transform whose async handler
             // rejected) failed before any bytes were emitted. Drop the
             // stream and hand the error to the server's `error()` hook so it
             // can supply the response.
             if !this.flags.has_written_status() {
-                let global_this = this.server().global_this();
-                let js_err = err.to_js(global_this);
                 this.response_body_readable_stream_ref
                     .set(readable_stream::Strong::Empty);
                 this.run_error_handler(js_err);
                 return;
             }
             // Committed status: report in both modes, then close.
-            let global_this = this.server().global_this();
-            if this.report_committed_body_error(err.to_js(global_this), true) {
+            if this.report_committed_body_error(js_err, true) {
                 return;
             }
             this.close_incomplete_stream();
@@ -3111,11 +3113,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         this.render_metadata();
 
         // A null-body status never transmits the body.
-        if let Some(server) = this.try_server()
-            && let Some(response) = this.response()
+        if let Some(response) = this.response()
             && matches!(response.get_body_value(), Body::Value::Locked(_))
         {
-            Self::cancel_unread_body(response, server.global_this());
+            Self::cancel_unread_body(response);
         }
 
         if status == 304 {
@@ -3130,7 +3131,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         this.render_bytes();
     }
 
-    pub(crate) fn do_render(&self) {
+    pub(crate) fn do_render(&self, global_this: &JSGlobalObject) {
         ctx_log!("doRender");
 
         if self.is_aborted_or_ended() {
@@ -3144,7 +3145,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 owned_readable,
             )
         };
-        self.do_render_with_body(value, owned_readable);
+        self.do_render_with_body(global_this, value, owned_readable);
     }
 
     #[optimize(size)]
@@ -3186,15 +3187,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     ///
     /// Takes the status, not the Response: `run_error_handler` below runs user
     /// JS, which may write through the cell pointer the caller holds.
-    fn reject_unsendable_response(&self, status: u16) -> bool {
+    fn reject_unsendable_response(&self, global_this: &JSGlobalObject, status: u16) -> bool {
         if HTTPStatusText::is_sendable(status) {
             return false;
         }
-        let Some(server) = self.try_server() else {
+        if self.server.is_none() {
             self.render_production_error(500);
             return true;
-        };
-        let global_this = (*server).global_this();
+        }
         let err = global_this.create_error_instance(format_args!(
             "Cannot send a Response with status {status}. HTTP status codes must be between 100 and 999 (Response.error() returns status 0).",
         ));
@@ -3217,11 +3217,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     #[optimize(size)]
     fn finish_running_error_handler(&self, value: JSValue, status: u16) {
         self.forbid_upgrade();
-        let Some(server) = self.try_server() else {
+        let server = self.try_server();
+        let Some((server, global_this)) =
+            (server.as_deref()).and_then(|server| Some((server, server.js_value.try_global()?)))
+        else {
             return self.render_production_error(status);
         };
-        let server = &*server;
-        let global_this = server.global_this();
         let vm = server.vm();
         // A missing or unreadable `Bun.file()` isn't an unhandled error, so it gets no dev error page and leaves the exit code alone.
         if matches!(status, 403 | 404) {
@@ -3264,27 +3265,24 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         status: u16,
     ) {
         jsc::mark_binding!();
-        if let Some(server) = self.try_server() {
-            let server = &*server;
+        if let Some(server) = self.try_server()
+            && let Some((server_js, global_this)) = server.js_value.try_wrapper_and_global()
+        {
             let on_error = server.config().on_error;
             if !on_error.is_empty() && !self.flags.has_called_error_handler() {
                 self.flags.set_has_called_error_handler(true);
                 let result = on_error
-                    .call(
-                        server.global_this(),
-                        server.js_value.get_or_undefined(),
-                        &[value],
-                    )
-                    .unwrap_or_else(|err| server.global_this().take_exception(err));
+                    .call(global_this, server_js, &[value])
+                    .unwrap_or_else(|err| global_this.take_exception(err));
                 let _keep = jsc::EnsureStillAlive(result);
                 // error() may have ended the request or called server.upgrade(req),
                 // either of which already released this context's ref.
                 if self.is_aborted_or_ended() || self.did_upgrade_web_socket() {
-                    self.discard_handler_result(server.global_this(), result);
+                    self.discard_handler_result(global_this, result);
                     return;
                 }
                 if self.resp.get().is_some_and(|resp| resp.is_closed()) {
-                    self.on_connection_closed_during_dispatch(server, result);
+                    self.on_connection_closed_during_dispatch(global_this, result);
                     return;
                 }
                 if !result.is_empty_or_undefined_or_null() {
@@ -3292,7 +3290,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         self.finish_running_error_handler(err, 500);
                         return;
                     } else if let Some(promise) = result.as_any_promise() {
-                        self.process_on_error_promise(result, promise, value, status);
+                        self.process_on_error_promise(global_this, result, promise, value, status);
                         return;
                     } else if let Some(response) = Response::from_js(&result) {
                         // An unsendable Response from the error handler itself
@@ -3304,7 +3302,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                             // path does or the deferred flush can read a
                             // collected weakref.
                             self.response_root.clear();
-                            self.protect_for_body_and_render(response);
+                            self.protect_for_body_and_render(global_this, response);
                             return;
                         }
                     }
@@ -3318,27 +3316,21 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     #[optimize(size)]
     fn process_on_error_promise(
         &self,
+        global_this: &JSGlobalObject,
         promise_js: JSValue,
         promise: jsc::AnyPromise,
         value: JSValue,
         status: u16,
     ) {
         let ctx = self;
-        debug_assert!(ctx.server.is_some());
-        let server = ctx.server();
-        let vm = server.vm();
 
-        match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+        match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
             jsc::PromiseResult::Pending => {
-                let error = bun_jsc::strong::Optional::create(value, server.global_this());
+                let error = bun_jsc::strong::Optional::create(value, global_this);
                 ctx.deferred_error.set(Some((error, status)));
-                let cell = ctx.create_promise_cell(server.global_this());
-                promise_js.then_with_value(
-                    server.global_this(),
-                    cell,
-                    Self::ON_RESOLVE,
-                    Self::ON_REJECT,
-                ); // TODO: properly propagate exception upwards
+                let cell = ctx.create_promise_cell(global_this);
+                // TODO: properly propagate exception upwards
+                promise_js.then_with_value(global_this, cell, Self::ON_RESOLVE, Self::ON_REJECT);
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
                 let Some(response) = Response::from_js(&fulfilled_value) else {
@@ -3352,7 +3344,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
 
                 ctx.response_root.clear();
-                ctx.protect_for_body_and_render(response);
+                ctx.protect_for_body_and_render(global_this, response);
                 return;
             }
             jsc::PromiseResult::Rejected(err) => {
@@ -3417,16 +3409,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.do_write_status(status);
         }
 
-        if let Some(cookies) = self.cookies.replace(None) {
-            let server = self.server();
-            let global_this = server.global_this();
+        if let Some(cookies) = self.cookies.replace(None)
+            && let Some(global_this) = self.server().js_value.try_global()
+        {
             let resp = self.resp.get().expect("infallible: resp bound");
             // The status line is already written, so report the error and send the response
             // without that Set-Cookie header.
             if let Err(err) = cookies.write(global_this, resp) {
-                server
-                    .vm()
-                    .run_error_handler(global_this.take_exception(err), None);
+                (self.server().vm()).run_error_handler(global_this.take_exception(err), None);
             }
         }
         let blob = self.blob.get();
@@ -3539,7 +3529,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// Replace the tracked Response. Drops the previous weak ref (if any)
     /// before taking a new one so the old Response's allocation can be
     /// freed once its own strong refs go to zero.
-    fn set_response(&self, response: &WrapperGuard<'_, Response>) {
+    fn set_response(&self, global_this: &JSGlobalObject, response: &WrapperGuard<'_, Response>) {
         let ptr = response.as_ptr();
         if self.response_weakref.get() == NonNull::new(ptr) {
             return;
@@ -3547,11 +3537,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // SAFETY: every caller got the guard from `from_js`, so this is the pointer of the ref that the wrapper holds.
         self.response_weakref
             .set(unsafe { response::WeakRef::init_ref(ptr) });
-        let global_this = self.server().global_this();
         crate::dispatch::fold(response.prepare_headers_for_send(global_this));
     }
 
-    fn render(&self, response: WrapperGuard<'_, Response>) {
+    fn render(&self, global_this: &JSGlobalObject, response: WrapperGuard<'_, Response>) {
         ctx_log!("render");
         self.forbid_upgrade();
 
@@ -3564,27 +3553,31 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     this: self,
                     response,
                 };
-                resp.run_corked_with_type(Self::do_render_head_response, &pair);
+                resp.run_corked_with_type(Self::do_render_head_response, &(pair, global_this));
             }
             return;
         }
 
-        self.set_response(&response);
+        self.set_response(global_this, &response);
 
         if HTTPStatusText::is_null_body(response.status_code()) {
             self.do_render_null_body_status();
             return;
         }
 
-        self.do_render();
+        self.do_render(global_this);
     }
 
     /// [`Self::render`] for the Response a handler just returned. A file or
     /// streaming body is still being sent after this frame returns, so for
     /// those `response_root` roots the wrapper first; in-memory bodies leave
     /// it unrooted.
-    fn protect_for_body_and_render(&self, response: WrapperGuard<'_, Response>) {
-        self.set_response(&response);
+    fn protect_for_body_and_render(
+        &self,
+        global_this: &JSGlobalObject,
+        response: WrapperGuard<'_, Response>,
+    ) {
+        self.set_response(global_this, &response);
         let body_value = response.get_body_value();
         let sent_after_return = match body_value {
             Body::Value::Blob(blob) => shim::blob_needs_to_read_file(blob),
@@ -3592,10 +3585,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             _ => false,
         };
         if sent_after_return {
-            self.response_root
-                .set(self.server().global_this(), response.to_js());
+            self.response_root.set(global_this, response.to_js());
         }
-        self.render(response);
+        self.render(global_this, response);
     }
 
     pub(crate) fn on_buffered_body_chunk(this: *mut Self, chunk: &[u8], last: bool) {
@@ -3613,9 +3605,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // We have to ignore those chunks unless it's the last one
             return;
         }
-        let server = this.server();
-        let vm = server.vm();
-        let global_this = server.global_this();
+        let vm = this.server().vm();
 
         // After the user does request.body,
         // if they then do .text(), .arrayBuffer(), etc
@@ -3676,8 +3666,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
                 {
                     let _exit = vm.enter_event_loop_scope();
-                    let context = this.script_context();
-                    let _ = body.fulfill(bytes, &global_this.js_thread(context)); // TODO: properly propagate exception upwards
+                    let _ = body.fulfill(bytes, this.script_context()); // TODO: properly propagate exception upwards
                 }
                 // A complete body belongs to the `Request` alone, so ending the request can't fail it.
                 this.request_body_take_unref();
@@ -3815,12 +3804,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     /// Allocates no buffer before the first chunk: the client can lie about the size, or abort.
-    pub(crate) fn pending_request_body(&self, global_this: &JSGlobalObject) -> Body::Value {
+    pub(crate) fn pending_request_body(&self) -> Body::Value {
         Body::Value::Locked(Body::PendingValue {
             body_source: Some(Body::BodySourceHandle::ServerRequestBody(
                 AnyRequestContext::init(self.as_ctx_ptr()),
             )),
-            ..Body::PendingValue::new(global_this)
+            ..Default::default()
         })
     }
 

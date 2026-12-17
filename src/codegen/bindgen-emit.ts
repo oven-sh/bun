@@ -3055,7 +3055,7 @@ ${
         unsafe { bindgen::internal_field_at(this_value, ${offset}) }
     }
     #[inline]
-    pub fn ${id}_set_cached(this_value: JSValue, global: &JSGlobalObject, value: JSValue) {
+    pub fn ${id}_set_cached(this_value: JSValue, vm: &impl AsRef<bun_jsc::VM>, value: JSValue) {
         debug_assert!(!${fromJS}(this_value).is_null());
 ${type.getters
   .filter(getter => getter.internalField === field && checkedWordsOf(getter.type) !== null)
@@ -3064,13 +3064,13 @@ ${type.getters
       `        let value = bindgen::hold_cached_to_declared_type(value, ${rustDeclaredWords(checkedWordsOf(getter.type)!, { member: `${type.name}.${getter.name}` }, 8)});\n`,
   )
   .join("")}        ${safety}
-        unsafe { bindgen::set_internal_field_at(this_value, global, ${offset}, value) }
+        unsafe { bindgen::set_internal_field_at(this_value, vm, ${offset}, value) }
     }
     /// Reads and clears it.
     #[inline]
-    pub fn ${id}_take_cached(this_value: JSValue, global: &JSGlobalObject) -> Option<JSValue> {
+    pub fn ${id}_take_cached(this_value: JSValue, vm: &impl AsRef<bun_jsc::VM>) -> Option<JSValue> {
         let value = ${id}_get_cached(this_value)?;
-        ${id}_set_cached(this_value, global, JSValue::ZERO);
+        ${id}_set_cached(this_value, vm, JSValue::ZERO);
         Some(value)
     }
 `;

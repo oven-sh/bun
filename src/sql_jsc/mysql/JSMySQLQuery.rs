@@ -10,7 +10,7 @@ use crate::shared::query_ctor_args;
 use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::RefPtr;
 use bun_sql::mysql::protocol::any_mysql_error::{self as AnyMySQLError};
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, set_statement_id};
@@ -31,7 +31,6 @@ bun_core::define_scoped_log!(debug, MySQLQuery, visible);
 pub struct JSMySQLQuery {
     pub(crate) this_value: JsRef,
     ref_count: Cell<u32>,
-    global_object: BackRef<JSGlobalObject>,
     query: bun_core::String,
     state: JsCell<State>,
     pub(crate) bigint: bool,
@@ -121,7 +120,6 @@ impl JSMySQLQuery {
         let this = RefPtr::new(Self {
             this_value: JsRef::empty(),
             ref_count: Cell::new(1),
-            global_object: BackRef::new(global_this),
             query,
             state: JsCell::new(State::New),
             bigint,
@@ -176,12 +174,12 @@ impl JSMySQLQuery {
         Ok(())
     }
 
-    pub fn cancel(&self, _: &mut JsScope<'_>) {
+    pub fn cancel(&self, cx: &mut JsScope<'_>) {
         let _entered = VirtualMachine::get().enter_event_loop_scope_without_checkpoint();
         // The queue drops a request that ended when it gets to it.
         self.reject_when(
             State::cancel,
-            self.error_to_js(AnyMySQLError::Error::QueryCancelled),
+            Self::error_to_js(cx.global(), AnyMySQLError::Error::QueryCancelled),
         );
     }
 
@@ -208,25 +206,22 @@ impl JSMySQLQuery {
     }
 
     pub fn set_pending_value_from_js(&self, value: JsLocal<'_>) {
-        self.set_pending_value(value.to_js());
+        self.set_pending_value(VirtualMachine::get(), value.to_js());
     }
 
-    fn last_insert_id_to_js(&self, value: u64) -> JsResult<JSValue> {
+    fn last_insert_id_to_js(&self, global: &JSGlobalObject, value: u64) -> JsResult<JSValue> {
         if value <= bun_jsc::MAX_SAFE_INTEGER as u64 {
             return Ok(JSValue::js_number_from_uint64(value));
         }
         if self.bigint {
-            return JSValue::from_uint64_no_truncate(self.global_object(), value);
+            return JSValue::from_uint64_no_truncate(global, value);
         }
         let mut buffer = bun_core::fmt::ItoaBuf::new();
-        bun_string_jsc::create_utf8_for_js(
-            self.global_object(),
-            bun_core::fmt::itoa(&mut buffer, value),
-        )
+        bun_string_jsc::create_utf8_for_js(global, bun_core::fmt::itoa(&mut buffer, value))
     }
 
     /// `result.statement`, or the number that `describe_result` makes it for.
-    fn description(&self, has_columns: bool) -> JsResult<JSValue> {
+    fn description(&self, global: &JSGlobalObject, has_columns: bool) -> JsResult<JSValue> {
         let State::Running {
             statement,
             rejected: false,
@@ -236,7 +231,7 @@ impl JSMySQLQuery {
             return Ok(JSValue::NULL);
         };
         if self.protocol == Protocol::Binary {
-            return statement.description(self.global_object(), &self.query, has_columns);
+            return statement.description(global, &self.query, has_columns);
         }
         Ok(self
             .undescribed
@@ -253,22 +248,19 @@ impl JSMySQLQuery {
         }
     }
 
-    pub(crate) fn resolve(self: RefPtr<Self>, result: &MySQLQueryResult) {
+    pub(crate) fn resolve(self: RefPtr<Self>, global: &JSGlobalObject, result: &MySQLQueryResult) {
         let is_last_result = result.is_last_result;
         let _downgrade = is_last_result.then(|| DowngradeOnDrop(&self));
         // Rejected here; `result()` below has nothing to deliver and ends it at its last result.
         let reject = |err| {
-            self.reject_when(
-                State::discard_response,
-                self.global_object().take_exception(err),
-            );
+            self.reject_when(State::discard_response, global.take_exception(err));
             JSValue::UNDEFINED
         };
         let last_insert_id = self
-            .last_insert_id_to_js(result.last_insert_id)
+            .last_insert_id_to_js(global, result.last_insert_id)
             .unwrap_or_else(reject);
         // `result()` lets go of the statement at the last result.
-        let statement = self.description(result.has_columns).unwrap_or_else(reject);
+        let statement = (self.description(global, result.has_columns)).unwrap_or_else(reject);
 
         if !self.state.with_mut(|state| state.result(is_last_result)) {
             return;
@@ -287,14 +279,14 @@ impl JSMySQLQuery {
         };
         debug_assert!(function.is_callable(), "onQueryResolveFn is not callable");
 
-        let pending_value = self.get_pending_value().unwrap_or(JSValue::UNDEFINED);
+        let pending_value = js::pending_value_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
         pending_value.ensure_still_alive();
-        self.set_pending_value(JSValue::UNDEFINED);
+        js::pending_value_set_cached(this_value, global, JSValue::UNDEFINED);
 
         vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
-            self.global_object(),
+            global,
             this_value,
             &[
                 target_value,
@@ -316,22 +308,29 @@ impl JSMySQLQuery {
     }
 
     pub(crate) fn reject(self: RefPtr<Self>, err: AnyMySQLError::Error) {
-        self.reject_when(State::fail, self.error_to_js(err));
+        match self.this_value.try_global() {
+            Some(global) => self.reject_when(State::fail, Self::error_to_js(global, err)),
+            None => self.mark_as_failed(),
+        }
     }
 
-    pub(crate) fn reject_undecodable_row(self: RefPtr<Self>, err: AnyMySQLError::Error) {
-        self.reject_when(State::discard_response, self.error_to_js(err));
+    pub(crate) fn reject_undecodable_row(
+        self: RefPtr<Self>,
+        global: &JSGlobalObject,
+        err: AnyMySQLError::Error,
+    ) {
+        self.reject_when(State::discard_response, Self::error_to_js(global, err));
     }
 
     pub(crate) fn reject_with_js_value(self: RefPtr<Self>, err: JSValue) {
         self.reject_when(State::fail, err);
     }
 
-    fn error_to_js(&self, err: AnyMySQLError::Error) -> JSValue {
-        if let Some(err_) = self.global_object().try_take_exception() {
+    fn error_to_js(global_object: &JSGlobalObject, err: AnyMySQLError::Error) -> JSValue {
+        if let Some(err_) = global_object.try_take_exception() {
             return err_;
         }
-        let instance = mysql_error_to_js(self.global_object(), None, err);
+        let instance = mysql_error_to_js(global_object, None, err);
         instance.ensure_still_alive();
         instance
     }
@@ -344,7 +343,7 @@ impl JSMySQLQuery {
         }
         let _downgrade = DowngradeOnDrop(self);
 
-        let Some(this_value) = self.this_value.try_get() else {
+        let Some((this_value, global)) = self.this_value.try_wrapper_and_global() else {
             return;
         };
         let Some(target_value) = js::target_get_cached(this_value) else {
@@ -354,7 +353,7 @@ impl JSMySQLQuery {
         let mut js_error = err.to_error().unwrap_or(err);
         if js_error.is_empty() {
             js_error = mysql_error_to_js(
-                self.global_object(),
+                global,
                 Some(b"Query failed"),
                 AnyMySQLError::Error::UnknownError,
             );
@@ -369,7 +368,7 @@ impl JSMySQLQuery {
         vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
-            self.global_object(),
+            global,
             this_value,
             &[target_value, js_error],
         );
@@ -401,19 +400,21 @@ impl JSMySQLQuery {
             );
             return Ok(());
         }
-        let this_value = self.this_value.try_get();
-        let binding_value = this_value
-            .and_then(js::binding_get_cached)
-            .unwrap_or(JSValue::UNDEFINED);
+        let Some((this_value, global)) = self.this_value.try_wrapper_and_global() else {
+            self.mark_as_failed();
+            return Ok(());
+        };
+        let binding_value = js::binding_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
         // `params` is on the malloc heap: `roots` keeps the buffers in it alive.
-        MarkedArgumentBuffer::new(|roots| {
-            let params = Self::bind(self.global_object(), binding_value, roots)?;
+        MarkedArgumentBuffer::new(|roots| match Self::bind(global, binding_value, roots) {
             // A parameter's getter can close the connection, which ends the request.
-            if let State::Binding = self.state.get() {
-                self.execute(connection, &params);
+            Ok(params) if matches!(self.state.get(), State::Binding) => {
+                self.execute(connection, &params)
             }
-            Ok(())
-        })
+            Ok(_) => {}
+            Err(err) => self.reject_when(State::fail, Self::error_to_js(global, err)),
+        });
+        Ok(())
     }
 
     /// The one step of `run` that runs user JS.
@@ -525,9 +526,9 @@ impl JSMySQLQuery {
     }
 
     #[inline]
-    pub(crate) fn set_pending_value(&self, result: JSValue) {
+    pub(crate) fn set_pending_value(&self, vm: &VirtualMachine, result: JSValue) {
         if let Some(value) = self.this_value.try_get() {
-            js::pending_value_set_cached(value, self.global_object(), result);
+            js::pending_value_set_cached(value, vm, result);
         }
     }
     #[inline]
@@ -536,11 +537,6 @@ impl JSMySQLQuery {
             return js::pending_value_get_cached(value);
         }
         None
-    }
-
-    #[inline]
-    fn global_object(&self) -> &JSGlobalObject {
-        self.global_object.get()
     }
 }
 

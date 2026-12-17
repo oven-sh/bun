@@ -1215,7 +1215,6 @@ impl Image {
 /// same instance reuse the `.owned` bytes without re-reading.
 struct BlobReadChain {
     image: PendingTask,
-    global: bun_ptr::BackRef<JSGlobalObject>,
     /// The context of the script that asked: the task the read is followed by is that script's.
     context: jsc::ContextId,
     kind: Kind,
@@ -1249,7 +1248,6 @@ impl BlobReadChain {
 
         let chain = Box::new(BlobReadChain {
             image: pending,
-            global: bun_ptr::BackRef::new(cx.global()),
             context: cx.context().id(),
             kind,
             deliver,
@@ -1264,8 +1262,8 @@ impl BlobReadChain {
 
     /// JS thread — `read_bytes_to_handler` guarantees this. `r.ok` is owned by us.
     fn on_read_bytes_impl(self, r: ReadBytesResult) -> JsResult<()> {
-        let global = self.global.get();
-        let mut outer = self.outer;
+        let outer = self.outer.get();
+        let global = outer.global();
         let kind = self.kind;
         let deliver = self.deliver;
 

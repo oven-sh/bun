@@ -244,8 +244,6 @@ pub struct WritablePending {
 
 struct PendingWrite {
     promise: JSPromiseStrong,
-    // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
-    global: BackRef<JSGlobalObject>,
     /// The context whose script is writing (as `PendingRead`).
     context: bun_jsc::ContextId,
 }
@@ -259,7 +257,6 @@ impl WritablePending {
         self.write.with_taken(|write| {
             let write = write.get_or_insert_with(|| PendingWrite {
                 promise: JSPromiseStrong::init(cx.global()),
-                global: BackRef::new(cx.global()),
                 context: cx.context().id(),
             });
             write.promise.value()
@@ -291,10 +288,10 @@ impl WritablePending {
         // starts from zero.
         self.consumed.set(0);
 
-        let global = &*write.global;
         // Settled from the sink's own completion, not from a queued task: for the script that is writing.
-        let _entered = global.bun_vm().enter_context(write.context);
+        let _entered = VirtualMachine::get().enter_context(write.context);
         let promise = write.promise.swap();
+        let global = promise.global();
         crate::dispatch::fold(match self.result.take() {
             Some(Ok(written)) => promise.resolve(global, JSValue::from(written)),
             Some(Err(err)) => promise.reject_with_async_stack(global, Ok(err.to_js(global))),
@@ -351,8 +348,6 @@ pub struct Pending(Cell<Option<PendingRead>>);
 
 pub(crate) struct PendingRead {
     promise: JSPromiseStrong,
-    // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
-    global_this: BackRef<JSGlobalObject>,
     /// The context whose script is reading (it asked for this promise).
     context: bun_jsc::ContextId,
 }
@@ -367,7 +362,6 @@ impl Pending {
         let value = promise.value();
         self.0.set(Some(PendingRead {
             promise,
-            global_this: BackRef::new(cx.global()),
             context: cx.context().id(),
         }));
         value
@@ -414,10 +408,15 @@ impl PendingRead {
     /// (`dispatch::fold`) rather than handed to callers that have nowhere to
     /// put it. The pending itself is consumed either way.
     pub(crate) fn run(self, result: StreamResult<'_>) {
+        let vm = VirtualMachine::get();
+        // A completion for a VM that no longer runs script settles nothing.
+        if !vm.script_allowed() {
+            return;
+        }
         // Settled for the script that is reading (for nobody, once its context stopped).
-        let entered = self.global_this.bun_vm().enter_context(self.context);
-        let cx = self.global_this.js_thread(entered.context());
-        result.fulfill_promise(self.promise, &cx);
+        let entered = vm.enter_context(self.context);
+        let promise = self.promise.get();
+        result.fulfill_promise(promise, &promise.global().js_thread(entered.context()));
     }
 }
 
@@ -434,15 +433,8 @@ impl StreamResult<'_> {
     }
 
     /// Terminal: see [`PendingRead::run`].
-    fn fulfill_promise(self, mut promise: JSPromiseStrong, cx: &bun_jsc::JsThread<'_>) {
-        let vm = cx.vm();
-
-        // A completion for a VM that no longer runs script settles nothing.
-        if !vm.script_allowed() {
-            return;
-        }
-
-        let _exit = vm.enter_event_loop_scope();
+    fn fulfill_promise(self, promise: &JSPromise, cx: &bun_jsc::JsThread<'_>) {
+        let _exit = cx.vm().enter_event_loop_scope();
 
         let settled = match self {
             StreamResult::Err(err) => {
@@ -653,10 +645,10 @@ pub enum SourceHandle {
 
 impl SourceHandle {
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
-    pub(crate) fn detach(self, global: &JSGlobalObject) {
+    pub(crate) fn detach(self) {
         match self {
             SourceHandle::JSController(value) => {
-                crate::dispatch::fold(ReadableSinkController::detach(value, global));
+                crate::dispatch::fold(ReadableSinkController::detach(value));
             }
             SourceHandle::ByteStream(bs) => bs.unpipe_without_deref(),
             SourceHandle::FileReader(fr) => fr.unpipe_without_deref(),
@@ -868,8 +860,6 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     /// `flush_promise()` → `pending.run()`.
     pub(crate) pending: WritablePending,
     wrote_at_start_of_flush: Cell<BlobSizeType>,
-    // JSC_BORROW: process-lifetime VM global. Safe `Deref` via `BackRef`.
-    pub(crate) global_this: Cell<BackRef<JSGlobalObject>>,
     high_water_mark: Cell<BlobSizeType>,
 
     pub(crate) has_backpressure: Cell<bool>,
@@ -905,7 +895,7 @@ impl<const SSL: bool> Drop for HTTPServerWritable<SSL> {
 }
 
 impl<const SSL: bool> HTTPServerWritable<SSL> {
-    pub(crate) fn new(res: uws::StoredResponse, global_this: &JSGlobalObject) -> Self {
+    pub(crate) fn new(res: uws::StoredResponse) -> Self {
         Self {
             res: uws::ResponseCell::new(res),
             buffer: Cell::default(),
@@ -917,7 +907,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             pipe: PipeCell::default(),
             pending: WritablePending::default(),
             wrote_at_start_of_flush: Cell::new(0),
-            global_this: Cell::new(BackRef::new(global_this)),
             high_water_mark: Cell::new(2048),
             has_backpressure: Cell::new(false),
             source_pending_pull: Cell::new(false),
@@ -1450,12 +1439,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.unregister_auto_flusher();
     }
 
-    /// `controller.close()`: flush and end like `controller.end()`; the owner awaits any parked `pending_flush`.
-    pub(crate) fn end(&self, _err: Option<SysError>) -> bun_sys::Result<()> {
-        self.finish(&self.global_this.get());
-        Ok(())
-    }
-
     /// The source failed (`close(error)`, an errored pump): drop what is buffered and finish the sink; the owner closes the response as incomplete.
     pub(crate) fn fail(&self) {
         bun_core::scoped_log!(HTTPServerWritableLog, "fail()");
@@ -1536,7 +1519,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     fn unregister_auto_flusher(&self) {
         if self.auto_flusher.registered.get() {
-            let vm = self.global_this.get().bun_vm();
+            let vm = VirtualMachine::get();
             AutoFlusher::unregister_deferred_microtask_with_type_unchecked::<Self>(self, vm);
         }
     }
@@ -1548,7 +1531,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // timeout.
         res.reset_timeout();
         if !self.auto_flusher.registered.get() {
-            let vm = self.global_this.get().bun_vm();
+            let vm = VirtualMachine::get();
             AutoFlusher::register_deferred_microtask_with_type_unchecked::<Self>(self, vm);
         }
     }
@@ -1661,7 +1644,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return parked;
         }
         let promise = JSPromise::create(global_this).to_js();
-        self.global_this.set(BackRef::new(global_this));
         self.pipe.set_done(promise);
         promise
     }
@@ -1678,7 +1660,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
             let _keep = ::bun_jsc::EnsureStillAlive(prom.to_js());
             let flushed = (self.wrote.get()).saturating_sub(self.wrote_at_start_of_flush.get());
-            let result = prom.resolve(&self.global_this.get(), JSValue::js_number(flushed as f64));
+            let result = prom.resolve(prom.global(), JSValue::js_number(flushed as f64));
             // `this.wrote_at_start_of_flush = this.wrote` must read `this.wrote`
             // AFTER resolve, which may reenter JS and mutate `wrote`. Read it here,
             // not before the call.
@@ -1693,6 +1675,11 @@ impl<const SSL: bool> crate::webcore::sink::JsSinkType for HTTPServerWritable<SS
 
     crate::impl_js_sink_forwarders!();
 
+    /// `controller.close()`: flush and end like `controller.end()`; the owner awaits any parked `pending_flush`.
+    fn end(&self, global: &JSGlobalObject) -> bun_sys::Result<()> {
+        self.finish(global);
+        Ok(())
+    }
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
         Ok(Self::end_from_js(self, cx))
     }
@@ -1755,21 +1742,23 @@ impl BufferAction {
 
     /// Settle the buffered `text()`/`json()`/`bytes()`/`blob()` promise.
     /// Terminal like the other settle primitives (`Pending::run`).
-    pub(crate) fn fulfill(&mut self, global: &JSGlobalObject, blob: &mut AnyBlob) {
-        let entered = global.bun_vm().enter_context(self.context);
+    pub(crate) fn fulfill(&mut self, blob: &mut AnyBlob) {
+        let entered = VirtualMachine::get().enter_context(self.context);
+        let promise = self.promise.swap();
         let settled = blob.wrap(
-            jsc::AnyPromise(self.promise.swap()),
-            &global.js_thread(entered.context()),
+            jsc::AnyPromise(promise),
+            &promise.global().js_thread(entered.context()),
             self.tag,
         );
         crate::dispatch::fold(settled);
     }
 
     /// Terminal like [`fulfill`](Self::fulfill).
-    pub(crate) fn reject(&mut self, global: &JSGlobalObject, err: &StreamError) {
-        let _context = global.bun_vm().enter_context(self.context);
-        let settled = self.promise.swap().reject(global, Ok(err.to_js(global)));
-        crate::dispatch::fold(settled);
+    pub(crate) fn reject_with(&mut self, create_reason: impl FnOnce(&JSGlobalObject) -> JSValue) {
+        let _context = VirtualMachine::get().enter_context(self.context);
+        let promise = self.promise.swap();
+        let global = promise.global();
+        crate::dispatch::fold(promise.reject(global, Ok(create_reason(global))));
     }
 
     pub(crate) fn value(&self) -> JSValue {

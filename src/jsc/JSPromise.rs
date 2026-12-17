@@ -25,9 +25,10 @@ pub enum Status {
 // `JSPromise` and `JSGlobalObject` are opaque `UnsafeCell`-backed ZST handles
 // (so `&T` is ABI-identical to non-null `*const T` and C++ mutating through
 // the pointer is interior mutation invisible to Rust). The shims that take
-// only such handles + scalars are declared `safe fn`. The constructors never return null.
+// only such handles + scalars are declared `safe fn`. The shims that return a reference never return null.
 unsafe extern "C" {
     safe fn JSC__JSPromise__create(arg0: &JSGlobalObject) -> &JSPromise;
+    safe fn JSC__JSPromise__realm(promise: &JSPromise) -> &JSGlobalObject;
     safe fn JSC__JSPromise__rejectedPromise(
         arg0: &JSGlobalObject,
         js_value1: JSValue,
@@ -365,6 +366,11 @@ impl JSPromise {
     /// to create a promise that is already resolved or rejected.
     pub fn create(global: &JSGlobalObject) -> &JSPromise {
         JSC__JSPromise__create(global)
+    }
+
+    /// The global object that the promise was created in. It can be a `node:vm` context's. It is not for a finalizer.
+    pub fn global(&self) -> &JSGlobalObject {
+        JSC__JSPromise__realm(self)
     }
 
     /// **DEPRECATED** use `to_js` instead.

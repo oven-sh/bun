@@ -1,9 +1,9 @@
 use core::cell::Cell;
 use core::marker::PhantomData;
 
-use crate::bindgen::JsWrapper;
+use crate::bindgen::{JsWrapper, global_object_of};
 use crate::virtual_machine::VirtualMachine;
-use crate::{JSGlobalObject, JSValue, WrapperGuard, strong};
+use crate::{JSGlobalObject, JSValue, VM, WrapperGuard, strong};
 
 /// Holds a reference to a JSValue with lifecycle management.
 ///
@@ -109,6 +109,19 @@ impl JsRef {
         (self.is_strong() || (self.is_not_empty() && value.is_live_cell())).then_some(value)
     }
 
+    /// [`JsRef::try_get`], and the global object of the object's class. It is not for a finalizer.
+    pub fn try_wrapper_and_global(&self) -> Option<(JSValue, &JSGlobalObject)> {
+        let value = self.try_get()?;
+        // SAFETY: only a wrapper fills a `JsRef`, and outside a sweep `try_get` returns none that is dead.
+        // Unchecked: the caller is no finalizer, and keeps the result on the stack, which roots it.
+        Some((value, unsafe { global_object_of(value) }))
+    }
+
+    /// As [`JsRef::try_wrapper_and_global`].
+    pub fn try_global(&self) -> Option<&JSGlobalObject> {
+        Some(self.try_wrapper_and_global()?.1)
+    }
+
     pub fn get_or_undefined(&self) -> JSValue {
         self.try_get().unwrap_or(JSValue::UNDEFINED)
     }
@@ -124,18 +137,18 @@ impl JsRef {
         self.root.clear();
     }
 
-    fn set_strong(&self, value: JSValue, global: &JSGlobalObject) {
+    fn set_strong(&self, value: JSValue, vm: &impl AsRef<VM>) {
         debug_assert!(!value.is_empty_or_undefined_or_null());
-        self.root.set(global, value);
+        self.root.set(vm, value);
         self.value.set(value);
     }
 
-    pub fn upgrade(&self, global: &JSGlobalObject) {
+    pub fn upgrade(&self, vm: &impl AsRef<VM>) {
         debug_assert!(self.is_not_empty());
         if !self.is_strong()
             && let Some(value) = self.try_get()
         {
-            self.set_strong(value, global);
+            self.set_strong(value, vm);
         }
     }
 
@@ -152,7 +165,7 @@ impl JsRef {
             let (false, Some(object)) = (self.is_strong(), self.try_get()) else {
                 return;
             };
-            self.set_strong(object, VirtualMachine::get().global());
+            self.set_strong(object, VirtualMachine::get());
             // Finalizers can have run.
             if is_needed() {
                 return;

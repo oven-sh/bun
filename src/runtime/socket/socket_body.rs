@@ -188,30 +188,30 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
                 socket: &this,
                 scope: Some(handlers.enter()),
             };
-            let global = handlers.global_object;
-            let this_value = this.get_this_value(&global);
+            let global = handlers.global();
+            let this_value = this.get_this_value(global);
             let wire_len = inlen as usize;
             // BoringSSL's select-certificate callback is these sockets' landing frame for this
             // event: whatever it leaves pending is folded before returning to C.
-            let buffer = match JSValue::create_buffer_from_length(&global, wire_len) {
+            let buffer = match JSValue::create_buffer_from_length(global, wire_len) {
                 Ok(b) => b,
                 Err(err) => {
                     fold(Err(err));
                     return refuse();
                 }
             };
-            if let Some(ab) = buffer.as_array_buffer(&global) {
+            if let Some(ab) = buffer.as_array_buffer(global) {
                 // SAFETY: `ab.ptr` points at a fresh `wire_len`-byte JS buffer
                 // and `in_` is valid for `inlen` per the callback contract.
                 unsafe { core::ptr::copy_nonoverlapping(in_, ab.ptr, wire_len) };
             }
             // SAFETY: nothing else touches `ssl` until the name is copied.
             let servername_js = match unsafe { NonNull::from(ssl).as_mut() }.servername() {
-                Some(name) => EncodedSlice::latin1(name).to_js(&global),
+                Some(name) => EncodedSlice::latin1(name).to_js(global),
                 None => JSValue::UNDEFINED,
             };
             let result =
-                match callback.call(&global, this_value, &[this_value, servername_js, buffer]) {
+                match callback.call(global, this_value, &[this_value, servername_js, buffer]) {
                     Ok(v) => v,
                     Err(err) => global.take_exception(err),
                 };
@@ -226,7 +226,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
                 // The server has an ALPNCallback and it answered: a string
                 // selects that protocol for this connection; anything else
                 // refuses it.
-                let chosen = match result.to_utf8(&global) {
+                let chosen = match result.to_utf8(global) {
                     Ok(chosen) => chosen,
                     Err(err) => {
                         // The selection's ToString threw (a Symbol or a throwing
@@ -339,23 +339,23 @@ pub(crate) unsafe extern "C" fn us_dispatch_psk(
         socket: &this,
         scope: Some(handlers.enter()),
     };
-    let global = handlers.global_object;
-    let this_value = this.get_this_value(&global);
+    let global = handlers.global();
+    let this_value = this.get_this_value(global);
     let ask = || -> JsResult<c_uint> {
         let peer_name = match peer_name {
-            Some(name) => bun_string_jsc::create_utf8_for_js(&global, name)?,
+            Some(name) => bun_string_jsc::create_utf8_for_js(global, name)?,
             None => JSValue::NULL,
         };
-        let answer = callback.call(&global, this_value, &[this_value, peer_name])?;
+        let answer = callback.call(global, this_value, &[this_value, peer_name])?;
         if !answer.is_object() {
             return Ok(0);
         }
         if !identity.is_null() {
-            let name = answer.get(&global, "identity")?;
+            let name = answer.get(global, "identity")?;
             let Some(name) = name.filter(|name| name.is_string_literal()) else {
                 return Ok(0);
             };
-            let name = name.to_utf8(&global)?;
+            let name = name.to_utf8(global)?;
             let name = name.slice();
             if name.len() >= identity_size as usize || bun_core::strings::contains_char(name, 0) {
                 return Ok(0);
@@ -367,8 +367,8 @@ pub(crate) unsafe extern "C" fn us_dispatch_psk(
             }
         }
         // Last: JS could resize or detach the view between its length and its bytes.
-        let key = answer.get(&global, "psk")?;
-        let Some(key) = key.and_then(|key| key.as_array_buffer(&global)) else {
+        let key = answer.get(global, "psk")?;
+        let Some(key) = key.and_then(|key| key.as_array_buffer(global)) else {
             return Ok(0);
         };
         let key = key.byte_slice();
@@ -1006,8 +1006,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // the handlers must be kept alive for the duration of the function call
         // that way if we need to call the error handler, we can
         let scope = handlers.enter();
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
+        let this_value = self.get_this_value(handlers.global());
         let called = handlers.call_error_handler(this_value, &[this_value, err_value]);
         self.exit_scope(scope);
         called
@@ -1028,17 +1027,17 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.closes_silently() {
             return;
         }
-        let global = handlers.global_object;
+        let global = handlers.global();
         let socket = self.ref_guard();
-        let this_value = socket.get_this_value(&global);
+        let this_value = socket.get_this_value(global);
         if this_value.is_undefined() {
             return;
         }
         let task = Box::new(DeferredWriteCompletion::<SSL> {
             socket,
-            this_value: jsc::Strong::create(this_value, &global),
+            this_value: jsc::Strong::create(this_value, global),
             handlers: Rc::clone(handlers),
-            _cell_root: handlers.root_cell(&global),
+            _cell_root: handlers.root_cell(global),
             status,
         });
         handlers
@@ -1124,11 +1123,11 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.has_unsent_bytes() {
             return Ok(());
         }
-        let global = handlers.global_object;
         if self.buffered_data_for_node_net.get().completion() == Completion::Owed {
             if !self.holds_unsent_tls_records() {
                 self.buffered_data_for_node_net.with_mut(|b| b.take());
-                handlers.call_write_complete(self.get_this_value(&global), 0);
+                let global = handlers.global();
+                handlers.call_write_complete(global, self.get_this_value(global), 0);
             }
             return Ok(());
         }
@@ -1143,7 +1142,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             scope: Some(handlers.enter()),
         };
 
-        handlers.call_with_socket(callback, self.get_this_value(&global))
+        let global = handlers.global();
+        handlers.call_with_socket(global, callback, self.get_this_value(global))
     }
 
     pub(crate) fn on_timeout(self: RefPtr<Self>) -> JsResult<()> {
@@ -1168,7 +1168,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         let handled = if callback.is_empty() {
             Ok(())
         } else {
-            handlers.call_with_socket(callback, self.get_this_value(&handlers.global_object))
+            let global = handlers.global();
+            handlers.call_with_socket(global, callback, self.get_this_value(global))
         };
         if tail_timed_out && self.waits_to_send_tail() {
             self.buffered_data_for_node_net
@@ -1330,7 +1331,6 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         let callback = handlers.on_connect_error();
-        let global = handlers.global_object;
         // A failed name lookup is reported as the resolver error
         // (`getaddrinfo ENOTFOUND <hostname>`, `syscall`/`hostname` set),
         // matching `node:dns`.
@@ -1363,27 +1363,29 @@ impl<const SSL: bool> NewSocket<SSL> {
             // regardless of whether this path is promise-backed (e.g. the
             // duplex TLS upgrade flow has no connect promise).
             self.this_value.downgrade();
-            if let Some(promise) = handlers.take_promise() {
+            let global = handlers.global();
+            if let Some(promise) = handlers.take_promise(global) {
                 // reject the promise on connect() error
                 let js_promise = promise.as_promise().unwrap();
-                let err_value = err.to_error_instance_with_async_stack(&global, js_promise);
-                js_promise.reject(&global, Ok(err_value))?;
+                let err_value = err.to_error_instance_with_async_stack(global, js_promise);
+                js_promise.reject(global, Ok(err_value))?;
             }
 
             return Ok(());
         }
 
-        let this_value = self.get_this_value(&global);
+        let global = handlers.global();
+        let this_value = self.get_this_value(global);
         this_value.ensure_still_alive();
         // Connection failed before open; allow the wrapper to be GC'd once this
         // callback returns. The on-stack `this_value` keeps it alive for the call.
         self.this_value.downgrade();
 
         let err_for_promise = err.clone();
-        let err_value = err.to_error_instance(&global);
+        let err_value = err.to_error_instance(global);
         // What the handler throws is treated as the error it reports (below);
         // what it leaves pending beyond that (a termination) is the `Err`.
-        let result = match callback.call(&global, this_value, &[this_value, err_value]) {
+        let result = match callback.call(global, this_value, &[this_value, err_value]) {
             Ok(v) => v,
             Err(e) => global.take_exception(e),
         };
@@ -1392,18 +1394,18 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         if let Some(err_val) = result.to_error() {
-            match handlers.reject_promise(err_val)? {
+            match handlers.reject_promise(global, err_val)? {
                 true => return Ok(()),
                 false => {
                     handlers.call_error_handler(this_value, &[this_value, err_val])?;
                 }
             }
-        } else if let Some(val) = handlers.take_promise() {
+        } else if let Some(val) = handlers.take_promise(global) {
             // They've defined a `connectError` callback
             // The error is effectively handled, but we should still reject the promise.
             let promise = val.as_promise().unwrap();
-            let err_ = err_for_promise.to_error_instance_with_async_stack(&global, promise);
-            promise.reject_as_handled(&global, err_)?;
+            let err_ = err_for_promise.to_error_instance_with_async_stack(global, promise);
+            promise.reject_as_handled(global, err_)?;
         }
 
         // `_scope_guard` (declared after `cleanup`) drops first → scope.exit();
@@ -1421,7 +1423,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // sockets without default data), in which case the ref is still
             // empty and there's nothing to upgrade.
             if self.this_value.is_not_empty() {
-                self.this_value.upgrade(&handlers.global_object);
+                self.this_value.upgrade(handlers.vm);
             }
         }
     }
@@ -1685,9 +1687,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
         }
 
-        let global = handlers.global_object;
+        let global = handlers.global();
         // The socket is live whether or not script may run: account for it now.
-        let this_value = self.get_this_value(&global);
+        let this_value = self.get_this_value(global);
         self.mark_active();
         // Multiple JS entries below; a worker terminate() raised in one trips
         // assertNoException() in the next.
@@ -1697,7 +1699,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let callback = handlers.on_open();
         let handshake_callback = handlers.on_handshake();
 
-        handlers.resolve_promise(this_value)?;
+        handlers.resolve_promise(global, this_value)?;
 
         if SSL {
             // only calls open callback if handshake callback is provided
@@ -1718,7 +1720,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             socket: &self,
             scope: Some(handlers.enter()),
         };
-        let result = match callback.call(&global, this_value, &[this_value]) {
+        let result = match callback.call(global, this_value, &[this_value]) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
         };
@@ -1730,7 +1732,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 log!("Already closed");
             }
 
-            let delivered = match handlers.reject_promise(err) {
+            let delivered = match handlers.reject_promise(global, err) {
                 Ok(false) => handlers.call_error_handler(this_value, &[this_value, err]),
                 rejected => rejected.map(drop),
             };
@@ -1819,8 +1821,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             scope: Some(handlers.enter()),
         };
 
-        let handled =
-            handlers.call_with_socket(callback, self.get_this_value(&handlers.global_object));
+        let global = handlers.global();
+        let handled = handlers.call_with_socket(global, callback, self.get_this_value(global));
         // Runs the handler's microtasks first, because one of them may call `end(data)`.
         drop(scope);
         self.end_on_peer_fin();
@@ -1987,16 +1989,16 @@ impl<const SSL: bool> NewSocket<SSL> {
             scope: Some(handlers.enter()),
         };
 
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
+        let global = handlers.global();
+        let this_value = self.get_this_value(global);
 
         let result: JSValue = match handler {
             // `call_error_handler` below takes it.
-            Handler::Error => super::uws_jsc::verify_error_to_js(&ssl_error, &global),
+            Handler::Error => super::uws_jsc::verify_error_to_js(&ssl_error, global),
             // open callback only have 1 parameters and its the socket
             // you should use getAuthorizationError and authorized getter to get those values in this case
             Handler::Open => {
-                let result = match callback.call(&global, this_value, &[this_value]) {
+                let result = match callback.call(global, this_value, &[this_value]) {
                     Ok(v) => v,
                     Err(err) => global.take_exception(err),
                 };
@@ -2006,7 +2008,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                     // clean onOpen callback so only called in the first handshake and not in every renegotiation
                     // on servers this would require a different approach but it's not needed because our servers will not call handshake multiple times
                     // servers don't support renegotiation
-                    handlers.clear_on_open();
+                    handlers.clear_on_open(global);
                 }
                 result
             }
@@ -2015,17 +2017,17 @@ impl<const SSL: bool> NewSocket<SSL> {
                 let authorization_error: JSValue =
                     if ssl_error.error_no == 0 || rejected_in_handshake {
                         if hostname_mismatch {
-                            self.stored_verify_error_to_js(&global)
+                            self.stored_verify_error_to_js(global)
                                 .unwrap_or(JSValue::NULL)
                         } else {
                             JSValue::NULL
                         }
                     } else {
-                        super::uws_jsc::verify_error_to_js(&ssl_error, &global)
+                        super::uws_jsc::verify_error_to_js(&ssl_error, global)
                     };
 
                 match callback.call(
-                    &global,
+                    global,
                     this_value,
                     &[this_value, JSValue::from(authorized), authorization_error],
                 ) {
@@ -2126,10 +2128,10 @@ impl<const SSL: bool> NewSocket<SSL> {
             socket: &self,
             scope: Some(handlers.enter()),
         };
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
-        let buffer = Self::create_dispatch_buffer(&global, session)?;
-        let result = match callback.call(&global, this_value, &[this_value, buffer]) {
+        let global = handlers.global();
+        let this_value = self.get_this_value(global);
+        let buffer = Self::create_dispatch_buffer(global, session)?;
+        let result = match callback.call(global, this_value, &[this_value, buffer]) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
         };
@@ -2156,10 +2158,10 @@ impl<const SSL: bool> NewSocket<SSL> {
             socket: &self,
             scope: Some(handlers.enter()),
         };
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
-        let buffer = Self::create_dispatch_buffer(&global, line)?;
-        let result = match callback.call(&global, this_value, &[this_value, buffer]) {
+        let global = handlers.global();
+        let this_value = self.get_this_value(global);
+        let buffer = Self::create_dispatch_buffer(global, line)?;
+        let result = match callback.call(global, this_value, &[this_value, buffer]) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
         };
@@ -2239,8 +2241,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.poll_ref.unref(bun_io::js_vm_ctx());
 
         if let Some(errno) = failed_write {
-            let this_value = self.get_this_value(&handlers.global_object);
-            handlers.call_write_complete(this_value, uv_status(errno));
+            let global = handlers.global();
+            handlers.call_write_complete(global, self.get_this_value(global), uv_status(errno));
         }
 
         let callback = handlers.on_close();
@@ -2253,7 +2255,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         // a rejected handshake) while the handler
         // above is unwinding with a termination pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
-        if handlers.global_object.has_exception() {
+        let global = handlers.global();
+        if global.has_exception() {
             return Ok(());
         }
 
@@ -2264,8 +2267,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             scope: Some(handlers.enter()),
         };
 
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
+        let this_value = self.get_this_value(global);
         // `err` is overloaded: when WE closed the socket it's a libus
         // CloseCode enum (0=clean, 1=failure/RST, 2=fast-shutdown); when the
         // close was driven by a recv() failure or a poll error (loop.c's
@@ -2289,10 +2291,10 @@ impl<const SSL: bool> NewSocket<SSL> {
             None => None,
         };
         let js_error = error.map_or(JSValue::UNDEFINED, |error| {
-            <sys::Error as jsc::SysErrorJsc>::to_js(&error, &global)
+            <sys::Error as jsc::SysErrorJsc>::to_js(&error, global)
         });
 
-        if let Err(e) = callback.call(&global, this_value, &[this_value, js_error]) {
+        if let Err(e) = callback.call(global, this_value, &[this_value, js_error]) {
             handlers.call_error_handler(this_value, &[this_value, global.take_error(e)])?;
         }
         Ok(())
@@ -2340,9 +2342,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             return Ok(());
         }
 
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
-        let output_value = match handlers.binary_type.get().to_js(data, &global) {
+        let global = handlers.global();
+        let this_value = self.get_this_value(global);
+        let output_value = match handlers.binary_type.get().to_js(data, global) {
             Ok(v) => v,
             Err(err) => {
                 return self.handle_error(global.take_error(err));
@@ -2357,7 +2359,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
 
         // const encoding = handlers.encoding;
-        if let Err(err) = callback.call(&global, this_value, &[this_value, output_value]) {
+        if let Err(err) = callback.call(global, this_value, &[this_value, output_value]) {
             handlers.call_error_handler(this_value, &[this_value, global.take_error(err)])?;
         }
         Ok(())
@@ -3473,8 +3475,9 @@ impl<const SSL: bool> DeferredWriteCompletion<SSL> {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
         if let Some(status) = self.status {
+            let global = self.handlers.global();
             self.handlers
-                .call_write_complete(self.this_value.get(), status);
+                .call_write_complete(global, self.this_value.get(), status);
         } else if self.socket.lost_write_of_stopped_reader() {
             self.socket.socket.get().close(uws::CloseCode::Failure);
         }
@@ -3846,7 +3849,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
 
     let array = JSValue::create_empty_array(global, 2)?;
     array.put_index(global, 0, tls_js_value)?;
-    array.put_index(global, 1, engine.get_js_handlers(global)?)?;
+    array.put_index(global, 1, engine.get_js_handlers(global, tls_js_value)?)?;
     Ok(array)
 }
 

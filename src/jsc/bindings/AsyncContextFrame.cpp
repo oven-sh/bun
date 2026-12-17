@@ -68,6 +68,11 @@ JSValue AsyncContextFrame::withGraphContextIfNeeded(JSGlobalObject* globalObject
     return AsyncContextFrame::create(JSC::getVM(globalObject), zigGlobalObject->AsyncContextFrameStructure(), callback, graphFrame);
 }
 
+Zig::GlobalObject* AsyncContextFrame::contextRealm() const
+{
+    return uncheckedDowncast<Zig::GlobalObject>(globalObject());
+}
+
 static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncContext)
 {
     globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
@@ -161,10 +166,10 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__callbackOf(JSC::EncodedJSValue
     return stored;
 }
 
-extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSC::EncodedJSValue stored)
 {
     auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(stored));
-    return wrapper && Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get());
+    return wrapper && Bun::shouldDropCallbackOfStoppedModuleGraph(wrapper->contextRealm(), wrapper->context.get());
 }
 
 #define ASYNCCONTEXTFRAME_CALL_IMPL(...)                                                                                   \

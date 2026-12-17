@@ -7,6 +7,7 @@ use std::rc::{Rc, Weak};
 use bun_core::Timespec;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
+use super::dom_context::heap_of_thread;
 use super::dom_exception::DOMException;
 use super::event::Event;
 use super::event_target::{Change, EventTarget, Overrides, Progress, Slot, Target};
@@ -317,9 +318,14 @@ impl AbortSignal {
         }
     }
 
-    fn reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+    /// Unlike [`Self::reason`], it creates nothing.
+    fn stored_reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         let reason = self.reason.borrow().get(heap);
-        let reason = reason.unwrap_or(JsLocal::UNDEFINED);
+        reason.unwrap_or(JsLocal::UNDEFINED)
+    }
+
+    fn reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        let reason = self.stored_reason(heap);
         if reason.is_undefined()
             && let Some(common) = self.common_reason.take()
         {
@@ -335,10 +341,10 @@ impl AbortSignal {
         self.reason(JsHeap::from_global(global)).to_js()
     }
 
-    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<AbortReason> {
+    pub fn reason_if_aborted(&self) -> Option<AbortReason> {
         self.aborted().then(|| match self.common_reason.get() {
             Some(common) => AbortReason::Common(common),
-            None => AbortReason::Js(self.js_reason(global)),
+            None => AbortReason::Js(self.stored_reason(heap_of_thread()).to_js()),
         })
     }
 

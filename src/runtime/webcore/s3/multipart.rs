@@ -7,8 +7,7 @@ use bun_core::scoped_log;
 use bun_io::JsKeepAlive;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell,
-    JsResult,
+    JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell, JsResult,
 };
 use bun_ptr::RefPtr;
 use bun_s3_signing::error::S3Error;
@@ -42,8 +41,6 @@ pub(crate) struct NetworkSink {
     /// Fails the upload when the context of its script stops.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     context: bun_jsc::ContextId,
-    /// Not a root: read it only in a host call, or with a promise of this realm in hand.
-    global: GlobalRef,
     pub(crate) source: Cell<SourceHandle>,
     /// What `write()` returns to a JS controller under backpressure.
     pending: WritablePending,
@@ -121,7 +118,6 @@ impl NetworkSink {
             poll_ref: JsKeepAlive::active(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             context: cx.context().id(),
-            global: GlobalRef::from(cx.global()),
             source: Cell::default(),
             pending: WritablePending::default(),
             flush_promise: JSPromiseStrongCell::default(),
@@ -245,9 +241,9 @@ impl NetworkSink {
         if self.is_ended() && matches!(self.owed.get(), Owed::Result { .. }) {
             return;
         }
-        if self.flush_promise.has_value() {
+        if let Some(promise) = self.flush_promise.take().value_or_empty().as_promise() {
             let flushed = JSValue::js_number(flushed as f64);
-            crate::dispatch::fold(self.flush_promise.take().resolve(&self.global, flushed));
+            crate::dispatch::fold(promise.resolve(promise.global(), flushed));
         }
         self.pending.run();
         self.source.get().ready(None, None);
@@ -267,26 +263,40 @@ impl NetworkSink {
             }
             _drain = Some(VirtualMachine::get().enter_event_loop_scope());
         }
-        let global = &*self.global;
+        let result_promise = match &owed {
+            Owed::Result { promise, .. } => Some(promise),
+            _ => None,
+        };
         let error = match (&result, &owed) {
             (S3UploadResult::Success, _) => None,
             (_, Owed::Result { stream_error, .. }) if stream_error.has() => {
                 Some(stream_error.swap())
             }
-            (S3UploadResult::Failure(error), _) => {
-                Some(s3_error_to_js(error, global, Some(&self.target.path)))
-            }
+            // All the promises reject with the same error object.
+            (S3UploadResult::Failure(error), _) => [&flush, &end]
+                .into_iter()
+                .chain(result_promise)
+                .find_map(|promise| {
+                    let promise = promise.value_or_empty();
+                    let global = promise.as_promise()?.global();
+                    Some(s3_error_to_js(error, global, Some(&self.target.path)))
+                }),
         };
-        let settle = |mut promise: JSPromiseStrong, bytes: u64| match error {
-            _ if !promise.has_value() => Ok(()),
-            Some(error) => promise.reject(global, Ok(error)),
-            None => promise.resolve(global, JSValue::js_number(bytes as f64)),
+        let settle = |promise: JSPromiseStrong, bytes: u64| match (
+            promise.value_or_empty().as_promise(),
+            error,
+        ) {
+            (None, _) => Ok(()),
+            (Some(promise), Some(error)) => promise.reject(promise.global(), Ok(error)),
+            (Some(promise), None) => {
+                promise.resolve(promise.global(), JSValue::js_number(bytes as f64))
+            }
         };
         let accepted = self.upload.get().accepted();
         self.pending.end();
         let mut settled = settle(flush, 0).and_then(|()| settle(end, accepted));
         self.source.get().close(None);
-        self.source.take().detach(global);
+        self.source.take().detach();
         if let Owed::Result {
             promise,
             callback,
@@ -307,7 +317,7 @@ impl NetworkSink {
     pub(crate) fn on_pump_done(&self) {
         drop((self.flush_promise.take(), self.end_promise.take()));
         self.pending.discard();
-        self.source.take().detach(&self.global);
+        self.source.take().detach();
     }
 
     pub(crate) fn on_pump_rejected(self: &RefPtr<Self>, reason: JSValue) {
@@ -316,10 +326,10 @@ impl NetworkSink {
             // Also when the commit is out and goes on.
             self.owed.with_mut(|owed| {
                 if let Owed::Result { promise, .. } = owed
-                    && promise.has_value()
                     && !reason.is_empty_or_undefined_or_null()
+                    && let Some(promise) = core::mem::take(promise).value_or_empty().as_promise()
                 {
-                    let _ = promise.reject(&self.global, Ok(reason));
+                    let _ = promise.reject(promise.global(), Ok(reason));
                 }
             });
             self.fail_from_source(JSValue::ZERO);
@@ -342,7 +352,7 @@ impl NetworkSink {
             if let Owed::Result { stream_error, .. } = owed
                 && !reason.is_empty_or_undefined_or_null()
             {
-                stream_error.set(&self.global, reason);
+                stream_error.set(VirtualMachine::get(), reason);
             }
         });
         let _ = self.fail(b"UnknownError", b"ReadableStream ended with an error");
@@ -354,10 +364,15 @@ impl NetworkSink {
             return;
         }
         self.source.set(SourceHandle::None);
-        match err {
-            Some(err) => self.fail_from_source(err.to_js(&self.global)),
-            None => self.finish_input(),
-        }
+        let Some(err) = err else {
+            return self.finish_input();
+        };
+        let promise = match self.owed.get() {
+            Owed::Result { promise, .. } => promise.value_or_empty(),
+            _ => JSValue::ZERO,
+        };
+        let reason = (promise.as_promise()).map(|promise| err.to_js(promise.global()));
+        self.fail_from_source(reason.unwrap_or_default());
     }
 
     pub(crate) fn finish_input(&self) {
@@ -439,18 +454,18 @@ impl JsSinkType for NetworkSink {
         Ok(())
     }
 
-    fn end(&self, _: Option<sys::Error>) -> sys::Result<()> {
+    fn end(&self, _: &JSGlobalObject) -> sys::Result<()> {
         self.finish_input();
         Ok(())
     }
 
-    fn end_from_js(&self, _: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+    fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         self.finish_input();
         if self.upload.get().is_finished() {
             self.owed.set(Owed::Nothing);
             return Ok(JSValue::js_number(0.0));
         }
-        Ok(self.end_promise.value_or_init(&self.global))
+        Ok(self.end_promise.value_or_init(cx.global()))
     }
 
     fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, _wait: bool) -> sys::Result<JSValue> {

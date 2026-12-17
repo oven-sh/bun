@@ -25,6 +25,7 @@ use bun_core::{Utf8Bytes, WTFString, WTFStringImplExt as _};
 use bun_jsc::JsCell;
 use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
+use bun_jsc::VM;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
 use bun_jsc::webcore_types::BlobInterface;
@@ -137,10 +138,10 @@ impl Body {
 // PendingValue
 // ────────────────────────────────────────────────────────────────────────────
 
+#[derive(Default)]
 pub struct PendingValue {
     pub(crate) promise: Option<jsc::Strong>,
     pub(crate) readable: webcore::readable_stream::Strong,
-    pub(crate) global: jsc::GlobalRef,
     /// Leaked if the body never settles: a GC sweep can drop this value, and must not finalize a request.
     pub(crate) on_receive_value: ManuallyDrop<Option<OnReceiveValue>>,
     /// Moves to `NewSource::producer` when the locked body is realised as a native stream.
@@ -245,26 +246,11 @@ impl BodySourceHandle {
 }
 
 impl PendingValue {
-    pub(crate) fn new(global: &JSGlobalObject) -> Self {
-        Self {
-            promise: None,
-            readable: webcore::readable_stream::Strong::default(),
-            global: global.into(),
-            on_receive_value: ManuallyDrop::new(None),
-            body_source: None,
-            size_hint: 0,
-            facts: BodyFacts::empty(),
-            content_type: None,
-            action: Action::None,
-            is_being_cloned: false,
-        }
-    }
-
     fn from_stream(readable: ReadableStream, global: &JSGlobalObject) -> Self {
         Self {
             readable: webcore::readable_stream::Strong::init(readable, global),
             facts: readable.body_facts(),
-            ..Self::new(global)
+            ..Self::default()
         }
     }
 
@@ -301,7 +287,7 @@ impl PendingValue {
         drain_result: DrainResult,
     ) -> bun_jsc::WrapperGuard<'a, webcore::byte_stream::Source> {
         let context = ByteStream::from_drain_result(drain_result);
-        let source = webcore::byte_stream::Source::new(cx.global(), context);
+        let source = webcore::byte_stream::Source::new(context);
         if let Some(body_source) = self.body_source {
             source.producer.set(body_source.to_source_handle());
         }
@@ -328,17 +314,13 @@ impl PendingValue {
 
     /// Lifts the whole payload out of a stream that nothing has read.
     fn to_any_blob(&mut self) -> Option<AnyBlob> {
-        let blob = self.readable.get()?.to_any_blob(&self.global)?;
+        let blob = self.readable.get()?.to_any_blob()?;
         self.readable = Default::default();
         Some(blob)
     }
 
     /// [`Self::to_any_blob`] for `clone()`, going through the wrapper's cached `.body` when there is one.
-    fn take_blob_from_unread_stream(
-        &mut self,
-        global: &JSGlobalObject,
-        cached: Option<ReadableStream>,
-    ) -> Option<AnyBlob> {
+    fn take_blob_from_unread_stream(&mut self, cached: Option<ReadableStream>) -> Option<AnyBlob> {
         let mut stream = cached.or_else(|| self.readable.get())?;
         // Two Blobs over a pipe, a tty, or any fd would compete for its bytes,
         // so a stream over such a file stays teed.
@@ -350,13 +332,15 @@ impl PendingValue {
                 return None;
             }
         }
-        let blob = stream.to_any_blob(global)?;
+        let blob = stream.to_any_blob()?;
         self.readable = Default::default();
         Some(blob)
     }
 }
 
+#[derive(Default)]
 pub(crate) enum Action {
+    #[default]
     None,
     GetText,
     GetJSON,
@@ -453,7 +437,7 @@ pub(crate) trait BodyOwnerJs {
     fn body_get_cached(this: JSValue) -> Option<JSValue>;
     fn body_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
     fn stream_get_cached(this: JSValue) -> Option<JSValue>;
-    fn stream_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue);
+    fn stream_set_cached(this: JSValue, vm: &impl AsRef<VM>, value: JSValue);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -550,6 +534,8 @@ pub enum ValueError {
     /// error" to TypeError, so use this for fetch-layer rejections that
     /// callers feature-detect via `err instanceof TypeError`.
     TypeError(BunString),
+    /// An error with a Node.js error code.
+    ErrorCode(jsc::ErrorCode, BunString),
     JSValue(jsc::strong::Optional),
 }
 
@@ -581,6 +567,7 @@ impl ValueError {
             }
             ValueError::Message(message) => message.to_error_instance(global_object),
             ValueError::TypeError(message) => message.to_type_error_instance(global_object),
+            ValueError::ErrorCode(code, message) => code.with_message(global_object, message),
             // do an early return in this case we don't need to create a new Strong
             ValueError::JSValue(js_value) => {
                 return js_value.get().unwrap_or(JSValue::UNDEFINED);
@@ -596,6 +583,7 @@ impl ValueError {
             ValueError::SystemTypeError(e) => ValueError::SystemTypeError(e.clone()),
             ValueError::Message(m) => ValueError::Message(m.clone()),
             ValueError::TypeError(m) => ValueError::TypeError(m.clone()),
+            ValueError::ErrorCode(code, m) => ValueError::ErrorCode(*code, m.clone()),
             ValueError::JSValue(js_ref) => {
                 if let Some(js_value) = js_ref.get() {
                     return ValueError::JSValue(jsc::strong::Optional::create(
@@ -606,6 +594,16 @@ impl ValueError {
                 ValueError::JSValue(jsc::strong::Optional::empty())
             }
             ValueError::AbortReason(r) => ValueError::AbortReason(*r),
+        }
+    }
+}
+
+impl From<streams::StreamError> for ValueError {
+    fn from(err: streams::StreamError) -> Self {
+        match err {
+            streams::StreamError::JSValue(v) => ValueError::JSValue(v),
+            streams::StreamError::Error(e) => ValueError::SystemError(e.to_system_error().into()),
+            streams::StreamError::AbortReason(r) => ValueError::AbortReason(r),
         }
     }
 }
@@ -976,7 +974,7 @@ impl Value {
 
         if let Some(readable) = ReadableStream::from_js(value, global_this)? {
             // fetch spec: a body init stream must be neither disturbed nor locked (TypeError).
-            if readable.is_disturbed(global_this) || readable.is_locked(global_this) {
+            if readable.is_disturbed() || readable.is_locked() {
                 return Err(global_this.throw_type_error(format_args!(
                     "Body object should not be disturbed or locked"
                 )));
@@ -1003,17 +1001,21 @@ impl Value {
     pub(crate) fn fulfill(
         &mut self,
         bytes: Vec<u8>,
-        cx: &bun_jsc::JsThread<'_>,
+        context: &bun_jsc::ScriptExecutionContext,
     ) -> jsc::JsResult<()> {
         let facts = self.facts();
         let content_type = self.content_type().clone();
         let mut pending =
             core::mem::replace(self, Value::InternalBlob(InternalBlob { bytes, facts }));
         self.keep_content_type(content_type);
-        pending.resolve(self, cx)
+        pending.resolve(self, context)
     }
 
-    fn resolve(&mut self, new: &mut Value, cx: &bun_jsc::JsThread<'_>) -> jsc::JsResult<()> {
+    fn resolve(
+        &mut self,
+        new: &mut Value,
+        context: &bun_jsc::ScriptExecutionContext,
+    ) -> jsc::JsResult<()> {
         bun_core::scoped_log!(BodyValue, "resolve");
         if let Value::Locked(locked) = self {
             if let Some(readable) = locked.readable.get() {
@@ -1039,6 +1041,7 @@ impl Value {
             if let Some(root) = locked.promise.take() {
                 let promise = root.get();
                 let promise = promise.as_any_promise().unwrap();
+                let cx = &promise.0.global().js_thread(context);
                 let content_type = locked.take_content_type();
                 // `wrap` turns what the conversion throws (a string too long, a JSON parse error) into a rejection.
                 promise.wrap(cx.global(), |_| {
@@ -1077,7 +1080,7 @@ impl Value {
                 global.throw_invalid_arguments(format_args!("Failed to create ReadableStream"))
             );
         };
-        if stream.is_disturbed(global) || stream.is_locked(global) {
+        if stream.is_disturbed() || stream.is_locked() {
             return used("ReadableStream has already been used");
         }
         Ok(Some(stream))
@@ -1151,16 +1154,12 @@ impl Value {
         any_blob
     }
 
-    pub(crate) fn to_error_instance(
-        &mut self,
-        err: ValueError,
-        global: &JSGlobalObject,
-    ) -> jsc::JsResult<()> {
+    pub(crate) fn to_error_instance(&mut self, err: ValueError) -> jsc::JsResult<()> {
         let old = core::mem::replace(self, Value::Error(err));
         if let Value::Locked(mut locked) = old {
             let was_disturbed = !locked.action.is_none()
                 || locked.promise.is_some()
-                || locked.readable.is_disturbed(global);
+                || locked.readable.is_disturbed();
             let Value::Error(err_ref) = self else {
                 unreachable!()
             };
@@ -1169,12 +1168,14 @@ impl Value {
                 && let Some(promise) = root.get().as_any_promise()
                 && promise.status() == jsc::js_promise::Status::Pending
             {
+                let global = promise.0.global();
                 promise.reject_with_async_stack(global, err_ref.to_js(global))?;
             }
 
             // The Promise version goes before the ReadableStream version incase the Promise version is used too.
             // Avoid creating unnecessary duplicate JSValue.
             if let Some(readable) = locked.readable.get() {
+                let global = readable.global();
                 if let Some(bytes) = readable.source().bytes() {
                     bytes.on_data(streams::Result::Err(err_ref.to_stream_error(global)));
                 } else {
@@ -1204,11 +1205,11 @@ impl Value {
         };
         if let Some(readable) = owned_readable.or_else(|| locked.readable.get()) {
             // The copy of a body that is being read is a used body. A locked stream that script made throws from its tee().
-            let unusable = readable.is_disturbed(cx.global())
+            let unusable = readable.is_disturbed()
                 || (!matches!(
                     readable.source().get(),
                     webcore::readable_stream::Source::JavaScript
-                ) && readable.is_locked(cx.global()));
+                ) && readable.is_locked());
             return Ok((!unusable).then_some(readable));
         }
 
@@ -1236,7 +1237,7 @@ impl Value {
         // must then drop its cached `.body` (`sync_body_stream_caches`).
         // Anything else is teed.
         if let Value::Locked(locked) = self {
-            match locked.take_blob_from_unread_stream(cx.global(), readable) {
+            match locked.take_blob_from_unread_stream(readable) {
                 Some(blob) => self.replace_stream_with(blob),
                 None => return self.locked_stream_to_tee(cx, readable),
             }
@@ -1331,9 +1332,9 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
 
     /// Clear both the JS-side cache and the
     /// native `Locked.readable` strong ref.
-    fn detach_readable_stream(&self, global_object: &JSGlobalObject) {
+    fn detach_readable_stream(&self, vm: &impl AsRef<VM>) {
         if let Some(js_ref) = self.js_ref() {
-            Self::stream_set_cached(js_ref, global_object, JSValue::ZERO);
+            Self::stream_set_cached(js_ref, vm, JSValue::ZERO);
         }
         if let Value::Locked(locked) = self.get_body_value() {
             // `mem::take` swaps in `Default` and drops the old value.
@@ -1497,7 +1498,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     /// What every reader does: rejects if the body can't be read, else reads all of it as `action` says.
     fn read_body(&self, cx: &bun_jsc::JsThread<'_>, mut action: Action) -> JsResult<JSValue> {
         let global_object = cx.global();
-        match self.body_unusable(global_object) {
+        match self.body_unusable() {
             Some(Unusable::Disturbed) => {
                 return Ok(global_object
                     .err(
@@ -1640,7 +1641,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     }
 
     /// Says why nothing more can read the body, if so.
-    fn body_unusable(&self, global_object: &JSGlobalObject) -> Option<Unusable> {
+    fn body_unusable(&self) -> Option<Unusable> {
         match self.get_body_value() {
             Value::Used => return Some(Unusable::Disturbed),
             Value::Locked(pending) if pending.has_consumer() => return Some(Unusable::Disturbed),
@@ -1651,22 +1652,22 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         let readable = self
             .get_body_readable_stream()
             .or_else(|| ReadableStream::from_js_direct(Self::body_get_cached(self.js_ref()?)?))?;
-        if readable.is_disturbed(global_object) {
+        if readable.is_disturbed() {
             Some(Unusable::Disturbed)
-        } else if readable.is_locked(global_object) {
+        } else if readable.is_locked() {
             Some(Unusable::Locked)
         } else {
             None
         }
     }
 
-    fn get_body_used(&self, cx: &mut JsScope<'_>) -> bool {
-        self.body_unusable(cx.global()) == Some(Unusable::Disturbed)
+    fn get_body_used(&self, _: &mut JsScope<'_>) -> bool {
+        self.body_unusable() == Some(Unusable::Disturbed)
     }
 
     /// Step 1 of `clone()` and `textStream()`.
     fn throw_if_body_unusable(&self, global_object: &JSGlobalObject) -> JsResult<()> {
-        if self.body_unusable(global_object).is_some() {
+        if self.body_unusable().is_some() {
             return Err(global_object
                 .err(
                     jsc::ErrorCode::BODY_ALREADY_USED,

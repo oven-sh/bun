@@ -65,7 +65,7 @@ struct Registered {
 
 static REALMS: LazyLock<Guarded<ArrayHashMap<u32, Registered>>> = LazyLock::new(Guarded::default);
 
-fn heap_of_thread<'vm>() -> &'vm JsHeap<'vm> {
+pub(super) fn heap_of_thread<'vm>() -> &'vm JsHeap<'vm> {
     JsHeap::from_global(VirtualMachine::get().global())
 }
 

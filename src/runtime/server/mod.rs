@@ -240,7 +240,6 @@ pub(crate) struct NewServer<const SSL: bool> {
     // LIFETIMES.tsv = STATIC → `&'static VirtualMachine`. `BackRef` for safe
     // `Deref` while keeping the struct `'static` (process-lifetime VM).
     pub(crate) vm: bun_ptr::BackRef<jsc::VirtualMachine>,
-    global_this: jsc::GlobalRef,
     /// Packed tagged-pointer wire-format `AnyServer` for this
     /// server (`u49` heap addr | `u15` variant tag), computed once in
     /// [`Self::init`]. The C++ `node:http` request path needs it on every
@@ -252,10 +251,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// method token. The `node:http` request prologue reads this so each request
     /// after the first for a given method skips the FFI hop into
     /// `Bun__HTTPMethod__toJS`. Indexed by `Method as usize`; a slot holds
-    /// [`JSValue::ZERO`] until filled. The cached value is one of the global
-    /// object's GC-rooted common strings (visited by `CommonStrings::visit`), so
-    /// it stays live for as long as this server's global object — which always
-    /// outlives the server itself.
+    /// [`JSValue::ZERO`] until filled. The cached value is a common string, which the VM roots.
     pub(crate) method_name_cache: [core::cell::Cell<jsc::JSValue>; N_HTTP_METHODS],
     pub(crate) base_url_string_for_joining: JsCell<Box<[u8]>>,
     pub(crate) config: JsCell<ServerConfig>,
@@ -470,11 +466,6 @@ impl<const SSL: bool> NewServer<SSL> {
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
-    #[inline(always)]
-    pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        &self.global_this
-    }
-
     /// `vm` is a STATIC backref (LIFETIMES.tsv) set in `init()` from
     /// `VirtualMachine::get()`; non-null for the server's lifetime.
     #[inline(always)]
@@ -536,15 +527,15 @@ impl<const SSL: bool> NewServer<SSL> {
         bun_core::String::create_format(format_args!("{fmt}"))
     }
 
-    /// Return the server's JS object, asserting that the weak ref is still
+    /// Return the server's JS object and its global object, asserting that the weak ref is still
     /// alive (callers must only use this while the server JS object is kept
     /// alive elsewhere).
-    pub(crate) fn js_value_assert_alive(&self) -> JSValue {
+    pub(crate) fn js_value_and_global_assert_alive(&self) -> (JSValue, &JSGlobalObject) {
         debug_assert!(self.js_value.is_not_empty());
-        self.js_value.try_get().expect("js_value alive")
+        (self.js_value.try_wrapper_and_global()).expect("js_value alive")
     }
 
-    /// Returns the wrapper while it is alive and its VM may still run script,
+    /// Returns the wrapper and its global object while it is alive and its VM may still run script,
     /// else `None`. It stays `Strong` — the WriteBarrier root of the handler shadows — until the
     /// server is drained (no listener, request, connection or websocket left; TCP connections count
     /// from accept), so nothing dispatches through a wrapper the GC may have collected. A VM whose
@@ -552,7 +543,7 @@ impl<const SSL: bool> NewServer<SSL> {
     /// draining the current loop tick before its stop phase closes the listener) must not have a
     /// request built for it either; uWS requires every dispatched request to be answered or
     /// adopted, so dispatch trampolines answer 503+close on `None`.
-    pub(crate) fn js_value_for_dispatch(&self) -> Option<JSValue> {
+    pub(crate) fn js_value_and_global_for_dispatch(&self) -> Option<(JSValue, &JSGlobalObject)> {
         if !self.vm().script_allowed() {
             return None;
         }
@@ -560,7 +551,11 @@ impl<const SSL: bool> NewServer<SSL> {
             self.js_value.is_strong() || self.js_value.try_get().is_none(),
             "a socket outlived the server's connection accounting"
         );
-        self.js_value.try_get()
+        self.js_value.try_wrapper_and_global()
+    }
+
+    pub(crate) fn js_value_for_dispatch(&self) -> Option<JSValue> {
+        Some(self.js_value_and_global_for_dispatch()?.0)
     }
 }
 
@@ -642,15 +637,14 @@ impl<const SSL: bool> NewServer<SSL> {
         // `pending_requests` increment keeps the wrapper `Strong` (so it is
         // never finalized here), but the VM's script gate can have closed
         // while the bundle was being built.
-        let Some(server_js) = self.js_value_for_dispatch() else {
+        let Some((server_js, global)) = self.js_value_and_global_for_dispatch() else {
             server_body::respond_stopped_503(resp);
             return;
         };
-        let global = self.global_this();
         let (request, ctx) = match req {
             SavedRequestUnion::Stack(r) => {
                 let Some((request, ctx)) =
-                    self.prepare_js_request_context::<false>(r.into(), resp, None, None)
+                    self.prepare_js_request_context::<false>(global, r.into(), resp, None, None)
                 else {
                     return;
                 };
@@ -685,7 +679,7 @@ impl<const SSL: bool> NewServer<SSL> {
             Err(err) => global.take_exception(err),
         };
 
-        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.to_js(), response_value)
+        let Some(ctx) = ServerRequestContext::respond(ctx, global, request.to_js(), response_value)
         else {
             return;
         };
@@ -712,20 +706,17 @@ impl<const SSL: bool> NewServer<SSL> {
 
         jsc::mark_binding!();
 
-        if self.js_value_for_dispatch().is_none() {
+        let Some((_, global)) = self.js_value_and_global_for_dispatch() else {
             server_body::respond_stopped_503(resp.into());
             return;
-        }
+        };
         let vm = self.vm();
         let _entered = vm.enter_event_loop_scope_without_checkpoint();
         // The listener and what it starts continue the script that made the server.
         let _context = vm.enter_context(self.context.get());
         req.set_yield(false);
 
-        let global = self.global_this();
-
-        // Memoised per-method on the server: `Method::to_js` returns the global
-        // object's GC-rooted common string, which is the same JSValue for every
+        // Memoised per-method: `Method::to_js` returns a VM-rooted common string, the same JSValue for every
         // request, so only the first request for a given method pays the FFI hop
         // into `Bun__HTTPMethod__toJS`. (`get(..)` falls back to a fresh intern
         // if a future method variant ever indexes past the cache.)
@@ -1143,7 +1134,6 @@ impl<const SSL: bool> NewServer<SSL> {
             let vm_ref = self.vm();
             ServerAllConnectionsClosedTask::schedule(
                 ServerAllConnectionsClosedTask {
-                    global_object: self.global_this,
                     promise: self.all_closed_promise.take(),
                     tracker: jsc::AsyncTaskTracker::init(vm_ref),
                     context: self.context.get(),
@@ -1191,10 +1181,14 @@ impl<const SSL: bool> NewServer<SSL> {
         vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
     }
 
-    fn on_listen(&self, listened: Result<uws_sys::OwnedListenSocket, uws_sys::app::ListenError>) {
+    fn on_listen(
+        &self,
+        global: &JSGlobalObject,
+        listened: Result<uws_sys::OwnedListenSocket, uws_sys::app::ListenError>,
+    ) {
         let listener = match listened {
             Ok(listener) => listener,
-            Err(failure) => return self.on_listen_failed(failure),
+            Err(failure) => return self.on_listen_failed(global, failure),
         };
         // `None` for a unix socket.
         if let Some(port) = listener.get_local_port() {
@@ -1208,7 +1202,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     #[cold]
-    fn on_listen_failed(&self, failure: uws_sys::app::ListenError) {
+    fn on_listen_failed(&self, global: &JSGlobalObject, failure: uws_sys::app::ListenError) {
         use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
         let config = self.config.get();
         let target = match (config.listen_fd, &config.address) {
@@ -1219,7 +1213,7 @@ impl<const SSL: bool> NewServer<SSL> {
             },
             (None, server_config::Address::Unix(path)) => ListenTarget::Unix(path.as_bytes()),
         };
-        let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
+        let _ = throw_listen_error(global, ListenApi::BunServe, &target, failure);
     }
 
     /// Whether the UDP bind failed because of its port: the port is taken, or the process may not bind it.
@@ -1235,7 +1229,12 @@ impl<const SSL: bool> NewServer<SSL> {
 
     /// The UDP socket of the HTTP/3 listener did not bind to `port`.
     #[cold]
-    fn on_h3_listen_failed(&self, port: u16, failure: uws_sys::app::ListenError) {
+    fn on_h3_listen_failed(
+        &self,
+        global: &JSGlobalObject,
+        port: u16,
+        failure: uws_sys::app::ListenError,
+    ) {
         use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
         let hostname = match &self.config.get().address {
             server_config::Address::Tcp { hostname, .. } => {
@@ -1244,7 +1243,7 @@ impl<const SSL: bool> NewServer<SSL> {
             server_config::Address::Unix(_) => None,
         };
         let target = ListenTarget::Udp { hostname, port };
-        let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
+        let _ = throw_listen_error(global, ListenApi::BunServe, &target, failure);
     }
 
     fn on_h3_listen(&self, socket: &uws_sys::h3::ListenSocket) {
@@ -1294,7 +1293,6 @@ impl<const SSL: bool> NewServer<SSL> {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
             development: config.development,
-            global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
             method_name_cache: [const { core::cell::Cell::new(JSValue::ZERO) }; N_HTTP_METHODS],
@@ -1341,7 +1339,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // points into the heap-allocated config rather than the caller's
         // (since-moved) stack slot. On Err, dropping `owner` frees the
         // half-built server.
-        owner.init_dev_server()?;
+        owner.init_dev_server(global)?;
 
         if SSL {
             bun_analytics::features::https_server.fetch_add(1, Ordering::Relaxed);
@@ -1353,7 +1351,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     /// Creates the DevServer from `self.config.bake`, which must already be at its final heap address.
-    fn init_dev_server(&self) -> JsResult<()> {
+    fn init_dev_server(&self, global: &JSGlobalObject) -> JsResult<()> {
         // SAFETY: JS thread only; both callers hold no other borrow of the config.
         let config = unsafe { self.config.get_mut() };
         let Some(bake_options) = &mut config.bake else {
@@ -1375,7 +1373,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if let Some((plugin, setup)) = pending_plugins {
             dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
             let server = AnyServer::from(std::ptr::from_ref(self));
-            let plugins = ServePlugins::init_pending(self.global_this(), plugin, setup, server);
+            let plugins = ServePlugins::init_pending(global, plugin, setup, server);
             assert!(self.plugins.set(plugins).is_ok());
         }
         // A reload gets here after `set_inspector_server_id` ran.
@@ -1419,7 +1417,7 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Register HTTP routes on `self.app` (and the HTTP/2 and HTTP/3 apps when present). Returns
     /// the JS `RouteList` value for codegen-backed user routes, or `.zero` when
     /// there are none.
-    fn set_routes(&self) -> JSValue {
+    fn set_routes(&self, global: &JSGlobalObject) -> JSValue {
         // SAFETY:
         // 1. `self` owns each app. Entries are only removed from `user_routes` and `static_routes` in calls that
         //    also clear the routes. `drop` destroys the apps before those fields are dropped.
@@ -1428,11 +1426,11 @@ impl<const SSL: bool> NewServer<SSL> {
         //    only calls handlers for an open connection, so their server is not drained. A failed `listen` drops the
         //    server before the next tick.
         // 3. Only called from script and tasks. A handler that calls `set_yield(true)` returns without running either.
-        unsafe { with_router(self, Self::add_routes) }
+        unsafe { with_router(self, |this, router| this.add_routes(global, router)) }
     }
 
     #[optimize(size)]
-    fn add_routes<'r>(&'r self, router: Router<'r, Self>) -> JSValue {
+    fn add_routes<'r>(&'r self, global: &JSGlobalObject, router: Router<'r, Self>) -> JSValue {
         let mut route_list_value = JSValue::ZERO;
         // set_routes is only called after `self.app` is set in listen().
         let h1_app = self.app().unwrap();
@@ -1474,8 +1472,7 @@ impl<const SSL: bool> NewServer<SSL> {
             self.user_routes.set(user_routes);
             // The paths are ASCII: `ServerConfig` has validated them.
             let paths = (self.user_routes.get().iter()).map(|r| r.route.path.as_bytes());
-            route_list_value =
-                ServerRouteList::create(self.global_this(), &mut paths.zip(callbacks));
+            route_list_value = ServerRouteList::create(global, &mut paths.zip(callbacks));
             // The list holds the callbacks now.
             drop(to_build);
         }
@@ -1723,7 +1720,7 @@ impl<const SSL: bool> NewServer<SSL> {
     // ─── listen ──────────────────────────────────────────────────────────────
     /// `config.http2`: attach an HTTP/2 context to `app`. On failure an
     /// exception is pending and `false` returned.
-    fn attach_http2(&self, app: &mut AppBuilder<SSL>) -> bool {
+    fn attach_http2(&self, global: &JSGlobalObject, app: &mut AppBuilder<SSL>) -> bool {
         let (http2, is_node_http, http1, idle_timeout, max_request_body_size, has_dev_server) = {
             let cfg = self.config.get();
             (
@@ -1746,7 +1743,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 "for node:http servers"
             };
             if !http1 {
-                let _ = self.global_this().throw_invalid_arguments(format_args!(
+                let _ = global.throw_invalid_arguments(format_args!(
                     "http1: false with http2: true is not supported {why}"
                 ));
                 return false;
@@ -1755,12 +1752,11 @@ impl<const SSL: bool> NewServer<SSL> {
             return true;
         }
         if is_removed(Feature::ServeHttp2) {
-            let _ = throw_for_removed_feature(self.global_this(), Feature::ServeHttp2);
+            let _ = throw_for_removed_feature(global, Feature::ServeHttp2);
             return false;
         }
         let Some(h2) = create_http2_app::<SSL>(app, http1, idle_timeout, max_request_body_size)
         else {
-            let global = self.global_this();
             if !global.has_exception() {
                 let _ = global.throw(format_args!("Failed to create HTTP/2 server"));
             }
@@ -1803,12 +1799,9 @@ impl<const SSL: bool> NewServer<SSL> {
     /// `set_routes()`, and bind the listen socket. A failure leaves an exception pending.
     pub(crate) fn listen(
         owner: bun_ptr::AliasableBox<Self>,
+        global: &JSGlobalObject,
     ) -> Option<(bun_ptr::RefPtr<Self>, JSValue)> {
         let this_ref = &*owner;
-
-        // `global_this()` returns a borrow of the separate STATIC allocation,
-        // not `*this`.
-        let global = this_ref.global_this();
 
         match &this_ref.config.get().address {
             server_config::Address::Tcp {
@@ -1879,12 +1872,12 @@ impl<const SSL: bool> NewServer<SSL> {
                 }
                 this_ref.init_mux_request_pool();
             }
-            if !this_ref.attach_http2(&mut builder) {
+            if !this_ref.attach_http2(global, &mut builder) {
                 return None;
             }
             app = this_ref.app.get_or_init(|| builder.build());
 
-            route_list_value = this_ref.set_routes();
+            route_list_value = this_ref.set_routes(global);
 
             if let ServerTls::Options {
                 default,
@@ -1944,11 +1937,11 @@ impl<const SSL: bool> NewServer<SSL> {
             }
         } else {
             let mut builder = AppBuilder::<SSL>::new(None);
-            if !this_ref.attach_http2(&mut builder) {
+            if !this_ref.attach_http2(global, &mut builder) {
                 return None;
             }
             app = this_ref.app.get_or_init(|| builder.build());
-            route_list_value = this_ref.set_routes();
+            route_list_value = this_ref.set_routes(global);
         }
 
         // SAFETY: the app is a field of the server, which is dropped as described in `set_routes`. The app has no
@@ -1999,7 +1992,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // SAFETY: `drop` closes the app before it destroys it. `listener` is dropped before the app is closed
             // (`stop_listening`, `drop`). `swap_global_for_test_isolation` closes the socket, then fires
             // `abort_handle`, which drops `listener`. `refused_ports` is dropped before `Self::listen` returns.
-            this_ref.on_listen(unsafe { app.listen(addr, options) })
+            this_ref.on_listen(global, unsafe { app.listen(addr, options) })
         };
 
         match addr {
@@ -2040,7 +2033,7 @@ impl<const SSL: bool> NewServer<SSL> {
                                         continue;
                                     }
                                     if !global.has_exception() {
-                                        this_ref.on_h3_listen_failed(h3_port, failure);
+                                        this_ref.on_h3_listen_failed(global, h3_port, failure);
                                     }
                                 }
                             }
@@ -2455,7 +2448,7 @@ impl AnyServer {
     /// [`NewServer::vm`], which centralizes the SAFETY invariant (`vm` is a
     /// STATIC backref set in `init()`; non-null for the server's lifetime).
     ///
-    /// `vm`/`global_this` are read several times per request from
+    /// `vm` is read several times per request from
     /// `NodeHTTPResponse` host_fns via `self.server`. The `vm` field is at
     /// the same byte offset in both `NewServer<SSL>`
     /// monomorphizations, so `any_server_dispatch!` collapses to a single
@@ -2470,13 +2463,6 @@ impl AnyServer {
     #[inline]
     pub(crate) fn context_id(&self) -> jsc::ContextId {
         any_server_dispatch!(self, |s| s.context.get())
-    }
-
-    /// Shared borrow of the per-process `JSGlobalObject`. Routes through
-    /// [`NewServer::global_this`].
-    #[inline]
-    pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        any_server_dispatch!(self, |s| s.global_this())
     }
 
     #[inline]
@@ -2626,12 +2612,15 @@ impl AnyServer {
         &self,
         req: &uws::Request,
         resp: uws::AnyResponse,
-        global: &jsc::JSGlobalObject,
         method: Option<bun_http::Method>,
     ) -> Option<SavedRequest> {
         any_server_dispatch!(self, |s| {
+            let Some((_, global)) = s.js_value_and_global_for_dispatch() else {
+                server_body::respond_stopped_503(resp);
+                return None;
+            };
             let (request, ctx) =
-                s.prepare_js_request_context::<false>(req.into(), resp, method, None)?;
+                s.prepare_js_request_context::<false>(global, req.into(), resp, method, None)?;
             Some(DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, resp))
         })
     }
@@ -2832,7 +2821,6 @@ impl<const SSL: bool> bun_event_loop::Taskable for NewServer<SSL> {
 
 // ─── ServerAllConnectionsClosedTask ──────────────────────────────────────────
 pub(crate) struct ServerAllConnectionsClosedTask {
-    pub(crate) global_object: jsc::GlobalRef,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) tracker: jsc::AsyncTaskTracker,
     /// The context of the script that made the server: `stop()`'s promise (and node:http's
@@ -2858,9 +2846,10 @@ impl ServerAllConnectionsClosedTask {
     /// Resolve the `server.stop()` promise
     /// once uws reports all sockets closed.
     pub(crate) fn run_from_js_thread(&mut self) -> JsResult<()> {
-        let global_object = &*self.global_object;
+        let promise = self.promise.swap();
+        let global_object = promise.global();
         let _dispatch = self.tracker.dispatch(global_object);
 
-        self.promise.resolve(global_object, JSValue::UNDEFINED)
+        promise.resolve(global_object, JSValue::UNDEFINED)
     }
 }

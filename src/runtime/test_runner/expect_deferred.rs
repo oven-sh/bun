@@ -308,7 +308,7 @@ impl RunningEntry {
         };
         if let Some(next) = next {
             buntest.add_result(next);
-            BunTest::run_next_tick(&self.buntest, global, next);
+            BunTest::run_next_tick(&self.buntest, next);
         }
     }
 }

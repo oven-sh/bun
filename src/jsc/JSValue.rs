@@ -839,9 +839,9 @@ impl JSValue {
         scope.assert_no_exception();
         view
     }
-    pub fn as_array_buffer(self, global: &JSGlobalObject) -> Option<ArrayBuffer> {
+    pub fn as_array_buffer(self, vm: &impl AsRef<crate::VM>) -> Option<ArrayBuffer> {
         let mut out = ArrayBuffer::default();
-        if JSC__JSValue__asArrayBuffer(self, global, &mut out) {
+        if JSC__JSValue__asArrayBuffer(self, vm.as_ref(), &mut out) {
             out.value = self;
             Some(out)
         } else {
@@ -1633,13 +1633,10 @@ impl JSValue {
     /// Whether the `undefined` that [`call`](Self::call) just returned may be its silent no-op, for a caller that reads it as consent.
     pub fn call_may_have_been_dropped(self, global: &JSGlobalObject) -> bool {
         unsafe extern "C" {
-            safe fn AsyncContextFrame__isOfStoppedGraph(
-                global: &JSGlobalObject,
-                stored: JSValue,
-            ) -> bool;
+            safe fn AsyncContextFrame__isOfStoppedGraph(stored: JSValue) -> bool;
         }
         self.has_nobody_to_call(global)
-            || AsyncContextFrame__isOfStoppedGraph(global, self)
+            || AsyncContextFrame__isOfStoppedGraph(self)
             || !global.bun_vm().script_allowed()
             || global.vm().execution_forbidden()
     }
@@ -2021,7 +2018,7 @@ unsafe extern "C" {
     safe fn JSC__jsTypeStringForValue(global: &JSGlobalObject, value: JSValue) -> &JSString;
     safe fn JSC__JSValue__asArrayBuffer(
         this: JSValue,
-        global: &JSGlobalObject,
+        vm: &crate::VM,
         out: &mut ArrayBuffer,
     ) -> bool;
     /// 0 = nothing to pin, 1 = pinned an ArrayBuffer (unpin later), 2 = held a bufferless view (nothing to unpin).

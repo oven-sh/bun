@@ -804,7 +804,7 @@ fn fetch_impl(
                 None => Ok(None),
             },
             |req| {
-                if BodyMixin::body_unusable(req, global_this).is_some() {
+                if BodyMixin::body_unusable(req).is_some() {
                     return Err(global_this
                         .err(
                             jsc::ErrorCode::BODY_ALREADY_USED,
@@ -1341,7 +1341,6 @@ fn fetch_impl(
             let s3_stream = S3StreamWrapper {
                 url: BunString::create_atom_if_possible(url.href),
                 promise,
-                global: jsc::GlobalRef::from(global_this),
             };
             let _ = s3::upload_stream(
                 credentials_with_options.credentials.dupe(),
@@ -1513,12 +1512,12 @@ fn fetch_impl(
 struct S3StreamWrapper {
     promise: jsc::JSPromiseStrong,
     url: BunString,
-    global: jsc::GlobalRef,
 }
 
 impl S3StreamWrapper {
-    fn resolve(mut self, result: s3::S3UploadResult) -> JsResult<()> {
-        let global = &*self.global;
+    fn resolve(self, result: s3::S3UploadResult) -> JsResult<()> {
+        let promise = self.promise.get();
+        let global = promise.global();
         match result {
             s3::S3UploadResult::Success => {
                 let response = RefPtr::new(Response::init(
@@ -1533,7 +1532,7 @@ impl S3StreamWrapper {
                 ));
                 let response_js = response.to_js(global);
                 response_js.ensure_still_alive();
-                self.promise.resolve(global, response_js)?;
+                promise.resolve(global, response_js)?;
             }
             s3::S3UploadResult::Failure(err) => {
                 // A response can leave this machine, so it does not show what an environment variable holds.
@@ -1561,7 +1560,7 @@ impl S3StreamWrapper {
 
                 let response_js = response.to_js(global);
                 response_js.ensure_still_alive();
-                self.promise.resolve(global, response_js)?;
+                promise.resolve(global, response_js)?;
             }
         }
         Ok(())

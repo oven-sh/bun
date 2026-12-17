@@ -11,7 +11,7 @@ struct SecretKeyJobCtx {
     SecretKeyJobCtx(SecretKeyJobCtx&&);
     ~SecretKeyJobCtx() = default;
 
-    void runTask(JSC::JSGlobalObject* lexicalGlobalObject);
+    void runTask(JSC::VM&);
     JSCallbackArgs runFromJS(JSC::JSGlobalObject* lexicalGlobalObject);
 
     static std::optional<SecretKeyJobCtx> fromJS(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSValue typeValue, JSC::JSValue optionsValue);

@@ -21,7 +21,7 @@ use bun_jsc::{
 };
 use bun_ptr::{CellExt as _, RefPtr};
 use bun_removable_features::removable_body_behind_value;
-use bun_sys::{self as sys, Error as SysError};
+use bun_sys as sys;
 
 pub(crate) use crate::webcore::array_buffer_sink::ArrayBufferSink;
 
@@ -73,9 +73,6 @@ macro_rules! impl_js_sink_forwarders {
         ) -> $crate::webcore::streams::Writable<'_> {
             Self::write_latin1(self, data)
         }
-        fn end(&self, err: ::core::option::Option<::bun_sys::Error>) -> ::bun_sys::Result<()> {
-            Self::end(self, err)
-        }
         fn flush_from_js(
             &self,
             cx: &::bun_jsc::JsThread<'_>,
@@ -94,7 +91,7 @@ pub(crate) trait JsSinkType: Sized + 'static {
     fn write_bytes(&self, data: &streams::Result<'_>) -> Writable<'_>;
     fn write_utf16(&self, text: &[u16]) -> Writable<'_>;
     fn write_latin1(&self, data: &streams::Result<'_>) -> Writable<'_>;
-    fn end(&self, err: Option<SysError>) -> sys::Result<()>;
+    fn end(&self, global: &JSGlobalObject) -> sys::Result<()>;
     fn end_from_js(&self, cx: &JsThread<'_>) -> sys::Result<JSValue>;
     fn flush_from_js(&self, cx: &JsThread<'_>, wait: bool) -> sys::Result<JSValue>;
     fn start(
@@ -140,8 +137,8 @@ pub(crate) trait ControlledSink: JsSinkType {
     /// `controller.close(error)` with a truthy argument, or the pump's close
     /// for an errored stream, whose `reason` may be nullish. The default keeps
     /// the clean end for sinks whose owner handles the pump promise rejection.
-    fn close_with_error(&self, _global: &JSGlobalObject, _reason: JSValue) -> sys::Result<()> {
-        self.end(None)
+    fn close_with_error(&self, global: &JSGlobalObject, _reason: JSValue) -> sys::Result<()> {
+        self.end(global)
     }
 
     fn source(&self) -> &Cell<SourceHandle>;
@@ -213,7 +210,7 @@ fn close_sink<T: ControlledSink>(
     reason: Option<JSValue>,
 ) -> sys::Result<()> {
     match reason {
-        None => sink.end(None),
+        None => sink.end(global),
         Some(reason) => sink.close_with_error(global, reason),
     }
 }
@@ -298,7 +295,8 @@ impl<T: WrappedSink> JSSink<T> {
         let Some(sink) = self.sink.take() else {
             return Ok(());
         };
-        let result = pending_exception_or(cx.global(), sink.end(None));
+        let global = cx.global();
+        let result = pending_exception_or(global, sink.end(global));
         self.notify_subprocess();
         T::wrapper_detached(&sink);
         result
@@ -526,28 +524,25 @@ impl ReadableSinkController {
         let result = js::assign_to_stream(controller, global, stream);
         // Setup threw, so nothing will close the controller: detach it while the sink is live.
         if result.to_error().is_some() {
-            crate::dispatch::fold(Self::detach(controller, global));
+            crate::dispatch::fold(Self::detach(controller));
         }
         result
     }
 
-    pub(crate) fn detach(controller: JSValue, global: &JSGlobalObject) -> JsResult<()> {
+    pub(crate) fn detach(controller: JSValue) -> JsResult<()> {
         let this = controller
             .as_class_ref::<Self>()
             .expect("a ReadableSinkController");
-        this.detach_with_reason(global, None)
+        this.detach_with_reason(this.global(), None)
     }
 
     /// [`detach`](Self::detach) for the `Drop` of the sink, which is not borrowed again.
-    pub(crate) fn detach_dropped_sink(
-        controller: JSValue,
-        global: &JSGlobalObject,
-    ) -> JsResult<()> {
+    pub(crate) fn detach_dropped_sink(controller: JSValue) -> JsResult<()> {
         let this = controller
             .as_class_ref::<Self>()
             .expect("a ReadableSinkController");
         this.is_detached.set(true);
-        this.detach_with_reason(global, None)
+        this.detach_with_reason(this.global(), None)
     }
 
     /// The sink closed underneath its source.

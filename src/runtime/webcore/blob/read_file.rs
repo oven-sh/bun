@@ -40,7 +40,6 @@ pub(crate) trait ReadFileToJs {
 pub(crate) struct NewReadFileHandler<F: ReadFileToJs> {
     pub(crate) context: Blob,
     pub(crate) promise: JSPromiseStrong,
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     _f: PhantomData<F>,
 }
 
@@ -48,8 +47,7 @@ impl<F: ReadFileToJs> NewReadFileHandler<F> {
     pub(crate) fn new(context: Blob, global_this: &JSGlobalObject) -> Self {
         Self {
             context,
-            promise: JSPromiseStrong::default(),
-            global_this: bun_ptr::BackRef::new(global_this),
+            promise: JSPromiseStrong::init(global_this),
             _f: PhantomData,
         }
     }
@@ -68,11 +66,10 @@ impl<F: ReadFileToJs> ReadFileCompletion for NewReadFileHandler<F> {
         let Self {
             context: blob,
             mut promise,
-            global_this,
             ..
         } = *{ self };
-        let global_this = global_this.get();
         let promise = promise.swap();
+        let global_this = promise.global();
         match maybe_bytes {
             Ok(bytes) => {
                 if blob.size.get() > 0 {

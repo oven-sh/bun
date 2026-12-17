@@ -738,6 +738,22 @@ pub(crate) trait PathLikeExt {
         })
     }
 
+    /// [`Self::from_js_required`], and the ENAMETOOLONG of a path that is too long names `syscall`.
+    fn from_js_required_for_syscall(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        name: &str,
+        syscall: bun_sys::Tag,
+    ) -> JsResult<PathLike<'static>>
+    where
+        Self: Sized,
+    {
+        let relative_paths = RelativePaths::StartAtWorkingDirectory;
+        Self::from_js_resolved_by(ctx, arguments, relative_paths, Some(syscall))?.ok_or_else(|| {
+            ctx.throw_invalid_arguments(format_args!("{name} must be a string or TypedArray"))
+        })
+    }
+
     fn from_js_with_allocator(
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
@@ -754,10 +770,12 @@ pub(crate) trait PathLikeExt {
     where
         Self: Sized;
 
+    /// `syscall`: see [`Valid::path_too_long`].
     fn from_js_resolved_by(
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
         relative_paths: RelativePaths,
+        syscall: Option<bun_sys::Tag>,
     ) -> JsResult<Option<PathLike<'static>>>
     where
         Self: Sized;
@@ -856,9 +874,9 @@ impl PathLikeExt for PathLike<'_> {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
             let path = path_like_from_string(ctx, str, arguments.will_be_async())?;
-            return Valid::path_length(path, ctx, arguments).map(Some);
+            return Valid::path_length(path, ctx, arguments, None).map(Some);
         }
-        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory)
+        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory, None)
     }
 
     fn from_js_as_written(
@@ -866,7 +884,8 @@ impl PathLikeExt for PathLike<'_> {
         arguments: &mut ArgumentsSlice,
         name: &str,
     ) -> JsResult<PathLike<'static>> {
-        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StayAsWritten)?.ok_or_else(|| {
+        let relative_paths = RelativePaths::StayAsWritten;
+        Self::from_js_resolved_by(ctx, arguments, relative_paths, None)?.ok_or_else(|| {
             ctx.throw_invalid_arguments(format_args!("{name} must be a string or TypedArray"))
         })
     }
@@ -875,6 +894,7 @@ impl PathLikeExt for PathLike<'_> {
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
         relative_paths: RelativePaths,
+        syscall: Option<bun_sys::Tag>,
     ) -> JsResult<Option<PathLike<'static>>> {
         let will_be_async = arguments.will_be_async();
         let from_string =
@@ -966,7 +986,7 @@ impl PathLikeExt for PathLike<'_> {
             }
         };
 
-        Valid::path_length(path, ctx, arguments).map(Some)
+        Valid::path_length(path, ctx, arguments, syscall).map(Some)
     }
 
     fn from_bun_string(
@@ -976,7 +996,7 @@ impl PathLikeExt for PathLike<'_> {
     ) -> JsResult<PathLike<'static>> {
         let relative_paths = RelativePaths::StartAtWorkingDirectory;
         let path = path_like_resolved_by(global, str, relative_paths, will_be_async)?;
-        match Valid::path_too_long(path.slice()) {
+        match Valid::path_too_long(path.slice(), None) {
             Some(err) => Err(global.throw_value(err.to_error_instance(global))),
             None => Ok(path),
         }
@@ -1081,15 +1101,21 @@ pub(crate) struct Valid;
 
 impl Valid {
     /// The ENAMETOOLONG the syscall would return: no `PathBuffer` fits this path plus its NUL.
-    pub(crate) fn path_too_long(path: &[u8]) -> Option<bun_sys::SystemError> {
+    /// The error names `syscall`. Without one it has no `syscall` property.
+    pub(crate) fn path_too_long(
+        path: &[u8],
+        syscall: Option<bun_sys::Tag>,
+    ) -> Option<bun_sys::SystemError> {
         if path.len() < MAX_PATH_BYTES {
             return None;
         }
-        let mut system_error =
-            bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open)
-                .with_path(path)
-                .to_system_error();
-        system_error.syscall = bun_core::String::DEAD;
+        let tag = syscall.unwrap_or(bun_sys::Tag::open);
+        let mut system_error = bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, tag)
+            .with_path(path)
+            .to_system_error();
+        if syscall.is_none() {
+            system_error.syscall = bun_core::String::DEAD;
+        }
         Some(system_error)
     }
 
@@ -1098,8 +1124,9 @@ impl Valid {
         path: PathLike<'static>,
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
+        syscall: Option<bun_sys::Tag>,
     ) -> JsResult<PathLike<'static>> {
-        let Some(err) = Self::path_too_long(path.slice()) else {
+        let Some(err) = Self::path_too_long(path.slice(), syscall) else {
             return Ok(path);
         };
         drop(path);

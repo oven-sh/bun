@@ -61,7 +61,11 @@ const COMMAND_NAMES: [&[u8]; 9] = [
     b"rm",
 ];
 
-pub(crate) struct Options(pub(crate) Dict);
+pub(crate) struct Options {
+    pub(crate) values: Dict,
+    /// The names from `npm_config_*`.
+    of_package_manager: Vec<Vec<u8>>,
+}
 
 impl Options {
     /// `String(value)`, if JavaScript takes the value for true.
@@ -70,12 +74,25 @@ impl Options {
             Value::Bool(bool) => bool.to_string().into_bytes(),
             value => value.scalar().map(|it| it.to_vec()).unwrap_or_default(),
         };
-        Some(match self.0.get(name).filter(Value::is_truthy)? {
+        Some(match self.values.get(name).filter(Value::is_truthy)? {
             Value::List(list) => {
                 (list.items().iter().map(to_string).collect::<Vec<_>>()).join(&b',')
             }
             value => to_string(&value),
         })
+    }
+
+    /// node-gyp writes these into config.gypi, including the credentials for the registry.
+    pub(crate) fn is_private(&self, name: &[u8]) -> bool {
+        let lowercase = name.to_ascii_lowercase();
+        let is_address = |value: Vec<u8>| {
+            strings::contains(&value, b"://") || strings::contains_char(&value, b'@')
+        };
+        self.of_package_manager.iter().any(|it| it == name)
+            || ["auth", "key", "otp", "password", "secret", "token"]
+                .iter()
+                .any(|suffix| lowercase.ends_with(suffix.as_bytes()))
+            || self.text(name).is_some_and(is_address)
     }
 
     pub(crate) fn is_known(name: &[u8]) -> bool {
@@ -104,6 +121,11 @@ fn resolve_shorthand(name: &[u8]) -> Option<&'static [u8]> {
         .then_some(SHORTHAND_MEANINGS[index])
 }
 
+fn strip_prefix_in_any_case<'a>(text: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (start, rest) = text.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 fn is_separator(arg: &[u8]) -> bool {
     arg.len() >= 2 && strings::index_of_not_char(arg, b'-').is_none()
 }
@@ -117,7 +139,7 @@ fn parse_flags(mut args: Vec<Vec<u8>>) -> (Dict, Vec<Vec<u8>>) {
             positionals.extend(args.drain(..).rev());
             break;
         }
-        if arg.len() < 2 || arg[0] != b'-' {
+        if !matches!(arg[..], [b'-', _, ..]) {
             positionals.push(arg);
             continue;
         }
@@ -133,8 +155,8 @@ fn parse_flags(mut args: Vec<Vec<u8>>) -> (Dict, Vec<Vec<u8>>) {
             continue;
         }
         let mut negations = 0;
-        while strings::starts_with_case_insensitive_ascii(name, b"no-") {
-            name = &name["no-".len()..];
+        while let Some(rest) = strip_prefix_in_any_case(name, b"no-") {
+            name = rest;
             negations += 1;
         }
         let known = unabbreviate(name, &KNOWN_OPTIONS);
@@ -181,19 +203,26 @@ pub(crate) fn parse_arguments(
 
     // The environment wins over the command line, except for `--loglevel`.
     let loglevel = options.get(b"loglevel").filter(Value::is_truthy);
-    for prefix in ["npm_config_", "npm_package_config_node_gyp_"] {
+    let set_from_environment = |prefix: &[u8]| {
+        let mut names = Vec::new();
         for (key, value) in env.map.iter() {
-            if key.len() > prefix.len()
-                && strings::starts_with_case_insensitive_ascii(key, prefix.as_bytes())
-            {
-                let mut name = key[prefix.len()..].to_ascii_lowercase();
+            if let Some(name @ [_, ..]) = strip_prefix_in_any_case(key, prefix) {
+                let mut name = name.to_ascii_lowercase();
                 strings::replace_char_in_place(&mut name, b'_', b'-');
                 options.set(&name, &value.value);
+                names.push(name);
             }
         }
-    }
+        names
+    };
+    let of_package_manager = set_from_environment(b"npm_config_");
+    set_from_environment(b"npm_package_config_node_gyp_");
     if let Some(loglevel) = loglevel {
         options.set(b"loglevel", loglevel);
     }
-    (Options(options), commands)
+    let options = Options {
+        values: options,
+        of_package_manager,
+    };
+    (options, commands)
 }

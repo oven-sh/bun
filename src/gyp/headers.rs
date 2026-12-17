@@ -187,6 +187,10 @@ fn download(
                 }
                 format!("status {status}")
             }
+            Err(err @ (bun_http::Error::Cert(_) | bun_http::Error::UnsupportedProxyProtocol)) => {
+                let message = format!("Could not download {name}: {}", err.name());
+                return Err(Error::Client(message));
+            }
             Err(err) => err.name().to_owned(),
         };
         if retries_left == 0 {
@@ -235,6 +239,8 @@ fn read_headers(tarball: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let invalid = |err: bun_tar::Error| gyp_error!("Could not read the headers tarball: {err}");
     let options = bun_tar::Options::for_host(bun_tar::Dialect::General);
     let mut decoder = bun_tar::MemoryDecoder::new(tarball, options).map_err(invalid)?;
+    // About five times as much as Node.js has.
+    let mut room = 256 << 20;
     let mut files = Vec::new();
     while let Some(entry) = decoder.next_entry().map_err(invalid)? {
         let path = entry.path();
@@ -253,9 +259,11 @@ fn read_headers(tarball: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             continue;
         };
         let (path, mut contents) = (path.to_vec(), Vec::new());
-        decoder
-            .read_data(usize::MAX, &mut contents)
-            .map_err(invalid)?;
+        decoder.read_data(room, &mut contents).map_err(invalid)?;
+        room -= contents.len();
+        if room == 0 {
+            return Err(gyp_error!("The headers tarball is too large"));
+        }
         files.push((path, contents));
     }
     if files.is_empty() {

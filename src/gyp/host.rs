@@ -1,12 +1,14 @@
 //! What a process would have: other builds run in this one, so nothing here changes it.
 
+use std::sync::OnceLock;
+
 use bstr::BStr;
 use bun_core::{CStringList, ZStr, strings};
 use bun_paths::Path;
 use bun_spawn_sys::{SpawnOptions, Stdio};
 use bun_sys::{E, Fd, File, Maybe, O};
 
-use crate::error::{Budget, Result, gyp_error, unsupported};
+use crate::error::{Result, gyp_error, spend, unsupported};
 use crate::shell;
 
 pub enum Output {
@@ -37,7 +39,8 @@ pub(crate) struct Host {
     pub(crate) env: bun_dotenv::Map,
     pub(crate) inherits_stdin: bool,
     pub(crate) output: Output,
-    pub(crate) budget: Budget,
+    /// A `python3` that was taken for its name, and whether it works.
+    pub(crate) unchecked_python: Option<(Path, OnceLock<bool>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,11 +68,20 @@ pub(crate) enum Streams {
     CaptureStdoutQuietly,
 }
 
+const SH: &ZStr = bun_core::zstr!("/bin/sh");
+
 /// MAX_ARG_STRLEN, which counts the NUL.
 const MAX_ARGUMENT_BYTES: usize = 128 * 1024;
 
-/// Built into `sh`, and not quite like the programs of these names.
-const SHELL_BUILTINS: [&[u8]; 6] = [b"echo", b"kill", b"printf", b"pwd", b"test", b"time"];
+/// `sh` has a meaning of its own for words like `command` and `a=b`, and a package that is not trusted can put
+/// programs of these names on the PATH.
+fn is_program_in_every_shell(name: &[u8]) -> bool {
+    const PROGRAMS: [&[u8]; 8] = [
+        b"ar", b"cc", b"ccache", b"clang", b"gcc", b"node", b"python", b"python3",
+    ];
+    PROGRAMS.contains(&name)
+        || (strings::index_of_any(name, b"/-+").is_some() && !strings::contains_char(name, b'='))
+}
 
 pub(crate) fn realpath(path: &ZStr) -> Maybe<Vec<u8>> {
     let mut buffer = bun_paths::path_buffer_pool::get();
@@ -96,8 +108,35 @@ pub(crate) fn make_directory(path: &ZStr) -> Maybe<()> {
     }
 }
 
+fn read_to_end(file: &File) -> Maybe<Vec<u8>> {
+    const LIMIT: usize = 64 << 20;
+    let (mut contents, mut chunk) = (Vec::new(), [0; 16 << 10]);
+    while contents.len() <= LIMIT {
+        match file.read(&mut chunk)? {
+            0 => {
+                spend(contents.len());
+                return Ok(contents);
+            }
+            len => contents.extend_from_slice(&chunk[..len]),
+        }
+    }
+    Err(bun_sys::Error::from_code(E::EFBIG, bun_sys::Tag::read))
+}
+
+/// As `sh` does when it starts. Compilers write it into the debug information.
+pub(crate) fn set_pwd(env: &mut bun_dotenv::Map, cwd: &[u8]) -> Maybe<()> {
+    let real_cwd = realpath(&Path::from(cwd))?;
+    let is_cwd = |pwd: &[u8]| {
+        pwd.starts_with(b"/") && realpath(&Path::from(pwd)).is_ok_and(|it| it == real_cwd)
+    };
+    if !env.get(b"PWD").is_some_and(is_cwd) {
+        env.put(b"PWD", &real_cwd);
+    }
+    Ok(())
+}
+
 pub(crate) fn read_file(path: &ZStr) -> Maybe<Vec<u8>> {
-    File::read_from(Fd::cwd(), path)
+    read_to_end(&File::open(path, O::RDONLY | O::CLOEXEC, 0)?).map_err(|err| err.with_path(path))
 }
 
 pub(crate) fn write_file(path: &ZStr, contents: &[u8]) -> Maybe<()> {
@@ -193,15 +232,8 @@ impl Host {
     ) -> Result<(Exit, Vec<u8>)> {
         let argv = CStringList::from_parts(argv.iter().map(|arg| [arg.as_ref()]));
 
-        // `sh` does this too. Compilers write it into the debug information.
-        let real_cwd = realpath(&Path::from(cwd))?;
         let mut env = self.env.clone_with_allocator();
-        let is_cwd = |pwd: &[u8]| {
-            pwd.starts_with(b"/") && realpath(&Path::from(pwd)).is_ok_and(|it| it == real_cwd)
-        };
-        if !env.get(b"PWD").is_some_and(is_cwd) {
-            env.put(b"PWD", &real_cwd);
-        }
+        set_pwd(&mut env, cwd)?;
         let envp = env.to_envp();
 
         let shown = || match &self.output {
@@ -239,14 +271,16 @@ impl Host {
         )
         .map_err(|err| gyp_error!("Could not run {}: {}", BStr::new(program), err.name()))??;
 
-        let mut stdout = Vec::new();
         let read = pipe.map(|[read, write]| {
             drop(write);
-            read.read_to_end_into(&mut stdout)
+            read_to_end(&read)
         });
+        if let Some(Err(_)) = read {
+            bun_spawn_sys::ffi::kill(child.pid, libc::SIGKILL);
+        }
         let status =
             bun_spawn_sys::posix_spawn::posix_spawn::wait4(child.pid, 0, None)?.status as i32;
-        read.transpose()?;
+        let stdout = read.transpose()?.unwrap_or_default();
         if strings::contains_char(&stdout, 0) {
             let program = BStr::new(program.as_bytes());
             return Err(unsupported!("a null byte in the output of {program}"));
@@ -259,32 +293,60 @@ impl Host {
         Ok((exit, stdout))
     }
 
-    /// `sh -c command`, without `sh` if it can. A command that is too long goes into `script`.
-    pub(crate) fn run_shell(
+    /// `None` if it takes `sh` to run `command`.
+    fn run_without_sh(
         &self,
         command: &[u8],
         cwd: &[u8],
         streams: Streams,
-        script: Option<&ZStr>,
-    ) -> Result<(Exit, Vec<u8>)> {
-        if let Some(argv) = shell::simple_command(command)
-            && let Some(name) = argv.first()
-            && !SHELL_BUILTINS.contains(&name.as_slice())
-            && let Some(program) = self.which(name, cwd)
-        {
-            match self.run(&program, &argv, cwd, streams) {
-                // `sh` runs a script that has no `#!`, and has the usual words for the other cases.
-                Err(crate::error::Error::Sys(err)) if err.syscall == bun_sys::Tag::posix_spawn => {}
-                result => return result,
-            }
+    ) -> Option<Result<(Exit, Vec<u8>)>> {
+        let argv = shell::simple_command(command)?;
+        let name = argv.first().filter(|it| is_program_in_every_shell(it))?;
+        match self.run(&self.which(name, cwd)?, &argv, cwd, streams) {
+            // `sh` runs a script that has no `#!`, and has the usual words for the other cases.
+            Err(crate::error::Error::Sys(err)) if err.syscall == bun_sys::Tag::posix_spawn => None,
+            result => Some(result),
         }
-        let sh = bun_core::zstr!("/bin/sh");
-        match script.filter(|_| command.len() >= MAX_ARGUMENT_BYTES) {
-            Some(script) => {
+    }
+
+    /// `sh -c command`
+    pub(crate) fn capture_shell(&self, command: &[u8], cwd: &[u8]) -> Result<(Exit, Vec<u8>)> {
+        let streams = Streams::CaptureStdout;
+        (self.run_without_sh(command, cwd, streams))
+            .unwrap_or_else(|| self.run(SH, &[SH.as_bytes(), b"-c", command], cwd, streams))
+    }
+
+    /// `sh -c command`. A command that is too long for that goes into `script`.
+    pub(crate) fn run_shell(&self, command: &[u8], cwd: &[u8], script: &ZStr) -> Result<Exit> {
+        let (exit, _) = match self.run_without_sh(command, cwd, Streams::Show) {
+            Some(result) => result?,
+            None if command.len() >= MAX_ARGUMENT_BYTES => {
                 write_file(script, command)?;
-                self.run(sh, &[sh.as_bytes(), script], cwd, streams)
+                self.run(SH, &[SH.as_bytes(), script], cwd, Streams::Show)?
             }
-            None => self.run(sh, &[sh.as_bytes(), b"-c", command], cwd, streams),
+            None => self.run(SH, &[SH.as_bytes(), b"-c", command], cwd, Streams::Show)?,
+        };
+        Ok(exit)
+    }
+
+    /// `None` if it does not run, or is too old.
+    pub(crate) fn python_executable(&self, path: &ZStr) -> Option<Vec<u8>> {
+        let code =
+            "import sys; sys.stdout.write(sys.executable if sys.version_info >= (3, 6) else '')";
+        let argv: [&[u8]; 3] = [path, b"-c", code.as_bytes()];
+        let (_, stdout) = (self.run(path, &argv, &self.cwd, Streams::CaptureStdoutQuietly)).ok()?;
+        Some(stdout.trim_ascii().to_vec()).filter(|it| !it.is_empty())
+    }
+
+    /// Most packages never run it, so it is only tried once a .gyp file refers to it.
+    pub(crate) fn check_python(&self) -> Result<()> {
+        match &self.unchecked_python {
+            Some((path, works))
+                if !works.get_or_init(|| self.python_executable(path).is_some()) =>
+            {
+                Err(unsupported!("the broken {}", BStr::new(path.as_bytes())))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -302,17 +364,17 @@ pub(crate) fn touch(path: &ZStr) -> Maybe<()> {
     }
 }
 
-/// `ln -f from to || (rm -rf to && cp -af from to)`
+/// `ln -f from to || (rm -rf to && cp -af from to)`, but it does not remove `from`.
 pub(crate) fn link_or_copy(from: &ZStr, to: &ZStr) -> Maybe<()> {
     let refused = |errno, path: &[u8]| {
         bun_sys::Error::from_code(errno, bun_sys::Tag::copyfile).with_path(path)
     };
+    let identity = |path: &ZStr| bun_sys::lstat(path).map(|stat| (stat.st_dev, stat.st_ino));
+    let is_same = |a: &ZStr, b: &ZStr| identity(a).is_ok_and(|a| identity(b).is_ok_and(|b| a == b));
     if bun_sys::Dir::open(to).is_ok() && !bun_sys::S::ISDIR(bun_sys::lstat(from)?.st_mode) {
         let inside = Path::from_parts(&[to, bun_paths::basename(from)]);
-        if remove_file(&inside)
-            .and_then(|()| bun_sys::link(from, &inside))
-            .is_ok()
-        {
+        let link = || remove_file(&inside).and_then(|()| bun_sys::link(from, &inside));
+        if is_same(from, &inside) || link().is_ok() {
             return Ok(());
         }
     }
@@ -320,9 +382,12 @@ pub(crate) fn link_or_copy(from: &ZStr, to: &ZStr) -> Maybe<()> {
     if matches!(bun_paths::basename(to), b"" | b"." | b"..") {
         return Err(refused(E::EINVAL, to));
     }
-    let identity = |path: &ZStr| bun_sys::lstat(path).map(|stat| (stat.st_dev, stat.st_ino));
-    if identity(to).is_ok_and(|to| identity(from).is_ok_and(|from| from == to)) {
+    if is_same(from, to) {
         return Ok(());
+    }
+    let parent = realpath(&Path::from(bun_paths::dirname_or_root(from)))?;
+    if bun_paths::ancestors(&parent).any(|ancestor| is_same(&Path::from(ancestor), to)) {
+        return Err(refused(E::EINVAL, to));
     }
     bun_sys::delete_tree_absolute(to)?;
     if bun_sys::link(from, to).is_ok() {

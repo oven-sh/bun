@@ -6,7 +6,7 @@ use bstr::BStr;
 use bun_core::fmt::parse_int;
 use bun_core::strings;
 
-use crate::error::{Error, Result, check_stack, gyp_error, unsupported};
+use crate::error::{Error, Result, check_limits, gyp_error, unsupported};
 use crate::value::{Dict, List, Text, Value};
 
 enum Token<'a> {
@@ -29,13 +29,13 @@ fn unescape(mut text: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len());
     while let Some((plain, rest)) = strings::split_once_char(text, b'\\') {
         out.extend_from_slice(plain);
-        let (start, end, radix) = match rest.first() {
-            Some(b'0'..=b'7') => (0, span(rest, |it| matches!(it, b'0'..=b'7')).min(3), 8),
-            Some(b'x') => (1, 3, 16),
-            Some(b'u') => (1, 5, 16),
-            Some(b'U') => (1, 9, 16),
-            Some(b'N') => return Err(unsupported!("a \\N{{...}} escape")),
-            Some(&byte) => {
+        let (start, end, radix) = match rest {
+            [b'0'..=b'7', ..] => (0, span(rest, |it| matches!(it, b'0'..=b'7')).min(3), 8),
+            [b'x', ..] => (1, 3, 16),
+            [b'u', ..] => (1, 5, 16),
+            [b'U', ..] => (1, 9, 16),
+            [b'N', ..] => return Err(unsupported!("a \\N{{...}} escape")),
+            &[byte, ref after @ ..] => {
                 match byte {
                     b'\n' => {}
                     b'\\' | b'\'' | b'"' => out.push(byte),
@@ -48,10 +48,10 @@ fn unescape(mut text: &[u8]) -> Result<Vec<u8>> {
                     b'v' => out.push(0x0B),
                     _ => out.extend_from_slice(&[b'\\', byte]),
                 }
-                text = &rest[1..];
+                text = after;
                 continue;
             }
-            None => unreachable!("a backslash escapes the closing quote"),
+            [] => unreachable!("a backslash escapes the closing quote"),
         };
         let character = (rest.get(start..end))
             .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
@@ -160,7 +160,7 @@ fn order(a: &Value, b: &Value) -> Result<Ordering> {
 }
 
 fn equals(a: &Value, b: &Value) -> Result<bool> {
-    check_stack()?;
+    check_limits()?;
     match (a, b) {
         (Value::None, Value::None) => Ok(true),
         (Value::Dict(_), Value::Dict(_)) => Err(unsupported!("comparing dictionaries")),
@@ -397,6 +397,7 @@ impl Interpreter<'_> {
     fn sum(&mut self, live: bool) -> Result<Value> {
         let mut left = self.negative(live)?;
         while self.skips(b"+") {
+            check_limits()?;
             let right = self.negative(live)?;
             left = match (&left, &right) {
                 (Value::List(a), Value::List(b)) => {
@@ -469,7 +470,7 @@ impl Interpreter<'_> {
     }
 
     fn or(&mut self, live: bool) -> Result<Value> {
-        check_stack()?;
+        check_limits()?;
         let and = |this: &mut Self, live| this.chain(b"and", Self::not, false, live);
         self.chain(b"or", and, true, live)
     }

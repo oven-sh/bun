@@ -6,7 +6,7 @@ use bun_core::strings;
 use bun_paths::{basename, dirname_or_root as dirname};
 use bun_sort::SharedSort;
 
-use crate::error::{Result, gyp_error, unsupported};
+use crate::error::{Result, check_limits, gyp_error, spend, unsupported};
 use crate::host::{Host, join_path, normpath, realpath};
 use crate::input::build_file_of;
 use crate::python::is_word;
@@ -107,6 +107,16 @@ pub(crate) struct Edge {
     pub(crate) order_only: Vec<Vec<u8>>,
 }
 
+impl Edge {
+    fn within_limits(self) -> Result<Self> {
+        let paths = [&self.outputs, &self.inputs, &self.order_only];
+        let paths = paths.into_iter().flatten();
+        spend(paths.map(|path| size_of_val(path) + path.len()).sum());
+        spend(self.label.len() + self.command.len());
+        check_limits().map(|()| self)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Graph {
     pub(crate) edges: Vec<Edge>,
@@ -115,12 +125,17 @@ pub(crate) struct Graph {
 
 pub(crate) const RESPONSE_FILE_SUFFIX: &[u8] = b".ar-file-list";
 
-/// The path without its extension, and the name of the variable.
-fn compiler_of(source: &[u8]) -> Option<(&[u8], &'static str)> {
+enum Language {
+    C,
+    Cxx,
+}
+
+/// With the path without its extension.
+fn language_of(source: &[u8]) -> Option<(&[u8], Language)> {
     let (stem, extension) = strings::rsplit_once_char(source, b'.')?;
     match extension {
-        b"c" | b"s" | b"S" => Some((stem, "CC")),
-        b"cc" | b"cpp" | b"cxx" => Some((stem, "CXX")),
+        b"c" | b"s" | b"S" => Some((stem, Language::C)),
+        b"cc" | b"cpp" | b"cxx" => Some((stem, Language::Cxx)),
         _ => None,
     }
 }
@@ -177,14 +192,15 @@ fn copy_edge(from: Vec<u8>, to: Vec<u8>, order_only: Vec<Vec<u8>>) -> Result<Edg
         &paths,
         b")",
     ];
-    Ok(Edge {
+    let edge = Edge {
         label: spaced(&[b"COPY", &to]),
         command: command.concat(),
         step: Step::Copy,
         outputs: vec![to],
         inputs: vec![from],
         order_only,
-    })
+    };
+    edge.within_limits()
 }
 
 /// The part of the Makefile for one target.
@@ -227,8 +243,8 @@ impl TargetMakefile<'_> {
             let value = (assigned.map(|(_, value)| *value))
                 .or_else(|| self.host.env.get(name))
                 .or_else(|| default_of(name));
-            crate::error::check_stack()?;
-            self.host.budget.spend(value.map_or(0, <[u8]>::len))?;
+            spend(size_of_val(&value) + value.map_or(0, <[u8]>::len));
+            check_limits()?;
             self.expand(
                 value.unwrap_or_default(),
                 &[expanding, &[name]].concat(),
@@ -251,6 +267,9 @@ impl TargetMakefile<'_> {
     /// make drops a leading `./`.
     fn file(&self, path: &[u8]) -> Result<Vec<u8>> {
         let expanded = self.make(path)?;
+        if strings::contains_any(&expanded, b"*?[") {
+            return Err(unsupported!("the wildcard in {}", BStr::new(path)));
+        }
         let mut path = &expanded[..];
         while let Some(rest) = path.strip_prefix(b"./") {
             match strings::trim_leading_char(rest, b'/') {
@@ -342,14 +361,15 @@ impl TargetMakefile<'_> {
         let command = self.make(&command);
         self.assigned.drain(..absolute.len());
 
-        Ok(Edge {
+        let edge = Edge {
             label,
             command: command?,
             step: Step::Shell,
             outputs,
             inputs,
             order_only: deps.to_vec(),
-        })
+        };
+        edge.within_limits()
     }
 
     fn compiles(
@@ -383,7 +403,7 @@ impl TargetMakefile<'_> {
 
         let mut edges = Vec::new();
         for source in sources {
-            let Some((stem, compiler)) = compiler_of(source) else {
+            let Some((stem, language)) = language_of(source) else {
                 continue;
             };
             let objects = b"$(obj).target/$(TARGET)/";
@@ -395,9 +415,11 @@ impl TargetMakefile<'_> {
             let object = self.file(&object)?;
             let input = self.file(&self.source_path(source))?;
             let depfile = [&object[..], b".d"].concat();
-            self.host.budget.spend(common_flags.len())?;
-            let (own, from_environment) = if compiler == "CC" { &c } else { &cxx };
-            edges.push(Edge {
+            let (compiler, (own, from_environment)) = match language {
+                Language::C => ("CC", &c),
+                Language::Cxx => ("CXX", &cxx),
+            };
+            let edge = Edge {
                 label: spaced(&[format!("{compiler}(target)").as_bytes(), &object]),
                 command: spaced(&[
                     &self.make(format!("$({compiler}.target)").as_bytes())?,
@@ -415,7 +437,8 @@ impl TargetMakefile<'_> {
                 outputs: vec![object],
                 inputs: vec![input],
                 order_only: order_only.to_vec(),
-            });
+            };
+            edges.push(edge.within_limits()?);
         }
         Ok(edges)
     }
@@ -618,14 +641,15 @@ pub(crate) fn generate(
                 (label, command, Step::Shell)
             }
         };
-        graph.edges.push(Edge {
+        let edge = Edge {
             label: spaced(&[label, &output]),
             command,
             step,
             outputs: vec![output.clone()],
             inputs,
             order_only: extra_outputs,
-        });
+        };
+        graph.edges.push(edge.within_limits()?);
 
         // `--thin` sets `standalone_static_library` to "0", which is true in Python, so no static library is left out.
         let install_path = match &*kind {

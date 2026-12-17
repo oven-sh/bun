@@ -80,29 +80,6 @@ pub fn ppid_to_watch() -> Option<libc::pid_t> {
     Some(ppid)
 }
 
-/// For the main thread, while other threads run children: returns once `fd` is readable. If the parent dies first,
-/// this exits in the way that kills the descendants, which the SIGKILL of PDEATHSIG does not.
-#[cfg(target_os = "linux")]
-pub fn watch_parent_until_readable(fd: bun_sys::Fd) {
-    let Some(ppid) = ppid_to_watch() else { return };
-    let exit_if_orphaned = || {
-        if std::os::unix::process::parent_id() != ppid as u32 {
-            bun_core::exit(EXIT_CODE as u32);
-        }
-    };
-    let _ = prctl(PrctlOp::SET_PDEATHSIG, 0);
-    let mut fds = [bun_sys::posix::PollFd {
-        fd: fd.native(),
-        events: bun_sys::posix::POLL_IN,
-        revents: 0,
-    }];
-    while matches!(bun_sys::posix::poll(&mut fds, 100), Ok(0)) {
-        exit_if_orphaned();
-    }
-    let _ = prctl(PrctlOp::SET_PDEATHSIG, libc::SIGKILL as _);
-    exit_if_orphaned();
-}
-
 /// `bun run`/`bunx` set this to the script's pgid (= script pid, since we
 /// `setpgid(0,0)` in the child) so the exit callback can `kill(-pgid, KILL)`.
 /// Process-group membership survives reparenting to launchd/init, so this

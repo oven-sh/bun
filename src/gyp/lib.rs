@@ -19,13 +19,12 @@ mod value;
 
 use std::thread::JoinHandle;
 
-use bstr::BStr;
 use bun_core::strings;
 use bun_paths::Path;
 use bun_sys::File;
 
 use configure::{CONFIG_PATH, MAKEFILE_PATH, PLAN_PATH, Plan};
-use error::{Error, Result, gyp_error, unsupported};
+use error::{Error, Result, gyp_error, unsupported, unsupported_argument};
 use host::Host;
 use options::{Command, Options};
 use python::{is_word, span};
@@ -64,7 +63,7 @@ impl Job {
             env,
             inherits_stdin,
             output,
-            budget: error::Budget::new(),
+            unchecked_python: None,
         };
         Self { args, host }
     }
@@ -85,7 +84,9 @@ impl Job {
 
     fn run(self) -> Outcome {
         let Self { args, mut host } = self;
-        if (host.env.map.values().iter()).any(|it| strings::contains_char(&it.value, 0)) {
+        if (host.env.map.values().iter()).any(|it| strings::contains_char(&it.value, 0))
+            || host::set_pwd(&mut host.env, &host.cwd).is_err()
+        {
             return Outcome::HandOver;
         }
         let (mut options, mut commands) = options::parse_arguments(args, &host.env);
@@ -99,20 +100,10 @@ impl Job {
         }
 
         let configures = (commands.iter()).any(|it| matches!(it.name, b"configure" | b"rebuild"));
-        let mut has_started_compiling = false;
-        let result = run_commands(
-            &mut host,
-            &mut options,
-            &mut commands,
-            &mut has_started_compiling,
-        );
-        let Err(error) = result else {
+        let Err(reason) = run_commands(&mut host, &mut options, &mut commands) else {
             return Outcome::Succeeded;
         };
-        // The value in `--disturl <url>` is an argument for gyp or make.
-        let reason = without_userinfo(error.to_string().as_bytes());
-        let reason = BStr::new(&reason);
-        if matches!(error, Error::Gyp(_)) || has_started_compiling {
+        if let Error::Gyp(_) = reason {
             host.print_stderr(format_args!("error: {reason}"));
             Outcome::Failed
         } else if configures {
@@ -130,25 +121,7 @@ impl Job {
     }
 }
 
-/// Up to the last `@` of each word that has a `://`.
-fn without_userinfo(text: &[u8]) -> Vec<u8> {
-    let words = strings::split(text, b" ").map(|word| {
-        match strings::split_once(word, b"://")
-            .map(|(scheme, rest)| (scheme, strings::rsplit_once_char(rest, b'@')))
-        {
-            Some((scheme, Some((_, rest)))) => [scheme, b"://***@", rest].concat(),
-            _ => word.to_vec(),
-        }
-    });
-    words.collect::<Vec<_>>().join(&b' ')
-}
-
-fn run_commands(
-    host: &mut Host,
-    options: &mut Options,
-    commands: &mut Vec<Command>,
-    has_started_compiling: &mut bool,
-) -> Result<()> {
+fn run_commands(host: &mut Host, options: &mut Options, commands: &mut Vec<Command>) -> Result<()> {
     let mut index = 0;
     while let Some(command) = commands.get_mut(index) {
         index += 1;
@@ -156,7 +129,7 @@ fn run_commands(
         match command.name {
             b"clean" => bun_sys::delete_tree_absolute(&host.path(b"build"))?,
             b"configure" => configure::configure(host, options, &args)?,
-            b"build" => build(host, options, args, has_started_compiling)?,
+            b"build" => build(host, options, args)?,
             // After the other commands: https://github.com/nodejs/node-gyp/blob/v13.1.0/lib/rebuild.js
             _ => commands.extend(
                 [
@@ -222,8 +195,10 @@ fn parse_make_arguments(
                 | b"CXXFLAGS" | b"LDFLAGS"),
                 value,
             )) => host.env.put(name, value),
-            None if !arg.starts_with(b"-") => goals.push(arg),
-            _ => return Err(unsupported!("the argument {}", BStr::new(&arg))),
+            None if !arg.starts_with(b"-") && !strings::contains_any(&arg, b":@") => {
+                goals.push(arg);
+            }
+            _ => return Err(unsupported_argument(&arg)),
         }
     }
     if goals.is_empty() {
@@ -232,12 +207,7 @@ fn parse_make_arguments(
     Ok(goals)
 }
 
-fn build(
-    host: &mut Host,
-    options: &Options,
-    args: Vec<Vec<u8>>,
-    has_started_compiling: &mut bool,
-) -> Result<()> {
+fn build(host: &mut Host, options: &Options, args: Vec<Vec<u8>>) -> Result<()> {
     if !host.exists(CONFIG_PATH) {
         return Err(gyp_error!("You must run `node-gyp configure` first!"));
     }
@@ -249,33 +219,44 @@ fn build(
     configure::refuse_other_toolchains(host, options)?;
     let goals = parse_make_arguments(host, options, args)?;
 
-    let plan = Plan::read(host)?;
+    let plan = Plan::read(host, options)?;
     let config = python::parse_json(&host::read_file(&host.path(CONFIG_PATH))?, "in config.gypi")?;
     let build_type = configure::build_type_of(options, &config)?;
     let graph = make::generate(host, &plan.targets, &build_type, &plan.toolchain)?;
-    *has_started_compiling = true;
-
     let python = config.dict(b"variables")?.required_text("python")?;
+    let jobs = jobs_of(host, options);
+    run_make(host, &graph, &goals, &build_type, &python, jobs)
+        .map_err(|error| Error::Gyp(error.to_string()))
+}
+
+fn run_make(
+    host: &mut Host,
+    graph: &make::Graph,
+    goals: &[Vec<u8>],
+    build_type: &[u8],
+    python: &[u8],
+    jobs: usize,
+) -> Result<()> {
     let bins = host.path(b"build/node_gyp_bins");
     bun_sys::delete_tree_absolute(&bins)?;
     let is_on_path = (host.which(b"python3", &host.cwd)).is_some_and(|it| **it == *python);
     if python.starts_with(b"/") && !is_on_path {
         bun_sys::mkdir(&bins, 0o777)?;
         let link = Path::from_parts(&[&bins, b"python3".as_slice()]);
-        bun_sys::symlink(&Path::from(&python), &link)?;
-        let path = [
-            &bins,
-            b":".as_slice(),
-            host.env.get(b"PATH").unwrap_or_default(),
-        ]
-        .concat();
-        host.env.put(b"PATH", &path);
+        match bun_sys::symlink(&Path::from(python), &link) {
+            Ok(()) => {
+                let path = host.env.get(b"PATH").unwrap_or_default();
+                let path = [&bins, b":".as_slice(), path].concat();
+                host.env.put(b"PATH", &path);
+            }
+            Err(err) => host.print_stderr(format_args!("warn: python3 is not on PATH: {err}")),
+        }
     }
 
     // make exports the variables of its command line.
     let outer_build_type = host.env.get(b"BUILDTYPE").map(<[u8]>::to_vec);
-    host.env.put(b"BUILDTYPE", &build_type);
-    let result = execute::execute(host, &graph, &goals, &build_type, jobs_of(host, options));
+    host.env.put(b"BUILDTYPE", build_type);
+    let result = execute::execute(host, graph, goals, build_type, jobs);
     match outer_build_type {
         Some(outer) => host.env.put(b"BUILDTYPE", &outer),
         None => host.env.remove(b"BUILDTYPE"),

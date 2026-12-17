@@ -1,11 +1,18 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::cell::Cell;
+
+use bstr::BStr;
+
+use crate::python::{is_word, span};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// The node-gyp package takes over.
     #[error("{0} is not supported")]
     Unsupported(String),
-    /// The node-gyp package would fail too.
+    /// Node.js can trust other certificates, and knows other proxies.
+    #[error("{0}")]
+    Client(String),
+    /// The node-gyp package would fail too, or it is too late for it.
     #[error("{0}")]
     Gyp(String),
     #[error("{0}")]
@@ -28,29 +35,33 @@ macro_rules! gyp_error {
 }
 pub(crate) use {gyp_error, unsupported};
 
-/// Variables or includes that each name the next one twice grow exponentially, and the memory is that of
-/// `bun install`.
-pub(crate) struct Budget(AtomicUsize);
-
-impl Budget {
-    pub(crate) fn new() -> Self {
-        Self(AtomicUsize::new(1 << 27))
+/// Without a value, which can be a credential: the URL in `--disturl <url>` is an argument for gyp or make.
+pub(crate) fn unsupported_argument(arg: &[u8]) -> Error {
+    let (name, rest) = arg.split_at(span(arg, |it| is_word(*it) || *it == b'-'));
+    if name.starts_with(b"-") || rest.starts_with(b"=") {
+        return unsupported!("the argument {}", BStr::new(name));
     }
-
-    /// For a value with that many bytes.
-    pub(crate) fn spend(&self, bytes: usize) -> Result<()> {
-        let left = |left: usize| left.checked_sub(bytes + size_of::<crate::value::Value>());
-        match self
-            .0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, left)
-        {
-            Ok(_) => Ok(()),
-            Err(_) => Err(unsupported!("a build that expands to this size")),
-        }
-    }
+    unsupported!("an argument that is not an option")
 }
 
-pub(crate) fn check_stack() -> Result<()> {
+/// Variables or includes that each name the next one twice grow exponentially, and the memory is that of
+/// `bun install`.
+const BUDGET: usize = 128 << 20;
+
+thread_local! {
+    /// A job has a thread of its own, which its values do not leave.
+    static SPENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// For bytes that are allocated, copied or compared. The next [`check_limits`] finds out if they were too many.
+pub(crate) fn spend(bytes: usize) {
+    SPENT.set(SPENT.get().saturating_add(bytes));
+}
+
+pub(crate) fn check_limits() -> Result<()> {
+    if SPENT.get() > BUDGET {
+        return Err(unsupported!("a build that expands to this size"));
+    }
     if bun_core::StackCheck::init().is_safe_to_recurse() {
         return Ok(());
     }

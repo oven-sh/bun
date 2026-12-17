@@ -372,7 +372,9 @@ fn start_node_gyp(
         || (env.get(b"BUN_OPTIONS")).is_some_and(|options| !options.is_empty())
         // JavaScriptCore ends the process that it starts in if one of these is not valid.
         || (env.map.keys().iter()).any(|name| name.starts_with(b"BUN_JSC_"))
-        // `bun x` outlives its parent long enough to kill the descendants.
+        // bash runs it first.
+        || (env.get(b"BASH_ENV")).is_some_and(|path| !path.is_empty())
+        // `bun x` kills the descendants.
         || bun_io::parent_death_watchdog::is_enabled()
         || bun_gyp::certificate_variable_from_file(&env).is_some()
     {

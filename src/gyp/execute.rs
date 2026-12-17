@@ -7,8 +7,8 @@ use bun_core::strings;
 use bun_paths::Path;
 use bun_threading::{Condvar, Guarded};
 
-use crate::error::{Error, Result, check_stack, gyp_error};
-use crate::host::{self, Exit, Host, Streams, join_path};
+use crate::error::{Error, Result, check_limits, gyp_error};
+use crate::host::{self, Exit, Host, join_path};
 use crate::make::{Edge, Graph, RESPONSE_FILE_SUFFIX, Step};
 use crate::value::{Map, unique};
 
@@ -107,7 +107,7 @@ impl<'a> Build<'a> {
         paths: &mut dyn Iterator<Item = &'a Vec<u8>>,
         visits: &mut Map<usize, Visit>,
     ) -> Result<Vec<usize>> {
-        check_stack()?;
+        check_limits()?;
         let mut found = Vec::new();
         for path in paths {
             let Some(&index) = self.producers.get(&path[..]) else {
@@ -218,8 +218,7 @@ impl<'a> Build<'a> {
         };
         if let Some(command) = command {
             let script = Path::from(&[&record_path, b".sh".as_slice()].concat());
-            let (exit, _) =
-                (self.host).run_shell(command, &self.directory, Streams::Show, Some(&script))?;
+            let exit = self.host.run_shell(command, &self.directory, &script)?;
             if exit != Exit::Code(0) {
                 return Err(gyp_error!("{label} failed with {exit}"));
             }

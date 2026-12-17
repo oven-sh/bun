@@ -1,11 +1,13 @@
 //! <https://github.com/nodejs/node-gyp/blob/v13.1.0/lib/configure.js> and
 //! <https://github.com/nodejs/node-gyp/blob/v13.1.0/lib/create-config-gypi.js>
 
+use std::sync::OnceLock;
+
 use bstr::BStr;
 use bun_core::strings;
 use bun_paths::Path;
 
-use crate::error::{Result, check_stack, gyp_error, unsupported};
+use crate::error::{Result, check_limits, gyp_error, unsupported, unsupported_argument};
 use crate::host::{self, Exit, Host, Streams};
 use crate::options::Options;
 use crate::python::{self, is_word, span};
@@ -24,42 +26,48 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    fn write(host: &Host, variables: Dict, includes: Vec<Text>, toolchain: Dict) -> Result<Self> {
+    /// Adds the results to the arguments in `json`.
+    fn write(host: &Host, options: &Options, json: Dict) -> Result<Self> {
         let addon_gypi = python::evaluate_literal(include_bytes!("addon.gypi"), "in addon.gypi")?;
         let builtin = (ADDON_GYPI_PATH, addon_gypi.expect_dict()?);
-        let loaded = input::load(host, &variables, &includes, builtin)?;
+        let private = Dict::default();
+        for name in json.texts(b"private")? {
+            // A separate `build` command might not have it.
+            let value = options.values.get(&name).unwrap_or(Value::None);
+            private.set(&variable_of(&name), with_booleans_as_strings(value)?);
+        }
+        let config_path = host.path(CONFIG_PATH);
+        let (variables, includes) = (json.dict(b"variables")?, json.texts(b"includes")?);
+        let loaded = input::load(
+            host,
+            &variables,
+            &includes,
+            builtin,
+            (&config_path, private),
+        )?;
+        let (targets, toolchain) = (loaded.targets, json.dict(b"toolchain")?);
         // Finds what is not supported while the node-gyp package can still do the configuring.
         for build_type in [b"Debug".as_slice(), b"Release"] {
-            make::generate(host, &loaded.targets, build_type, &toolchain)?;
+            make::generate(host, &targets, build_type, &toolchain)?;
         }
-        let json = Dict::default();
-        json.set(b"variables", Value::Dict(variables));
-        json.set(b"includes", Value::List(List::from_iter(includes)));
-        json.set(b"toolchain", Value::Dict(toolchain.clone()));
-        json.set(b"targets", Value::Dict(loaded.targets.clone()));
+        json.set(b"targets", Value::Dict(targets.clone()));
         json.set(b"files", Value::List(List::from_iter(loaded.files)));
         host::write_file(&host.path(PLAN_PATH), &Value::Dict(json).to_json()?)?;
-        let targets = loaded.targets;
         Ok(Self { targets, toolchain })
     }
 
     /// Makes it again if a file that it was made of has changed.
-    pub(crate) fn read(host: &Host) -> Result<Self> {
+    pub(crate) fn read(host: &Host, options: &Options) -> Result<Self> {
         let path = host.path(PLAN_PATH);
         let json = python::parse_json(&host::read_file(&path)?, "in bun-gyp.json")?;
-        let (planned, toolchain) = (host::mtime(&path), json.dict(b"toolchain")?);
+        let planned = host::mtime(&path);
         let is_unchanged =
             |file: &Text| host::mtime(&host.path(file)).is_some_and(|it| Some(it) <= planned);
         if json.texts(b"files")?.iter().all(is_unchanged) {
-            let targets = json.dict(b"targets")?;
+            let (targets, toolchain) = (json.dict(b"targets")?, json.dict(b"toolchain")?);
             return Ok(Self { targets, toolchain });
         }
-        Self::write(
-            host,
-            json.dict(b"variables")?,
-            json.texts(b"includes")?,
-            toolchain,
-        )
+        Self::write(host, options, json)
     }
 }
 
@@ -217,7 +225,7 @@ fn installed_headers(host: &Host, runtime: &Dict, version: &[u8]) -> Result<Opti
 }
 
 /// Only for the packages that run it themselves, so there does not have to be one.
-fn find_python(host: &Host, options: &Options) -> Vec<u8> {
+fn find_python(host: &mut Host, options: &Options) -> Vec<u8> {
     let option = options.text(b"python");
     let candidates = match host.non_empty_env(b"NODE_GYP_FORCE_PYTHON") {
         Some(forced) => vec![Some(forced)],
@@ -228,18 +236,15 @@ fn find_python(host: &Host, options: &Options) -> Vec<u8> {
             Some(b"python"),
         ],
     };
+    let mut unchecked = None;
     let found = candidates.into_iter().flatten().find_map(|candidate| {
         let path = host.which(candidate, &host.cwd)?;
-        if candidate == b"python3" {
-            return Some(path.to_vec());
+        if candidate != b"python3" {
+            return host.python_executable(&path);
         }
-        let code =
-            "import sys; sys.stdout.write(sys.executable if sys.version_info >= (3, 6) else '')";
-        let argv: [&[u8]; 3] = [&path, b"-c", code.as_bytes()];
-        let (_, stdout) =
-            (host.run(&path, &argv, &host.cwd, Streams::CaptureStdoutQuietly)).ok()?;
-        Some(stdout.trim_ascii().to_vec()).filter(|it| !it.is_empty())
+        Some(unchecked.insert(path).to_vec())
     });
+    host.unchecked_python = unchecked.map(|path| (path, OnceLock::new()));
     found.unwrap_or_else(|| b"python".to_vec())
 }
 
@@ -257,7 +262,7 @@ fn base_config(host: &Host, options: &Options, runtime: &Dict, node_dir: &[u8]) 
 }
 
 pub(crate) fn build_type_of(options: &Options, config: &Dict) -> Result<Text> {
-    if let Some(debug) = options.0.get(b"debug") {
+    if let Some(debug) = options.values.get(b"debug") {
         return Ok(if debug.is_truthy() {
             "Debug"
         } else {
@@ -274,7 +279,7 @@ pub(crate) fn build_type_of(options: &Options, config: &Dict) -> Result<Text> {
 }
 
 fn with_booleans_as_strings(value: Value) -> Result<Value> {
-    check_stack()?;
+    check_limits()?;
     Ok(match value {
         Value::Bool(bool) => bool.to_string().into(),
         Value::List(list) => {
@@ -292,23 +297,18 @@ fn with_booleans_as_strings(value: Value) -> Result<Value> {
     })
 }
 
-/// node-gyp writes the credentials of the package manager into config.gypi.
-fn can_be_a_secret(name: &[u8], options: &Options) -> bool {
-    let lowercase = name.to_ascii_lowercase();
-    ["auth", "key", "otp", "password", "secret", "token"]
-        .iter()
-        .any(|suffix| lowercase.ends_with(suffix.as_bytes()))
-        || (options.text(name)).is_some_and(|value| strings::contains(&value, b"://"))
+fn variable_of(option: &[u8]) -> Vec<u8> {
+    strings::replace_char(option, b'-', b'_').to_vec()
 }
 
-/// Returns the names of the variables that it left out.
+/// Returns the names of the options that it left out.
 fn write_config_gypi(
     host: &Host,
     options: &Options,
     runtime: &Dict,
     node_dir: &[u8],
     python: &[u8],
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<List> {
     let config = base_config(host, options, runtime, node_dir)?;
     let defaults = config.dict(b"target_defaults")?;
     for key in ["cflags", "defines", "include_dirs", "libraries"] {
@@ -334,16 +334,15 @@ fn write_config_gypi(
         b"standalone_static_library",
         Value::Int(i64::from(!is_thin)),
     );
-    let mut left_out = Vec::new();
-    for (name, value) in options.0.entries() {
+    let private = List::default();
+    for (name, value) in options.values.entries() {
         if Options::is_known(&name) || *name == *b"argv" {
             continue;
         }
-        let variable = strings::replace_char(&name, b'-', b'_');
-        if can_be_a_secret(&name, options) {
-            left_out.push(variable.to_vec());
+        if options.is_private(&name) {
+            private.push(name.into());
         } else {
-            variables.set(&variable, value);
+            variables.set(&variable_of(&name), value);
         }
     }
     config.set(b"variables", Value::Dict(variables));
@@ -354,14 +353,13 @@ fn write_config_gypi(
         &host.path(CONFIG_PATH),
         &[comment, &json[..], b"\n"].concat(),
     )?;
-    Ok(left_out)
+    Ok(private)
 }
 
 /// What follows `--` on the command line. Returns the variables and the includes.
 fn parse_gyp_arguments(host: &Host, args: &[Vec<u8>]) -> Result<(Dict, Vec<Text>)> {
     let mut defines = shell::split_words(host.env.get(b"GYP_DEFINES").unwrap_or_default())?;
     let mut includes = Vec::new();
-    let unknown = || unsupported!("the arguments {}", BStr::new(&args.join(&b' ')));
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let (flag, attached) = match (&arg[..], strings::split_once_char(arg, b'=')) {
@@ -372,14 +370,14 @@ fn parse_gyp_arguments(host: &Host, args: &[Vec<u8>]) -> Result<(Dict, Vec<Text>
             (flag, None) => (flag, b"".as_slice()),
         };
         let value = match attached {
-            b"" => rest.next().ok_or_else(unknown)?,
+            b"" => rest.next().ok_or_else(|| unsupported_argument(arg))?,
             attached => attached,
         };
         match (flag, value) {
             (b"-D", _) => defines.push(value.to_vec()),
             (b"-I" | b"--include", _) => includes.push(value.into()),
             (b"-f" | b"--format", b"make") => {}
-            _ => return Err(unknown()),
+            _ => return Err(unsupported_argument(arg)),
         }
     }
     let variables = Dict::default();
@@ -399,7 +397,7 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     refuse_other_toolchains(host, options)?;
     refuse_web_assembly(host)?;
     let (defined, included) = parse_gyp_arguments(host, args)?;
-    if defined.has(b"OS") || options.0.has(b"OS") {
+    if defined.has(b"OS") || options.values.has(b"OS") {
         return Err(unsupported!("setting the variable OS"));
     }
     let runtime = find_runtime(host)?;
@@ -407,7 +405,7 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     if options.text(b"nodedir").is_none()
         && let Some(prefix) = installed_headers(host, &runtime, &release.version)?
     {
-        options.0.set(b"nodedir", prefix);
+        options.values.set(b"nodedir", prefix);
     }
     let (node_dir, lib_dir): (_, &[u8]) = match options.text(b"nodedir") {
         Some(node_dir) => (host.expand_home(&node_dir)?, b"$(Configuration)"),
@@ -420,7 +418,7 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     let python = find_python(host, options);
     host.env.put(b"PYTHON", &python);
     host::make_directory(&host.path(b"build"))?;
-    let left_out = write_config_gypi(host, options, &runtime, &node_dir, &python)?;
+    let private = write_config_gypi(host, options, &runtime, &node_dir, &python)?;
 
     let variables = Dict::default();
     for (name, value) in make::GENERATOR_VARIABLES {
@@ -435,9 +433,6 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     variables.set(b"module_root_dir", &host.cwd);
     variables.set(b"node_engine", "v8");
     variables.set(b"node_gyp_dir", Value::None);
-    for name in left_out {
-        variables.set(&name, Value::None);
-    }
 
     let if_exists = |path: Path| bun_sys::exists_z(&path).then(|| Text::from(&**path));
     let user_include = match (host.non_empty_env(b"GYP_CONFIG_DIR"), host.home()) {
@@ -457,11 +452,12 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
         if_exists(host.resolve(&[&node_dir, b"include/node/common.gypi"]))
             .unwrap_or_else(|| Text::from(&**host.resolve(&[&node_dir, b"common.gypi"]))),
     );
-    Plan::write(
-        host,
-        variables,
-        includes,
-        make::toolchain_from_environment(host),
-    )?;
+    let plan = Dict::default();
+    plan.set(b"variables", Value::Dict(variables));
+    plan.set(b"includes", Value::List(List::from_iter(includes)));
+    plan.set(b"private", Value::List(private));
+    let toolchain = make::toolchain_from_environment(host);
+    plan.set(b"toolchain", Value::Dict(toolchain));
+    Plan::write(host, options, plan)?;
     Ok(host::remove_file(&host.path(MAKEFILE_PATH))?)
 }

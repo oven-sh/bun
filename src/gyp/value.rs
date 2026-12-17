@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use bstr::BStr;
 
-use crate::error::{Budget, Result, check_stack, unsupported};
+use crate::error::{Result, check_limits, spend, unsupported};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Text(Rc<[u8]>);
@@ -33,6 +33,7 @@ impl fmt::Display for Text {
 
 impl<T: AsRef<[u8]>> From<T> for Text {
     fn from(bytes: T) -> Self {
+        spend(bytes.as_ref().len() + 2 * size_of::<usize>());
         Self(bytes.as_ref().into())
     }
 }
@@ -117,16 +118,14 @@ impl Value {
         }
     }
 
-    pub(crate) fn deep_copy(&self, budget: &Budget) -> Result<Value> {
-        check_stack()?;
-        budget.spend(0)?;
+    pub(crate) fn deep_copy(&self) -> Result<Value> {
+        check_limits()?;
         Ok(match self {
             Self::List(list) => {
                 let items = list.items();
-                let copies = items.iter().map(|item| item.deep_copy(budget));
-                Self::List(copies.collect::<Result<_>>()?)
+                Self::List(items.iter().map(Self::deep_copy).collect::<Result<_>>()?)
             }
-            Self::Dict(dict) => Self::Dict(dict.deep_copy(budget)?),
+            Self::Dict(dict) => Self::Dict(dict.deep_copy()?),
             _ => self.clone(),
         })
     }
@@ -163,20 +162,27 @@ fn write_json_entries(
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<()> {
-    check_stack()?;
     let new_line = |out: &mut Vec<u8>, depth: usize| {
         out.push(b'\n');
         out.resize(out.len() + 2 * depth, b' ');
     };
     out.push(open);
     for (index, (key, value)) in entries.iter().enumerate() {
+        check_limits()?;
+        let start = out.len();
         out.extend((index > 0).then_some(b','));
         new_line(out, depth + 1);
         if let Some(key) = key {
             bun_core::printer::json_stringify(key, out);
             out.extend_from_slice(b": ");
         }
-        value.write_json(out, depth + 1)?;
+        if let Value::List(_) | Value::Dict(_) = value {
+            spend(out.len() - start);
+            value.write_json(out, depth + 1)?;
+        } else {
+            value.write_json(out, depth + 1)?;
+            spend(out.len() - start);
+        }
     }
     if !entries.is_empty() {
         new_line(out, depth);
@@ -191,7 +197,8 @@ pub(crate) struct List(Rc<RefCell<Vec<Value>>>);
 
 impl<T: Into<Value>> FromIterator<T> for List {
     fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
-        let items = items.into_iter().map(Into::into).collect();
+        let items: Vec<_> = items.into_iter().map(Into::into).collect();
+        spend(size_of_val(&items[..]));
         Self(Rc::new(RefCell::new(items)))
     }
 }
@@ -206,15 +213,18 @@ impl List {
     }
 
     pub(crate) fn items(&self) -> Vec<Value> {
+        spend(size_of_val(&self.0.borrow()[..]));
         self.0.borrow().clone()
     }
 
     pub(crate) fn push(&self, item: Value) {
+        spend(size_of_val(&item));
         self.0.borrow_mut().push(item);
     }
 
     /// `list[start:end] = items`
     pub(crate) fn splice(&self, start: usize, end: usize, items: Vec<Value>) {
+        spend(size_of_val(&items[..]));
         let mut list = self.0.borrow_mut();
         let range = start.min(list.len())..end.min(list.len());
         list.splice(range, items);
@@ -224,8 +234,13 @@ impl List {
         self.0.borrow_mut().retain(|item| keeps(item, other));
     }
 
+    /// The items can all be the same object, but what is made of them has a copy of each.
     pub(crate) fn texts(&self) -> Result<Vec<Text>> {
-        self.items().iter().map(Value::expect_scalar).collect()
+        let texts: Vec<_> =
+            (self.items().iter().map(Value::expect_scalar)).collect::<Result<_>>()?;
+        spend(texts.iter().map(|text| text.len()).sum());
+        check_limits()?;
+        Ok(texts)
     }
 }
 
@@ -260,6 +275,7 @@ impl Dict {
     }
 
     pub(crate) fn entries(&self) -> Vec<(Text, Value)> {
+        spend(size_of_val(&self.0.borrow()[..]));
         self.0.borrow().clone()
     }
 
@@ -269,9 +285,9 @@ impl Dict {
         }
     }
 
-    pub(crate) fn deep_copy(&self, budget: &Budget) -> Result<Dict> {
+    pub(crate) fn deep_copy(&self) -> Result<Dict> {
         let entries = (self.entries().into_iter())
-            .map(|(key, value)| Ok((key, value.deep_copy(budget)?)))
+            .map(|(key, value)| Ok((key, value.deep_copy()?)))
             .collect::<Result<_>>()?;
         Ok(Self(Rc::new(RefCell::new(entries))))
     }
@@ -307,7 +323,10 @@ impl Dict {
     }
 
     pub(crate) fn texts(&self, key: &[u8]) -> Result<Vec<Text>> {
-        self.items(key)?.iter().map(Value::expect_scalar).collect()
+        match self.get(key) {
+            Some(value) => value.expect_list()?.texts(),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub(crate) fn dicts(&self, key: &[u8]) -> Result<Vec<Dict>> {

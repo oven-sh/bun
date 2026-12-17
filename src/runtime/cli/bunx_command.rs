@@ -50,6 +50,17 @@ enum InProject {
     },
 }
 
+/// Takes the raw byte, because `signal_code()` would drop real-time signals (>31).
+fn raise(signal: u8) -> ! {
+    if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
+        .get()
+        .unwrap_or(false)
+    {
+        bun_crash_handler::suppress_reporting();
+    }
+    Global::raise_ignoring_panic_handler_raw(core::ffi::c_int::from(signal))
+}
+
 /// `flock` on `<bunx cache dir>.lock`, next to the tree. CLOEXEC: exec'ing the target releases it.
 struct InstallLock {
     _file: bun_sys::File,
@@ -859,14 +870,51 @@ impl BunxCommand {
         force_using_bun: bool,
         args: &[Box<[u8]>],
     ) -> crate::Result<()> {
+        const IS_CHILD: &[u8] = b"BUN_INTERNAL_NODE_GYP_CHILD";
+        const HAND_OVER: u8 = 78;
         let mut variables = env.map.clone_with_allocator();
+        let is_child = env.has(IS_CHILD);
+        variables.remove(IS_CHILD);
+
+        // What kills the descendants is made for one child, which the main thread waits for.
+        if !is_child && bun_io::parent_death_watchdog::is_enabled() {
+            variables.remove_not_inherited();
+            variables.put(b"PATH", inherited_path);
+            variables.put(IS_CHILD, b"1");
+            // Not the path of the executable, which can end in `bunx`.
+            let mut argv: Vec<&[u8]> = vec![b"bun", b"x"];
+            argv.extend(Global::ca_store_flag().map(|flag| flag.as_bytes()));
+            argv.extend(force_using_bun.then_some(b"--bun".as_slice()));
+            argv.push(b"node-gyp");
+            let envp = variables.to_envp();
+            let child = proc_sync::spawn(&proc_sync::Options {
+                argv: (argv.into_iter().map(Box::from))
+                    .chain(args.iter().cloned())
+                    .collect(),
+                argv0: Some(bun_core::self_exe_path()?.into()),
+                envp: Some(envp.as_list()),
+                stderr: proc_sync::SyncStdio::Inherit,
+                stdout: proc_sync::SyncStdio::Inherit,
+                stdin: proc_sync::SyncStdio::Inherit,
+                ..Default::default()
+            })?;
+            return match child.map(|it| it.status) {
+                Ok(SpawnStatus::Exited(exited)) if exited.signal != 0 => raise(exited.signal),
+                Ok(SpawnStatus::Exited(exited)) if exited.code != HAND_OVER => {
+                    Global::exit(exited.code.into())
+                }
+                Ok(SpawnStatus::Signaled(signal)) => raise(signal),
+                _ => Ok(()),
+            };
+        }
+
         // `bun install` has put the `.bin` directories that untrusted packages link into last.
         if env.has(b"BUN_WHICH_IGNORE_CWD") {
             let mut path = Vec::new();
             if force_using_bun {
                 Run::create_fake_temporary_node_executable(&mut path, &mut b"".as_slice())?;
             }
-            path.extend_from_slice(inherited_path);
+            path.extend([inherited_path, b":", env.get(b"PATH").unwrap_or_default()].concat());
             variables.put(b"PATH", &path);
         }
         let job = bun_gyp::Job::new(
@@ -876,14 +924,11 @@ impl BunxCommand {
             true,
             bun_gyp::Output::Inherit,
         );
-        let Some((socket, thread)) = job.spawn() else {
-            return Ok(());
-        };
-        bun_io::ParentDeathWatchdog::watch_parent_until_readable(socket.fd());
-        match thread.join() {
-            Ok(bun_gyp::Outcome::HandOver) => Ok(()),
-            Ok(bun_gyp::Outcome::Succeeded) => Global::exit(0),
-            _ => Global::exit(1),
+        match job.spawn().map(|(_, thread)| thread.join()) {
+            Some(Ok(bun_gyp::Outcome::Succeeded)) => Global::exit(0),
+            Some(Ok(bun_gyp::Outcome::Failed) | Err(_)) => Global::exit(1),
+            _ if is_child => Global::exit(HAND_OVER.into()),
+            _ => Ok(()),
         }
     }
 
@@ -1406,17 +1451,6 @@ impl BunxCommand {
         // not inherit them.
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_INSTALL");
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
-
-        /// Takes the raw byte, because `signal_code()` would drop real-time signals (>31).
-        fn raise(signal: u8) -> ! {
-            if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
-                .get()
-                .unwrap_or(false)
-            {
-                bun_crash_handler::suppress_reporting();
-            }
-            Global::raise_ignoring_panic_handler_raw(core::ffi::c_int::from(signal))
-        }
 
         match &spawn_result.status {
             SpawnStatus::Exited(exited) => {

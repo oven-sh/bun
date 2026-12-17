@@ -8,7 +8,7 @@ use bstr::BStr;
 use bun_core::strings;
 use bun_paths::dirname_or_root as dirname;
 
-use crate::error::{Result, check_stack, gyp_error, unsupported};
+use crate::error::{Result, check_limits, gyp_error, spend, unsupported};
 use crate::host::{Exit, Host, Streams, join_path, normpath, read_file};
 use crate::python::{evaluate, evaluate_literal, is_word, span};
 use crate::value::{Dict, List, Map, Set, Text, Value, unique};
@@ -58,6 +58,12 @@ struct Merge<'a> {
     from_directory: OnceCell<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum Order {
+    Append,
+    Prepend,
+}
+
 impl<'a> Merge<'a> {
     fn new(host: &'a Host, to_file: &'a [u8], from_file: &'a [u8]) -> Self {
         Self {
@@ -91,13 +97,12 @@ impl<'a> Merge<'a> {
         Ok(path.into())
     }
 
-    fn lists(&self, to: &List, from: &List, is_paths: bool, append: bool) -> Result<()> {
-        check_stack()?;
+    fn lists(&self, to: &List, from: &List, is_paths: bool, order: Order) -> Result<()> {
         let key = |value: &Value| Some((discriminant(value), value.scalar()?));
         let (present, from) = (to.items(), from.items());
-        for item in present.iter().chain(&from) {
-            (self.host.budget).spend(item.scalar().map_or(0, |text| text.len()))?;
-        }
+        let texts = present.iter().chain(&from).filter_map(Value::scalar);
+        spend(texts.map(|text| text.len()).sum());
+        check_limits()?;
         let mut present: Set<_> = present.iter().filter_map(key).collect();
         for (index, item) in from.iter().enumerate() {
             // A flag can be repeated, as in `-framework A -framework B`.
@@ -113,7 +118,7 @@ impl<'a> Merge<'a> {
                 }
                 Value::List(item) => {
                     let merged = List::default();
-                    self.lists(&merged, item, false, true)?;
+                    self.lists(&merged, item, false, Order::Append)?;
                     Value::List(merged)
                 }
                 Value::Dict(item) => {
@@ -128,7 +133,7 @@ impl<'a> Merge<'a> {
                     ));
                 }
             };
-            if append {
+            if let Order::Append = order {
                 let is_new = key(&merged).is_none_or(|key| present.insert(key));
                 if is_new || !is_singleton {
                     to.push(merged);
@@ -144,10 +149,9 @@ impl<'a> Merge<'a> {
     }
 
     fn dicts(&self, to: &Dict, from: &Dict) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         let from_file = BStr::new(self.from_file);
         for (key, value) in from.entries() {
-            self.host.budget.spend(key.len())?;
             let (base, policy) = match (&value, &*key) {
                 (Value::List(_), [base @ .., policy @ (b'=' | b'+' | b'?')]) => {
                     (base, Some(*policy))
@@ -171,14 +175,18 @@ impl<'a> Merge<'a> {
                 (existing @ (None | Some(Value::List(_))), Value::List(from)) => {
                     let list = existing.unwrap_or_else(|| Value::List(List::default()));
                     to.set(base, list.clone());
-                    let append = policy != Some(b'+');
-                    self.lists(&list.expect_list()?, from, is_path_section(base), append)?;
+                    let order = match policy {
+                        Some(b'+') => Order::Prepend,
+                        _ => Order::Append,
+                    };
+                    self.lists(&list.expect_list()?, from, is_path_section(base), order)?;
                 }
                 (existing @ (None | Some(Value::Dict(_))), Value::Dict(from)) => {
                     let dict = existing.unwrap_or_else(|| Value::Dict(Dict::default()));
                     to.set(base, dict.clone());
                     self.dicts(&dict.expect_dict()?, from)?;
                 }
+                (_, Value::None) => to.set(base, value),
                 (Some(_), Value::Str(_) | Value::Int(_) | Value::List(_) | Value::Dict(_)) => {
                     return Err(gyp_error!(
                         "Attempt to merge values of incompatible types for key {key} in {from_file}"
@@ -269,7 +277,7 @@ fn find_references(text: &[u8], phase: u8) -> Vec<Reference> {
 
 #[derive(Default)]
 struct Variables<'a> {
-    /// The last of a name counts. The node-gyp package has a value for the ones that are `None`.
+    /// The last of a name counts. The value of the ones that are `None` is not known here.
     own: Vec<(Text, Value)>,
     outer: Option<&'a Variables<'a>>,
 }
@@ -304,8 +312,6 @@ impl<'a> Variables<'a> {
                 continue;
             }
             let Some(name) = key.strip_suffix(b"%") else {
-                // What config.gypi has replaces it.
-                self.get(&key)?;
                 self.own.push((key, value));
                 continue;
             };
@@ -353,7 +359,7 @@ impl Expansion<'_> {
         } else if let Some(stdout) = lookups::output_of(host, contents, &cwd) {
             (Exit::Code(0), stdout)
         } else {
-            host.run_shell(contents, &cwd, Streams::CaptureStdout, None)?
+            host.capture_shell(contents, &cwd)?
         };
         // gyp takes the output of a command that a signal ended.
         if let Exit::Code(code @ 1..) = exit {
@@ -367,7 +373,7 @@ impl Expansion<'_> {
     }
 
     fn expand_variables(&mut self, input: &[u8], variables: &Variables<'_>) -> Result<Value> {
-        check_stack()?;
+        check_limits()?;
         if self.depth == MAX_DEPTH {
             return Err(unsupported!("nesting or recursion this deep"));
         }
@@ -379,7 +385,7 @@ impl Expansion<'_> {
 
     fn expand_references(&mut self, input: &[u8], variables: &Variables<'_>) -> Result<Value> {
         let build_file = self.build_file;
-        self.host.budget.spend(input.len())?;
+        spend(input.len());
         let mut output = input.to_vec();
         for reference in find_references(input, self.phase).iter().rev() {
             let end = end_of_bracket_group(&output, reference.open)?;
@@ -394,6 +400,9 @@ impl Expansion<'_> {
             let replacement = if reference.is_command {
                 Value::Str(self.run_command(contents.clone(), reference.is_array)?)
             } else if let Some(value) = variables.get(&contents)? {
+                if *contents == *b"python" {
+                    self.host.check_python()?;
+                }
                 value
             } else if contents.ends_with(b"!") || contents.ends_with(b"/") {
                 Value::List(List::default())
@@ -434,7 +443,7 @@ impl Expansion<'_> {
                 scalar => scalar.expect_scalar()?,
             };
             output.splice(reference.start..end, encoded.iter().copied());
-            self.host.budget.spend(output.len())?;
+            spend(output.len());
         }
         if output == input {
             return Ok(canonical_int(input));
@@ -485,7 +494,7 @@ impl Expansion<'_> {
         outer: &Variables<'_>,
         is_variables: bool,
     ) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         let mut variables = Variables::automatic(dict, outer);
         if let Some(Value::Dict(declared)) = dict.get(b"variables") {
             variables.own.extend(declared.entries());
@@ -526,7 +535,7 @@ impl Expansion<'_> {
     }
 
     fn process_list(&mut self, list: &List, variables: &Variables<'_>) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         let mut index = 0;
         while let Some(item) = list.get(index) {
             index += 1;
@@ -538,7 +547,6 @@ impl Expansion<'_> {
                         Value::List(items) => items.items(),
                         scalar => vec![scalar],
                     };
-                    self.host.budget.spend(size_of_val(&expanded[..]))?;
                     let next = index - 1 + expanded.len();
                     list.splice(index - 1, index, expanded);
                     index = next;
@@ -551,7 +559,7 @@ impl Expansion<'_> {
 }
 
 fn process_list_filters(value: &Value) -> Result<()> {
-    check_stack()?;
+    check_limits()?;
     let dict = match value {
         Value::List(list) => return list.items().iter().try_for_each(process_list_filters),
         Value::Dict(dict) => dict,
@@ -622,7 +630,7 @@ fn process_list_filters(value: &Value) -> Result<()> {
 
 /// Without a cross compiler there is only the `target` toolset.
 fn process_toolsets(dict: &Dict) -> Result<()> {
-    check_stack()?;
+    check_limits()?;
     for target in dict.dicts(b"targets")? {
         if target.remove(b"toolsets").is_some() || !target.has(b"toolset") {
             target.set(b"toolset", "target");
@@ -677,7 +685,7 @@ fn merge_with_inheritance(
     name: &Text,
     visited: &[Text],
 ) -> Result<()> {
-    check_stack()?;
+    check_limits()?;
     if visited.contains(name) {
         return Ok(());
     }
@@ -703,7 +711,7 @@ fn set_up_configurations(host: &Host, target: &Dict, build_file: &[u8]) -> Resul
         }
         let configuration = Dict::default();
         for (key, value) in &moved {
-            configuration.set(key, value.deep_copy(&host.budget)?);
+            configuration.set(key, value.deep_copy()?);
         }
         merge_with_inheritance(&merge, &configurations, &configuration, &name, &[])?;
         merged.set(&name, Value::Dict(configuration));
@@ -721,6 +729,8 @@ struct Loader<'a> {
     includes: &'a [Text],
     /// The path and the contents of an include that is not on disk.
     builtin: (&'a [u8], Dict),
+    /// The path of an include, and variables that it has although they are not on disk.
+    in_memory: (&'a [u8], Dict),
     variables: Variables<'static>,
     command_results: CommandResults,
     files: Dict,
@@ -746,6 +756,11 @@ impl Loader<'_> {
         let Value::Dict(data) = evaluate_literal(&source, &format!("in {shown}"))? else {
             return Err(gyp_error!("{shown} does not evaluate to a dictionary"));
         };
+        if path == self.in_memory.0 {
+            let variables = data.dict(b"variables")?;
+            variables.extend(&self.in_memory.1);
+            data.set(b"variables", Value::Dict(variables));
+        }
         self.files.set(path, Value::None);
         if !data.is_truthy(b"skip_includes") {
             self.load_includes(&Value::Dict(data.clone()), path, forced_includes)?;
@@ -755,7 +770,7 @@ impl Loader<'_> {
     }
 
     fn load_includes(&mut self, value: &Value, path: &[u8], forced: &[Text]) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         let children = match value {
             Value::List(list) => list.items(),
             Value::Dict(dict) => {
@@ -798,7 +813,7 @@ impl Loader<'_> {
     }
 
     fn load_target_build_file(&mut self, path: &[u8]) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         // The later phases see the value that the last call leaves here.
         let depth = self.host.relative_path(b".", dirname(path));
         let depth = if depth.is_empty() {
@@ -828,7 +843,7 @@ impl Loader<'_> {
         let defaults = data.dict(b"target_defaults")?;
         let mut targets = Vec::new();
         for target in data.dicts(b"targets")? {
-            let merged = defaults.deep_copy(&self.host.budget)?;
+            let merged = defaults.deep_copy()?;
             Merge::new(self.host, path, path).dicts(&merged, &target)?;
             targets.push(merged);
         }
@@ -923,7 +938,7 @@ impl Targets {
 
     /// Of the last one in `path`.
     fn deep(&self, path: &mut Vec<Text>, found: &mut Vec<Text>) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         for dependency in self.direct(&path[path.len() - 1]) {
             self.get(dependency)?;
             let is_cycle = path.contains(dependency);
@@ -948,6 +963,7 @@ impl Targets {
     fn deep_dependencies(&self, name: &Text) -> Result<Vec<Text>> {
         let mut found = Vec::new();
         self.deep(&mut vec![name.clone()], &mut found)?;
+        spend(size_of_val(&found[..]));
         Ok(found)
     }
 
@@ -964,7 +980,7 @@ impl Targets {
     }
 
     fn link(&self, name: &Text, with_shared: bool, found: &mut Vec<Text>) -> Result<()> {
-        check_stack()?;
+        check_limits()?;
         let is_initial = found.is_empty();
         let kind = self.type_of(name)?;
         let is_shared = *kind == *b"shared_library";
@@ -1032,11 +1048,13 @@ pub(crate) fn load(
     variables: &Dict,
     includes: &[Text],
     builtin: (&[u8], Dict),
+    in_memory: (&[u8], Dict),
 ) -> Result<Loaded> {
     let mut loader = Loader {
         host,
         includes,
         builtin,
+        in_memory,
         variables: Variables {
             own: variables.entries(),
             outer: None,

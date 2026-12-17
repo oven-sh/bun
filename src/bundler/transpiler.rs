@@ -2799,7 +2799,12 @@ impl<'a> Transpiler<'a> {
         if self.options.minify_syntax {
             sheet.mangle_rules(&extra);
         }
-        if let Err(e) = sheet.minify(alloc, &bun_css::MinifyOptions::default(), &extra) {
+        let targets = self.options.css_targets(self.options.target);
+        let minify_options = bun_css::MinifyOptions {
+            targets,
+            ..Default::default()
+        };
+        if let Err(e) = sheet.minify(alloc, &minify_options, &extra) {
             self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
@@ -2815,7 +2820,7 @@ impl<'a> Transpiler<'a> {
         let result = match sheet.to_css(
             alloc,
             &bun_css::PrinterOptions {
-                targets: bun_css::Targets::for_bundler_target(self.options.target),
+                targets,
                 minify: self.options.minify_whitespace,
                 legal_comments: self.options.legal_comments(),
                 line_limit: self.options.output.line_limit,

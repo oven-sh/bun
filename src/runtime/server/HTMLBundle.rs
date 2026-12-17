@@ -370,6 +370,8 @@ impl Route {
             }
         }
 
+        config.css_target = crate::cli::arguments::css_target(&args.serve_css_target);
+
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {

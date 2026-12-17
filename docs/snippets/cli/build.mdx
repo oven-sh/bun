@@ -175,6 +175,11 @@ bun build <entry points>
   Chunk CSS files together to reduce duplication (only when multiple entry points import CSS)
 </ParamField>
 
+<ParamField path="--css-target" type="string">
+  The oldest browsers to compile CSS for, such as <code>chrome120,safari17</code>. <code>esnext</code> compiles nothing
+  away
+</ParamField>
+
 ### Minification & Optimization
 
 <ParamField path="--tree-shaking" type="string">

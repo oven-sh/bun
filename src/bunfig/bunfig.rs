@@ -1825,6 +1825,33 @@ impl Parser<'_, '_> {
             }
         }
 
+        if let Some(css_target) = serve_obj.get(b"cssTarget") {
+            use bun_bundler::bun_css::targets::{Browsers, EXPECTED_TARGET};
+            let items = match &css_target.data {
+                ExprData::EArray(array) => array.items.slice(),
+                _ => core::slice::from_ref(&css_target),
+            };
+            if items.is_empty() {
+                self.add_error(
+                    css_target.loc,
+                    b"Expected cssTarget to have at least one target",
+                )?;
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = Box::<[u8]>::from(self.expect_utf8(item)?);
+                if let Err(target) = Browsers::default().add_targets(&value) {
+                    let target = bun_core::fmt::quote(target);
+                    return self.add_error_format(
+                        item.loc,
+                        format_args!("Invalid cssTarget {target}. {EXPECTED_TARGET}"),
+                    );
+                }
+                values.push(value);
+            }
+            self.ctx.args.serve_css_target = values;
+        }
+
         if let Some(expr) = serve_obj.get(b"define") {
             self.ctx.args.serve_define = Some(self.parse_define_map(&expr)?);
         }

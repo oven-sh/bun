@@ -83,6 +83,9 @@ impl Framework {
         out.options.minify_identifiers = minify(bundler_options.minify_identifiers);
         out.options.minify_whitespace = minify(bundler_options.minify_whitespace);
         out.options.css_chunking = true;
+        if mode == Mode::Development {
+            out.options.css_target = crate::cli::arguments::css_target(&cli_args.serve_css_target);
+        }
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;
 

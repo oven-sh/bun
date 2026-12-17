@@ -136,6 +136,8 @@ pub struct BundlerOptions {
     pub footer: Box<[u8]>,
     pub output: crate::output_options::OutputOptions,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -212,6 +214,7 @@ impl Default for BundlerOptions {
             footer: Box::default(),
             output: Default::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,

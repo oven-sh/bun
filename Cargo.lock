@@ -548,7 +548,6 @@ dependencies = [
  "bun_sort",
  "bun_wyhash",
  "strum",
- "thiserror",
 ]
 
 [[package]]

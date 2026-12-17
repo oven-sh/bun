@@ -88,9 +88,9 @@ test("pretty-printed output has no dangling separators when the rule has declara
 });
 
 test("bun build --target=browser does not blow up on deeply nested prefixed selectors", async () => {
-  // Mirrors the fuzzer input: deeply nested `:fullscreen` blocks. The default
-  // browser targets (safari 14) require the `-webkit-` prefix for
-  // `:fullscreen` and don't support CSS nesting, so this hits the same path.
+  // Mirrors the fuzzer input: deeply nested `:fullscreen` blocks.
+  // Safari 14 requires the `-webkit-` prefix for
+  // `:fullscreen` and doesn't support CSS nesting, so this hits the same path.
   const depth = 16;
   using dir = tempDir("css-nested-vendor-prefix", {
     "app.css": nestedFullscreen(depth, "color: red;"),
@@ -98,7 +98,7 @@ test("bun build --target=browser does not blow up on deeply nested prefixed sele
   const outdir = path.join(String(dir), "out");
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", path.join(String(dir), "app.css"), "--target=browser", "--minify", "--outdir", outdir],
+    cmd: [bunExe(), "build", "app.css", "--target=browser", "--css-target=safari14", "--minify", "--outdir", outdir],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",

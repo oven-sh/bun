@@ -121,7 +121,8 @@ pub(crate) fn generate_compile_results<'a>(
     let mut total_count: usize = 0;
     for chunk in chunks.iter_mut() {
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
-            nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
+            let targets = c.css_targets(chunk.entry_point.source_index());
+            nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
         }
         total_count += chunk.content.compile_result_count();
     }
@@ -276,7 +277,8 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         // Compute the final hashes of each chunk, then use those to create the final
         // paths of each chunk.
         let hashes = c.final_chunk_hashes(chunks, &outputs)?;
-        for (index, chunk) in chunks.iter_mut().enumerate() {
+        for index in 0..chunks.len() {
+            let chunk = &mut chunks[index];
             chunk.template.placeholder.hash = Some(hashes[index]);
 
             let mut rel_path: Vec<u8> = Vec::new();
@@ -310,6 +312,15 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             let claimed = path_names_map.get_or_put(&rel_path);
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
+                // `bun build --app` names a style sheet by its content, so equal ones are one file.
+                if c.framework.is_some()
+                    && hashes[first] == hashes[index]
+                    && matches!(chunks[first].content, crate::chunk::Content::Css(_))
+                    && matches!(chunks[index].content, crate::chunk::Content::Css(_))
+                {
+                    chunks[index].final_rel_path = rel_path.into_boxed_slice();
+                    continue;
+                }
                 let dup = duplicates_map.get_or_put(&rel_path);
                 if !dup.found_existing {
                     dup.value_ptr.push(first);
@@ -1753,7 +1764,7 @@ fn generate_compile_result<'a>(
         ),
         crate::chunk::Content::Css(css) => {
             let order = &css.imports_in_chunk_in_order;
-            generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
+            generate_compile_result_for_css_chunk(&mut worker, c, chunk, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
     }

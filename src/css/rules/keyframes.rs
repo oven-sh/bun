@@ -352,7 +352,7 @@ const _: () = {
         ) -> Result<'bump, Self::QualifiedRule> {
             let mut options = ParserOptions::default(None);
             // Unlike lightningcss: a browser drops an invalid item and keeps the keyframe.
-            options.error_recovery = true;
+            options.error_recovery = css::css_parser::ErrorRecovery::All;
             let declarations = DeclarationBlock::parse(input, &options)?;
             Ok(Keyframe {
                 selectors: prelude,

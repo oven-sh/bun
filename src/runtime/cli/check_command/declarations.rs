@@ -274,7 +274,6 @@ fn emit_declarations(
         });
         let request = Request {
             plan_options: PlanOptions {
-                after_file_only_for_checked_files: true,
                 stays_inside_package: true,
                 ..Default::default()
             },
@@ -493,7 +492,6 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
     });
     let request = Request {
         plan_options: PlanOptions {
-            after_file_only_for_checked_files: true,
             skips_file_diagnostics: true,
             ..Default::default()
         },

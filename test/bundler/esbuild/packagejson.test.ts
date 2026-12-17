@@ -767,6 +767,26 @@ describe("bundler", () => {
       `,
     },
   });
+  for (const [name, compilerOptions, stdout] of [
+    ["BaseUrl", { baseUrl: "." }, "a\nb"],
+    ["Paths", { paths: { "src/*": ["./src/*"] } }, "a\nb"],
+    ["PathsToAnotherFile", { baseUrl: ".", paths: { "src/db": ["./src/db.web.ts"] } }, "a\nb\ndb"],
+  ] as const) {
+    itBundled(`packagejson/BrowserFileFoundBy${name}`, {
+      files: {
+        "/src/entry.ts": `import "src/a"; import "src/b"; import "src/db"`,
+        "/src/a/index.ts": `console.log("node")`,
+        "/src/b.ts": `console.log("node")`,
+        "/src/db.ts": `console.log("node")`,
+        "/src/db.web.ts": `console.log("db")`,
+        "/web/a.ts": `console.log("a")`,
+        "/web/b.ts": `console.log("b")`,
+        "/package.json": `{ "browser": { "./src/a/index.ts": "./web/a.ts", "./src/b": "./web/b", "./src/db.ts": false } }`,
+        "/tsconfig.json": JSON.stringify({ compilerOptions }),
+      },
+      run: { stdout },
+    });
+  }
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
     ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
@@ -774,6 +794,7 @@ describe("bundler", () => {
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
     ["SubpathToItself", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": "pkg/lib/a" } }, "pkg/lib/a"],
+    ["SubpathOnlyOnce", "../entry", "pkg/lib/a", { browser: { "lib/a.js": "./shim", "shim.js": false } }, "pkg/shim"],
     ["SubpathDisabled", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": false } }, ""],
     ["AfterExports", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": "./shim" } }, "pkg/shim"],
     ["AfterExportsDisabled", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": false } }, ""],

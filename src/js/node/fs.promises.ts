@@ -1723,7 +1723,6 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
   const writer = Bun.file(fd).writer() as $Node.FileSink;
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
-  let totalBytesWritten = 0;
 
   try {
     for await (let chunk of iterable) {
@@ -1739,23 +1738,11 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
       }
 
       const prom = writer.write(chunk);
-      if (prom && $isPromise(prom)) {
-        totalBytesWritten += await prom;
-      } else {
-        totalBytesWritten += prom;
-      }
+      if ($isPromise(prom)) await prom;
     }
   } finally {
     await writer.end();
   }
-
-  return totalBytesWritten;
-}
-
-// The only flag spellings whose `open` truncates. `r+` & co. overwrite in place,
-// so resizing the file down to the bytes we wrote would destroy the rest of it.
-function flagTruncates(flag): boolean {
-  return flag === "w" || flag === "w+" || flag === "wx" || flag === "wx+" || flag === "xw" || flag === "xw+";
 }
 
 async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, flag, mode) {
@@ -1780,7 +1767,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw new TypeError(`Unknown encoding: ${encoding}`);
   }
 
-  let mustClose = typeof fdOrPath !== "number";
+  const mustClose = typeof fdOrPath !== "number";
   if (mustClose) {
     // Rely on fs.open for further argument validaiton.
     fdOrPath = await fs.open(fdOrPath, flag, mode);
@@ -1791,33 +1778,14 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw $makeAbortError(undefined, { cause: signal.reason });
   }
 
-  let totalBytesWritten = 0;
-
-  let error: Error | undefined;
-
   try {
-    totalBytesWritten = await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
-  } catch (err) {
-    error = err as Error;
-  }
+    await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
+  } finally {
+    if (mustClose) await fs.close(fdOrPath);
 
-  // Handle cleanup outside of try-catch
-  if (mustClose) {
-    if (flagTruncates(flag)) {
-      try {
-        await fs.ftruncate(fdOrPath, totalBytesWritten);
-      } catch {}
+    // Abort signal shadows other errors
+    if (signal?.aborted) {
+      throw $makeAbortError(undefined, { cause: signal.reason });
     }
-
-    await fs.close(fdOrPath);
-  }
-
-  // Abort signal shadows other errors
-  if (signal?.aborted) {
-    error = $makeAbortError(undefined, { cause: signal.reason });
-  }
-
-  if (error) {
-    throw error;
   }
 }

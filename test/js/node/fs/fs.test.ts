@@ -701,8 +701,7 @@ describe("writeFile with a non-truncating flag", () => {
     expect(readFileSync(path, "utf8")).toBe("ZZ23456789");
   });
 
-  // An iterable `data` takes a separate slow path in fs.promises, with its own
-  // truncate.
+  // An iterable `data` takes a separate slow path in fs.promises.
   it.each(["r+", "rs+"])("promises.writeFile of an async iterable with flag %p overwrites in place", async flag => {
     const path = join(tmpdirSync(), "in-place-async-iter.txt");
     writeFileSync(path, "0123456789");

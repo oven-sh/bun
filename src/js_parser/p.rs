@@ -520,6 +520,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_in_dead_clause: bool,
     /// Goes up with each define that is read as "a?.b" or "a['b']", so a change tells that a condition rests on one.
     pub(crate) loose_define_count: u32,
+    /// The count before and after the last "a?.b && false", whose value rests on one but whose truthiness does not.
+    pub(crate) overruled_loose_defines: (u32, u32),
     /// The constants whose value rests on one.
     pub(crate) loose_define_constants: HashMap<Ref, ()>,
 
@@ -8656,6 +8658,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_control_flow_dead: false,
             is_in_dead_clause: false,
             loose_define_count: 0,
+            overruled_loose_defines: (0, 0),
             loose_define_constants: Default::default(),
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,

@@ -369,6 +369,9 @@ test.concurrent("a function named arguments in a switch replaces the arguments o
 
 test.concurrent.each([
   `if (process.env?.MODE !== "a") require("node:path")`,
+  `if ((process.env?.MODE || "b") !== "a") require("node:path")`,
+  `const mode = process.env?.MODE || "b"; if (mode !== "a") require("node:path")`,
+  `(process.env?.MODE || "b") ?? require("node:path")`,
   `if (process.env?.MODE !== "a") console.log(__dirname)`,
   `if (process.env?.MODE !== "a") module.exports = 1`,
   `if (process.env?.MODE !== "a") return`,

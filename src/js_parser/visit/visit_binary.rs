@@ -112,7 +112,7 @@ impl BinaryExpressionVisitor {
     ) -> Expr {
         let e_ = &mut *v.e;
         let loose_define_count = p.loose_define_count;
-        let is_loose = loose_define_count != prev_loose_define_count;
+        let is_loose = p.rests_on_loose_define(prev_loose_define_count);
 
         // Mark the control flow as dead if the branch is never taken
         match e_.op {
@@ -139,6 +139,7 @@ impl BinaryExpressionVisitor {
             Op::Code::BinNullishCoalescing => {
                 if SideEffects::to_null_or_undefined(p, &e_.left.data).is_some_and(|k| !k.value) {
                     // "notNullOrUndefined ?? dead"
+                    let is_loose = loose_define_count != prev_loose_define_count;
                     let was_dead = p.enter_branch_not_taken(is_loose);
                     p.visit_expr(&mut e_.right);
                     (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
@@ -152,15 +153,19 @@ impl BinaryExpressionVisitor {
             }
         }
 
-        // "a?.b && false" does not rest on "a?.b"
-        if is_loose
-            && p.loose_define_count == loose_define_count
-            && let Some(right) = SideEffects::to_boolean(p, &e_.right.data)
-            && let (Op::Code::BinLogicalAnd, false)
-            | (Op::Code::BinLogicalOr, true)
-            | (Op::Code::BinComma, _) = (e_.op, right.value)
-        {
-            p.loose_define_count = prev_loose_define_count;
+        if p.loose_define_count != prev_loose_define_count {
+            let right = SideEffects::to_boolean(p, &e_.right.data)
+                .filter(|_| !p.rests_on_loose_define(loose_define_count));
+            match (e_.op, right.map(|it| it.value)) {
+                (Op::Code::BinLogicalAnd, Some(false))
+                | (Op::Code::BinLogicalOr, Some(true))
+                | (Op::Code::BinComma, Some(_)) => {
+                    p.overruled_loose_defines = (prev_loose_define_count, p.loose_define_count);
+                }
+                (Op::Code::BinLogicalAnd | Op::Code::BinLogicalOr, _) => {}
+                // "(a?.b || 'c') === 'd'" reads the value
+                _ => p.overruled_loose_defines = (0, 0),
+            }
         }
 
         // `ns && …` never yields the namespace (it is truthy); `ns == null` /

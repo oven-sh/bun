@@ -1342,7 +1342,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.in_branch_condition = true;
         let prev_loose_define_count = p.loose_define_count;
         p.visit_expr(&mut e_.test);
-        let is_loose = p.loose_define_count != prev_loose_define_count;
+        let is_loose = p.rests_on_loose_define(prev_loose_define_count);
         p.in_branch_condition = prev_in_branch;
         p.ignore_namespace_local_test_use(&e_.test);
 

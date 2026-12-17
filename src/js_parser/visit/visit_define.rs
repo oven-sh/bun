@@ -123,6 +123,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         true
     }
 
+    /// For the condition that was visited since the count was `prev`.
+    #[inline]
+    pub(super) fn rests_on_loose_define(&self, prev: u32) -> bool {
+        self.loose_define_count != prev
+            && self.overruled_loose_defines != (prev, self.loose_define_count)
+    }
+
     pub(crate) fn may_be_behind_loose_define(&self) -> bool {
         self.is_in_dead_clause && self.loose_define_count > 0
     }

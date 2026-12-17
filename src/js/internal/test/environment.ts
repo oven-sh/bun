@@ -468,11 +468,16 @@ function ownProperty(key: string): PropertyDescriptor | undefined {
   return descriptor && ({ __proto__: null, ...descriptor } as PropertyDescriptor);
 }
 
-// Whether a file registered its own DOM over the environment's, not just a document without a window.
+// Whether a file registered its own DOM over the environment's, not just the document of some window.
 function hasDOMOfTestFile(environment: Environment) {
   try {
-    const document = (globalThis as any).document;
-    return document !== environment.document && !!document?.defaultView;
+    const global = globalThis as any;
+    const { document } = global;
+    if (document === environment.document) return false;
+    const view = document?.defaultView;
+    if (!view) return false;
+    // happy-dom's registrator leaves `window` as globalThis.
+    return view === global.window || (view.HTMLElement !== undefined && view.HTMLElement === global.HTMLElement);
   } catch {
     return false;
   }
@@ -543,7 +548,8 @@ function enter(name: string, environment: Environment, keep: boolean) {
       if (keepsDOM) {
         // `window` and the like are globalThis in both DOMs.
         if (!isOurs || current?.value === globalThis) continue;
-        if (assigned.$has(key)) next = dataProperty(assigned.$get(key), true);
+        // Not for a name that the file has deleted.
+        if (current && assigned.$has(key)) next = dataProperty(assigned.$get(key), true);
       }
       if (putBack(key, next)) continue;
       // Only an error if the stuck property is still ours, not one the file redefined as non-configurable.

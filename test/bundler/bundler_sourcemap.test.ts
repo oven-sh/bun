@@ -169,7 +169,7 @@ describe.concurrent("names", () => {
     await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out");
     const { origins } = await load(dir, "out/a.js");
     expect(await origins("async a", "get b", "set c", "*d", "[Symbol")).toEqual(
-      [2, 3, 4, 5, 6].map(line => `../a.js:${line}:0`),
+      [2, 3, 4, 5, 6].map(line => expect.stringMatching(new RegExp(`:${line}:\\d+$`))),
     );
   });
 

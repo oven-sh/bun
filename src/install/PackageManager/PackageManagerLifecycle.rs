@@ -184,15 +184,7 @@ impl PackageManager {
                 // 3. apply patch to temp dir
                 // 4. rename temp dir to `folder_path`
                 if patch_hash.is_some() {
-                    let idx = strings::index_of(folder_path.as_bytes(), b"_patch_hash=")
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "Expected folder path to contain `patch_hash=`, this is a bug in \
-                                 Bun. Please file a GitHub issue."
-                            )
-                        });
-                    // Owned NUL-terminated copy.
-                    let non_patched_path = ZBox::from_bytes(&folder_path.as_bytes()[..idx]);
+                    let non_patched_path = directories::unpatched_folder_name(self, pkg.meta.id);
                     if directories::is_package_in_cache(self, &non_patched_path, pkg.resolution.tag)
                     {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::ApplyPatch);

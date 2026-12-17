@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
+use bun_core::ZStr;
 use bun_core::bytes_at;
 use bun_core::{Global, Output};
-use bun_core::{ZStr, strings};
 use bun_patch::SkipReason;
 use bun_paths as path;
 use bun_resolver::fs::FileSystem;
@@ -663,13 +663,9 @@ impl PatchTask {
                 .slice(&pkg_manager.lockfile.buffers.string_bytes),
         );
 
-        let cache_dir_subpath_bytes = stuff.cache_dir_subpath.as_bytes();
-        let patch_hash_idx = strings::index_of(cache_dir_subpath_bytes, b"_patch_hash=")
-            .unwrap_or_else(|| panic!("This is a bug in Bun."));
-
-        let cache_dir_subpath = ZBox::from_bytes(cache_dir_subpath_bytes);
+        let cache_dir_subpath = ZBox::from_bytes(stuff.cache_dir_subpath.as_bytes());
         let cache_dir_subpath_without_patch_hash =
-            ZBox::from_bytes(&cache_dir_subpath_bytes[..patch_hash_idx]);
+            package_manager::directories::unpatched_folder_name(pkg_manager, pkg_id);
         let cache_dir = stuff.cache_dir;
 
         let tempdir = pkg_manager.get_temporary_directory();

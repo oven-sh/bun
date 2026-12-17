@@ -543,6 +543,13 @@ pub(crate) fn contains_control_character(name: &[u8]) -> bool {
     })
 }
 
+/// The name of a registry package also starts the name of its cache entry.
+pub(crate) fn is_safe_npm_cache_name(name: &[u8]) -> bool {
+    is_safe_lockfile_package_name(name)
+        && strings::count_char(name, b'/') <= usize::from(name[0] == b'@')
+        && !strings::contains(name, crate::package_manager::directories::PATCH_HASH_PREFIX)
+}
+
 /// A name that bun.lock's `"<name>@<resolution>"` keys can round-trip.
 pub(crate) fn is_safe_lockfile_package_name(name: &[u8]) -> bool {
     is_safe_install_folder_name(name) && !strings::contains_char(&name[1..], b'@')

@@ -1601,6 +1601,19 @@ impl PackageInstaller<'_> {
             return self.fail(manager, is_pending_package_install, log_level);
         }
 
+        if resolution.tag == resolution::Tag::Npm
+            && !pkg_name.is_empty()
+            && !crate::dependency::is_safe_npm_cache_name(pkg_name.slice(string_buf!()))
+        {
+            if log_level != Options::LogLevel::Silent {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Refusing to install package with invalid name \"{}\"",
+                    bun_core::fmt::for_terminal(bstr::BStr::new(pkg_name.slice(string_buf!()))),
+                );
+            }
+            return self.fail(manager, is_pending_package_install, log_level);
+        }
+
         // Nothing is installed ahead of the packages that are waiting for their files.
         let can_defer_link = self.has_deferred_links().then(|| {
             self.can_defer_link(
@@ -1645,6 +1658,10 @@ impl PackageInstaller<'_> {
         };
 
         let (patch_hashes, remove_patch) = 'brk: {
+            // A patch is applied to a copy of the cache entry. Folders and links have none.
+            if !resolution.tag.can_enqueue_install_task() {
+                break 'brk (None, false);
+            }
             if manager.lockfile.patched_dependencies.count() == 0
                 && manager.patched_dependencies_to_remove.count() == 0
             {
@@ -1911,11 +1928,14 @@ impl PackageInstaller<'_> {
         }
 
         if needs_install {
+            let unpatched = patch_hashes
+                .map(|_| package_manager::directories::unpatched_folder_name(manager, package_id));
             if resolution.tag.can_enqueue_install_task()
                 && installer.package_missing_from_cache(
                     &mut manager.preinstall_state,
                     package_id,
                     resolution.tag,
+                    unpatched.as_deref(),
                 )
             {
                 // Re-enqueueing would dedupe against the finished download and never call back.

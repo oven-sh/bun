@@ -1989,25 +1989,14 @@ impl<'a> PackageInstall<'a> {
         preinstall_state: &mut PreinstallStates,
         package_id: PackageID,
         resolution_tag: resolution::Tag,
+        unpatched: Option<&ZStr>,
     ) -> bool {
         match preinstall_state.get(package_id) {
             // A tarball has no cache entry name until extraction records its integrity.
             _ if self.cache_dir_subpath.is_empty() => true,
             crate::PreinstallState::Done => false,
             _ => {
-                let non_patched;
-                let entry: &ZStr = if self.patch.is_none() {
-                    self.cache_dir_subpath
-                } else {
-                    let idx =
-                        strings::last_index_of(self.cache_dir_subpath.as_bytes(), b"_patch_hash=")
-                            .unwrap_or_else(|| {
-                                panic!("Patched dependency cache dir subpath does not have the \"_patch_hash=HASH\" suffix. This is a bug, please file a GitHub issue.")
-                            });
-                    non_patched =
-                        bun_core::ZBox::from_bytes(&self.cache_dir_subpath.as_bytes()[..idx]);
-                    &non_patched
-                };
+                let entry = unpatched.unwrap_or(self.cache_dir_subpath);
                 let exists = crate::package_manager::directories::is_package_in_cache_at(
                     self.cache_dir,
                     entry,

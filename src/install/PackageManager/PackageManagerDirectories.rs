@@ -512,7 +512,7 @@ impl<'a> ByteCursor<'a> {
     #[inline(always)]
     fn put_patch_hash(&mut self, hash: Option<u64>) {
         if let Some(h) = hash {
-            self.put(b"_patch_hash=");
+            self.put(PATCH_HASH_PREFIX);
             self.put_u64_hex_var(h);
         }
     }
@@ -817,6 +817,31 @@ impl PackageManager {
             .items_resolution()
             .find_id(|locked| locked.eql(resolution, buf, buf))
     }
+}
+
+pub(crate) const PATCH_HASH_PREFIX: &[u8] = b"_patch_hash=";
+
+/// The cache entry that a patch is applied to. Empty if the package has none.
+pub(crate) fn unpatched_folder_name(this: &PackageManager, id: crate::PackageID) -> bun_core::ZBox {
+    let pkgs = &this.lockfile.packages;
+    let resolution = &pkgs.items_resolution()[id];
+    let integrity = &pkgs.items_meta()[id].integrity;
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let folder = match resolution.kind() {
+        ResolutionKind::Npm(_) => {
+            let name = this.lockfile.str(&pkgs.items_name()[id]);
+            cached_npm_package_folder_name(this, &mut buf, name, resolution, integrity, None)
+        }
+        ResolutionKind::Git(git) => cached_git_folder_name(this, &mut buf, git, None),
+        ResolutionKind::Github(github) => {
+            cached_github_folder_name(this, &mut buf, github, integrity, None)
+        }
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
+            cached_tarball_folder_name(this, &mut buf, integrity, resolution, None)
+        }
+        _ => ZStr::EMPTY,
+    };
+    bun_core::ZBox::from_bytes(folder.as_bytes())
 }
 
 pub fn is_folder_in_cache(this: &mut PackageManager, folder_path: &ZStr) -> bool {

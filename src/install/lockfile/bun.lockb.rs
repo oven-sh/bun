@@ -616,6 +616,24 @@ pub(crate) fn load(
             }
         }
 
+        let name = lockfile.packages.items_name()[id].slice(string_bytes);
+        let name_is_safe = match resolution.tag {
+            _ if id == PackageID::ROOT || name.is_empty() => true,
+            ResolutionTag::Npm => dependency::is_safe_npm_cache_name(name),
+            _ => dependency::is_safe_install_folder_name(name),
+        };
+        if !name_is_safe {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Invalid package name \"{}\" in bun.lockb",
+                    bun_core::fmt::escape_control_chars(name)
+                ),
+            );
+            return Err(crate::Error::InvalidLockfile);
+        }
+
         // compatibility with < Bun v1.0.4
         if let ResolutionKind::Workspace(&path) = resolution.kind() {
             lockfile.workspace_paths.put(name_hash, path);

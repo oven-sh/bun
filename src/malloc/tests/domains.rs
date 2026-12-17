@@ -915,3 +915,52 @@ fn a_growing_block_leaves_room_for_small_ones() {
         assert_eq!(left, 0);
     });
 }
+
+#[test]
+fn plots_share_a_group_and_have_a_gap_behind() {
+    alone("plots_share_a_group_and_have_a_gap_behind", || {
+        let heap = mi_heap_new_typed(TYPED[0]).unwrap();
+        // A page of the first size has four slices.
+        let sizes = [32 * KIB, 64, 128, 256, 512, KIB, 2 * KIB, 4 * KIB];
+        let firsts = sizes.map(|size| mi_heap_malloc(heap, size).addr());
+        assert_eq!(firsts.map(|it| it / (4 * MIB)), [firsts[0] / (4 * MIB); 8]);
+        for size in sizes {
+            assert!((0..MIB / size).all(|_| !mi_heap_malloc(heap, size).is_null()));
+        }
+        let mappings = mappings_in(TYPED[0]);
+        for first in firsts {
+            let own = mappings.iter().find(|it| it.contains(&first)).unwrap();
+            assert_eq!(own.len(), 256 * KIB);
+        }
+    });
+}
+
+#[test]
+fn a_strangers_mapping_among_plots_is_passed_over() {
+    alone("a_strangers_mapping_among_plots_is_passed_over", || {
+        let heap = mi_heap_new_typed(OF_STRANGERS).unwrap();
+        let group = mi_heap_malloc(heap, 16).addr() & !(4 * MIB - 1);
+        let taken = group + 512 * KIB..group + 4 * MIB;
+        let at = ptr::without_provenance_mut(taken.start);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED_NOREPLACE;
+        // SAFETY: nothing is mapped there yet.
+        assert_eq!(unsafe { libc::mmap(at, taken.len(), 3, flags, -1, 0) }, at);
+        for size in (6..=15).map(|it| 1 << it) {
+            let block = mi_heap_malloc(heap, size);
+            assert!(!block.is_null() && !taken.contains(&block.addr()), "{size}");
+        }
+    });
+}
+
+#[test]
+fn a_full_typed_heap_has_room_for_new_sizes() {
+    alone("a_full_typed_heap_has_room_for_new_sizes", || {
+        let status = in_child(|| {
+            limit_address_space(mapped_bytes() + GIB);
+            let heap = mi_heap_new_typed(OF_LIMITS).unwrap();
+            while !mi_heap_malloc(heap, 8 * KIB).is_null() {}
+            (4..=12).all(|it| !mi_heap_malloc(heap, 1 << it).is_null())
+        });
+        assert_eq!(status, 0);
+    });
+}

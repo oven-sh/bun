@@ -476,7 +476,8 @@ export function runSetupFunction(
         throw new TypeError('onResolve plugins "external" field must be boolean or unspecified');
       }
 
-      namespace ||= external ? "" : "file";
+      // resolve() gives this URL for a disabled file, and a callback may pass on only the path.
+      namespace ||= external ? "" : path === "data:text/javascript," ? "dataurl" : "file";
       if (!external && namespace === "file") {
         const isAbsolute = process.platform === "win32" ? require("node:path").isAbsolute(path) : path[0] === "/";
         if (!isAbsolute || (path.includes("..") && /[\\/]\.\.(?:[\\/]|$)/.test(path))) {

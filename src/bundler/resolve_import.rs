@@ -13,6 +13,13 @@ use crate::transpiler::Transpiler;
 /// The namespace of the empty modules that stand in for what a "browser" map disables.
 pub(crate) const DISABLED_NAMESPACE: &[u8] = b"(disabled)";
 
+/// What `build.resolve()` gives for such a module. BundlerPlugin.ts knows it too.
+pub(crate) const DISABLED_URL: &[u8] = b"data:text/javascript,";
+
+pub(crate) fn stands_for_disabled_file(path: &fs::Path) -> bool {
+    path.namespace == DISABLED_NAMESPACE || path.text == DISABLED_URL
+}
+
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     source_dir: &[u8],

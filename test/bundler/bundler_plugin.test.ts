@@ -2242,6 +2242,31 @@ describe("bundler", () => {
         expect(await build(files, resolveEverything)).toEqual(expected);
       });
 
+      test("a disabled file has no exports, whichever name is imported", async () => {
+        const files = {
+          "entry.js": `import { a } from "./off.js"; import { b } from "ws"; f(a, b, require("ws").c, require("pkg/cli"))`,
+          "package.json": `{ "browser": { "./off.js": false, "ws": false } }`,
+          "off.js": `throw 1`,
+          "node_modules/pkg/cli": `module.exports = "cli"`,
+        };
+        const run = async (setup: (build: Bun.PluginBuilder) => void) => {
+          const { success, logs, code } = await build(files, setup);
+          let values: unknown;
+          new Function("f", code ?? "")((...args: unknown[]) => (values = args));
+          return { success, logs, values };
+        };
+        const expected = await run(() => {});
+        expect(expected).toMatchObject({ success: true, values: [undefined, undefined, undefined, "cli"] });
+        expect(await run(resolveEverything)).toEqual(expected);
+        const returnsOnlyPath = (build: Bun.PluginBuilder) =>
+          build.onResolve({ filter: /./, namespace: "file" }, async ({ path, kind, resolveDir }) => ({
+            path: (await build.resolve(path, { kind, resolveDir })).path,
+          }));
+        expect(await run(returnsOnlyPath)).toEqual(expected);
+        const builtin = { "entry.js": `import { readFileSync } from "fs"; f(readFileSync)` };
+        expect(await build(builtin, resolveEverything)).toMatchObject({ success: true, logs: [] });
+      });
+
       test("the path of a disabled file can be imported", async () => {
         const files = {
           "entry.js": ``,

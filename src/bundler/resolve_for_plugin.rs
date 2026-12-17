@@ -7,7 +7,7 @@ use bun_sys::EntryKind;
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
-use crate::resolve_import::{can_ignore_suffix, split_suffix};
+use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_suffix};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
@@ -109,7 +109,7 @@ fn to_answer(result: &bun_resolver::Result, specifier: &[u8]) -> ResolveSuccess 
     let (path, namespace): (&[u8], &[u8]) = match result.path_const() {
         // Disabled by the "browser" field. esbuild gives the path of the file, so a callback
         // that passes the answer on bundles the code that the field keeps out.
-        None => (b"data:text/javascript,", b"dataurl"),
+        None => (DISABLED_URL, b"dataurl"),
         Some(path) if result.flags.external_kind() == ExternalKind::ExternalRewritePath => {
             (path.text, b"")
         }

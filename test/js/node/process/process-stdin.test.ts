@@ -1179,16 +1179,20 @@ describe("destroy()", () => {
     expect(await run(kind, body, steps)).toEqual({ ...released([]), ...expected });
   });
 
-  test.concurrent("resume() after EOF takes no reader", async () => {
+  // After EOF nothing is left to read, and the stream stays ended and destroyed.
+  test.concurrent.each([
+    ["a 'data' listener", `stdin.on("data", onData);`, ["data", "end"]],
+    ["a 'readable' loop", `stdin.on("readable", () => { while (stdin.read() !== null); });`, ["end"]],
+  ])("resume() after EOF of a stdin that was read by %s takes no reader", async (_name, arm, events) => {
     const body = `
-      stdin.on("data", onData);
+      ${arm}
       stdin.on("end", () => {
         events.push("end");
-        setImmediate(() => { stdin.resume(); stdin.ref(); stdin.on("readable", onReadable); done(); });
+        setImmediate(() => { stdin.removeAllListeners("readable"); stdin.resume(); stdin.ref(); done(); });
       });
       console.log("READY");
     `;
-    expect(await run("pipe", body, [["READY", io => (io.feed("hello"), io.end())]])).toEqual(released(["data", "end"]));
+    expect(await run("pipe", body, [["READY", io => (io.feed("hello"), io.end())]])).toEqual(released(events));
   });
 
   // One process runs the files of `bun test`, and they share process.stdin.

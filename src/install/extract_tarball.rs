@@ -461,6 +461,11 @@ impl ExtractTarball {
                         );
                         return Err(crate::Error::InstallFailed);
                     }
+                    if sri.is_empty() {
+                        self.temp_dir.handle.delete_tree(&tag_path).map_err(tag_failed)?;
+                    } else {
+                        set_bun_tag(sri)?;
+                    }
                     directories::cached_npm_package_folder_name_print(
                         &mut bufs.folder_name_buf,
                         name,
@@ -483,7 +488,9 @@ impl ExtractTarball {
                         );
                         return Err(crate::Error::InstallFailed);
                     }
-                    set_bun_tag(&[resolved, sri].join(&GITHUB_TAG_SEPARATOR))?;
+                    let hex = key.to_hex();
+                    let source = if integrity.tag.is_supported() { sri } else { hex.as_bytes() };
+                    set_bun_tag(&[resolved, source].join(&GITHUB_TAG_SEPARATOR))?;
                     directories::cached_github_folder_name_print(
                         &mut bufs.folder_name_buf,
                         resolved,

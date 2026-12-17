@@ -34,6 +34,10 @@ impl ContentKey {
         hasher.field(integrity.slice());
         hasher.finish()
     }
+
+    pub(crate) fn to_hex(self) -> String {
+        format!("{:032x}", u128::from_be_bytes(self.0))
+    }
 }
 
 /// SHA-256 of a list of length-prefixed fields.

@@ -1874,12 +1874,24 @@ impl PackageInstaller<'_> {
             || remove_patch
             || inside_replaced_folder
             || !installer.verify(
+                manager,
                 resolution,
                 &manager.lockfile.packages.items_meta()[package_id].integrity,
-                manager.skips_verify(resolution.tag),
                 &self.root_node_modules_folder,
             );
         self.summary.skipped += (!needs_install) as u32;
+        static OLDER_COPIES: std::sync::Once = std::sync::Once::new();
+        if verifying
+            && needs_install
+            && !OLDER_COPIES.is_completed()
+            && crate::older_installs::is_older_copy(
+                manager,
+                package_id,
+                &installer.destination_path(),
+            )
+        {
+            OLDER_COPIES.call_once(|| crate::older_installs::before_replacing_hoisted(manager));
+        }
         if !needs_install && log_level.show_progress() {
             manager.progress.complete_one(NodeId::Install);
         }

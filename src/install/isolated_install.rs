@@ -2240,18 +2240,25 @@ pub(crate) fn install_isolated_packages(
                                 break 'needs_install true;
                             }
                             // Like the hoisted linker, replace a tarball copy that holds other bytes than bun.lock pins.
-                            if pkg_res.tag.is_tarball() || pkg_res.tag == ResolutionTag::Github {
+                            let integrity = &pkgs.items_meta()[pkg_id].integrity;
+                            let checks_tag = match pkg_res.tag {
+                                ResolutionTag::Git => false,
+                                ResolutionTag::Npm => integrity.tag.is_supported(),
+                                _ => true,
+                            };
+                            if checks_tag {
                                 let tag_path = store_path.push_scoped(crate::package_install::BUN_TAG);
-                                let is_current = sys::File::read_from(Fd::cwd(), &tag_path).is_ok_and(|tag| {
-                                    crate::package_install::bun_tag_matches(
-                                        &tag,
-                                        installer.lockfile(),
-                                        &pkg_res,
-                                        &pkgs.items_meta()[pkg_id].integrity,
-                                        installer.manager().skips_verify(pkg_res.tag),
-                                    )
-                                });
+                                let is_current = crate::package_install::bun_tag_matches(
+                                    sys::File::read_from(Fd::cwd(), &tag_path).ok().as_deref(),
+                                    installer.manager(),
+                                    &pkg_res,
+                                    integrity,
+                                    patch_info.contents_hash().is_some(),
+                                );
                                 if !is_current {
+                                    drop(tag_path);
+                                    let _ = installer.manager_mut().get_cache_directory();
+                                    crate::older_installs::before_replacing(installer.manager(), pkg_id, &store_path);
                                     break 'needs_install true;
                                 }
                             }

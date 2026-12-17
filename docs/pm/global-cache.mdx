@@ -7,6 +7,8 @@ Bun stores every package downloaded from the registry in a global cache at `~/.b
 
 Each name ends in the start of the tarball's integrity hash. A package that has no integrity hash, or that Bun downloaded with `--no-verify`, is cached by its URL instead.
 
+Older versions of Bun use other names and don't record the hash in `node_modules`. The first install after upgrading from one downloads and reinstalls each package, so run it without `--offline`, and commit pending [`bun patch`](/pm/cli/patch) edits first. If such a copy differs from its entry in the older cache, Bun saves it in `node_modules/.bun-edits-*` and prints a warning.
+
 <Accordion title="Configuring cache behavior">
 
 ```toml bunfig.toml icon="settings"
@@ -33,7 +35,7 @@ When installing a package, if the cache already contains a version in the range 
 <Accordion title="Installation details">
 If the semver version has a pre-release suffix (`1.0.0-beta.0`) or a build suffix (`1.0.0+20220101`), Bun replaces the suffix with a hash of that value instead, to reduce the chance of errors from long file paths.
 
-When the `node_modules` folder exists, before installing, Bun checks that `node_modules` contains all expected packages with appropriate versions. If so, `bun install` completes. The hoisted linker reads `"name"` and `"version"` from each installed `package.json`; the isolated linker checks only that the package's [store entry](/pm/isolated-installs#resolution-algorithm) exists.
+When the `node_modules` folder exists, before installing, Bun checks that `node_modules` contains all expected packages with appropriate versions. If so, `bun install` completes. The hoisted linker reads `"name"` and `"version"` from each installed `package.json`; the isolated linker checks that the package's [store entry](/pm/isolated-installs#resolution-algorithm) exists. Both replace a copy whose `.bun-tag` file doesn't have the integrity hash that the lockfile pins.
 
 If a package is missing or has a version incompatible with the `package.json`, Bun checks for a compatible module in the cache. If the cache has one, Bun installs it into `node_modules`. Otherwise, Bun downloads the package from the registry, then installs it.
 

@@ -4680,8 +4680,12 @@ impl PackageManager {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "--offline: \"{}\" is not in the cache",
-                    bun_fmt::for_terminal(bstr::BStr::new(name))
+                    "--offline: \"{}\" is not in the cache{}",
+                    bun_fmt::for_terminal(bstr::BStr::new(name)),
+                    match crate::older_installs::open_older_cache_entry(self, package_id) {
+                        Some(_) => " (an older version of Bun cached it, so install once without --offline)",
+                        None => "",
+                    }
                 ),
             );
         }

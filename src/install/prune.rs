@@ -1094,14 +1094,7 @@ impl<'a> HoistedTree<'a> {
         };
         let expected_name = self.lockfile.packages.items_name()[pkg_id].slice(buf);
         let matches = match res.kind() {
-            ResolutionKind::Npm(npm) => {
-                let Some((name, Some(version))) = installed_package_json(&package) else {
-                    return Installed::Mismatch;
-                };
-                let expected = npm.version.fmt(buf).to_string();
-                name == expected_name
-                    && without_build(&version) == without_build(expected.as_bytes())
-            }
+            ResolutionKind::Npm(npm) => is_npm_version(&package, expected_name, npm.version, buf),
             ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
                 sys::File::read_from(package.fd(), b".bun-tag").is_ok_and(|tag| {
                     crate::package_install::split_git_tag(&tag).0 == repo.resolved.slice(buf)
@@ -1120,6 +1113,19 @@ impl<'a> HoistedTree<'a> {
             Installed::Mismatch
         }
     }
+}
+
+pub(crate) fn is_npm_version(
+    package: &Dir,
+    name: &[u8],
+    version: bun_semver::Version,
+    buf: &[u8],
+) -> bool {
+    let Some((found_name, Some(found))) = installed_package_json(package) else {
+        return false;
+    };
+    let expected = version.fmt(buf).to_string();
+    found_name == name && without_build(&found) == without_build(expected.as_bytes())
 }
 
 fn installed_package_json(package: &Dir) -> Option<(Vec<u8>, Option<Vec<u8>>)> {

@@ -17,11 +17,12 @@ use bun_threading::thread_pool::Batch;
 use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
+use crate::content_key::ContentKey;
 use crate::package_installer::NodeModulesFolder;
 use crate::package_manager::package_manager_lifecycle::PreinstallStates;
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::{
-    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, Resolution,
+    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, PackageManager, Resolution,
     TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
 };
 
@@ -418,6 +419,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         while let Some(entry) = iter.next().ok()? {
             let name = entry.name.slice_u8();
             let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind()) {
+                _ if name == BUN_TAG => continue,
                 EntryKind::File if cfg!(windows) => {
                     sys::fstatat(dir, entry.name.as_zstr()).ok()?.st_ino
                 }
@@ -556,7 +558,7 @@ fn lay_links_below(
     let mut iter = sys::iterate_dir(src.fd());
     while let Ok(Some(entry)) = iter.next() {
         let name = entry.name.slice_u8();
-        if name == b"node_modules" {
+        if matches!(name, b"node_modules" | BUN_TAG) {
             continue;
         }
         rel.truncate(dir_len);
@@ -590,6 +592,25 @@ fn lay_links_below(
 fn path_below<'a>(root: &[u8], real: &'a [u8]) -> Option<&'a [u8]> {
     // `strip_prefix` ignores case on Windows, but real paths have to match exactly.
     path::strip_prefix(real, root).filter(|_| real.starts_with(root))
+}
+
+pub(crate) fn is_link(path: &[u8]) -> bool {
+    let mut buf = path::path_buffer_pool::get();
+    sys::readlink(&path::Path::from(path), &mut buf[..]).is_ok()
+}
+
+/// Returns true if `link` leads to the folder that `bun link` registered as `name`.
+fn is_registered_link(manager: &PackageManager, link: &[u8], name: &[u8]) -> bool {
+    use crate::package_manager_real::options::open_global_dir;
+    let registered = path::Path::from_parts(&[b"node_modules", name]);
+    if is_link(link)
+        && let Ok(global) = open_global_dir(manager.options.explicit_global_directory)
+        && let Ok(checkout) = sys::fstatat(&Dir::from_fd(global), &registered)
+        && let Ok(target) = sys::stat(&path::Path::from(link))
+    {
+        return target.st_ino == checkout.st_ino && target.st_dev == checkout.st_dev;
+    }
+    false
 }
 
 fn read_link(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
@@ -970,9 +991,12 @@ impl LinkBatch {
 // ───────────────────────────── impl PackageInstall ─────────────────────────────
 
 /// Contains a git package's commit, a tarball's integrity, or both for GitHub. The integrity is left
-/// out unless the bytes are known to have it. Both linkers read it.
+/// out unless the bytes are known to have it. A GitHub package that has none gets its `ContentKey`
+/// instead. Both linkers read it.
 pub(crate) const BUN_TAG: &[u8] = b".bun-tag";
 pub(crate) const GITHUB_TAG_SEPARATOR: u8 = b' ';
+/// Ends the tag of a patched npm or GitHub package.
+pub(crate) const PATCHED_TAG_SUFFIX: &[u8] = b"\npatched";
 
 /// Replaces whatever is at `path`, without writing through a link.
 pub(crate) fn write_bun_tag(dir: &Dir, path: &ZStr, tag: &[u8]) -> sys::Result<()> {
@@ -990,22 +1014,35 @@ pub(crate) fn split_git_tag(tag: &[u8]) -> (&[u8], &[u8]) {
 
 /// Returns true if the `.bun-tag` of an installed package matches what bun.lock pins.
 pub(crate) fn bun_tag_matches(
-    tag: &[u8],
-    lockfile: &Lockfile,
+    tag: Option<&[u8]>,
+    manager: &PackageManager,
     resolution: &Resolution,
     integrity: &Integrity,
-    skips_verify: bool,
+    is_patched: bool,
 ) -> bool {
+    let skips_verify = manager.skips_verify(resolution.tag);
+    let Some(tag) = tag else {
+        return skips_verify && resolution.tag == resolution::Tag::Npm;
+    };
+    let tag = match tag.strip_suffix(PATCHED_TAG_SUFFIX) {
+        Some(unpatched) if is_patched => unpatched,
+        _ => tag,
+    };
     let is_pinned_tarball = |sri: &[u8]| {
         strings::eql_long(integrity.sri(&mut [0; Integrity::MAX_SRI_LEN]), sri)
             || (skips_verify && sri.is_empty())
     };
     match resolution.kind() {
-        resolution::Kind::Git(repo) => tag == lockfile.str(&repo.resolved),
+        resolution::Kind::Git(repo) => tag == manager.lockfile.str(&repo.resolved),
         resolution::Kind::Github(repo) => {
-            let (resolved, sri) = split_git_tag(tag);
-            resolved == lockfile.str(&repo.resolved)
-                && (!integrity.tag.is_supported() || is_pinned_tarball(sri))
+            let (resolved, source) = split_git_tag(tag);
+            resolved == manager.lockfile.str(&repo.resolved)
+                && if integrity.tag.is_supported() {
+                    is_pinned_tarball(source)
+                } else {
+                    let key = ContentKey::unverified(&manager.alloc_github_url(repo), integrity);
+                    source == key.to_hex().as_bytes()
+                }
         }
         _ => is_pinned_tarball(tag),
     }
@@ -1043,40 +1080,44 @@ impl<'a> PackageInstall<'a> {
         true
     }
 
-    // 1. verify that .bun-tag exists (was it installed from bun?)
-    // 2. check .bun-tag against what bun.lock records: the commit, or a tarball's integrity
     fn verify_bun_tag(
-        &mut self,
-        matches: &dyn Fn(&[u8]) -> bool,
+        &self,
+        manager: &PackageManager,
+        resolution: &Resolution,
+        integrity: &Integrity,
         root_node_modules_dir: &Dir,
     ) -> bool {
         let bun_tag_path = path::Path::from_parts(&[self.destination_dir_subpath, BUN_TAG]);
-
-        let Ok(bun_tag_file) = self
+        let file = self
             .node_modules
-            .read_small_file(root_node_modules_dir, &bun_tag_path)
-        else {
-            return false;
-        };
-        matches(&bun_tag_file.bytes)
+            .read_small_file(root_node_modules_dir, &bun_tag_path);
+        let tag = file.as_ref().ok().map(|file| &file.bytes[..]);
+        bun_tag_matches(tag, manager, resolution, integrity, self.patch.is_some())
+            && !is_link(&self.destination_path())
+    }
+
+    pub(crate) fn destination_path(&self) -> path::Path {
+        path::Path::from_parts(&[&self.node_modules.path, self.destination_dir_subpath])
     }
 
     pub(crate) fn verify(
         &mut self,
+        manager: &PackageManager,
         resolution: &Resolution,
         integrity: &Integrity,
-        skips_verify: bool,
         root_node_modules_dir: &Dir,
     ) -> bool {
-        let lockfile = self.lockfile;
-        let tag_matches =
-            |tag: &[u8]| bun_tag_matches(tag, lockfile, resolution, integrity, skips_verify);
         let verified = match resolution.kind() {
             resolution::Kind::Git(_)
             | resolution::Kind::Github(_)
             | resolution::Kind::LocalTarball(_)
             | resolution::Kind::RemoteTarball(_) => {
-                self.verify_bun_tag(&tag_matches, root_node_modules_dir)
+                self.verify_bun_tag(manager, resolution, integrity, root_node_modules_dir)
+            }
+            resolution::Kind::Npm(_) if integrity.tag.is_supported() => {
+                self.verify_package_json_name_and_version(root_node_modules_dir)
+                    && (self.verify_bun_tag(manager, resolution, integrity, root_node_modules_dir)
+                        || self.is_in_linked_checkout(manager))
             }
             resolution::Kind::Root => self.verify_directory_exists(root_node_modules_dir),
             resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
@@ -1098,6 +1139,31 @@ impl<'a> PackageInstall<'a> {
 
         verified
             && (self.patch).is_none_or(|patch| self.verify_patch_hash(patch, root_node_modules_dir))
+    }
+
+    /// Returns true for a checkout that `bun link` put here and for the packages nested in it, which
+    /// this project didn't copy from its cache.
+    fn is_in_linked_checkout(&self, manager: &PackageManager) -> bool {
+        if is_registered_link(
+            manager,
+            &self.destination_path(),
+            self.destination_dir_subpath,
+        ) {
+            return true;
+        }
+        let buffers = &self.lockfile.buffers;
+        let mut folder: &[u8] = &self.node_modules.path;
+        let tree_id = Some(self.node_modules.tree_id);
+        crate::lockfile::tree::ancestors(buffers.trees.as_slice(), tree_id)
+            .take_while(|&(id, _)| !self.lockfile.is_importer_tree_id(id))
+            .filter_map(|(_, tree)| tree.owner)
+            .any(|owner| {
+                let package = path::dirname(folder).unwrap_or_default();
+                let alias = owner.folder_name(&buffers.dependencies, &buffers.string_bytes);
+                folder = strings::split(alias, b"/")
+                    .fold(package, |dir, _| path::dirname(dir).unwrap_or_default());
+                is_registered_link(manager, package, alias)
+            })
     }
 
     // Only check for destination directory in node_modules. We can't use package.json because
@@ -1263,14 +1329,13 @@ impl PackageFiles<'_> {
     fn install_with_clonefile_each_dir(
         &mut self,
         destination_dir: &Dir,
-        skip_dirs: &[&OSPathSlice],
+        is_folder: bool,
     ) -> crate::Result<InstallResult> {
         let cached_package_dir = match open_dir(self.cache_dir, self.cache_dir_subpath) {
             Ok(d) => d,
             Err(err) => return Ok(InstallResult::fail(err, Step::OpeningCacheDir)),
         };
-        let mut walker_ =
-            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
+        let mut walker_ = walk_package(cached_package_dir, is_folder);
         walker_.resolve_unknown_entry_types = true;
 
         fn copy(destination_dir_: &Dir, walker: &mut Walker) -> crate::Result<()> {
@@ -1368,7 +1433,7 @@ impl PackageFiles<'_> {
                 // But, this can happen if this package contains a node_modules folder
                 // We want to continue installing as many packages as we can, so we shouldn't block while downloading
                 // We use the slow path in this case
-                sys::Errno::EEXIST => self.install_with_clonefile_each_dir(destination_dir, &[]),
+                sys::Errno::EEXIST => self.install_with_clonefile_each_dir(destination_dir, false),
                 sys::Errno::EACCES => Err(crate::Error::Sys(bun_errno::SystemErrno::EACCES)),
                 _ => Err(crate::Error::Unexpected),
             },
@@ -1383,7 +1448,7 @@ impl PackageFiles<'_> {
         &mut self,
         destination_dir: &Dir,
         method: Method,
-        skip_dirs: &[&OSPathSlice],
+        is_folder: bool,
     ) -> Result<InstallDirState, Box<Failure>> {
         let destbase = destination_dir;
         let destpath = self.destination_dir_subpath;
@@ -1411,8 +1476,7 @@ impl PackageFiles<'_> {
             Err(err) => return Err(Failure::boxed(err, Step::OpeningCacheDir)),
         };
 
-        let mut walker =
-            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
+        let mut walker = walk_package(cached_package_dir, is_folder);
         walker.resolve_unknown_entry_types = true;
 
         #[cfg(not(windows))]
@@ -1444,12 +1508,8 @@ impl PackageFiles<'_> {
         }
     }
 
-    fn install_with_copyfile(
-        &mut self,
-        destination_dir: &Dir,
-        skip_dirs: &[&OSPathSlice],
-    ) -> InstallResult {
-        let mut state = match self.init_install_dir(destination_dir, Method::Copyfile, skip_dirs) {
+    fn install_with_copyfile(&mut self, destination_dir: &Dir, is_folder: bool) -> InstallResult {
+        let mut state = match self.init_install_dir(destination_dir, Method::Copyfile, is_folder) {
             Ok(state) => state,
             Err(failure) => return InstallResult::Failure(failure),
         };
@@ -1560,9 +1620,9 @@ impl PackageFiles<'_> {
     fn install_with_hardlink(
         &mut self,
         dest_dir: &Dir,
-        skip_dirs: &[&OSPathSlice],
+        is_folder: bool,
     ) -> crate::Result<InstallResult> {
-        let mut state = match self.init_install_dir(dest_dir, Method::Hardlink, skip_dirs) {
+        let mut state = match self.init_install_dir(dest_dir, Method::Hardlink, is_folder) {
             Ok(state) => state,
             Err(failure) => return Ok(InstallResult::Failure(failure)),
         };
@@ -1646,12 +1706,8 @@ impl PackageFiles<'_> {
     }
 
     #[must_use]
-    fn install_with_symlink(
-        &mut self,
-        dest_dir: &Dir,
-        skip_dirs: &[&OSPathSlice],
-    ) -> InstallResult {
-        let mut state = match self.init_install_dir(dest_dir, Method::Symlink, skip_dirs) {
+    fn install_with_symlink(&mut self, dest_dir: &Dir, is_folder: bool) -> InstallResult {
+        let mut state = match self.init_install_dir(dest_dir, Method::Symlink, is_folder) {
             Ok(state) => state,
             Err(failure) => return InstallResult::Failure(failure),
         };
@@ -2135,11 +2191,6 @@ impl PackageFiles<'_> {
         // A folder is hardlinked instead of cloned, so that edits to it show up in the copy. It
         // also may not be on the same file system as the cache.
         let is_folder = resolution_tag == resolution::Tag::Folder;
-        let skip_dirs: &[&OSPathSlice] = if is_folder {
-            &[bun_paths::os_path_literal!("node_modules")]
-        } else {
-            &[]
-        };
         let method = if is_folder && method_ == Method::Clonefile {
             Method::Hardlink
         } else {
@@ -2151,14 +2202,14 @@ impl PackageFiles<'_> {
             Method::Clonefile => self.install_with_clonefile(destination_dir),
             #[cfg(target_os = "macos")]
             Method::ClonefileEachDir => {
-                self.install_with_clonefile_each_dir(destination_dir, skip_dirs)
+                self.install_with_clonefile_each_dir(destination_dir, is_folder)
             }
             #[cfg(not(target_os = "macos"))]
             Method::Clonefile | Method::ClonefileEachDir => Ok(InstallResult::Success),
-            Method::Hardlink => self.install_with_hardlink(destination_dir, skip_dirs),
-            Method::Symlink => Ok(self.install_with_symlink(destination_dir, skip_dirs)),
+            Method::Hardlink => self.install_with_hardlink(destination_dir, is_folder),
+            Method::Symlink => Ok(self.install_with_symlink(destination_dir, is_folder)),
             // TODO: linux io_uring
-            Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, skip_dirs)),
+            Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, is_folder)),
         };
         match result {
             Ok(result) => result,
@@ -2167,7 +2218,7 @@ impl PackageFiles<'_> {
                 if !is_folder {
                     SUPPORTED_METHOD.store(Method::Copyfile as u8, Ordering::Relaxed);
                 }
-                self.install_with_copyfile(destination_dir, skip_dirs)
+                self.install_with_copyfile(destination_dir, is_folder)
             }
             Err(err @ crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => {
                 InstallResult::fail(err, Step::OpeningCacheDir)
@@ -2178,6 +2229,18 @@ impl PackageFiles<'_> {
 }
 
 type Walker = walker_skippable::Walker;
+
+fn walk_package(dir: Dir, is_folder: bool) -> Walker {
+    let (skip_files, skip_dirs): (&[&OSPathSlice], &[&OSPathSlice]) = if is_folder {
+        (
+            &[bun_paths::os_path_literal!(".bun-tag")],
+            &[bun_paths::os_path_literal!("node_modules")],
+        )
+    } else {
+        (&[], &[])
+    };
+    walker_skippable::walk_owned(dir, skip_files, skip_dirs)
+}
 
 /// Makes each directory; calls `per_file(dest, src, entry_path)`, both absolute, for each file.
 #[cfg(windows)]

@@ -17,6 +17,7 @@ use bun_threading::thread_pool::Task as ThreadPoolTask;
 use bun_threading::work_pool::OwnedTask;
 
 use crate::cache_publish::StagedEntry;
+use crate::package_install::{BUN_TAG, PATCHED_TAG_SUFFIX, write_bun_tag};
 use crate::package_manager::{self, INBOX};
 use crate::resolution::{Resolution, Tag as ResolutionTag};
 use crate::{DependencyID, PackageID, PackageManager, lockfile::Package};
@@ -468,6 +469,8 @@ impl PatchTask {
                 }
             };
 
+            let unpatched_tag = sys::File::read_from(&patch_pkg_dir, BUN_TAG);
+
             // 4. apply patch
             if let Err(e) = patchfile.apply(patch_pkg_dir.fd()) {
                 log.add_error_fmt_opts(
@@ -481,7 +484,21 @@ impl PatchTask {
             let mut buntagbuf = crate::BuntagHashBuf::default();
             let len = crate::buntaghashbuf_make(&mut buntagbuf, patch.patch_hash).len();
             let buntag_zstr = ZStr::from_buf(&buntagbuf, len);
-            if let Err(e) = sys::File::write_file(&patch_pkg_dir, buntag_zstr, b"") {
+            let tagged = match unpatched_tag {
+                Ok(mut tag) => {
+                    if matches!(
+                        patch.resolution_tag,
+                        crate::ResolutionTag::Npm | crate::ResolutionTag::Github
+                    ) {
+                        tag.extend_from_slice(PATCHED_TAG_SUFFIX);
+                    }
+                    write_bun_tag(&patch_pkg_dir, &path::Path::from(BUN_TAG), &tag)
+                }
+                Err(_) => patch_pkg_dir.delete_tree(BUN_TAG),
+            };
+            if let Err(e) =
+                tagged.and_then(|()| sys::File::write_file(&patch_pkg_dir, buntag_zstr, b""))
+            {
                 log.add_error_fmt_opts(
                     format_args!(
                         "failed to write the patch marker file: {}",

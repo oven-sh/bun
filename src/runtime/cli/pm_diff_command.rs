@@ -698,7 +698,10 @@ fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> T
                 Err(err) => fail(err, &prefix),
             };
             let name = entry.name.slice_u8();
-            if name == b"node_modules" || name == b".git" {
+            if name == b"node_modules"
+                || name == b".git"
+                || (prefix.is_empty() && name == b".bun-tag")
+            {
                 continue;
             }
             let mut rel = prefix.clone();

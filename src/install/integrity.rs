@@ -183,7 +183,7 @@ impl Integrity {
         }
     }
 
-    /// Formats it the way bun.lock does. An extracted `file:` or URL tarball has it in `.bun-tag`.
+    /// Formats it the way bun.lock does. An extracted tarball has it in `.bun-tag`.
     pub(crate) fn sri<'a>(&self, buf: &'a mut [u8; Self::MAX_SRI_LEN]) -> &'a [u8] {
         bun_core::fmt::buf_print_infallible(buf, format_args!("{self}"))
     }

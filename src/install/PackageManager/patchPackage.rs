@@ -18,7 +18,9 @@ use crate::isolated_install::{FileCopier, build_whole_store};
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{self as lockfile, Lockfile, reachable, tree};
 use crate::migration::ManifestSource;
-use crate::package_install::{BUN_TAG, StagingPath, rename_staging_into_place, write_bun_tag};
+use crate::package_install::{
+    BUN_TAG, StagingPath, is_link, rename_staging_into_place, write_bun_tag,
+};
 use crate::package_installer::alias_is_safe_install_target;
 use crate::package_manager_real::PackageManager;
 use crate::package_manager_real::options::{Do, LogLevel, PatchFeatures};
@@ -31,7 +33,7 @@ use crate::resolution::append_without_url_credentials;
 use crate::{DependencyID, PackageID, PatchTask, Resolution, ResolutionTag, initialize_store};
 
 #[inline]
-fn string_hash(s: &[u8]) -> u64 {
+pub(crate) fn string_hash(s: &[u8]) -> u64 {
     bun_semver::semver_string::Builder::string_hash(s)
 }
 
@@ -50,7 +52,7 @@ fn print_resolution_label<'a>(
 }
 
 /// Returns the `name@version` key that `patchedDependencies` uses for the package.
-fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
+pub(crate) fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let mut key = Vec::new();
     key.push_fmt(format_args!(
@@ -1309,11 +1311,6 @@ fn real_folder(
     Global::crash();
 }
 
-fn is_link(path: &[u8]) -> bool {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    sys::readlink(&ZBox::from_bytes(path), &mut buf[..]).is_ok()
-}
-
 /// Returns true if `folder`, with symlinks resolved, is an entry of a project's `node_modules`
 /// outside `node_modules/.bun`.
 fn is_link_position(folder: &[u8]) -> bool {
@@ -1528,7 +1525,7 @@ fn git_diff_path(
 
 /// Copies the whole cache entry to `to`. Nothing is skipped, because `--commit` records any file
 /// that the cache entry has and the copy lacks as deleted.
-fn copy_cache_entry(
+pub(crate) fn copy_cache_entry(
     cache_dir: Fd,
     cache_path: &[u8],
     cache_dir_subpath: &[u8],

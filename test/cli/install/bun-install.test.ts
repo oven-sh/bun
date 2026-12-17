@@ -9977,6 +9977,7 @@ describe.concurrent("bun-install", () => {
           const key = Buffer.from(integrity.split("-")[1], "base64").toString("hex", 0, 16);
           const cached = join(ctx.package_dir, "node_modules", ".cache", `${name}@${version}@@@1_${key}`);
           return [
+            write(join(cached, ".bun-tag"), integrity),
             write(join(cached, "package.json"), JSON.stringify({ name, version })),
             ...(bin_files[name] ?? []).map(path => write(join(cached, path), "#!/usr/bin/env node\n")),
           ];

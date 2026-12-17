@@ -6081,8 +6081,8 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
   ).toEqual([
-    ["index.js", "package.json"],
-    ["index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
   ]);
 
   // with node_modules package.json deleted, the package should be reinstalled
@@ -6103,7 +6103,10 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, "node_modules", "no-deps")),
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
-  ).toEqual([["index.js", "package.json"], ["index.js"]]);
+  ).toEqual([
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js"],
+  ]);
 
   // now with node_modules package.json deleted, the package AND the cache should
   // be repopulated
@@ -6116,8 +6119,8 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
   ).toEqual([
-    ["index.js", "package.json"],
-    ["index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
   ]);
 });
 

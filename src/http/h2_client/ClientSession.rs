@@ -166,13 +166,11 @@ pub(super) fn stream_mut<'a>(ptr: *mut Stream) -> &'a mut Stream {
     unsafe { &mut *ptr }
 }
 
-/// Shared variant of [`stream_mut`]. Returns a [`bun_ptr::ParentRef`] so the
-/// shared deref goes through the safe `Deref` impl instead of an open-coded
-/// raw-ptr reborrow; same INVARIANT as [`stream_mut`] (heap-boxed, owned by
-/// `streams`, HTTP-thread-only) ⇒ the stream outlives the handle.
+/// Shared variant of [`stream_mut`].
 #[inline(always)]
-fn stream_ref(ptr: *const Stream) -> bun_ptr::ParentRef<Stream> {
-    bun_ptr::ParentRef::from(NonNull::new(ptr.cast_mut()).expect("streams entry is non-null"))
+fn stream_ref<'a>(ptr: *const Stream) -> &'a Stream {
+    // SAFETY: see the INVARIANT of `stream_mut`.
+    unsafe { &*ptr }
 }
 
 impl ClientSession {

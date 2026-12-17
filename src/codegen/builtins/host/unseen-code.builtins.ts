@@ -42,6 +42,7 @@ const nativeCodeOfLoaders = [
   "%PrivateGlobals%.loadEsmIntoCjs",
   "%PrivateGlobals%.requireCommonJS",
   "%PrivateGlobals%.requireESM",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportDeferredByName",
 ];
 
 // A worker has a heap of its own and starts with an entry point of the build: the loader of its realm refuses everything else.
@@ -62,6 +63,9 @@ const seenCodeEntries = [
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_openNodeInspector",
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_postNodeInspectorControl",
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_waitForNodeInspectorConnection",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportSourceByName",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionLoadModuleSource",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionThrowWithoutModuleSource",
   "native:NewCppFunction:BunProcess.cpp:jsFunctionIsStandardOutputStream",
   "native:NewCppFunction:BunProcess.cpp:jsFunctionReportUncaughtException",
   "native:NewCppFunction:ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph",

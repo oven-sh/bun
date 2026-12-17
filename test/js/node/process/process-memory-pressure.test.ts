@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows } from "harness";
 import { closeSync, constants, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
@@ -216,6 +216,138 @@ describe.concurrent("process.on('memoryPressure')", () => {
       stderr: "",
     });
     expect(exitCode).toBe(0);
+  });
+
+  // The watcher waits on events of the test in place of the kernel's, which are
+  // shared by every process. An auto-reset event does what the kernel's pulse
+  // does: it wakes the watcher, which then finds it unset.
+  describe.skipIf(!isWindows)("Windows", () => {
+    const watch = (lowMemory: string, highCommit: string, body: string) =>
+      run(/* js */ `
+        const { dlopen } = require("bun:ffi");
+        const { memoryPressureWatchEvents } = require("bun:internal-for-testing");
+        const { CreateEventW, SetEvent, ResetEvent, QueryMemoryResourceNotification } = dlopen("kernel32.dll", {
+          CreateEventW: { args: ["ptr", "i32", "i32", "ptr"], returns: "ptr" },
+          SetEvent: { args: ["ptr"], returns: "i32" },
+          ResetEvent: { args: ["ptr"], returns: "i32" },
+          QueryMemoryResourceNotification: { args: ["ptr", "ptr"], returns: "i32" },
+        }).symbols;
+        const autoReset = () => CreateEventW(null, 0, 0, null);
+        const manualReset = () => CreateEventW(null, 1, 0, null);
+        const none = () => 0;
+        const state = new Int32Array(1);
+        const isSet = event => QueryMemoryResourceNotification(event, state) && state[0];
+
+        const seen = [];
+        const until = async condition => {
+          while (!condition()) await Bun.sleep(1);
+        };
+        // The watcher takes the signal only in its wait for all the events: not
+        // in the holdoff, and not before it has decided on the previous wake.
+        const wake = event => {
+          SetEvent(event);
+          return until(() => !isSet(event) || seen.length);
+        };
+
+        const lowMemory = ${lowMemory}();
+        const highCommit = ${highCommit}();
+        process.on("memoryPressure", level => seen.push(level));
+        if (!memoryPressureWatchEvents(lowMemory, highCommit)) throw new Error("the watcher was not replaced");
+        // On a machine that is short of memory, the watcher that was replaced has posted already.
+        await Bun.sleep(1);
+        seen.length = 0;
+        ${body}
+        process.stdout.write(JSON.stringify(seen));
+      `);
+
+    test("a wake that finds the event unset emits nothing and starts no holdoff", async () => {
+      const result = await watch(
+        "autoReset",
+        "autoReset",
+        /* js */ `
+          await wake(lowMemory);
+          await wake(highCommit);
+          await wake(lowMemory);
+        `,
+      );
+      expect(result).toEqual({ stdout: "[]", stderr: "", exitCode: 0 });
+    });
+
+    test("high commit that ends while the page file grows emits nothing", async () => {
+      const result = await watch(
+        "autoReset",
+        "manualReset",
+        /* js */ `
+          SetEvent(highCommit);
+          // As long as the kernel takes. Nothing tells that a manual-reset event has woken its waiter.
+          Bun.sleepSync(20);
+          ResetEvent(highCommit);
+          await wake(lowMemory);
+        `,
+      );
+      expect(result).toEqual({ stdout: "[]", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["lowMemory", "highCommit", "manualReset", "autoReset"],
+      ["highCommit", "lowMemory", "autoReset", "manualReset"],
+    ])("%s that stays set emits once, also right after a wake by %s", async (set, woken, lowMemory, highCommit) => {
+      const result = await watch(
+        lowMemory,
+        highCommit,
+        /* js */ `
+          await wake(${woken});
+          seen.push("set");
+          SetEvent(${set});
+          await until(() => seen.length > 1);
+          // Without the holdoff the event, which is still set, emits again in this window.
+          for (let i = 0; i < 20; i++) await Bun.sleep(1);
+        `,
+      );
+      expect(result).toEqual({ stdout: JSON.stringify(["set", "critical"]), stderr: "", exitCode: 0 });
+    });
+
+    test("low memory emits where there is no high commit event", async () => {
+      const result = await watch(
+        "manualReset",
+        "none",
+        /* js */ `
+          SetEvent(lowMemory);
+          await until(() => seen.length);
+        `,
+      );
+      expect(result).toEqual({ stdout: JSON.stringify(["critical"]), stderr: "", exitCode: 0 });
+    });
+
+    test.each(["LowMemoryCondition", "HighCommitCondition"])("a listener holds the kernel's %s", async name => {
+      const result = await run(/* js */ `
+        const { dlopen, ptr } = require("bun:ffi");
+        const { NtOpenEvent, NtCompareObjects } = dlopen("ntdll.dll", {
+          NtOpenEvent: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+          NtCompareObjects: { args: ["u64", "u64"], returns: "i32" },
+        }).symbols;
+        const name = Buffer.from("\\\\KernelObjects\\\\${name}", "utf16le");
+        const unicodeString = new BigUint64Array([BigInt(name.length * 0x10001), BigInt(ptr(name))]);
+        const objectAttributes = new BigUint64Array([48n, 0n, BigInt(ptr(unicodeString)), 0n, 0n, 0n]);
+        const opened = new BigUint64Array(1);
+        const SYNCHRONIZE = 0x100000;
+        const status = NtOpenEvent(opened, SYNCHRONIZE, objectAttributes);
+        const otherHandles = () => {
+          let count = 0;
+          for (let handle = 4n; handle < 0x4000n; handle += 4n)
+            if (handle !== opened[0] && NtCompareObjects(handle, opened[0]) === 0) count++;
+          return count;
+        };
+        const h = () => {};
+        const before = otherHandles();
+        process.on("memoryPressure", h);
+        const armed = otherHandles() - before;
+        process.off("memoryPressure", h);
+        const after = otherHandles() - before;
+        process.stdout.write(JSON.stringify({ status, armed, after }));
+      `);
+      expect(result).toEqual({ stdout: JSON.stringify({ status: 0, armed: 1, after: 0 }), stderr: "", exitCode: 0 });
+    });
   });
 
   test("removing on exit does not crash", async () => {

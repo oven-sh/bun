@@ -1502,6 +1502,10 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
     if (auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, referrer)); entry && isModuleEvaluating(entry->record()))
         plugins.modulesImportingWithoutWaiting.add(referrer);
 
+    const auto leaveToImportCall = [&](JSObject* fetch) {
+        plugins.importLeftPending = Zig::BunPlugin::OnLoad::ImportLeftPending { specifier, url.fileSystemPath(), key.string(), JSC::Strong<JSObject> { vm, fetch } };
+        return JSValue::encode(jsUndefined());
+    };
     auto* entryBefore = loader->registryEntry(key);
     if (entryBefore) {
         auto* record = entryBefore->record();
@@ -1510,7 +1514,7 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
         // Another load is fetching it, or it waits.
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
         if (!isModuleLoadSettled(entryBefore) && (!record || (cyclic && cyclic->status() >= JSC::CyclicModuleRecord::Status::Evaluating)))
-            return JSValue::encode(jsUndefined());
+            return leaveToImportCall(nullptr);
     }
 
     JSPromise* promise;
@@ -1518,6 +1522,9 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
         SetForScope leavesLoadPending(plugins.isImportingWithoutWaiting, true);
         promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
     }
+    JSObject* fetch = plugins.keyOfFetchLeftPending == key.string() ? plugins.fetchLeftPending.get() : nullptr;
+    plugins.keyOfFetchLeftPending = {};
+    plugins.fetchLeftPending.clear();
     RETURN_IF_EXCEPTION(scope, {});
     promise->markAsHandled();
     if (promise->status() == JSPromise::Status::Rejected) {
@@ -1534,7 +1541,7 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
     auto* record = entry ? entry->record() : nullptr;
     // The load of a module in a cycle with one that is running ends with that one.
     if (!record || !(promise->status() == JSPromise::Status::Fulfilled || isModuleEvaluated(record) || isModuleEvaluatingWithoutWaiting(record)))
-        return JSValue::encode(jsUndefined());
+        return leaveToImportCall(promise->status() == JSPromise::Status::Pending ? fetch : nullptr);
     auto* moduleNamespace = record->getModuleNamespace(globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
     Bun::evictModulesThatHaveLoaded(globalObject);
@@ -4181,6 +4188,14 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+// Only module mocks need these, and only the end of a test file is sure to clear them.
+static void noteKeyOfImportCall(Zig::BunPlugin::OnLoad& plugins, const String& key)
+{
+    plugins.keyOfImportCall = key;
+    if (plugins.loadRoots.add(key).isNewEntry)
+        plugins.hasNewLoad = true;
+}
+
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -4281,12 +4296,8 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         Bun::evictModuleThatNothingFetches(globalObject, resolvedKey);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    // Only module mocks need these, and only the end of a test file is sure to clear them.
-    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
-        globalObject->onLoadPlugins.keyOfImportCall = resolved;
-        if (globalObject->onLoadPlugins.loadRoots.add(resolved).isNewEntry)
-            globalObject->onLoadPlugins.hasNewLoad = true;
-    }
+    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]]
+        noteKeyOfImportCall(globalObject->onLoadPlugins, resolved);
     if (Bun::hasCompiledModules()) [[unlikely]] {
         Bun::willResolveImport(globalObject, resolved, referrer);
         RETURN_IF_EXCEPTION(scope, {});
@@ -4373,12 +4384,25 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     }
 
     auto referrer = JSC::Identifier::fromString(vm, sourceOriginStringHolder);
-    globalObject->onLoadPlugins.isResolvingImportCall = globalObject->onLoadPlugins.hasVirtualModules();
-    globalObject->onResolvePlugins.isResolvingImportCall = true;
-    JSC::Identifier key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, moduleName), referrer, nullptr, /* useImportMap */ true);
-    globalObject->onResolvePlugins.isResolvingImportCall = false;
-    if (scope.exception()) [[unlikely]]
-        return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    auto& plugins = globalObject->onLoadPlugins;
+    auto leftPending = std::exchange(plugins.importLeftPending, std::nullopt);
+    JSC::Identifier key;
+    if (leftPending && leftPending->specifier == moduleName && leftPending->referrer == sourceOriginStringHolder) [[unlikely]] {
+        key = JSC::Identifier::fromString(vm, leftPending->key);
+        if (plugins.hasVirtualModules() && globalObject->m_lazyTestModuleObject.isInitialized())
+            noteKeyOfImportCall(plugins, leftPending->key);
+        if (leftPending->fetch) {
+            plugins.keyOfFetchLeftPending = leftPending->key;
+            plugins.fetchLeftPending = WTF::move(leftPending->fetch);
+        }
+    } else {
+        plugins.isResolvingImportCall = plugins.hasVirtualModules();
+        globalObject->onResolvePlugins.isResolvingImportCall = true;
+        key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, moduleName), referrer, nullptr, /* useImportMap */ true);
+        globalObject->onResolvePlugins.isResolvingImportCall = false;
+        if (scope.exception()) [[unlikely]]
+            return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    }
 
     // The loader runs a compiled CommonJS module to make its record.
     if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {
@@ -4408,6 +4432,10 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     }
 
     auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
+    if (plugins.fetchLeftPending) [[unlikely]] {
+        plugins.keyOfFetchLeftPending = {};
+        plugins.fetchLeftPending.clear();
+    }
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
@@ -4569,21 +4597,34 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
         if (scope.exception()) [[unlikely]]
             return didThrow();
-        if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
+        if (auto* promise = dynamicDowncast<JSC::JSPromise>(result)) {
+            // A mock hands out the promise of its factory itself.
+            if (plugins.isImportingWithoutWaiting && !entry && promise->status() == JSC::JSPromise::Status::Pending && !Bun::findModuleMock(static_cast<Zig::GlobalObject*>(globalObject), &moduleKeyBun)) {
+                plugins.keyOfFetchLeftPending = moduleKey;
+                plugins.fetchLeftPending.set(vm, promise);
+            }
             return unlessFetchedMeanwhile(promise);
+        }
         if (result && result.inherits<JSC::JSSourceCode>())
             return unlessFetchedMeanwhile(resolvedInternalPromise(globalObject, result));
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
-    JSValue result = Bun::fetchESMSourceCodeAsync(
-        static_cast<Zig::GlobalObject*>(globalObject),
-        graph,
-        moduleKeyJS,
-        &res,
-        &moduleKeyBun,
-        &source,
-        typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+    JSValue result;
+    if (plugins.fetchLeftPending && !entry && plugins.keyOfFetchLeftPending == moduleKey) [[unlikely]] {
+        result = plugins.fetchLeftPending.get();
+        plugins.keyOfFetchLeftPending = {};
+        plugins.fetchLeftPending.clear();
+    } else {
+        result = Bun::fetchESMSourceCodeAsync(
+            static_cast<Zig::GlobalObject*>(globalObject),
+            graph,
+            moduleKeyJS,
+            &res,
+            &moduleKeyBun,
+            &source,
+            typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+    }
 
     if (scope.exception()) [[unlikely]]
         return didThrow();

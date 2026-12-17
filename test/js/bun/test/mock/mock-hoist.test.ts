@@ -652,6 +652,63 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([["load service mocked", "automocked", "real", true, "kept"]]);
   });
 
+  test("a plugin whose callback is async is called once", async () => {
+    expect(
+      await events(
+        {
+          ...dep,
+          "preload.ts": `
+            import { plugin } from "bun";
+            const calls = (globalThis.calls = []);
+            const later = async value => (await Bun.sleep(1), value);
+            plugin({
+              name: "async",
+              setup(build) {
+                build.onResolve({ filter: /^generated$/ }, ({ path }) => {
+                  calls.push("onResolve " + path);
+                  return { path: "file", namespace: "virtual" };
+                });
+                build.onLoad({ filter: /.*/, namespace: "virtual" }, ({ path }) => {
+                  calls.push("onLoad " + path);
+                  return later({ contents: 'export default "generated"', loader: "js" });
+                });
+                build.onLoad({ filter: /\\.svg$/ }, () => {
+                  calls.push("onLoad svg");
+                  return later({ contents: 'export default "icon"', loader: "js" });
+                });
+                build.module("made", () => {
+                  calls.push("module");
+                  return later({ exports: { default: "made" }, loader: "object" });
+                });
+              },
+            });
+          `,
+          "icon.svg": "<svg />",
+          "setup.ts": `
+            import { jest } from "bun:test";
+            import icon from "./icon.svg";
+            import generated from "generated";
+            import made from "made";
+            import { dep } from "./dep";
+            jest.mock("./dep", () => ({ dep: () => "mocked" }));
+            export const loaded = [icon, generated, made, dep()];
+          `,
+          "hoist.test.ts": `
+            import { test } from "bun:test";
+            import { loaded } from "./setup";
+            test("print", () => console.log(JSON.stringify([loaded, globalThis.calls])));
+          `,
+        },
+        ["--preload", "./preload.ts", "hoist.test.ts"],
+      ),
+    ).toEqual([
+      [
+        ["icon", "generated", "made", "mocked"],
+        ["onLoad svg", "onResolve generated", "onLoad file", "module"],
+      ],
+    ]);
+  });
+
   test("an export named `then` is not called", async () => {
     expect(
       await events({

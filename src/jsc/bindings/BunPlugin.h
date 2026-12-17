@@ -181,6 +181,17 @@ public:
         WTF::HashSet<String> modulesImportingWithoutWaiting = {};
         // Such an import is loading what it imports, so a mock whose factory has to be awaited is left pending instead of throwing.
         bool isImportingWithoutWaiting = false;
+        // The root of such a load, if its fetch is pending, for example on an onLoad() callback.
+        String keyOfFetchLeftPending;
+        JSC::Strong<JSC::JSObject> fetchLeftPending;
+        // What import.meta.importWithoutWaiting() returned undefined for. The import() that follows goes on with it, so that no plugin is called twice.
+        struct ImportLeftPending {
+            String specifier;
+            String referrer;
+            String key;
+            JSC::Strong<JSC::JSObject> fetch;
+        };
+        std::optional<ImportLeftPending> importLeftPending = {};
         // Whether vi.resetModules() or jest.resetModules() has been called.
         bool wereModulesReset { false };
         // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.
@@ -216,6 +227,9 @@ public:
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
             modulesImportingWithoutWaiting.clear();
+            keyOfFetchLeftPending = {};
+            fetchLeftPending.clear();
+            importLeftPending.reset();
             loadRoots.clear();
             loadRootsDuringFactories.clear();
             loadRootFetches.clear();

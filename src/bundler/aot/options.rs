@@ -678,7 +678,12 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         }
         let files = match is_entry_pattern(file_map, entry, &absolute_entry) {
             false => vec![entry.to_vec()],
-            true => glob_matches(entry, working_directory).unwrap_or_default(),
+            true => glob_matches(
+                entry,
+                working_directory,
+                bun_glob::walk::Globstar::FollowsSymlinks,
+            )
+            .unwrap_or_default(),
         };
         if files.is_empty() {
             has_failed = true;

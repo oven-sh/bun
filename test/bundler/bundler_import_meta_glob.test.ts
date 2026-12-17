@@ -39,6 +39,21 @@ const modules = {
 };
 
 describe("bundler", () => {
+  itBundled("import-meta-glob/InDeadCodeThatIsPrinted", {
+    files: {
+      "/entry.js": `
+        switch (MODE) {
+          case "test": for (const path in import.meta.glob("./mocks/*.js")) switch (path) {} break;
+          default: console.log("started");
+        }`,
+      "/mocks/a.js": `console.log("DROP")`,
+    },
+    define: { MODE: '"production"' },
+    format: "iife",
+    onAfterBundle: api => api.expectFile("/out.js").not.toMatch(/import\.meta|DROP/),
+    run: { stdout: "started" },
+  });
+
   itBundled("import-meta-glob/TargetBrowser", { ...allCases, target: "browser" });
   itBundled("import-meta-glob/TargetBun", { ...allCases, target: "bun" });
   itBundled("import-meta-glob/TargetNode", { ...allCases, target: "node", run: { ...allCases.run, runtime: "node" } });

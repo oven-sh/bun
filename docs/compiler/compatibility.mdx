@@ -26,7 +26,7 @@ The build [warns about many of these](#build-warnings). To run your tests as com
 
 ## Files beside your code
 
-The build includes every file that you `import` or `require()`. It doesn't include files that you read with `node:fs` or `Bun.file()`. Embed those with [`--asset`](/compiler/executables#embed-directories), which takes a file or a folder.
+The build includes every file that you `import` or `require()`, and every `.wasm` file that it can see you read, as in `fetch(new URL("./add.wasm", import.meta.url))`. It doesn't include other files that you read with `node:fs` or `Bun.file()`. Embed those with [`--asset`](/compiler/executables#embed-directories), which takes a file or a folder.
 
 ```js render.js icon="/icons/javascript.svg"
 import fs from "node:fs";
@@ -77,19 +77,28 @@ spawn("python3", [path.join(root, "tool.py")]);
 
 With [`--no-compile-runtime`](/compiler/aot#share-one-runtime-between-programs), `process.execPath` is `bun`. Pass the folder in an argument or an environment variable.
 
+A program that you start is the exception. `spawn()` and `execFile()` of an embedded file write it to the folder for temporary files and run it there:
+
+```ts
+// bun compile ./app.ts --asset ./bin/tool
+spawn(path.join(import.meta.dir, "bin/tool"), ["--version"]);
+```
+
 ### Files that packages read
 
-When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
+When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
 
 To read your own `package.json`, `import` it or pass `--asset package.json`.
 
 A few packages build their paths at runtime, so they need your help:
 
-| Package             | What goes wrong                           | Fix                                                                  |
-| ------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
-| `express`           | `res.render()` can't find the view engine | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views` |
-| `require-directory` | Throws `ENOENT`                           | Pass the folder's files as entry points                              |
-| `pino`              | `pino.transport()` can't start its worker | Use `pino.destination()`, or pass the files below as entry points    |
+| Package             | What goes wrong                                   | Fix                                                                                                          |
+| ------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `express`           | `res.render()` can't find the view engine         | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views`                                         |
+| `require-directory` | Throws `ENOENT`                                   | Pass the folder's files as entry points                                                                      |
+| `pino`              | `pino.transport()` can't start its worker         | Use `pino.destination()`, or pass the files below as entry points                                            |
+| `typescript`        | Type checks say `Cannot find global type 'Array'` | `--asset ./node_modules/typescript/lib`                                                                      |
+| `jest-worker`       | A call fails with `Call retries were exceeded`    | Pass your worker file as an entry point, and `jest-worker/build/workers/processChild.js` for child processes |
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts ./node_modules/thread-stream/lib/worker.js ./node_modules/pino/lib/worker.js ./node_modules/pino/file.js
@@ -254,7 +263,7 @@ error: TS100014: this assignment always throws: built-in objects are read-only i
 The build stops if the assignment always runs. If it might not run, you get a warning instead, and the line throws a `TypeError` at runtime:
 
 ```txt
-TypeError: Cannot assign to Array.prototype.push because built-in objects are read-only in a compiled executable
+TypeError: Cannot assign to Array.prototype.push because built-in objects are read-only in a compiled executable (bun compile differs from bun run here: https://bun.com/docs/compiler/compatibility)
 ```
 
 You can:
@@ -319,7 +328,7 @@ If your program doesn't need `eval`, build with [`--disallow-code-generation-fro
 The build leaves out the parts of Bun's APIs that your code never uses. If code from a string calls one of them, it throws:
 
 ```txt
-Error: Bun.$ was not compiled into this executable because your code never uses it. To keep it, use it somewhere in your code.
+Error: Bun.$ was not compiled into this executable because your code never uses it. To keep it, use it somewhere in your code. (bun compile differs from bun run here: https://bun.com/docs/compiler/compatibility)
 ```
 
 Mention the API once in your own code to keep it:
@@ -444,7 +453,7 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100165`                         | Code reads a symlink inside an `--asset` folder                                                      | Pass the symlink to `--asset` as well                                                                                                        |
 | `TS100173`                         | Code needs the file on disk                                                                          | [Ship it next to the executable](#files-for-other-programs). For `fork()`, see [Start a copy of your program](#start-a-copy-of-your-program) |
 | `TS100174`                         | A package searches for a `package.json` that isn't embedded                                          | Embed it with `--asset`                                                                                                                      |
-| `TS100175`                         | A package lists a folder that is only partly embedded                                                | Embed the folder with `--asset`                                                                                                              |
+| `TS100175`                         | A package may use a folder that is only partly embedded                                              | Embed the folder with `--asset`                                                                                                              |
 | `TS100177`                         | The `type` option of a `require()` isn't a literal                                                   | Write it out: `require("./a.json", { type: "file" })`                                                                                        |
 | `TS100309`                         | The options of an `import.defer()` or `import.source()` aren't a literal                             | Write them out: `{ with: { type: "json" } }`                                                                                                 |
 | `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                                                             | Pass what you need as an argument                                                                                                            |

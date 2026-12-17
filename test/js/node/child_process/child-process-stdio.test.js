@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isPosix, isWindows } from "harness";
-import { execSync, spawn } from "node:child_process";
+import { execFile, execSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 
@@ -469,6 +469,177 @@ describe.concurrent("pending writes to a child's stdin", () => {
         exitCode: 0,
         signalCode: null,
       });
+    },
+  );
+});
+
+// Node's are net.Sockets: ref() and unref() set a flag on the pipe, are not counted, and return the socket.
+describe.concurrent("ref() and unref() of a child's stdin, stdout and stderr", () => {
+  const megabyte = 1024 * 1024;
+  const returnTheStream = child =>
+    [child.stdin, child.stdout, child.stderr].map(stream => stream.unref() === stream && stream.ref() === stream);
+
+  it.each([
+    ["spawn()", () => spawn(bunExe(), ["-e", ""], { env: bunEnv })],
+    ["execFile()", () => execFile(bunExe(), ["-e", ""], { env: bunEnv })],
+  ])("return the stream while the child of %s runs and after 'close'", async (_, start) => {
+    const child = start();
+    const running = returnTheStream(child);
+    // console.log(child) names the class of each stream.
+    const inspected = Bun.inspect(child.stdin).slice(0, "WriteStream {".length);
+    await once(child, "close");
+    expect({ running, inspected, closed: returnTheStream(child) }).toEqual({
+      running: [true, true, true],
+      inspected: "WriteStream {",
+      closed: [true, true, true],
+    });
+  });
+
+  it("return the stream when the child did not start", async () => {
+    const child = spawn(join(import.meta.dir, "no-such-executable"));
+    const atOnce = returnTheStream(child);
+    const [error] = await once(child, "error");
+    expect({ code: error.code, atOnce, afterError: returnTheStream(child) }).toEqual({
+      code: "ENOENT",
+      atOnce: [true, true, true],
+      afterError: [true, true, true],
+    });
+  });
+
+  // With less than three entries in `stdio`, a stream is made at its first use.
+  it("return the stream when the first use of child.stdin is after the child exited", async () => {
+    const child = spawn(bunExe(), ["-e", ""], { env: bunEnv, stdio: ["pipe"] });
+    await once(child, "close");
+    expect({
+      returned: returnTheStream(child),
+      destroyed: child.stdin.destroyed,
+      inStdio: child.stdio[0] === child.stdin,
+    }).toEqual({ returned: [true, true, true], destroyed: true, inStdio: true });
+  });
+
+  // The script is a parent that has only its child's pipes to keep its event loop alive. The child lives until its stdin ends.
+  async function runParent(script) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const spawnChild = (script, stdio) => require("node:child_process").spawn(process.execPath, ["-e", script], { stdio });
+         // Only a parent that wrongly stays alive reaches this. Its test has timed out by then, and nothing else ends the pair.
+         setTimeout(() => process.exit(1), 10_000).unref();
+         ${script}`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const threePipes = ["pipe", "pipe", "pipe"];
+  const twoPipes = ["pipe", "pipe"];
+
+  it.each([
+    [threePipes, "child.stdin.unref()"],
+    [threePipes, "child.stdin.unref().ref()"],
+    [threePipes, "child.stdin.unref().unref().ref()"],
+    [twoPipes, "child.stdin.unref().ref()"],
+  ])("an idle stdin does not hold the event loop: stdio %j, %s", async (stdio, calls) => {
+    const result = await runParent(
+      `const child = spawnChild("process.stdin.resume()", ${JSON.stringify(stdio)});
+       child.unref();
+       child.stdout.unref();
+       child.stderr.unref();
+       console.log(${calls} === child.stdin);`,
+    );
+    expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  it.each([
+    [threePipes, "child.stdin.write(bytes, written); child.stdin.unref();"],
+    [threePipes, "child.stdin.unref(); child.stdin.write(bytes, written);"],
+    [threePipes, "child.stdin.end(bytes, written); child.stdin.unref();"],
+    [threePipes, "child.stdin.write(bytes, written); child.stdin.unref().unref();"],
+    [twoPipes, "child.stdin.write(bytes, written); child.stdin.unref();"],
+  ])("a pending write to stdin holds the event loop: stdio %j, %s", async (stdio, calls) => {
+    const countBytesScript = `let n = 0; process.stdin.on("data", chunk => (n += chunk.length)).on("end", () => console.log(n));`;
+    const { stdout, stderr, exitCode } = await runParent(
+      `const child = spawnChild(${JSON.stringify(countBytesScript)}, ${JSON.stringify(stdio)});
+       child.unref();
+       child.stdout.unref();
+       child.stderr.unref();
+       child.stdout.on("data", chunk => console.log("child read", String(chunk).trim()));
+       const bytes = Buffer.alloc(${4 * megabyte});
+       // Only the write holds the parent until here. Then stdout holds it until the child has reported.
+       const written = error => {
+         console.log("written", error ?? null);
+         child.stdout.ref();
+         child.stdin.end();
+       };
+       ${calls}`,
+    );
+    // end() brings the end of the child's stdin before its callback.
+    expect({ lines: stdout.trim().split("\n").sort(), stderr, exitCode }).toEqual({
+      lines: [`child read ${4 * megabyte}`, "written null"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.each([
+    [threePipes, "child.stdout.ref(); child.stdout.unref(); child.stderr.unref(); child.unref();"],
+    [threePipes, "child.stdout.ref(); child.stdout.ref(); child.stdout.unref(); child.stderr.unref(); child.unref();"],
+    [twoPipes, "child.stdout.unref(); child.stderr.unref(); child.unref();"],
+  ])("a stdout that flows does not hold the event loop after unref(): stdio %j, %s", async (stdio, calls) => {
+    const result = await runParent(
+      `const child = spawnChild('process.stdout.write("hello"); process.stdin.resume();', ${JSON.stringify(stdio)});
+       child.stdout.once("data", chunk => {
+         console.log("data " + chunk);
+         ${calls}
+       });`,
+    );
+    expect(result).toEqual({ stdout: "data hello\n", stderr: "", exitCode: 0 });
+  });
+
+  // The timer keeps the parent until the chunk shows that the stream still reads.
+  it.each([
+    [threePipes, "listen(); unrefAll();"],
+    [twoPipes, "unrefAll(); listen();"],
+  ])("a stdout that starts to flow after unref() does not hold the event loop: stdio %j, %s", async (stdio, calls) => {
+    const result = await runParent(
+      `const child = spawnChild('process.stdout.write("hello"); process.stdin.resume();', ${JSON.stringify(stdio)});
+       const timer = setInterval(() => {}, 2 ** 30);
+       const listen = () => {
+         child.stdout.on("data", chunk => {
+           console.log("data " + chunk);
+           clearInterval(timer);
+         });
+         child.stderr.on("data", () => {});
+       };
+       const unrefAll = () => {
+         child.stdin.unref();
+         child.stdout.unref();
+         child.stderr.unref();
+         child.unref();
+       };
+       ${calls}`,
+    );
+    expect(result).toEqual({ stdout: "data hello\n", stderr: "", exitCode: 0 });
+  });
+
+  it.each([[threePipes], [twoPipes]])(
+    "a stdout holds the event loop until its end after unref(), unref(), ref(): stdio %j",
+    async stdio => {
+      const result = await runParent(
+        `const child = spawnChild('process.stdin.resume().on("end", () => process.stdout.write("late"));', ${JSON.stringify(stdio)});
+         child.unref();
+         child.stderr.unref();
+         child.stdout.unref();
+         child.stdout.unref();
+         child.stdout.ref();
+         child.stdout.on("data", chunk => console.log("data " + chunk));
+         child.stdin.end();`,
+      );
+      expect(result).toEqual({ stdout: "data late\n", stderr: "", exitCode: 0 });
     },
   );
 });

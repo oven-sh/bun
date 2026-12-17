@@ -1290,39 +1290,14 @@ class ChildProcess extends EventEmitter {
           case "pipe": {
             const stdin = handle?.stdin;
 
-            if (!stdin) {
-              // This can happen if the process was already killed.
-              const Writable = require("internal/streams/writable");
-              const stream = new Writable({
-                write(chunk, encoding, callback) {
-                  // Gracefully handle writes - stream acts as if it's ended
-                  if (callback) callback();
-                  return false;
-                },
-              });
-              // Mark as destroyed to indicate it's not usable
-              stream.destroy();
-              return stream;
-            }
-            const result = require("internal/fs/streams").writableFromFileSink(stdin as $Node.FileSink);
-            result.readable = false;
-            return result;
+            // This can happen if the process was already killed.
+            if (!stdin) return destroyedWritable();
+            return childStdin(stdin as $Node.FileSink);
           }
           case "inherit":
             return null;
-          case "destroyed": {
-            const Writable = require("internal/streams/writable");
-            const stream = new Writable({
-              write(chunk, encoding, callback) {
-                // Gracefully handle writes - stream acts as if it's ended
-                if (callback) callback();
-                return false;
-              },
-            });
-            // Mark as destroyed to indicate it's not usable
-            stream.destroy();
-            return stream;
-          }
+          case "destroyed":
+            return destroyedWritable();
           case "undefined":
             return undefined;
           default:
@@ -1335,13 +1310,7 @@ class ChildProcess extends EventEmitter {
           case "pipe": {
             const value = handle?.[fdToStdioName(i as 1 | 2)!];
             // This can happen if the process was already killed.
-            if (!value) {
-              const Readable = require("internal/streams/readable");
-              const stream = new Readable({ read() {} });
-              // Mark as destroyed to indicate it's not usable
-              stream.destroy();
-              return stream;
-            }
+            if (!value) return destroyedReadable();
 
             const pipe = require("internal/streams/native-readable").constructNativeReadable(
               value as ReadableStream,
@@ -1354,13 +1323,8 @@ class ChildProcess extends EventEmitter {
             if (autoResume) pipe.resume();
             return pipe;
           }
-          case "destroyed": {
-            const Readable = require("internal/streams/readable");
-            const stream = new Readable({ read() {} });
-            // Mark as destroyed to indicate it's not usable
-            stream.destroy();
-            return stream;
-          }
+          case "destroyed":
+            return destroyedReadable();
           case "undefined":
             return undefined;
           default:
@@ -1405,7 +1369,7 @@ class ChildProcess extends EventEmitter {
       if (element === "undefined") {
         return undefined;
       }
-      if (element !== "pipe" && element !== "socket-fd") {
+      if (element !== "pipe" && element !== "socket-fd" && element !== "destroyed") {
         result[i] = null;
         continue;
       }
@@ -1820,6 +1784,57 @@ function isInternalIpcMessage(message) {
   const cmd = message.cmd;
   if (typeof cmd !== "string" || cmd.length <= INTERNAL_IPC_PREFIX.length) return false;
   return StringPrototypeStartsWith.$call(cmd, INTERNAL_IPC_PREFIX);
+}
+
+// Stand-ins until these are net.Sockets (#26505). No-ops: a pending write holds the loop and an idle stdin does not, as in Node, and FileSink's unref() would drop the first. https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L1621-L1645
+function stdioRef(this: StdioStream) {
+  return this;
+}
+
+function stdioUnref(this: StdioStream) {
+  return this;
+}
+
+function withRefAndUnref(Stream) {
+  Stream.prototype.ref = stdioRef;
+  Stream.prototype.unref = stdioUnref;
+  return Stream;
+}
+
+// console.log() prints the name of each class.
+let ChildStdin, DestroyedWritable, DestroyedReadable;
+
+function childStdin(sink: $Node.FileSink) {
+  const streams = require("internal/fs/streams");
+  ChildStdin ??= withRefAndUnref(
+    class WriteStream extends (streams.WriteStream as unknown as typeof import("node:fs").WriteStream) {},
+  );
+  const stream = streams.writableFromFileSink(sink, ChildStdin);
+  stream.readable = false;
+  return stream;
+}
+
+function discardWrite(chunk, encoding, callback) {
+  if (callback) callback();
+  return false;
+}
+
+/** child.stdin of a child that is gone, or that never started. */
+function destroyedWritable() {
+  DestroyedWritable ??= withRefAndUnref(class Writable extends require("internal/streams/writable") {});
+  const stream = new DestroyedWritable({ write: discardWrite });
+  stream.destroy();
+  return stream;
+}
+
+function discardRead() {}
+
+/** child.stdout or child.stderr of a child that is gone, or that never started. */
+function destroyedReadable() {
+  DestroyedReadable ??= withRefAndUnref(class Readable extends require("internal/streams/readable") {});
+  const stream = new DestroyedReadable({ read: discardRead });
+  stream.destroy();
+  return stream;
 }
 
 function streamFdOf(item): number | undefined {

@@ -1061,6 +1061,28 @@ describe.concurrent("the original of a mocked module", () => {
       );
     });
 
+    test("a package that was the original of a mock in an earlier test file", async () => {
+      await expectFixturesToPass(
+        {
+          ...modules,
+          "1.test.ts": `
+            import { expect, test, vi } from "vitest";
+            import { hello } from "esm-pkg";
+            vi.mock("esm-pkg", async importOriginal => ({ ...(await importOriginal()), hello: () => "first" }));
+            test("first", () => expect(hello()).toBe("first"));
+          `,
+          "2.test.ts": `
+            import { expect, jest, test } from "bun:test";
+            import { hello } from "esm-pkg";
+            ${factories("esm-pkg", "hello")["jest.requireActual()"]}
+            test("second", () => expect(hello()).toBe("mocked real-hello"));
+          `,
+        },
+        2,
+        ["./1.test.ts", "./2.test.ts"],
+      );
+    });
+
     test("a builtin, with an export that is made on first use", async () => {
       await expectFixturesToPass(
         {
@@ -1120,6 +1142,9 @@ describe.concurrent("the original of a mocked module", () => {
           "module-exports.mjs": `const value = ["real"]; export { value as "module.exports" };`,
           "object.json": `{ "named": "real" }`,
           "text.txt": `real`,
+          "typed.txt": `real`,
+          "low.mjs": `export const low = "real";`,
+          "barrel.mjs": `export { low, low as "0", low as __esModule } from "./low.mjs"; export const own = () => "real";`,
           "another.mjs": `export const named = "real";`,
           "hands-on.cjs": `module.exports = require("./another.mjs");`,
           "shape.test.js": `
@@ -1149,9 +1174,24 @@ describe.concurrent("the original of a mocked module", () => {
               mock.module("./hands-on.cjs", () => ((actual = jest.requireActual("./hands-on.cjs")), {}));
               expect(actual).toBe(required);
             });
+            test("a file that was imported with a type", async () => {
+              await import("./typed.txt", { with: { type: "text" } });
+              let actual;
+              mock.module("./typed.txt", () => ((actual = jest.requireActual("./typed.txt")), { default: "mocked" }));
+              expect(actual.default).toBe("real");
+            });
+            test("an export that throws", async () => {
+              mock.module("./low.mjs", () => ({ get low() { throw new Error("from the getter"); } }));
+              const barrel = await import("./barrel.mjs");
+              let actual;
+              mock.module("./barrel.mjs", () => ((actual = jest.requireActual("./barrel.mjs")), { own: () => "mocked " + actual.own() }));
+              expect([barrel.own(), Object.getOwnPropertyNames(actual)]).toEqual(["mocked real", ["0", "__esModule", "low", "own"]]);
+              for (const name of ["0", "__esModule", "low"]) expect(() => actual[name]).toThrow("from the getter");
+              expect(() => ({ ...actual })).toThrow("from the getter");
+            });
           `,
         },
-        7,
+        9,
       );
     });
 

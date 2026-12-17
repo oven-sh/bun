@@ -7967,15 +7967,24 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
 static bool isNamespaceOfModule(JSObject* object, const String& key)
 {
     if (auto* moduleNamespace = dynamicDowncast<JSC::JSModuleNamespaceObject>(object))
-        return moduleNamespace->moduleRecord()->moduleKey().string() == key;
+        return withoutOriginalModuleQuery(moduleNamespace->moduleRecord()->moduleKey().string()) == key;
 #if ENABLE(AOT)
     if (auto file = JSC::AOT::isModuleNamespace(object) ? Bun::findMockedModule(key) : std::nullopt)
-        return JSC::AOT::isESModule(*file) || JSC::AOT::isDataFile(*file) || JSC::AOT::isNativeModule(*file);
+        return JSC::AOT::isESModule(*file) || JSC::AOT::isDataFile(*file) || isBuiltinModuleKey(key);
 #endif
     return false;
 }
 
-// The namespace itself if the module has yet to initialize an export.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionReadExportAgain);
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionReadExportAgain, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto name = callframe->argument(1).toPropertyKey(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, JSValue::encode(callframe->argument(0).get(globalObject, name)));
+}
+
 __attribute__((minsize)) static JSObject* copyOfRequiredNamespace(Zig::GlobalObject* globalObject, JSObject* moduleNamespace)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -7985,19 +7994,36 @@ __attribute__((minsize)) static JSObject* copyOfRequiredNamespace(Zig::GlobalObj
     moduleNamespace->methodTable()->getOwnPropertyNames(moduleNamespace, globalObject, names, DontEnumPropertiesMode::Include);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    // A namespace inherits it too.
-    JSValue isESModule = moduleNamespace->get(globalObject, vm.propertyNames->__esModule);
-    if (scope.exception()) [[unlikely]]
-        return scope.tryClearException() ? moduleNamespace : nullptr;
     JSObject* prototype = JSC::constructEmptyObject(globalObject);
-    prototype->putDirect(vm, vm.propertyNames->__esModule, isESModule, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    // A namespace inherits it too, unless the module exports it.
+    if (!std::ranges::contains(names, vm.propertyNames->__esModule)) {
+        JSValue isESModule = moduleNamespace->get(globalObject, vm.propertyNames->__esModule);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        prototype->putDirect(vm, vm.propertyNames->__esModule, isESModule, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    }
 
     JSObject* copy = JSC::constructEmptyObject(globalObject, prototype);
     for (auto& name : names) {
         JSValue value = moduleNamespace->get(globalObject, name);
-        if (scope.exception()) [[unlikely]]
-            return scope.tryClearException() ? moduleNamespace : nullptr;
-        copy->putDirectMayBeIndex(globalObject, name, value);
+        if (!scope.exception()) [[likely]] {
+            copy->putDirectMayBeIndex(globalObject, name, value);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            continue;
+        }
+        // As with the namespace, an export that is uninitialized or throws only fails the code that reads it.
+        if (!scope.tryClearException())
+            return nullptr;
+        MarkedArgumentBuffer arguments;
+        arguments.append(moduleNamespace);
+        arguments.append(jsString(vm, name.string()));
+        JSC::JSFunction* read = JSC::JSFunction::create(vm, globalObject, 0, String(), jsFunctionReadExportAgain, ImplementationVisibility::Private);
+        JSObject* getter = JSC::JSBoundFunction::create(vm, globalObject, read, jsUndefined(), arguments, 0, nullptr, makeSource("get"_s, JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        JSC::PropertyDescriptor descriptor;
+        descriptor.setGetter(getter);
+        descriptor.setEnumerable(true);
+        descriptor.setConfigurable(true);
+        copy->methodTable()->defineOwnProperty(copy, globalObject, name, descriptor, true);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     return copy;

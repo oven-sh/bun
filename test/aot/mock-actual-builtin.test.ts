@@ -77,6 +77,13 @@ test("the original of a built-in that is loaded", async () => {
   });
   console.log("OUT", (await import("node:os")).arch(), originals.map(each => each.arch === os.arch).join());
 });`,
+  "package.test.mjs": `import { jest, mock, test } from "bun:test";
+import * as ws from "ws";
+test("a package that Bun replaces, which is loaded", () => {
+  let actual;
+  mock.module("ws", () => ((actual = jest.requireActual("ws")), { WebSocket: "mocked" }));
+  console.log("OUT", ws.WebSocket, typeof actual.WebSocket);
+});`,
   "setters.test.mjs": `import { jest, test } from "bun:test";
 test("every member is stored back, the ones with a setter too", () => {
   const modules = [jest.requireActual("node:util"), jest.requireActual("node:timers"), jest.requireActual("node:net"), jest.requireActual("node:http")];
@@ -123,6 +130,7 @@ async function run(dir: string, file: string, flags: string[], words = "") {
 const pins = {
   "idiom.test.mjs": ["OUT mocked a/b object"],
   "loaded.test.mjs": ["OUT mocked true,true"],
+  "package.test.mjs": ["OUT mocked function"],
   "store.test.mjs": ["OUT real,real,/", "OUT stored,real,/ mine", "OUT real,real,/"],
 };
 

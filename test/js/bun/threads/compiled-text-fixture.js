@@ -195,21 +195,24 @@ const cases = {
   },
 
   "lastIndex and the pattern change under a match"() {
-    const pattern = /(\w)(\w)/g;
-    const junk = [0, 3, -7, 1e9, 2.5, "1", null, { valueOf: () => 1 }];
-    inThreads(3, id => {
-      for (let i = 0; i < 3000 * scale; i++) {
-        if (i % 3 === 0) pattern.lastIndex = junk[i % junk.length];
-        if (!id) {
-          if (i % 100 === 0) pattern.compile(i % 200 ? "(\\w)(\\w)" : "(\\w)((((\\w))))", "g");
-          continue;
+    // Once an object has been stored in its lastIndex, a RegExp no longer matches in the stubs.
+    for (const last of [1, { valueOf: () => 1 }]) {
+      const pattern = /(\w)(\w)/g;
+      const junk = [0, 3, -7, 1e9, 2.5, "1", null, last];
+      inThreads(3, id => {
+        for (let i = 0; i < 3000 * scale; i++) {
+          if (i % 3 === 0) pattern.lastIndex = junk[i % junk.length];
+          if (!id) {
+            if (i % 100 === 0) pattern.compile(i % 200 ? "(\\w)(\\w)" : "(\\w)((((\\w))))", "g");
+            continue;
+          }
+          const match = pattern.exec("ab cd ef");
+          if (!match) continue;
+          same("ab cd ef".includes("ab cd ef".charAt(pattern.lastIndex)), true, "character at lastIndex");
+          same(match[1] + match[2], match[0], "groups");
         }
-        const match = pattern.exec("ab cd ef");
-        if (!match) continue;
-        same("ab cd ef".includes("ab cd ef".charAt(pattern.lastIndex)), true, "character at lastIndex");
-        same(match[1] + match[2], match[0], "groups");
-      }
-    });
+      });
+    }
   },
 
   "the thread that made a RegExp compiles it while others match"() {

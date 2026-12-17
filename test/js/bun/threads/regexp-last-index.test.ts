@@ -26,6 +26,7 @@ const cases = Object.entries({
   "a species constructor that returns a RegExp of the program": [0, 6],
   "a step of an iterator that throws": [0, "threw", 6],
   "what is given to another thread": ["0,3,6", "0,3,6", "0,3,6", "0,0,3"],
+  "an iterator's position reaches the next thread as an index": [1, 2, 3, 0, 0, 0, 0],
   "matches before the first thread": [6, 3, 6],
   "threads that are preempted": [0, 1, 2, 3, 4, 5],
   "other values, collection and freezing": ["cc", 8, true, 8, false],
@@ -52,8 +53,10 @@ const optionsOfCase: Record<string, object> = {
   },
 };
 
-async function run(...cmd: string[]) {
-  const env = { ...bunEnv, ...optionsOfCase[cmd.at(-1)!] };
+const run = (...cmd: string[]) => runWith(optionsOfCase[cmd.at(-1)!], cmd);
+
+async function runWith(options: object | undefined, cmd: string[]) {
+  const env = { ...bunEnv, ...options };
   await using proc = Bun.spawn({ cmd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
@@ -116,6 +119,27 @@ describe.each([
     `,
   ],
   [
+    "a read by code that instanceof runs",
+    "true",
+    String.raw`
+      const regExp = /a/y;
+      regExp.test("a");
+      const AtStart = { [Symbol.hasInstance]: tested => tested.lastIndex === 0 };
+      console.log(String(new Thread(() => regExp instanceof AtStart).join()));
+    `,
+  ],
+  [
+    "reads by code that a conversion runs",
+    "/0/y,0",
+    String.raw`
+      const printed = /a/y, converted = /a/y;
+      printed.test("a");
+      converted.test("a");
+      const lookalike = { source: { toString: () => printed.lastIndex }, flags: "y", toString: RegExp.prototype.toString };
+      console.log(new Thread(() => lookalike.toString() + "," + String({ toString: () => converted.lastIndex })).join());
+    `,
+  ],
+  [
     "a read through an heir",
     "0",
     String.raw`
@@ -160,5 +184,34 @@ describe.each([
 
   test("bun compile", async () => {
     expect(await run(executable())).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+});
+
+describe.each([
+  ["word.source + word.flags", false],
+  ["word instanceof RegExp", false],
+  ["word.toString() + `${word}` + String(word)", false],
+  ["String(word) + word.source + word.lastIndex", true],
+])("bun compile, a Thread evaluates %s", (expression, isForEachThread) => {
+  let dir: ReturnType<typeof tempDir>;
+  const path = (name: string) => join(String(dir), name);
+
+  beforeAll(async () => {
+    dir = tempDir("threads-regexp-last-index", {
+      "index.js": `const word = /a/y; word.test("a"); new Thread(() => ${expression}).join(); console.log(String(word.lastIndex));`,
+    });
+    expect(await run(bunExe(), "compile", path("index.js"), "--outfile", path("index.exe"))).toMatchObject({
+      exitCode: 0,
+    });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test(isForEachThread ? "each thread has its own lastIndex" : "lastIndex stays in the RegExp", async () => {
+    const result = await runWith({ BUN_JSC_aotCountsPath: path("counts") }, [path("index.exe")]);
+    expect(result).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
+    // A thread's first match looks up its own lastIndex there.
+    const counts = await Bun.file(path("counts")).text();
+    expect(/^[1-9]\d*\toperation:operationAOTTryMakeLastIndexRecent/m.test(counts)).toBe(isForEachThread);
   });
 });

@@ -316,7 +316,7 @@ function countWords(text: string) {
 }
 ```
 
-No thread sees another's `lastIndex`, even with a `Lock`, `join()` or `Atomics`. A lexer or a generator that keeps its position only in `lastIndex` starts again at 0 when another thread continues it. To pass a position between threads, keep it in a variable and assign it to `lastIndex` before each match, or pass the iterator that `text.matchAll(regex)` returns. If `regex` overrides `exec()`, advance that iterator on one thread at a time. Keep it on one thread if a subclass matches through a `Proxy` or stores anything but a number or a string in `lastIndex`.
+No thread sees another's `lastIndex`, even with a `Lock`, `join()` or `Atomics`. A lexer or a generator that keeps its position only in `lastIndex` starts again at 0 when another thread continues it. To pass a position between threads, keep it in a variable and assign it to `lastIndex` before each match, or pass the iterator that `text.matchAll(regex)` returns. If `regex` overrides `exec()`, advance that iterator on one thread at a time. Keep it on one thread if a subclass matches through a `Proxy` or stores anything but an index into the text in `lastIndex`: a value such as `-1` reaches the next thread as 0.
 
 Freezing a regular expression gives all threads the `lastIndex` of the thread that froze it.
 

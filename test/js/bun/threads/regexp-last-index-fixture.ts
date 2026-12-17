@@ -451,6 +451,24 @@ const cases: Record<string, () => unknown> = {
     });
   },
 
+  "an iterator's position reaches the next thread as an index"() {
+    return [true, 2.5, "3", -1, "2:word", 3n, Object(3)].map(position => {
+      let seen: unknown;
+      class Leaves extends RegExp {
+        exec(subject: string) {
+          seen = this.lastIndex;
+          const match = super.exec(subject);
+          Reflect.set(this, "lastIndex", position);
+          return match;
+        }
+      }
+      const matches = text.matchAll(new Leaves(".", "g"));
+      matches.next();
+      new Thread(() => matches.next()).join();
+      return seen;
+    });
+  },
+
   "matches before the first thread"() {
     word.test(text);
     word.test(text);

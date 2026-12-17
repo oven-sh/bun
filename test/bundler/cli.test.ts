@@ -3,6 +3,8 @@ import {
   bunEnv,
   bunExe,
   forEachLine,
+  isASAN,
+  isDebug,
   isLinux,
   isRoot,
   isWindows,
@@ -1626,6 +1628,56 @@ describe("CLI argument error messages", () => {
     const inOrder = ["built", "too deep to print", "too deep to define"];
     expect(outcomes.filter(outcome => !inOrder.includes(outcome))).toEqual([]);
     expect(outcomes).toEqual(outcomes.toSorted((a, b) => inOrder.indexOf(a) - inOrder.indexOf(b)));
+  });
+});
+
+// `bun build` links on the main thread, whose stack only Linux sizes from `ulimit -s`.
+describe.concurrent.skipIf(!isLinux)("a long chain of files with little stack", () => {
+  async function build(files: Record<string, string>, entrypoint: string) {
+    using dir = tempDir("build-little-stack", files);
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -s ${isASAN ? 1024 : 512} && exec "$0" build "$1"`, bunExe(), entrypoint],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: normalizeBunSnapshot(stderr, dir).replace(/c\d+\.css/g, "cN.css"), exitCode };
+  }
+  const chain = (length: number, name: (i: number) => string, link: (next: string) => string, last: string) =>
+    Object.fromEntries(Array.from({ length }, (_, i) => [name(i), i + 1 < length ? link(name(i + 1)) : last]));
+
+  test("CSS @imports are a build error", async () => {
+    const files = chain(
+      isDebug ? 500 : 4000,
+      i => `c${i}.css`,
+      next => `@import "./${next}";`,
+      `.a { color: red; }`,
+    );
+    expect(await build(files, "./c0.css")).toEqual({
+      stdout: "",
+      stderr: `1 | @import "./cN.css";
+    ^
+error: Maximum call stack size exceeded while following this "@import" chain
+    at <dir>/cN.css:1:1`,
+      exitCode: 1,
+    });
+  });
+
+  test("`export *` re-exports are bundled", async () => {
+    const files = chain(
+      1250,
+      i => `m${i}.js`,
+      next => `export * from "./${next}";`,
+      `module.exports = { v: "tail" };`,
+    );
+    const entry = `import { v } from "./m0.js";\nconsole.log(v);`;
+    expect(await build({ ...files, "entry.js": entry }, "./entry.js")).toEqual({
+      stdout: expect.stringContaining(`module.exports = { v: "tail" };`),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

@@ -36,6 +36,32 @@ const programs: Record<
       test();`,
     output: "1\n2",
   },
+  "module.require beside another require": {
+    code: `
+      const log = [];
+      const isPath = it => log.push(it?.posix?.sep === "/");
+      (function () { { function require() {} } isPath(module.require("node:path")); })();
+      (function (require) { isPath(module.require("node:path")); })();
+      (function () { var require = () => {}; isPath(module.require("node:" + "path")); })();
+      (function () { let require = () => {}; isPath((() => module.require("node:path"))()); })();
+      try { throw () => {}; } catch (require) { isPath(module.require("node:path")); }
+      console.log(log.join());`,
+    output: "true,true,true,true,true",
+  },
+  "module.require beside another require of the whole file": {
+    code: `var require = () => "local"; console.log(module.require("node:path").posix.sep, require("node:path"));`,
+    output: "/ local",
+  },
+  "module.require in a with statement": {
+    code: `with ({ require: () => ({}) }) console.log(module.require("node:path").posix?.sep);`,
+    output: "/",
+    runs: ["run"],
+  },
+  "module.require as the only sign of CommonJS": {
+    file: "entry.js",
+    code: `function f() { return module.require("node:path"); } console.log(f().posix.sep);`,
+    output: "/",
+  },
   "a function in a block of strict code": {
     code: `
       "use strict";

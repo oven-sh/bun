@@ -550,7 +550,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Some(mangle_if_expr(self, loc, test, yes.value, no.value))
             }
             // "if (1) {}" => ""
-            (StmtData::SEmpty(_), None, _) if self.expr_can_be_removed_if_unused(&test) => return,
+            (StmtData::SEmpty(_), None, _) if self.can_skip_evaluating(&test) => return,
             // "if (a) {}" => "a;"
             (StmtData::SEmpty(_), None, _) => Some(test),
             // "if (!a) {} else b();" => "a && b();"

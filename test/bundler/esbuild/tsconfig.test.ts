@@ -1249,6 +1249,21 @@ describe("bundler", () => {
       await expectOutput({ "entry.tsx": printsSettings, ...jsxPackages, ...configs }, [expected]);
     });
 
+    test("a bundled linked package has the settings of the project that links to it, not of a root that inherits", async () => {
+      const files = {
+        "app/entry.ts": `import "linked";`,
+        "app/tsconfig.json": options({ experimentalDecorators: true }),
+        "app/node_modules/linked": { linkTo: "../../packages/linked" },
+        "packages/linked/index.tsx": printsSettings,
+        "tsconfig.json": { extends: "./base.json" },
+        "base.json": options({ strict: true }),
+      };
+      using dir = createProject({ ...files, ...jsxPackages });
+      const build = await bun(dir, "build", "./app/entry.ts", "--outfile=out.mjs");
+      expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await bun(dir, "./out.mjs")).toEqual({ stdout: "experimental define react\n", stderr: "", exitCode: 0 });
+    });
+
     test.each([
       ["preserve", "/** @jsx h */", {}],
       ["react-native", "", { jsxFactory: "h" }],

@@ -267,6 +267,18 @@ describe("Bun.build", () => {
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
   });
 
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
+  });
+
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
     using dir = tempDir("bun-build-api-file-twice", {
       "entry.ts": `
@@ -839,6 +851,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({
@@ -1409,7 +1441,7 @@ describe("Bun.build", () => {
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
 
-  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // The linker walks the graph on the bundler thread.
   // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
   const deepGraphTimeout = 60_000;
   async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
@@ -1444,25 +1476,43 @@ describe("Bun.build", () => {
   }
 
   test.concurrent(
-    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    "bundles a chain of 3000 CSS @imports",
     async () => {
-      // The depth limit depends on the build, so accept either result.
       const length = 3000;
       const files: Record<string, string> = {};
       for (let i = 0; i < length; i++) {
         files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
       }
       const result = await buildDeepGraphInChild(files, "c0.css");
-      if (result.success) {
-        expect(result.logs).toEqual([]);
-        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
-        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
-      } else {
-        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
-      }
+      expect(result.logs).toEqual([]);
+      const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+      expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
     },
     deepGraphTimeout,
   );
+
+  test.concurrent("a `define` that is nested deeper than the stack of the bundler thread is an error", async () => {
+    using dir = tempDir("build-api-deep-define", { "index.js": `console.log(1);` });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const define = { DEEP: Buffer.alloc(4_000_000, "[").toString() };
+         const { success, logs } = await Bun.build({ entrypoints: ["./index.js"], define, throw: false });
+         console.log(JSON.stringify({ success, logs: logs.map(log => log.message) }));`,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ success: false, logs: ["JSON document is too deeply nested"] }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
     const result = await buildDeepGraphInChild(
@@ -2592,6 +2642,39 @@ export { greeting };`,
   });
 });
 
+describe("jsx option", () => {
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  // https://github.com/oven-sh/bun/issues/15844
+  test("an option that jsx states is not taken from the tsconfig.json of the project", async () => {
+    const dir = tempDirWithFiles("jsx-option-over-tsconfig", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsxdev", jsxImportSource: "from-tsconfig" } }),
+      "m.jsx": `console.log(<div />);`,
+    });
+    const fromPackage = (source: string) =>
+      `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
+    process.chdir(dir);
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>, mode: {} = { development: true }) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], ...mode, jsx });
+      return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
+    };
+    expect({
+      classic: await build({ runtime: "classic", factory: "stated" }),
+      importSource: await build({ importSource: "stated" }),
+      byDefault: await build({ importSource: "stated" }, {}),
+      // tsconfig.json still decides what `jsx` does not state.
+      factoryAlone: await build({ factory: "stated" }),
+    }).toEqual({
+      classic: `console.log(/* @__PURE__ */ stated("div", null));`,
+      importSource: fromPackage("stated"),
+      byDefault: `import { jsx } from "stated/jsx-runtime"; console.log(/* @__PURE__ */ jsx("div", {}));`,
+      factoryAlone: fromPackage("from-tsconfig"),
+    });
+  });
+});
+
 // On release builds mimalloc's large-allocation arenas make RSS growth too
 // non-deterministic to draw a clean line between "leaking" and "not leaking"
 // for this path. Under debug/ASAN the allocator behaviour is stable enough to
@@ -3681,5 +3764,112 @@ test.skipIf(!isWindows)(
       naming: { asset: "[dir]/[name].[ext]" },
     });
     expect(outputs.map(output => path.normalize(output.path)).sort()).toEqual(["img\\logo.png", "index.js"]);
+  },
+);
+
+test.concurrent("require.resolve() of a bundled file does not depend on which file is parsed first", async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `file${i}`);
+  const packages = names.map(name => `package-${name}`);
+  const files: Record<string, string> = {
+    "entry.js": `
+      require("./deps/first.js");
+      ${names.map(name => `require("./requires/${name}.js");`).join("\n")}
+      const resolved = {
+        first: require("./deep/in/first.js"),
+        files: [${names.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
+        packages: [${packages.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
+        fileRedirects: [${names.map(name => `require("./deep/in/redirect-${name}.js")`).join(", ")}],
+        packageRedirects: [${names.map(name => `require("./deep/in/package-redirect-${name}.js")`).join(", ")}],
+        onlyResolved: require("./deep/in/only-resolved.js"),
+        entry: require.resolve("./entry.js"),
+      };
+      console.log(JSON.stringify(resolved));
+    `,
+    "deps/first.js": `module.exports = "first";`,
+    "deep/in/first.js": `module.exports = require.resolve("../../deps/first.js");`,
+    "deep/in/only-resolved.js": `module.exports = require.resolve("only-resolved");`,
+    "node_modules/only-resolved/index.js": `module.exports = "only-resolved";`,
+  };
+  for (const name of names) {
+    files[`deps/${name}.js`] = `module.exports = ${JSON.stringify(name)};`;
+    files[`node_modules/package-${name}/index.js`] = `module.exports = "package";`;
+    files[`deps/redirect-${name}.js`] = `module.exports = require("./${name}.js");`;
+    files[`node_modules/redirect-${name}/index.js`] = `module.exports = require("./lib/main.js");`;
+    files[`node_modules/redirect-${name}/lib/main.js`] = `module.exports = "redirect";`;
+    files[`requires/${name}.js`] = `
+      import packageRedirect from "redirect-${name}";
+      export default [
+        require("../deps/${name}.js"),
+        require("../deps/redirect-${name}.js"),
+        require("package-${name}"),
+        packageRedirect,
+      ];
+    `;
+    files[`deep/in/redirect-${name}.js`] = `module.exports = require.resolve("../../deps/redirect-${name}.js");`;
+    files[`deep/in/package-redirect-${name}.js`] = `module.exports = require.resolve("redirect-${name}");`;
+    files[`deep/in/${name}.js`] = `module.exports = require.resolve("../../deps/${name}.js");`;
+    files[`deep/in/package-${name}.js`] = `module.exports = require.resolve("package-${name}");`;
+  }
+  using dir = tempDir("build-require-resolve-order", files);
+  const root = String(dir);
+  const { outputs } = await Bun.build({
+    entrypoints: [join(root, "entry.js")],
+    outdir: join(root, "out"),
+    target: "bun",
+  });
+  expect(outputs).toHaveLength(1);
+  const source = await outputs[0].text();
+  // A package that the bundle also imports is not tied to the machine that builds it.
+  const imported = [...packages, ...names.map(name => `redirect-${name}`)];
+  expect(imported.filter(name => !source.includes(`resolve("${name}")`))).toEqual([]);
+
+  await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    first: join(root, "deps", "first.js"),
+    files: names.map(name => join(root, "deps", `${name}.js`)),
+    packages: packages.map(name => join(root, "node_modules", name, "index.js")),
+    fileRedirects: names.map(name => join(root, "deps", `redirect-${name}.js`)),
+    packageRedirects: names.map(name => join(root, "node_modules", `redirect-${name}`, "index.js")),
+    onlyResolved: join(root, "node_modules", "only-resolved", "index.js"),
+    entry: outputs[0].path,
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent(
+  "require.resolve() of an entry point gives its output, or its source where that is not found",
+  async () => {
+    using dir = tempDir("build-require-resolve-entry-point", {
+      "src/index.ts": `
+      console.log(JSON.stringify({
+        sourceExtension: require.resolve("./worker.ts"),
+        noExtension: require.resolve("./worker"),
+        outputExtension: require.resolve("./worker.js"),
+        fromAnotherFolder: require("./lib/helper.js"),
+      }));
+    `,
+      "src/worker.ts": `console.log("worker");`,
+      "src/lib/helper.js": `module.exports = require.resolve("../index.js");`,
+    });
+    const root = String(dir);
+    const { outputs } = await Bun.build({
+      entrypoints: [join(root, "src", "index.ts"), join(root, "src", "worker.ts")],
+      outdir: join(root, "out"),
+      target: "bun",
+    });
+    expect(outputs).toHaveLength(2);
+
+    await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      sourceExtension: join(root, "src", "worker.ts"),
+      noExtension: join(root, "out", "worker.js"),
+      outputExtension: join(root, "out", "worker.js"),
+      fromAnotherFolder: join(root, "src", "index.ts"),
+    });
+    expect(exitCode).toBe(0);
   },
 );

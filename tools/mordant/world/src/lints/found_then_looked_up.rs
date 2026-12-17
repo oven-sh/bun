@@ -85,7 +85,8 @@ struct Facts<'a> {
     /// With what generic code and other crates can call back.
     any_effects: FastMap<Def, Def>,
     reads_shared: FastMap<Def, Def>,
-    wraps: FastMap<Def, Question>,
+    /// With whether the function changes something even if the search does not find.
+    wraps: FastMap<Def, (Question, bool)>,
     entries: FastMap<Def, Vec<&'a Func>>,
     /// The types of the workspace that have an `is_some` of their own.
     optional: FastSet<Def>,
@@ -266,7 +267,8 @@ impl<'a> Facts<'a> {
             let Search::Fn(def, args) = &outer.search else {
                 return None;
             };
-            let inner = self.wraps.get(def)?;
+            let (inner, acts) = self.wraps.get(def)?;
+            (!acts || outer.role == Role::Adds).then_some(())?;
             // The call of a trait's method has the arguments of the trait, not those of the impl.
             let is_inherent = self.world.func(*def)?.implements.is_none();
             let params = self.world.generics(*def).filter(|_| is_inherent);
@@ -595,7 +597,7 @@ impl<'a> Cx<'a> {
                     || world.as_adt(result).is_some_and(is_optional);
                 let adds = matches!(name, "insert" | "put") && world.is_member(def)
                     || (world.func(def)).is_some_and(|it| entry(world, it).is_some())
-                    || (facts.wraps.get(&def)).is_some_and(|it| it.role == Role::Adds);
+                    || (facts.wraps.get(&def)).is_some_and(|it| it.0.role == Role::Adds);
                 let is_closure = world.def(def).kind == DefKind::Closure;
                 (!is_closure && (finds || says || adds)).then_some(())?;
                 let role = if adds { Role::Adds } else { role };
@@ -704,7 +706,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The call that the function starts with, if that decides what it returns.
-    fn wrapped(&self) -> Option<Question> {
+    fn wrapped(&self) -> Option<(Question, bool)> {
         let (world, mut block) = (self.facts.world, 0);
         let says = *world.ty(self.body.locals.first()?.ty) == TyKind::Bool;
         let is_own = |it: &Expr| matches!(it.base, Base::Local(it) if !self.body.is_arg(it));
@@ -731,7 +733,15 @@ impl<'a> Cx<'a> {
                     _ => None,
                 };
                 if let Some(role) = role {
-                    return Some(Question { role, ..asked });
+                    let [no, yes] = self.answers(block);
+                    let missed = if role == Role::Says(false) { yes } else { no };
+                    let known = (0..).zip(self.follow(block, &missed, block));
+                    let acts = |(it, known): (Block, Option<Known>)| {
+                        known.is_some_and(|known| {
+                            self.body.block(it).stmts.iter().any(writes) || self.acts(it, &known)
+                        })
+                    };
+                    return Some((Question { role, ..asked }, known.into_iter().any(acts)));
                 }
             }
             if let Term::Call { .. } = data.term {
@@ -742,6 +752,18 @@ impl<'a> Cx<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// Whether the call that ends the block can change something.
+    fn acts(&self, block: Block, known: &Known) -> bool {
+        let world = self.facts.world;
+        self.call(block).is_some_and(|(def, _, given, _)| {
+            let first = given.first().and_then(Operand::as_local);
+            let skips_closure = !world.is_member(def)
+                && matches!(world.name(def), "map" | "and_then" | "then")
+                && first.and_then(|it| known.get(&it)) == Some(&false);
+            !skips_closure && (self.gets_mut(given) || self.has_effects(block))
+        })
     }
 
     /// Each place that the block names, and whether it can change it.

@@ -4,6 +4,17 @@ import { existsSync } from "node:fs";
 import { SourceMapConsumer, type RawSourceMap } from "source-map";
 
 describe("compile --target=browser", () => {
+  test("inlines the file of a source phase import", async () => {
+    using dir = tempDir("compile-browser-source-phase", {
+      "index.html": `<script type="module" src="./app.js"></script>`,
+      "app.js": `import source empty from "./empty.wasm"; console.log(empty);`,
+      "empty.wasm": "\0asm\x01\0\0\0",
+    });
+    const { outputs } = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
+    expect(outputs).toHaveLength(1);
+    expect(await outputs[0].text()).toContain(`"data:application/wasm;base64,AGFzbQEAAAA="`);
+  });
+
   test("inlines JS and CSS into HTML", async () => {
     using dir = tempDir("compile-browser-basic", {
       "index.html": `<!DOCTYPE html>

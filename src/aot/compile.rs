@@ -431,7 +431,7 @@ pub fn compile(
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
-    if engine_options.admits_js_threads() {
+    if engine_options.admits_js_threads() || provider.has_threads() {
         build.thread_use = ThreadUse::AskedFor;
     }
     let output = match build.run_front_end() {
@@ -560,6 +560,18 @@ impl<'a> Build<'a> {
         self.thread_use != ThreadUse::None
     }
 
+    fn stop_for_threads_condition(&self) -> Result<(), Stage> {
+        // A program that is only checked runs from source, where a use of `Thread` does not turn threads on.
+        if !self.uses_js_threads() || self.options.aot.checks_only {
+            return Ok(());
+        }
+        self.provider.note_threads();
+        match self.provider.lacks_threads_condition() {
+            true => Err(Stage::BindModules),
+            false => Ok(()),
+        }
+    }
+
     fn run_front_end(&mut self) -> Result<FrontEndOutput, Stage> {
         let mut steps_behind_link = None;
         let output =
@@ -578,6 +590,7 @@ impl<'a> Build<'a> {
                     loaded.holds_it_for_uses_of_files_alone = true;
                 }
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
+                build.stop_for_threads_condition()?;
                 build.stop_if_errors(Stage::BindModules)?;
                 let units = build.check_and_lower(&loaded, &bound);
                 (loaded.finish_asset_reads)();
@@ -590,6 +603,9 @@ impl<'a> Build<'a> {
         drop_thread_caches(self.caches);
         if let Some(steps) = &mut steps_behind_link {
             steps.end("what the load drops behind the link");
+        }
+        if matches!(output, Err(Stage::Load)) && self.uses_js_threads() {
+            self.provider.note_threads();
         }
         output
     }

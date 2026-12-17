@@ -772,11 +772,15 @@ pub(crate) fn check_before(
         content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
         ..Default::default()
     };
+    let mut conditions = args.conditions.clone();
+    if bun_core::js_threads::is_on_from_source(bun_core::js_threads::is_requested()) {
+        bun_core::js_threads::add_condition(&mut conditions);
+    }
     let entries = Entries {
         paths: &paths,
         script_kinds: &script_kinds,
         script_kinds_by_extension: &by_extension,
-        conditions: &args.conditions,
+        conditions: &conditions,
     };
     check_and_report(args, &Paths::EntryPoints(entries), provided)
 }

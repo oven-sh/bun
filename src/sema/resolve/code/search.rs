@@ -439,7 +439,13 @@ impl CodeOptions {
             orders: &self.extension_orders,
             kind: search.kind,
             prefers_module_field: search.prefers_module_field,
-            holds: &|condition| self.matches_condition(condition, search.kind),
+            holds: &|condition| {
+                let holds = self.matches_condition(condition, search.kind);
+                if !holds && condition == bun_core::js_threads::CONDITION {
+                    host.note_threads_condition();
+                }
+                holds
+            },
             arena: OnceCell::new(),
         };
         plain.find(search.specifier, search.directory)

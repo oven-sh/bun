@@ -2944,6 +2944,9 @@ impl VirtualMachine {
         let mut args = core::mem::take(&mut opts.transform_options);
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
         args.target = Some(bun_options_types::schema::api::Target::Bun);
+        if bun_core::js_threads::enabled() {
+            bun_core::js_threads::add_condition(&mut args.conditions);
+        }
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
         // Options that can be wrong are reported before the program runs.
         let defers_transpiler = !matches!(opts.thread, VmThread::Auxiliary)

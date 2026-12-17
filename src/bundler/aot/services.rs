@@ -12,6 +12,7 @@ use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
+use bun_core::js_threads::CONDITION as THREADS_CONDITION;
 use bun_core::scoped::SetForScope;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
@@ -32,10 +33,42 @@ use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) struct BuildContext {
     bundle: NonNull<BundleV2<'static>>,
     pub module_prefix: Box<[u8]>,
+    pub threads: ThreadsCondition,
+}
+
+/// The `"threads"` condition of packages, in one load of the program.
+#[derive(Default)]
+pub(crate) struct ThreadsCondition {
+    matches: bool,
+    is_passed_over: AtomicBool,
+    has_found_threads: AtomicBool,
+}
+
+impl ThreadsCondition {
+    fn add_to(resolver: &mut Resolver<'_>) {
+        let conditions = &mut resolver.opts.conditions;
+        conditions.import.insert(THREADS_CONDITION, ());
+        conditions.require.insert(THREADS_CONDITION, ());
+    }
+
+    pub(crate) fn before_use_of(&self, resolver: &mut Resolver<'_>) {
+        if self.matches {
+            Self::add_to(resolver);
+        }
+        let matches = (resolver.opts.conditions.import).contains_key(THREADS_CONDITION);
+        resolver.has_seen_threads_condition = (!matches).then_some(false);
+    }
+
+    pub(crate) fn after_use_of(&self, resolver: &Resolver<'_>) {
+        if resolver.has_seen_threads_condition == Some(true) {
+            self.is_passed_over.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
@@ -61,7 +94,10 @@ impl BuildContext {
 
     pub(crate) fn with_worker<R>(&self, work: impl FnOnce(&mut Transpiler<'static>) -> R) -> R {
         let mut worker = Worker::get(self.bundle());
-        with_ast_scope(|_| work(&mut worker.transpiler))
+        self.threads.before_use_of(&mut worker.transpiler.resolver);
+        let result = with_ast_scope(|_| work(&mut worker.transpiler));
+        self.threads.after_use_of(&worker.transpiler.resolver);
+        result
     }
 }
 
@@ -218,6 +254,7 @@ pub(crate) fn with_test_context<R>(
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
+        threads: ThreadsCondition::default(),
     };
     then(&context)
 }
@@ -450,6 +487,7 @@ impl BundlerServices {
         let context = BuildContext {
             bundle,
             module_prefix: Box::from(module_prefix),
+            threads: ThreadsCondition::default(),
         };
         let plugins = context
             .bundle()
@@ -479,6 +517,11 @@ impl BundlerServices {
     ) -> BundlerServices {
         self.assets = assets;
         self.assets_root = assets_root;
+        self
+    }
+
+    pub(crate) fn with_threads(mut self, has_threads: bool) -> BundlerServices {
+        self.context.threads.matches = has_threads;
         self
     }
 
@@ -621,14 +664,38 @@ impl BundlerServices {
             // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
             unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
         };
-        let mut finder = idle.unwrap_or_else(create);
+        let mut finder = idle.unwrap_or_else(|| {
+            let mut finder = create();
+            self.context.threads.before_use_of(&mut finder.0);
+            finder
+        });
         let answer = ask(&mut finder);
+        self.context.threads.after_use_of(&finder.0);
         self.file_finders.lock().push(finder);
         answer
     }
 }
 
 impl SourceProvider for BundlerServices {
+    fn has_threads(&self) -> bool {
+        self.context.threads.matches
+    }
+
+    fn note_threads_condition(&self) {
+        (self.context.threads.is_passed_over).store(true, Ordering::SeqCst);
+    }
+
+    fn note_threads(&self) {
+        (self.context.threads.has_found_threads).store(true, Ordering::SeqCst);
+    }
+
+    fn lacks_threads_condition(&self) -> bool {
+        let threads = &self.context.threads;
+        !threads.matches
+            && threads.has_found_threads.load(Ordering::SeqCst)
+            && threads.is_passed_over.load(Ordering::SeqCst)
+    }
+
     fn work_beside_engine(&self, paths: &PathsOfProgram<'_>) {
         let wanted = &self.names_wanted;
         let pair = |source_path, public_path| BuildPaths {
@@ -654,6 +721,9 @@ impl SourceProvider for BundlerServices {
                 .transpiler
                 .resolver
         };
+        if (self.context.threads.has_found_threads).load(Ordering::SeqCst) {
+            ThreadsCondition::add_to(resolver);
+        }
         let mut names = NamesOfPackages::default();
         with_ast_scope(|_| {
             // A program that runs in place asks the disk, and one entry point is loaded by nobody.

@@ -82,11 +82,12 @@ impl Resolver<'_> {
     }
 
     fn import_meta_glob_in_package_imports(
-        &self,
+        &mut self,
         dir_info: &DirInfo,
         glob: &[u8],
     ) -> Option<GlobInDir> {
         let package_json = dir_info.package_json_for_module_type?;
+        self.look_for_threads_condition(package_json.imports.as_ref()?);
         // Hides the glob's escapes while resolving, so that only the separators become `/`.
         const ESCAPE: u8 = 1;
         let swap = |bytes: &[u8], from: u8, to: u8| -> Vec<u8> {

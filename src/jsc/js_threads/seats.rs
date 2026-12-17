@@ -34,10 +34,9 @@ unsafe extern "C" {
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
-    #[cfg(windows)]
     safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
     #[cfg(not(windows))]
-    safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
+    safe fn Bun__JSThreads__callWhenReadable(descriptor: i32, function: extern "C" fn(i32));
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
     safe fn uws_set_loop(loop_: &ThreadLoop);
     #[cfg(not(windows))]
@@ -177,6 +176,18 @@ struct Poller {
     had_file_poll: Cell<bool>,
 }
 
+/// By the descriptor of a loop. Not in the engine's callback, which is kept for good if the loop is drained or closed first.
+#[cfg(not(windows))]
+static OWNERS_TO_WAKE: Guarded<Vec<Option<super::Owner>>> = Guarded::new(Vec::new());
+
+#[cfg(not(windows))]
+extern "C" fn wake_owner(descriptor: i32) {
+    let owner = OWNERS_TO_WAKE.lock()[descriptor as usize].take();
+    if let Some(owner) = owner {
+        owner.post::<crate::cpp_task::CppTask>(Bun__JSThreads__createEmptyTask());
+    }
+}
+
 impl Poller {
     #[cfg(not(windows))]
     fn release_permit(&self) {
@@ -200,7 +211,17 @@ impl Poller {
 
     fn wake_owner_when_ready(&self, vm: &VirtualMachine, id: u64) {
         #[cfg(not(windows))]
-        Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), id, self.loop_.fd());
+        {
+            let (vm, descriptor) = (vm.handle_ref().clone(), self.loop_.fd());
+            let index = usize::try_from(descriptor).expect("a loop with polls is open");
+            let mut owners = OWNERS_TO_WAKE.lock();
+            if owners.len() <= index {
+                owners.resize_with(index + 1, || None);
+            }
+            owners[index] = Some(super::Owner { vm, id });
+            drop(owners);
+            Bun__JSThreads__callWhenReadable(descriptor, wake_owner);
+        }
         #[cfg(windows)]
         {
             let (vm, port) = (vm.handle_ref().clone(), self.loop_.port());
@@ -466,6 +487,10 @@ pub(super) fn create(vm: &VirtualMachine) {
 /// From here on the VM has one event loop.
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
+    #[cfg(not(windows))]
+    for owner in OWNERS_TO_WAKE.lock().iter_mut() {
+        owner.take_if(|owner| owner.vm == *vm.handle_ref());
+    }
     let seats = seats();
     debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
     // For `visit_others_that_poll`.
@@ -504,6 +529,8 @@ pub(crate) fn drop_runtime_states() {
 /// The VM has been freed, and with it the current loop.
 pub(super) unsafe fn destroy() {
     super::job::destroy();
+    #[cfg(not(windows))]
+    debug_assert!(!(OWNERS_TO_WAKE.lock().iter().flatten()).any(|owner| owner.vm.closed()));
     // SAFETY: each is a leaked box, and by fn contract nothing refers to it.
     unsafe {
         let seats = Box::from_raw(ptr::from_ref(seats()).cast_mut());

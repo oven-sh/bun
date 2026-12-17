@@ -418,6 +418,107 @@ const cases: Record<string, () => unknown> = {
     same(local.value, undefined);
   },
 
+  // More of them than compiled code remembers the places of. A new one can have the address of a dead one.
+  threadLocalsKeepTheirValues() {
+    const kept = Array.from({ length: 100 }, () => new ThreadLocal<{ owner: number; turn: number }>());
+    const useThem = (owner: number) => {
+      for (let turn = 0; turn < 40; turn++) {
+        for (const local of kept) {
+          const value = local.value;
+          same(value?.owner, turn ? owner : undefined);
+          same(value?.turn, turn ? turn - 1 : undefined);
+          local.value = { owner, turn };
+        }
+        for (let i = 0; i < 50; i++) {
+          const short = new ThreadLocal<number>();
+          same(short.value, undefined);
+          short.value = turn;
+          same(short.value, turn);
+        }
+        if (turn % 2 === 0) turn % 4 ? edenGC() : Bun.gc(true);
+      }
+    };
+    const threads = [1, 2, 3, 4].map(owner => new Thread(useThem, owner));
+    useThem(0);
+    for (const thread of threads) thread.join();
+    for (const local of kept) same(local.value!.owner, 0);
+  },
+
+  // A read of one that its thread has not set keeps nothing.
+  readsOfUnsetThreadLocalsAreFree() {
+    const locals = Array.from({ length: 1000 }, () => new ThreadLocal());
+    const countSet = () => {
+      let set = 0;
+      for (const local of locals) if (local.value !== undefined) set++;
+      return set;
+    };
+    for (let i = 0; i < 100; i++) same(new Thread(countSet).join(), 0);
+    Bun.gc(true);
+    const before = process.memoryUsage.rss();
+    for (let i = 0; i < 3000; i++) same(new Thread(countSet).join(), 0);
+    const megabytes = (process.memoryUsage.rss() - before) / 1e6;
+    if (megabytes > 100) throw new Error(`${megabytes} MB`);
+  },
+
+  // Each new one can move the values of the others, and make compiled code forget where one of them is.
+  threadLocalsAreFoundWhileTheyMove() {
+    onThreads(2, () => {
+      const count = new ThreadLocal<number>();
+      count.value = 0;
+      const others: ThreadLocal<number>[] = [];
+      for (let i = 1; i <= 300; i++) {
+        const local = new ThreadLocal<number>();
+        local.value = i;
+        others.push(local);
+        count.value = count.value! + 1;
+        for (const other of others) other.value = other.value! + 1;
+        same(count.value, i);
+      }
+      for (const [i, local] of others.entries()) same(local.value, i + 1 + 300 - i);
+    });
+  },
+
+  // The Threads take turns on their carriers, and can go on on another one.
+  threadLocalsFollowTheirThread() {
+    const [number, object] = [new ThreadLocal<number>(), new ThreadLocal<{ owner: number; turns: number }>()];
+    const [lock, moved, turn] = [new Lock(), new Condition(), { of: 0 }];
+    const threads = 20;
+    const turns = onThreads(threads, owner => {
+      number.value = owner;
+      object.value = { owner, turns: 0 };
+      const more: ThreadLocal<number>[] = [];
+      for (let round = 0; round < 20; round++) {
+        lock.hold(() => {
+          while (turn.of % threads !== owner) {
+            same(number.value, owner);
+            moved.wait(lock);
+            same(number.value, owner);
+            same(object.value!.owner, owner);
+          }
+          turn.of++;
+          moved.notifyAll();
+        });
+        object.value!.turns++;
+        // The table of this thread's values grows on whichever carrier it is.
+        for (let i = 0; i < 5; i++) {
+          const local = new ThreadLocal<number>();
+          local.value = round;
+          more.push(local);
+        }
+        for (const [i, local] of more.entries()) same(local.value, Math.floor(i / 5));
+        const child = new Thread(() => {
+          same(number.value, undefined);
+          return (number.value = -1);
+        });
+        same(child.join(), -1);
+        same(number.value, owner);
+      }
+      return object.value!.turns;
+    });
+    for (const count of turns) same(count, 20);
+    same(number.value, undefined);
+  },
+
   // An element of an array goes through the runtime.
   atomicsAgreeWithRuntime() {
     const numbers = [0, -0, 1, -1, 5, hidden(2.5) * 2, 0.5, NaN, 2 ** 31 - 1, -(2 ** 31), 2 ** 31, 2 ** 53, Infinity];

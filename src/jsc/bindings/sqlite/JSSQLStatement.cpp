@@ -52,6 +52,7 @@
 #include "BunJSThreads.h"
 #include <JavaScriptCore/ThreadAPI.h>
 #include <JavaScriptCore/ThreadScheduler.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
 static constexpr int32_t kStrictFlag = 1 << 2;
@@ -368,6 +369,8 @@ public:
     // Between enter() and leave(). False with an exception pending.
     void didPrepare(sqlite3_stmt*);
     bool willBind(JSC::JSGlobalObject*, JSC::ThrowScope&, WebCore::JSSQLStatement*, JSC::JSValue arguments);
+    void didBind(WebCore::JSSQLStatement*);
+    bool hasValuesOfAnotherThread(WebCore::JSSQLStatement*) const;
     bool willRun(JSC::JSGlobalObject*, JSC::ThrowScope&, sqlite3_stmt*);
     void didOpenCursor(WebCore::JSSQLStatement*);
     void didAddFunction() { m_hasFunctions = true; }
@@ -2516,8 +2519,11 @@ static ALWAYS_INLINE JSSQLStatement* resetAndBind(JSC::JSGlobalObject* lexicalGl
     if (!arguments.isUndefined() && !SQLiteBinder { lexicalGlobalObject, scope, castedThis->version_db.get(), stmt, castedThis, castedThis->m_bindingNames, castedThis->useBigInt64 }.bind(arguments))
         return nullptr;
 
-    if (shared && !shared->willRun(lexicalGlobalObject, scope, stmt)) [[unlikely]]
-        return nullptr;
+    if (shared) [[unlikely]] {
+        shared->didBind(castedThis);
+        if (!shared->willRun(lexicalGlobalObject, scope, stmt))
+            return nullptr;
+    }
 
     return castedThis;
 }
@@ -2604,7 +2610,7 @@ static int runCount(sqlite3_stmt* stmt)
 
 // The next row, or null at the end.
 template<bool isFirstStep>
-static JSC::EncodedJSValue stepIterator(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis)
+static ALWAYS_INLINE JSC::EncodedJSValue stepIterator(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis)
 {
     int status = step(lexicalGlobalObject, scope, castedThis->stmt.get());
     RETURN_IF_EXCEPTION(scope, {});
@@ -2666,7 +2672,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementFunctionIterateNext
     return row;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateEnd, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementFunctionIterateEnd, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2820,6 +2826,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementToStringFunction, (JSC::JSGlobalObject * 
 
     CHECK_THIS
 
+    if (auto* shared = use.shared(); shared && shared->hasValuesOfAnotherThread(castedThis)) [[unlikely]]
+        RELEASE_AND_RETURN(scope, JSValue::encode(JSC::jsString(vm, CheckedSQL::withoutCheck(sqlite3_sql(castedThis->stmt.get())))));
+
     SqlitePtr<char> string { sqlite3_expanded_sql(castedThis->stmt.get()) };
     if (!string) {
         RELEASE_AND_RETURN(scope, JSValue::encode(jsEmptyString(vm)));
@@ -2848,7 +2857,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnNames, (JSGlobalObject * lexical
     return JSC::JSValue::encode(array);
 }
 
-static JSC::EncodedJSValue readStatement(JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue thisValue, const auto& read)
+static ALWAYS_INLINE JSC::EncodedJSValue readStatement(JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue thisValue, const auto& read)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     JSSQLStatement* castedThis = dynamicDowncast<JSSQLStatement>(JSValue::decode(thisValue));
@@ -2885,7 +2894,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetReadonly, (JSGlobalObject * lexicalGlo
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetRunCount, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(runCount(statement->stmt.get())); });
+    return JSC_CALL_WITH_COPY_FOR_THREADS(readStatement, lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(runCount(statement->stmt.get())); });
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
@@ -3216,6 +3225,15 @@ static void watchForTransactions(Bun::ThreadState& state)
     };
 }
 
+// Threads are terminated one after the other. A later one must not catch the errors that the cleanup of an earlier one causes.
+static bool throwIfBeingTerminated(JSC::VM& vm)
+{
+    // The second terminateThreads() returns once the first has reached this VM.
+    if (vm.isThreadVM() && vm.group()->scheduler().isTerminatingThreads())
+        vm.group()->scheduler().terminateThreads();
+    return vm.hasPendingTermination() && vm.hasExceptionsAfterHandlingTraps();
+}
+
 NEVER_INLINE bool SharedConnection::enter(JSC::JSGlobalObject* globalObject)
 {
     auto& vm = globalObject->vm();
@@ -3243,6 +3261,10 @@ NEVER_INLINE bool SharedConnection::enter(JSC::JSGlobalObject* globalObject)
         return !scope.exception();
     }
     ++m_depth;
+    if ((m_lastCaller != thread || !m_connection.handle()) && throwIfBeingTerminated(vm)) [[unlikely]] {
+        leave();
+        return !scope.exception();
+    }
     if (m_lastCaller != thread)
         switchTo(vm, thread);
     return true;
@@ -3478,11 +3500,30 @@ bool SharedConnection::willBind(JSC::JSGlobalObject* globalObject, JSC::ThrowSco
     if (statement->hasUncheckedFile && m_caller != mainThread)
         return refuse(globalObject, scope, "The file of this VACUUM INTO could be a shared cache. Prepare the statement on the thread that runs it"_s);
     auto* values = dynamicDowncast<JSC::JSArray>(arguments);
-    if (values ? values->length() : !arguments.isUndefined())
-        statement->boundBy = m_caller;
-    else if (statement->boundBy && statement->boundBy != m_caller && sqlite3_bind_parameter_count(statement->stmt.get()))
+    const bool hasValues = values ? values->length() : !arguments.isUndefined();
+    if (!hasValuesOfAnotherThread(statement)) {
+        if (hasValues)
+            statement->boundBy = m_caller;
+        return true;
+    }
+    if (!hasValues)
         return refuse(globalObject, scope, "This Statement has the values that another thread has bound. Pass the values on each call"_s);
+    // The binder keeps them if another thread empties the array meanwhile.
+    sqlite3_clear_bindings(statement->stmt.get());
+    // Until didBind(): the binder can fail, or call a getter.
+    statement->boundBy = unknownThread;
     return true;
+}
+
+void SharedConnection::didBind(WebCore::JSSQLStatement* statement)
+{
+    if (statement->boundBy == unknownThread)
+        statement->boundBy = m_caller;
+}
+
+bool SharedConnection::hasValuesOfAnotherThread(WebCore::JSSQLStatement* statement) const
+{
+    return statement->boundBy && statement->boundBy != m_caller && sqlite3_bind_parameter_count(statement->stmt.get());
 }
 
 bool SharedConnection::willRun(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, sqlite3_stmt* stmt)
@@ -3495,7 +3536,9 @@ bool SharedConnection::willRun(JSC::JSGlobalObject* globalObject, JSC::ThrowScop
         // CREATE TRIGGER does not call it.
         Tokens tokens = tokensOf(stmt);
         for (bool creates = tokens.is("create"_s); !creates && *tokens.start; tokens.advance()) {
-            if (Tokens call = tokens; call.skip("changes"_s) && call.skip("("_s) && call.is(")"_s))
+            Tokens call = tokens;
+            const bool isName = call.skip("changes"_s) || call.skip("\"changes\""_s) || call.skip("`changes`"_s) || call.skip("[changes]"_s);
+            if (isName && call.skip("("_s) && (call.is(")"_s) || call.is("*"_s) || call.is("all"_s) || call.is("distinct"_s) || call.is("order"_s)))
                 return refuse(globalObject, scope, "changes() would count the rows of another thread. Use the result of run(), or a transaction"_s);
         }
     }

@@ -12,7 +12,7 @@ use core::ops::ControlFlow;
 use std::io::Write as _;
 
 use bun_bundler::options_impl::TargetExt as _;
-use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
+use bun_collections::{ArrayHashMap, DynamicBitSet, MapEntry, StringArrayHashMap};
 use bun_core::strings;
 
 use super::{
@@ -326,6 +326,9 @@ pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
     /// Client side: file indices contributing to the current chunk (emit order).
     /// Server side: unused (server stores code slices in `current_chunk_code`).
     pub(crate) current_chunk_parts: Vec<FileIndex<SIDE>>,
+    /// Client side: the files of the chunk that were bundled again with the same output, in the chunk's order.
+    /// After `settle_unchanged_files`, the ones that it took out. After `offer_unchanged_files`, the end of the chunk.
+    pub(crate) unchanged_files: Vec<FileIndex<SIDE>>,
     /// Server side: owned code slices contributing to the current chunk.
     /// Client side: unused.
     pub(crate) current_chunk_code: Vec<Box<[u8]>>,
@@ -369,6 +372,38 @@ impl AsMut<IncrementalGraph<{ Side::Client }>> for Graphs {
 impl AsMut<IncrementalGraph<{ Side::Server }>> for Graphs {
     fn as_mut(&mut self) -> &mut IncrementalGraph<{ Side::Server }> {
         &mut self.server
+    }
+}
+
+/// The chunk and its source map are byte-identical to `existing`.
+fn js_content_is_unchanged(
+    existing: &File,
+    ctx: &HotUpdateContext<'_>,
+    index: bun_ast::Index,
+    content: &ReceiveChunkContent,
+) -> bool {
+    let ReceiveChunkContent::Js { code, source_map } = content else {
+        return false;
+    };
+    let old_code = match &existing.content {
+        Content::Js(c) if ctx.loaders[index.get() as usize].is_javascript_like() => c,
+        Content::Asset(c) if !ctx.loaders[index.get() as usize].is_javascript_like() => c,
+        _ => return false,
+    };
+    if old_code.len() != code.len() || **old_code != **code {
+        return false;
+    }
+    match (&existing.source_map, source_map) {
+        (packed_map::Shared::Some(old), Some(new)) => {
+            old.vlq() == new.chunk.buffer.list.as_slice()
+                && new
+                    .escaped_source
+                    .as_deref()
+                    .is_some_and(|s| s == old.quoted_contents())
+        }
+        (packed_map::Shared::LineCount(_), Some(new)) => new.chunk.buffer.len() == 0,
+        (packed_map::Shared::LineCount(_), None) => true,
+        _ => false,
     }
 }
 
@@ -466,6 +501,66 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             }
         }
         self.current_chunk_parts.clear();
+        self.unchanged_files.clear();
+    }
+
+    /// Once every chunk is in, an unchanged module that imports no changed module of the chunk, at any depth, leaves it.
+    pub(crate) fn settle_unchanged_files(
+        &mut self,
+        ctx: &mut HotUpdateContext<'_>,
+    ) -> Result<(), bun_alloc::AllocError> {
+        debug_assert!(matches!(SIDE, Side::Client));
+        if self.unchanged_files.is_empty() {
+            return Ok(());
+        }
+        // The walk goes through any file: a plain file between the two can run again or forward a new value.
+        let mut reached = DynamicBitSet::init_empty(self.bundled_files.len())?;
+        let mut unchanged = self.unchanged_files.iter().peekable();
+        let mut queue: Vec<FileIndex<SIDE>> = Vec::new();
+        for &part in &self.current_chunk_parts {
+            if unchanged.next_if(|file| file.get() == part.get()).is_none() {
+                queue.push(part);
+            }
+        }
+        while let Some(imported) = queue.pop() {
+            let mut it = self.edge_lists[imported.get() as usize].first_dep;
+            while let Some(edge_index) = it {
+                let edge = self.edges[edge_index.get() as usize];
+                it = edge.next_dependency;
+                if !reached.is_set(edge.dependency.get() as usize) {
+                    reached.set(edge.dependency.get() as usize);
+                    queue.push(edge.dependency);
+                }
+            }
+        }
+        let files = self.bundled_files.values();
+        let mut unchanged = self.unchanged_files.iter().peekable();
+        let mut removed_len = 0;
+        self.current_chunk_parts.retain(|part| {
+            let i = part.get() as usize;
+            if unchanged.next_if(|file| file.get() == part.get()).is_none() || reached.is_set(i) {
+                return true;
+            }
+            removed_len += files[i].content.js_code().map_or(0, |code| code.len());
+            if i < ctx.client_files_updated.bit_length() {
+                ctx.client_files_updated.unset(i);
+            }
+            false
+        });
+        self.current_chunk_len -= removed_len;
+        self.unchanged_files
+            .retain(|file| !reached.is_set(file.get() as usize));
+        Ok(())
+    }
+
+    fn push_chunk_part(&mut self, ctx: &mut HotUpdateContext<'_>, file_index: FileIndex<SIDE>) {
+        let i = file_index.get() as usize;
+        let code = self.bundled_files.values()[i].content.js_code();
+        self.current_chunk_len += code.map_or(0, |code| code.len());
+        self.current_chunk_parts.push(file_index);
+        if i < ctx.client_files_updated.bit_length() {
+            ctx.client_files_updated.set(i);
+        }
     }
 
     fn new_edge(&mut self, edge: Edge<SIDE>) -> EdgeIndex {
@@ -704,6 +799,17 @@ impl DevServer {
         if let ReceiveChunkContent::Js { code, .. } = &content {
             file.set_code(code);
         }
+        let existing = &*file;
+        // Bundled again only because an importer was, with the same output. A stale file always goes in.
+        if !existing.is_stale()
+            && existing.is_hmr_root == ctx.server_to_client_bitset.is_set(index.get() as usize)
+            && js_content_is_unchanged(existing, ctx, index, &content)
+        {
+            graph.unchanged_files.push(file_index);
+            graph.push_chunk_part(ctx, file_index);
+            return;
+        }
+
         let File {
             state,
             code_hash,
@@ -711,7 +817,7 @@ impl DevServer {
             html_route_bundle_index,
             is_special_framework_file,
             ..
-        } = *file;
+        } = *existing;
 
         if state == BuildState::Failed {
             let owner = serialized_failure::OwnerPacked::new(Side::Client, file_index.get());
@@ -724,12 +830,11 @@ impl DevServer {
             self.graphs.incremental_result.failures_removed.push(kv.1);
         }
 
-        let (new_content, new_source_map, code_len) = match content {
+        let (new_content, new_source_map, is_js) = match content {
             ReceiveChunkContent::Css(css) => {
-                (Content::CssRoot(css), packed_map::Shared::None, None)
+                (Content::CssRoot(css), packed_map::Shared::None, false)
             }
             ReceiveChunkContent::Js { code, source_map } => {
-                let len = code.len();
                 let kind = if ctx.loaders[index.get() as usize].is_javascript_like() {
                     Content::Js(code)
                 } else {
@@ -756,7 +861,7 @@ impl DevServer {
                         packed_map::Shared::LineCount(packed_map::LineCount::init(count))
                     }
                 };
-                (kind, sm, Some(len))
+                (kind, sm, true)
             }
         };
 
@@ -776,9 +881,25 @@ impl DevServer {
             content: new_content,
         };
 
-        if let Some(len) = code_len {
-            graph.current_chunk_parts.push(file_index);
-            graph.current_chunk_len += len;
+        if is_js {
+            graph.push_chunk_part(ctx, file_index);
+        }
+    }
+
+    /// A new import can reach an unchanged module that a page never got, and only the page knows which it has.
+    /// So when imports changed, the unchanged modules follow the hot update, for the pages that lack them.
+    pub(crate) fn offer_unchanged_files(&mut self) {
+        let client = &mut self.graphs.client;
+        // Server code reaches only a client component. A `clientPages` page loads again only if its update has no code.
+        let may_be_reached = !client.current_chunk_parts.is_empty()
+            || (client.unchanged_files.iter()).any(|&it| client.get_file_by_index(it).is_hmr_root);
+        if !may_be_reached || !self.graphs.incremental_result.had_adjusted_edges {
+            client.unchanged_files.clear();
+        }
+        for &index in &client.unchanged_files {
+            let file = &client.bundled_files.values()[index.get() as usize];
+            client.current_chunk_len += file.content.js_code().map_or(0, <[u8]>::len);
+            client.current_chunk_parts.push(index);
         }
     }
 
@@ -886,8 +1007,10 @@ impl Graphs {
         self.as_mut().edge_lists[file_index.get() as usize].first_import = None;
 
         // '.seen = false' means an import was removed and should be freed.
+        let mut imports_changed = quick_lookup.count() != quick_lookup_values_to_care_len;
         for val in &quick_lookup.values()[0..quick_lookup_values_to_care_len] {
             if !val.seen {
+                imports_changed = true;
                 self.incremental_result.had_adjusted_edges = true;
                 let graph = self.as_mut();
                 graph.disconnect_edge_from_dependency_list(val.edge_index);
@@ -896,6 +1019,17 @@ impl Graphs {
         }
 
         self.as_mut().edge_lists[file_index.get() as usize].first_import = new_imports;
+
+        // A module that the hot update left out, with the imports it had, changes no route.
+        if matches!(SIDE, Side::Client)
+            && mode == ProcessMode::Normal
+            && !imports_changed
+            && !ctx
+                .client_files_updated
+                .is_set_allow_out_of_bound(file_index.get() as usize, true)
+        {
+            return Ok(());
+        }
 
         // Follow this file to the route / HMR root to mark it stale.
         self.trace_dependencies(
@@ -1890,21 +2024,29 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
         let runtime_code = runtime.code.as_bytes();
         let start = list.len();
-        let need = self.current_chunk_len + runtime_code.len() + end_list.len();
+        // No line break: the source map counts the lines of the parts.
+        let separator: &[u8] = match options.chunk {
+            ClientChunk::InitialResponse(_) => b"",
+            ClientChunk::HmrChunk => b"}, {",
+        };
+        let need = self.current_chunk_len + runtime_code.len() + separator.len() + end_list.len();
         if start == 0 {
             list.reserve_exact(need);
         } else {
             list.reserve(need);
         }
         list.extend_from_slice(runtime_code);
-        for entry in &self.current_chunk_parts {
-            if let Some(code) = self.bundled_files.values()[entry.get() as usize]
-                .content
-                .js_code()
-            {
-                list.extend_from_slice(code);
+        let write_parts = |list: &mut Vec<u8>, parts: &[FileIndex<SIDE>]| {
+            for entry in parts {
+                let file = &self.bundled_files.values()[entry.get() as usize];
+                list.extend_from_slice(file.content.js_code().unwrap_or_default());
             }
-        }
+        };
+        let parts = &self.current_chunk_parts;
+        let (changed, unchanged) = parts.split_at(parts.len() - self.unchanged_files.len());
+        write_parts(list, changed);
+        list.extend_from_slice(separator);
+        write_parts(list, unchanged);
         list.extend_from_slice(&end_list);
 
         let _ = start;

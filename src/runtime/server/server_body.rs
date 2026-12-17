@@ -1402,6 +1402,19 @@ impl<const SSL: bool> NewServer<SSL> {
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
 
+        if let Some(hosts) = new_config.allowed_hosts.take()
+            && self.config.get().allowed_hosts.as_ref() != Some(&hosts)
+        {
+            self.config
+                .with_mut(|config| config.allowed_hosts = Some(hosts));
+            // The `Host` of a socket is only checked when it connects.
+            self.dev_server.with_mut(|dev_server| {
+                if let Some(dev_server) = dev_server {
+                    dev_server.close_hmr_sockets();
+                }
+            });
+        }
+
         self.clear_routes();
 
         // `on_request` / `on_error` keep their previous value when the reload
@@ -2004,10 +2017,13 @@ impl<const SSL: bool> NewServer<SSL> {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
         if !self.config.get().address.is_unix()
-            && (!bake::is_allowed_host_header(req, Some(&self.config.get().address))
-                || !resp
-                    .get_remote_socket_info()
-                    .is_some_and(|address| address.is_loopback()))
+            && (!bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) || !resp
+                .get_remote_socket_info()
+                .is_some_and(|address| address.is_loopback()))
         {
             req.set_yield(true);
             return;
@@ -2262,13 +2278,15 @@ impl<const SSL: bool> NewServer<SSL> {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));
         }
 
-        let Some(dev_server) = self.dev_server.get().as_deref().filter(|dev_server| {
+        let Some(dev_server) = self.dev_server.get().as_deref().filter(|_| {
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
-            // attacker's hostname in `Host`. Apply the same Host allowlist as
-            // the `/_bun/*` routes before disclosing the project root path.
-            bake::is_allowed_dev_host(dev_server, req)
-                && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+            // attacker's hostname in `Host`.
+            bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
         }) else {
             req.set_yield(true);
             return;

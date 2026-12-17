@@ -19,6 +19,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub resolved_index_cache: &'a mut [CachedFileIndex],
     /// Used to tell if the server should replace or append import records.
     pub server_seen_bit_set: DynamicBitSet,
+    /// Client files that this bundle put into the hot update. Covers the files that existed before it.
+    pub client_files_updated: DynamicBitSet,
     pub gts: &'a mut GraphTraceState,
 }
 
@@ -271,6 +273,7 @@ pub(super) fn finalize_bundle(
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
+        client_files_updated: DynamicBitSet::init_empty(dev.graphs.client.bundled_files.len())?,
         gts: &mut gts_storage,
     };
 
@@ -529,6 +532,7 @@ pub(super) fn finalize_bundle(
             .set_entry_point_id(route_bundle_index.get());
     }
 
+    dev.graphs.client.settle_unchanged_files(&mut ctx)?;
     dev.leave_out_pages_that_changed_on_server_only();
 
     // First: a stylesheet with a failed import keeps its server-side entry as it is.
@@ -610,6 +614,8 @@ pub(super) fn finalize_bundle(
             entry_index,
         )?;
     }
+
+    dev.offer_unchanged_files();
 
     // Index all failed files now that the incremental graph has been updated.
     if !dev.graphs.incremental_result.failures_removed.is_empty()

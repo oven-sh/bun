@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6b1bc41394ca718988091f47d93051ae6cfd9366f973e338e92f8a9e5e5fd123.
+// Written against that file with the SHA-256 dfd37dd83bac84059c2d57e0a4c54b101b6d565befac6d36c1fca21dba5e5514.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1043,6 +1043,7 @@ function writeAfterFIN(
 
   return false;
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeAfterFIN);
 // For `open`, whose throw goes to `error`.
 function startPsk(self: $Node.Socket, socket: SocketHandle) {
   const identityHint = self[kPsk]?.identityHint;
@@ -2596,6 +2597,13 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L311
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L1126
       this._undestroy();
+      if (USES_THREADS && require("internal/threads").failsForWrappedStream(this, connection)) {
+        // The transport of an earlier session may still be flushing.
+        this[kupgraded] = null;
+        this._parent = null;
+        this.connecting = true;
+        return this;
+      }
       linkUpgraded(this as $Node.TLSSocket, connection);
       // upgradeTLS() takes an established socket.
       if (upgradeDuplex || !this.connecting) attachClientTLS(this, connection, tls, upgradeDuplex);

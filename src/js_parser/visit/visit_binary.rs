@@ -116,10 +116,9 @@ impl BinaryExpressionVisitor {
             Op::Code::BinLogicalOr => {
                 if SideEffects::to_boolean(p, &e_.left.data).is_some_and(|k| k.value) {
                     // "true || dead"
-                    let old = p.is_control_flow_dead;
-                    p.is_control_flow_dead = true;
+                    let was_dead = p.enter_dead_branch();
                     p.visit_expr(&mut e_.right);
-                    p.is_control_flow_dead = old;
+                    (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
                     p.visit_expr(&mut e_.right);
                 }
@@ -127,10 +126,9 @@ impl BinaryExpressionVisitor {
             Op::Code::BinLogicalAnd => {
                 if SideEffects::to_boolean(p, &e_.left.data).is_some_and(|k| !k.value) {
                     // "false && dead"
-                    let old = p.is_control_flow_dead;
-                    p.is_control_flow_dead = true;
+                    let was_dead = p.enter_dead_branch();
                     p.visit_expr(&mut e_.right);
-                    p.is_control_flow_dead = old;
+                    (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
                     p.visit_expr(&mut e_.right);
                 }
@@ -138,10 +136,9 @@ impl BinaryExpressionVisitor {
             Op::Code::BinNullishCoalescing => {
                 if SideEffects::to_null_or_undefined(p, &e_.left.data).is_some_and(|k| !k.value) {
                     // "notNullOrUndefined ?? dead"
-                    let old = p.is_control_flow_dead;
-                    p.is_control_flow_dead = true;
+                    let was_dead = p.enter_dead_branch();
                     p.visit_expr(&mut e_.right);
-                    p.is_control_flow_dead = old;
+                    (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
                     p.visit_expr(&mut e_.right);
                 }
@@ -392,7 +389,22 @@ impl BinaryExpressionVisitor {
                 if let Some(dot) = e_.left.data.e_dot() {
                     if let Some(obj) = dot.target.data.e_object() {
                         if obj.properties.len_u32() == 0 {
-                            if dot.name != b"__proto__" {
+                            // A new object already has these, from `Object.prototype`
+                            if !matches!(
+                                &*dot.name,
+                                b"__defineGetter__"
+                                    | b"__defineSetter__"
+                                    | b"__lookupGetter__"
+                                    | b"__lookupSetter__"
+                                    | b"__proto__"
+                                    | b"constructor"
+                                    | b"hasOwnProperty"
+                                    | b"isPrototypeOf"
+                                    | b"propertyIsEnumerable"
+                                    | b"toLocaleString"
+                                    | b"toString"
+                                    | b"valueOf"
+                            ) {
                                 return e_.right;
                             }
                         }

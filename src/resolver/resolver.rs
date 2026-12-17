@@ -131,7 +131,7 @@ use bun_sys::Fd as FD;
 use bun_threading::Mutex;
 use std::borrow::Cow;
 
-use crate::browser_map::{BrowserPathKind, Remapped};
+use crate::browser_map::{BrowserPathKind, Remapped, path_as_spelled_in_scope};
 use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
@@ -817,15 +817,15 @@ impl<'a> Resolver<'a> {
 
     /// A relative import from `dir` finds the same file through the link, and the two have to be one module.
     #[optimize(size)]
-    fn keep_behind_preserved_link(&self, dir: DirInfoRef, found: &mut MatchResult) {
+    fn keep_behind_preserved_link(&mut self, dir: DirInfoRef, found: &mut MatchResult) {
         if !self.opts.preserve_symlinks_in_results {
             return;
         }
         for path in found.path_pair.iter_mut() {
             if let Some(linked) = path_through_link(dir, path.text)
-                && let Ok(text) = Fs::FilenameStore::instance().append_slice(&linked)
+                && let Some(file) = self.load_as_file(&linked, self.extension_order)
             {
-                *path = Fs::Path::init(text);
+                *path = Fs::Path::init(file.path);
             }
         }
     }
@@ -1784,10 +1784,14 @@ impl<'a> Resolver<'a> {
 
             // Look up the directory over again if it was changed
             let found_in = dir;
+            let mut path_in_dir = found_at;
             if path.is_symlink
+                // Unlike in esbuild, not for a package of an isolated install, which is the same in its store.
+                && !(result.package_json.is_some() && dir.is_inside_node_modules() && path.is_node_module())
                 && let Ok(Some(real_dir)) = self.read_dir_info(path.name().dir)
             {
                 dir = real_dir;
+                path_in_dir = path.text;
             }
 
             // Node reads "type" from the nearest package.json, named or not.
@@ -1796,13 +1800,8 @@ impl<'a> Resolver<'a> {
                     .map_or(options::ModuleType::Unknown, |pkg| pkg.module_type);
             }
 
-            // Unlike in esbuild, the package.json that led to the file can keep it too. The nearest
-            // one may be a copy in "dist", whose list names nothing from there.
             result.primary_side_effects_data =
-                match (result.package_json).and_then(|pkg| pkg.side_effects_of(found_at)) {
-                    Some(SideEffects::HasSideEffects) => SideEffects::HasSideEffects,
-                    said => primary_side_effects(dir, path.text(), said.is_some()),
-                };
+                primary_side_effects(dir, path_in_dir, result.package_json, found_at);
             result.package_json = (result.package_json)
                 .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
                 .or(dir.enclosing_package_json);
@@ -1822,6 +1821,22 @@ impl<'a> Resolver<'a> {
                 result.jsx =
                     tsconfig.merge_jsx_under(&self.stated_jsx, core::mem::take(&mut result.jsx));
                 result.ts_config = tsconfig.settings();
+                // Likewise the decorators of a linked source folder, if its own says nothing of them.
+                if tsconfig.experimental_decorators.is_none()
+                    && !core::ptr::eq(dir, found_in)
+                    && !found_in.is_inside_node_modules()
+                    && let Some(of_link) = self.enclosing_tsconfig_json(found_in)
+                    && of_link.experimental_decorators == Some(true)
+                {
+                    let mut settings = of_link.settings();
+                    settings.emit_decorator_metadata = tsconfig
+                        .emit_decorator_metadata
+                        .or(settings.emit_decorator_metadata);
+                    settings.use_define_for_class_fields = tsconfig
+                        .use_define_for_class_fields
+                        .or(settings.use_define_for_class_fields);
+                    result.ts_config = settings;
+                }
             }
         }
 
@@ -1962,12 +1977,14 @@ impl<'a> Resolver<'a> {
         let is_package_path_ =
             kind != ast::ImportKind::EntryPointRun && is_package_path_not_absolute(import_path);
         // An entry point needs no "./" if it is an exact match for an existing file.
+        // esbuild takes one without an extension too, but that may be the executable of the last `--compile`.
         let names_file = || {
             let path = bun_paths::Path::resolve(&[source_dir, import_path]);
-            matches!(
-                bun_sys::exists_at_type(FD::cwd(), &path),
-                Ok(bun_sys::ExistsAtType::File)
-            )
+            !bun_paths::extension(import_path).is_empty()
+                && matches!(
+                    bun_sys::exists_at_type(FD::cwd(), &path),
+                    Ok(bun_sys::ExistsAtType::File)
+                )
         };
         let check_relative =
             !is_package_path_ || kind.is_from_css() || (kind.is_entry_point() && names_file());
@@ -2304,11 +2321,19 @@ impl<'a> Resolver<'a> {
 
         match status {
             MatchStatus::Success => {
-                // Like webpack and unlike esbuild, remap the file that "exports" or "imports" led to too.
+                // Like webpack and unlike esbuild, remap the file that "exports", "imports" or "baseUrl" led to too.
                 let found = res.path_pair.primary;
-                if res.package_json.is_some()
+                if self.care_about_browser_field
                     && !found.is_disabled
-                    && let Some(remapped) = self.remap_file(found.text, kind, global_cache)
+                    && !res.is_remapped
+                    && let Some(path) = match (res.package_json, remapped) {
+                        (Some(_), _) => Some(found.text),
+                        (None, None) => {
+                            path_as_spelled_in_scope(source_dir_info, &as_path, found.text)
+                        }
+                        (None, Some(_)) => None,
+                    }
+                    && let Some(remapped) = self.remap_file(path, kind, global_cache)
                 {
                     res = remapped;
                 }
@@ -2381,14 +2406,40 @@ impl<'a> Resolver<'a> {
             return self.bust_dir_cache_and_parent(specifier);
         }
 
-        if !bun_paths::is_absolute(import_source_file)
-            || !(specifier.starts_with(b"./") || specifier.starts_with(b"../"))
-        {
+        if !bun_paths::is_absolute(import_source_file) {
             return false;
+        }
+        if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
+            return self.bust_dir_cache_for_new_node_modules(import_source_file);
         }
         let specifier = path_of_specifier(specifier, kind);
         let joined = bun_paths::Path::resolve(&[import_source_file, b"..", &specifier]);
         self.bust_dir_cache_and_parent(&joined)
+    }
+
+    /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
+    fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
+        let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
+        let Some(package) = (dirs.clone())
+            .find(|dir| dir.package_json.is_some_and(|pkg| !pkg.name.is_empty()))
+            .filter(|dir| !dir.has_node_modules())
+        else {
+            return false;
+        };
+        let node_modules = bun_paths::Path::resolve(&[package.abs_path, b"node_modules"]);
+        if !matches!(
+            bun_sys::exists_at_type(FD::cwd(), &node_modules),
+            Ok(bun_sys::ExistsAtType::Directory)
+        ) {
+            return false;
+        }
+        // Each of these leads to the stale one through `parent`.
+        for dir in dirs.take_while(|dir| !core::ptr::eq(*dir, package)) {
+            self.bust_dir_cache(dir.abs_path);
+        }
+        self.bust_dir_cache(package.abs_path);
+        true
     }
 
     fn bust_dir_cache_and_parent(&mut self, path: &[u8]) -> bool {
@@ -2482,7 +2533,17 @@ impl<'a> Resolver<'a> {
         }
         // A package's own is for its sources, which Bun runs as they are.
         if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
-            return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources);
+            // A key for its own name, or for a file of another package, would load a second copy.
+            let is_alias_within = |dir: DirInfoRef| {
+                tsconfig.has_paths_key_for(import_path)
+                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
+                    && dir.enclosing_package_json.map(|pkg| &*pkg.name)
+                        != Package::parse_name(import_path)
+            };
+            return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources)
+                && !core::iter::successors(Some(dir_info), |dir| dir.parent)
+                    .find(|dir| dir.tsconfig_json.is_some())
+                    .is_some_and(is_alias_within);
         }
         // With the program's, its dependencies get the same "react" as it does.
         !tsconfig.has_paths_key_for(import_path) && !found.path_pair.primary.is_node_module()
@@ -2541,6 +2602,8 @@ impl<'a> Resolver<'a> {
             if let Some((package_dir, package_json)) = enclosing_package
                 && Package::parse_name(import_path) == Some(&package_json.name)
                 && let Some(esm) = esm_
+                // `DirInfo::parent` still leads to what `bust_dir_cache` removed.
+                && let Ok(Some(package_dir)) = this.dir_info_cached(package_dir.abs_path)
                 && let Some(status) = this.esm_resolve_algorithm(esm, package_dir, kind, out)
             {
                 return status;
@@ -2584,6 +2647,17 @@ impl<'a> Resolver<'a> {
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
+                // The cache would go on missing a scope that the running program installs.
+                let is_missing = |name: &[u8]| {
+                    if this.care_about_path_attributes || !name.starts_with(b"@") {
+                        return false;
+                    }
+                    let dir = bun_paths::Path::resolve(&[cwd, &path, name]);
+                    !this.dir_cache.get_or_put(&dir).has_checked_if_exists()
+                        && !bun_sys::exists_z(&dir)
+                };
+                let esm = esm_.filter(|esm| esm.version.is_empty() && !is_missing(esm.name));
+                let query = PackageQuery { esm, ..query };
                 let status = match this.try_to_resolve_package([&path, b""], &query, out) {
                     // NODE_PATH often names source folders, so unlike in Node.js "exports" hides no file here.
                     Some(MatchStatus::NotFound) => {
@@ -2885,7 +2959,7 @@ impl<'a> Resolver<'a> {
                     };
 
                     // The path is empty for a resolution that has no folder in the cache, such as a
-                    // git checkout. On Windows, opening "" would open the cwd.
+                    // git checkout.
                     if dir_path_for_resolution.is_empty() {
                         return MatchStatus::NotFound;
                     }
@@ -2989,6 +3063,8 @@ impl<'a> Resolver<'a> {
                     let status =
                         this.load_remapped(abs_path, remapped, kind, query.global_cache, out);
                     if status.is_success() {
+                        out.is_remapped |=
+                            matches!(remapped, Remapped::To { path, .. } if !is_package_path(path));
                         return Some(status);
                     }
                 }
@@ -5781,16 +5857,51 @@ pub(crate) fn path_through_link(dir: DirInfoRef, real_path: &[u8]) -> Option<bun
 }
 
 /// Looks up the file `path` of `dir` in the "sideEffects" of the nearest package.json.
-/// Unlike in esbuild, one without a name only drops a file if the package.json that led to it agrees.
-fn primary_side_effects(dir: DirInfoRef, path: &[u8], agrees: bool) -> SideEffects {
+/// Unlike in esbuild, `found_by`, which led to the file at `found_at`, can keep it too, and one
+/// without a name only drops it if that agrees.
+fn primary_side_effects(
+    dir: DirInfoRef,
+    path: &[u8],
+    found_by: Option<&PackageJSON>,
+    found_at: &[u8],
+) -> SideEffects {
+    use crate::package_json::SideEffects::{False, Listed};
+    const KEPT: SideEffects = SideEffects::HasSideEffects;
+
+    let said = found_by.and_then(|pkg| pkg.side_effects_of(found_at));
+    if said == Some(KEPT) {
+        return KEPT;
+    }
+    // What is in "node_modules/pkg/dist/node_modules" without a package.json takes the `false` of "pkg".
+    let is_vendored = |dir: DirInfoRef| {
+        dir.is_inside_node_modules()
+            && dir.parent.is_some_and(|it| it.package_json.is_none())
+            && dir
+                .enclosing_package_json
+                .is_some_and(|it| matches!(it.side_effects, False))
+    };
     core::iter::successors(Some(dir), |dir| dir.parent)
+        .skip_while(|dir| {
+            dir.package_json.is_none() && (!dir.is_node_modules() || is_vendored(dir))
+        })
         .take_while(|dir| !dir.is_node_modules())
         .find_map(|dir| {
             let pkg = dir.package_json?;
-            pkg.side_effects_of(path)
-                .filter(|it| agrees || !pkg.name.is_empty() || *it == SideEffects::HasSideEffects)
+            // A copy in "dist" may have a list that names nothing from there.
+            match (&pkg.side_effects, dir.enclosing_package_json) {
+                (Listed { .. }, Some(named))
+                    if pkg.name.is_empty()
+                        && matches!(named.side_effects, Listed { .. })
+                        && named.side_effects_of(path) == Some(KEPT) =>
+                {
+                    Some(KEPT)
+                }
+                _ if found_by.is_some_and(|it| core::ptr::eq(it, pkg)) && path == found_at => said,
+                _ => (pkg.side_effects_of(path))
+                    .filter(|it| said.is_some() || !pkg.name.is_empty() || *it == KEPT),
+            }
         })
-        .unwrap_or(SideEffects::HasSideEffects)
+        .unwrap_or(KEPT)
 }
 
 #[inline]

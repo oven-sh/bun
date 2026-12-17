@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows } from "harness";
 
 test("console.write rejects a non-object this", async () => {
   await using proc = Bun.spawn({
@@ -163,6 +163,27 @@ try {
   expect(exitCode).toBe(0);
 });
 
+// Only Linux has /dev/full.
+test.skipIf(!isLinux).each([
+  ["", []],
+  [", with threads", ["--useJSThreads"]],
+])("console.write of several arguments throws if it fails at once%s", async (_, flags) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      ...flags,
+      "-e",
+      `try { console.write("a", "b"); } catch (e) { console.error("caught " + e.code); }`,
+    ],
+    env: bunEnv,
+    stdout: Bun.file("/dev/full"),
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "caught ENOSPC\n", exitCode: 0 });
+});
+
 // With several arguments the caller gets that string and not the Promises: the script prints
 // "resolved", then dies on an unhandled EPIPE rejection.
 test.todoIf(!isWindows).skipIf(isWindows)(
@@ -197,3 +218,16 @@ try {
     expect(exitCode).toBe(0);
   },
 );
+
+test("console.write returns the byte count of its arguments", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.error(console.write("buffered", Buffer.alloc(20000, "b")));`],
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect({ stderr, exitCode }).toEqual({ stderr: "20008\n", exitCode: 0 });
+});

@@ -1373,7 +1373,7 @@ impl VirtualMachine {
     /// `EventTarget`'s dispatch) and JSC discards microtasks. Both the
     /// ordinary teardown (after the stop phase) and a parent-terminated
     /// worker's exit (before it) go through here.
-    fn forbid_script(&self) {
+    pub(crate) fn forbid_script(&self) {
         Zig__GlobalObject__forbidExecution(self.global());
         self.handle.stop();
     }

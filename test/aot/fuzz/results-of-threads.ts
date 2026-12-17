@@ -139,7 +139,7 @@ const joins = [
   "got = (await Promise.allSettled([thread.asyncJoin()]))[0].value;",
   "for await (got of [thread.asyncJoin()]);",
   "thread.join(); got = Bun.peek(thread.asyncJoin());",
-  "thread.asyncJoin().then(result => { got = result; }); await thread.asyncJoin();",
+  "{ const first = thread.asyncJoin().then(result => { got = result; }); await thread.asyncJoin(); await first; }",
   "got = thread?.join?.(1, ...[2]);",
   'got = thread[text("join")]();',
   'got = await thread[never ? "join" : "asyncJoin"]();',

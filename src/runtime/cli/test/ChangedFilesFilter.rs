@@ -154,6 +154,11 @@ pub(crate) fn filter<'a>(
     scan_transpiler.options.ignore_module_resolution_errors = true;
     scan_transpiler.options.output_dir = Box::default();
     scan_transpiler.options.tree_shaking = false;
+    // A test can set `process.env.NODE_ENV`, so no branch on it is dead.
+    scan_transpiler.options.env.behavior =
+        bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+    // The loader is shared with the tests, which must not get `.env.production`.
+    scan_transpiler.options.env.disable_default_env_files = true;
     scan_transpiler.configure_from_tsconfig();
     let _ = scan_transpiler.configure_defines();
     // `Transpiler::init` already projected resolver.opts, so sync only the

@@ -357,6 +357,17 @@ function checkDestination(stream: any): void {
   if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
 }
 
+/** Like `failsForSecureContext`. */
+function failsForWrappedStream(socket: any, stream: unknown): boolean {
+  try {
+    checkDestination(stream);
+    return false;
+  } catch (refusal) {
+    process.nextTick(() => socket.destroy(refusal));
+    return true;
+  }
+}
+
 function checkSource(stream: any): void {
   if (stream && refusesThisThread(stream) && checksOwner(stream.pipe) && checksOwner(stream[Symbol.asyncIterator]))
     checkOwner(stream, "A stream");
@@ -490,6 +501,7 @@ export default {
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,
+  failsForWrappedStream,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
   markAsCheckingOwner,

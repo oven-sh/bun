@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isWindows, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -10,6 +11,11 @@ async function run(cmd: string[], env = {}) {
 }
 
 const printing = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+const moving = {
+  BUN_JSC_useJSThreadMigration: "1",
+  BUN_JSC_jsThreadsMoveAtEveryWait: "1",
+  BUN_JSC_jsThreadCarriers: "4",
+};
 const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
 
 describe.each([
@@ -47,6 +53,10 @@ describe.each([
       "eachIsSynchronizationPointOfLastIndex",
       "conversionUnderLockSeesNewMethod",
       "threadLocalsAreApart",
+      "readsOfUnsetThreadLocalsAreFree",
+      "threadLocalsKeepTheirValues",
+      "threadLocalsAreFoundWhileTheyMove",
+      "threadLocalsFollowTheirThread",
       "atomicsAgreeWithRuntime",
       "atomicsLoseNoUpdate",
       "atomicsOnNeighboringBytes",
@@ -60,6 +70,36 @@ describe.each([
       const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
       expect(await run([executable(), "sleeperIsHandedTheLock"], env)).toEqual(printing("sleeperIsHandedTheLock\n"));
     });
+
+    test.skipIf(isArm64 && isHardened)("threadLocalsFollowTheirThread, moving", async () => {
+      const name = "threadLocalsFollowTheirThread";
+      const env = { ...moving, BUN_JSC_logJSThreadScheduler: "1" };
+      const { stdout, stderr, exitCode } = await run([executable(), name], env);
+      expect({ stdout, exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
+      expect(Number(/ (\d+) moved,/.exec(stderr)?.[1])).toBeGreaterThan(0);
+    });
+  });
+
+  test("a ThreadLocal is used in line beside stores to the value of objects that nobody knows", async () => {
+    const source = `
+      const local = new ThreadLocal();
+      const box = JSON.parse('{ "value": 1 }');
+      box.value = 2;
+      Object.defineProperty(box, process.argv[2] ?? "other", { get: () => 3 });
+      const count = () => {
+        local.value ??= 0;
+        for (let i = 0; i < 100; i++) local.value = local.value + 1;
+        return local.value;
+      };
+      console.log(new Thread(count).join(), box.value, box.other);
+    `;
+    using dir = tempDir("threads-compiled-thread-locals", { "main.mjs": source });
+    const [main, program] = ["main.mjs", isWindows ? "main.exe" : "main"].map(name => join(String(dir), name));
+    const built = await run([bunExe(), "compile", ...flags, main, "--explain=statistics", "--outfile", program]);
+    expect(built.stdout + built.stderr).toMatch(/^ThreadLocalsReadInLine [1-9]/m);
+    expect(built.stdout + built.stderr).toMatch(/^ThreadLocalsWrittenInLine [1-9]/m);
+    expect(built.exitCode).toBe(0);
+    expect(await run([program])).toEqual(printing("100 2 3\n"));
   });
 
   describe("a time limit", () => {
@@ -149,11 +189,6 @@ describe.each([
 
   describe("tables with owners, and of Threads that move", () => {
     const executable = compiled("compiled-moving-tables-fixture.js");
-    const moving = {
-      BUN_JSC_useJSThreadMigration: "1",
-      BUN_JSC_jsThreadsMoveAtEveryWait: "1",
-      BUN_JSC_jsThreadCarriers: "4",
-    };
     test.each([
       ["ownerGrowsTableUnderSteps", "staying", {}],
       ["substringsAreFoundUnderTags", "staying", {}],

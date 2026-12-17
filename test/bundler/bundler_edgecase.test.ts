@@ -640,23 +640,21 @@ describe("bundler", () => {
   itBundled("edgecase/PackageJSONDefaultConditionImport", {
     files: {
       "/entry.js": /* js */ `
-        import React from 'boop'
+        import React from 'react'
         console.log(React)
       `,
-      // NOTE: this test fails if the package name is "react"
-      // most likely an issue with commonjs unwrapping.
-      "/node_modules/boop/package.json": /* json */ `
+      "/node_modules/react/package.json": /* json */ `
         {
-          "name": "boop",
+          "name": "react",
           "exports": {
             ".": {
               "react-server": "./ignore.js",
-              "default": "./boop.js"
+              "default": "./react.js"
             }
           }
         }
       `,
-      "/node_modules/boop/boop.js": /* js */ `
+      "/node_modules/react/react.js": /* js */ `
         export default 123
       `,
     },
@@ -664,6 +662,20 @@ describe("bundler", () => {
       stdout: "123",
     },
   });
+  for (const [name, impl] of Object.entries({
+    ESM: `export const useState = 1; export default { useState }`,
+    CommonJS: `module.exports = { useState: 1 }`,
+  })) {
+    itBundled(`edgecase/ReactIsAnESModuleThatReExports${name}`, {
+      files: {
+        "/entry.js": `import React, { useState } from "react"; console.log(React.useState, useState)`,
+        "/node_modules/react/package.json": `{ "name": "@preact/compat", "version": "18.3.1", "exports": "./index.mjs" }`,
+        "/node_modules/react/index.mjs": `export * from "impl"; export { default } from "impl"`,
+        "/node_modules/impl/index.js": impl,
+      },
+      run: { stdout: "1 1" },
+    });
+  }
   itBundled("edgecase/TSConfigPathsStarOnlyInLeft", {
     files: {
       "/entry.ts": /* ts */ `

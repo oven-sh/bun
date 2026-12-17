@@ -48,3 +48,10 @@ test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wai
 test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wait for its own mock > while the test loads a module that waits for that and imports the mock too
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
+# These: plain also releases the modules that called import() for what a mock changed. Compiled finds no such call.
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > in a CommonJS module
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > of an importer of the mock
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > of the mock
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > stays loaded when no mock has reached it
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > when the factory is still running as the file ends
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that keeps the result of import() > when the test file has removed the mock itself

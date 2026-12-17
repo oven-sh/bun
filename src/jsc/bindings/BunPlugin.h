@@ -171,6 +171,10 @@ public:
         VirtualModuleMap moduleMocksBeingLoaded = {};
         // Modules that vi.importActual() was the first to load, under their own key because nothing mocked them yet.
         WTF::HashSet<String> loadedByImportActual = {};
+        // For each module: the modules that called import() for it. The loader keeps no such edge.
+        WTF::HashMap<String, WTF::HashSet<String>> importCallers = {};
+        // Those of a module that was evicted while the test file ran. The file may use them until it ends.
+        WTF::HashSet<String> importCallersToEvict = {};
         // Files whose module under the original's key became the original of a mock, with the test file that has the mock.
         WTF::HashMap<String, unsigned> filesWithRestoredOriginal = {};
         // Files that were mocked while an earlier module was under the original's key, with the test file that mocked them. When it ends, `bun test` gives that module the key back.
@@ -216,6 +220,8 @@ public:
             loadRootFetches.clear();
             moduleMocksBeingLoaded.clear();
             loadedByImportActual.clear();
+            importCallers.clear();
+            importCallersToEvict.clear();
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();
@@ -435,6 +441,7 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 #endif
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
+void noteImportCall(Zig::GlobalObject*, JSC::JSModuleLoader*, const String& caller, const String& key);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 }

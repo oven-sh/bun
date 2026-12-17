@@ -44,15 +44,18 @@ pub(crate) fn run_steps_beside<A: Send, B>(
         move || run_timed(on_another_thread),
         move || run_timed(on_this_thread),
     );
+    end_steps_beside(steps, names, [first_time, second_time]);
+    (first, second)
+}
+
+fn end_steps_beside(steps: &mut StepClock, names: [&str; 2], times: [Duration; 2]) {
     if steps.logs() {
-        let [first_time, second_time] =
-            [first_time, second_time].map(|time| time.as_secs_f64() * 1000.0);
+        let [first_time, second_time] = times.map(|time| time.as_secs_f64() * 1000.0);
         steps.end(&format!(
             "{} ({first_time:.3} ms) beside {} ({second_time:.3} ms)",
             names[0], names[1]
         ));
     }
-    (first, second)
 }
 
 #[cfg(test)]

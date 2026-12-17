@@ -1,0 +1,201 @@
+// CommonJS files run in the order in which the import statements stand, like in Node.js, however long each takes to transpile.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+// Transpiling this takes longer than loading every other file here.
+const long = Array.from({ length: 6000 }, (_, i) => `function f${i}(a, b) { return a * ${i} + b; }`).join("\n");
+const says = (name: string) => `console.log("${name}"); exports.value = "${name}";\n`;
+
+const programs: [title: string, files: Record<string, string>, printed: string][] = [
+  [
+    "two files",
+    { "main.mjs": `import "./a.cjs"; import "./b.cjs";`, "a.cjs": says("a") + long, "b.cjs": says("b") },
+    "a b",
+  ],
+  [
+    "with names",
+    {
+      "main.mjs": `import { value as a } from "./a.cjs"; import b from "./b.cjs"; console.log(a + b.value);`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+    },
+    "a b ab",
+  ],
+  [
+    "one of them exported again",
+    {
+      "main.mjs": `import "./a.cjs"; export { value } from "./b.cjs"; import "./c.cjs"; export * from "./d.cjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b") + long,
+      "c.cjs": says("c") + long,
+      "d.cjs": says("d"),
+    },
+    "a b c d",
+  ],
+  [
+    "behind an ES module",
+    {
+      "main.mjs": `import "./module.mjs"; import "./c.cjs";`,
+      "module.mjs": `import "./below.mjs"; import "./b.cjs";\n` + long,
+      "below.mjs": `import "./a.cjs";\n` + long,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+      "c.cjs": says("c"),
+    },
+    "a b c",
+  ],
+  [
+    "one that two ES modules import",
+    {
+      "main.mjs": `import "./first.mjs"; import "./b.cjs"; import "./second.mjs";`,
+      "first.mjs": `import "./a.cjs";\n` + long,
+      "second.mjs": `import "./a.cjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b"),
+    },
+    "a b",
+  ],
+  [
+    "in a cycle",
+    {
+      "main.mjs": `import "./first.mjs"; import "./b.cjs";`,
+      "first.mjs": `import "./second.mjs";\n` + long,
+      "second.mjs": `import "./first.mjs"; import "./b.cjs"; import "./a.cjs"; import "./main.mjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b") + long,
+    },
+    "b a",
+  ],
+  [
+    "a new one in front of one that the importer asks for too",
+    {
+      "main.mjs": `import "./module.mjs"; import "./b.cjs";`,
+      "module.mjs": `import "./a.cjs"; import "./b.cjs";`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+    },
+    "a b",
+  ],
+  [
+    "below a module that a slower one imports too",
+    {
+      "main.mjs": `import "./slow.mjs"; import "./fast.mjs"; import "./last.mjs";`,
+      "slow.mjs": `import "./shared.mjs";\n` + long,
+      "fast.mjs": `import "./b.cjs"; import "./a.cjs";`,
+      "last.mjs": `import "./shared.mjs";`,
+      "shared.mjs": `import "./a.cjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b"),
+    },
+    "a b",
+  ],
+  [
+    "behind import()",
+    {
+      "main.mjs": `await import("./module.mjs");`,
+      "module.mjs": `import "./a.cjs"; import "./b.cjs";`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+    },
+    "a b",
+  ],
+  [
+    "that require() others",
+    {
+      "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+      "a.cjs": `require("./b.cjs"); require("./module.mjs");` + says("a") + long,
+      "b.cjs": says("b"),
+      "module.mjs": `import "./b.cjs"; import "./c.cjs";`,
+      "c.cjs": says("c"),
+    },
+    "b c a",
+  ],
+];
+
+async function run(args: string[], files: Record<string, string>, env: Record<string, string> = {}) {
+  using dir = tempDir("commonjs-import-order", files);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    env: { ...bunEnv, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0", ...env },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout: stdout.trim().split("\n").join(" "), stderr, exitCode };
+}
+
+test.concurrent.each(programs)("CommonJS files run in the order of their imports: %s", async (_, files, printed) => {
+  expect(await run(["main.mjs"], files)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each(programs)("transpiled on one thread: %s", async (_, files, printed) => {
+  const env = { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1" };
+  expect(await run(["main.mjs"], files, env)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each(programs)("with a compile cache: %s", async (_, files, printed) => {
+  using cache = tempDir("compile-cache", {});
+  const env = { NODE_COMPILE_CACHE: String(cache) };
+  expect(await run(["main.mjs"], files, env)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", async extension => {
+  const files = {
+    "plugin.js": `
+      const { readFileSync } = require("fs");
+      Bun.plugin({
+        name: "reads",
+        setup(build) {
+          build.onLoad({ filter: /\\.${extension}$/ }, ({ path }) => ({ contents: readFileSync(path, "utf8"), loader: "js" }));
+        },
+      });
+    `,
+    "main.mjs": `import "./module.mjs"; import "./c.cjs"; import "./other.mjs"; import "./e.cjs";`,
+    "module.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "other.mjs": `import "./b.cjs"; import "./d.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+    "c.cjs": says("c"),
+    "d.cjs": says("d"),
+    "e.cjs": says("e"),
+  };
+  const result = await run(["--preload", "./plugin.js", "main.mjs"], files);
+  expect(result).toEqual({ stdout: "a b c d e", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a plugin imports a module while a file is asked for", async () => {
+  const files = {
+    "plugin.js": `
+      Bun.plugin({
+        name: "imports",
+        setup(build) {
+          build.onLoad({ filter: /a\\.cjs$/ }, () => void import("./other.mjs"));
+        },
+      });
+    `,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "other.mjs": `export {};`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  const result = await run(["--preload", "./plugin.js", "main.mjs"], files);
+  expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("the test files of a run with --isolate", async () => {
+  const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
+  const files = {
+    "1.test.mjs": testFile,
+    "2.test.mjs": testFile,
+    "main.mjs": `import "./module.mjs"; import "./b.cjs";`,
+    "module.mjs": `import "./a.cjs";`,
+    "a.cjs": says("a"),
+    "b.cjs": says("b"),
+  };
+  const { stdout, exitCode } = await run(["test", "--isolate"], files);
+  expect({ printed: stdout.replace(/^bun test \S+ \S+ /, "").split(/\s+/), exitCode }).toEqual({
+    printed: ["a", "b", "a", "b"],
+    exitCode: 0,
+  });
+});

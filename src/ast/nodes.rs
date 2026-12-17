@@ -1079,6 +1079,35 @@ pub struct PropertyUse {
     pub is_call_target: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<PropertyUse>() == 8);
+
+/// The type `X.a.b` in decorator metadata is a property use of `X` with a key of its own, since it may name no value.
+/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
+pub mod dotted_type {
+    use crate::{Expr, ExprData};
+
+    /// In front of each name. An ordinary read whose name starts with it (a define need not be UTF-8) is not recorded.
+    const DOT: &[u8] = b"\xFF";
+
+    pub fn key(mut value: Expr) -> Vec<u8> {
+        let mut key = Vec::new();
+        while let ExprData::EDot(dot) = value.data {
+            key = [DOT, dot.name.slice(), &key].concat();
+            value = dot.target;
+        }
+        key
+    }
+
+    /// `a` and `b`, or `None` for the key of an ordinary read.
+    pub fn names(key: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+        Some(bun_core::strings::split(key.strip_prefix(DOT)?, DOT))
+    }
+
+    pub fn first_name(key: &[u8]) -> Option<&[u8]> {
+        names(key)?.next()
+    }
+}
+
 impl Default for Part {
     fn default() -> Self {
         Self {

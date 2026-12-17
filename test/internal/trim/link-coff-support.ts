@@ -165,7 +165,9 @@ const debugDirectory = 6;
 const debugEntryBytes = 28;
 const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
-const maxSectionCount = 96;
+const canBeRead = 0x4000_0000;
+// Tools that start a program through Detours handle no more.
+const maxSectionCount = 32;
 const cutSectionName = ".trimmed";
 export const stateBytes = 536;
 export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
@@ -176,6 +178,13 @@ const alignUp = (value: number, alignment: number) => Math.ceil(value / alignmen
 const virtualExtentOf = (section: PeSection) => Math.max(section.virtualSize || section.rawSize, 1);
 const contains = (section: PeSection, address: number) => section.address <= address && address < section.address + virtualExtentOf(section);
 const isCut = (section: PeSection) => section.name === cutSectionName;
+const canBeWritten = 0x8000_0000;
+// Read-only data goes on in memory over what is cut behind it.
+const cutEndOf = (section: PeSection): PeSection[] => {
+  const size = virtualExtentOf(section) - section.rawSize;
+  if (isCut(section) || size <= 0 || section.characteristics & canBeWritten) return [];
+  return [{ ...section, address: section.address + section.rawSize, virtualSize: size, rawSize: 0 }];
+};
 
 function expectContiguousSections(pe: PeFile) {
   let nextAddress = pe.sections[0]!.address;
@@ -196,7 +205,7 @@ function expectSectionCharacteristics(trimmed: PeFile, original: PeFile) {
   for (const section of trimmed.sections) {
     if (isCut(section)) {
       const { rawSize, rawPointer, characteristics } = section;
-      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: 0 });
+      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: canBeRead });
       continue;
     }
     const source = original.sections.find(candidate => contains(candidate, section.address))!;
@@ -257,7 +266,7 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   expect(trimmed.sections.length).toBeLessThanOrEqual(maxSectionCount);
   expectContiguousSections(trimmed);
   expectSectionCharacteristics(trimmed, original);
-  const cutSections = trimmed.sections.filter(isCut);
+  const cutSections = [...trimmed.sections.filter(isCut), ...trimmed.sections.flatMap(cutEndOf)];
   expectNoRelocationIn(cutSections, trimmed);
   const codeViewEntries = expectCodeViewEntries(trimmed);
 

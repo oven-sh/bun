@@ -14,10 +14,10 @@ use bun_sema::resolve::{
     get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
     mangle_scoped, match_pattern, split_package_name,
 };
-use bun_sema::util::SharedSort;
+use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportKind, ImportedDefault, Target, Written, export_value,
-    write_imports,
+    Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Written,
+    assigns_untyped_import, export_only_the_value, write_imports,
 };
 use bun_sema_driver::host::{package_around, to_native};
 
@@ -126,6 +126,9 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
+    let files: BTreeMap<&[u8], &Declarations> = (placed.iter())
+        .map(|placed| (&placed.file.source[..], &placed.file.declarations))
+        .collect();
     warn_about_missing_types(&placed, log);
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
@@ -138,6 +141,11 @@ pub(crate) fn add_declaration_files(
         };
         let write = |it: &Import| written_import(it, path, &paths);
         let mut text = write_imports(text, imports, module_format, &write);
+        if file.declarations.has_export_assignment
+            && assigns_untyped_import(&file.declarations, &|it| files.get(it).copied())
+        {
+            export_only_the_value(&mut text);
+        }
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
         if let Some(outdir) = outdir.filter(|_| is_marked) {
@@ -157,7 +165,7 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
         return;
     }
     let paths: BTreeSet<&[u8]> = placed.iter().map(|it| &it.path[..]).collect();
-    let mut warned = BTreeSet::new();
+    let mut warned = FxHashSet::default();
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
         let Placed { path, file, .. } = &placed[index];
         let Declarations { text, imports, .. } = &file.declarations;
@@ -167,17 +175,13 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
             };
             let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             let directory = bun_paths::dirname(path).filter(|_| is_relative(specifier));
-            if !warned.insert((directory, specifier)) {
+            if !warned.insert((directory, specifier, std::mem::discriminant(&import.lost))) {
                 continue;
             }
             let is_asset = is_relative(specifier)
                 && bun_paths::extension(specifier).len() > 1
                 && !has_types(specifier)
                 && !matches!(why, Untyped::Source(_));
-            let lost = match is_asset {
-                true => "",
-                false => "They also lose inherited members and what \"export *\" passes on. ",
-            };
             let named = |rest: &[u8]| {
                 let named = Path::join(&[directory.unwrap_or_default(), specifier, rest]);
                 named.into_portable().as_bytes().to_vec()
@@ -190,19 +194,23 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
             let names_other_types =
                 is_relative(specifier) && types.iter().any(|it| paths.contains(&it[..]));
             let path = quote(path);
-            let effect = format!("{lost}Without \"skipLibCheck\", they get an error in {path}");
-            let (for_what, or_wrong, effect) = match why {
-                // They can have the file.
-                Untyped::Loaded => (" for this import attribute", " or the wrong types", None),
-                _ if names_other_types => ("", " or the wrong types", None),
-                _ => ("", "", Some(effect)),
+            let error = format!("Without \"skipLibCheck\", they also get an error in {path}");
+            let lost = match &import.lost {
+                Lost::Types => "get \"any\" for it".into(),
+                Lost::Inherited(heir) => format!("can't use what {} inherits from it", quote(heir)),
+                Lost::Exports => "can't import what \"export *\" takes from it".into(),
             };
-            let notes = [effect, how_to_add_types(why, specifier, is_asset)];
+            let wrong = || "get \"any\" or the wrong types for it".into();
+            let (for_what, effect, error) = match why {
+                // They can have the file.
+                Untyped::Loaded => (" for this import attribute", wrong(), None),
+                _ if names_other_types => ("", wrong(), None),
+                _ => ("", lost, Some(error)),
+            };
+            let notes = [error, how_to_add_types(why, specifier, is_asset)];
             let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
             let specifier = quote(specifier);
-            let text = format!(
-                "{specifier} has no types{for_what}, so your users get \"any\"{or_wrong} for it"
-            );
+            let text = format!("{specifier} has no types{for_what}, so your users {effect}");
             log.add_and_count(Msg {
                 kind: Kind::Warn,
                 data: Data {
@@ -423,12 +431,10 @@ fn forward(
     if !default.is_empty() {
         let keyword: &[u8] = if is_assigned { b"=" } else { b"default" };
         text.add_import(b"import value = require(", &file.source, b");\n");
-        match is_assigned && file.declarations.has_untyped_default && !has_export_assignment {
-            true => text.add(&[&export_value(default, &text.text)[..], b"\n"].concat()),
-            false => text.add(&[b"export ", keyword, b" ", default, b";\n"].concat()),
-        }
+        text.add(&[b"export ", keyword, b" ", default, b";\n"].concat());
     }
     if is_assigned {
+        text.has_export_assignment = true;
         return text;
     }
     let has_star = !bundle.exports.is_commonjs

@@ -1341,7 +1341,17 @@ class WebSocket extends EventEmitter {
   }
 
   send(data: any, options?: SendOptions | SendCallback, cb?: SendCallback): void {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
+    if (USES_THREADS) {
+      try {
+        require("internal/threads").checkOwner(this, "A WebSocket");
+      } catch (error) {
+        // engine.io waits for `cb` before it sends anything else, so a reply that reports this error never leaves.
+        require("internal/process/shared_stdio").warnOnce(
+          'A WebSocket of the "ws" package refused a message because it belongs to another thread. With Socket.IO, call emit() on the thread of the connection',
+        );
+        throw error;
+      }
+    }
     if (this.readyState === CONNECTING) {
       throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
     }

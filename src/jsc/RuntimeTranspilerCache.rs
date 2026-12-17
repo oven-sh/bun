@@ -100,7 +100,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 62: A variable named `undefined` does not change how `NaN` is printed.
 /// Version 63: The source map has the position of the call of an immediately called function.
 /// A call of `module.require` makes a file CommonJS, and "type": "commonjs" in package.json is not for `.mjs` and `.mts` files.
-const EXPECTED_VERSION: u32 = 63;
+/// Version 64: `module.require()` stays next to another variable named `require`.
+const EXPECTED_VERSION: u32 = 64;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

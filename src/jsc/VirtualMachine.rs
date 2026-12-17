@@ -1371,7 +1371,7 @@ impl VirtualMachine {
     /// `EventTarget`'s dispatch) and JSC discards microtasks. Both the
     /// ordinary teardown (after the stop phase) and a parent-terminated
     /// worker's exit (before it) go through here.
-    fn forbid_script(&self) {
+    pub(crate) fn forbid_script(&self) {
         Zig__GlobalObject__forbidExecution(self.global());
         self.handle.stop();
     }
@@ -2956,6 +2956,9 @@ impl VirtualMachine {
         let mut args = core::mem::take(&mut opts.transform_options);
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
         args.target = Some(bun_options_types::schema::api::Target::Bun);
+        if bun_core::js_threads::enabled() {
+            bun_core::js_threads::add_condition(&mut args.conditions);
+        }
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
         // Options that can be wrong are reported before the program runs.
         let defers_transpiler = !matches!(opts.thread, VmThread::Auxiliary)

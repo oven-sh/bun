@@ -176,6 +176,7 @@ try {
   Bun.spawnSync([tool]);
 } catch (error) {
   console.log(error.code, error.dest, error.path === tool);
+  console.log(error.message.split(". ").at(-1));
 }
 const { execFile, spawn } = require("node:child_process");
 execFile(tool, error => {
@@ -198,7 +199,8 @@ execFile(tool, error => {
       const folder = join(String(dir), name);
       const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
       const said = `${code} ${folder}`;
-      expect(ran).toEqual({ stdout: `${said} true\n${said}\n${said}\n`, stderr: "", exitCode: 0 });
+      const advice = "Set BUN_TMPDIR or TMPDIR to another folder";
+      expect(ran).toEqual({ stdout: `${said} true\n${advice}\n${said}\n${said}\n`, stderr: "", exitCode: 0 });
     }
   }, 120_000);
 

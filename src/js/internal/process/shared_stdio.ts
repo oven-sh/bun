@@ -23,17 +23,27 @@ function writeForConsole(data: any): number | Promise<number> {
 function createSinkOfConsole(): any {
   function write(data: any) {
     const written = writeOutput(data);
-    return typeof written === "number" ? written : Buffer.byteLength(data);
+    if (typeof written === "number") return written;
+    // It has failed at once, so no other write has this promise.
+    if ($peekPromiseStatus(written) === 2) {
+      $pokePromiseAsHandled(written);
+      throw $peekPromiseSettledValue(written);
+    }
+    return Buffer.byteLength(data);
   }
   return { write, flush() {} };
 }
 
 /** Not with process.emitWarning(): no tick runs during an exit, and a listener may use the same stream. */
-function warnOfDroppedMessage(): void {
+function warnOnce(message: string): void {
   // --no-warnings leaves out the default listener.
-  if (process.listenerCount("warning") === 0 || require("internal/threads").hasWarned("Console")) return;
-  const written = writeError("Warning: A Console dropped a message because its stream belongs to another thread\n");
+  if (process.listenerCount("warning") === 0 || require("internal/threads").hasWarned(message)) return;
+  const written = writeError(`Warning: ${message}\n`);
   if (typeof written !== "number") written.$then(undefined, () => {});
+}
+
+function warnOfDroppedMessage(): void {
+  warnOnce("A Console dropped a message because its stream belongs to another thread");
 }
 
 /**
@@ -234,4 +244,11 @@ function createStreamOfWorker(
   return stream;
 }
 
-export default { writeForConsole, createSink, createSinkOfConsole, warnOfDroppedMessage, createStreamOfWorker };
+export default {
+  writeForConsole,
+  createSink,
+  createSinkOfConsole,
+  warnOnce,
+  warnOfDroppedMessage,
+  createStreamOfWorker,
+};

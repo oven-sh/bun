@@ -29,6 +29,11 @@ static Structure* sqlErrorStructure(VM& vm, Zig::GlobalObject* realm, SQLErrorCl
     if (auto* structure = slot.get())
         return structure;
 
+    // In a compiled program the first requireId() takes a claim for the current Thread, even if the module is loaded.
+    // There is none while the VM of a Thread closes its sockets in teardown, and no script sees the error.
+    if (vm.isThreadVM() && vm.executionForbidden()) [[unlikely]]
+        return ErrorInstance::createStructure(vm, realm, jsNull());
+
     // The adapter that makes the error has loaded this module, so no JavaScript runs here.
     JSValue constructor = isMySQL ? BUN_REQUIRE_INTERNAL_MODULE(realm, InternalSqlErrors, "bun:sql", "MySQLError"_s) : BUN_REQUIRE_INTERNAL_MODULE(realm, InternalSqlErrors, "bun:sql", "PostgresError"_s);
     RETURN_IF_EXCEPTION(scope, nullptr);

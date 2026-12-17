@@ -133,6 +133,7 @@ pub(crate) mod js_bundler {
         pub(crate) source_map: options::SourceMapOption,
         pub(crate) public_path: OwnedString,
         pub(crate) conditions: StringSet,
+        pub(crate) asks_for_js_threads: bool,
         pub(crate) packages: options::PackagesOption,
         pub(crate) format: options::Format,
         pub(crate) bytecode: bool,
@@ -217,6 +218,7 @@ pub(crate) mod js_bundler {
                 source_map: options::SourceMapOption::None,
                 public_path: OwnedString::default(),
                 conditions: StringSet::default(),
+                asks_for_js_threads: false,
                 packages: options::PackagesOption::Bundle,
                 format: options::Format::Esm,
                 bytecode: false,
@@ -1556,7 +1558,10 @@ pub(crate) mod js_bundler {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
                         is_root_written = true;
-                        break 'brk slice;
+                        break 'brk match slice.slice() {
+                            b"" => Utf8Bytes::Borrowed(b"."),
+                            _ => slice,
+                        };
                     }
 
                     let entry_points = this.entry_points.keys();
@@ -1987,6 +1992,9 @@ pub(crate) mod js_bundler {
 
                         compile.outfile.append_slice_exact(outfile);
                     }
+
+                    this.asks_for_js_threads =
+                        compile_options::asks_for_js_threads(&compile.exec_argv.list);
                 } else {
                     compile.aot = None;
                 }

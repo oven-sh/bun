@@ -1176,3 +1176,38 @@ describe("bun compile", () => {
     });
   });
 });
+
+// The main thread may give up before the timeout fires. It must not exit as if the module had finished.
+test.concurrent.each([
+  ["ends the process", "", 1],
+  ["ends a process that has other work", "setInterval(() => {}, 100_000);", 1],
+  [
+    "reaches a listener",
+    `process.once("uncaughtException", error => (console.error(error), (process.exitCode = 7)));`,
+    7,
+  ],
+])("an error of an entry point that is resumed while the main thread gives up on it %s", async (_, setup, code) => {
+  const source = `
+    // The main thread looks through these between its last look at other threads and giving up.
+    const never = (globalThis.never = new Promise(() => {}));
+    const plugins = [{ name: "waits", setup: () => never }];
+    for (let i = 0, end = performance.now() + 700; i < 15_000 && performance.now() < end; i++)
+      Bun.build({ entrypoints: ["./main.js"], plugins });
+    const { promise, resolve } = Promise.withResolvers();
+    await Bun.sleep(1);
+    const due = new Thread(() => {
+      AbortSignal.timeout(20).onabort = () => setTimeout(resolve, 20);
+      return performance.now() + 20;
+    }).join();
+    await Bun.sleep(2);
+    while (performance.now() < due - 0.1);
+    await promise;
+    ${setup}
+    throw new Error("thrown " + "late");`;
+  for (let round = 0; round < 2; round++) {
+    const { stderr, exitCode } = await run(source, { exitsWithLiveVM: true });
+    const gaveUp = /unsettled top-level await|never finished/.test(stderr);
+    if (!gaveUp) expect(stderr).toContain("thrown late");
+    expect(exitCode).toBeOneOf(gaveUp ? [13, code] : [code]);
+  }
+});

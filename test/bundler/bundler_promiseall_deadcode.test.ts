@@ -86,7 +86,16 @@ describe("bundler", () => {
             throw err[0];
           return res;
         };
-        var __promiseAll = (args) => Promise.all(args);
+        var __promiseAll = (args) => {
+          var started = [];
+          try {
+            for (var it of args)
+              started.push(typeof it === "function" ? it() : it);
+          } catch (e) {
+            started.push(Promise.reject(e));
+          }
+          return Promise.all(started);
+        };
 
         // StoreDependencyAsync.ts
         var somePromise;
@@ -150,7 +159,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=EC06AF730CDED85364756E2164756E21
+        //# debugId=9E2F4E2D3F4AD94F64756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);

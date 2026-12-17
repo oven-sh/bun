@@ -561,6 +561,31 @@ fn select_shard_by_reach(
     write
 }
 
+// The process that compiles does not know yet whether the tests have threads, and its own setting says nothing about them.
+fn with_threads_condition<R>(
+    vm: &VirtualMachine,
+    ctx: &crate::cli::command::ContextData,
+    matches: bool,
+    resolve: impl FnOnce() -> R,
+) -> R {
+    use bun_core::js_threads::CONDITION;
+    let replace = |matches: bool| {
+        vm.transpiler.with_mut(|t| {
+            let conditions = &mut t.resolver.opts.conditions.import;
+            let did_match = conditions.contains_key(CONDITION);
+            conditions.swap_remove(CONDITION);
+            if matches {
+                conditions.insert(CONDITION, ());
+            }
+            did_match
+        })
+    };
+    let did_match = replace(matches || ctx.args.conditions.iter().any(|it| **it == *CONDITION));
+    let result = resolve();
+    replace(did_match);
+    result
+}
+
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
 fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
     let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
@@ -2589,13 +2614,15 @@ pub(crate) struct TestCommand;
 unsafe extern "C" {
     /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
     /// writes would keep the first file's global object alive.
-    safe fn Bun__zeroStackOfStartup();
+    safe fn Bun__zeroStackForTestCommand();
 }
 
 impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
 
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         Output::IS_GITHUB_ACTION.store(
@@ -2850,7 +2877,7 @@ impl TestCommand {
             // Worker mode: skip discovery; files arrive over stdin and
             // results go out over fd 3. Never returns.
             crate::run_command::start_profilers(vm, ctx);
-            Bun__zeroStackOfStartup();
+            Bun__zeroStackForTestCommand();
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
 
@@ -3040,7 +3067,12 @@ impl TestCommand {
                 let is_compiled =
                     run_compiled::is_requested(ctx) || run_compiled::runs_compiled_code();
                 if is_compiled && shard.count > 1 {
-                    write = select_shard_by_reach(vm, ctx, test_files, *shard, timings);
+                    write = with_threads_condition(
+                        vm,
+                        ctx,
+                        bun_core::js_threads::is_requested(),
+                        || select_shard_by_reach(vm, ctx, test_files, *shard, timings),
+                    );
                 } else if let Some(timings) = timings {
                     write = timings.select_shard(test_files, *shard);
                 } else {
@@ -3115,13 +3147,20 @@ impl TestCommand {
             if has_window {
                 entry_points.push(make_stand_in_for_window());
             }
-            let preloads = find_files_of_preloads(vm, &ctx.preloads);
+            let preloads = [false, true].map(|matches| {
+                with_threads_condition(vm, ctx, matches, || {
+                    find_files_of_preloads(vm, &ctx.preloads)
+                })
+            });
             if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
                 aot.replaced_by_tests = find_what_tests_replace(has_window);
                 aot.replaced_by_tests.test_files =
                     test_files.iter().map(|path| (**path).to_vec()).collect();
-                aot.replaced_by_tests.preloads =
-                    preloads.iter().map(|path| path.to_vec()).collect();
+                aot.replaced_by_tests.preloads = preloads
+                    .iter()
+                    .flatten()
+                    .map(|path| path.to_vec())
+                    .collect();
             }
             run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
@@ -3177,7 +3216,7 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
-                Bun__zeroStackOfStartup();
+                Bun__zeroStackForTestCommand();
                 Self::run_all_tests(reporter, vm, test_files);
             }
         }

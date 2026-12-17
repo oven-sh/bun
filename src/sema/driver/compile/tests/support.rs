@@ -499,6 +499,34 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     (walks.into_inner(), codes)
 }
 
+/// The files that `Request::after_file` is called for, each with whether that was on a thread of the pool.
+pub(super) fn visits_of_bun_check(
+    files: &[(&str, &str)],
+    visits_unchecked_files: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let visits = Guarded::new(Vec::new());
+    let after_file = |checker: &mut Checker<'_, '_>, file: FileId| {
+        let path = checker.file_path(file).to_vec();
+        visits.lock().push((path, crate::is_pool_thread()));
+    };
+    let request = Request {
+        plan_options: PlanOptions {
+            visits_unchecked_files,
+            ..PlanOptions::default()
+        },
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    check_project(&disk, project, &request, Report::default(), Instant::now());
+    let mut visits = std::mem::take(&mut *visits.lock());
+    visits.sort();
+    visits
+}
+
 /// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
 /// says, and what it reports.
 pub(super) fn rechecks_of_bun_check(

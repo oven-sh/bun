@@ -13,7 +13,9 @@ const program = `const which = process.argv[2], size = 40 * 1024 * 1024;
 const decoder = new TextDecoder(), fatal = new TextDecoder("utf-8", { fatal: true }), encoder = new TextEncoder();
 function bytes(changes) { const made = new Uint8Array(size).fill(97); for (const [at, byte] of changes) made[(at + size) % size] = byte; return made; }
 const held = [];
-function full(value) { for (const step of [64, 16]) try { for (;;) held.push(new Uint8Array(step << 20)); } catch {} ${fillsStrings}return value; }
+// The last step can leave too little for one block of cells. Shrinking gives pages back to the kernel, which freeing does not.
+const reserve = new ArrayBuffer(4 << 20, { maxByteLength: 4 << 20 });
+function full(value) { for (const step of [64, 16]) try { for (;;) held.push(new Uint8Array(step << 20)); } catch {} ${fillsStrings}reserve.resize(0); return value; }
 const flat = text => { text.charCodeAt(3); return text; };
 function decoded(b) { let n = 0; for (let i = 0; i < 1 + (b.length & 0); i++) n += decoder.decode(b).length; return n; }
 function decodedStrictly(b) { let n = 0; for (let i = 0; i < 1 + (b.length & 0); i++) n += fatal.decode(b).length; return n; }

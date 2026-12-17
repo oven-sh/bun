@@ -1954,6 +1954,72 @@ describe("a var named like a parameter of a CommonJS module", () => {
   }
 });
 
+describe("a var named __dirname or __filename", () => {
+  // node:path of a browser bundle splits at "/" alone.
+  const ownFolder = String.raw`__dirname.split(/[\\/]/).pop()`;
+  const withoutPath = [
+    [
+      "a-value",
+      `var __dirname = "/own", __filename = "/own/a.js"; module.exports = __dirname + __filename;`,
+      "/own/own/a.js",
+    ],
+    ["assigned-later", `var __dirname; __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-closure", `var __dirname = "/own"; module.exports = (() => __dirname)();`, "/own"],
+    ["a-function", `var __dirname = "/own"; module.exports = f(); function f() { return __dirname; }`, "/own"],
+    ["after-a-call", `var now = Date.now(); var __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-computed-value", `var __dirname = ["", "own"].join("/"); module.exports = __dirname;`, "/own"],
+    ["no-exports", `var __dirname = "/own"; console.log(__dirname);`, "/own\n{}"],
+  ];
+  const withPath = [
+    ["no-value", `var __dirname; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "read-first",
+      `var first = ${ownFolder}; var __dirname = "/own"; module.exports = first + __dirname;`,
+      "own-folder/own",
+    ],
+    ["or", `var __dirname = __dirname || "/own"; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "typeof",
+      `var __dirname = typeof __dirname === "string" ? ${ownFolder} : "/own"; module.exports = __dirname;`,
+      "own-folder",
+    ],
+    ["joined", `var __dirname = require("path").join(__dirname, "sub"); module.exports = ${ownFolder};`, "sub"],
+    ["appended", `var __dirname; __dirname += "/sub"; module.exports = ${ownFolder};`, "sub"],
+    ["a-condition", `if (Date.now() < 0) { var __dirname = "/own"; } module.exports = ${ownFolder};`, "own-folder"],
+    ["a-loop", `for (var __dirname of []); module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "a-hoisted-function",
+      `var first = f(); var __dirname = "/own"; module.exports = first + __dirname; function f() { return ${ownFolder}; }`,
+      "own-folder/own",
+    ],
+    ["a-pattern", `var { __dirname } = { __dirname: "/own" }; module.exports = __dirname;`, "/own"],
+    ["an-assigned-pattern", `var __dirname; [__dirname] = ["/own"]; module.exports = __dirname;`, "/own"],
+    ["for-in", `for (var __filename in { own: 1 }); module.exports = __filename;`, "own"],
+  ];
+  for (const [rows, hasPath] of [
+    [withoutPath, false],
+    [withPath, true],
+  ] as const) {
+    for (const [name, source, expected] of rows) {
+      for (const target of ["browser", "node", "bun"] as const) {
+        itBundled(`cjs/VarOfPath-${name}-${target}`, {
+          target,
+          files: {
+            "/entry.js": `console.log(require("./own-folder/file.cjs"));`,
+            "/own-folder/file.cjs": source,
+          },
+          onAfterBundle(api) {
+            if (hasPath) return;
+            const withoutComments = api.readFile("/out.js").replace(/^\/\/.*$/gm, "");
+            expect(withoutComments).not.toContain("own-folder");
+          },
+          run: { stdout: expected },
+        });
+      }
+    }
+  }
+});
+
 describe("a CommonJS module that import()s itself and throws", () => {
   for (const minifySyntax of [false, true]) {
     itBundled(`cjs/ThrowingModuleImportsItself${minifySyntax ? "-minified" : ""}`, {

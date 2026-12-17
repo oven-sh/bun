@@ -82,7 +82,7 @@ impl Resolver<'_> {
     }
 
     fn import_meta_glob_in_package_imports(
-        &self,
+        &mut self,
         dir_info: &DirInfo,
         glob: &[u8],
     ) -> Option<GlobInDir> {
@@ -99,6 +99,7 @@ impl Resolver<'_> {
         let resolution = ESModule {
             conditions: &self.opts.conditions.import,
             debug_logs: None,
+            has_seen_threads_condition: self.has_seen_threads_condition.as_mut(),
             stack_check: bun_core::StackCheck::init(),
         }
         .resolve_imports(&specifier, &package_json.imports.as_ref()?.root);

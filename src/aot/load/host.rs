@@ -1033,6 +1033,10 @@ impl Host for LoadHost<'_> {
         paths
     }
 
+    fn note_threads_condition(&self) {
+        self.input.provider.note_threads_condition();
+    }
+
     fn log_steps_of_load(&self) -> Option<Box<dyn FnMut(&str) + '_>> {
         log_steps_of_load("")
     }
@@ -1816,7 +1820,7 @@ impl CodeHost for LoadHost<'_> {
             }
         }
         let has_flag = self.input.options.aot.asks_for_js_threads;
-        (has_flag || all.need_threads()).then(|| ThreadFacts {
+        (has_flag || self.input.provider.has_threads() || all.need_threads()).then(|| ThreadFacts {
             stored_names: all.stored_names(),
             files_with_pattern,
             has_flag,

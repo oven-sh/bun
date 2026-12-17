@@ -1,12 +1,14 @@
 //! Moves the initializer of a variable into the only use of it.
 
 use super::visit_binary::BinaryExpressionVisitor;
+use crate::defines::DefineFlags;
 use crate::p::P;
-use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
+use crate::parser::{ARGUMENTS_STR, Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
-use bun_ast::symbol::Kind;
-use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, flags};
+use bun_ast::simplify::is_optional_chain;
+use bun_ast::symbol::{Kind, follow_symbols};
+use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, StoreRef, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
 /// Each variable is searched for from the start of the statement. After this many operands in all, the search
@@ -115,10 +117,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             replacement_can_be_removed: (!self.options.features.keeps_read_order
                 || self.is_taken_for_constant(replacement))
                 && self.expr_can_be_removed_if_unused(&replacement),
-            // In `bun run` too: a fold can leave "return f(", which libraries look for in `fn.toString()`.
-            folds: ((self.options.bundle || self.should_mangle())
-                && (*steps <= MAX_STEPS || is_operator(*expr)))
-                || is_return_of_operator(original),
+            // In `bun run` too: "require.main === module" only works in an ES module once it is folded.
+            folds: is_operator(*expr)
+                || ((self.options.bundle || self.should_mangle()) && *steps <= MAX_STEPS),
             resolves,
             body_start,
             steps: *steps,
@@ -128,6 +129,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             StmtData::SLocal(_) => self.substitute_in_named_value(expr, &mut substitution),
             _ => self.substitute_single_use_symbol_in_expr(expr, &mut substitution),
         };
+        // At the start of a function it would be a directive
+        if matches!(original.data, StmtData::SExpr(_))
+            && (expr.data.e_string()).is_some_and(|it| it.eql_comptime(b"use strict"))
+        {
+            expr.data = ExprData::EUndefined(E::Undefined {});
+        }
         *steps = substitution.steps;
         if status == SUCCESS
             && let Some(branch) = self.original_branch(original)
@@ -207,7 +214,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     /// Resolves what was inlined into the start of `expr` while that was not under an operator.
     /// Returns whether anything was: it comes earlier in the source than its parent.
     #[inline(never)]
-    fn resolve_inlined_operand(&mut self, expr: &mut Expr) -> bool {
+    fn resolve_inlined_operand(&mut self, expr: &mut Expr, used_as: UsedAs) -> bool {
+        let operand_used_as = match expr.data {
+            ExprData::ECall(_) => UsedAs::CallTarget,
+            _ => UsedAs::Value,
+        };
         let is_evaluated = |it: &&mut Expr| !it.is_primitive_literal();
         let operand = match &mut expr.data {
             ExprData::EDot(e) => Some(&mut e.target),
@@ -216,6 +227,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::ENew(e) => Some(&mut e.target),
             ExprData::EAwait(e) => Some(&mut e.value),
             ExprData::ESpread(e) => Some(&mut e.value),
+            ExprData::EUnary(e)
+                if e.op != OpCode::UnDelete
+                    && OpCode::unary_assign_target(e.op) == AssignTarget::None =>
+            {
+                Some(&mut e.value)
+            }
             ExprData::EIf(e) => Some(&mut e.test),
             ExprData::EBinary(e) if e.op.binary_assign_target() == AssignTarget::None => {
                 Some(&mut e.left)
@@ -233,12 +250,37 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         // An inlined operator was resolved in its own statement
         let is_inlined = operand.loc.start < expr.loc.start;
         let has_inlined = (is_inlined && is_operator(*operand))
-            || self.resolve_inlined_operand(operand)
+            || self.resolve_inlined_operand(operand, operand_used_as)
             || is_inlined;
-        if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr) {
+        if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr, used_as) {
             *expr = resolved;
         }
         has_inlined
+    }
+
+    fn is_unassigned_local(&mut self, expr: Expr) -> bool {
+        use bun_ast::scope::Kind::{ClassStaticInit, Entry, FunctionArgs, FunctionBody};
+        let ExprData::EIdentifier(id) = expr.data else {
+            return false;
+        };
+        let name = self.load_name_from_ref(id.ref_);
+        let local = |name| {
+            let member = (self.open_scopes())
+                .take_while(|scope| !matches!(scope.kind, Entry | FunctionArgs | ClassStaticInit))
+                .find_map(|scope| scope.members.get(name))?;
+            Some(&self.symbols[follow_symbols(&self.symbols, member.ref_).inner_index() as usize])
+        };
+        if local(name).is_none_or(|it| it.has_been_assigned_to()) {
+            return false;
+        }
+
+        // "arguments[0] = a" assigns to a parameter
+        let arguments = local(ARGUMENTS_STR).filter(|_| !self.is_strict_mode());
+        match self.current_scope.kind {
+            // All of the function has been visited by now
+            FunctionBody => arguments.is_none_or(|it| it.use_count_estimate == 0),
+            _ => arguments.is_none() && !self.reassignments.may_assign(name, self.define),
+        }
     }
 
     /// Only the uses that have been visited count.
@@ -261,10 +303,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             || self.symbols[id.ref_.inner_index() as usize].link.get().eql(ref_))
     }
 
-    #[inline(never)]
+    #[inline]
     fn substitute_single_use_symbol_in_expr(
         &mut self,
         expr: &mut Expr,
+        sub: &mut Substitution,
+    ) -> SubstituteStatus {
+        self.substitute_in_expr_as(expr, UsedAs::Value, sub)
+    }
+
+    #[inline(never)]
+    fn substitute_in_expr_as(
+        &mut self,
+        expr: &mut Expr,
+        used_as: UsedAs,
         sub: &mut Substitution,
     ) -> SubstituteStatus {
         if expr.loc.start >= sub.body_start {
@@ -283,8 +335,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
 
         let status = self.substitute_in_operands(expr, sub);
         if status == SUCCESS
+            && self.macro_call_count > 0
+            && let Some(value) = self.member_of_macro_result(*expr)
+        {
+            *expr = value;
+        }
+        if status == SUCCESS
             && sub.resolves
-            && let Some(resolved) = self.resolve_after_substitution(*expr)
+            && let Some(resolved) = self.resolve_after_substitution(*expr, used_as)
         {
             *expr = resolved;
         }
@@ -295,6 +353,30 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             *expr = folded;
         }
         status
+    }
+
+    /// Keeps the rest of the result out of the output.
+    #[cold]
+    fn member_of_macro_result(&mut self, expr: Expr) -> Option<Expr> {
+        let (target, name) = match expr.data {
+            ExprData::EIndex(e)
+                if e.target
+                    .data
+                    .e_array()
+                    .is_some_and(|it| it.was_originally_macro) =>
+            {
+                return self.fold_index_of_literal(expr.loc, &e);
+            }
+            _ if is_optional_chain(expr) => return None,
+            ExprData::EDot(e) => (e.target, e.name.slice()),
+            ExprData::EIndex(e) => (e.target, e.index.data.e_string()?.slice(self.arena)),
+            _ => return None,
+        };
+        target
+            .data
+            .e_object()
+            .filter(|it| it.was_originally_macro)?;
+        target.get(name)
     }
 
     /// See `keep_unnamed`.
@@ -313,23 +395,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     #[inline(never)]
-    fn resolve_after_substitution(&mut self, expr: Expr) -> Option<Expr> {
-        let name = match expr.data {
-            ExprData::ECall(e) if matches!(e.target.data, ExprData::ERequireCallTarget) => {
-                let state = TransposeState {
-                    was_aliased_require: true,
-                    loc: expr.loc,
-                    ..Default::default()
-                };
-                return match e.args[..] {
-                    [path] if matches!(path.data, ExprData::EString(_) | ExprData::EIf(_)) => {
-                        self.maybe_transpose_if_require(path, &state)
-                    }
-                    _ => None,
-                };
+    fn resolve_after_substitution(&mut self, expr: Expr, used_as: UsedAs) -> Option<Expr> {
+        let loc = expr.loc;
+        let (target, name) = match expr.data {
+            ExprData::ECall(e) => return self.resolve_call_after_substitution(loc, e),
+            ExprData::EDot(e) => (e.target, e.name.slice()),
+            ExprData::EIndex(e)
+                if !e.index.is_string() && !used_as.is_callee() && e.optional_chain.is_none() =>
+            {
+                // The function in "{ a: [() => {}][0] }" must not get a name
+                return self
+                    .fold_index_of_literal(loc, &e)
+                    .filter(|it| !it.is_anonymous_named());
             }
-            ExprData::EDot(e) => e.name.slice(),
-            ExprData::EIndex(e) => e.index.data.e_string()?.slice(self.arena),
+            ExprData::EIndex(e) => (e.target, e.index.data.e_string()?.slice(self.arena)),
             ExprData::EImport(e)
                 if self.options.bundle
                     && matches!(e.expr.data, ExprData::EString(_) | ExprData::EIf(_))
@@ -340,16 +419,90 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     consumer: Consumer::CatchChain,
                     import_options: e.options,
                     import_phase: e.phase_without_record()?,
-                    loc: expr.loc,
+                    loc,
                     ..Default::default()
                 };
                 return self.maybe_transpose_if_import(e.expr, &state);
             }
             _ => return None,
         };
-        let define = self.find_dot_define(expr, name, UsedAs::Value)?;
-        let value = define.data.expr.as_ref()?;
-        Some(self.instantiate_define_expr(expr.loc, value, UsedAs::Value))
+        if let Some(define) = self.find_dot_define(expr, name, UsedAs::Value)
+            && let Some(value) = &define.data.expr
+        {
+            return Some(self.instantiate_define_expr(loc, value, UsedAs::Value));
+        }
+
+        match target.data {
+            ExprData::ERequireCallTarget if name == b"resolve" => {
+                let data = ExprData::ERequireResolveCallTarget;
+                return Some(Expr { data, loc });
+            }
+            _ if is_optional_chain(expr) => return None,
+            // "module.require" would turn into a local that is named "require"
+            _ if name == b"require"
+                && !self.options.bundle
+                && !(self.find_symbol_with_record_usage::<false>(loc, name).r#ref)
+                    .eql(self.require_ref) =>
+            {
+                return None;
+            }
+            ExprData::EImportMeta(_) | ExprData::ERequireCallTarget | ExprData::EObject(_) => {}
+            // The use of "module" stays counted, so that the file stays CommonJS
+            ExprData::EIdentifier(id) if id.ref_.eql(self.module_ref) && name != b"exports" => {
+                self.record_usage(id.ref_)
+            }
+            _ => return None,
+        }
+        let out = &mut ExprOut::default();
+        self.maybe_rewrite_property_access(loc, target, name, loc, used_as, out)
+    }
+
+    fn resolve_call_after_substitution(
+        &mut self,
+        loc: Loc,
+        mut call: StoreRef<E::Call>,
+    ) -> Option<Expr> {
+        // What was inlined comes earlier in the source. Any other macro has been tried already.
+        let name = (call.target.data.e_dot()).map_or(call.target, |dot| dot.target);
+        if name.loc.start < loc.start
+            && let Some(ref_) = self.macro_ref_of(&call.target)
+        {
+            let data = ExprData::ECall(call);
+            return self.expand_macro_call(ref_, Expr { data, loc }, call.target);
+        }
+        if self.bundler_feature_flag_ref.is_valid() {
+            // Wherever it is, since the import is gone at run time
+            let was_in_condition = core::mem::replace(&mut self.in_branch_condition, true);
+            let flag = Self::maybe_replace_bundler_feature_call(self, &mut call, loc);
+            self.in_branch_condition = was_in_condition;
+            if flag.is_some() {
+                return flag;
+            }
+        }
+
+        let is_path = |it: Expr| matches!(it.data, ExprData::EString(_) | ExprData::EIf(_));
+        match (call.target.data, &call.args[..]) {
+            (ExprData::ERequireCallTarget, &[path]) if is_path(path) => {
+                let state = TransposeState {
+                    was_aliased_require: true,
+                    loc,
+                    ..Default::default()
+                };
+                self.maybe_transpose_if_require(path, &state)
+            }
+            (ExprData::ERequireCallTarget, _) if self.options.features.allow_runtime => {
+                self.record_usage_of_runtime_require();
+                None
+            }
+            (ExprData::ERequireResolveCallTarget, &[path]) if is_path(path) => {
+                // As in a "try", a path that cannot be resolved is left to run time
+                self.fn_or_arrow_data_visit.try_body_count += 1;
+                let resolved = self.maybe_transpose_if_require_resolve(path, call.target);
+                self.fn_or_arrow_data_visit.try_body_count -= 1;
+                resolved
+            }
+            _ => None,
+        }
     }
 
     #[inline(never)]
@@ -359,7 +512,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::ETemplate(mut e)
                 if e.parts()
                     .iter()
-                    .any(|part| part.value.is_primitive_literal()) =>
+                    .any(|part| part.value.unwrap_inlined().is_primitive_literal()) =>
             {
                 Some(e.fold(self.arena, loc))
             }
@@ -427,9 +580,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 self.ignore_usage(sub.ref_);
                 *expr = sub.replacement;
                 if sub.resolves && !is_operator(*expr) {
-                    self.resolve_inlined_operand(expr);
+                    self.resolve_inlined_operand(expr, UsedAs::Value);
                 }
                 return SUCCESS;
+            }
+            // In a "try" it is not removable because it may throw, but it changes nothing
+            ExprData::EIdentifier(_)
+                if sub.replacement_can_be_removed
+                    && self.may_be_feature_test()
+                    && (self
+                        .unbound_name(expr)
+                        .and_then(|name| self.define.for_identifier(name)))
+                    .is_some_and(|it| it.flags.contains(DefineFlags::CAN_BE_REMOVED_IF_UNUSED)) =>
+            {
+                return Continue(());
             }
             ExprData::ENew(mut e) => {
                 self.substitute_single_use_symbol_in_expr(&mut e.target, sub)?;
@@ -454,8 +618,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // This statement can yet be inlined under an operator
                 let must_stay = !sub.resolves
                     && matches!(
-                        sub.replacement.data,
-                        ExprData::EString(_) | ExprData::EIf(_)
+                        sub.replacement.unwrap_inlined().data,
+                        ExprData::EString(_) | ExprData::ENumber(_) | ExprData::EIf(_)
                     );
                 if must_stay && self.options.bundle && e.phase_without_record().is_some() {
                     return FAILURE;
@@ -569,7 +733,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     return FAILURE;
                 }
 
-                self.substitute_single_use_symbol_in_expr(&mut e.target, sub)?;
+                // As in `visit_callee` and unlike in esbuild, this gives it a "this".
+                // Libraries look for "f(" in `fn.toString()`, which "(0, ns.f)(" lacks.
+                if self.options.bundle
+                    && !self.should_mangle()
+                    && matches!(
+                        sub.replacement.data,
+                        ExprData::EImportIdentifier(_) | ExprData::ECommonjsExportIdentifier(_)
+                    )
+                    && self.is_use_of(&e.target, sub.ref_)
+                {
+                    e.kind = E::CallKind::AsPrinted;
+                }
+
+                self.substitute_in_expr_as(&mut e.target, UsedAs::CallTarget, sub)?;
                 if sub.replacement_can_be_removed || e.optional_chain.is_none() {
                     for arg in e.args.iter_mut() {
                         self.substitute_single_use_symbol_in_expr(arg, sub)?;
@@ -597,7 +774,10 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     }
 
                     // "..." runs getters
-                    if property.kind == G::PropertyKind::Spread && !sub.replacement.can_be_moved() {
+                    if property.kind == G::PropertyKind::Spread
+                        && !sub.replacement.can_be_moved()
+                        && (self.should_mangle() || !self.is_unassigned_local(sub.replacement))
+                    {
                         return FAILURE;
                     }
                 }
@@ -606,7 +786,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // Folding it reads every part
                 sub.steps += e.parts().len();
                 if let Some(tag) = &mut e.tag {
-                    self.substitute_single_use_symbol_in_expr(&mut tag.expr, sub)?;
+                    self.substitute_in_expr_as(&mut tag.expr, UsedAs::TemplateTag, sub)?;
                 }
                 for part in e.parts_mut() {
                     self.substitute_single_use_symbol_in_expr(&mut part.value, sub)?;
@@ -670,8 +850,4 @@ fn first_operand(expr: &Expr) -> Option<Expr> {
         ExprData::EIndex(e) => Some(e.target),
         _ => None,
     }
-}
-
-fn is_return_of_operator(stmt: Stmt) -> bool {
-    matches!(stmt.data, StmtData::SReturn(s) if s.value.is_some_and(is_operator))
 }

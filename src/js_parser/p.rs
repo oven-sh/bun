@@ -515,6 +515,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+
+    /// The labels around the statement being visited, those of outer functions included.
+    pub(crate) open_labels: HashMap<&'a [u8], ()>,
     /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
     /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
     pub(crate) may_be_commonjs_with_imports: bool,
@@ -1983,13 +1986,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
             self.span_uses.push(ScopeUseSpan::whole_file(symbol));
-        } else if scope.kind == js_ast::scope::Kind::ClassBody {
-            // A field initializer is visited in the class body scope but may
-            // be printed inside the constructor.
-            let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
-            }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],
@@ -2713,7 +2709,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(())
     }
 
-    pub(crate) fn prepare_for_visit_pass(&mut self) {
+    pub(crate) fn prepare_for_visit_pass(&mut self, stmts: &[Stmt]) {
         self.is_file_considered_to_have_esm_exports = !self.top_level_await_keyword.is_empty()
             || !self.esm_export_keyword.is_empty()
             || self.options.module_type == options::ModuleType::Esm;
@@ -2807,10 +2803,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
-        let reassignments = core::mem::take(&mut self.reassignments);
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && reassignments.assigns_require();
-        reassignments.unmark_annotated_functions(&mut self.symbols, self.define);
+        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
+            (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
+        });
+        self.reassignments
+            .unmark_annotated_functions(&mut self.symbols, self.define);
 
         let mut generated_symbols_count: u32 = 3;
 
@@ -2843,11 +2842,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require")
             }
         };
-        self.dirname_ref = match self.find_var_of_module(b"__dirname") {
+        self.dirname_ref = match var_dirname {
             Some(var) => var,
             None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname"),
         };
-        self.filename_ref = match self.find_var_of_module(b"__filename") {
+        self.filename_ref = match var_filename {
             Some(var) => var,
             None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename"),
         };
@@ -5455,10 +5454,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             debug_assert!(!self.runtime_imports.__require.is_empty());
             let r = self.runtime_identifier_ref(b"__require");
             self.ignore_usage(r);
-            self.symbols[self.require_ref.inner_index() as usize].use_count_estimate = self.symbols
-                [self.require_ref.inner_index() as usize]
-                .use_count_estimate
-                .saturating_sub(1);
+            // Only an ES module bundle and an entry point may treat the file as an ES module after this.
+            if self.options.output_format == options::Format::Esm
+                || self.options.import_meta_main_value.is_none()
+            {
+                let require = &mut self.symbols[self.require_ref.inner_index() as usize];
+                require.use_count_estimate = require.use_count_estimate.saturating_sub(1);
+            }
         }
     }
 
@@ -8731,6 +8733,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),

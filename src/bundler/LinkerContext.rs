@@ -685,7 +685,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
 
             // after validation propagate async through all importers.
-            self.graph.propagate_async_dependencies()?;
+            self.graph.propagate_async_dependencies();
         }
 
         scan_imports_and_exports(self, log)?;
@@ -3452,6 +3452,23 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         .get(&tracker.import_ref)
                         .unwrap();
 
+                    if status == ImportTrackerStatus::External
+                        && self.is_default_import_of_bun(
+                            tracker.import_ref,
+                            named_import,
+                            prev_source_index,
+                        )
+                    {
+                        result = MatchImport {
+                            kind: MatchImportKind::Normal,
+                            source_index: prev_source_index,
+                            r#ref: named_import.namespace_ref,
+                            name_loc: named_import.alias_loc,
+                            ..Default::default()
+                        };
+                        break 'loop_;
+                    }
+
                     if named_import.namespace_ref.is_valid() {
                         if result.kind == MatchImportKind::Normal {
                             result.kind = MatchImportKind::NormalAndNamespace;
@@ -3786,6 +3803,30 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             && !(record.kind == ImportKind::Require
                 && self.resolved_exports[record.source_index.get() as usize]
                     .contains(b"module.exports"))
+    }
+
+    /// "bun" is printed as `globalThis.Bun`, which is its own default export but has
+    /// no `default` property: bind the import like `import * as X`. `ns.default` on
+    /// `import * as ns` (a generated item) stays a property access, as in ESM output.
+    fn is_default_import_of_bun(
+        &self,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        source_index: crate::IndexInt,
+    ) -> bool {
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [named_import.import_record_index as usize];
+        self.output_format != Format::InternalBakeDev
+            && record.tag == bun_ast::ImportRecordTag::Bun
+            && record.phase == bun_ast::ImportPhase::Evaluation
+            && named_import.namespace_ref.is_valid()
+            && named_import
+                .alias
+                .is_some_and(|alias| alias.slice() == b"default")
+            && !self
+                .symbols
+                .get_const(import_ref)
+                .is_some_and(|symbol| symbol.import_item_status == ImportItemStatus::Generated)
     }
 
     /// Whether the export an item of such a record matched can stand in for it.
@@ -4720,7 +4761,7 @@ impl InsideWrapperPrefix {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
             return if is_async || self.has_async_dependency {
-                self.append_async_dependency(call_expr, promise_all_ref)
+                self.append_to_awaited(call_expr, is_async, promise_all_ref)
             } else {
                 self.append_sync_dependency(call_expr)
             };
@@ -4740,7 +4781,18 @@ impl InsideWrapperPrefix {
         ))
     }
 
+    /// `init_foo()` can throw if it isn't async. `__promiseAll([init_bar(), init_foo])` then still handles the promise of
+    /// `init_bar()`. What stands behind `init_foo` has to be called after it.
+    fn called_by_promise_all(call_expr: Expr) -> Expr {
+        let call = call_expr.data.e_call();
+        call.expect("infallible: variant checked").target
+    }
+
     fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
+        self.append_to_awaited(call_expr, true, promise_all_ref)
+    }
+
+    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4782,15 +4834,17 @@ impl InsideWrapperPrefix {
             .eql(promise_all_ref)
         {
             // `await __promiseAll` already in place, append to the array argument
-            call.args
-                .mut_(0)
-                .data
-                .e_array_mut()
-                .expect("infallible: variant checked")
-                .items
-                .push(call_expr);
+            let array = call.args.mut_(0).data.e_array_mut();
+            let items = &mut array.expect("infallible: variant checked").items;
+            if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
+            items.push(call_expr);
         } else {
             // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
+            if !is_async {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
 
             let promise_all = Expr::init(
                 E::Identifier {

@@ -124,8 +124,18 @@ pub(crate) fn filter<'a>(
     let arena: &'static Arena = crate::cli::cli_arena();
     let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
+    let mut args = ctx.args.clone();
+    // The process that compiles and the one that runs must select the same files, and only the flag is the same for both.
+    let compiles = crate::cli::run_compiled::is_requested(ctx);
+    let has_threads = match compiles || crate::cli::run_compiled::runs_compiled_code() {
+        true => bun_core::js_threads::is_requested(),
+        false => bun_core::js_threads::enabled(),
+    };
+    if has_threads {
+        bun_core::js_threads::add_condition(&mut args.conditions);
+    }
     let mut scan_transpiler =
-        match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
+        match Transpiler::init(arena, log, args, Some(vm.transpiler.get().env)) {
             Ok(t) => t,
             Err(err) => {
                 Output::err_generic(
@@ -144,6 +154,11 @@ pub(crate) fn filter<'a>(
     scan_transpiler.options.ignore_module_resolution_errors = true;
     scan_transpiler.options.output_dir = Box::default();
     scan_transpiler.options.tree_shaking = false;
+    // A test can set `process.env.NODE_ENV`, so no branch on it is dead.
+    scan_transpiler.options.env.behavior =
+        bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+    // The loader is shared with the tests, which must not get `.env.production`.
+    scan_transpiler.options.env.disable_default_env_files = true;
     scan_transpiler.configure_from_tsconfig();
     let _ = scan_transpiler.configure_defines();
     // `Transpiler::init` already projected resolver.opts, so sync only the

@@ -5040,6 +5040,14 @@ extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
         word = 0;
 }
 
+extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackForTestCommand()
+{
+    // The frame of TestCommand::exec takes 41 KB in a debug build.
+    volatile uintptr_t words[64 * 1024 / sizeof(uintptr_t)];
+    for (auto& word : words)
+        word = 0;
+}
+
 // Its frame has to lie on what VM::run_gc() zeroed.
 NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {

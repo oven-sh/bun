@@ -493,7 +493,8 @@ impl<'a> Scope<'a> {
         }
 
         // "function() { var arguments }"
-        if existing == Sk::Arguments && new == Sk::Hoisted {
+        // "function() { function arguments() {} }"
+        if existing == Sk::Arguments && (new == Sk::Hoisted || new.is_function()) {
             return SymbolMergeResult::KeepExisting;
         }
 

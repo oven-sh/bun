@@ -279,7 +279,7 @@ describe("SQL adapter environment variable precedence", () => {
     expect(options.options.adapter).toBe("mysql");
     expect(options.options.hostname).toBe("host");
     expect(options.options.port).toBe(3306);
-    expect(options.options.sslMode).toBe(2); // SSLMode.require
+    expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
   });
 
   test("should infer postgres adapter from TLS_POSTGRES_DATABASE_URL", () => {
@@ -289,7 +289,7 @@ describe("SQL adapter environment variable precedence", () => {
     expect(options.options.adapter).toBe("postgres");
     expect(options.options.hostname).toBe("host");
     expect(options.options.port).toBe(5432);
-    expect(options.options.sslMode).toBe(2); // SSLMode.require
+    expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
   });
 
   test("should infer adapter from TLS_DATABASE_URL using protocol", () => {
@@ -299,7 +299,7 @@ describe("SQL adapter environment variable precedence", () => {
     expect(options.options.adapter).toBe("mysql");
     expect(options.options.hostname).toBe("host");
     expect(options.options.port).toBe(3306);
-    expect(options.options.sslMode).toBe(2); // SSLMode.require
+    expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
   });
 
   describe("PGSSLMODE", () => {
@@ -387,14 +387,14 @@ describe("SQL adapter environment variable precedence", () => {
       process.env.PGSSLMODE = "prefer";
 
       const options = new SQL({ adapter: "postgres", hostname: "h", tls: true });
-      expect(options.options.sslMode).toBe(2); // SSLMode.require
+      expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
     });
 
     test("PGSSLMODE=allow does not downgrade an explicit ssl: {} below require", () => {
       process.env.PGSSLMODE = "allow";
 
       const options = new SQL({ adapter: "postgres", hostname: "h", ssl: {} });
-      expect(options.options.sslMode).toBe(2); // SSLMode.require
+      expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
     });
 
     test("PGSSLMODE=verify-full still upgrades past an explicit tls: true", () => {
@@ -402,6 +402,61 @@ describe("SQL adapter environment variable precedence", () => {
 
       const options = new SQL({ adapter: "postgres", hostname: "h", tls: true });
       expect(options.options.sslMode).toBe(4); // SSLMode.verify_full
+    });
+
+    const checkServerIdentity = () => undefined;
+
+    test.each([
+      ["?sslmode=verify-full", true, { checkServerIdentity }],
+      ["?sslmode=verify-ca", true, { ca: "x" }],
+      ["?sslrootcert=system", true, { serverName: "x" }],
+      ["?sslrootcert=/ca.pem", true, { ca: "x" }],
+      ["", { ca: "x" }, { caFile: "y" }],
+      ["", { checkServerIdentity }, { key: "k" }],
+    ] as const)("%p with tls: %j does not take ssl: %j", (query, tls, ssl) => {
+      expect(() => new SQL(`postgres://u@h/db${query}`, { tls, ssl })).toThrow(
+        `Option "ssl.${Object.keys(ssl)[0]}" cannot be used in combination with option "tls"`,
+      );
+    });
+
+    test.each([
+      ["", true, { rejectUnauthorized: false }, 2, { rejectUnauthorized: false }],
+      ["", {}, { rejectUnauthorized: false, cert: "c" }, 2, { rejectUnauthorized: false, cert: "c" }],
+      [
+        "",
+        true,
+        { ca: "x", checkServerIdentity, serverName: "s" },
+        4,
+        { ca: "x", checkServerIdentity, serverName: "s" },
+      ],
+      ["", "require", { checkServerIdentity }, 4, { checkServerIdentity }],
+      ["", { servername: "a" }, { serverName: "b" }, 4, { servername: "a", serverName: "a" }],
+      ["", "verify-full", { rejectUnauthorized: true, ca: undefined }, 4, { rejectUnauthorized: true }],
+      ["", "disable", { rejectUnauthorized: false }, 0, undefined],
+      ["?sslmode=verify-full", true, { rejectUnauthorized: false }, 4, {}],
+      ["", { ca: "x" }, { rejectUnauthorized: false }, 4, { ca: "x" }],
+      ["", true, { ca: "x" }, 4, { ca: "x" }],
+      ["", { ca: "x" }, { ca: "y" }, 4, { ca: "x" }],
+      ["?sslmode=require", {}, { caFile: "y" }, 4, { caFile: "y" }],
+      ["", "require", { rejectUnauthorized: true }, 4, { rejectUnauthorized: true }],
+    ] as const)("%p with tls: %j and ssl: %j", (query, tls, ssl, sslMode, expected) => {
+      const { options } = new SQL(`postgres://u@h/db${query}`, { tls, ssl });
+      expect([options.sslMode, options.tls]).toEqual([sslMode, expected && { serverName: "h", ...expected }]);
+    });
+
+    test.each([
+      ["", { caFile: "/ca.pem" }],
+      ["", { checkServerIdentity: () => undefined }],
+      ["&sslrootcert=/ca.pem", undefined],
+    ])("sslmode=require%s with tls: %p is verify-full", (query, tls) => {
+      expect(new SQL(`postgres://u@h/db?sslmode=require${query}`, { tls }).options.sslMode).toBe(4);
+    });
+
+    test("PGSSLMODE=verify-ca applies next to an explicit tls: true", () => {
+      process.env.PGSSLMODE = "verify-ca";
+
+      const options = new SQL({ adapter: "postgres", hostname: "h", tls: true });
+      expect(options.options.sslMode).toBe(3); // SSLMode.verify_ca
     });
 
     test.each([{ tls: false }, { ssl: false }, { tls: false, ssl: false }])(
@@ -430,7 +485,7 @@ describe("SQL adapter environment variable precedence", () => {
 
     test("a tls object alongside ssl: false still requests an encrypted connection", () => {
       const options = new SQL({ adapter: "postgres", hostname: "h", tls: {}, ssl: false });
-      expect(options.options.sslMode).toBe(2);
+      expect(options.options.sslMode).toBe(4);
       expect(options.options.tls).toBeTypeOf("object");
     });
 
@@ -473,7 +528,7 @@ describe("SQL adapter environment variable precedence", () => {
       ["TLS_DATABASE_URL", "mysql"],
       ["TLS_MYSQL_DATABASE_URL", "mysql"],
       ["TLS_MARIADB_DATABASE_URL", "mariadb"],
-    ])("a mode in the URL or in the options replaces the `require` of %s=%s://", (urlVariable, scheme) => {
+    ])("a mode in the URL or in the options replaces the `verify-full` of %s=%s://", (urlVariable, scheme) => {
       const resolved = (query: string, options?: SQL.Options) => {
         process.env[urlVariable] = `${scheme}://user@host/db${query}`;
         const { sslMode, tls } = new SQL(options).options;
@@ -481,7 +536,7 @@ describe("SQL adapter environment variable precedence", () => {
       };
       const off = [0, undefined];
       const opportunistic = [1, { serverName: "host" }];
-      const encrypted = [2, { serverName: "host" }];
+      const verified = [4, { serverName: "host" }];
       expect({
         "": resolved(""),
         "?sslmode=disable": resolved("?sslmode=disable"),
@@ -496,7 +551,7 @@ describe("SQL adapter environment variable precedence", () => {
         "?sslmode=verify-ca": resolved("?sslmode=verify-ca"),
         "?sslmode=disable, tls: true": resolved("?sslmode=disable", { tls: true }),
       }).toEqual({
-        "": encrypted,
+        "": verified,
         "?sslmode=disable": off,
         "?sslmode=allow": opportunistic,
         "?sslmode=prefer": opportunistic,
@@ -507,7 +562,7 @@ describe("SQL adapter environment variable precedence", () => {
         'tls: "disable"': off,
         'ssl: "prefer"': opportunistic,
         "?sslmode=verify-ca": [3, { serverName: "host" }],
-        "?sslmode=disable, tls: true": encrypted,
+        "?sslmode=disable, tls: true": verified,
       });
     });
 
@@ -541,7 +596,7 @@ describe("SQL adapter environment variable precedence", () => {
       url => {
         const options = new SQL(url);
         expect((options.options as any).query).toBe("");
-        expect(options.options.sslMode).toBe(2);
+        expect(options.options.sslMode).toBe(4);
         expect(options.options.tls).toEqual({ serverName: "h" });
 
         const withExplicitTls = new SQL(url, { tls: { ca: "x" } });
@@ -583,7 +638,7 @@ describe("SQL adapter environment variable precedence", () => {
 
     test("an explicit tls option takes priority over ?ssl=false", () => {
       const options = new SQL("postgres://u@h:5432/db?ssl=false", { tls: true });
-      expect(options.options.sslMode).toBe(2);
+      expect(options.options.sslMode).toBe(4);
       expect(options.options.tls).toEqual({ serverName: "h" });
     });
 
@@ -686,10 +741,14 @@ describe("SQL adapter environment variable precedence", () => {
   });
 
   describe("the tls option object", () => {
-    test.each([true, {}, { rejectUnauthorized: false }])("tls: %p names the host, like tls: 'require'", tls => {
+    test.each([
+      [true, 4],
+      [{}, 4],
+      [{ rejectUnauthorized: false }, 2],
+    ])("tls: %p names the host, like tls: 'require'", (tls, sslMode) => {
       for (const adapter of ["postgres", "mysql"] as const) {
         const { options } = new SQL({ adapter, hostname: "h", tls });
-        expect(options.sslMode).toBe(2);
+        expect(options.sslMode).toBe(sslMode);
         expect(options.tls).toEqual({ ...(tls as object), serverName: "h" });
       }
     });
@@ -774,73 +833,73 @@ describe("SQL adapter environment variable precedence", () => {
       expect(table("postgres")).toMatchInlineSnapshot(`
         "
         PGSSLMODE \\ URL variable  TLS_DATABASE_URL
-        disable                   require
-        allow                     require
-        prefer                    require
+        disable                   verify-full
+        allow                     verify-full
+        prefer                    verify-full
         require                   require
         verify-ca                 verify-ca
         verify-full               verify-full
 
         PGSSLMODE \\ URL query     disable     allow       prefer      require     verify-ca   verify-full ssl=true
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require
-        allow                     disable     prefer      prefer      require     verify-ca   verify-full require
-        prefer                    disable     prefer      prefer      require     verify-ca   verify-full require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full
+        allow                     disable     prefer      prefer      require     verify-ca   verify-full verify-full
+        prefer                    disable     prefer      prefer      require     verify-ca   verify-full verify-full
         require                   disable     prefer      prefer      require     verify-ca   verify-full require
         verify-ca                 disable     prefer      prefer      require     verify-ca   verify-full verify-ca
         verify-full               disable     prefer      prefer      require     verify-ca   verify-full verify-full
 
         PGSSLMODE \\ ssl           disable     allow       prefer      require     verify-ca   verify-full true        {}
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require     require
-        allow                     disable     prefer      prefer      require     verify-ca   verify-full require     require
-        prefer                    disable     prefer      prefer      require     verify-ca   verify-full require     require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        allow                     disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        prefer                    disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         require                   disable     prefer      prefer      require     verify-ca   verify-full require     require
         verify-ca                 disable     prefer      prefer      require     verify-ca   verify-full verify-ca   verify-ca
         verify-full               disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         PGSSLMODE \\ tls           disable     allow       prefer      require     verify-ca   verify-full true        {}
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require     require
-        allow                     disable     prefer      prefer      require     verify-ca   verify-full require     require
-        prefer                    disable     prefer      prefer      require     verify-ca   verify-full require     require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        allow                     disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        prefer                    disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         require                   disable     prefer      prefer      require     verify-ca   verify-full require     require
         verify-ca                 disable     prefer      prefer      require     verify-ca   verify-full verify-ca   verify-ca
         verify-full               disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         URL variable \\ URL query  disable     allow       prefer      require     verify-ca   verify-full ssl=true
-        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full require
+        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full verify-full
 
         URL variable \\ ssl        disable     allow       prefer      require     verify-ca   verify-full true        {}
-        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full require     require
+        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         URL variable \\ tls        disable     allow       prefer      require     verify-ca   verify-full true        {}
-        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full require     require
+        TLS_DATABASE_URL          disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         URL query \\ ssl           disable     allow       prefer      require     verify-ca   verify-full true        {}
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require     require
-        allow                     disable     prefer      prefer      require     verify-ca   verify-full require     require
-        prefer                    disable     prefer      prefer      require     verify-ca   verify-full require     require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        allow                     disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        prefer                    disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         require                   disable     prefer      prefer      require     verify-ca   verify-full require     require
         verify-ca                 disable     prefer      prefer      require     verify-ca   verify-full verify-ca   verify-ca
         verify-full               disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
-        ssl=true                  disable     prefer      prefer      require     verify-ca   verify-full require     require
+        ssl=true                  disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         URL query \\ tls           disable     allow       prefer      require     verify-ca   verify-full true        {}
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require     require
-        allow                     disable     prefer      prefer      require     verify-ca   verify-full require     require
-        prefer                    disable     prefer      prefer      require     verify-ca   verify-full require     require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        allow                     disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        prefer                    disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         require                   disable     prefer      prefer      require     verify-ca   verify-full require     require
         verify-ca                 disable     prefer      prefer      require     verify-ca   verify-full verify-ca   verify-ca
         verify-full               disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
-        ssl=true                  disable     prefer      prefer      require     verify-ca   verify-full require     require
+        ssl=true                  disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
 
         ssl \\ tls                 disable     allow       prefer      require     verify-ca   verify-full true        {}
-        disable                   disable     prefer      prefer      require     verify-ca   verify-full require     require
-        allow                     prefer      prefer      prefer      require     verify-ca   verify-full require     require
-        prefer                    prefer      prefer      prefer      require     verify-ca   verify-full require     require
+        disable                   disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        allow                     prefer      prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        prefer                    prefer      prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         require                   require     require     require     require     verify-ca   verify-full require     require
         verify-ca                 verify-ca   verify-ca   verify-ca   verify-ca   verify-ca   verify-full verify-ca   verify-ca
         verify-full               verify-full verify-full verify-full verify-full verify-full verify-full verify-full verify-full
-        true                      disable     prefer      prefer      require     verify-ca   verify-full require     require
-        {}                        disable     prefer      prefer      require     verify-ca   verify-full require     require
+        true                      disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
+        {}                        disable     prefer      prefer      require     verify-ca   verify-full verify-full verify-full
         "
       `);
 
@@ -1085,7 +1144,7 @@ describe("SQL adapter environment variable precedence", () => {
       ["hostname", { DATABASE_URL: `${envUrl}?sslmode=verify-full` }, [five], { ...five, sslMode: 4 }],
       ["hostname", { DATABASE_URL: `${envUrl}?sslmode=verify-full` }, [{ ...five, tls: true }], { sslMode: 4 }],
       ["hostname", { DATABASE_URL: `${envUrl}?sslmode=verify-full` }, [{ ...five, tls: false }], { sslMode: 0 }],
-      ["hostname", { TLS_DATABASE_URL: envUrl }, [{ hostname: "apphost" }], { hostname: "apphost", sslMode: 2 }],
+      ["hostname", { TLS_DATABASE_URL: envUrl }, [{ hostname: "apphost" }], { hostname: "apphost", sslMode: 4 }],
       [
         "hostname",
         { MYSQL_URL: "mysql://x:y@envhost:9/x" },
@@ -1123,8 +1182,8 @@ describe("SQL adapter environment variable precedence", () => {
 
     // Of the variable only the name counts: for the adapter, where the URL in the options names none, and TLS_.
     test.each<Row>([
-      ["TLS_", { TLS_DATABASE_URL: envUrl }, [byUrl], { ...app, database: "appdb", sslMode: 2 }],
-      ["TLS_", { TLS_POSTGRES_DATABASE_URL: envUrl }, [byUrl], { ...app, database: "appdb", sslMode: 2 }],
+      ["TLS_", { TLS_DATABASE_URL: envUrl }, [byUrl], { ...app, database: "appdb", sslMode: 4 }],
+      ["TLS_", { TLS_POSTGRES_DATABASE_URL: envUrl }, [byUrl], { ...app, database: "appdb", sslMode: 4 }],
       ["no ?sslmode=", { DATABASE_URL: `${envUrl}?sslmode=verify-full` }, [byUrl], { ...app, sslMode: 0 }],
       [
         "the adapter",
@@ -1189,7 +1248,7 @@ describe("SQL adapter environment variable precedence", () => {
       ["no argument", {}, [], fromEnv],
       ["{ adapter }", {}, [{ adapter: "postgres" }], fromEnv],
       ["{ max }", {}, [{ max: 1 }], fromEnv],
-      ["{ tls }", {}, [{ tls: true }], { ...fromEnv, sslMode: 2 }],
+      ["{ tls }", {}, [{ tls: true }], { ...fromEnv, sslMode: 4 }],
       ["{ port }", {}, [{ port: 9 }], { ...fromEnv, port: 9 }],
       ["{ database }", {}, [{ database: "appdb" }], { ...fromEnv, database: "appdb" }],
       ["{ username, password }", {}, [{ username: "u", password: "p" }], { ...fromEnv, username: "u", password: "p" }],
@@ -1253,7 +1312,7 @@ describe("SQL adapter environment variable precedence", () => {
         "{ adapter: 'postgres' }: a MySQL TLS_DATABASE_URL counts as not set, except for the TLS in its name",
         { TLS_DATABASE_URL: my },
         [{ adapter: "postgres" }],
-        { adapter: "postgres", hostname: "localhost", password: "", sslMode: 2 },
+        { adapter: "postgres", hostname: "localhost", password: "", sslMode: 4 },
       ],
       [
         "{ adapter: 'postgres' }: a MySQL URL without a host names no other server, and fills in",
@@ -1311,10 +1370,10 @@ describe("SQL adapter environment variable precedence", () => {
       ],
       ["", { DATABASE_URL: "mysql://other.example/db?ssl-mode=REQUIRED" }, postgres, { ...localPostgres, sslMode: 2 }],
       ["", { DATABASE_URL: "postgres://other.example/db?sslmode=require" }, mysql, { ...localMySQL, sslMode: 2 }],
-      ["", { DATABASE_URL: "postgres://localhost/db?ssl=true" }, mysql, { ...localMySQL, sslMode: 2 }],
+      ["", { DATABASE_URL: "postgres://localhost/db?ssl=true" }, mysql, { ...localMySQL, sslMode: 4 }],
       ["", { DATABASE_URL: "postgres://localhost/db?sslmode=prefer" }, mysql, { ...localMySQL, sslMode: 1 }],
       ["", { DATABASE_URL: "postgres://localhost/db" }, mysql, { ...localMySQL, sslMode: 0 }],
-      ["", { TLS_DATABASE_URL: "postgres://localhost/db" }, mysql, { ...localMySQL, sslMode: 2 }],
+      ["", { TLS_DATABASE_URL: "postgres://localhost/db" }, mysql, { ...localMySQL, sslMode: 4 }],
       ["", { TLS_DATABASE_URL: "postgres://localhost/db?sslmode=disable" }, mysql, { ...localMySQL, sslMode: 0 }],
       // without a host it is not passed over
       ["", { DATABASE_URL: "mysql://?ssl-mode=VERIFY_IDENTITY" }, postgres, { ...localPostgres, sslMode: 4 }],
@@ -1333,8 +1392,27 @@ describe("SQL adapter environment variable precedence", () => {
     test.each<Row>([
       ["tls: false replaces it", verified, [{ adapter: "mysql", tls: false }], { sslMode: 0 }],
       ['ssl: "require" replaces it', verified, [{ adapter: "mysql", ssl: "require" }], { sslMode: 2 }],
+      [
+        "its `require` does not keep tls: true from verify-full",
+        { DATABASE_URL: "postgres://localhost/db?sslmode=require" },
+        [{ adapter: "mysql", tls: true }],
+        { sslMode: 4 },
+      ],
       ["tls: true does not", verified, [{ adapter: "mysql", tls: true }], { sslMode: 4 }],
       ["a tls object does not", verified, [{ adapter: "mysql", tls: {} }], { sslMode: 4 }],
+      [
+        "nor does an ssl object next to tls: true",
+        verified,
+        [{ adapter: "mysql", tls: true, ssl: { rejectUnauthorized: false } }],
+        { sslMode: 4, tls: expect.not.objectContaining({ rejectUnauthorized: false }) },
+      ],
+      ["tls: true with ssl does not", verified, [{ adapter: "mysql", tls: true, ssl: "require" }], { sslMode: 4 }],
+      [
+        "rejectUnauthorized does not",
+        verified,
+        [{ adapter: "mysql", tls: { rejectUnauthorized: false } }],
+        { sslMode: 4 },
+      ],
       [
         "it does not keep tls: { ca } from verify-full",
         { DATABASE_URL: "postgres://localhost/db?sslmode=verify-ca" },
@@ -1375,6 +1453,18 @@ describe("SQL adapter environment variable precedence", () => {
       [
         "the TLS_ in the name of the adapter's own URL is as ever",
         { DATABASE_URL: "postgres://pghost/db?sslmode=verify-full", TLS_MYSQL_DATABASE_URL: my },
+        mysql,
+        { hostname: "myhost", sslMode: 4 },
+      ],
+      [
+        "nor does verify-ca lower the adapter's own TLS_ URL",
+        { DATABASE_URL: "postgres://pghost/db?sslmode=verify-ca", TLS_MYSQL_DATABASE_URL: my },
+        mysql,
+        { hostname: "myhost", sslMode: 4 },
+      ],
+      [
+        "not over the mode of the adapter's own TLS_ URL",
+        { DATABASE_URL: "postgres://pghost/db?sslmode=verify-full", TLS_MYSQL_DATABASE_URL: `${my}?ssl-mode=REQUIRED` },
         mysql,
         { hostname: "myhost", sslMode: 2 },
       ],

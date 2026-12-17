@@ -32,6 +32,7 @@ use crate::hir::{
 };
 use crate::hir::{CallId, FnKind};
 use crate::util::{FxBuild, FxHashMap, FxHashSet, SharedSort};
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
@@ -369,7 +370,7 @@ fn with_undefined(values: Values) -> Values {
 }
 
 fn read_absent(key: &[u8]) -> Held {
-    match is_member_of_every_object(key) {
+    match is_in_object_prototype(key) {
         true => Held::Other,
         false => Held::Primitive(Constant::Undefined),
     }
@@ -8621,24 +8622,6 @@ pub(super) fn may_change_or_hand_on_its_object(key: &[u8]) -> bool {
             | b"__lookupSetter__"
             | b"__proto__"
             | b"constructor"
-            | b"toLocaleString"
-            | b"toString"
-            | b"valueOf"
-    )
-}
-
-fn is_member_of_every_object(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"__defineGetter__"
-            | b"__defineSetter__"
-            | b"__lookupGetter__"
-            | b"__lookupSetter__"
-            | b"__proto__"
-            | b"constructor"
-            | b"hasOwnProperty"
-            | b"isPrototypeOf"
-            | b"propertyIsEnumerable"
             | b"toLocaleString"
             | b"toString"
             | b"valueOf"

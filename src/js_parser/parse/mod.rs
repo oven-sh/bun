@@ -293,7 +293,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<G::Class, Error> {
         let p = self;
         let mut extends: Option<Expr> = None;
-        let mut has_auto_accessor = false;
         let mut decorators = match class_opts.ts_decorators {
             [] => G::ClassDecorators::None,
             _ => p.written_class_decorators(),
@@ -375,6 +374,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
+                let property = properties.push_mut(property);
                 if let Some(starts) = &mut p.starts_for_parse_only {
                     let named_at = match property.class_static_block_ref() {
                         Some(block) => Some(block.loc),
@@ -402,10 +402,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         key.loc,
                         b"Classes cannot contain more than one constructor",
                     );
-                }
-                properties.push(property);
-                if property.kind == G::PropertyKind::AutoAccessor {
-                    has_auto_accessor = true;
                 }
 
                 if opts.ts_decorators.len() > 0 {
@@ -450,6 +446,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
+        let has_auto_accessor =
+            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
         Ok(G::Class {
             class_name: name,
             extends,

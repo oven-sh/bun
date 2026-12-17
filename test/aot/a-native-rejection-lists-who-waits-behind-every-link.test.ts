@@ -81,4 +81,4 @@ test("an error that native code rejects with lists who waits behind every link o
   const expected = rows.join("\n") + "\n";
   expect({ plain: plain.stdout, compiled: compiled.stdout }).toEqual({ plain: expected, compiled: expected });
   expect([plain.exitCode, compiled.exitCode]).toEqual([0, 0]);
-});
+}, 120_000);

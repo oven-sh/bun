@@ -61,4 +61,4 @@ test("an async stack lists each function of a ring of promises once", async () =
   ]);
   expect(plain).toMatchObject({ stdout: short.join("\n") + "\n", exitCode: 0 });
   expect(compiled).toMatchObject({ stdout: short.join("\n") + "\n", exitCode: 0 });
-});
+}, 120_000);

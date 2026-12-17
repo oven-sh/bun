@@ -47,7 +47,6 @@ InspectorLifecycleAgent::InspectorLifecycleAgent(JSC::JSGlobalObject& globalObje
     : InspectorAgentBase("LifecycleReporter"_s)
     , m_globalObject(globalObject)
     , m_backendDispatcher(LifecycleReporterBackendDispatcher::create(m_globalObject.inspectorController().backendDispatcher(), this))
-    , m_frontendDispatcher(makeUnique<LifecycleReporterFrontendDispatcher>(const_cast<FrontendRouter&>(m_globalObject.inspectorController().frontendRouter())))
 {
 }
 
@@ -87,44 +86,52 @@ Protocol::ErrorStringOr<void> InspectorLifecycleAgent::disable()
     return {};
 }
 
-void InspectorLifecycleAgent::reportError(ZigException& exception)
+// LifecycleReporterFrontendDispatcher::error() sends the same event, but aborts if it does not fit in a string.
+static String tryCreateErrorEvent(ZigException& exception, unsigned maxStringLength)
 {
-    if (!m_enabled)
-        return;
-
-    // The event is sent as one JSON string, and WTF reserves six characters for each one that it quotes.
-    constexpr size_t quotedCharacterLength = 6;
-    constexpr unsigned truncatedLength = 64 * 1024;
-    // Every string can be added at the truncated length, and the rest of the event is shorter than one more.
-    size_t reservedLength = (exception.stack.source_lines_len + exception.stack.frames_len + 3) * truncatedLength * quotedCharacterLength;
-    auto toStringThatFits = [&](const Bun::OwnedString& owned) {
-        String string = owned.toWTFString();
-        if (Bun::exceedsStringLimit(reservedLength + string.length() * quotedCharacterLength))
-            return string.left(truncatedLength);
-        reservedLength += string.length() * quotedCharacterLength;
-        return string;
-    };
-
-    String message = toStringThatFits(exception.message);
-    String name = toStringThatFits(exception.name);
-
     Ref<JSON::ArrayOf<String>> urls = JSON::ArrayOf<String>::create();
     Ref<JSON::ArrayOf<int>> lineColumns = JSON::ArrayOf<int>::create();
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(toStringThatFits(exception.stack.source_lines_ptr[i]));
+        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString().left(maxStringLength));
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(toStringThatFits(frame->source_url));
+        urls->addItem(frame->source_url.toWTFString().left(maxStringLength));
     }
 
-    // error(const String& message, const String& name, Ref<JSON::ArrayOf<String>>&& urls, Ref<JSON::ArrayOf<int>>&& lineColumns, Ref<JSON::ArrayOf<String>>&& sourceLines);
-    m_frontendDispatcher->error(WTF::move(message), WTF::move(name), WTF::move(urls), WTF::move(lineColumns), WTF::move(sourceLines));
+    auto params = JSON::Object::create();
+    params->setString("message"_s, exception.message.toWTFString().left(maxStringLength));
+    params->setString("name"_s, exception.name.toWTFString().left(maxStringLength));
+    params->setArray("urls"_s, WTF::move(urls));
+    params->setArray("lineColumns"_s, WTF::move(lineColumns));
+    params->setArray("sourceLines"_s, WTF::move(sourceLines));
+
+    auto event = JSON::Object::create();
+    event->setString("method"_s, "LifecycleReporter.error"_s);
+    event->setObject("params"_s, WTF::move(params));
+
+    StringBuilder builder { OverflowPolicy::RecordOverflow };
+    event->writeJSON(builder);
+    if (builder.hasOverflowed() || Bun::exceedsStringLimit(builder.length()))
+        return {};
+    return builder.toString();
+}
+
+void InspectorLifecycleAgent::reportError(ZigException& exception)
+{
+    if (!m_enabled)
+        return;
+
+    String event = tryCreateErrorEvent(exception, String::MaxLength);
+    if (event.isNull())
+        event = tryCreateErrorEvent(exception, 64 * 1024);
+    if (!event.isNull())
+        m_globalObject.inspectorController().frontendRouter().sendEvent(event);
 }
 
 Protocol::ErrorStringOr<void> InspectorLifecycleAgent::preventExit()

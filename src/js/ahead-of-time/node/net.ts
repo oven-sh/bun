@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aa2ed6c492f793d4f45f84c7b2cf1718a9af5887e799e9f93707e37ede385a77.
+// Written against that file with the SHA-256 e9ca8a1872defe2d308a9e730d0e98b4c27f4346cb6f0091ea2c4153b962111f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -55,6 +55,7 @@ const kDestroyOnRead: typeof netSymbols.kDestroyOnRead = netSymbols.kDestroyOnRe
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
+const kHeldReads: typeof netSymbols.kHeldReads = netSymbols.kHeldReads;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const readInProgress = netSymbols.readInProgress;
@@ -302,6 +303,7 @@ declare global {
       [kTimeout]: Timer | null;
       [kDestroyOnRead]: boolean;
       [kSharesWrites]?: boolean;
+      [kHeldReads]?: (Uint8Array | null)[] | null | false;
       [kupgraded]: Socket | null;
       [kOnUpgradedClose]: (() => void) | undefined;
       [kOwesRawClose]: boolean;
@@ -1246,6 +1248,8 @@ function unrefAfterDrain(self: $Node.Socket, handle: SocketHandle) {
 function finishSocketEnd(self: $Node.Socket) {
   // destroy() isn't an EOF from the peer, so it emits 'close' without 'end'.
   if (self[kended] || self.destroyed) return;
+  const held = self[kHeldReads];
+  if (held) return void $arrayPush(held, null);
   self[kended] = true;
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
   self.push(null);
@@ -1377,6 +1381,7 @@ const SocketHandlers = {
   data(socket, buffer) {
     const self = socket.data;
     if (!self || isOfEarlierConnection(self, socket)) return;
+    if (self[kHeldReads] !== undefined && keepReadBack(self, socket, buffer)) return;
     self._unrefTimer();
     // TLS took over the fd; the wrapped socket reads nothing: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727
     if (socket[kAdoptedTLSRaw]) return;
@@ -1721,6 +1726,10 @@ const SocketHandlers = {
     } catch (err) {
       reportError(err);
     }
+    if (self._requestCert && !self.authorized && !self.destroyed && !self[kSharesWrites]) {
+      self[kHeldReads] = false;
+      holdReads(self);
+    }
   },
   error(this: $Node.SocketHandle<$Node.TLSSocket>, socket: $Node.SocketHandle<$Node.TLSSocket>, error) {
     const self = socket.data;
@@ -1797,6 +1806,65 @@ function onHandshakeDeadline(socket: $Node.TLSSocket) {
   if (socket.destroyed) return;
   socket._emitTLSError($ERR_TLS_HANDSHAKE_TIMEOUT());
   socket.emit("timeout");
+}
+
+// What a Writable holds as the callback of a write() that has none.
+let noWriteCallback;
+// An unverified client's first read comes behind what the server did so far. Later writes hold nothing: a steady writer would never read.
+function holdReads(self: $Node.Socket) {
+  if (self.writableEnded) {
+    self[kHeldReads] = null;
+    return;
+  }
+  const state = self._writableState;
+  if (!state.pendingcb) return;
+  noWriteCallback ??= new Duplex()._writableState.writecb;
+  const buffered = state.getBuffer();
+  let last = buffered.length - 1;
+  while (last >= 0 && buffered[last]!.callback === noWriteCallback) last--;
+  const callback = last >= 0 ? buffered[last]!.callback : state.writecb;
+  if (callback === noWriteCallback) return;
+  self[kHeldReads] = [];
+  const onWritten = (err?: Error | null) => {
+    // Behind the ticks and promise jobs that the callback queues.
+    setImmediate(releaseHeldReads, self);
+    callback!(err);
+  };
+  if (last >= 0) buffered[last]!.callback = onWritten;
+  else state.writecb = onWritten;
+}
+
+const MAX_DROPPED_BYTES = 1024 * 1024;
+function keepReadBack(self: $Node.Socket, handle: $Node.Socket["_handle"], buffer: Uint8Array) {
+  if (self[kHeldReads] === false) {
+    self[kHeldReads] = undefined;
+    holdReads(self);
+  }
+  const held = self[kHeldReads];
+  if (held) {
+    $arrayPush(held, buffer);
+    readStop(self, handle);
+  } else if (held === null && self.bytesRead > MAX_DROPPED_BYTES) {
+    self.destroy();
+  }
+  return held !== undefined;
+}
+
+function releaseHeldReads(self: $Node.Socket) {
+  const held = self[kHeldReads];
+  if (!held) return;
+  const drops = self.writableEnded || self.destroyed;
+  self[kHeldReads] = drops ? null : undefined;
+  let full = false;
+  for (let i = 0; i < held.length && !self.destroyed; i++) {
+    try {
+      if (held[i] === null) finishSocketEnd(self);
+      else if (!drops) full = self.push(held[i]) === false;
+    } catch (e) {
+      reportError(e);
+    }
+  }
+  if (held.length > 0 && !full && !self.destroyed && !self[kended]) readStart(self, self._handle);
 }
 
 // A tls.Server announces no session that starts behind writes made outside its handshake callbacks.
@@ -4595,6 +4663,7 @@ function normalizeArgs(args: unknown[]): [options: ConnectOptions, cb: (() => vo
 
 // Called when creating new Socket, or when re-using a closed Socket
 function initSocketHandle(self: $Node.Socket) {
+  if (self[kHeldReads] !== undefined) self[kHeldReads] = undefined;
   self._undestroy();
   self._sockname = null;
   self[kclosed] = false;

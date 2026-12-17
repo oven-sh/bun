@@ -1,7 +1,7 @@
 import type { Socket } from "bun";
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { afterEach, describe, expect, test } from "bun:test";
-import { tls as certs, isWindows, tempDir } from "harness";
+import { tls as certs, isMacOS, isWindows, tempDir } from "harness";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import https from "node:https";
@@ -397,55 +397,36 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     port: number,
     version: (typeof versions)[number],
     request: string,
-    serverSteps: unknown[],
+    serverDone: Promise<void>,
+    identity?: { key: string; cert: string },
   ) {
-    const client = tls.connect({ port, host: "127.0.0.1", ca: certs.cert, minVersion: version, maxVersion: version });
-    const steps = ["connect"];
-    for (const event of ["secureConnect", "pause", "resume", "end", "close"]) client.on(event, () => steps.push(event));
-    client.on("error", (error: NodeJS.ErrnoException) => steps.push(`error ${error.code}`));
+    const options = { ca: certs.cert, minVersion: version, maxVersion: version, ...identity };
+    const client = tls.connect({ port, host: "127.0.0.1", ...options });
+    client.on("error", () => {});
     const closed = new Promise<void>(resolve => client.on("close", () => resolve()));
-    const stuck = Promise.withResolvers<never>();
-    const deadline = setTimeout(() => {
-      const { bytesRead, bytesWritten, readableLength, readableFlowing } = client;
-      const raw = (client as any)._handle?.bytesRead;
-      const netstat = Bun.which("netstat");
-      const kernel = netstat
-        ? Bun.spawnSync([netstat, "-an", "-p", "tcp"])
-            .stdout.toString()
-            .split("\n")
-            .filter(line => new RegExp(`[.:]${port}\\b`).test(line))
-        : [];
-      const state = { steps, serverSteps, bytesRead, raw, bytesWritten, readableLength, readableFlowing, kernel };
-      stuck.reject(new Error(`stuck: ${JSON.stringify(state)}`));
-      client.destroy();
-    }, 30_000);
     try {
-      await Promise.race([stuck.promise, exchange(client, request, closed, steps)]);
+      client.pause();
+      await once(client, "secureConnect");
+      await new Promise<void>(resolve => client.write(request, () => resolve()));
+      for (let i = 0; i < 4; i++) {
+        const server = net.createServer(socket => socket.end("x"));
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const socket = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+        await once(socket, "data");
+        socket.destroy();
+        server.close();
+      }
+      client.resume();
+      await serverDone;
+      // macOS 26 rate-limits resets, so the client may never hear of the close.
+      if (!isMacOS) await closed;
     } finally {
-      clearTimeout(deadline);
+      client.destroy();
     }
-  }
-
-  async function exchange(client: tls.TLSSocket, request: string, closed: Promise<void>, steps: string[]) {
-    client.pause();
-    await once(client, "secureConnect");
-    await new Promise<void>(resolve => client.write(request, () => resolve()));
-    steps.push("wrote");
-    for (let i = 0; i < 4; i++) {
-      const server = net.createServer(socket => socket.end("x"));
-      await once(server.listen(0, "127.0.0.1"), "listening");
-      const socket = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
-      await once(socket, "data");
-      socket.destroy();
-      server.close();
-    }
-    client.resume();
-    await closed;
   }
 
   test.each(versions)("node:https: destroy() ends reads (%s)", async version => {
     const requests: string[] = [];
-    const steps: unknown[] = [];
     const server = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
       requests.push(req.url!);
       res.end();
@@ -453,17 +434,14 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     const destroyed = Promise.withResolvers<void>();
     server.on("secureConnection", socket => {
       socket.on("error", () => {});
-      socket.on("close", () => steps.push("close"));
-      steps.push("write", socket.write(big), socket.bytesWritten);
+      socket.on("close", () => destroyed.resolve());
+      socket.write(big);
       socket.destroy();
-      steps.push("destroyed");
-      destroyed.resolve();
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
     try {
       const request = "GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n";
-      await requestWithoutReading((server.address() as AddressInfo).port, version, request, steps);
-      await destroyed.promise;
+      await requestWithoutReading((server.address() as AddressInfo).port, version, request, destroyed.promise);
       expect(requests).toEqual([]);
     } finally {
       server.close();
@@ -472,7 +450,6 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
   test.each(versions)("Bun.listen: close() ends reads (%s)", async version => {
     const received: string[] = [];
-    const steps: unknown[] = [];
     const closed = Promise.withResolvers<void>();
     using server = Bun.listen({
       hostname: "127.0.0.1",
@@ -480,20 +457,49 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       tls: { key: certs.key, cert: certs.cert } as any,
       socket: {
         handshake(socket) {
-          steps.push("write", socket.write(big));
+          socket.write(big);
           socket.close();
-          steps.push("closed");
         },
         data: (_socket, chunk) => void received.push(String(chunk)),
-        close: (_socket, error) => {
-          steps.push("close", error?.code);
-          closed.resolve();
-        },
+        close: () => closed.resolve(),
       },
     });
-    await requestWithoutReading(server.port, version, "late", steps);
-    await closed.promise;
+    await requestWithoutReading(server.port, version, "late", closed.promise);
     expect(received).toEqual([]);
+  });
+
+  describe.each(versions)("node:tls: the first read and a greeting (%s)", version => {
+    test.each([
+      ["missing", "a callback", ["written", "hello"]],
+      ["missing", "a queued callback", ["written", "hello"]],
+      ["missing", "no callback", ["hello", "written"]],
+      ["verified", "a callback", ["hello", "written"]],
+      ["not requested", "a callback", ["hello", "written"]],
+    ])("client certificate %s, %s", async (certificate, how, expected) => {
+      const events: string[] = [];
+      const done = Promise.withResolvers<void>();
+      const identity = { key: certs.key, cert: certs.cert };
+      const requestCert = certificate !== "not requested";
+      const options = { ...identity, ca: certs.cert, requestCert, rejectUnauthorized: false };
+      const server = tls.createServer(options, socket => {
+        const record = (event: string) => void (events.push(event) === 2 && socket.end(() => done.resolve()));
+        socket.on("error", done.reject);
+        socket.on("data", chunk => record(String(chunk)));
+        const written = () => record("written");
+        socket.write(big, how === "a callback" ? written : undefined);
+        if (how === "a queued callback") socket.write("x", written);
+        if (how === "no callback") socket.once("drain", written);
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      try {
+        const { port } = server.address() as AddressInfo;
+        const presented = certificate === "verified" ? identity : undefined;
+        await requestWithoutReading(port, version, "hello", done.promise, presented);
+        expect(events).toEqual(expected);
+      } finally {
+        server.close();
+      }
+    });
   });
 });
 

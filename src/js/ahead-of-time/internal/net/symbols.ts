@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bee23a6b51043405ebb6a0b9de56cf3ae230c2499bba1f01c3e296229a884093.
+// Written against that file with the SHA-256 10cb617fd090d66fb32ad9569bd33e2efdf81fce782beec4e45c29399763c99b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -15,6 +15,8 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
+  // Reads that a server's TLSSocket keeps back, with null for the EOF. In place of the list, null: it drops them. false: its first read decides.
+  kHeldReads: Symbol("kHeldReads"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
   kPsk: Symbol("kPsk"),
@@ -57,6 +59,7 @@ export default {
   readonly kSharesWrites: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
+  readonly kHeldReads: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
   readonly kPsk: unique symbol;
   readonly kRealListen: unique symbol;

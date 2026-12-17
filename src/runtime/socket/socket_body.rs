@@ -1980,6 +1980,12 @@ impl<const SSL: bool> NewSocket<SSL> {
             handler = Handler::Open;
         }
 
+        // Asked first: the callback can detach the socket.
+        let unverified_client = first_report
+            && self.acts_as_tls_server()
+            && !self.flags.get().contains(Flags::AUTHORIZED)
+            && self.socket.get().verifies_peer();
+
         // the handlers must be kept alive for the duration of the function call
         // that way if we need to call the error handler, we can
         let scope = ScopeExit {
@@ -2040,6 +2046,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             None => Ok(()),
         };
         drop(scope);
+        if unverified_client && self.flags.get().contains(Flags::END_AFTER_FLUSH) {
+            self.update_flags(|f| f.insert(Flags::DROPS_READS));
+        }
         // Fail closed: an unauthorized connection is rejected whatever happened
         // in the handlers.
         if reject_unauthorized {
@@ -2054,6 +2063,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         self.verify_error.set(None);
         self.update_flags(|f| {
             f.remove(Flags::HANDSHAKE_COMPLETE | Flags::AUTHORIZED | Flags::REJECTED);
+            f.remove(Flags::DROPS_READS);
             f.set(Flags::REJECT_UNAUTHORIZED, reject_unauthorized);
         });
     }
@@ -2314,8 +2324,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.has_handlers() {
             return false;
         }
-        // As in the write paths.
-        if SSL && self.flags.get().contains(Flags::REJECTED) {
+        let flags = self.flags.get();
+        if SSL && flags.intersects(Flags::REJECTED | Flags::DROPS_READS) {
             return false;
         }
         self.bytes_read
@@ -3525,6 +3535,8 @@ bitflags::bitflags! {
         /// handshake that failed or that the policy refused, and by a forceful close of a
         /// detached socket.
         const REJECTED             = 1 << 10;
+        /// Delivers no data, like `REJECTED`, but still sends what it has queued.
+        const DROPS_READS          = 1 << 11;
         const REJECT_UNAUTHORIZED  = 1 << 12;
         /// Set only by the node:net / node:tls socket constructors: their JS
         /// layer owns server-identity policy (`checkServerIdentity`), so the

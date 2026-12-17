@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d310a918d5d5fa80dfd74c27b04c7bf950ea64979b2b882632993c64d356de25.
+// Written against that file with the SHA-256 87ad96de1d8825dcd5e1190ef06888ded6168c18aafc74f4a653c7758627e84d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -48,6 +48,7 @@ const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
 const netSymbols = require("internal/net/symbols");
+const kHeldReads: typeof netSymbols.kHeldReads = netSymbols.kHeldReads;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::bunnetserveroptions::") as typeof netSymbols.bunSocketServerOptions)
   : netSymbols.bunSocketServerOptions;
@@ -4421,7 +4422,9 @@ class ServerHttp2Session extends Http2Session {
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
         return;
       }
-      if (self[bunHTTP2Socket]?.destroyed && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
+      // The parser reads the handle itself, so the socket can't keep its reads back.
+      const socket = self[bunHTTP2Socket];
+      if ((socket?.destroyed || socket?.[kHeldReads]) && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
         return;
       }

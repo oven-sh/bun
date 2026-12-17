@@ -641,6 +641,12 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         self.ssl().map(|ssl| unsafe { &mut *ssl })
     }
 
+    /// On a server: whether it asks the client for a certificate.
+    pub fn verifies_peer(&self) -> bool {
+        self.with_open_ssl(|ssl| bun_boringssl_sys::SSL_get_verify_mode(ssl))
+            .is_some_and(|mode| mode & bun_boringssl_sys::SSL_VERIFY_PEER != 0)
+    }
+
     /// For an `f` that neither closes the socket nor runs script.
     fn with_open_ssl<R>(&self, f: impl FnOnce(&bun_boringssl_sys::SSL) -> R) -> Option<R> {
         let ssl = self.ssl().filter(|_| !self.is_closed())?;

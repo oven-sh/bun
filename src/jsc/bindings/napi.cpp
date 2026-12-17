@@ -437,13 +437,19 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
 
     if (property.getter != nullptr || property.setter != nullptr) {
         if (property.getter) {
-            auto name = makeString("get "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            auto name = tryMakeString("get "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            if (name.isNull()) {
+                return napi_generic_failure;
+            }
             auto* getter = NapiClass::create(vm, env, name, property.getter, dataPtr, 0, nullptr);
             RETURN_IF_EXCEPTION(scope, napi_pending_exception);
             descriptor.setGetter(getter);
         }
         if (property.setter) {
-            auto name = makeString("set "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            auto name = tryMakeString("set "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            if (name.isNull()) {
+                return napi_generic_failure;
+            }
             auto* setter = NapiClass::create(vm, env, name, property.setter, dataPtr, 0, nullptr);
             RETURN_IF_EXCEPTION(scope, napi_pending_exception);
             descriptor.setSetter(setter);

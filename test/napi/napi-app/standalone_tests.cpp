@@ -4766,6 +4766,26 @@ static napi_value test_napi_names_with_length(const Napi::CallbackInfo &info) {
   return ok(env);
 }
 
+static napi_value
+test_napi_accessors_with_longest_name(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  std::string name(info[1].As<Napi::Number>().Uint32Value(), 'a');
+  napi_value object;
+  NODE_API_CALL(env, napi_create_object(env, &object));
+  napi_property_descriptor value{name.c_str(), nullptr, nullptr,      nullptr,
+                                 nullptr,      object,  napi_default, nullptr};
+  while (napi_define_properties(env, object, 1, &value) != napi_ok) {
+    name.pop_back();
+  }
+  napi_property_descriptor getter = value, setter = value;
+  getter.getter = return_undefined;
+  setter.setter = return_undefined;
+  NODE_API_CALL(env, napi_create_object(env, &object));
+  report_status(env, "getter", napi_define_properties(env, object, 1, &getter));
+  report_status(env, "setter", napi_define_properties(env, object, 1, &setter));
+  return ok(env);
+}
+
 // Returns [function, class, symbol, object, has, value, error].
 static napi_value create_values_with_name(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
@@ -5057,6 +5077,7 @@ void register_standalone_tests(Napi::Env env, Napi::Object exports) {
   REGISTER_FUNCTION(env, exports, test_napi_external_string_args);
   REGISTER_FUNCTION(env, exports, test_napi_names_too_long);
   REGISTER_FUNCTION(env, exports, test_napi_names_with_length);
+  REGISTER_FUNCTION(env, exports, test_napi_accessors_with_longest_name);
   REGISTER_FUNCTION(env, exports, create_values_with_name);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_unaligned);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_too_long);

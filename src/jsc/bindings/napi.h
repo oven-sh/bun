@@ -22,7 +22,9 @@
 #include <wtf/HashSet.h>
 #include <wtf/ListHashSet.h>
 #include <wtf/Lock.h>
+#include <wtf/SentinelLinkedList.h>
 #include <wtf/SetForScope.h>
+#include <wtf/ThreadSafeRefCounted.h>
 
 #include <optional>
 #include <unordered_set>
@@ -171,8 +173,30 @@ struct napi_async_cleanup_hook_handle__ {
         }                                                                                                           \
     } while (0)
 
+namespace Zig {
+
+// An addon can delete a ref on another thread, and after the VM is gone, e.g. one that it keeps in a static.
+class NapiRefList final : public WTF::ThreadSafeRefCounted<NapiRefList>, public WebCore::JSVMClientDataClient {
+    WTF_MAKE_TZONE_ALLOCATED(NapiRefList);
+
+public:
+    static Ref<NapiRefList> create(JSC::VM&);
+
+    void add(NapiRef&);
+    void remove(NapiRef&);
+
+private:
+    NapiRefList() = default;
+    void willDestroyVM() final;
+
+    WTF::Lock m_lock;
+    WTF::SentinelLinkedList<NapiRef, WTF::BasicRawSentinelNode<NapiRef>> m_refs WTF_GUARDED_BY_LOCK(m_lock);
+};
+
+}
+
 // Named this way so we can manipulate napi_env values directly (since napi_env is defined as a pointer to struct napi_env__)
-struct NapiEnv : public WTF::RefCounted<NapiEnv> {
+struct NapiEnv : public WTF::ThreadSafeRefCounted<NapiEnv> {
     WTF_MAKE_STRUCT_TZONE_ALLOCATED(NapiEnv);
 
 public:
@@ -182,6 +206,7 @@ public:
         , m_napiModule(napiModule)
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
+        , m_refs(Zig::NapiRefList::create(JSC::getVM(globalObject)))
     {
         Bun__napi_register_cleanup_zig(this);
     }
@@ -195,6 +220,8 @@ public:
     // (a finalizer fired off the JS thread) posts work to the VM. Lives as long
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
+
+    Zig::NapiRefList& refs() const { return m_refs; }
 
     const Box<HashCountedSet<const void*>> charactersOfAddons;
 
@@ -677,6 +704,7 @@ private:
     WTF::HashSet<void*> m_threadSafeFunctions WTF_GUARDED_BY_LOCK(m_threadSafeFunctionsLock);
     bool m_threadSafeFunctionsTornDown WTF_GUARDED_BY_LOCK(m_threadSafeFunctionsLock) = false;
     std::atomic<unsigned> m_asyncWorkOnThreadPool { 0 };
+    const Ref<Zig::NapiRefList> m_refs;
 
     // Drop any pending exception -- VM-scope or env-scope -- between
     // finalizers run from cleanup(). Used by cleanup() only. Defined
@@ -782,7 +810,7 @@ static inline napi_value toNapi(JSC::JSValue val, Zig::GlobalObject* globalObjec
     return reinterpret_cast<napi_value>(JSC::JSValue::encode(val));
 }
 
-class NapiRef final : public WebCore::JSVMClientDataClient {
+class NapiRef final : public WTF::BasicRawSentinelNode<NapiRef> {
     WTF_MAKE_TZONE_ALLOCATED(NapiRef);
 
 public:
@@ -794,9 +822,7 @@ public:
         , finalizer(WTF::move(finalizer))
         , refCount(count)
     {
-        auto* clientData = uncheckedDowncast<WebCore::JSVMClientData>(this->env->vm().clientData);
-        if (clientData->isWorkerVM())
-            clientData->addClient(*this);
+        this->env->refs().add(*this);
     }
 
     JSC::JSValue value() const
@@ -849,8 +875,7 @@ public:
     ~NapiRef()
     {
         NAPI_LOG("destruct napi ref %p", this);
-        if (isOnList())
-            remove();
+        env->refs().remove(*this);
         env->dequeueRefFinalizer(this);
         if (boundCleanup) {
             boundCleanup->deactivate(env);
@@ -870,9 +895,6 @@ public:
     bool wasStrongAtTeardown = false;
 
 private:
-    // An addon can delete a ref after its Worker has exited, e.g. one that it keeps in a static.
-    void willDestroyVM() final;
-
     bool m_isEternal = false;
 };
 

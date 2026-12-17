@@ -510,13 +510,14 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     // The name fits in one allocation, and the string made from it does not.
     const maxAllocation = 8 * 1024 * 1024;
     it.skipIf(!isASAN).each([
-      ["ASCII", [maxAllocation - 8]],
-      ["valid", [maxAllocation / 2, 0xc3, 0xa9]],
-      ["invalid", [maxAllocation / 2 + 1, 0xff]],
-      ["invalid and fits in the decoder's buffer", [maxAllocation / 2, 0xff]],
-    ])("returns napi_generic_failure when the allocation fails (%s)", async (_, args) => {
+      ["ASCII", "test_napi_names_with_length", [maxAllocation - 8], 9],
+      ["valid", "test_napi_names_with_length", [maxAllocation / 2, 0xc3, 0xa9], 9],
+      ["invalid", "test_napi_names_with_length", [maxAllocation / 2 + 1, 0xff], 9],
+      ["invalid and fits in the decoder's buffer", "test_napi_names_with_length", [maxAllocation / 2, 0xff], 9],
+      ["the name of an accessor's function", "test_napi_accessors_with_longest_name", [maxAllocation - 8], 2],
+    ])("returns napi_generic_failure when the allocation fails (%s)", async (_, test, args, calls) => {
       await using proc = spawn({
-        cmd: [bunExe(), join(__dirname, "napi-app/main.js"), "test_napi_names_with_length", JSON.stringify(args)],
+        cmd: [bunExe(), join(__dirname, "napi-app/main.js"), test, JSON.stringify(args)],
         env: {
           ...bunEnv,
           // Makes WTF allocate with malloc, which is what ASAN limits.
@@ -528,7 +529,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         stderr: "ignore",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(stdout.match(/status=.*\d/g)).toEqual(Array(9).fill("status=9 pending=0"));
+      expect(stdout.match(/status=.*\d/g)).toEqual(Array(calls).fill("status=9 pending=0"));
       expect(exitCode).toBe(0);
     });
 

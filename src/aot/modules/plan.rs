@@ -7,7 +7,7 @@ use super::bindings::{
 };
 use super::commonjs_exports::FixedTarget;
 use super::failures::ModuleFailureId;
-use super::graph::{ModuleGraph, find};
+use super::graph::ModuleGraph;
 use super::imports::{MockedModules, NamedMember};
 use super::interop::ModuleKind;
 use super::order::{OrderParts, SiteKey};
@@ -31,7 +31,7 @@ use bun_sema::hir::{ExprId, FnId, ImportEqualsId, PatId, StmtId};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema::util::{FxHashMap, FxHashSet, find_by_key};
 use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
@@ -1082,7 +1082,7 @@ impl ModuleGraph {
     }
 
     pub fn is_site_read_as_value(&self, file: FileId, call: ExprId) -> bool {
-        let Some(is_unread_in_every_shape) = find(&self.row(file).unread_sites, call) else {
+        let Some(is_unread_in_every_shape) = find_by_key(&self.row(file).unread_sites, call) else {
             return true;
         };
         if is_unread_in_every_shape {
@@ -1125,7 +1125,7 @@ impl ModuleGraph {
 
     /// The holder in `const { name } = holder`, where each name is read from the module.
     pub fn module_of_destructured_holder(&self, file: FileId, holder: ExprId) -> Option<ModuleRef> {
-        let (symbol, module) = find(&self.row(file).destructured_holders, holder)?;
+        let (symbol, module) = find_by_key(&self.row(file).destructured_holders, holder)?;
         self.holder(file, symbol).is_some().then_some(module)
     }
 
@@ -1141,7 +1141,7 @@ impl ModuleGraph {
 
     /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
     pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
-        find(&self.row(file).patterns_of_import_calls, pattern)
+        find_by_key(&self.row(file).patterns_of_import_calls, pattern)
     }
 
     pub fn destructured_holders(
@@ -1208,7 +1208,7 @@ impl ModuleGraph {
     }
 
     pub fn answer_member(&self, file: FileId, access: ExprId) -> Option<AnswerMember> {
-        let member = find(&self.row(file).answer_members, access)?;
+        let member = find_by_key(&self.row(file).answer_members, access)?;
         let is_read_on_answer = self.holder_of_answer(file, member.holder).is_some()
             || (member.name.is_some() && self.holder_of_copy(file, member.holder).is_some());
         is_read_on_answer.then_some(member)
@@ -1216,20 +1216,20 @@ impl ModuleGraph {
 
     pub fn member(&self, file: FileId, access: ExprId) -> Option<Member> {
         let row = self.row(file);
-        if let Some((module, member)) = find(&row.fixed_members, access) {
+        if let Some((module, member)) = find_by_key(&row.fixed_members, access) {
             if matches!(member, Member::Binding(_)) && !self.runs_body_once(module) {
                 return None;
             }
             return Some(self.finish_fixed_member(module, member));
         }
-        let Some(binding) = find(&row.members, access) else {
+        let Some(binding) = find_by_key(&row.members, access) else {
             let member = self.commonjs().own_member(file, access);
             return match self.stores_what_variable_holds(file, access, member) {
                 true => Some(Member::Undefined),
                 false => member,
             };
         };
-        let accessed = find(&row.accessed, access)?;
+        let accessed = find_by_key(&row.accessed, access)?;
         self.finish_member(accessed.module, binding, accessed.request_kind)
     }
 
@@ -1238,7 +1238,7 @@ impl ModuleGraph {
         file: FileId,
         access: ExprId,
     ) -> Option<MemberBehindGetters> {
-        let accessed = find(&self.row(file).accessed, access)?;
+        let accessed = find_by_key(&self.row(file).accessed, access)?;
         let (mut module, mut name) = (accessed.module, accessed.name);
         if accessed.request_kind == ModuleRequestKind::Import
             || self.shape(module) != Shape::Value

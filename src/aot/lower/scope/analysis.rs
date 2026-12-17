@@ -6,7 +6,7 @@ use bun_sema::bind::{CodeUnit, ScopeId, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, FnId, MemberId, StmtId};
 use bun_sema::program::FileId;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 use super::ScopeSlot;
 use super::walk::Wrapper;
@@ -226,11 +226,6 @@ pub(crate) struct ScopeAnalysis {
     pub(super) initialized_holders: Vec<(FunctionKey, SymbolId)>,
     pub(super) registries: Vec<(ScopeId, BindingRef)>,
     pub(super) wrapper: Wrapper,
-}
-
-pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
-    let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
-    Some(list[index].1)
 }
 
 #[inline]

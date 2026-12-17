@@ -1,0 +1,11 @@
+import { SQL } from "bun";
+const name = process.env.NAME;
+const sql = new SQL(process.env.PG_URL, { max: 3, connection: { application_name: name }, ...(process.env.CB ? { onconnect() {} } : {}) });
+const work = () => Promise.all([1, 2, 3].map(() => sql`select pg_sleep(0.2)`));
+await (process.env.MAIN ? work() : new Thread(work).asyncJoin());
+Bun.gc(true); await Bun.sleep(200);
+globalThis.admin ??= new SQL(process.env.PG_URL, { max: 1 });
+globalThis.n = (globalThis.n ?? 0) + 1;
+process.stdout.write((await admin`select count(*)::int n from pg_stat_activity where application_name=${name}`)[0].n + " ");
+if (n >= 7) process.exit(0);
+setTimeout(() => require("fs").appendFileSync(import.meta.path, "\n//"), 100);

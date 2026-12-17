@@ -14,6 +14,7 @@
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
 
@@ -137,6 +138,22 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
         arrival.get()->fulfill(arrival->vm(), jsUndefined());
     });
     return encodedJSUndefined();
+}
+
+extern "C" uint64_t Bun__JSThreads__serviceOwner();
+
+JSC_DEFINE_HOST_FUNCTION(jsTryCallOnServiceThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    VM* service = threadsEnabled() ? ThreadScheduler::tryEnsureServiceVM(vm) : nullptr;
+    if (!service)
+        return JSValue::encode(jsBoolean(false));
+    auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
+    arrival->performPromiseThenWithContext(vm, globalObject, callFrame->argument(0), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
+    postToOwner({ *service, Bun__JSThreads__serviceOwner() }, [arrival = Strong<JSPromise>(vm, arrival)] {
+        arrival.get()->fulfill(arrival->vm(), jsUndefined());
+    });
+    return JSValue::encode(jsBoolean(true));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -290,6 +290,8 @@ class PostgresAdapter extends BaseSQLAdapter<$Bindgen.PostgresSQLConnection, $Bi
 
 type Listener = (payload: string) => void;
 type OnListen = () => void;
+/// With threads, see ListenConnection.listen().
+type WrappedListener = Listener & { isEndedElsewhere?: true };
 type ListenHandle = $Bindgen.PostgresSQLConnection;
 
 /** Resolved from `sql.listen()`; removes the registration that call made. */
@@ -307,6 +309,7 @@ class ListenSubscription {
     onnotify: Listener,
     onlisten: OnListen | undefined,
   ) {
+    if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
     this.channel = channel;
     this.#connection = connection;
     this.#registered = registered.add(this);
@@ -317,6 +320,12 @@ class ListenSubscription {
   unlisten(): Promise<void> {
     const connection = this.#connection;
     if (connection === null) return Promise.$resolve(undefined);
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(this)) {
+      // Its thread may be blocked, so this does not wait.
+      (this.#onnotify as WrappedListener).isEndedElsewhere = true;
+      require("internal/threads").callOnThreadOf(this, () => this.unlisten());
+      return Promise.$resolve(undefined);
+    }
     this.#connection = null;
     this.#registered.delete(this);
     return connection.unsubscribe(this.channel, this.#onnotify, this.#onlisten);
@@ -488,6 +497,15 @@ class ListenConnection {
     onnotify: Listener,
     onlisten: OnListen | undefined,
   ): Promise<ListenSubscription> {
+    if (USES_THREADS) {
+      // Another thread's close() or unlisten() has resolved before this thread removes the registration.
+      const unlessEnded = (callback: (payload?: any) => void) => (payload?: string) => {
+        if (!adapter.isClosedElsewhere() && !$getByIdDirect(onnotify as WrappedListener, "isEndedElsewhere"))
+          callback(payload);
+      };
+      onnotify = unlessEnded(onnotify);
+      onlisten &&= unlessEnded(onlisten);
+    }
     let entry = this.#channels.get(channel);
     if (entry === undefined) {
       entry = new Channel(onnotify);

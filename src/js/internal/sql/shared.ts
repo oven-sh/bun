@@ -1,3 +1,4 @@
+import type { PoolGroup } from "./pool_group";
 import type { QueryStrings, Query as QueryType } from "./query";
 
 const PublicArray = Array;
@@ -609,6 +610,11 @@ export interface DatabaseAdapter<Connection, ConnectionHandle, QueryHandle> exte
   get closed(): boolean;
   /** close({ timeout: 0 }) was called: the caller gave up on what is queued. */
   readonly closedAtOnce?: boolean;
+  /** With threads. Without a group, the client is kept to its thread. */
+  group?: PoolGroup;
+  /** With threads: the service thread has the connections, so `connect()` does not wait for one. */
+  readonly isRemote?: true;
+  whenConnected?(callback: (err: Error | null) => void): void;
 
   readonly supportsReservedConnections: boolean;
   /** `true`: `onConnected` was still queued and will never run. */

@@ -138,7 +138,7 @@ For types, install `@types/bun` and add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
-An SQL query only starts when its own thread awaits it. To return one, make `fn` async: ``new Thread(async () => sql`SELECT 1`)``. Otherwise the query never runs, and `asyncJoin()` rejects with a `ConcurrentAccessError`. A `Bun.$` command that `fn` returns starts when you call `asyncJoin()`. If you `await` it yourself, you [continue on another thread](#promises). Call methods such as `text()` inside `fn`.
+A query of `Bun.sql`, or of an [SQL client that is kept to one thread](#postgresql-and-mysql), only starts when its own thread awaits it. To return one, make `fn` async: ``new Thread(async () => sql`SELECT 1`)``. Otherwise the query never runs, and `asyncJoin()` rejects with a `ConcurrentAccessError`. A `Bun.$` command that `fn` returns starts when you call `asyncJoin()`. If you `await` it yourself, you [continue on another thread](#promises). Call methods such as `text()` inside `fn`.
 
 `new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
@@ -897,6 +897,38 @@ Read `errno` right after the call that sets it, because whatever runs in between
 
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 
+### PostgreSQL and MySQL
+
+Any thread can use a `new SQL()` client for PostgreSQL or MySQL, also while the thread that created it is blocked.
+
+```ts
+import { SQL } from "bun";
+
+const sql = new SQL("postgres://localhost/app", { max: 4 });
+
+const users = await new Thread(async () => await sql`SELECT * FROM users`).asyncJoin();
+```
+
+**The main thread has up to `max` connections, and all other threads share up to `max` more.** They wait for a free one. If a `Thread` created the client, it has up to `max` of its own too, until it ends. If the server refuses a further connection, Bun keeps trying, and fails the waiting queries once none has been free for `connectionTimeout`. `Bun.sql` is different: it's a separate client on each thread, with its own connections and its own `close()`. With a thread for each request, use `new SQL()`.
+
+A hidden thread runs the shared connections, one query at a time on each. Idle ones stay open, and don't keep the process alive. Your transactions run on your own thread, and `onconnect` and `onclose` run on the `Thread` that last asked for a connection. The hidden thread calls `password`, `transform` and a parameter's `toJSON()` for all clients, so those must not block, and can't call `begin()` or `reserve()`. It reads and sends the parameters a moment after the query starts, and `flush()` doesn't wait for that. Await a query before you change an object that you passed to it, or call `process.exit()`.
+
+With `max: 1`, the shared connection is a separate session, without the settings, temporary tables or open transaction of the main thread or the creator. Each thread's queries and transactions run in the order that it started them. Only the creator can write a transaction by hand, and other threads' queries are not part of it. On those threads a bare `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or `SET autocommit = 0` rejects with `ERR_POSTGRES_UNSAFE_TRANSACTION` or `ERR_MYSQL_UNSAFE_TRANSACTION`. So does any query that leaves a shared connection in a transaction, which is rolled back. Use `begin()` for a transaction, and `reserve()` or the `connection` option for settings.
+
+A query runs once, for the first thread that awaits or executes it, and then only that thread can cancel it. Any thread can use a fragment. If a thread ends with a transaction open or a connection reserved, Bun closes that connection, which rolls the transaction back. A callback that runs after its thread has ended, such as a stream's `pull()`, can query the shared connections, but `begin()` and `reserve()` reject there.
+
+`close()` on any thread refuses new queries on all of them, and waits for the queries and transactions that have started. If those need a thread that stays out of its event loop for 2 to 4 seconds, `close()` prints a warning and stops waiting for any of them, and they go on when that thread returns. It keeps the calling thread alive for 2 seconds, and is then like any promise that another thread settles. With a `timeout`, it waits and keeps the thread alive for up to that long instead. The main thread and the creator close their own idle and listening connections, so they can still be open when another thread's `close()` resolves.
+
+**Don't call `join()` while your thread has a transaction open**, even one of another request. It counts as open from the call to `begin()`, and a connection as taken from the call to `reserve()`. A blocked thread can't commit, so a query that needs one of the transaction's locks hangs without an error on PostgreSQL. The same happens if the transaction itself awaits that query. To get an error instead, pass `connection: { lock_timeout: "10s" }`. As without threads, transactions also hang if they have all `max` connections and wait for a query that needs another, including by joining its thread.
+
+These throw a `ConcurrentAccessError`:
+
+- Using a transaction or a reserved connection of another thread. Queries on the client itself run outside the transaction.
+- `listen()`, except on the thread that created the client. Any thread can call `notify()` and `unlisten()`.
+- On the shared connections, the `readable()` and `writable()` of a `COPY`, and `values()` or `raw()` of a query that is running.
+- Using another thread's client for SQLite, or one that it created in a `Bun.ModuleGraph`.
+- Being the first to read `columns` or `statement` of a result that the main thread or the creator got, on another thread. Any thread can read the rows.
+
 ## Node.js APIs
 
 Every thread can use the `node:` modules, and they all get the same module object. What a module creates is one of three kinds.
@@ -913,7 +945,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 
 If a thread uses `process.nextTick()` before the main thread has, as a write to `process.stdout` can, the ticks that the entry point queues run after its promise callbacks instead of before them. To keep the usual order, call `process.nextTick(() => {})` before you start the first thread.
 
-**Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, child processes and `new SQL()` clients run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. Pass the data to the thread instead, and wait with `asyncJoin()`, which continues on your thread:
+**Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, and child processes run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. Pass the data to the thread instead, and wait with `asyncJoin()`, which continues on your thread:
 
 ```ts
 createServer(async (req, res) => {

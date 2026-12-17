@@ -1,4 +1,5 @@
 import type { DefinedPostgresOrMySQLOptions, SSLMode } from "./options";
+import type { PoolGroup } from "./pool_group";
 import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
@@ -32,7 +33,7 @@ const enum PooledConnectionFlags {
   /// It has a prepared distributed transaction. MariaDB reports a transaction until that is committed or rolled back.
   prepared = 1 << 2,
 }
-export type { PooledConnection };
+export type { BaseSQLAdapter, PooledConnection, PooledConnectionFlags };
 
 /// What the native connections of both drivers have.
 type NativeConnection = $Bindgen.MySQLConnection;
@@ -529,6 +530,17 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// The Bun.ModuleGraph context frame the SQL instance was created inside of, if any:
   /// every connection of the pool is opened in it, so it belongs to that graph.
   public readonly ownerGraphFrame: AsyncContext;
+  declare public group: PoolGroup | undefined;
+  /// With threads, unless it is that of the client's creator, whose session a transaction by hand may be meant for.
+  declare public refuses: ((sql: string) => boolean) | undefined;
+  /// With threads: it does not start with `max` connections.
+  declare public dialsOnDemand: true | undefined;
+  /// With threads: a dial has failed, and no connection has opened or been released since.
+  declare private stall: { error: Error; since: number } | undefined;
+  /// With threads: another thread has closed the client, and this one has not heard of it yet.
+  declare public isClosedElsewhere: () => boolean;
+  /// With `dialsOnDemand`, now and then: whoever has the other connections may be waiting for what is queued.
+  declare public redialOrGiveUp: () => void;
 
   /// Calls `dial` as the SQL instance's owner, whoever is calling: a connection is its owner's,
   /// the Bun.ModuleGraph the instance was made in (a redial starts from a close event, which has
@@ -571,6 +583,18 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
 
   constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
     super();
+    if (USES_THREADS) {
+      this.group = this.refuses = this.dialsOnDemand = this.stall = undefined;
+      // Methods would also be made without threads.
+      this.isClosedElsewhere = () => this.#closing === null && this.closed;
+      this.redialOrGiveUp = () => {
+        const stall = this.stall;
+        const timeout = $getByIdDirect(connectionInfo, "connectionTimeout") ?? 30 * 1000;
+        if (stall && timeout > 0 && monotonicNowMs() - stall.since >= timeout) this.#failQueued(stall.error);
+        this.#closeIfDrained();
+        this.#dialForQueued();
+      };
+    }
     this.connectionInfo = connectionInfo;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
     this.callbackAsyncContext =
@@ -583,6 +607,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   }
 
   get closed(): boolean {
+    if (USES_THREADS && this.group?.closed) return true;
     return this.#closing !== null;
   }
 
@@ -597,6 +622,12 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   }
 
   createQueryHandle(sql: string, values: unknown[], flags: number) {
+    if (USES_THREADS && !(flags & SQLQueryFlags.allowUnsafeTransaction) && this.refuses?.(sql)) {
+      throw this.error(
+        "UNSAFE_TRANSACTION",
+        "Only use sql.begin or sql.reserve on a thread that did not create the client",
+      );
+    }
     if (
       !(flags & SQLQueryFlags.allowUnsafeTransaction) &&
       this.connectionInfo.max !== 1 &&
@@ -686,14 +717,17 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
 
   #dial(start: boolean) {
     const connections = this.connections;
+    // All its callers reserve, so none is ready whenever one waits.
+    if (USES_THREADS && this.dialsOnDemand) start &&= connections.length === 0 || this.#refusedAt === -Infinity;
     const pause = Math.min(20 * 2 ** this.#tries, 1000);
     const limit = start ? 0 : this.#most + (monotonicNowMs() - this.#refusedAt < pause ? 0 : 1);
     while (
       !this.#dialsHeld &&
       connections.length < this.connectionInfo.max &&
-      this.#closing === null &&
+      ((USES_THREADS && this.dialsOnDemand) || this.#closing === null) &&
       (start || (connections.length < limit && this.#connecting() < this.queue.length))
     ) {
+      if (USES_THREADS && this.dialsOnDemand && this.#connecting() >= this.queue.length) break;
       if (!this.#adopt()) {
         const connection = new PooledConnection(this);
         connections.push(connection);
@@ -809,6 +843,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
 
   /// `prepared`: a distributed transaction ended with its PREPARE.
   release(connection: PooledConnection, prepared: boolean = false) {
+    if (USES_THREADS) this.stall = undefined;
     connection.queryCount--;
     this.totalQueries--;
     const reserved = connection.flags & PooledConnectionFlags.reserved;
@@ -849,6 +884,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     this.#most = Math.max(this.#most, this.connections.length - this.#connecting());
     this.#tries = 0;
     this.#refusedAt = -Infinity;
+    if (USES_THREADS) this.stall = undefined;
     this.readyConnections.add(connection);
     if (this.#dialsHeld) {
       this.#dialsHeld = false;
@@ -874,6 +910,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     if (!established) {
       this.#most = connections.length - this.#connecting();
       this.#refusedAt = monotonicNowMs();
+      if (USES_THREADS) this.stall ??= { error: err, since: this.#refusedAt };
     }
     const closeHandlers = connection.closeHandlers;
     for (const onClose of closeHandlers) {
@@ -928,6 +965,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   }
 
   #closeIfDrained(): boolean {
+    if (USES_THREADS && this.queue.length === 0 && this.totalQueries === 0) this.group?.becameIdle(this);
     if (this.#closing !== null && this.queue.length === 0 && this.totalQueries === 0) {
       this.#teardown();
     }
@@ -983,9 +1021,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
    * @param {boolean} reserved - Whether the connection is reserved, if is reserved the connection will not be released until release is called, if not release will only decrement the queryCount counter
    */
   connect(onConnected: OnConnected, reserved: boolean = false) {
-    if (this.#closing !== null) {
+    if (this.#closing !== null || (USES_THREADS && this.group?.admit(this) === false)) {
       return onConnected(this.connectionClosedError(), null);
     }
+    if (USES_THREADS && this.queue.length === 0) this.stall = undefined;
     this.asked = true;
     this.queue.push(reserved ? new Reservation(onConnected) : onConnected);
     this.#serve();

@@ -812,6 +812,9 @@ impl StateSetAside {
 pub fn run_until_thread_ends(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
     let group = vm.js_thread_group().expect("a thread has a group");
+    if seats::owner() == service_owner() {
+        run_service(vm);
+    }
     loop {
         run_event_loop(vm);
         // A Worker waits for all its threads, and one can be blocked on what this one has open.
@@ -869,12 +872,15 @@ fn close_what_is_left(vm: &VirtualMachine) {
         |vm| vm.event_loop().tick_immediate_tasks(),
         VirtualMachine::auto_tick_active,
     ];
-    for step in steps.iter().cycle() {
+    let event_loop = vm.event_loop();
+    for (index, step) in steps.iter().cycle().enumerate() {
         vm.close_what_js_thread_left_open();
+        // What has been posted waits for them, but not for ever: one can be polling for it.
+        let are_listeners_due = index < 16 * steps.len()
+            && event_loop.queued_task_count() + event_loop.immediate_task_count() > 0;
         if !vm.script_allowed()
             || !(vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises())
-            || vm.event_loop().has_concurrent_tasks()
-            || seats::has_news()
+            || (!are_listeners_due && (event_loop.has_concurrent_tasks() || seats::has_news()))
         {
             return;
         }
@@ -928,6 +934,31 @@ fn run_event_loop(vm: &VirtualMachine) {
         match vm.imports_that_alone_keep_js_thread() {
             0 => vm.auto_tick_active(),
             count => wait_for_imports(vm, count),
+        }
+    }
+}
+
+/// The service thread is the heir of this owner, which never was. It is above the ID of any Thread, and an Int52.
+// HOST_EXPORT(Bun__JSThreads__serviceOwner, c)
+pub fn service_owner() -> u64 {
+    1 << 50
+}
+
+/// See `ThreadScheduler::tryEnsureServiceVM()`. Where another Thread would end, this one only lets go of the root.
+fn run_service(vm: &VirtualMachine) {
+    let has_work = || vm.is_event_loop_alive_despite_errors() || seats::has_news();
+    while vm.script_allowed() {
+        if has_work() {
+            vm.root_handle().add_keep_alive(1);
+            run_event_loop(vm);
+            vm.root_handle().add_keep_alive(-1);
+        } else {
+            vm.uws_loop().ref_();
+            vm.auto_tick_active();
+            vm.uws_loop().unref();
+            if !has_work() {
+                vm.tick();
+            }
         }
     }
 }

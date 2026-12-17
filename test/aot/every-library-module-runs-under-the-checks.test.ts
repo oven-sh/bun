@@ -54,6 +54,7 @@ const heldOnlyWithThreads = [
   "internal:process/shared_stdio",
   "internal:process/thread_ticks",
   "internal:shared_events",
+  "internal:sql/pool_group",
   "internal:threads",
 ];
 

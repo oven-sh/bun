@@ -1515,6 +1515,7 @@ interface $BunModules {
   "internal/sql/mysql": $ModuleValue<typeof import("./internal/sql/mysql")>;
   "internal/sql/options": $ModuleValue<typeof import("./internal/sql/options")>;
   "internal/sql/pool": $ModuleValue<typeof import("./internal/sql/pool")>;
+  "internal/sql/pool_group": $ModuleValue<typeof import("./internal/sql/pool_group")>;
   "internal/sql/postgres": $ModuleValue<typeof import("./internal/sql/postgres")>;
   "internal/sql/query": $ModuleValue<typeof import("./internal/sql/query")>;
   "internal/sql/shared": $ModuleValue<typeof import("./internal/sql/shared")>;

@@ -84,6 +84,19 @@ class Client implements Target {
   }
 }
 
+/// Throws if `target` is kept to another thread.
+function poolOfThisThread(target: Client | Scope): Pool {
+  const pool = target.pool;
+  if (target instanceof Scope) checkThreadOfScope(target);
+  else if ($getByIdDirect(pool, "group")) return pool.group!.poolOfThisThread();
+  else require("internal/threads").checkOwner(pool, "An SQL client");
+  return pool;
+}
+
+function checkThreadOfScope(scope: Scope) {
+  require("internal/threads").checkOwner(scope.pool, "An SQL transaction or reserved connection");
+}
+
 const enum Kind {
   reservation,
   transaction,
@@ -223,7 +236,7 @@ function onQueryConnected(
 }
 
 function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
-  const pool = this.pool;
+  const pool = USES_THREADS ? poolOfThisThread(this) : this.pool;
   if (pool.closed) {
     return query.reject(pool.connectionClosedError());
   }
@@ -658,8 +671,7 @@ function inCallerContext<Rest extends unknown[]>(
 }
 
 function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
-  const pool = this.pool;
+  const pool = USES_THREADS ? poolOfThisThread(this) : this.pool;
   const reservation = this instanceof Scope ? this : null;
   if (reservation !== null ? !reservation.accepting : pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
@@ -690,6 +702,7 @@ function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown,
 
   const { promise, resolve, reject } = Promise.withResolvers();
   const scope = new Scope(this.client, Kind.transaction, reservation, reservation && reservation.connection);
+  if (USES_THREADS) scope.pool = pool;
   scope.statements = statements;
   scope.distributed = distributed;
   scope.resolve = resolve;
@@ -721,7 +734,7 @@ function beginInsideTransaction(this: Scope, method: string) {
 
 /// savepoint(fn), savepoint(name, fn), and the untyped savepoint(fn, name).
 function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) checkThreadOfScope(this);
   let name: unknown;
   let callback: unknown;
   if ($isCallable(fnOrName)) {
@@ -752,6 +765,7 @@ function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
   const id = `s${transaction.savepoints++}${name ? `_${name}` : ""}`;
   const { promise, resolve, reject } = Promise.withResolvers();
   const scope = new Scope(this.client, Kind.savepoint, this, this.connection);
+  if (USES_THREADS) scope.pool = this.pool;
   scope.statements = {
     BEGIN: `SAVEPOINT ${id}`,
     COMMIT: `RELEASE SAVEPOINT ${id}`,
@@ -765,7 +779,7 @@ function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
 }
 
 async function closeTransaction(this: Scope, options?: CloseOptions) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) checkThreadOfScope(this);
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.connection === null) {
     return;
@@ -800,7 +814,7 @@ function releaseDropped(scope: Scope) {
 
 /// Does not wait for the hand-back: the caller can be the callback of a transaction that it waits for.
 function release(this: Scope) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) checkThreadOfScope(this);
   if (this.accepting) {
     this.accepting = false;
     if (isIdle(this)) {
@@ -808,6 +822,9 @@ function release(this: Scope) {
     } else {
       this.whenIdle = leave.bind(null, this);
       abandonCopies(this, this);
+      // That waits for the queries, also if this thread blocks.
+      if (USES_THREADS && this.children.size === 0 && $getByIdDirect(this.pool, "isRemote"))
+        this.pool.release(this.connection);
     }
   }
   return Promise.$resolve(undefined);
@@ -827,7 +844,7 @@ async function endReservation(scope: Scope, grace: number) {
 }
 
 async function closeReservation(this: Scope, options?: CloseOptions) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) checkThreadOfScope(this);
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.accepting) {
     this.accepting = false;
@@ -838,6 +855,8 @@ async function closeReservation(this: Scope, options?: CloseOptions) {
 
 interface PendingReservation {
   client: Client;
+  /// With threads.
+  pool?: Pool;
   signal: AbortSignal | undefined;
   resolve: (handle: Bun.ReservedSQL) => void;
   reject: (reason: unknown) => void;
@@ -851,6 +870,7 @@ function onReserveConnected(this: PendingReservation, err: Error | null, pooledC
     return this.reject(err);
   }
   const scope = new Scope(this.client, Kind.reservation, null, pooledConnection);
+  if (USES_THREADS) scope.pool = this.pool!;
   ownConnection(scope);
   const handle = makeHandle(scope);
   (USES_THREADS
@@ -862,14 +882,13 @@ function onReserveConnected(this: PendingReservation, err: Error | null, pooledC
 
 /// Once the callback left the queue the caller owns a connection and must release() it: abort is a no-op.
 function onReserveAbort(this: PendingReservation) {
-  if (this.client.pool.cancelConnect(this.onConnected!)) {
+  if ((USES_THREADS ? this.pool! : this.client.pool).cancelConnect(this.onConnected!)) {
     this.reject(this.signal!.reason);
   }
 }
 
 function reserve(this: Client, options?: { signal?: AbortSignal }) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
-  const pool = this.pool;
+  const pool = USES_THREADS ? poolOfThisThread(this) : this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
   }
@@ -891,6 +910,7 @@ function reserve(this: Client, options?: { signal?: AbortSignal }) {
 
   const { promise, resolve, reject } = Promise.withResolvers<Bun.ReservedSQL>();
   const pending: PendingReservation = { client: this, signal, resolve, reject, onConnected: null, onAbort: null };
+  if (USES_THREADS) pending.pool = pool;
   pending.onConnected = onReserveConnected.bind(pending);
   if (signal === undefined) {
     pool.connect(pending.onConnected, true);
@@ -931,7 +951,7 @@ function listenUnsupported() {
 }
 
 async function listen(this: Client, channel: unknown, onnotify: unknown, onlisten: unknown) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "listen() of an SQL client");
   validateChannel(channel);
   validateCallback("onnotify", onnotify, false);
   validateCallback("onlisten", onlisten, true);
@@ -948,7 +968,7 @@ function notify(this: Target, channel: unknown, payload: unknown) {
   } else if (typeof payload !== "string") {
     throw $ERR_INVALID_ARG_TYPE("payload", "string", payload);
   }
-  if (!("listen" in this.pool)) {
+  if (!("listen" in (USES_THREADS ? this.client.pool : this.pool))) {
     return listenUnsupported();
   }
   // it is sent even when nobody awaits it
@@ -991,8 +1011,7 @@ function onClientConnected(
 }
 
 function connectClient(this: Client, handle: Bun.SQL) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
-  const pool = this.pool;
+  const pool = USES_THREADS ? poolOfThisThread(this) : this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
   }
@@ -1000,7 +1019,9 @@ function connectClient(this: Client, handle: Bun.SQL) {
     return Promise.$resolve(handle);
   }
   const { promise, resolve, reject } = Promise.withResolvers<Bun.SQL>();
-  pool.connect(onClientConnected.bind(pool, handle, resolve, reject));
+  if (USES_THREADS && $getByIdDirect(pool, "isRemote"))
+    pool.whenConnected!(err => (err ? reject(err) : resolve(handle)));
+  else pool.connect(onClientConnected.bind(pool, handle, resolve, reject));
   return promise;
 }
 
@@ -1009,17 +1030,15 @@ function connectScope(this: Scope, handle: Bun.SQL) {
 }
 
 async function closeClient(this: Client, options?: CloseOptions) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
-  await this.pool.close(options);
+  await (USES_THREADS ? ($getByIdDirect(poolOfThisThread(this), "group") ?? this.pool) : this.pool).close(options);
 }
 
 function flushClient(this: Client) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
-  return this.pool.flush();
+  return (USES_THREADS ? poolOfThisThread(this) : this.pool).flush();
 }
 
 function flushScope(this: Scope) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
+  if (USES_THREADS) checkThreadOfScope(this);
   const connection = this.connection;
   if (connection === null) {
     throw this.pool.connectionClosedError();
@@ -1087,6 +1106,20 @@ function SQL(
     );
   }
   const options = parseOptions(stringOrUrlOrOptions, definitelyOptionsButMaybeEmpty);
+  // Another SQLite connection can be another database, and a Bun.ModuleGraph does not close what threads have opened.
+  if (USES_THREADS && options.adapter !== "sqlite" && AsyncContextFrame.currentGraphFrame() === undefined) {
+    const { PoolGroup } = require("internal/sql/pool_group");
+    const pool = adapterFromOptions(options);
+    const client = new Client(pool, options);
+    pool.group = new PoolGroup(client, pool as InstanceType<typeof PostgresAdapter>, adapterFromOptions);
+    return makeHandle(client);
+  }
+  return makeHandle(new Client(adapterFromOptions(options), options));
+}
+
+/// Without a group: a thread that started the queries of many others would keep a pool open for each.
+function defaultSQLOfOneThread(): Bun.SQL {
+  const options = parseOptions(undefined, {});
   return makeHandle(new Client(adapterFromOptions(options), options));
 }
 
@@ -1106,7 +1139,7 @@ let lazyDefaultSQL: any;
 
 function newDefaultSQL(): any {
   // Shared by everything in the realm: not owned by whichever Bun.ModuleGraph uses it first.
-  return AsyncContextFrame.run(undefined, SQL, undefined, undefined);
+  return AsyncContextFrame.run(undefined, USES_THREADS ? defaultSQLOfOneThread : SQL, undefined, undefined);
 }
 
 function defaultSQL() {

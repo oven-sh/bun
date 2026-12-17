@@ -39,7 +39,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   /// What is behind the stream of a query with SQLQueryFlags.copy. No other query has the property.
   declare public [_copy]: { attach(handle: Handle): void; abandon(why: string): void };
 
-  public readonly [_adapter]: DatabaseAdapter<any, any, Handle>;
+  public [_adapter]: DatabaseAdapter<any, any, Handle>;
 
   [Symbol.for("nodejs.util.inspect.custom")](): `Query { ${string} }` {
     const status = this[_queryStatus];
@@ -119,13 +119,15 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   #run() {
+    if (USES_THREADS && canStartOnAnyThread(this) && !ifUnclaimed(this, SQLQueryStatus.claimed)) return;
+
     const { [_handler]: handler, [_queryStatus]: status, [_flags]: flags } = this;
 
     if (status & (SQLQueryStatus.executed | SQLQueryStatus.error)) {
       return;
     }
 
-    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
+    if (USES_THREADS) checkThread(this);
 
     if (flags & SQLQueryFlags.notTagged) {
       this.reject(this[_adapter].notTaggedCallError());
@@ -208,7 +210,16 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   cancel() {
-    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
+    if (USES_THREADS && canStartOnAnyThread(this)) {
+      if (ifUnclaimed(this, SQLQueryStatus.cancelled)) return this;
+      const threads = require("internal/threads");
+      threads.synchronize(this);
+      if (threads.isOfAnotherThread(this[_adapter])) {
+        threads.throwConcurrentAccessError("An SQL query can only be cancelled by the thread that started it");
+      }
+    } else if (USES_THREADS) {
+      checkThread(this);
+    }
     const status = this[_queryStatus];
     if (status & SQLQueryStatus.cancelled) {
       return this;
@@ -318,6 +329,35 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 }
 
+/// Unless it is of a transaction or a reservation, or of a client that is kept to its thread.
+function canStartOnAnyThread(query: Query<any, any>) {
+  return (
+    $getByIdDirect(query[_adapter], "group") !== undefined && !(query[_flags] & SQLQueryFlags.allowUnsafeTransaction)
+  );
+}
+
+/// Sets `status` and gives the query this thread's pool, if no thread has started it.
+function ifUnclaimed(query: Query<any, any>, status: SQLQueryStatus): boolean {
+  if (query[_queryStatus] & SQLQueryStatus.claimed) return false;
+  const pool = query[_adapter].group!.poolOfThisThread();
+  const { lock, unlock } = require("internal/threads");
+  lock(query);
+  try {
+    if (query[_queryStatus] & SQLQueryStatus.claimed) return false;
+    query[_adapter] = pool;
+    query[_queryStatus] |= status;
+    return true;
+  } finally {
+    unlock(query);
+  }
+}
+
+function checkThread(query: Query<any, any>) {
+  const isOfScope = query[_flags] & SQLQueryFlags.allowUnsafeTransaction;
+  const what = isOfScope ? "An SQL transaction or reserved connection" : "An SQL client";
+  require("internal/threads").checkOwner(query[_adapter], what);
+}
+
 /// Calls `callback` in a microtask once the query has settled, before the reactions of the caller.
 function onQuerySettled(query: Query<any, any>, callback: () => void) {
   // A query that is only started, sql`...`.execute(), does not end the process when it fails. What the caller makes
@@ -364,6 +404,8 @@ const enum SQLQueryStatus {
   cancelled = 1 << 2,
   error = 1 << 3,
   executed = 1 << 4,
+  /// with threads: from now on only the thread of its adapter changes it
+  claimed = 1 << 5,
 }
 
 export default {

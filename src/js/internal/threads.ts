@@ -458,6 +458,7 @@ export default {
   takeOwnership,
   markAsOfThisThread,
   isOfAnotherThread,
+  isOfEndedThread,
   followSignal,
   callOnThreadOf,
   leavesCallToItsThread,

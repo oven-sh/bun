@@ -448,6 +448,27 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsTryCallOnServiceThread"), {
+    args: { callback: b.any },
+    returns: b.bool,
+    // The first call blocks, and other threads can change anything meanwhile.
+    capability: "js",
+    throws: true,
+    uses: {
+      callback: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Later",
+          this: b.undefined,
+          args: [],
+          result: "Escapes",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsIsThreadEnding"), {
     returns: b.bool,
     capability: "none",

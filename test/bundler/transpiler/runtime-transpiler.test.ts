@@ -393,3 +393,22 @@ test.concurrent.each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\n", stderr: "", exitCode: 0 });
 });
+
+test.concurrent.each([
+  `if (process.env?.MODE && false) module.exports = 1`,
+  `if (process.env?.MODE || true); else module.exports = 1`,
+  `if (process.env?.MODE, false) module.exports = 1`,
+  `if (process.env?.MODE !== "a") module.require("node:path")`,
+])("a define that is read with ?. leaves an .mjs file an ES module: %s", async code => {
+  using dir = tempDir("define-keeps-esm", {
+    "index.mjs": `${code};\nconsole.log(typeof (function () { return this })());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), `--define=process.env.MODE="a"`, "index.mjs"],
+    cwd: String(dir),
+    env: { ...bunEnv, MODE: "a" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+});

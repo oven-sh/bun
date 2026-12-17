@@ -1497,9 +1497,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Transform block-level function declarations into variable declarations
             if before.len() > 0 || !places_of_functions.is_empty() {
-                // Beside a direct "eval" the functions stay where they are
-                let moves_functions = !p.current_scope.contains_direct_eval;
-                if moves_functions {
+                if !p.current_scope.contains_direct_eval {
                     for (place, _) in &places_of_functions {
                         before.extend_from_slice(&visited[place.clone()]);
                     }
@@ -1586,31 +1584,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // The block can use the function from its start, but the "var" only gets it
                 // when the declaration is reached: "{ g(); function f() {} }"
                 let mut with_vars = ListManaged::with_capacity_in(visited.len() + 1, p.arena);
+                let mut functions_beside_eval =
+                    bun_collections::HashMap::<Ref, core::ops::Range<usize>>::default();
+                if p.current_scope.contains_direct_eval {
+                    for (place, name) in &places_of_functions {
+                        if !place.is_empty() {
+                            functions_beside_eval.insert(name.ref_, place.clone());
+                        }
+                    }
+                }
                 let mut copied = 0;
                 for functions in places_of_functions.chunk_by(|a, b| a.0.end == b.0.start) {
-                    let start = functions[0].0.start;
-                    with_vars.extend_from_slice(&visited[copied..start]);
-                    copied = match functions.last() {
-                        Some((place, _)) if moves_functions => place.end,
-                        _ => start,
-                    };
+                    with_vars.extend_from_slice(&visited[copied..functions[0].0.start]);
                     let mut var_decls: Vec<G::Decl> = Vec::new();
                     for (place, name) in functions {
-                        let name = *name;
-                        // Only the last of several with one name is left, but each of them stores it.
-                        // Strict mode does not allow several, and does not hoist them either.
-                        if !moves_functions && place.is_empty() && !p.is_strict_mode_output_format()
-                        {
-                            let func = G::Fn {
-                                name: Some(name),
-                                ..Default::default()
-                            };
-                            with_vars.push(p.s(S::Function { func }, name.loc));
+                        copied = place.end;
+                        // The last of several with one name replaces the others, so it is printed where the first was
+                        if let Some(function) = functions_beside_eval.remove(&name.ref_) {
+                            with_vars.extend_from_slice(&visited[function]);
                         }
                         if p.will_use_renamer() || p.current_scope.contains_direct_eval {
-                            var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                            var_decls.extend(p.hoisted_decl_for_block_level_fn(*name));
                         } else {
-                            with_vars.extend(p.store_block_function_of_repl(name));
+                            with_vars.extend(p.store_block_function_of_repl(*name));
                         }
                     }
                     with_vars.extend(p.hoisted_decls_to_stmt(&var_decls));

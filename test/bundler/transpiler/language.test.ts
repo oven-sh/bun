@@ -167,10 +167,17 @@ const programs: Record<
   "two functions of one name in a block beside eval": {
     code: `
       const read = () => typeof f;
-      { function f() {} console.log(read()); function g() {} f = 1; function f() {} eval(""); }
-      console.log(read());`,
-    output: "function\nnumber",
+      { function f() {} console.log(read()); function g() {} function f() { return 1; } eval(""); console.log(f()); }
+      function t(h) { { function h() {} function h() { return 2; } eval(""); return h(); } }
+      console.log(t());`,
+    output: "function\n1\n2",
     runs: ["--format=cjs", "--format=cjs --minify"],
+  },
+  "two functions of one name in a block beside eval, in a file without exports": {
+    file: "entry.js",
+    code: `function t(h) { { function h() {} function h() { return 2; } eval(""); return h(); } } console.log(t());`,
+    output: "2",
+    runs: ["run", "--target=bun", "--format=esm --minify", "--format=iife"],
   },
   "two functions of one name in an unreachable switch with eval": {
     code: `
@@ -178,11 +185,6 @@ const programs: Record<
       console.log(typeof f, typeof g);`,
     output: "undefined undefined",
     runs: ["run", "--format=cjs", "--format=cjs --minify"],
-  },
-  "two functions of one name in a block beside eval, in an ES module": {
-    code: `{ function f() {} function f() { return 1; } eval(""); console.log(f()); }`,
-    output: "1",
-    runs: ["--format=esm", "--format=esm --minify"],
   },
   "require() in dead code beside a function in a block": {
     code: `

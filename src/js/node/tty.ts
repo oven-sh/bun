@@ -134,7 +134,11 @@ type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
   if (!(this instanceof WriteStream)) return new WriteStream(fd) as any;
 
-  require("internal/fs/streams").WriteStream.$call(this as any, null, { fd, $fastPath: true, autoClose: false });
+  const Base = require("internal/fs/streams").WriteStream;
+  const write = this._write;
+  Base.$call(this as any, null, { fd, $fastPath: true, autoClose: false });
+  // The base stores its own _write() over that of a subclass.
+  if (write !== Base.prototype._write) this._write = write;
   this.columns = undefined;
   this.rows = undefined;
   this.isTTY = isatty(this.fd);

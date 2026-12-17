@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4c73ad1978cefd870065b89eaf36d4c329a29a24f0008fcb06e721058f973a51.
+// Written against that file with the SHA-256 1152ebf9a987a8b0d4535f6431716615e1c86f61b7c76c5528873f11bd3b78f8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -96,6 +96,7 @@ declare global {
       flush: boolean;
       bytesWritten: number;
       destroySoon: Writable["end"];
+      _isStdio?: boolean;
       [kWriteMonkeyPatchDefense]?: boolean;
     }
   }
@@ -769,23 +770,37 @@ function emitDrain(stream: $Node.WriteStream) {
   }
 }
 
+function toBuffer(chunk: unknown, encoding: string) {
+  return typeof chunk === "string"
+    ? Buffer.from(chunk, (encoding === "buffer" ? "utf8" : encoding) as BufferEncoding)
+    : (chunk as Buffer);
+}
+
+// Only cb tells how the write went: Writable emits 'drain' and 'error' from it, and holds the next chunk until it runs.
+function writeToSink(stream: $Node.WriteStream, fileSink: FileSink, data: Buffer, cb: ErrorCallback) {
+  if (stream.destroyed) return cb($ERR_STREAM_DESTROYED("write"));
+
+  let maybePromise;
+  try {
+    maybePromise = fileSink.write(data);
+  } catch (err) {
+    return cb(err as Error);
+  }
+
+  if (!$isPromise(maybePromise)) return cb(null);
+  if ($peekPromiseStatus(maybePromise) === 2 /* rejected */) {
+    // write() returns false only if it hears of the failure before it returns.
+    $pokePromiseAsHandled(maybePromise);
+    return cb($peekPromiseSettledValue(maybePromise) as Error);
+  }
+  maybePromise.then(() => cb(null), cb);
+}
+
 function _write(this: $Node.WriteStream, data: Buffer, encoding: string, cb: ErrorCallback) {
   const fileSink = this[kWriteStreamFastPath];
 
   if (fileSink && fileSink !== true) {
-    const maybePromise = fileSink.write(data);
-    if ($isPromise(maybePromise)) {
-      maybePromise
-        .then(() => {
-          emitDrain(this);
-          cb(null);
-        })
-        .catch(cb);
-      return false; // Indicate backpressure
-    } else {
-      cb(null);
-      return true; // No backpressure
-    }
+    writeToSink(this, fileSink, toBuffer(data, encoding), cb);
   } else {
     this[kIsPerformingIO] = true;
     writeAll.$call(this, data, data.length, this.pos, er => {
@@ -811,6 +826,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
     this._write = _write;
     return this._write(data, encoding, cb);
   }
+  if (fileSink !== true && this[kWriteMonkeyPatchDefense]) return _write.$call(this, data, encoding, cb);
   try {
     if (fileSink === true) {
       fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer() as FileSink;
@@ -883,6 +899,11 @@ function writeFast(
     return writablePrototypeWrite.$call(this, data, encoding as string, cb);
   }
 
+  const fileSink = this[kWriteStreamFastPath];
+  if (fileSink && fileSink !== true && this._write !== underscoreWriteFast && handWritesToWritable(this, state)) {
+    return writablePrototypeWrite.$call(this, data, encoding as string, cb);
+  }
+
   if (typeof encoding === "function") {
     cb = encoding;
     encoding = undefined;
@@ -891,7 +912,6 @@ function writeFast(
     cb = streamNoop;
   }
 
-  const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
     const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
@@ -926,32 +946,41 @@ function writeFast(
   }
 }
 
+// For a tty.WriteStream whose _write() is the program's: https://github.com/oven-sh/bun/issues/46172
+// There is no way back, so no later chunk overtakes those that Writable holds.
+function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStream["_writableState"] | undefined) {
+  // TODO: process.stdout, process.stderr and the stdin of a child process, which has no fd.
+  if (state === undefined || stream._isStdio || stream.fd === null) return false;
+  stream[kWriteMonkeyPatchDefense] = true;
+
+  // As on the net.Socket that node's tty.WriteStream is: strings stay strings, and a failed write destroys the
+  // stream while 'finish' does not. An errored Writable that is not destroyed holds every later chunk forever.
+  state.decodeStrings = false;
+  const onwrite = state.onwrite;
+  state.onwrite = err => {
+    // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.
+    if (err || !state.writing) state.autoDestroy = true;
+    onwrite(err);
+  };
+  const errored = state.errored;
+  if (errored) stream.destroy(errored);
+  return true;
+}
+
 writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.ChunkToWrite[], cb: ErrorCallback) {
   const len = data.length;
   const chunks: Buffer[] = new Array(len);
   let size = 0;
 
   for (let i = 0; i < len; i++) {
-    const chunk = data[i].chunk as Buffer;
+    const chunk = toBuffer(data[i].chunk, data[i].encoding);
     chunks[i] = chunk;
     size += chunk.length;
   }
 
   const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
-    const maybePromise = fileSink.write(Buffer.concat(chunks));
-    if ($isPromise(maybePromise)) {
-      maybePromise
-        .then(() => {
-          emitDrain(this);
-          cb(null);
-        })
-        .catch(cb);
-      return false;
-    } else {
-      cb(null);
-      return true;
-    }
+    writeToSink(this, fileSink, Buffer.concat(chunks), cb);
   } else {
     this[kIsPerformingIO] = true;
     writevAll.$call(this, chunks, size, this.pos, er => {

@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -435,6 +435,263 @@ describe("WriteStream end()", () => {
     expect(await stderr).toBe("");
     expect(received).toBe(4 * 256 * 1024);
     expect(await exited).toBe(0);
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/46172
+describe.concurrent("WriteStream with a custom _write()", () => {
+  // The script reports on stderr with `log(value)`, so stdout holds only what reached fd 1.
+  async function run(script: string, fd = "1") {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const fs = require("fs"), tty = require("tty");
+         const log = value => fs.writeSync(2, value + "\\n");
+         const logCallback = name => e => log(name + " " + (e?.code ?? e?.message ?? "ok"));
+         const closed = () => new Promise(resolve => stream.on("close", resolve));
+         const stream = new tty.WriteStream(${fd});
+         const original = stream._write;
+         stream.on("error", logCallback("error"));
+         (async () => { ${script} })();`,
+      ],
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: bunEnv,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, log: stderr.split("\n").slice(0, -1), exitCode };
+  }
+  const passOn = `stream._write = function (...args) { original.apply(this, args); };`;
+  const hashOfBacklog = Bun.hash(Buffer.concat(["a", "b", "c"].map(letter => Buffer.alloc(1024 * 1024, letter))));
+
+  it("hands it each chunk in place of the descriptor", async () => {
+    const script = `
+      stream._write = (chunk, encoding, callback) => {
+        log([typeof chunk, encoding, chunk].join(" "));
+        callback();
+      };
+      log(stream.write("a", logCallback("callback")));
+      stream.write("62", "hex");
+      stream.write(new Uint8Array([99]));
+    `;
+    expect(await run(script)).toEqual({
+      stdout: "",
+      log: ["string utf8 a", "true", "string hex 62", "object buffer c", "callback ok"],
+      exitCode: 0,
+    });
+  });
+
+  it("finds it on a subclass, which reaches the descriptor through super", async () => {
+    const script = `
+      class Upper extends tty.WriteStream {
+        _write(chunk, encoding, callback) { super._write(chunk.toUpperCase(), encoding, callback); }
+      }
+      const upper = new Upper(1);
+      upper.write("a");
+      upper.end("b", logCallback("end"));
+    `;
+    expect(await run(script)).toEqual({ stdout: "AB", log: ["end ok"], exitCode: 0 });
+  });
+
+  it("does not take it from fs.WriteStream.prototype", async () => {
+    const script = `
+      fs.WriteStream.prototype._write = (chunk, encoding, callback) => callback();
+      new tty.WriteStream(1).write("a");
+    `;
+    expect(await run(script)).toEqual({ stdout: "a", log: [], exitCode: 0 });
+  });
+
+  it("holds no chunk back behind one that the original has written", async () => {
+    const script = `
+      stream._write = function (...args) { log("_write " + args[0]); original.apply(this, args); };
+      stream.write("a");
+      stream.write("b");
+      log("returned");
+    `;
+    expect(await run(script)).toEqual({ stdout: "ab", log: ["_write a", "_write b", "returned"], exitCode: 0 });
+  });
+
+  it("keeps the encoding on the way to the original", async () => {
+    const script = `
+      ${passOn}
+      stream.write("61", "hex");
+      stream.write("\\u00e9");
+      stream.setDefaultEncoding("base64");
+      stream.write("Yg==");
+      stream.end("63", "hex");
+    `;
+    expect(await run(script)).toEqual({ stdout: "a\u00e9bc", log: [], exitCode: 0 });
+  });
+
+  it("hands corked chunks to a _writev() beside it", async () => {
+    const script = `
+      ${passOn}
+      stream._writev = function (chunks, callback) {
+        const texts = chunks.map(({ chunk, encoding }) => ({ chunk: String(chunk).toUpperCase(), encoding }));
+        tty.WriteStream.prototype._writev.call(this, texts, callback);
+      };
+      stream.cork();
+      stream.write(Buffer.from("a"));
+      stream.write("62", "hex");
+      stream.uncork();
+      stream.write("c", logCallback("c"));
+    `;
+    expect(await run(script)).toEqual({ stdout: "Abc", log: ["c ok"], exitCode: 0 });
+  });
+
+  it.each([`stream._write = original`, `delete stream._write`])("keeps the order across %s", async restore => {
+    const script = `
+      stream._write = function (chunk, encoding, callback) {
+        setImmediate(() => original.call(this, "[" + chunk + "]", encoding, callback));
+      };
+      stream.write("a", logCallback("a"));
+      stream.write("b", logCallback("b"));
+      ${restore};
+      await new Promise(resolve => stream.write("c", resolve));
+      stream.write("d", logCallback("d"));
+    `;
+    expect(await run(script)).toEqual({ stdout: "[a]bcd", log: ["a ok", "b ok", "d ok"], exitCode: 0 });
+  });
+
+  it.each(["undefined", "tty.WriteStream.prototype._writev"])(
+    "emits one 'drain' for a backlog when _writev is %s",
+    async writev => {
+      const script = `
+        ${passOn}
+        stream._writev = ${writev};
+        let drains = 0;
+        stream.on("drain", () => drains++);
+        stream.cork();
+        log(["a", "b", "c"].map(letter => stream.write(Buffer.alloc(1024 * 1024, letter))));
+        stream.uncork();
+        await new Promise(resolve => stream.once("drain", resolve));
+        log(stream.writableLength);
+        stream.end(() => log(drains));
+      `;
+      const { stdout, ...rest } = await run(script);
+      expect(rest).toEqual({ log: ["false,false,false", "0", "1"], exitCode: 0 });
+      expect(Bun.hash(stdout)).toBe(hashOfBacklog);
+    },
+  );
+
+  it.each([
+    [
+      "refuses a chunk",
+      `stream._write = (chunk, encoding, callback) => callback(new Error("refused"));
+       stream.write("a", logCallback("a"));
+       stream.write("b", logCallback("b"));
+       await closed();`,
+      ["a refused", "b refused", "error refused", "false"],
+    ],
+    [
+      "calls back twice",
+      `stream._write = (chunk, encoding, callback) => { callback(); callback(); };
+       stream.write("a");
+       await closed();`,
+      ["error ERR_MULTIPLE_CALLBACK", "false"],
+    ],
+    [
+      "has refused the chunk of end()",
+      `stream._write = (chunk, encoding, callback) => callback(new Error("refused"));
+       stream.end("a");
+       await new Promise(resolve => stream.once("error", resolve));`,
+      ["error refused", "false"],
+    ],
+  ])("is destroyed when it %s", async (_, fail, log) => {
+    const script = `${fail} log(stream.write("c", logCallback("c")));`;
+    expect(await run(script)).toEqual({ stdout: "", log: [...log, "c ERR_STREAM_DESTROYED"], exitCode: 0 });
+  });
+
+  it("is not destroyed by 'finish'", async () => {
+    const script = `
+      ${passOn}
+      stream.write("61", "hex");
+      await new Promise(resolve => stream.end(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      log(stream.destroyed);
+      stream.write("b", logCallback("b"));
+    `;
+    expect(await run(script)).toEqual({
+      stdout: "a",
+      log: ["false", "b ERR_STREAM_WRITE_AFTER_END", "error ERR_STREAM_WRITE_AFTER_END"],
+      exitCode: 0,
+    });
+  });
+
+  // Node says ERR_SOCKET_CLOSED.
+  it("fails the write when the original is called after destroy()", async () => {
+    const script = `
+      stream._write = function (...args) { setImmediate(() => original.apply(this, args)); };
+      stream.write("a", logCallback("a"));
+      stream.destroy();
+    `;
+    expect(await run(script)).toEqual({ stdout: "", log: ["a ERR_STREAM_DESTROYED"], exitCode: 0 });
+  });
+
+  // Node aborts at the number, and makes no tty.WriteStream for /dev/full.
+  describe.each([
+    ["passes on", `callback`, (code: string) => ["false", `a ${code}`, `error ${code}`]],
+    ["keeps", `() => callback()`, () => ["true", "a ok"]],
+  ])("that %s the error of the original", (_, callback, expectedLog) => {
+    const script = (chunk: string) => `
+      stream._write = function (chunk, encoding, callback) { original.call(this, ${chunk}, "buffer", ${callback}); };
+      log(stream.write("a", logCallback("a")));
+    `;
+
+    it("for a chunk that cannot be written", async () => {
+      expect(await run(script("123"))).toEqual({ stdout: "", log: expectedLog("ERR_INVALID_ARG_TYPE"), exitCode: 0 });
+    });
+
+    // Every write to /dev/full fails with ENOSPC. The chunk is too large for the sink to keep it for later.
+    it.skipIf(!isLinux)("for a full device", async () => {
+      expect(await run(script("Buffer.alloc(1024 * 1024)"), `fs.openSync("/dev/full", "w")`)).toEqual({
+        stdout: "",
+        log: expectedLog("ENOSPC"),
+        exitCode: 0,
+      });
+    });
+  });
+
+  it("is not needed for a chunk to be taken before write() returns", async () => {
+    const script = `
+      const reused = Buffer.alloc(1024 * 1024);
+      for (const letter of ["a", "b", "c"]) stream.write(reused.fill(letter));
+    `;
+    const { stdout, ...rest } = await run(script);
+    expect(rest).toEqual({ log: [], exitCode: 0 });
+    expect(Bun.hash(stdout)).toBe(hashOfBacklog);
+  });
+
+  // These streams do not call it yet. What they do beside it must stay as it is in Node.
+  it("on process.stdout does not keep pipeline() from ending", async () => {
+    const script = `
+      let failures = 1;
+      process.stdout.on("error", () => {});
+      process.stdout._write = (chunk, encoding, callback) => callback(failures-- > 0 ? new Error("refused") : null);
+      process.stdout.write("a");
+      await new Promise(resolve => setImmediate(resolve));
+      failures = 0;
+      const { pipeline, Readable } = require("stream");
+      pipeline(Readable.from(["b"]), process.stdout, logCallback("pipeline"));
+    `;
+    expect(await run(script)).toMatchObject({ log: ["pipeline ok"], exitCode: 0 });
+  });
+
+  it("on the stdin of a child loses no chunk at destroy()", async () => {
+    const script = `
+      const { stdin } = require("child_process").spawn(
+        process.execPath,
+        ["-e", "process.stdin.pipe(process.stdout)"],
+        { stdio: ["pipe", "inherit", "inherit"] },
+      );
+      const write = stdin._write;
+      stdin._write = function (...args) { write.apply(this, args); };
+      stdin.write("a");
+      stdin.destroy();
+    `;
+    expect(await run(script)).toEqual({ stdout: "a", log: [], exitCode: 0 });
   });
 });
 
@@ -990,6 +1247,69 @@ describe.concurrent("stdio in a terminal", () => {
     expect(await child.receive()).toBe("abc");
     child.type("\x04");
     expect(await child.receive()).toBe("close");
+  });
+
+  // https://github.com/oven-sh/bun/issues/46172
+  it("readline writes to the _write() stored on a tty.WriteStream(0), as @clack/core and consola prompt", async () => {
+    await using child = await spawnChild(`
+      const output = new tty.WriteStream(0);
+      let value;
+      output._write = (chunk, encoding, callback) => {
+        value = lines.line;
+        callback();
+      };
+      process.stdin.pipe(output);
+      const lines = require("readline").createInterface({ input: process.stdin, output, prompt: "" });
+      lines.prompt();
+      process.stdin.on("keypress", () => send(value));
+      send("ready");
+    `);
+    expect(await child.receive()).toBe("ready");
+    for (const [key, value] of [
+      ["a", "a"],
+      ["c", "ac"],
+      ["\x1b[D", "ac"],
+      ["b", "abc"],
+    ]) {
+      child.type(key);
+      expect(await child.receive()).toBe(value);
+    }
+  });
+
+  it.each([0, 1, 2])(
+    "a _write() stored on a tty.WriteStream(%d) gets the chunks in place of the terminal",
+    async fd => {
+      await using child = await spawnChild(`
+      const stream = new tty.WriteStream(${fd});
+      const chunks = [];
+      stream._write = (chunk, encoding, callback) => {
+        chunks.push(chunk);
+        callback();
+      };
+      stream.write("HIDDEN-1");
+      stream.write("HIDDEN-2");
+      fs.writeSync(1, "THE-END");
+      send([stream.isTTY, ...chunks]);
+    `);
+      expect(await child.receive()).toEqual([true, "HIDDEN-1", "HIDDEN-2"]);
+      await child.waitForScreen("THE-END");
+      expect(child.screen()).not.toContain("HIDDEN");
+    },
+  );
+
+  it("a _write() stored on a tty.WriteStream has printed every chunk when process.exit() follows", async () => {
+    await using child = await spawnChild(`
+      const stream = new tty.WriteStream(1);
+      const original = stream._write;
+      stream._write = function (chunk, encoding, callback) {
+        original.call(this, chunk.toUpperCase(), encoding, callback);
+      };
+      for (const chunk of ["first", "second", "third"]) stream.write(chunk);
+      process.exit(0);
+    `);
+    await child.waitForScreen("THIRD");
+    expect(child.screen()).toMatch(/FIRST.*SECOND.*THIRD/s);
+    expect(await child.proc.exited).toBe(0);
   });
 
   it.each([

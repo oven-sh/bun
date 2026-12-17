@@ -479,9 +479,14 @@ extern "C" void Bun__JSThreads__endDormant(VM* vm)
     vm->group()->scheduler().endDormantThreads();
 }
 
-extern "C" void Bun__JSThreads__judgeDeferredErrors(VM* vm)
+extern "C" bool Bun__JSThreads__hasTurnToEnd(VM* vm)
 {
-    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::judgeAllNow>(*vm);
+    return !vm->entryScope && callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::hasTurnToEnd>(*vm);
+}
+
+extern "C" void Bun__JSThreads__judgeDeferredErrors(VM* vm, bool runsReactions)
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::judgeAllNow>(*vm, runsReactions);
 }
 
 extern "C" void Bun__JSThreads__warnOfDeferredErrors(VM* vm)
@@ -489,9 +494,9 @@ extern "C" void Bun__JSThreads__warnOfDeferredErrors(VM* vm)
     callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfAll>(*vm);
 }
 
-extern "C" bool Bun__JSThreads__tryCallWhenErrorsAreJudged(JSGlobalObject* globalObject, double seconds, void (*function)(JSGlobalObject*, const void*), const void* key)
+extern "C" bool Bun__JSThreads__tryCallWhenErrorsAreJudged(JSGlobalObject* globalObject, void (*function)(JSGlobalObject*, const void*), const void* key)
 {
-    return DeferredErrors::tryCallWhenJudged(globalObject, Seconds { seconds }, [=] { function(globalObject, key); });
+    return DeferredErrors::tryCallWhenJudged(globalObject, [=] { function(globalObject, key); });
 }
 
 extern "C" void Bun__JSThreads__willWake(ThreadMailbox* mailbox)

@@ -6,6 +6,9 @@ load("./resources/promises.js", "caller relative");
 const count = 200;
 class Derived extends Promise { }
 
+// The reactions of a thread that has ended run on the settlers, so they race.
+const makeOnEndedThread = make => new Thread(times, count, make).join();
+
 const kinds = [
     { name: "all", settle: "resolve", read: outcome => outcome.value },
     { name: "allSettled", settle: "resolve", read: outcome => outcome.value.map(entry => entry.value) },
@@ -16,7 +19,7 @@ const kinds = [
 for (const constructor of [Promise, Derived]) {
     for (const { name, settle, read } of kinds) {
         // Each element is settled by a different thread.
-        let items = times(count, () => {
+        let items = makeOnEndedThread(() => {
             const elements = times(4, () => constructor.withResolvers());
             return { elements, result: constructor[name](elements.map(element => element.promise)) };
         });
@@ -65,7 +68,7 @@ for (const constructor of [Promise, Derived]) {
         }
     }
 
-    const items = times(count, () => {
+    const items = makeOnEndedThread(() => {
         const item = { elements: times(4, () => constructor.withResolvers()), calls: 0 };
         const react = () => Atomics.add(item, "calls", 1);
         constructor.race(item.elements.map(element => element.promise)).then(react, react);
@@ -75,7 +78,6 @@ for (const constructor of [Promise, Derived]) {
         item.elements[thread][thread % 2 ? "resolve" : "reject"]();
         drainMicrotasks();
     });
-    drainMicrotasks();
     for (const item of items)
         shouldBe(item.calls, 1);
 }

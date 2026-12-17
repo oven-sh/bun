@@ -170,7 +170,7 @@ As with an unhandled rejection, you have until the next turn of the event loop. 
 
 The exception waits for the main thread's event loop. While the main thread is busy, or blocked in `join()` on another thread or in a wait, no listener runs and the process doesn't exit.
 
-If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending.
+If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending, unless a `join()` has waited for five seconds for a thread that only awaits.
 
 A thread that has failed still waits for its timers, servers and other work, and so does whoever joins it. If it hasn't ended five seconds later and the error hasn't been reported, Bun prints the error as a warning. That waits while the main thread is computing. To let such a thread end, close what it has opened when `fn` fails.
 
@@ -446,7 +446,7 @@ await thread.asyncJoin();
 
 The main thread gets that error from `join()` or `hold()` once every other thread is blocked or only awaits promises. If another thread is stuck in such a `join()` and the main thread has nothing left but to wait for threads, it's an uncaught error, and the threads stay stuck if a listener handles that. The errors of threads that have failed meanwhile are printed first.
 
-Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer or a server, while the main thread is idle and there is a signal listener, while a `BroadcastChannel` or a threadsafe `JSCallback` is open, or while an ended thread has left a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`. If a thread has failed behind such a `join()`, Bun prints its error as a warning after 5 seconds.
+Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer or a server, while the main thread is idle and there is a signal listener, while a `BroadcastChannel` or a threadsafe `JSCallback` is open, while any child process is running on a Linux without `pidfd_open()`, or while an ended thread has left a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`. If a thread has failed behind such a `join()`, Bun prints its error as a warning after 5 seconds.
 
 Steps that run none of your code wait too: those of `Promise.all()`, `allSettled()`, `any()` and `race()`, and of resolving one promise with another. So a worker that calls `resolve(asyncJob())` and then blocks for its next job leaves the promise pending, without an error. Call `resolve(await asyncJob())`.
 
@@ -463,9 +463,9 @@ Register a bundler plugin's callbacks from one thread at a time, or one can be l
 A callback on another thread may be about to handle an error. So if your thread has just settled a promise for other threads, or is running callbacks for one that they settled, Bun puts off reporting an unhandled rejection or a failed `Thread`. It reports the error once those threads have finished that turn of their event loops or begun to wait, and after 1 second at the latest. Your thread keeps running meanwhile, and later errors can be reported first.
 
 - A handler is still too late if it's added after that second, after its thread or the settling thread has waited in `join()`, `Atomics.wait()` or a `Condition`, or only after the result has been passed on to yet another thread. To be safe, add one before you share a promise: `promise.catch(() => {})`. Awaiting the promise still throws.
-- If your thread is blocked or busy when the second is over, Bun prints a warning with the error. Listeners run, or the process exits, once your thread is back in its event loop.
-- `process.exit()` reports such errors first. Those of a blocked thread only get the warning, as all do at a fatal error or `worker.terminate()`. A signal, or the exit of a `Worker`'s parent, can drop them.
-- Under `bun test`, the end of a test or hook waits in the same way, so that the error fails the right test. If a thread lets a test end and then keeps computing, the test takes up to 1 second longer.
+- If your thread is blocked or busy when the second is over, Bun prints a warning with the error, or only with the `id` of a failed `Thread` that another `Thread` started. Listeners run, or the process exits, once your thread is back in its event loop.
+- `process.exit()` gives the other threads up to 250 ms, and then reports such errors first. Those of a blocked thread only get the warning. Another fatal error, `worker.terminate()`, a signal or the exit of a `Worker`'s parent can drop them.
+- Under `bun test`, the end of a test or hook waits in the same way, so that the error fails the right test. If a thread lets a test end and then keeps computing, the test takes up to 1 second longer, which doesn't count toward its timeout. It doesn't wait for a thread that calls `done()` itself.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
 

@@ -49,12 +49,12 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__isStillAwaiting(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, work: UnrefedWork, wait: extern "C" fn());
     safe fn Bun__JSThreads__endDormant(vm: &VM);
-    safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM);
+    safe fn Bun__JSThreads__hasTurnToEnd(vm: &VM) -> bool;
+    safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM, runs_reactions: bool);
     safe fn Bun__JSThreads__warnOfDeferredErrors(vm: &VM);
     /// See `JSC::DeferredErrors`. False if there is nothing to wait for.
     pub safe fn Bun__JSThreads__tryCallWhenErrorsAreJudged(
         global: &JSGlobalObject,
-        seconds: f64,
         function: extern "C" fn(&JSGlobalObject, *const c_void),
         key: *const c_void,
     ) -> bool;
@@ -188,6 +188,18 @@ impl VirtualMachine {
     #[inline]
     pub fn is_js_thread(&self) -> bool {
         self.is_js_thread
+    }
+
+    /// Microtasks, ticks or unreported rejections. Nothing would wake it for them.
+    #[inline]
+    pub fn is_js_thread_with_jobs(&self) -> bool {
+        self.is_js_thread() && crate::cpp::Bun__hasJobsForCheckpoint(self.global())
+    }
+
+    /// The errors of other threads wait for its next tick. See `JSC::DeferredErrors`.
+    #[inline]
+    pub fn has_turn_to_end(&self) -> bool {
+        Bun__JSThreads__hasTurnToEnd(self.jsc_vm())
     }
 
     /// `None` until the realm has started a thread.
@@ -344,13 +356,28 @@ impl VirtualMachine {
         }
     }
 
+    /// Before an exit, where no task would get to them. See `JSC::DeferredErrors`.
+    pub fn judge_deferred_errors(&self) {
+        if self.js_thread_group().is_some() && self.script_allowed() && !is_any_exiting(self) {
+            Bun__JSThreads__judgeDeferredErrors(self.jsc_vm(), false);
+        }
+    }
+
+    /// Before a file's first test and after its last, so that no test gets the blame.
+    pub fn judge_deferred_errors_between_tests(&self) {
+        if self.js_thread_group().is_some() && self.script_allowed() {
+            Bun__JSThreads__judgeDeferredErrors(self.jsc_vm(), !self.jsc_vm().is_entered());
+            report_errors_to_test_runner(self.global());
+        }
+    }
+
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
-            Bun__JSThreads__judgeDeferredErrors(self.jsc_vm());
             Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            Bun__JSThreads__warnOfDeferredErrors(self.jsc_vm());
             // A Thread can have ended by itself meanwhile.
             super::alarms::cancel_all(self);
             self.send_last_messages_of_threads();
@@ -453,8 +480,8 @@ fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
 /// For `process.exit()`, which errors that have been put off for other threads get ahead of.
 // HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
 pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
-    if vm.js_thread_group().is_some() && vm.script_allowed() && !is_any_exiting(vm) {
-        report_as_thread(vm, &|| Bun__JSThreads__judgeDeferredErrors(vm.jsc_vm()));
+    if vm.js_thread_group().is_some() && !vm.is_handling_uncaught_exception.get() {
+        report_as_thread(vm, &|| vm.judge_deferred_errors());
     }
     take_turn_to_exit(vm)
 }
@@ -981,6 +1008,7 @@ fn run_event_loop(vm: &VirtualMachine) {
         }
         match vm.imports_that_alone_keep_js_thread() {
             0 => vm.auto_tick_active(),
+            _ if vm.is_js_thread_with_jobs() => {}
             count => wait_for_imports(vm, count),
         }
     }

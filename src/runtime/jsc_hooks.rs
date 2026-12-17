@@ -917,7 +917,10 @@ fn auto_tick_active(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks()
-            || (vm.is_js_thread() && vm.imports_that_alone_keep_js_thread() > 0);
+            || (bun_jsc::js_threads::enabled()
+                && (vm.has_turn_to_end()
+                    || vm.is_js_thread_with_jobs()
+                    || (vm.is_js_thread() && vm.imports_that_alone_keep_js_thread() > 0)));
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.

@@ -806,6 +806,31 @@ const cases = {
       }
     }),
 
+  async "is handled: the same if its starter has ended"() {
+    const [handed, added, failing] = [deferred(), createGate(), { isDue: 0 }];
+    const done = onThread(async () => {
+      queueMicrotask(added.open);
+      const thread = await handed.promise;
+      while (!Atomics.load(failing, "isDue")) Bun.sleepSync(1);
+      compute(20);
+      await rejects(thread.asyncJoin(), SyntaxError);
+    });
+    added.wait();
+    const fail = starter => (starter.join(), Atomics.store(failing, "isDue", 1), JSON.parse("{"));
+    new Thread(() => handed.resolve(new Thread(fail, Thread.current)));
+    await done;
+  },
+
+  async "is reported without the deadline: beside a reaction that joins"() {
+    const [source, added, reported] = [deferred(), createGate(), createGate()];
+    process.on("unhandledRejection", reported.open);
+    const done = onThread(() => [source.promise.then(() => new Thread(reported.wait).join()), added.open()][0]);
+    added.wait();
+    source.resolve();
+    Promise.reject();
+    await done;
+  },
+
   "is handled: a promise that another thread awaits next": () =>
     everywhere(async () => {
       for (const settle of [
@@ -868,6 +893,7 @@ const cases = {
       source.promise.then(id);
       await onThread(async () => {
         using _server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        await Bun.sleep(1);
         later(() => source.reject("lost"));
         eq((await reported)[0], "lost");
       });

@@ -4075,6 +4075,7 @@ impl TestCommand {
             );
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
+            vm.judge_deferred_errors_between_tests();
 
             if Output::is_github_action() && reporter.worker.get().is_none() {
                 pretty_errorln!("<r>\n::endgroup::\n");

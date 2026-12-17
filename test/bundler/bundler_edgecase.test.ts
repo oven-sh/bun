@@ -4980,6 +4980,51 @@ describe("bundler", () => {
       api.expectFile("/out.js").toContain("var arguments = 1;");
     },
   });
+  // A module cannot bind `await`, and another name means the same. So the
+  // renamer gives every binding named `await` another name, as for a keyword,
+  // also when the parser makes the binding.
+  itBundled("edgecase/SloppyAwaitBindingESMOutput", {
+    files: {
+      "/entry.js": `import values from "./sloppy.cjs"; console.log(JSON.stringify(values));`,
+      "/sloppy.cjs": /* js */ `
+        function parameter(await) {
+          return await + 1;
+        }
+        function local() {
+          var await = 3;
+          return await;
+        }
+        module.exports = [parameter(1), local()];
+      `,
+    },
+    format: "esm",
+    run: { stdout: "[2,3]" },
+  });
+  itBundled("edgecase/ReExportsNamedAwaitFromAnExternalModule", {
+    files: {
+      "/entry.js": /* js */ `
+        export * as await from "ext";
+        export { await as named } from "ext";
+      `,
+    },
+    runtimeFiles: {
+      "/node_modules/ext/index.js": `const value = 1; export { value as await };`,
+      "/test.js": `import { await as ns, named } from "./out.js"; console.log(ns.await, named);`,
+    },
+    external: ["ext"],
+    format: "esm",
+    run: { file: "/test.js", stdout: "1 1" },
+  });
+  itBundled("edgecase/ExportStarFromAnExternalModuleNamedAwait", {
+    files: {
+      "/entry.js": `import { x, y } from "./lib.js"; console.log(x, y);`,
+      "/lib.js": `export * from "await"; export const y = 2;`,
+    },
+    runtimeFiles: { "/node_modules/await/index.js": `export const x = 1;` },
+    external: ["await"],
+    format: "esm",
+    run: { stdout: "1 2" },
+  });
 
   for (const minify of [false, true]) {
     itBundled(`edgecase/CommonJSEntryPointRunsInIIFE${minify ? "Minified" : ""}`, {

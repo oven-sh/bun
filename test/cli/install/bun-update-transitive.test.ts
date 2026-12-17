@@ -2897,6 +2897,23 @@ async function staleDirectLeaf(server: Bun.Server<undefined>, groups: Groups = {
 const expectHeaderOnly = (stdout: string, command: string) =>
   expect(stdout).toMatch(new RegExp(`^bun ${command} v[^\\n]*\\n$`));
 
+test.concurrent("bun outdated --silent still fails when a required manifest is missing", async () => {
+  const knobs: RegistryKnobs = { status: {} };
+  using server = await serveRegistry(TAGGED_FREE, {}, knobs);
+  const dir = await staleDirectLeaf(server);
+  knobs.status!.leaf = 404;
+  expect(await run(dir, "outdated", "--silent")).toEqual({ stdout: "", stderr: "", exitCode: 1 });
+});
+
+test.concurrent("bun outdated --silent still validates dependency specifiers in package.json", async () => {
+  using server = await serveRegistry(TAGGED_FREE);
+  const dir = await staleDirectLeaf(server);
+  await write(join(dir, "package.json"), stringify(pkgJson({ leaf: 123 })));
+  const { stdout, exitCode } = await run(dir, "outdated", "--silent");
+  expect(stdout).toBe("");
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent.each<[number, string[]]>([
   [502, []],
   [404, []],

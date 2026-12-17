@@ -30,7 +30,7 @@ pub(crate) fn resolve_import<'a>(
 }
 
 /// Its path in `DISABLED_NAMESPACE`.
-pub(crate) fn name_of_disabled(path: &fs::Path) -> Vec<u8> {
+fn name_of_disabled(path: &fs::Path) -> Vec<u8> {
     match bun_paths::is_absolute(path.text) {
         true => (Path::relative(bun_core::top_level_dir(), path.text).into_portable()).to_vec(),
         false => path.text.to_vec(),
@@ -48,12 +48,11 @@ impl<'a> BundleV2<'a> {
         // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
         // that `require()` returns, and falls back when `import()` fails.
         let path = result.path_pair.primary;
-        if (path.is_disabled && path.is_file()) || path.namespace == DISABLED_NAMESPACE {
+        if path.is_disabled && path.is_file() {
             if matches!(
                 record.kind,
                 ImportKind::Composes | ImportKind::Require | ImportKind::Dynamic
             ) {
-                result.path_pair.primary.is_disabled = true;
                 return;
             }
             let name = self.graph.heap.alloc_slice_copy(&name_of_disabled(&path));

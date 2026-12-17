@@ -661,19 +661,24 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
     return jsString(vm, result);
 }
 
+static void protectFrameCells(JSC::MarkedArgumentBuffer& cells, const Vector<StackFrame>& stackTrace)
+{
+    cells.ensureCapacity(stackTrace.size() * 2);
+    for (auto& frame : stackTrace) {
+        if (auto* callee = frame.callee())
+            cells.append(callee);
+        if (auto* codeBlock = frame.codeBlock())
+            cells.append(codeBlock);
+    }
+}
+
 static JSValue computeErrorInfoToJSValue(JSC::VM& vm, Vector<StackFrame>& stackTrace, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorInstance)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // Formatting can collect. ErrorInstance holds its frames weakly, and the code of a suspended async function can be dropped for old age.
     JSC::MarkedArgumentBuffer protectedFrameCells;
-    protectedFrameCells.ensureCapacity(stackTrace.size() * 2);
-    for (auto& frame : stackTrace) {
-        if (auto* callee = frame.callee())
-            protectedFrameCells.append(callee);
-        if (auto* codeBlock = frame.codeBlock())
-            protectedFrameCells.append(codeBlock);
-    }
+    protectFrameCells(protectedFrameCells, stackTrace);
     if (protectedFrameCells.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(errorInstance->globalObject(), scope);
         return {};

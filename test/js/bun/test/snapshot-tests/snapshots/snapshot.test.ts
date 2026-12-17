@@ -542,11 +542,12 @@ describe("a React element", () => {
   });
 
   test("has its children in the title of a test", async () => {
+    const long = Buffer.alloc(200, "e").toString();
     using dir = tempDir("title-of-element", {
       "a.test.js": `
         const element = (type, props) => ({ $$typeof: Symbol.for("react.transitional.element"), type, key: null, props });
         const p = children => element("p", { children });
-        test.each([[p("a")], [p("b")], [p([p("c"), "d"])], [p("")], [p([])], [p(p("e".repeat(200)))]])("renders %p", () => {});
+        test.each([[p("a")], [p("b")], [p([p("c"), "d"])], [p("")], [p([])], [p(p("${long}"))]])("renders %p", () => {});
       `,
     });
     const { stderr, exitCode } = await runTests(String(dir), { CI: "true" });
@@ -557,7 +558,7 @@ describe("a React element", () => {
       "renders <p><p>c</p>d</p>",
       "renders <p />",
       "renders <p />",
-      `renders <p><p>${"e".repeat(200)}</p></p>`,
+      `renders <p><p>${long}</p></p>`,
     ]);
     expect(exitCode).toBe(0);
   });
@@ -2882,6 +2883,24 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
         headers.jest + ["5 1", "t 1", "t 2", "true 1"].map(key => `\nexports[\`${key}\`] = \`<td />\`;\n`).join(""),
     });
     expect(stderr).toContain("snapshots: 2 passed, 2 failed");
+    expect(exitCode).toBe(1);
+  });
+
+  test("of an error with no cause in a file of Jest's fails if it has one", async () => {
+    const { stderr, exitCode } = await logOf({
+      "a.test.js": `
+          test.each([
+            ["none", new Error("boom")],
+            ["one", new Error("boom", { cause: new Error("db") })],
+          ])("%s", (_, error) => {
+            expect(() => { throw error; }).toThrowErrorMatchingSnapshot();
+          });
+        `,
+      "__snapshots__/a.test.js.snap":
+        headers.jest + ["none 1", "one 1"].map(key => `\nexports[\`${key}\`] = \`"boom"\`;\n`).join(""),
+    });
+    expect(stderr).toContain("Cause: db");
+    expect(stderr).toContain("snapshots: 1 passed, 1 failed");
     expect(exitCode).toBe(1);
   });
 

@@ -298,7 +298,7 @@ With `--update-snapshots`, Bun removes entries that no test uses anymore from a 
 
 Earlier versions of Bun printed `[native code]` for an accessor instead of its value, included non-enumerable own properties, and printed DOM nodes as plain objects. Snapshots written that way still pass. Bun leaves them alone until `--update-snapshots` rewrites them.
 
-They also left out a number, object or function that is the only child of a React element. Those snapshots still pass in Bun's format. In Jest's and Vitest's files, where the same text stands for an element without a child, they need `--update-snapshots`.
+They also left out a number, object or function that is the only child of a React element. Those snapshots still pass in Bun's format. In Jest's and Vitest's files, where the same text stands for an element without a child, they need `--update-snapshots`. So does an entry of `toThrowErrorMatchingSnapshot` in a file of Jest's if the error has a `cause`, which they left out too.
 
 ## Best Practices
 

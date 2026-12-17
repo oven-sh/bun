@@ -910,8 +910,13 @@ impl Expect {
             None => Ok(false),
         };
         let Some(property_matchers) = property_matchers else {
-            // What a test threw is another value to each runner.
-            let value_to_bun = || Self::value_to_snapshot(global_this, received, SnapshotFormat::Bun);
+            // What a test threw is another value to each runner. To Bun it is the message of an error,
+            // which is also what Jest writes for one that has no cause.
+            let format_of_value = match format {
+                SnapshotFormat::Jest => SnapshotFormat::Jest,
+                SnapshotFormat::Bun | SnapshotFormat::Vitest => SnapshotFormat::Bun,
+            };
+            let value_to_bun = || Self::value_to_snapshot(global_this, received, format_of_value);
             if saved.is_some() && did_older_bun_write(value_to_bun())? {
                 return Ok(true);
             }

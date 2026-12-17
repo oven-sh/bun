@@ -99,18 +99,83 @@ pub enum Calc<V> {
     Value(Box<V>),
     /// A literal number.
     Number(CSSNumber),
-    /// A sum of two calc expressions.
-    Sum {
-        left: Box<Calc<V>>,
-        right: Box<Calc<V>>,
-    },
+    /// A sum of two or more calc expressions.
+    Sum(Box<Sum<V>>),
     /// A product of a number and another calc expression.
     Product {
         number: CSSNumber,
         expression: Box<Calc<V>>,
     },
+    /// `100% / 3` stays a division: three times `33.3333%` leaves a gap.
+    Quotient {
+        dividend: Box<V>,
+        divisor: CSSNumber,
+    },
     /// A math function, such as `calc()`, `min()`, or `max()`.
     Function(Box<MathFunction<V>>),
+}
+
+#[derive(Clone)]
+pub struct Sum<V> {
+    /// None of them is a sum.
+    terms: Vec<Calc<V>>,
+    /// The ascending indices of the terms that have a unit. There is one at most for each unit.
+    values: Vec<usize>,
+}
+
+impl<V: CalcValue> Sum<V> {
+    fn add(&mut self, term: Calc<V>) {
+        let Sum { terms, values } = self;
+        let combined = (values.iter()).find_map(|&i| Some((i, terms[i].combine(&term)?)));
+        match (combined, &term) {
+            (Some((i, combined)), _) => terms[i] = combined,
+            (None, Calc::Value(_) | Calc::Quotient { .. }) => {
+                values.push(terms.len());
+                terms.push(term);
+            }
+            (None, _) => terms.push(term),
+        }
+        // "0%" stays: a height with a percentage in it can be treated as "auto".
+        let adds_nothing = |term: &Calc<V>| matches!(term, Calc::Value(v) if v.try_sign() == Some(0.0) && !v.is_percentage());
+        while terms.len() > 1
+            && let Some(zero) = values.iter().position(|&i| adds_nothing(&terms[i]))
+        {
+            terms.remove(values.remove(zero));
+            values[zero..].iter_mut().for_each(|i| *i -= 1);
+        }
+    }
+
+    fn map_values(&mut self, op: fn(Calc<V>, f32) -> Calc<V>, operand: f32) {
+        for &i in &self.values {
+            self.terms[i] = op(self.terms[i].take(), operand);
+        }
+    }
+
+    /// Multiplies the terms that `map_values` leaves out.
+    fn mul_others(&mut self, factor: f32) {
+        for term in &mut self.terms {
+            if !matches!(term, Calc::Value(_) | Calc::Quotient { .. }) {
+                *term = term.take().mul_f32(factor);
+            }
+        }
+    }
+
+    fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+        // "-1px + 2%" => "2% - 1px"
+        let first = (self.terms.iter().position(|it| !it.is_sign_negative())).unwrap_or(0);
+        self.terms[first].to_css(dest)?;
+        for (_, term) in self.terms.iter().enumerate().filter(|(i, _)| *i != first) {
+            // White space is always required.
+            if term.is_sign_negative() {
+                dest.write_str(b" - ")?;
+                term.deep_clone().mul_f32(-1.0).to_css(dest)?;
+            } else {
+                dest.write_str(b" + ")?;
+                term.to_css(dest)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 // ───────────────────────────── CalcValue trait ─────────────────────────────
@@ -132,15 +197,33 @@ pub trait CalcValue:
     + protocol::TryOpTo
     + protocol::PartialCmp
     + protocol::TryFromAngle
-    + protocol::Parse
+    + for<'bump> protocol::Parse<'bump>
     + protocol::ToCss
     + protocol::IsCompatible
 {
-    fn add_internal(self, rhs: Self) -> Self;
-    /// Wrap a value as a `Calc<Self>`.
-    fn into_calc(self) -> Calc<Self>;
-    /// Convert a `Calc<Self>` into `Self` if representable.
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self>;
+    /// Whether the type has room for an expression that does not reduce to a single value.
+    const CAN_HOLD_CALC: bool = false;
+    /// Whether this is the percentage of a type that also has dimensions.
+    fn is_percentage(&self) -> bool {
+        false
+    }
+    /// `None` if the units do not convert to each other.
+    fn add_internal(self, rhs: Self) -> Option<Self>;
+}
+
+/// Whether the six significant digits that a number is printed with lose more than an `f32` does.
+fn prints_rounded(value: f64) -> bool {
+    if !value.is_normal() {
+        return false;
+    }
+    let mut digits = value.abs();
+    while digits < 100_000.0 {
+        digits *= 10.0;
+    }
+    while digits >= 1_000_000.0 {
+        digits /= 10.0;
+    }
+    (digits - digits.round()).abs() > digits * 2.0 * f64::from(f32::EPSILON)
 }
 
 impl<V: Clone> Clone for Calc<V> {
@@ -157,16 +240,17 @@ impl<V: PartialEq + Clone> PartialEq for Calc<V> {
         match (self, other) {
             (Calc::Value(a), Calc::Value(b)) => **a == **b,
             (Calc::Number(a), Calc::Number(b)) => a == b,
+            (Calc::Sum(a), Calc::Sum(b)) => a.terms == b.terms,
             (
-                Calc::Sum {
-                    left: al,
-                    right: ar,
+                Calc::Quotient {
+                    dividend: av,
+                    divisor: an,
                 },
-                Calc::Sum {
-                    left: bl,
-                    right: br,
+                Calc::Quotient {
+                    dividend: bv,
+                    divisor: bn,
                 },
-            ) => **al == **bl && **ar == **br,
+            ) => an == bn && av == bv,
             (
                 Calc::Product {
                     number: an,
@@ -194,9 +278,10 @@ impl<V> Calc<V> {
                 Calc::Value(Box::new((**v).clone()))
             }
             Calc::Number(n) => Calc::Number(*n),
-            Calc::Sum { left, right } => Calc::Sum {
-                left: Box::new(left.deep_clone()),
-                right: Box::new(right.deep_clone()),
+            Calc::Sum(sum) => Calc::Sum(sum.clone()),
+            Calc::Quotient { dividend, divisor } => Calc::Quotient {
+                dividend: dividend.clone(),
+                divisor: *divisor,
             },
             Calc::Product { number, expression } => Calc::Product {
                 number: *number,
@@ -204,13 +289,6 @@ impl<V> Calc<V> {
             },
             Calc::Function(function) => Calc::Function(Box::new(function.deep_clone())),
         }
-    }
-
-    pub(crate) fn deep_clone_boxed(&self) -> Box<Self>
-    where
-        V: Clone,
-    {
-        Box::new(self.deep_clone())
     }
 
     // Cleanup is handled by Drop on Box<V>/Box<Calc<V>>/
@@ -230,82 +308,102 @@ impl<V: CalcValue> Calc<V> {
         lhs.mul_f32(rhs)
     }
 
-    pub(crate) fn add_value(lhs: V, rhs: V) -> V {
-        lhs.add_internal(rhs)
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Calc::Number(0.0))
     }
 
-    pub(crate) fn into_value(self, input: &mut css::Parser) -> CssResult<V> {
-        V::from_calc(self, input)
+    fn to_value(&self) -> Option<V> {
+        match self {
+            Calc::Value(value) => Some(V::clone(value)),
+            Calc::Quotient { dividend, divisor } => Some(V::clone(dividend).mul_f32(1.0 / divisor)),
+            _ => None,
+        }
     }
 
-    pub(crate) fn into_calc(val: V) -> Self {
-        val.into_calc()
+    /// The sum, if that is a single term.
+    fn combine(&self, rhs: &Self) -> Option<Self> {
+        if let (Calc::Number(a), Calc::Number(b)) = (self, rhs) {
+            return Some(Calc::Number(a + b));
+        }
+        let value = self.to_value()?.add_internal(rhs.to_value()?)?;
+        Some(
+            self.combine_exactly(rhs)
+                .unwrap_or_else(|| Calc::Value(Box::new(value))),
+        )
     }
 
-    pub(crate) fn add(self, rhs: Self, input: &mut css::Parser) -> CssResult<Self> {
-        if let (Calc::Value(_), Calc::Value(_)) = (&self, &rhs) {
-            // PERF: we can reuse the allocation here
-            // Reshaped for borrowck — clone out of boxes then drop originals.
-            let (a, b) = match (self, rhs) {
-                (Calc::Value(a), Calc::Value(b)) => (*a, *b),
-                _ => unreachable!(),
-            };
-            return Ok(Self::into_calc(Self::add_value(a, b)));
+    /// "100% / 3 - 2%" => "94% / 3"
+    fn combine_exactly(&self, rhs: &Self) -> Option<Self> {
+        let ((a, a_divisor), (b, b_divisor)) = (self.to_fraction()?, rhs.to_fraction()?);
+        if a_divisor == b_divisor {
+            return Self::quotient(a.add_internal(b)?, a_divisor);
         }
-        if let (Calc::Number(a), Calc::Number(b)) = (&self, &rhs) {
-            return Ok(Calc::Number(a + b));
-        }
-        if matches!(self, Calc::Value(_)) {
-            // PERF: we can reuse the allocation here
-            let a = match self {
-                Calc::Value(a) => *a,
-                _ => unreachable!(),
-            };
-            let rhs_value = rhs.into_value(input)?;
-            return Ok(Self::into_calc(Self::add_value(a, rhs_value)));
-        }
-        if matches!(rhs, Calc::Value(_)) {
-            // PERF: we can reuse the allocation here
-            let b = match rhs {
-                Calc::Value(b) => *b,
-                _ => unreachable!(),
-            };
-            let this_value = self.into_value(input)?;
-            return Ok(Self::into_calc(Self::add_value(this_value, b)));
-        }
-        if matches!(self, Calc::Function(_)) || matches!(rhs, Calc::Function(_)) {
-            return Ok(Calc::Sum {
-                left: Box::new(self),
-                right: Box::new(rhs),
-            });
-        }
-        let this_value = self.into_value(input)?;
-        let rhs_value = rhs.into_value(input)?;
-        Ok(Self::into_calc(Self::add_value(this_value, rhs_value)))
+        let dividend = a.mul_f32(b_divisor).add_internal(b.mul_f32(a_divisor))?;
+        Self::quotient(dividend, a_divisor * b_divisor)
     }
 
-    pub fn parse(input: &mut css::Parser) -> CssResult<Self> {
-        Self::parse_with(input, &|_| None)
+    /// The dividend and the divisor, for a type that keeps divisions.
+    fn to_fraction(&self) -> Option<(V, f32)> {
+        match self {
+            _ if !V::CAN_HOLD_CALC => None,
+            Calc::Value(value) => Some((V::clone(value), 1.0)),
+            Calc::Quotient { dividend, divisor } => Some((V::clone(dividend), *divisor)),
+            _ => None,
+        }
     }
 
-    pub(crate) fn parse_with(
-        input: &mut css::Parser,
+    pub(crate) fn add(self, rhs: Self) -> Self {
+        let mut sum = match self {
+            Calc::Sum(sum) => sum,
+            first => {
+                let mut sum = Box::new(Sum {
+                    terms: Vec::with_capacity(2),
+                    values: Vec::with_capacity(2),
+                });
+                sum.add(first);
+                sum
+            }
+        };
+        match rhs {
+            Calc::Sum(rhs) => rhs.terms.into_iter().for_each(|term| sum.add(term)),
+            term => sum.add(term),
+        }
+        match sum.terms.as_mut_slice() {
+            [only] => only.take(),
+            // "0 - 0%" is invalid. As a number, it is left as written.
+            [Calc::Number(n), Calc::Value(v)] | [Calc::Value(v), Calc::Number(n)]
+                if v.try_sign() == Some(0.0) =>
+            {
+                Calc::Number(*n)
+            }
+            _ => Calc::Sum(sum),
+        }
+    }
+
+    pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        // The range of the property clamps the result, not the arguments.
+        let non_negative = input.flags.non_negative();
+        let calc = input.parse_with_non_negative(false, |i| Self::parse_with(i, &|_| None))?;
+        Ok(match calc {
+            Calc::Value(v) if non_negative && v.try_sign().is_some_and(|sign| sign < 0.0) => {
+                // `try_map` refuses a percentage, which is +0 when multiplied by -0.
+                let zero = v.try_map(|_| 0.0);
+                Calc::Value(Box::new(
+                    zero.unwrap_or_else(|| Self::mul_value_f32(*v, -0.0)),
+                ))
+            }
+            calc => calc,
+        })
+    }
+
+    pub(crate) fn parse_with<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         let location = input.current_source_location();
-        // Clone the token before reborrowing `input` so the function
-        // name slice is owned by the cloned `Token` (whose payload already
-        // carries the parser's arena lifetime) instead of being laundered to
-        // `'static` here.
-        let tok = *input.next()?;
-        let unit = match tok {
-            css::Token::Function(f) => match CalcUnit::get_any_case(f) {
-                Some(u) => u,
-                None => {
-                    return Err(location.new_unexpected_token_error(css::Token::Ident(f)));
-                }
-            },
-            other => return Err(location.new_unexpected_token_error(other)),
+        let f = input.expect_function()?;
+        let Some(unit) = CalcUnit::get_any_case(f) else {
+            return Err(location.new_unexpected_token_error(css::Token::Ident(f)));
         };
 
         match unit {
@@ -324,7 +422,7 @@ impl<V: CalcValue> Calc<V> {
                 // can we use stack fallback here if the common case is that there will be 1 argument?
                 Self::reduce_args(&mut reduced, Ordering::Less);
                 if reduced.len() == 1 {
-                    return Ok(reduced.swap_remove(0));
+                    return Ok(Self::single_argument(reduced.swap_remove(0)));
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Min(reduced))))
             }
@@ -335,7 +433,7 @@ impl<V: CalcValue> Calc<V> {
                 // PERF: i don't like this additional allocation
                 Self::reduce_args(&mut reduced, Ordering::Greater);
                 if reduced.len() == 1 {
-                    return Ok(reduced.remove(0));
+                    return Ok(Self::single_argument(reduced.remove(0)));
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Max(reduced))))
             }
@@ -362,8 +460,8 @@ impl<V: CalcValue> Calc<V> {
                 }
                 Ok(match Self::partial_cmp_args(&center, &min) {
                     None => Calc::Function(Box::new(MathFunction::Max(arr2(min, center)))),
-                    Some(Ordering::Less) => min,
-                    Some(_) => center,
+                    Some(Ordering::Less) => Self::single_argument(min),
+                    Some(_) => Self::single_argument(center),
                 })
             }
             CalcUnit::Round => input.parse_nested_block(|i| {
@@ -377,7 +475,7 @@ impl<V: CalcValue> Calc<V> {
                 Self::parse_math_fn(
                     i,
                     strategy,
-                    |s, a, b| round((), a, b, s),
+                    round,
                     |s, a, b| MathFunction::Round {
                         strategy: s,
                         value: a,
@@ -391,11 +489,8 @@ impl<V: CalcValue> Calc<V> {
                     i,
                     (),
                     |_, a, b| {
-                        // Floored modulo: result takes the sign of the divisor.
-                        // Equivalent to `a - b * floor(a / b)`. Rust `%` is truncated (sign of
-                        // dividend) and `rem_euclid` is non-negative, so neither matches for
-                        // negative `b` — use the explicit floor formula.
-                        a - b * (a / b).floor()
+                        // Not `a % b`: the f32 operands are rounded, so `rem(25%, 5%)` would be 5%.
+                        a - b * (a / b).trunc()
                     },
                     |_, a, b| MathFunction::Rem {
                         dividend: a,
@@ -456,8 +551,7 @@ impl<V: CalcValue> Calc<V> {
             CalcUnit::Exp => Self::parse_numeric_fn(input, NumericFnOp::Exp, parse_ident),
             CalcUnit::Hypot => input.parse_nested_block(|i| {
                 let mut args = i.parse_comma_separated(|i| Self::parse_sum(i, parse_ident))?;
-                let val = Self::parse_hypot(&mut args)?;
-                if let Some(v) = val {
+                if let Some(v) = Self::parse_hypot(&mut args) {
                     return Ok(v);
                 }
                 Ok(Calc::Function(Box::new(MathFunction::Hypot(args))))
@@ -474,7 +568,7 @@ impl<V: CalcValue> Calc<V> {
                 let v = Self::parse_sum(i, parse_ident)?;
                 match &v {
                     Calc::Number(n) => return Ok(Calc::Number(std_math_sign(*n))),
-                    Calc::Value(v2) => {
+                    Calc::Value(v2) | Calc::Quotient { dividend: v2, .. } => {
                         // First map so we ignore percentages, which must be resolved to their
                         // computed value in order to determine the sign.
                         if let Some(new_v) = v2.try_map(std_math_sign) {
@@ -491,11 +585,21 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    pub(crate) fn parse_numeric_fn(
-        input: &mut css::Parser,
+    /// A sum or a product is only valid inside a math function.
+    fn single_argument(arg: Self) -> Self {
+        match arg {
+            Calc::Sum(_) | Calc::Product { .. } | Calc::Quotient { .. } => {
+                Calc::Function(Box::new(MathFunction::Calc(arg)))
+            }
+            _ => arg,
+        }
+    }
+
+    pub(crate) fn parse_numeric_fn<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         op: NumericFnOp,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         input.parse_nested_block(|i| {
             let v = Self::parse_numeric(i, parse_ident)?;
             Ok(Calc::Number(match op {
@@ -505,13 +609,13 @@ impl<V: CalcValue> Calc<V> {
         })
     }
 
-    pub(crate) fn parse_math_fn<OC: Copy>(
-        input: &mut css::Parser,
+    pub(crate) fn parse_math_fn<'bump, OC: Copy>(
+        input: &mut css::Parser<'_, 'bump>,
         ctx_for_op_and_fallback: OC,
         op: fn(OC, f32, f32) -> f32,
         fallback: fn(OC, Self, Self) -> MathFunction<V>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         let a = Self::parse_sum(input, parse_ident)?;
         input.expect_comma()?;
         let b = Self::parse_sum(input, parse_ident)?;
@@ -523,10 +627,10 @@ impl<V: CalcValue> Calc<V> {
     }
 
     #[inline(never)]
-    pub(crate) fn parse_sum(
-        input: &mut css::Parser,
+    pub(crate) fn parse_sum<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         let mut cur = Self::parse_product(input, parse_ident)?;
         loop {
             let start = input.state();
@@ -543,16 +647,18 @@ impl<V: CalcValue> Calc<V> {
                     break; // allow trailing whitespace
                 }
                 let next_tok = *input.next()?;
-                if matches!(next_tok, css::Token::Delim(c) if c == b'+' as u32) {
-                    let next = Self::parse_product(input, parse_ident)?;
-                    cur = cur.add(next, input)?;
+                let next = if matches!(next_tok, css::Token::Delim(c) if c == b'+' as u32) {
+                    Self::parse_product(input, parse_ident)?
                 } else if matches!(next_tok, css::Token::Delim(c) if c == b'-' as u32) {
-                    let mut rhs = Self::parse_product(input, parse_ident)?;
-                    rhs = rhs.mul_f32(-1.0);
-                    cur = cur.add(rhs, input)?;
+                    Self::parse_product(input, parse_ident)?.mul_f32(-1.0)
                 } else {
                     return Err(input.new_unexpected_token_error(next_tok));
-                }
+                };
+                cur = match cur.combine(&next) {
+                    Some(combined) => combined,
+                    None if V::CAN_HOLD_CALC => cur.add(next),
+                    None => return Err(input.new_custom_error(css::ParserError::invalid_value)),
+                };
                 continue;
             }
             input.reset(&start);
@@ -563,11 +669,13 @@ impl<V: CalcValue> Calc<V> {
     }
 
     #[inline(never)]
-    pub(crate) fn parse_product(
-        input: &mut css::Parser,
+    pub(crate) fn parse_product<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         let mut node = Self::parse_value(input, parse_ident)?;
+        // A sum can have any number of functions, so they are multiplied once.
+        let mut factor = 1.0;
         loop {
             let start = input.state();
             let tok = match input.next() {
@@ -581,7 +689,10 @@ impl<V: CalcValue> Calc<V> {
             if matches!(tok, css::Token::Delim(c) if *c == b'*' as u32) {
                 // At least one of the operands must be a number.
                 let rhs = Self::parse_value(input, parse_ident)?;
-                if let Calc::Number(n) = rhs {
+                if let (Calc::Sum(sum), &Calc::Number(n)) = (&mut node, &rhs) {
+                    sum.map_values(Self::mul_f32, n);
+                    factor *= n;
+                } else if let Calc::Number(n) = rhs {
                     node = node.mul_f32(n);
                 } else if let Calc::Number(val) = node {
                     node = rhs;
@@ -592,8 +703,13 @@ impl<V: CalcValue> Calc<V> {
             } else if matches!(tok, css::Token::Delim(c) if *c == b'/' as u32) {
                 let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(val) = rhs {
-                    if val != 0.0 {
-                        node = node.mul_f32(1.0 / val);
+                    if !(1.0 / val).is_infinite() {
+                        if let Calc::Sum(sum) = &mut node {
+                            sum.map_values(Self::div_f32, val);
+                            factor *= 1.0 / val;
+                        } else {
+                            node = node.div_f32(val);
+                        }
                         continue;
                     }
                 }
@@ -603,14 +719,19 @@ impl<V: CalcValue> Calc<V> {
                 break;
             }
         }
+        if let Calc::Sum(sum) = &mut node
+            && factor != 1.0
+        {
+            sum.mul_others(factor);
+        }
         Ok(node)
     }
 
     #[inline(never)]
-    pub(crate) fn parse_value(
-        input: &mut css::Parser,
+    pub(crate) fn parse_value<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         // Parse nested calc() and other math functions.
         match input.try_parse(Self::parse) {
             Ok(calc) => match calc {
@@ -657,16 +778,7 @@ impl<V: CalcValue> Calc<V> {
         }
 
         let location = input.current_source_location();
-        // Reshaped for borrowck — clone the next token inside the
-        // try-parse so the ident slice is owned by the cloned `Token` rather
-        // than laundered to `'static` from the `&mut Parser` borrow.
-        if let Ok(ident) = input.try_parse(|p| {
-            let tok = *p.next()?;
-            match tok {
-                css::Token::Ident(s) => Ok(s),
-                other => Err(p.new_unexpected_token_error(other)),
-            }
-        }) {
+        if let Ok(ident) = input.try_parse(|p| p.expect_ident()) {
             if let Some(c) = parse_ident(ident) {
                 return Ok(c);
             }
@@ -677,12 +789,12 @@ impl<V: CalcValue> Calc<V> {
         Ok(Calc::Value(Box::new(value)))
     }
 
-    pub(crate) fn parse_trig(
-        input: &mut css::Parser,
+    pub(crate) fn parse_trig<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         trig_fn_kind: TrigFnKind,
         to_angle: bool,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Self> {
+    ) -> CssResult<'bump, Self> {
         let trig_fn = move |x: f32| -> f32 {
             match trig_fn_kind {
                 TrigFnKind::Sin => x.sin(),
@@ -699,10 +811,21 @@ impl<V: CalcValue> Calc<V> {
 
             let rad: f32 = 'rad: {
                 match &v {
-                    Calc::Value(angle) => {
-                        if !to_angle {
+                    Calc::Value(angle) if !to_angle => {
+                        let quarter_turns = angle.to_degrees() / 90.0;
+                        if quarter_turns.fract() != 0.0 {
                             break 'rad trig_fn(angle.to_radians());
                         }
+                        // The results are exact at a multiple of 90deg, which no f32 radian is.
+                        const SIN_COS: [(f32, f32); 4] =
+                            [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)];
+                        let (sin, cos) = SIN_COS[quarter_turns.rem_euclid(4.0) as usize];
+                        break 'rad match trig_fn_kind {
+                            TrigFnKind::Sin => sin,
+                            TrigFnKind::Cos => cos,
+                            // `+ 0.0` turns the -0 of tan(180deg) into 0.
+                            _ => sin / cos + 0.0,
+                        };
                     }
                     Calc::Number(n) => break 'rad trig_fn(*n),
                     _ => {}
@@ -732,10 +855,10 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    pub(crate) fn parse_atan2(
-        input: &mut css::Parser,
+    pub(crate) fn parse_atan2<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Angle> {
+    ) -> CssResult<'bump, Angle> {
         let angle_ident = Self::number_ident::<Angle>(parse_ident);
 
         let before_args = input.state();
@@ -743,17 +866,19 @@ impl<V: CalcValue> Calc<V> {
         let hit_unrecoverable =
             |input: &css::Parser| input.math_fn_parse_failures() != failures_before;
 
-        let reconcile =
-            |input: &mut css::Parser, a: &Calc<Angle>, b: &Calc<Angle>| -> CssResult<Angle> {
-                if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
-                    if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
-                        return Ok(v);
-                    }
-                } else if let (Calc::Number(an), Calc::Number(bn)) = (a, b) {
-                    return Ok(Angle::Rad(an.atan2(*bn)));
+        let reconcile = |input: &mut css::Parser<'_, 'bump>,
+                         a: &Calc<Angle>,
+                         b: &Calc<Angle>|
+         -> CssResult<'bump, Angle> {
+            if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
+                if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
+                    return Ok(v);
                 }
-                Err(input.new_custom_error(css::ParserError::invalid_value))
-            };
+            } else if let (Calc::Number(an), Calc::Number(bn)) = (a, b) {
+                return Ok(Angle::Rad(an.atan2(*bn)));
+            }
+            Err(input.new_custom_error(css::ParserError::invalid_value))
+        };
 
         match Calc::<Angle>::parse_sum(input, &angle_ident) {
             Ok(a) => {
@@ -781,29 +906,30 @@ impl<V: CalcValue> Calc<V> {
             }
         }
 
-        if let Ok(v) = try_parse_atan2_args::<Length>(input) {
-            return Ok(v);
-        }
-        if let Ok(v) = try_parse_atan2_args::<Percentage>(input) {
-            return Ok(v);
-        }
-        if let Ok(v) = try_parse_atan2_args::<Time>(input) {
-            return Ok(v);
+        for try_parse_args in [
+            try_parse_atan2_args::<Length>,
+            try_parse_atan2_args::<Percentage>,
+            try_parse_atan2_args::<Time>,
+        ] {
+            let result = try_parse_args(input);
+            if result.is_ok() || hit_unrecoverable(input) {
+                return result;
+            }
         }
 
         Calc::<CSSNumber>::parse_atan2_args(input, &Self::number_ident(parse_ident))
     }
 
-    pub(crate) fn parse_atan2_args(
-        input: &mut css::Parser,
+    pub(crate) fn parse_atan2_args<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<Angle> {
+    ) -> CssResult<'bump, Angle> {
         let a = Self::parse_sum(input, parse_ident)?;
         input.expect_comma()?;
         let b = Self::parse_sum(input, parse_ident)?;
 
-        if let (Calc::Value(av), Calc::Value(bv)) = (&a, &b) {
-            if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
+        if let (Some(av), Some(bv)) = (a.to_value(), b.to_value()) {
+            if let Some(v) = av.try_op_to(&bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
                 return Ok(v);
             }
         } else if let (Calc::Number(an), Calc::Number(bn)) = (&a, &b) {
@@ -817,10 +943,10 @@ impl<V: CalcValue> Calc<V> {
         Err(input.new_custom_error(css::ParserError::invalid_value))
     }
 
-    pub(crate) fn parse_numeric(
-        input: &mut css::Parser,
+    pub(crate) fn parse_numeric<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<f32> {
+    ) -> CssResult<'bump, f32> {
         let v: Calc<CSSNumber> =
             Calc::<CSSNumber>::parse_sum(input, &Self::number_ident(parse_ident))?;
         let val = match v {
@@ -831,22 +957,18 @@ impl<V: CalcValue> Calc<V> {
         Ok(val)
     }
 
-    pub(crate) fn parse_hypot(args: &mut [Self]) -> CssResult<Option<Self>> {
+    pub(crate) fn parse_hypot(args: &mut [Self]) -> Option<Self> {
         if args.len() == 1 {
             let v = core::mem::replace(&mut args[0], Calc::Number(0.0));
-            return Ok(Some(v));
+            return Some(Self::single_argument(v));
         }
 
-        if args.len() == 2 {
-            return Ok(Self::apply_op(&args[0], &args[1], (), |_, a, b| {
-                hypot((), a, b)
-            }));
+        if let [first, second] = args {
+            return Self::apply_op(first, second, (), |_, a, b| hypot((), a, b));
         }
 
         let mut i: usize = 0;
-        let Some(first) = Self::apply_map(&args[0], powi2) else {
-            return Ok(None);
-        };
+        let first = Self::apply_map(&args[0], powi2)?;
         i += 1;
         let mut errored = false;
         let mut sum = first;
@@ -859,10 +981,10 @@ impl<V: CalcValue> Calc<V> {
         }
 
         if errored {
-            return Ok(None);
+            return None;
         }
 
-        Ok(Self::apply_map(&sum, sqrtf32))
+        Self::apply_map(&sum, sqrtf32)
     }
 
     pub(crate) fn apply_op<OC: Copy>(
@@ -871,8 +993,8 @@ impl<V: CalcValue> Calc<V> {
         ctx: OC,
         op: fn(OC, f32, f32) -> f32,
     ) -> Option<Self> {
-        if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
-            if let Some(v) = av.try_op(&**bv, ctx, op) {
+        if let (Some(av), Some(bv)) = (a.to_value(), b.to_value()) {
+            if let Some(v) = av.try_op(&bv, ctx, op) {
                 return Some(Calc::Value(Box::new(v)));
             }
             return None;
@@ -887,15 +1009,9 @@ impl<V: CalcValue> Calc<V> {
 
     pub(crate) fn apply_map(this: &Self, op: fn(f32) -> f32) -> Option<Self> {
         match this {
-            Calc::Number(n) => return Some(Calc::Number(op(*n))),
-            Calc::Value(v) => {
-                if let Some(new_v) = v.try_map(op) {
-                    return Some(Calc::Value(Box::new(new_v)));
-                }
-            }
-            _ => {}
+            Calc::Number(n) => Some(Calc::Number(op(*n))),
+            _ => Some(Calc::Value(Box::new(this.to_value()?.try_map(op)?))),
         }
-        None
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
@@ -912,18 +1028,11 @@ impl<V: CalcValue> Calc<V> {
         match self {
             Calc::Value(v) => v.to_css(dest),
             Calc::Number(n) => CSSNumberFns::to_css(*n, dest),
-            Calc::Sum { left: a, right: b } => {
-                a.to_css(dest)?;
-                // White space is always required.
-                if b.is_sign_negative() {
-                    dest.write_str(b" - ")?;
-                    let b2 = b.deep_clone().mul_f32(-1.0);
-                    b2.to_css(dest)?;
-                } else {
-                    dest.write_str(b" + ")?;
-                    b.to_css(dest)?;
-                }
-                Ok(())
+            Calc::Sum(sum) => sum.to_css(dest),
+            Calc::Quotient { dividend, divisor } => {
+                dividend.to_css(dest)?;
+                dest.delim(b'/', true)?;
+                CSSNumberFns::to_css(*divisor, dest)
             }
             Calc::Product { number, expression } => {
                 let num = *number;
@@ -946,17 +1055,37 @@ impl<V: CalcValue> Calc<V> {
 
     pub(crate) fn try_sign(&self) -> Option<f32> {
         match self {
-            Calc::Value(v) => v.try_sign(),
+            Calc::Value(v) | Calc::Quotient { dividend: v, .. } => v.try_sign(),
             Calc::Number(n) => Some(css::signfns::sign_f32(*n)),
             _ => None,
         }
     }
 
     pub(crate) fn is_sign_negative(&self) -> bool {
-        let Some(s) = self.try_sign() else {
-            return false;
+        self.try_sign().is_some_and(|sign| sign < 0.0)
+    }
+
+    /// `None` unless the division prints more exactly than its result.
+    fn quotient(dividend: V, divisor: f32) -> Option<Self> {
+        let is_more_exact = |(), dividend: f32, _| {
+            let (dividend, divisor) = (f64::from(dividend), f64::from(divisor));
+            prints_rounded(dividend / divisor)
+                && !prints_rounded(dividend)
+                && !prints_rounded(divisor)
         };
-        s.is_sign_negative()
+        let is_kept = V::CAN_HOLD_CALC
+            && divisor.abs() > 1.0
+            && dividend.try_op_to(&dividend, (), is_more_exact)?;
+        is_kept.then(|| Calc::Quotient {
+            dividend: Box::new(dividend.mul_f32(divisor.signum())),
+            divisor: divisor.abs(),
+        })
+    }
+
+    fn div_f32(self, other: f32) -> Self {
+        self.to_fraction()
+            .and_then(|(dividend, divisor)| Self::quotient(dividend, divisor * other))
+            .unwrap_or_else(|| self.mul_f32(1.0 / other))
     }
 
     pub(crate) fn mul_f32(self, other: f32) -> Self {
@@ -968,11 +1097,15 @@ impl<V: CalcValue> Calc<V> {
             // PERF: why not reuse the allocation here?
             Calc::Value(v) => Calc::Value(Box::new(Self::mul_value_f32(*v, other))),
             Calc::Number(n) => Calc::Number(n * other),
-            // PERF: why not reuse the allocation here?
-            Calc::Sum { left, right } => Calc::Sum {
-                left: Box::new(left.mul_f32(other)),
-                right: Box::new(right.mul_f32(other)),
-            },
+            Calc::Sum(mut sum) => {
+                sum.map_values(Self::mul_f32, other);
+                sum.mul_others(other);
+                Calc::Sum(sum)
+            }
+            Calc::Quotient { dividend, divisor } => {
+                Self::quotient(V::clone(&dividend).mul_f32(other), divisor)
+                    .unwrap_or_else(|| Calc::Value(dividend).mul_f32(1.0 / divisor).mul_f32(other))
+            }
             Calc::Product { number, expression } => {
                 let num = number * other;
                 if num == 1.0 {
@@ -996,10 +1129,14 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    /// Orders two values when their units allow it.
+    /// Orders two values with compatible units or two numbers, never a number and a value.
     fn partial_cmp_args(a: &Self, b: &Self) -> Option<Ordering> {
         match (a, b) {
             (Calc::Value(a), Calc::Value(b)) => protocol::PartialCmp::partial_cmp(&**a, &**b),
+            (Calc::Number(a), Calc::Number(b)) => protocol::PartialCmp::partial_cmp(a, b),
+            (Calc::Quotient { .. }, _) | (_, Calc::Quotient { .. }) if V::CAN_HOLD_CALC => {
+                protocol::PartialCmp::partial_cmp(&a.to_value()?, &b.to_value()?)
+            }
             _ => None,
         }
     }
@@ -1009,62 +1146,41 @@ impl<V: CalcValue> Calc<V> {
     /// I am pretty sure we could do this reduction in place, or do it as the
     /// arguments are being parsed.
     fn reduce_args(args: &mut Vec<Self>, order: Ordering) {
-        // Reduces the arguments of a min() or max() expression, combining compatible values.
-        // e.g. min(1px, 1em, 2px, 3in) => min(1px, 1em)
+        // Keeps one argument per comparable group: min(1px, 1em, 2px, 3in) => min(1px, 1em).
         let mut reduced: Vec<Self> = Vec::new();
 
-        for arg in args.iter_mut() {
-            let mut found: Option<Option<usize>> = None;
-            if let Calc::Value(val) = &*arg {
-                for (idx, b) in reduced.iter().enumerate() {
-                    if let Calc::Value(v) = b {
-                        let result = protocol::PartialCmp::partial_cmp(&**val, &**v);
-                        if result.is_some() {
-                            if result == Some(order) {
-                                found = Some(Some(idx));
-                                break;
-                            } else {
-                                found = Some(None);
-                                break;
-                            }
-                        }
+        'args: for arg in args.drain(..) {
+            for kept in reduced.iter_mut() {
+                match Self::partial_cmp_args(&arg, kept) {
+                    Some(ord) if ord == order => {
+                        *kept = arg;
+                        continue 'args;
                     }
+                    Some(_) => continue 'args,
+                    None => {}
                 }
             }
-
-            // For borrowck, `found` stores an index rather than a pointer.
-            if let Some(maybe_idx) = found {
-                if let Some(idx) = maybe_idx {
-                    reduced[idx] = core::mem::replace(arg, Calc::Number(420.0));
-                    continue;
-                }
-            } else {
-                reduced.push(core::mem::replace(arg, Calc::Number(420.0)));
-                continue;
-            }
-            // arg dropped here
-            *arg = Calc::Number(420.0);
+            reduced.push(arg);
         }
 
-        // Drop on replace frees the old args.
         *args = reduced;
     }
 
     pub(crate) fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool {
         match self {
-            Calc::Sum { left, right } => {
-                left.is_compatible(browsers) && right.is_compatible(browsers)
-            }
+            Calc::Sum(sum) => sum.terms.iter().all(|term| term.is_compatible(browsers)),
             Calc::Product { expression, .. } => expression.is_compatible(browsers),
             Calc::Function(f) => f.is_compatible(browsers),
-            Calc::Value(v) => v.is_compatible(browsers),
+            Calc::Value(v) | Calc::Quotient { dividend: v, .. } => v.is_compatible(browsers),
             Calc::Number(_) => true,
         }
     }
 }
 
 #[inline]
-fn try_parse_atan2_args<Value: CalcValue>(input: &mut css::Parser) -> CssResult<Angle> {
+fn try_parse_atan2_args<'bump, Value: CalcValue>(
+    input: &mut css::Parser<'_, 'bump>,
+) -> CssResult<'bump, Angle> {
     input.try_parse(|i| Calc::<Value>::parse_atan2_args(i, &|_| None))
 }
 
@@ -1367,13 +1483,15 @@ fn arr2<T>(a: T, b: T) -> Vec<T> {
     vec![a, b]
 }
 
-fn round(_: (), value: f32, to: f32, strategy: RoundingStrategy) -> f32 {
-    let v = value / to;
+/// The sign of the step is ignored, and a tie goes up.
+fn round(strategy: RoundingStrategy, value: f32, to: f32) -> f32 {
+    let step = to.abs();
+    let v = value / step;
     match strategy {
-        RoundingStrategy::Down => v.floor() * to,
-        RoundingStrategy::Up => v.ceil() * to,
-        RoundingStrategy::Nearest => v.round() * to,
-        RoundingStrategy::ToZero => v.trunc() * to,
+        RoundingStrategy::Down => v.floor() * step,
+        RoundingStrategy::Up => v.ceil() * step,
+        RoundingStrategy::Nearest => (v + 0.5).floor() * step,
+        RoundingStrategy::ToZero => v.trunc() * step,
     }
 }
 
@@ -1438,8 +1556,7 @@ fn absf(a: f32) -> f32 {
 // numeric-protocol surface (`mul_f32`/`try_sign`/`try_map`/`try_op{,_to}`/
 // `partial_cmp`/`try_from_angle`/`parse`/`to_css`/`is_compatible`) is
 // satisfied via `crate::values::protocol::*` supertraits; only the
-// calc-specific methods (`intoValue` / `addValue` / `intoCalc`
-// / `eql`) live here.
+// calc-specific methods live here.
 //
 // Any type whose protocol impls don't already exist elsewhere gets them
 // immediately below its `CalcValue` impl as one-line forwarders to the
@@ -1447,36 +1564,15 @@ fn absf(a: f32) -> f32 {
 
 impl CalcValue for CSSNumber {
     #[inline]
-    fn add_internal(self, rhs: Self) -> Self {
-        self + rhs
-    }
-    #[inline]
-    fn into_calc(self) -> Calc<Self> {
-        Calc::Value(Box::new(self))
-    }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
-        match c {
-            Calc::Value(v) => Ok(*v),
-            Calc::Number(n) => Ok(n),
-            _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
-        }
+    fn add_internal(self, rhs: Self) -> Option<Self> {
+        Some(self + rhs)
     }
 }
 
 impl CalcValue for Angle {
     #[inline]
-    fn add_internal(self, rhs: Self) -> Self {
-        Angle::add_internal(self, rhs)
-    }
-    #[inline]
-    fn into_calc(self) -> Calc<Self> {
-        Calc::Value(Box::new(self))
-    }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
-        match c {
-            Calc::Value(v) => Ok(*v),
-            _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
-        }
+    fn add_internal(self, rhs: Self) -> Option<Self> {
+        Some(Angle::add_internal(self, rhs))
     }
 }
 
@@ -1578,12 +1674,12 @@ macro_rules! calc_protocol_forwarders {
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
     (@ $T:ty; parse_to_css: forward, $($r:tt)*) => {
-        impl protocol::Parse for $T { #[inline] fn parse(input: &mut css::Parser) -> CssResult<Self> { <$T>::parse(input) } }
+        impl<'bump> protocol::Parse<'bump> for $T { #[inline] fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> { <$T>::parse(input) } }
         impl protocol::ToCss for $T { #[inline] fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> { <$T>::to_css(self, dest) } }
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
     (@ $T:ty; parse_to_css: forward_copy, $($r:tt)*) => {
-        impl protocol::Parse for $T { #[inline] fn parse(input: &mut css::Parser) -> CssResult<Self> { <$T>::parse(input) } }
+        impl<'bump> protocol::Parse<'bump> for $T { #[inline] fn parse(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> { <$T>::parse(input) } }
         impl protocol::ToCss for $T { #[inline] fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> { <$T>::to_css(*self, dest) } }
         calc_protocol_forwarders!(@ $T; $($r)*);
     };
@@ -1602,18 +1698,8 @@ calc_protocol_forwarders!(Percentage {
 });
 impl CalcValue for Percentage {
     #[inline]
-    fn add_internal(self, rhs: Self) -> Self {
-        Percentage::add_internal(self, rhs)
-    }
-    #[inline]
-    fn into_calc(self) -> Calc<Self> {
-        Calc::Value(Box::new(self))
-    }
-    fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
-        match c {
-            Calc::Value(v) => Ok(*v),
-            _ => Ok(Percentage { v: f32::NAN }),
-        }
+    fn add_internal(self, rhs: Self) -> Option<Self> {
+        Some(Percentage::add_internal(self, rhs))
     }
 }
 
@@ -1644,18 +1730,8 @@ calc_protocol_forwarders!(Time {
 });
 impl CalcValue for Time {
     #[inline]
-    fn add_internal(self, rhs: Self) -> Self {
-        Time::add_internal(self, rhs)
-    }
-    #[inline]
-    fn into_calc(self) -> Calc<Self> {
-        Calc::Value(Box::new(self))
-    }
-    fn from_calc(c: Calc<Self>, input: &mut css::Parser) -> CssResult<Self> {
-        match c {
-            Calc::Value(v) => Ok(*v),
-            _ => Err(input.new_custom_error(css::ParserError::invalid_value)),
-        }
+    fn add_internal(self, rhs: Self) -> Option<Self> {
+        Some(Time::add_internal(self, rhs))
     }
 }
 
@@ -1665,10 +1741,6 @@ calc_protocol_forwarders!(Length {
     try_sign: forward,
     try_map: forward,
     try_op: |this, rhs, ctx, f| {
-        // Delegate to `protocol::TryOp for LengthValue` (which inlines the
-        // same-unit/px-convert dispatch) rather than the inherent `Length::try_op`
-        // — the inherent takes a 2-arg `Fn` closure, and adapting our 3-arg `f`
-        // to that without `C: Copy` would only yield `FnOnce`.
         if let (Length::Value(a), Length::Value(b)) = (this, rhs) {
             return <LengthValue as protocol::TryOp>::try_op(a, b, ctx, f).map(Length::Value);
         }
@@ -1683,16 +1755,10 @@ calc_protocol_forwarders!(Length {
     partial_cmp: forward,
 });
 impl CalcValue for Length {
+    const CAN_HOLD_CALC: bool = true;
     #[inline]
-    fn add_internal(self, rhs: Self) -> Self {
-        Length::add_internal(self, rhs)
-    }
-    #[inline]
-    fn into_calc(self) -> Calc<Self> {
-        Length::into_calc(self)
-    }
-    fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
-        Ok(Length::Calc(Box::new(c)))
+    fn add_internal(self, rhs: Self) -> Option<Self> {
+        self.try_add(&rhs)
     }
 }
 
@@ -1737,11 +1803,9 @@ macro_rules! dim_pct_protocol {
             $($($extra)*)?
         });
         impl CalcValue for DimensionPercentage<$D> {
-            #[inline] fn add_internal(self, rhs: Self) -> Self { DimensionPercentage::add_internal(self, rhs) }
-            #[inline] fn into_calc(self) -> Calc<Self> { DimensionPercentage::into_calc(self) }
-            fn from_calc(c: Calc<Self>, _input: &mut css::Parser) -> CssResult<Self> {
-                Ok(DimensionPercentage::Calc(Box::new(c)))
-            }
+            const CAN_HOLD_CALC: bool = true;
+            #[inline] fn is_percentage(&self) -> bool { matches!(self, Self::Percentage(_)) }
+            #[inline] fn add_internal(self, rhs: Self) -> Option<Self> { self.try_add(&rhs) }
         }
     };
 }

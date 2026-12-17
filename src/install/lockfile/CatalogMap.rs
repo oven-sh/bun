@@ -1,26 +1,21 @@
 use bun_collections::VecExt;
 use core::cmp::Ordering;
 
+use crate::bun_json::{E, Expr, ExprData, value_loc_of_property};
+use crate::package_manager_real::NpmAliasMap;
+use bstr::BStr;
 use bun_alloc::AllocError;
-use bun_collections::ArrayHashMap;
+use bun_ast::{Log, Source};
 use bun_collections::array_hash_map::ArrayHashAdapter;
+use bun_collections::{ArrayHashMap, MapEntry};
 use bun_install::dependency::DependencyExt as _;
 use bun_install::dependency::{
     NpmInfo, Tag as DependencyVersionTag, Value as DependencyVersionValue,
     Version as DependencyVersion,
 };
 use bun_install::lockfile::{Buffers, StringBuilder};
-use bun_install::{Behavior, Dependency, Lockfile, PackageManager};
+use bun_install::{Behavior, Dependency, Lockfile, PackageNameHash};
 use bun_semver::SlicedString;
-use core::mem::ManuallyDrop;
-// Layering: every install-side caller (Package.rs / pnpm.rs) parses JSON/YAML
-// into the lower-tier `bun_ast::js_ast` shape (re-exported via
-// `crate::bun_json`). Importing `bun_js_parser` here would force a higher-tier
-// dep and produce distinct-`Expr`-type errors at every call site, so use the
-// T2 type directly.
-use crate::bun_json::{E, Expr, ExprData, value_loc_of_property};
-use bstr::BStr;
-use bun_ast::{Log, Source};
 use bun_semver::String;
 use bun_semver::string::{ArrayHashContext, Buf as StringBuf, Builder as StringBuilderNs};
 
@@ -36,9 +31,7 @@ pub struct CatalogMap {
     pub groups: ArrayHashMap<String, Map>,
 }
 
-/// Convenience constructor that reads the lockfile's string buffer for both
-/// arg & existing sides. Lives here
-/// (not on `bun_semver::String`) to avoid a `bun_semver → bun_install` back-edge.
+/// The lockfile's string buffer for both arg & existing sides.
 #[inline]
 fn ctx(buf: &[u8]) -> ArrayHashContext<'_> {
     ArrayHashContext {
@@ -50,6 +43,13 @@ fn ctx(buf: &[u8]) -> ArrayHashContext<'_> {
 impl CatalogMap {
     pub(crate) fn has_any(&self) -> bool {
         self.default.count() > 0 || self.groups.count() > 0
+    }
+
+    /// The entries of every catalog.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Dependency> {
+        core::iter::once(&self.default)
+            .chain(self.groups.values())
+            .flat_map(|catalog| catalog.values())
     }
 
     /// `catalog:` and `catalog:default` name the same catalog.
@@ -148,16 +148,65 @@ impl CatalogMap {
         .cloned()
     }
 
+    /// For `bun update --latest`. The map is cloned by parsing the literals again, so the entry
+    /// gets a real literal.
+    pub(crate) fn steer_to_latest(
+        &mut self,
+        string_buf: &mut StringBuf,
+        catalog_name: &[u8],
+        dep_name: &[u8],
+    ) {
+        let Some((group, i)) = self.locate(string_buf.bytes.as_slice(), catalog_name, dep_name)
+        else {
+            return;
+        };
+        let map = match group {
+            Some(g) => &mut self.groups.values_mut()[g],
+            None => &mut self.default,
+        };
+        let entry = &mut map.values_mut()[i];
+        if !matches!(
+            entry.version.tag(),
+            DependencyVersionTag::Npm | DependencyVersionTag::DistTag
+        ) {
+            return;
+        }
+        let declared = bun_install::dependency::trim_literal(
+            entry.version.literal.slice(string_buf.bytes.as_slice()),
+        );
+        let declared = bun_install::dependency::without_npm_protocol(declared);
+        let mut latest: Vec<u8> = Vec::new();
+        if let Some(target) = declared.strip_prefix(b"npm:") {
+            let (name, _) = Dependency::split_name_and_maybe_version(target);
+            latest.extend_from_slice(b"npm:");
+            latest.extend_from_slice(name);
+            latest.push(b'@');
+        }
+        latest.extend_from_slice(b"latest");
+        let literal = string_buf.append(&latest);
+        let sliced = literal.sliced(string_buf.bytes.as_slice());
+        if let Some(version) = Dependency::parse(
+            entry.name,
+            entry.name_hash,
+            sliced.slice,
+            &sliced,
+            None,
+            None,
+        ) {
+            entry.version = version;
+        }
+    }
+
     // Falls back to the unresolved `catalog:` version when the entry is missing.
     pub(crate) fn resolve_range<'a>(
         &'a self,
         string_buf: &[u8],
         dep: &'a Dependency,
     ) -> &'a DependencyVersion {
-        if dep.version.tag != DependencyVersionTag::Catalog {
+        let DependencyVersionValue::Catalog(catalog) = dep.version.value else {
             return &dep.version;
-        }
-        match self.get_ref(string_buf, *dep.version.catalog(), dep.name) {
+        };
+        match self.get_ref(string_buf, catalog, dep.name) {
             Some(entry) => &entry.version,
             None => &dep.version,
         }
@@ -165,105 +214,60 @@ impl CatalogMap {
 
     /// Only the root and its workspaces may reference catalogs; elsewhere a `catalog:` dependency is left unresolvable and a `catalog:` peer becomes an optional `*` peer, binding to whatever the importer provides.
     pub(crate) fn strip_reference(dep: &mut Dependency) {
-        if dep.version.tag != DependencyVersionTag::Catalog {
+        if dep.version.tag() != DependencyVersionTag::Catalog {
             return;
         }
-        let literal = dep.version.literal;
         if !dep.behavior.is_peer() {
-            dep.version = DependencyVersion {
-                tag: DependencyVersionTag::Uninitialized,
-                literal,
-                value: DependencyVersionValue::default(),
-            };
+            dep.version.value = DependencyVersionValue::Uninitialized;
             return;
         }
-        let star = bun_semver::query::parse(b"*", SlicedString::init(b"*", b"*"))
-            .unwrap_or_else(|_| bun_core::out_of_memory());
+        let star = bun_semver::query::parse(b"*", SlicedString::init(b"*", b"*"));
         dep.behavior.insert(Behavior::OPTIONAL);
-        dep.version = DependencyVersion {
-            tag: DependencyVersionTag::Npm,
-            literal,
-            value: DependencyVersionValue {
-                npm: ManuallyDrop::new(NpmInfo {
-                    name: dep.name,
-                    version: star,
-                    is_alias: false,
-                }),
-            },
-        };
-    }
-
-    /// Takes `buf: &[u8]` (the lockfile's string buffer, used for the hash
-    /// context) rather than the whole `Lockfile` so callers can hold
-    /// `&mut lockfile.catalogs` while only borrowing `buffers.string_bytes`
-    /// (disjoint field), instead of forcing a whole-`Lockfile` borrow that
-    /// conflicts with the `&mut self` receiver.
-    pub(crate) fn get_or_put_group(
-        &mut self,
-        buf: &[u8],
-        catalog_name: String,
-    ) -> Result<&mut Map, AllocError> {
-        if catalog_name.is_empty() {
-            return Ok(&mut self.default);
-        }
-
-        let entry = self.groups.get_or_put_adapted(&catalog_name, &ctx(buf))?;
-        if !entry.found_existing {
-            *entry.key_ptr = catalog_name;
-            *entry.value_ptr = Map::default();
-        }
-
-        Ok(entry.value_ptr)
-    }
-
-    // Deliberately takes no `Lockfile` param so `lockfile.catalogs.parse_count`
-    // call sites avoid the `&mut self` vs `&mut Lockfile` self-alias.
-    pub(crate) fn parse_count(&mut self, expr: Expr, builder: &mut StringBuilder) {
-        if let Some(default_catalog) = expr.get(b"catalog") {
-            Self::count_catalog_group(&default_catalog, builder);
-        }
-
-        if let Some(catalogs) = expr.get(b"catalogs") {
-            catalogs.for_each_property(|catalog_name, _, catalog_value| {
-                builder.count(catalog_name);
-                Self::count_catalog_group(&catalog_value, builder);
-            });
-        }
-    }
-
-    fn count_catalog_group(group: &Expr, builder: &mut StringBuilder) {
-        group.for_each_property(|dep_name, _, version| {
-            builder.count(dep_name);
-            if let Some(version_str) = version.as_utf8_string_literal() {
-                builder.count(version_str);
-            }
+        dep.version.value = DependencyVersionValue::Npm(NpmInfo {
+            name: dep.name,
+            version: star,
+            is_alias: false,
         });
     }
 
-    /// `builder` already holds `&mut string_bytes`, so the string buffer is
-    /// read through it rather than taking a `lockfile` param — otherwise call
-    /// sites would alias `&mut lockfile.catalogs` against `&mut lockfile`.
+    pub(crate) fn get_or_put_group(&mut self, buf: &[u8], catalog_name: String) -> &mut Map {
+        if catalog_name.is_empty() {
+            return &mut self.default;
+        }
+        Self::get_or_put_named_group(&mut self.groups, buf, catalog_name)
+    }
+
+    fn get_or_put_named_group<'a>(
+        groups: &'a mut ArrayHashMap<String, Map>,
+        buf: &[u8],
+        catalog_name: String,
+    ) -> &'a mut Map {
+        groups
+            .entry_adapted(&catalog_name, &ctx(buf), catalog_name)
+            .or_default()
+    }
+
     pub(crate) fn parse_append(
         &mut self,
-        pm: &mut PackageManager,
-        log: &mut Log,
+        aliases: &mut NpmAliasMap,
+        log: &Log,
         source: &Source,
         expr: Expr,
         builder: &mut StringBuilder,
     ) -> crate::Result<bool> {
         let mut found_any = false;
         if let Some(default_catalog) = expr.get(b"catalog") {
-            let group = self.get_or_put_group(builder.string_bytes.as_slice(), String::EMPTY)?;
+            let group = self.get_or_put_group(builder.string_bytes.as_slice(), String::EMPTY);
             found_any = true;
-            Self::parse_append_group(group, pm, log, source, &default_catalog, builder)?;
+            Self::parse_append_group(group, aliases, log, source, &default_catalog, builder)?;
         }
 
         if let Some(catalogs) = expr.get(b"catalogs") {
             found_any = true;
             catalogs.try_for_each_property(|catalog_name_str, _, catalog_value| {
                 let catalog_name = builder.append::<String>(catalog_name_str);
-                let group = self.get_or_put_group(builder.string_bytes.as_slice(), catalog_name)?;
-                Self::parse_append_group(group, pm, log, source, &catalog_value, builder)
+                let group = self.get_or_put_group(builder.string_bytes.as_slice(), catalog_name);
+                Self::parse_append_group(group, aliases, log, source, &catalog_value, builder)
             })?;
         }
 
@@ -288,7 +292,7 @@ impl CatalogMap {
                         key_loc,
                         format_args!(
                             "\"{}\" is defined in both \"catalog\" and \"catalogs.default\"; keep one of them",
-                            BStr::new(dep_name)
+                            bun_core::fmt::EscapeControlChars(BStr::new(dep_name))
                         ),
                     );
                     conflict = true;
@@ -304,8 +308,8 @@ impl CatalogMap {
 
     fn parse_append_group(
         group: &mut Map,
-        pm: &mut PackageManager,
-        log: &mut Log,
+        aliases: &mut NpmAliasMap,
+        log: &Log,
         source: &Source,
         catalog: &Expr,
         builder: &mut StringBuilder,
@@ -326,8 +330,8 @@ impl CatalogMap {
                 dep_name_hash,
                 version_sliced.slice,
                 &version_sliced,
-                &mut *log,
-                Some(&mut *pm),
+                log,
+                Some(&mut *aliases),
             ) else {
                 log.add_error(
                     Some(source),
@@ -338,33 +342,25 @@ impl CatalogMap {
             };
 
             let buf = builder.string_bytes.as_slice();
-            let entry = group.get_or_put_adapted(&dep_name, &ctx(buf))?;
-
-            if entry.found_existing {
+            let MapEntry::Vacant(entry) = group.entry_adapted(&dep_name, &ctx(buf), dep_name)
+            else {
                 log.add_error(Some(source), key_loc, b"Duplicate catalog");
                 return Ok(());
-            }
+            };
 
-            *entry.key_ptr = dep_name;
-            *entry.value_ptr = Dependency {
+            entry.insert(Dependency {
                 name: dep_name,
                 name_hash: dep_name_hash,
                 version,
                 ..Dependency::default()
-            };
+            });
             Ok(())
         })
     }
 
-    // The only lockfile field this body touches is `lockfile.catalogs`, and
-    // the call site in `pnpm.rs` must simultaneously hold `&mut StringBuf`
-    // (which already borrows `lockfile.buffers.string_bytes` +
-    // `lockfile.string_pool`). Taking `&mut Lockfile` here would alias those
-    // borrows, so narrow to `&mut CatalogMap` and let the caller split the
-    // disjoint fields.
     pub(crate) fn from_pnpm_lockfile(
         catalogs: &mut CatalogMap,
-        log: &mut Log,
+        log: &Log,
         catalogs_obj: &mut E::Object,
         string_buf: &mut StringBuf,
     ) -> Result<(), FromPnpmLockfileError> {
@@ -387,19 +383,39 @@ impl CatalogMap {
                     string_buf,
                 )?;
             } else {
-                let group_name = string_buf.append(group_name_str)?;
-                let group = catalogs.get_or_put_group(string_buf.bytes.as_slice(), group_name)?;
+                let group_name = string_buf.append(group_name_str);
+                let group = catalogs.get_or_put_group(string_buf.bytes.as_slice(), group_name);
                 put_entries_from_pnpm_lockfile(group, log, entries_obj, string_buf)?;
             }
         }
         Ok(())
     }
 
-    // Takes `buffers: &Buffers` rather than the whole `Lockfile` so the call
-    // site can hold `&mut lockfile.catalogs` while only borrowing
-    // `lockfile.buffers` immutably (disjoint fields), instead of forcing a
-    // whole-`Lockfile` shared borrow that conflicts with the `&mut self`
-    // receiver.
+    /// pnpm-lock.yaml has only the entries in use, and every default catalog under `default`.
+    pub(crate) fn put_missing_from_pnpm_workspace(
+        &mut self,
+        catalog_obj: Option<Expr>,
+        catalogs_obj: Option<Expr>,
+        string_buf: &mut StringBuf,
+    ) -> Result<(), AllocError> {
+        if let Some(declared) = catalog_obj {
+            put_declared_entries(&mut self.default, None, &declared, string_buf)?;
+        }
+        let Some(declared_groups) = catalogs_obj else {
+            return Ok(());
+        };
+        let CatalogMap { default, groups } = self;
+        declared_groups.try_for_each_property(|group_name_str, _, declared| {
+            let group_name = string_buf.append(group_name_str);
+            let group =
+                Self::get_or_put_named_group(groups, string_buf.bytes.as_slice(), group_name);
+            // `catalogs.default` in package.json is a named group, so the entries of `default` are
+            // moved there.
+            let recorded = (group_name_str == b"default").then_some(&mut *default);
+            put_declared_entries(group, recorded, &declared, string_buf)
+        })
+    }
+
     pub(crate) fn sort(&mut self, buffers: &Buffers) {
         let buf = buffers.string_bytes.as_slice();
         let dep_less_than = |_: &[String], deps: &[Dependency], l: usize, r: usize| -> bool {
@@ -418,40 +434,9 @@ impl CatalogMap {
             });
     }
 
-    // No explicit `deinit`: `Map` and `ArrayHashMap<String, Map>` are owned
-    // collections whose `Drop` recursively frees the nested maps.
-
-    /// Accepts `lockfile.buffers.string_bytes` directly (rather than the whole
-    /// `Lockfile`) so callers can split-borrow the lockfile alongside a live
-    /// `StringBuilder`.
-    pub(crate) fn count(&self, string_bytes: &[u8], builder: &mut StringBuilder) {
-        let buf = string_bytes;
-        // `ArrayHashMap::iterator()` requires `&mut`; iterate the
-        // `keys()`/`values()` slices instead so `count` can stay `&self`.
-        for (dep_name, dep) in self.default.keys().iter().zip(self.default.values()) {
-            builder.count(dep_name.slice(buf));
-            dep.count(buf, builder);
-        }
-
-        for (catalog_name, deps) in self.groups.keys().iter().zip(self.groups.values()) {
-            builder.count(catalog_name.slice(buf));
-
-            for (dep_name, dep) in deps.keys().iter().zip(deps.values()) {
-                builder.count(dep_name.slice(buf));
-                dep.count(buf, builder);
-            }
-        }
-    }
-
-    /// `builder` already borrows the new lockfile's `buffers.string_bytes`, so
-    /// the new-side buffer is read through it instead of taking a separate
-    /// `new: &mut Lockfile` param that would alias `&mut new` twice.
-    /// `pm` is generic over `NpmAliasRegistry` (was `&mut PackageManager`) so a
-    /// caller already holding `&mut manager.lockfile` can pass
-    /// `&mut manager.known_npm_aliases` instead of the whole manager.
-    pub(crate) fn clone<PM: crate::dependency::NpmAliasRegistry>(
+    pub(crate) fn clone(
         &self,
-        pm: &mut PM,
+        aliases: &mut NpmAliasMap,
         old_buf: &[u8],
         builder: &mut StringBuilder,
     ) -> Result<CatalogMap, crate::Error> {
@@ -459,14 +444,14 @@ impl CatalogMap {
 
         new_catalog
             .default
-            .ensure_total_capacity(self.default.count())?;
+            .ensure_total_capacity(self.default.count());
 
         // Per insert, finish the `&mut builder` appends FIRST, then snapshot
         // the buffer for the hash/eql closures. Snapshotting once up-front would freeze
         // the slice length pre-append and OOB-panic on any non-inline key.
         for (dep_name, dep) in self.default.keys().iter().zip(self.default.values()) {
             let new_key = builder.append::<String>(dep_name.slice(old_buf));
-            let new_val = dep.clone_in(pm, old_buf, builder)?;
+            let new_val = dep.clone_in(aliases, old_buf, builder)?;
             let buf = builder.string_bytes.as_slice();
             new_catalog.default.put_assume_capacity_context(
                 new_key,
@@ -478,15 +463,15 @@ impl CatalogMap {
 
         new_catalog
             .groups
-            .ensure_total_capacity(self.groups.count())?;
+            .ensure_total_capacity(self.groups.count());
 
         for (catalog_name, deps) in self.groups.keys().iter().zip(self.groups.values()) {
             let mut new_group = Map::default();
-            new_group.ensure_total_capacity(deps.count())?;
+            new_group.ensure_total_capacity(deps.count());
 
             for (dep_name, dep) in deps.keys().iter().zip(deps.values()) {
                 let new_key = builder.append::<String>(dep_name.slice(old_buf));
-                let new_val = dep.clone_in(pm, old_buf, builder)?;
+                let new_val = dep.clone_in(aliases, old_buf, builder)?;
                 let buf = builder.string_bytes.as_slice();
                 new_group.put_assume_capacity_context(
                     new_key,
@@ -522,7 +507,7 @@ bun_core::oom_from_alloc!(FromPnpmLockfileError);
 
 fn put_entries_from_pnpm_lockfile(
     catalog_map: &mut Map,
-    log: &mut Log,
+    log: &Log,
     entries_obj: &E::Object,
     string_buf: &mut StringBuf,
 ) -> Result<(), FromPnpmLockfileError> {
@@ -533,7 +518,7 @@ fn put_entries_from_pnpm_lockfile(
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
         };
         let dep_name_hash = StringBuilderNs::string_hash(dep_name_str);
-        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash)?;
+        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash);
 
         let Some(specifier) = value.get(b"specifier") else {
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
@@ -541,37 +526,89 @@ fn put_entries_from_pnpm_lockfile(
         let Some(version_str) = specifier.as_utf8_string_literal() else {
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
         };
-        let version_hash = StringBuilderNs::string_hash(version_str);
-        let version = string_buf.append_with_hash(version_str, version_hash)?;
-        let version_sliced = version.sliced(string_buf.bytes.as_slice());
-
-        let Some(parsed_version) = Dependency::parse(
-            dep_name,
-            dep_name_hash,
-            version_sliced.slice,
-            &version_sliced,
-            Some(&mut *log),
-            None,
-        ) else {
+        let Some(dep) = parse_entry(dep_name, dep_name_hash, version_str, Some(log), string_buf)
+        else {
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
-        };
-
-        let dep = Dependency {
-            name: dep_name,
-            name_hash: dep_name_hash,
-            version: parsed_version,
-            ..Dependency::default()
         };
 
         let buf = string_buf.bytes.as_slice();
-        let entry = catalog_map.get_or_put_adapted(&dep_name, &ctx(buf))?;
-
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = catalog_map.entry_adapted(&dep_name, &ctx(buf), dep_name)
+        else {
             return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
-        }
+        };
 
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = dep;
+        entry.insert(dep);
     }
     Ok(())
+}
+
+/// Recorded entries are kept as recorded. The next install reports an entry that doesn't parse.
+fn put_declared_entries(
+    group: &mut Map,
+    mut lockfile_default: Option<&mut Map>,
+    declared: &Expr,
+    string_buf: &mut StringBuf,
+) -> Result<(), AllocError> {
+    declared.try_for_each_property(|dep_name_str, _, specifier| {
+        let dep_name_hash = StringBuilderNs::string_hash(dep_name_str);
+        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash);
+        let buf = string_buf.bytes.as_slice();
+        if group.contains_adapted(&dep_name, &ctx(buf)) {
+            return Ok(());
+        }
+        let recorded = lockfile_default
+            .as_deref_mut()
+            .and_then(|lockfile_default| {
+                let i = lockfile_default.get_index_adapted(&dep_name, &ctx(buf))?;
+                Some(lockfile_default.swap_remove_at(i).1)
+            });
+        let dep = match recorded {
+            Some(dep) => dep,
+            None => {
+                let Some(specifier_str) = specifier.as_utf8_string_literal() else {
+                    return Ok(());
+                };
+                let Some(dep) =
+                    parse_entry(dep_name, dep_name_hash, specifier_str, None, string_buf)
+                else {
+                    return Ok(());
+                };
+                dep
+            }
+        };
+        let buf = string_buf.bytes.as_slice();
+        group.put_assume_capacity_context(
+            dep_name,
+            dep,
+            |k| ArrayHashAdapter::hash(&ctx(buf), k),
+            |a, b, i| ArrayHashAdapter::eql(&ctx(buf), a, b, i),
+        );
+        Ok(())
+    })
+}
+
+/// `dep_name` is already in `string_buf`. Returns `None` if `specifier` isn't a dependency version.
+fn parse_entry(
+    dep_name: String,
+    dep_name_hash: PackageNameHash,
+    specifier: &[u8],
+    log: Option<&Log>,
+    string_buf: &mut StringBuf,
+) -> Option<Dependency> {
+    let version = string_buf.append(specifier);
+    let version_sliced = version.sliced(string_buf.bytes.as_slice());
+    let version = Dependency::parse(
+        dep_name,
+        dep_name_hash,
+        version_sliced.slice,
+        &version_sliced,
+        log,
+        None,
+    )?;
+    Some(Dependency {
+        name: dep_name,
+        name_hash: dep_name_hash,
+        version,
+        ..Dependency::default()
+    })
 }

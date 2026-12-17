@@ -1,19 +1,25 @@
 use bun_core::strings;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Strength {
+    Strong,
+    Weak,
+}
+
 // Borrows from the input slice; not a persistent heap struct.
 struct Parsed<'a> {
     tag: &'a [u8],
-    is_weak: bool,
+    strength: Strength,
 }
 
-/// Parse a single entity tag from a string, returns the tag without quotes and whether it's weak
+/// Parse a single entity tag from a string, returns the tag without quotes and its strength
 fn parse(tag_str: &[u8]) -> Parsed<'_> {
     let mut str = strings::trim(tag_str, b" \t");
 
     // Check for weak indicator
-    let mut is_weak = false;
+    let mut strength = Strength::Strong;
     if str.starts_with(b"W/") {
-        is_weak = true;
+        strength = Strength::Weak;
         str = &str[2..];
         // bun_string has no multi-char trim_left; inline it (trailing
         // whitespace was already stripped above).
@@ -27,13 +33,11 @@ fn parse(tag_str: &[u8]) -> Parsed<'_> {
         str = &str[1..str.len() - 1];
     }
 
-    Parsed { tag: str, is_weak }
+    Parsed { tag: str, strength }
 }
 
 /// Perform weak comparison between two entity tags according to RFC 9110 Section 8.8.3.2
-fn weak_match(tag1: &[u8], is_weak1: bool, tag2: &[u8], is_weak2: bool) -> bool {
-    let _ = is_weak1;
-    let _ = is_weak2;
+fn weak_match(tag1: &[u8], tag2: &[u8]) -> bool {
     // For weak comparison, we only compare the opaque tag values, ignoring weak indicators
     tag1 == tag2
 }
@@ -122,16 +126,31 @@ pub fn if_match(
     }
     let Some(etag) = etag else { return false };
     let ours = parse(etag);
-    if ours.is_weak {
+    if ours.strength == Strength::Weak {
         return false;
     }
     for tag_str in split_entity_tags(if_match) {
         let parsed = parse(tag_str);
-        if !parsed.is_weak && parsed.tag == ours.tag {
+        if parsed.strength == Strength::Strong && parsed.tag == ours.tag {
             return true;
         }
     }
     false
+}
+
+/// RFC 9110 §13.1.5 strong comparison: a weak tag on either side never matches.
+pub fn if_range(
+    // Stored `ETag` header, `None` when the representation has none.
+    etag: Option<&[u8]>,
+    // `If-Range` header
+    if_range: &[u8],
+) -> bool {
+    let Some(etag) = etag else { return false };
+    let ours = parse(etag);
+    let theirs = parse(if_range);
+    ours.strength == Strength::Strong
+        && theirs.strength == Strength::Strong
+        && ours.tag == theirs.tag
 }
 
 pub fn if_none_match(
@@ -150,12 +169,7 @@ pub fn if_none_match(
     // Parse comma-separated list of entity tags
     for tag_str in split_entity_tags(if_none_match) {
         let parsed = parse(tag_str);
-        if weak_match(
-            our_parsed.tag,
-            our_parsed.is_weak,
-            parsed.tag,
-            parsed.is_weak,
-        ) {
+        if weak_match(our_parsed.tag, parsed.tag) {
             return true; // Condition is false, so we should return 304
         }
     }
@@ -166,12 +180,7 @@ pub fn if_none_match(
 // ═══════════════════════════════════════════════════════════════════════
 // Headers — moved from bun_http.
 //
-// Core struct + tier-safe methods only. The following stay in `bun_http`
-// (T5) as they pull in higher-tier or sibling deps that http_types (T3)
-// must not name:
-//   - `Options` / `from()`       — FetchHeaders + Blob (T6, vtabled in bun_http)
-//   - `from_pico_http_headers()` — bun_picohttp (kept beside its only caller)
-//   - `to_fetch_headers`         — extension-trait in bun_http_jsc
+// Core struct + tier-safe methods only.
 // ═══════════════════════════════════════════════════════════════════════
 
 /// `bun.schema.api.StringPointer` — canonical definition lives in `bun_core`
@@ -179,6 +188,30 @@ pub fn if_none_match(
 /// `bun_http::headers::api::StringPointer` keep resolving.
 pub use bun_core::StringPointer;
 
+#[derive(Copy, Clone)]
+pub struct Header<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+}
+
+impl<'a> Header<'a> {
+    #[inline]
+    pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
+        Self { name, value }
+    }
+
+    #[inline]
+    pub const fn name(&self) -> &'a [u8] {
+        self.name
+    }
+
+    #[inline]
+    pub const fn value(&self) -> &'a [u8] {
+        self.value
+    }
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct HeaderEntry {
     pub name: StringPointer,
@@ -187,32 +220,12 @@ pub struct HeaderEntry {
 
 pub type HeaderEntryList = bun_collections::MultiArrayList<HeaderEntry>;
 
-/// Column accessors for `HeaderEntry` MultiArrayList storage.
-///
-/// Returns a normal `&self`-tied borrow; `StringPointer` is `Copy` so callers
-/// that need to mutate `header_entries` afterwards copy the index out first.
-pub trait HeaderEntryColumns {
-    fn items_name(&self) -> &[StringPointer];
-    fn items_value(&self) -> &[StringPointer];
-}
-impl HeaderEntryColumns for bun_collections::multi_array_list::Slice<HeaderEntry> {
-    #[inline]
-    fn items_name(&self) -> &[StringPointer] {
-        self.items::<"name", StringPointer>()
-    }
-    #[inline]
-    fn items_value(&self) -> &[StringPointer] {
-        self.items::<"value", StringPointer>()
-    }
-}
-impl HeaderEntryColumns for HeaderEntryList {
-    #[inline]
-    fn items_name(&self) -> &[StringPointer] {
-        self.items::<"name", StringPointer>()
-    }
-    #[inline]
-    fn items_value(&self) -> &[StringPointer] {
-        self.items::<"value", StringPointer>()
+bun_core::impl_zeroable!(HeaderEntry);
+
+bun_collections::multi_array_columns! {
+    pub trait HeaderEntryColumns for HeaderEntry {
+        name: StringPointer,
+        value: StringPointer,
     }
 }
 
@@ -237,17 +250,43 @@ impl Clone for Headers {
 }
 
 impl Headers {
+    /// Never regrows `buf`: S3 zeroes it, and would miss an earlier allocation.
+    pub fn copy_of<'a>(list: impl Iterator<Item = Header<'a>> + Clone) -> Headers {
+        let (count, len) = list.clone().fold((0, 0), |(count, len), header| {
+            (count + 1, len + header.name.len() + header.value.len())
+        });
+        let mut headers = Headers::default();
+        bun_core::handle_oom(headers.entries.ensure_total_capacity(count));
+        headers.buf.reserve_exact(len);
+        for header in list {
+            headers.append(header.name, header.value);
+        }
+        headers
+    }
+
     pub fn memory_cost(&self) -> usize {
         self.buf.len() + self.entries.memory_cost()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = Header<'_>> + Clone {
+        let names = self.entries.items_name().iter();
+        names
+            .zip(self.entries.items_value())
+            .map(|(&name, &value)| Header::new(self.as_str(name), self.as_str(value)))
+    }
+
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        let entries = self.entries.slice();
+        self.get_pointer(name).map(|value| self.as_str(value))
+    }
+
+    /// [`get`](Self::get), as the value's position in `buf`.
+    pub fn get_pointer(&self, name: &[u8]) -> Option<StringPointer> {
+        let entries = &self.entries;
         let names: &[StringPointer] = entries.items_name();
         let values: &[StringPointer] = entries.items_value();
         for (i, name_ptr) in names.iter().enumerate() {
             if strings::eql_case_insensitive_ascii(self.as_str(*name_ptr), name, true) {
-                return Some(self.as_str(values[i]));
+                return Some(values[i]);
             }
         }
         None
@@ -288,44 +327,9 @@ impl Headers {
     }
 
     pub fn as_str(&self, ptr: StringPointer) -> &[u8] {
-        if (ptr.offset + ptr.length) as usize <= self.buf.len() {
-            &self.buf[ptr.offset as usize..][..ptr.length as usize]
-        } else {
-            b""
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// wtf::writeHTTPDate — moved from bun_jsc (writeHTTPDate only — the rest of
-// `wtf` is string-builder/date-parse machinery that stays jsc-side).
-// ═══════════════════════════════════════════════════════════════════════
-
-pub mod wtf {
-    unsafe extern "C" {
-        // Implemented in C++ (bindings). The only precondition is "buffer points to
-        // ≥`length` writable bytes"; encoding that as `&mut [u8; 32]` (thin pointer,
-        // ABI-identical to `*mut u8`) plus a fixed `length = 32` discharges it at the
-        // type level, so the declaration is `safe fn`.
-        safe fn Bun__writeHTTPDate(
-            buffer: &mut [u8; 32],
-            length: usize,
-            timestamp_ms: u64,
-        ) -> core::ffi::c_int;
-    }
-
-    /// Format `timestamp_ms` as an RFC 7231 IMF-fixdate into `buffer`.
-    /// Returns the written prefix; empty slice on `timestamp_ms == 0` or error.
-    pub fn write_http_date(buffer: &mut [u8; 32], timestamp_ms: u64) -> &[u8] {
-        if timestamp_ms == 0 {
-            return &buffer[..0];
-        }
-
-        let res = Bun__writeHTTPDate(buffer, 32, timestamp_ms);
-        if res < 1 {
-            return &buffer[..0];
-        }
-
-        &buffer[..res as usize]
+        let start = ptr.offset as usize;
+        self.buf
+            .get(start..start + ptr.length as usize)
+            .unwrap_or_default()
     }
 }

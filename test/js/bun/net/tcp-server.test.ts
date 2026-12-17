@@ -70,7 +70,7 @@ it("should not allow invalid tls option", () => {
         },
         port: 0,
         hostname: "localhost",
-        tls: value,
+        tls: value as any,
       });
     }).toThrow("TLSOptions must be an object");
   });
@@ -88,7 +88,7 @@ it("should allow using false, null or undefined tls option", () => {
         },
         port: 0,
         hostname: "localhost",
-        tls: value,
+        tls: value as any,
       });
     }).not.toThrow("TLSOptions must be an object");
   });
@@ -311,4 +311,74 @@ it("should not leak memory", async () => {
   expect(stderr).toBe("");
   expect(stdout).toBe("");
   expect(exitCode).toBe(0);
+});
+
+// stop(true) from alpnCallback or serverName closes the socket whose SSL call
+// is on the stack, so that close waits until the callback returns. stop(true)
+// once spun on that socket and never returned. The fixture runs in a child
+// process, because such a spin also blocks the event loop that times a test
+// out. The cases are not concurrent: the runner kills a child that a timed-out
+// test leaves behind only when that test runs alone.
+describe("TLS listener: stop(true) from inside a selection callback", () => {
+  it.each(["alpnCallback", "serverName"])("%s: stop(true) returns and the connection closes", async hook => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(import.meta.dir, "tls-stop-from-selection-fixture.ts"), hook],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      events: ["returned", "handshake:false", "close"],
+      clientConnected: false,
+      serverClosedFirst: true,
+    });
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("a long accept queue", () => {
+  const count = 100;
+  /** How many of `count` queued connections the listener accepts before the event loop goes on. */
+  async function firstBatch(onFirstOpen: () => void) {
+    let accepted = 0;
+    const acceptedBeforeImmediate = Promise.withResolvers<number>();
+    const allAccepted = Promise.withResolvers<void>();
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {
+          if (++accepted === 1) {
+            setImmediate(() => acceptedBeforeImmediate.resolve(accepted));
+            onFirstOpen();
+          }
+          if (accepted === count) allAccepted.resolve();
+        },
+        data() {},
+      },
+    });
+    // Each call runs connect(2) before it returns, so every connection is queued before the listener's first poll event.
+    const clients = await Promise.all(
+      Array.from({ length: count }, () =>
+        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }),
+      ),
+    );
+    await allAccepted.promise;
+    for (const client of clients) client.terminate();
+    return await acceptedBeforeImmediate.promise;
+  }
+
+  it("is taken in batches when its handlers are slow", async () => {
+    // More than the 50 ms that a batch gets at most.
+    expect(await firstBatch(() => Bun.sleepSync(60))).toBeLessThan(count);
+  });
+
+  it("is not held to the smallest batch when they are not", async () => {
+    // A process that loses the CPU in the middle of a batch gets the smallest one.
+    let most = 0;
+    for (let attempt = 0; attempt < 20 && most <= 32; attempt++) most = Math.max(most, await firstBatch(() => {}));
+    expect(most).toBeGreaterThan(32);
+  });
 });

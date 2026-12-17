@@ -1,5 +1,4 @@
 use bun_alloc::ArenaVecExt as _;
-use bun_collections::VecExt;
 
 use crate::js_lexer;
 use crate::js_lexer::T;
@@ -14,7 +13,7 @@ use bun_ast::{E, Expr, Flags, G, S, Stmt};
 
 type Error = crate::Error;
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// This assumes the "function" token has already been parsed
     pub(crate) fn parse_fn_stmt(
         &mut self,
@@ -51,9 +50,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let mut name_text: &'a [u8] = b"";
 
         // The name is optional for "export default function() {}" pseudo-statements
-        if !opts.is_name_optional || p.lexer.token == T::TIdentifier {
+        if !opts.is_name_optional() || p.lexer.token == T::TIdentifier {
             let name_loc = p.lexer.loc();
             name_text = p.lexer.identifier;
+            p.forbid_await_or_yield_as_name(name_text, name_loc);
+            p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
             // Difference
             let ref_ = p.new_symbol(js_ast::symbol::Kind::Other, name_text);
@@ -69,14 +70,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         // Introduce a fake block scope for function declarations inside if statements
-        let mut if_stmt_scope_index: usize = 0;
         let has_if_scope = opts.lexical_decl == LexicalDecl::AllowFnInsideIf;
         if has_if_scope {
-            if_stmt_scope_index = p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         }
 
-        let scope_index: usize =
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc())?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc());
 
         let mut func = p.parse_fn(
             name,
@@ -106,18 +105,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if opts.is_typescript_declare
                 || func.flags.contains(Flags::Function::IsForwardDeclaration)
             {
-                p.pop_and_discard_scope(scope_index);
+                p.pop_and_discard_scope();
 
-                // Discard the fake block scope introduced above. A forward declaration
-                // emits nothing (`S::TypeScript`), so the block must be removed from
-                // `scopes_in_order` too — a plain `pop_scope()` only updates
-                // `current_scope` and would leave the block orphaned in the scope order,
-                // desyncing the visit pass (scope mismatch / pop past the topmost scope).
+                // Discard the fake block scope introduced above too.
                 if has_if_scope {
-                    p.pop_and_discard_scope(if_stmt_scope_index);
+                    p.pop_and_discard_scope();
                 }
 
-                if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export {
+                if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export() {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
@@ -140,7 +135,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 js_ast::symbol::Kind::HoistedFunction
             };
 
-            n.ref_ = p.declare_symbol(kind, n.loc, name_text)?;
+            n.ref_ = p.declare_symbol(kind, n.loc, name_text);
         }
         func.name = name;
 
@@ -148,7 +143,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if has_if_scope {
             func.flags.insert(Flags::Function::HasIfScope);
         }
-        if opts.is_export {
+        if opts.is_export() {
             func.flags.insert(Flags::Function::IsExport);
         }
 
@@ -158,6 +153,23 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         Ok(p.s(S::Function { func }, loc))
+    }
+
+    /// They are evaluated with the class, so they see its names and its `await`, not the method's.
+    #[cold]
+    fn parse_parameter_decorators(
+        &mut self,
+        class_data: &FnOrArrowDataParse,
+    ) -> Result<&'a mut [Expr], Error> {
+        let method_data = core::mem::replace(&mut self.fn_or_arrow_data_parse, class_data.clone());
+        self.fn_or_arrow_data_parse.allow_yield = AwaitOrYield::ForbidAll;
+        let args_scope = self.leave_scope();
+        let decorators = self.parse_type_script_decorators();
+        if let Some(scope) = args_scope {
+            self.enter_scope(scope);
+        }
+        self.fn_or_arrow_data_parse = method_data;
+        decorators
     }
 
     pub(crate) fn parse_fn(
@@ -187,6 +199,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Await and yield are not allowed in function arguments
         // `FnOrArrowDataParse` is `Clone`, so save/restore is a clone.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
 
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
@@ -226,12 +239,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 continue;
             }
 
-            let mut ts_decorators = bun_alloc::AstAlloc::vec();
-            if opts.allow_ts_decorators {
-                ts_decorators = p.parse_type_script_decorators()?;
-                if ts_decorators.len_u32() > 0 {
-                    arg_has_decorators = true;
-                }
+            let mut ts_decorators = js_ast::StoreSlice::EMPTY;
+            if opts.allow_ts_decorators && p.lexer.token == T::TAt {
+                ts_decorators = p.parse_parameter_decorators(&old_fn_or_arrow_data)?.into();
+                arg_has_decorators = true;
             }
 
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TDotDotDot {
@@ -304,8 +315,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             let parse_stmt_opts = ParseStatementOptions::default();
-            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg, &parse_stmt_opts)
-                .expect("unreachable");
+            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg, &parse_stmt_opts);
 
             let mut default_value: Option<Expr> = None;
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TEquals {
@@ -351,19 +361,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // shadows any variable called "arguments" in any parent scopes. But only do
         // this if it wasn't already declared above because arguments are allowed to
         // be called "arguments", in which case the real "arguments" is inaccessible.
-        if !p.current_scope().members.contains_key(arguments_str) {
-            func.arguments_ref = p
-                .declare_symbol(
-                    js_ast::symbol::Kind::Arguments,
-                    func.open_parens_loc,
-                    arguments_str,
-                )
-                .expect("unreachable");
+        if !p.current_scope.members.contains_key(arguments_str) {
+            func.arguments_ref = p.declare_symbol(
+                js_ast::symbol::Kind::Arguments,
+                func.open_parens_loc,
+                arguments_str,
+            );
             p.symbols[func.arguments_ref.inner_index() as usize].set_must_not_be_renamed(true);
         }
 
         p.lexer.expect(T::TCloseParen)?;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         p.fn_or_arrow_data_parse.has_argument_decorators = arg_has_decorators;
 
@@ -429,9 +438,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc);
 
         // The name is optional
         if p.lexer.token == T::TIdentifier {
@@ -440,7 +447,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // Don't declare the name "arguments" since it's shadowed and inaccessible
             let name_loc = p.lexer.loc();
             let ref_ = if !text.is_empty() && text != arguments_str {
-                p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name_loc, text)?
+                p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name_loc, text)
             } else {
                 p.new_symbol(js_ast::symbol::Kind::HoistedFunction, text)
             };
@@ -495,14 +502,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         let mut pushed_scope_for_function_body = false;
         if p.lexer.token == T::TOpenBrace {
-            let _ =
-                p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc())?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc());
             pushed_scope_for_function_body = true;
         }
 
         p.lexer.expect(T::TOpenBrace)?;
-        let mut opts = ParseStatementOptions::default();
+        let mut opts = ParseStatementOptions {
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
         let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut opts)?;
+        p.save_close_brace_loc(loc);
         p.lexer.next()?;
 
         if pushed_scope_for_function_body {
@@ -517,10 +527,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         })
     }
 
+    #[inline]
+    fn take_arrow_flags(&mut self) -> Flags::ArrowSet {
+        if !self.lexer.has_react_hooks_suppression_before
+            && !self.lexer.has_react_hooks_block_suppression
+        {
+            return Flags::ArrowSet::empty();
+        }
+        if self.fn_or_arrow_data_parse.is_top_level {
+            self.lexer.has_react_hooks_suppression_before = false;
+        }
+        Flags::Arrow::HasReactHooksSuppression.into()
+    }
+
     pub(crate) fn parse_arrow_body(
         &mut self,
         args: &'a mut [G::Arg],
         data: &mut FnOrArrowDataParse,
+        is_after_question_and_before_colon: bool,
     ) -> Result<E::Arrow, Error> {
         let p = self;
         let arrow_loc = p.lexer.loc();
@@ -539,7 +563,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         for arg in args.iter_mut() {
             let opts = ParseStatementOptions::default();
-            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg.binding, &opts)?;
+            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg.binding, &opts);
         }
 
         // The ability to use "this" and "super()" is inherited by arrow functions
@@ -552,27 +576,35 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.lexer.token == T::TOpenBrace {
             let body = p.parse_fn_body(data)?;
             p.after_arrow_body_loc = p.lexer.loc();
-            let has_react_hooks_suppression = p.lexer.has_react_hooks_suppression_before
-                || p.lexer.has_react_hooks_block_suppression;
-            if has_react_hooks_suppression && p.fn_or_arrow_data_parse.is_top_level {
-                p.lexer.has_react_hooks_suppression_before = false;
-            }
+            let flags = p.take_arrow_flags();
             return Ok(E::Arrow {
                 args: args_slice,
                 body,
-                has_react_hooks_suppression,
+                flags,
                 ..Default::default()
             });
         }
 
-        let _ = p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc)?;
+        if let Some(starts) = &mut p.starts_for_parse_only {
+            starts
+                .arrow_expression_bodies
+                .insert(arrow_loc.start, p.lexer.loc().start);
+        }
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc);
         // `pop_scope` is called explicitly before each return below.
 
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
 
         p.fn_or_arrow_data_parse = data.clone();
-        let expr = match p.parse_expr(Level::Comma) {
-            Ok(e) => e,
+        // The body of "a ? b => (c) : d => e" ends at the ":"
+        let body_flags = if is_after_question_and_before_colon {
+            js_ast::expr::EFlags::AfterQuestionAndBeforeColon
+        } else {
+            js_ast::expr::EFlags::None
+        };
+        let mut expr = Expr::EMPTY;
+        match p.parse_expr_with_flags(Level::Comma, body_flags, &mut expr) {
+            Ok(()) => {}
             Err(err) => {
                 // The error path returns without restoring fn_or_arrow_data_parse;
                 // only the scope pop runs.
@@ -586,11 +618,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let stmts: &'a mut [Stmt] = p.arena.alloc_slice_copy(&[ret_stmt]);
 
         p.pop_scope();
-        let has_react_hooks_suppression =
-            p.lexer.has_react_hooks_suppression_before || p.lexer.has_react_hooks_block_suppression;
-        if has_react_hooks_suppression && p.fn_or_arrow_data_parse.is_top_level {
-            p.lexer.has_react_hooks_suppression_before = false;
-        }
+        let flags = p.take_arrow_flags();
         Ok(E::Arrow {
             args: args_slice,
             prefer_expr: true,
@@ -598,7 +626,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 loc: arrow_loc,
                 stmts: bun_ast::StoreSlice::new_mut(stmts),
             },
-            has_react_hooks_suppression,
+            flags,
             ..Default::default()
         })
     }

@@ -1,62 +1,53 @@
-import type { BuildConfig, BunPlugin, OnLoadCallback, OnResolveCallback, PluginBuilder, PluginConstraints } from "bun";
+// `this` is the native `$Node.BundlerPlugin` (JSBundlerPlugin.h).
 type AnyFunction = (...args: any[]) => any;
 
-/**
- * @see `JSBundlerPlugin.h`
- */
-interface BundlerPlugin {
-  onLoad: Map<string, [RegExp, OnLoadCallback][]>;
-  onResolve: Map<string, [RegExp, OnResolveCallback][]>;
-  onEndCallbacks: Array<(build: Bun.BuildOutput) => void | Promise<void>> | undefined;
-  /** Binding to `JSBundlerPlugin__onLoadAsync` */
-  onLoadAsync(
-    internalID,
-    sourceCode: string | Uint8Array | ArrayBuffer | DataView | null,
-    loaderKey: number | null,
-  ): void;
-  /** Binding to `JSBundlerPlugin__onResolveAsync` */
-  onResolveAsync(internalID, a, b, c): void;
-  /** Binding to `JSBundlerPlugin__addError` */
-  addError(internalID: number, error: any): void;
-  addFilter(filter, namespace, number): void;
-  generateDeferPromise(id: number): Promise<void>;
-  promises: Array<Promise<any>> | undefined;
-
-  onBeforeParse: (filter: RegExp, namespace: string, addon: unknown, symbol: string, external?: unknown) => void;
-  $napiDlopenHandle: number;
+interface PluginConstraints {
+  filter: RegExp;
+  namespace?: string;
 }
-
-// Extra types
-type Setup = BunPlugin["setup"];
-type MinifyObj = Exclude<BuildConfig["minify"], boolean>;
-interface BuildConfigExt extends BuildConfig {
-  // we support esbuild-style 'entryPoints' capitalization
-  entryPoints?: string[];
-  // plugins is guaranteed to not be null
-  plugins: BunPlugin[];
+interface MinifyObj {
+  identifiers?: boolean;
+  whitespace?: boolean;
+  syntax?: boolean;
 }
-interface PluginBuilderExt extends PluginBuilder {
+interface NapiModule {
+  $napiDlopenHandle?: number;
+}
+interface OnBeforeParseOptions {
+  napiModule: NapiModule;
+  symbol: string;
+  external?: unknown;
+}
+interface PluginBuilderExt {
+  config: $Node.BundlerPlugin.Config;
+  onStart(callback: $Node.BundlerPlugin.OnStartCallback): PluginBuilderExt;
+  onEnd(callback: $Node.BundlerPlugin.OnEndCallback): PluginBuilderExt;
+  onLoad(constraints: PluginConstraints, callback: $Node.BundlerPlugin.OnLoadCallback): PluginBuilderExt;
+  onResolve(constraints: PluginConstraints, callback: $Node.BundlerPlugin.OnResolveCallback): PluginBuilderExt;
+  onBeforeParse(constraints: PluginConstraints, options: OnBeforeParseOptions): PluginBuilderExt;
+  module: AnyFunction;
+  addPreload: AnyFunction;
   resolve: AnyFunction;
-  onEnd: AnyFunction;
-  onDispose: AnyFunction;
+  onDispose(callback: () => void): PluginBuilderExt;
   // we partially support initialOptions. it's read-only and a subset of
   // all options mapped to their esbuild names
-  initialOptions: any;
+  initialOptions: object;
   // we set this to an empty object
-  esbuild: any;
+  esbuild: object;
 }
 
 /**
- * Used by Bun.serve() to resolve and load plugins.
+ * Used by Bun.serve() to resolve and load plugins: a module name from bunfig.toml, or a plugin object
+ * from the `bake.config.ts` of `bun bake`.
  */
 export function loadAndResolvePluginsForServe(
-  this: BundlerPlugin,
-  plugins: string[],
+  this: $Node.BundlerPlugin,
+  plugins: Array<string | $Node.BundlerPlugin.Plugin>,
   bunfig_folder: string,
   runSetupFn: typeof runSetupFunction,
 ) {
   // Same config as created in HTMLBundle.init
-  let config: BuildConfigExt = {
+  let config: $Node.BundlerPlugin.Config = {
     experimentalCss: true,
     experimentalHtml: true,
     target: "browser",
@@ -73,33 +64,47 @@ export function loadAndResolvePluginsForServe(
 
   let bundlerPlugin = this;
   let promiseResult = (async (
-    plugins: string[],
+    plugins: Array<string | $Node.BundlerPlugin.Plugin>,
     bunfig_folder: string,
     runSetupFn: typeof runSetupFunction,
-    bundlerPlugin: BundlerPlugin,
+    bundlerPlugin: $Node.BundlerPlugin,
   ) => {
-    let onstart_promises_array: Array<Promise<any>> | undefined = undefined;
+    let onstart_promises_array: Promise<unknown>[] | undefined = undefined;
     for (let i = 0; i < plugins.length; i++) {
-      let pluginModuleResolved = await Bun.resolve(plugins[i], bunfig_folder);
+      const entry = plugins[i];
+      let pluginModule: $Node.BundlerPlugin.Plugin;
+      if (typeof entry === "string") {
+        let pluginModuleResolved = await Bun.resolve(entry, bunfig_folder);
 
-      let pluginModuleRaw = await import(pluginModuleResolved);
-      if (!pluginModuleRaw || !pluginModuleRaw.default) {
-        throw new TypeError(`Expected "${plugins[i]}" to be a module which default exports a bundler plugin.`);
+        let pluginModuleRaw = CAN_LOAD_CODE_AT_RUN_TIME ? await import(pluginModuleResolved) : undefined;
+        if (!pluginModuleRaw || !pluginModuleRaw.default) {
+          throw new TypeError(`Expected "${entry}" to be a module which default exports a bundler plugin.`);
+        }
+        pluginModule = pluginModuleRaw.default;
+        if (!pluginModule) throw new InvalidBundlerPluginError(entry, "default export is missing");
+        if (pluginModule.name === undefined) throw new InvalidBundlerPluginError(entry, "name is missing");
+        if (pluginModule.setup === undefined) throw new InvalidBundlerPluginError(entry, "setup() is missing");
+      } else {
+        // `bun bake` checked the name and setup() of each plugin in `bake.config.ts`.
+        pluginModule = entry;
       }
-      let pluginModule = pluginModuleRaw.default;
-      if (!pluginModule) throw new InvalidBundlerPluginError(plugins[i], "default export is missing");
-      if (pluginModule.name === undefined) throw new InvalidBundlerPluginError(plugins[i], "name is missing");
-      if (pluginModule.setup === undefined) throw new InvalidBundlerPluginError(plugins[i], "setup() is missing");
       onstart_promises_array = await runSetupFn.$apply(bundlerPlugin, [
         pluginModule.setup,
         config,
         onstart_promises_array,
         i === plugins.length - 1,
         false,
-      ]);
+        runSetupFn,
+      ] satisfies Parameters<typeof runSetupFunction>);
     }
     if (onstart_promises_array !== undefined) {
       await Promise.all(onstart_promises_array);
+    }
+    const { startMessages } = bundlerPlugin;
+    if (startMessages) {
+      const messages = $bindgen("bundler_plugin.bind.ts", "toBuildMessages")(startMessages) as unknown[];
+      if (startMessages.errors.length > 0) throw new AggregateError(messages, "Bundle failed");
+      for (const warning of messages) console.warn(warning);
     }
   })(plugins, bunfig_folder, runSetupFn, bundlerPlugin);
 
@@ -107,33 +112,54 @@ export function loadAndResolvePluginsForServe(
 }
 
 export function runOnEndCallbacks(
-  this: BundlerPlugin,
-  promise: Promise<Bun.BuildOutput>,
-  buildResult: Bun.BuildOutput,
-  buildRejection: AggregateError | undefined,
+  this: $Node.BundlerPlugin,
+  promise: Promise<object>,
+  buildResult: { success: boolean; logs: unknown[] },
+  buildRejection: unknown,
+  throwOnError: boolean,
 ): Promise<void> | void {
-  const callbacks = this.onEndCallbacks;
-  if (!callbacks) return;
+  const callbacks = this.$onEndCallbacks ?? [];
   const promises: PromiseLike<unknown>[] = [];
+  const { logs } = buildResult;
+  let hasNewErrors = false;
+
+  function addMessages(result: $Node.BundlerPlugin.Messages | undefined) {
+    if (!$isObject(result)) return;
+    const errors = $isJSArray(result.errors) ? result.errors : [];
+    const warnings = $isJSArray(result.warnings) ? result.warnings : [];
+    for (const message of $bindgen("bundler_plugin.bind.ts", "toBuildMessages")({ errors, warnings }) as unknown[]) {
+      $arrayPush(logs, message);
+    }
+    if (errors.length > 0) {
+      hasNewErrors = true;
+      buildResult.success = false;
+    }
+  }
 
   for (const callback of callbacks) {
     try {
       const result = callback(buildResult);
 
       if (result && $isPromise(result)) {
-        $arrayPush(promises, result);
+        $arrayPush(promises, result.then(addMessages));
+      } else {
+        addMessages(result);
       }
     } catch (e) {
       $arrayPush(promises, Promise.$reject(e));
     }
   }
 
-  if (promises.length > 0) {
+  this.dispose?.(promises);
+
+  if (promises.length > 0 || hasNewErrors) {
     // we return the promise here because the native bundler detects whether the
     // promise was handled by checking if this function did not return undefined
     return Promise.all(promises).then(
       () => {
-        if (buildRejection !== undefined) {
+        if (hasNewErrors && throwOnError) {
+          $rejectPromise(promise, new AggregateError(logs, "Bundle failed"));
+        } else if (buildRejection !== undefined) {
           $rejectPromise(promise, buildRejection);
         } else {
           $resolvePromise(promise, buildResult);
@@ -153,24 +179,37 @@ export function runOnEndCallbacks(
  *
  * Any `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
  * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
+ * It is a promise if the plugin before has not finished: then `setup` runs once it has.
  */
 export function runSetupFunction(
-  this: BundlerPlugin,
-  setup: Setup,
-  config: BuildConfigExt,
-  promises: Array<Promise<any>> | undefined,
+  this: $Node.BundlerPlugin,
+  setup: $Node.BundlerPlugin.Setup,
+  config: $Node.BundlerPlugin.Config,
+  promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
-): Promise<Promise<any>[]> | Promise<any>[] | undefined {
+  runSetupFn: AnyFunction,
+): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
+  if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
+    return promises.$then(promises => runSetupFn.$call(this, setup, config, promises, is_last, isBake, runSetupFn));
+  }
+  type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
+  type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
   this.promises = promises;
   var onLoadPlugins = new Map<string, [filter: RegExp, callback: OnLoadCallback][]>();
-  var onResolvePlugins = new Map<string, [filter: RegExp, OnResolveCallback][]>();
+  var onResolvePlugins = new Map<string, [filter: RegExp, OnResolveCallback, hasNamespace: boolean][]>();
   var onBeforeParsePlugins = new Map<
     string,
     [RegExp, napiModule: unknown, symbol: string, external?: undefined | unknown][]
   >();
 
-  function validate(filterObject: PluginConstraints, callback, map, symbol, external) {
+  function validate(
+    filterObject: PluginConstraints,
+    callback: (AnyFunction | object) & NapiModule,
+    map: Map<string, unknown[][]>,
+    symbol: string | undefined,
+    external: unknown,
+  ) {
     if (!filterObject || !$isObject(filterObject)) {
       throw new TypeError('Expected an object with "filter" RegExp');
     }
@@ -190,11 +229,14 @@ export function runSetupFunction(
       }
     } else {
       if (!callback || !$isCallable(callback)) {
-        throw new TypeError("lmao callback must be a function");
+        throw new TypeError(
+          `${map === onLoadPlugins ? "onLoad" : "onResolve"}() expects a callback function as its second argument`,
+        );
       }
     }
 
-    var { filter, namespace = "file" } = filterObject;
+    var { filter, namespace = "" } = filterObject;
+    const hasNamespace = !!namespace;
 
     if (!filter) {
       throw new TypeError('Expected an object with "filter" RegExp');
@@ -212,40 +254,55 @@ export function runSetupFunction(
       namespace = "file";
     }
 
-    if (!/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
-      throw new TypeError("namespace can only contain $a-zA-Z0-9_\\-");
+    if (!/^([/@a-zA-Z0-9_\\-]+)$/.test(namespace)) {
+      throw new TypeError('namespace can only contain letters, digits, "/", "@", "_" and "-"');
     }
 
     var callbacks = map.$get(namespace);
+    const entry = isOnBeforeParse ? [filter, callback, symbol, external] : [filter, callback, hasNamespace];
 
     if (!callbacks) {
-      map.$set(namespace, [isOnBeforeParse ? [filter, callback, symbol, external] : [filter, callback]]);
+      map.$set(namespace, [entry]);
     } else {
-      $arrayPush(callbacks, isOnBeforeParse ? [filter, callback, symbol, external] : [filter, callback]);
+      $arrayPush(callbacks, entry);
     }
   }
 
-  function onLoad(this: PluginBuilder, filterObject: PluginConstraints, callback: OnLoadCallback): PluginBuilder {
+  function onLoad(this: PluginBuilderExt, filterObject: PluginConstraints, callback: OnLoadCallback): PluginBuilderExt {
     validate(filterObject, callback, onLoadPlugins, undefined, undefined);
     return this;
   }
 
-  function onResolve(this: PluginBuilder, filterObject: PluginConstraints, callback): PluginBuilder {
+  function onResolve(
+    this: PluginBuilderExt,
+    filterObject: PluginConstraints,
+    callback: OnResolveCallback,
+  ): PluginBuilderExt {
     validate(filterObject, callback, onResolvePlugins, undefined, undefined);
     return this;
   }
 
   function onBeforeParse(
-    this: PluginBuilder,
+    this: PluginBuilderExt,
     filterObject: PluginConstraints,
-    { napiModule, external, symbol }: { napiModule: unknown; symbol: string; external?: undefined | unknown },
-  ): PluginBuilder {
+    { napiModule, external, symbol }: OnBeforeParseOptions,
+  ): PluginBuilderExt {
     validate(filterObject, napiModule, onBeforeParsePlugins, symbol, external);
     return this;
   }
 
   const self = this;
-  function onStart(this: PluginBuilder, callback): PluginBuilder {
+  function collectMessages(result: $Node.BundlerPlugin.Messages, messages: Required<$Node.BundlerPlugin.Messages>) {
+    const { errors, warnings } = result;
+    if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
+    if ($isJSArray(warnings)) for (const warning of warnings) $arrayPush(messages.warnings, warning);
+  }
+
+  function addStartMessages(result: $Node.BundlerPlugin.Messages | undefined) {
+    if ($isObject(result)) collectMessages(result, (self.startMessages ??= { errors: [], warnings: [] }));
+  }
+
+  function onStart(this: PluginBuilderExt, callback: $Node.BundlerPlugin.OnStartCallback): PluginBuilderExt {
     if (isBake) {
       throw new TypeError("onStart() is not supported in Bake yet");
     }
@@ -254,28 +311,228 @@ export function runSetupFunction(
     }
 
     const ret = callback();
-    if ($isPromise(ret)) {
-      if ($peekPromiseStatus(ret) != 1) {
-        // Stash the deferred promise; the aggregate handler is attached later
-        // (in loadAndResolvePluginsForServe via Promise.all). Mark it as
-        // handled now so a rejection that lands while it's only sitting in
-        // the array doesn't fire the unhandled-rejection tracker.
-        $pokePromiseAsHandled(ret);
-        self.promises ??= [];
-        self.promises.push(ret);
-      }
+    if (!$isPromise(ret)) {
+      addStartMessages(ret);
+    } else if ($peekPromiseStatus(ret) === 1) {
+      addStartMessages($peekPromiseSettledValue(ret));
+    } else {
+      const pending = ret.then(addStartMessages);
+      // Stash the deferred promise; the aggregate handler is attached later
+      // (in loadAndResolvePluginsForServe via Promise.all). Mark it as
+      // handled now so a rejection that lands while it's only sitting in
+      // the array doesn't fire the unhandled-rejection tracker.
+      $pokePromiseAsHandled(pending);
+      self.promises ??= [];
+      self.promises.push(pending);
     }
     return this;
   }
 
-  function onEnd(this: PluginBuilder, callback: Function): PluginBuilder {
+  function onEnd(this: PluginBuilderExt, callback: $Node.BundlerPlugin.OnEndCallback): PluginBuilderExt {
     if (!$isCallable(callback)) throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
 
-    if (!self.onEndCallbacks) self.onEndCallbacks = [];
+    if (!self.$onEndCallbacks) self.$onEndCallbacks = [];
 
-    $arrayPush(self.onEndCallbacks, callback);
+    $arrayPush(self.$onEndCallbacks, callback);
 
     return this;
+  }
+
+  function onDispose(this: PluginBuilderExt, callback: () => void): PluginBuilderExt {
+    if (!$isCallable(callback)) throw $ERR_INVALID_ARG_TYPE("callback", "function", callback);
+    const disposeEarlier = self.dispose;
+    self.dispose = (running = self.promises ?? []) => {
+      disposeEarlier?.(running);
+      // Each one has its own call stack, so one that throws does not stop the others.
+      Promise.allSettled(running).$then(() => setTimeout(() => callback(), 0));
+    };
+    return this;
+  }
+
+  // Every request calls these, and evaluating a binding makes a new function.
+  this.importAttributes ??= $bindgen("bundler_plugin.bind.ts", "importAttributes");
+  this.suffix ??= $bindgen("bundler_plugin.bind.ts", "suffix");
+  this.pendingRequests ??= new Map();
+  this.currentRequest ??= new (require("node:async_hooks").AsyncLocalStorage)();
+  this.runOnResolveCallbacks ??= async (args, messages) => {
+    let callbacks = self.onResolve?.$get("file") ?? [];
+    const { namespace } = args;
+    if (namespace !== "file") {
+      const forFiles = callbacks;
+      callbacks = [...(self.onResolve?.$get(namespace) ?? [])];
+      for (let i = 0; i < forFiles.length; i++) {
+        const hasNamespace = forFiles[i][2];
+        if (!hasNamespace) $arrayPush(callbacks, forFiles[i]);
+      }
+    }
+
+    for (let i = 0; i < callbacks.length; i++) {
+      const { 0: filter, 1: callback } = callbacks[i];
+      // test() on a /g or /y filter starts at lastIndex, which the previous path's match may have advanced.
+      if (filter.global || filter.sticky) filter.lastIndex = 0;
+      if (!filter.test(args.path)) continue;
+
+      let result: ReturnType<OnResolveCallback> = callback({
+        path: args.path,
+        importer: args.importer,
+        namespace: args.namespace,
+        resolveDir: args.resolveDir,
+        kind: args.kind,
+        with: { ...args.with },
+        pluginData: args.pluginData,
+      });
+
+      while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
+        result = $peekPromiseSettledValue(result);
+      }
+
+      if (result && $isPromise(result)) {
+        result = await result;
+      }
+
+      if (!result || !$isObject(result)) {
+        continue;
+      }
+
+      collectMessages(result, messages);
+      if (messages.errors.length > 0) return;
+
+      let { path, namespace, external, suffix, pluginData } = result;
+      if (path !== undefined && typeof path !== "string") {
+        throw new TypeError("onResolve plugins 'path' field must be a string if provided");
+      }
+
+      if (namespace !== undefined && typeof namespace !== "string") {
+        throw new TypeError("onResolve plugins 'namespace' field must be a string if provided");
+      }
+
+      suffix ??= "";
+      if (typeof suffix !== "string" || (suffix && suffix[0] !== "?" && suffix[0] !== "#")) {
+        throw new TypeError('onResolve plugin "suffix" must be a string that starts with "?" or "#"');
+      }
+
+      // A filter for package names, like /^[^.]/, also matches the entry point "index.js".
+      if (external === true && !("path" in result) && args.kind !== "entry-point-build") {
+        path = args.path;
+      }
+
+      if (!path) {
+        const unused = namespace
+          ? "namespace"
+          : suffix
+            ? "suffix"
+            : pluginData !== undefined
+              ? "pluginData"
+              : undefined;
+        if (unused && !args.importer.includes("node_modules")) {
+          $arrayPush(messages.warnings, { text: `Returning "${unused}" doesn't do anything when "path" is empty` });
+        }
+        continue;
+      }
+
+      if (typeof external !== "boolean" && !$isUndefinedOrNull(external)) {
+        throw new TypeError('onResolve plugins "external" field must be boolean or unspecified');
+      }
+
+      namespace ||= external ? "" : "file";
+      if (!external && namespace === "file") {
+        const isAbsolute = process.platform === "win32" ? require("node:path").isAbsolute(path) : path[0] === "/";
+        if (!isAbsolute || /[\\/]\.\.(?:[\\/]|$)/.test(path)) {
+          throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
+        }
+      }
+      if (!external && namespace === "dataurl" && !path.startsWith("data:")) {
+        throw new TypeError('onResolve plugin "path" must start with "data:" when the namespace is "dataurl"');
+      }
+
+      return {
+        __proto__: null,
+        path,
+        namespace,
+        suffix,
+        external: !!external,
+        sideEffects: result.sideEffects !== false,
+        pluginData,
+      };
+    }
+  };
+
+  /** The build resolves for the target of a request, and lasts until that is answered. */
+  function requestToResolveFor(importer: string) {
+    const current = self.currentRequest.getStore();
+    if (current !== undefined && self.pendingRequests.$has(current)) return current;
+
+    // Called from an event listener, as for a compiler in another process.
+    let latest: number | undefined;
+    for (const [id, file] of self.pendingRequests) {
+      if (file === importer) return id;
+      latest = id;
+    }
+    if (latest !== undefined) return latest;
+    throw $ERR_INVALID_STATE("resolve() can only be called while an onResolve() or onLoad() callback is running");
+  }
+
+  async function resolve(path: string, options: Partial<$Node.BundlerPlugin.OnResolveArgs> = {}) {
+    const { validateObject, validateString } = require("internal/validators");
+    validateString(path, "path");
+    validateObject(options, "options");
+    const { importer = "", namespace = "", resolveDir = "", kind, pluginData, with: attributes = {} } = options;
+    validateString(importer, "options.importer");
+    validateString(namespace, "options.namespace");
+    validateString(resolveDir, "options.resolveDir");
+    validateObject(attributes, "options.with");
+    const kindId = $ImportKindIdToLabel.indexOf((kind === "entry-point" ? "entry-point-build" : kind) as never);
+    if (kindId < 0)
+      throw $ERR_INVALID_ARG_VALUE("options.kind", kind, 'must be a kind of import, such as "import-statement"');
+    let id = requestToResolveFor(importer);
+
+    const messages: Required<$Node.BundlerPlugin.Messages> = { errors: [], warnings: [] };
+    let resolved: $Node.BundlerPlugin.Resolved | undefined;
+    try {
+      const args = {
+        path,
+        importer,
+        namespace,
+        resolveDir,
+        kind: $ImportKindIdToLabel[kindId],
+        with: attributes,
+        pluginData,
+      };
+      resolved = await self.runOnResolveCallbacks(args, messages);
+    } catch (error: any) {
+      $arrayPush(messages.errors, { text: String(error?.message ?? error), detail: error });
+    }
+
+    if (!resolved && messages.errors.length === 0) {
+      if (!self.pendingRequests.$has(id)) id = requestToResolveFor(importer);
+      const result = $bindgen("bundler_plugin.bind.ts", "resolve")(self, id, path, resolveDir, kindId);
+      collectMessages(result, messages);
+      resolved = result.resolved;
+    }
+
+    const complete = (message: string | object) => ({
+      id: "",
+      pluginName: "",
+      text: "",
+      location: null,
+      notes: [],
+      detail: undefined,
+      ...(typeof message === "string" ? { text: message } : message),
+    });
+    const { errors, warnings } = messages;
+    for (let i = 0; i < errors.length; i++) errors[i] = complete(errors[i]);
+    for (let i = 0; i < warnings.length; i++) warnings[i] = complete(warnings[i]);
+    return {
+      errors,
+      warnings,
+      path: "",
+      external: false,
+      sideEffects: false,
+      suffix: "",
+      namespace: "",
+      pluginData: undefined,
+      ...resolved,
+    };
   }
 
   const processSetupResult = () => {
@@ -308,7 +565,7 @@ export function runSetupFunction(
         this.onResolve = onResolvePlugins;
       } else {
         for (let [namespace, callbacks] of onResolvePlugins.entries()) {
-          var existing = onResolveObject.$get(namespace) as [RegExp, AnyFunction][];
+          const existing = onResolveObject.$get(namespace);
 
           if (!existing) {
             onResolveObject.$set(namespace, callbacks);
@@ -325,7 +582,7 @@ export function runSetupFunction(
         this.onLoad = onLoadPlugins;
       } else {
         for (let [namespace, callbacks] of onLoadPlugins.entries()) {
-          var existing = onLoadObject.$get(namespace) as [RegExp, AnyFunction][];
+          const existing = onLoadObject.$get(namespace) as [RegExp, AnyFunction][];
 
           if (!existing) {
             onLoadObject.$set(namespace, callbacks);
@@ -345,13 +602,13 @@ export function runSetupFunction(
 
   var setupResult = setup({
     config: config,
-    onDispose: notImplementedIssueFn(2771, "On-dispose callbacks"),
+    onDispose,
     onEnd,
     onLoad,
     onResolve,
     onBeforeParse,
     onStart,
-    resolve: notImplementedIssueFn(2771, "build.resolve()"),
+    resolve,
     module: () => {
       throw new TypeError("module() is not supported in Bun.build() yet. Only via Bun.plugin() at runtime");
     },
@@ -397,136 +654,134 @@ export function runSetupFunction(
   return processSetupResult();
 }
 
-export function runOnResolvePlugins(this: BundlerPlugin, specifier, inputNamespace, importer, internalID, kindId) {
-  // Must be kept in sync with ImportRecord.label
-  const kind = $ImportKindIdToLabel[kindId];
-
-  var promiseResult: any = (async (inputPath, inputNamespace, importer, kind) => {
-    var { onResolve, onLoad } = this;
-    var results = onResolve.$get(inputNamespace);
-    if (!results) {
-      this.onResolveAsync(internalID, null, null, null);
-      return null;
-    }
-
-    for (let [filter, callback] of results) {
-      if (filter.test(inputPath)) {
-        var result = callback({
-          path: inputPath,
-          importer,
-          namespace: inputNamespace,
-          resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
-          kind,
-          // pluginData
-        });
-
-        while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
-          result = $peekPromiseSettledValue(result);
-        }
-
-        if (result && $isPromise(result)) {
-          result = await result;
-        }
-
-        if (!result || !$isObject(result)) {
-          continue;
-        }
-
-        var { path, namespace: userNamespace = inputNamespace, external } = result;
-        if (path !== undefined && typeof path !== "string") {
-          throw new TypeError("onResolve plugins 'path' field must be a string if provided");
-        }
-
-        if (result.namespace !== undefined && typeof result.namespace !== "string") {
-          throw new TypeError("onResolve plugins 'namespace' field must be a string if provided");
-        }
-
-        if (!path) {
-          continue;
-        }
-
-        if (!userNamespace) {
-          userNamespace = inputNamespace;
-        }
-        if (typeof external !== "boolean" && !$isUndefinedOrNull(external)) {
-          throw new TypeError('onResolve plugins "external" field must be boolean or unspecified');
-        }
-
-        if (!external) {
-          if (userNamespace === "file") {
-            if (process.platform !== "win32") {
-              if (path[0] !== "/" || path.includes("..")) {
-                throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
-              }
-            } else {
-              if (require("node:path").isAbsolute(path) === false || path.includes("..")) {
-                throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
-              }
-            }
-          }
-          if (userNamespace === "dataurl") {
-            if (!path.startsWith("data:")) {
-              throw new TypeError('onResolve plugin "path" must start with "data:" when the namespace is "dataurl"');
-            }
-          }
-
-          if (userNamespace && userNamespace !== "file" && (!onLoad || !onLoad.$has(userNamespace))) {
-            throw new TypeError(`Expected onLoad plugin for namespace ${userNamespace} to exist`);
-          }
-        }
-        this.onResolveAsync(internalID, path, userNamespace, external);
-        return null;
+export function runOnResolvePlugins(
+  this: $Node.BundlerPlugin,
+  specifier: string,
+  inputNamespace: string,
+  importer: string,
+  internalID: number,
+  kindId: number,
+) {
+  const answer = async () => {
+    const args = {
+      path: specifier,
+      importer,
+      namespace: inputNamespace,
+      resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
+      kind: $ImportKindIdToLabel[kindId],
+      with: this.importAttributes(this, internalID) ?? {},
+      pluginData: this.dataForOnResolve?.$get($bindgen("bundler_plugin.bind.ts", "importerKey")(this, internalID)),
+    };
+    const messages = { errors: [], warnings: [] };
+    let resolved: $Node.BundlerPlugin.Resolved | undefined;
+    this.pendingRequests.$set(internalID, importer);
+    try {
+      const promise = this.currentRequest.run(internalID, this.runOnResolveCallbacks, args, messages);
+      resolved = $peekPromiseStatus(promise) === 1 ? $peekPromiseSettledValue(promise) : await promise;
+    } finally {
+      this.pendingRequests.$delete(internalID);
+      if (messages.errors.length > 0 || messages.warnings.length > 0) {
+        $bindgen("bundler_plugin.bind.ts", "addMessages")(this, internalID, messages);
       }
     }
+    if (!resolved) return this.onResolveAsync(internalID, null, null, null);
 
-    this.onResolveAsync(internalID, null, null, null);
-    return null;
-  })(specifier, inputNamespace, importer, kind);
+    const { path, namespace, suffix, external, sideEffects, pluginData } = resolved;
+    if (!external) {
+      // resolve() also gives data URLs, and the polyfills of Node.js modules.
+      const isLoadedByBun =
+        namespace === "file" || namespace === "dataurl" || (namespace === "node" && path.startsWith("/bun-vfs$$/"));
+      if (!isLoadedByBun && !this.onLoad?.$has(namespace)) {
+        throw new TypeError(
+          `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,
+        );
+      }
+      if (pluginData !== undefined) {
+        (this.dataForOnLoad ??= new Map()).$set(
+          `${namespace}:${path}${suffix}${JSON.stringify(args.with)}`,
+          pluginData,
+        );
+      }
+    }
+    this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
+  };
 
-  while (promiseResult && $isPromise(promiseResult) && $peekPromiseStatus(promiseResult) === 1) {
-    promiseResult = $peekPromiseSettledValue(promiseResult);
-  }
-
-  if (promiseResult && $isPromise(promiseResult)) {
-    promiseResult.then(
-      () => {},
-      e => {
-        this.addError(internalID, e);
-      },
-    );
-  }
+  const promise = answer();
+  if ($peekPromiseStatus(promise) !== 1) promise.then(undefined, e => this.addError(internalID, e));
 }
 
 export function runOnLoadPlugins(
-  this: BundlerPlugin,
-  internalID,
-  path,
-  namespace,
-  defaultLoaderId,
+  this: $Node.BundlerPlugin,
+  internalID: number,
+  path: string,
+  namespace: string,
+  defaultLoaderId: number,
   isServerSide: boolean,
 ) {
   const LOADERS_MAP = $LoaderLabelToId;
   const loaderName = $LoaderIdToLabel[defaultLoaderId];
 
   const generateDefer = () => this.generateDeferPromise(internalID);
-  var promiseResult = (async (internalID, path, namespace, isServerSide, defaultLoader, generateDefer) => {
-    var results = this.onLoad.$get(namespace);
+  const answer = (contents: string | ArrayBufferView | null, loaderId: number | null) => {
+    this.pendingRequests.$delete(internalID);
+    this.onLoadAsync(internalID, contents, loaderId);
+  };
+  this.pendingRequests.$set(internalID, path);
+  var promiseResult: Promise<null> | null | undefined = (async (
+    internalID: number,
+    path: string,
+    namespace: string,
+    isServerSide: boolean,
+    defaultLoader: string,
+    generateDefer: () => Promise<void>,
+  ) => {
+    var results = this.onLoad!.$get(namespace);
     if (!results) {
-      this.onLoadAsync(internalID, null, null);
+      answer(null, null);
       return null;
     }
 
-    for (let [filter, callback] of results) {
+    const suffix = this.suffix(this, internalID);
+    const moduleKey = `${namespace}:${path}${suffix}`;
+    const attributes = this.importAttributes(this, internalID) ?? this.lastAttributes?.$get(moduleKey) ?? {};
+    if (Object.keys(attributes).length > 0) {
+      (this.lastAttributes ??= new Map()).$set(moduleKey, attributes);
+    } else {
+      this.lastAttributes?.$delete(moduleKey);
+    }
+
+    // Imports with and without such a type share this load, and any of them can come first.
+    const { type } = attributes;
+    const hidesType = type && $bindgen("bundler_plugin.bind.ts", "isRedundantType")(this, internalID, type);
+    // Not enumerable: a callback that copies or logs its argument does not depend on the attributes.
+    const withProperty = {
+      __proto__: null,
+      configurable: true,
+      get: () => {
+        $bindgen("bundler_plugin.bind.ts", "noteAttributesAreRead")(this, internalID);
+        const visible = { ...attributes };
+        if (hidesType) delete visible.type;
+        return visible;
+      },
+      set(value) {
+        Object.defineProperty(this, "with", { value, writable: true, enumerable: true });
+      },
+    };
+
+    for (let i = 0; i < results.length; i++) {
+      const { 0: filter, 1: callback } = results[i];
+      if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(path)) {
-        var result = callback({
+        const args = {
           path,
           namespace,
-          // suffix
-          // pluginData
           loader: defaultLoader,
           defer: generateDefer,
           side: isServerSide ? "server" : "client",
-        });
+          suffix,
+          pluginData: this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
+        } as $Node.BundlerPlugin.OnLoadArgs;
+        var result = this.currentRequest.run(internalID, callback, Object.defineProperty(args, "with", withProperty));
 
         while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
           result = $peekPromiseSettledValue(result);
@@ -541,6 +796,14 @@ export function runOnLoadPlugins(
         }
 
         var { contents, loader = defaultLoader } = result as any;
+        const errors = $isJSArray(result.errors) ? result.errors : undefined;
+        const warnings = $isJSArray(result.warnings) ? result.warnings : undefined;
+        if (errors || warnings) {
+          $bindgen("bundler_plugin.bind.ts", "addMessages")(this, internalID, { errors, warnings });
+          if (errors?.length) break;
+          if (contents === undefined && loader !== "object") continue;
+        }
+
         if ((loader as any) === "object") {
           if (!("exports" in result)) {
             throw new TypeError('onLoad plugin returning loader: "object" must have "exports" property');
@@ -562,16 +825,19 @@ export function runOnLoadPlugins(
         }
 
         const chosenLoader = LOADERS_MAP[loader];
-        if (chosenLoader === undefined) {
-          throw new TypeError(`Loader ${loader} is not supported.`);
+        if (typeof chosenLoader !== "number") {
+          throw new TypeError(`onLoad() returned the loader "${loader}", which is not supported`);
         }
 
-        this.onLoadAsync(internalID, contents as any, chosenLoader);
+        const { pluginData } = result;
+        if (pluginData !== undefined) (this.dataForOnResolve ??= new Map()).$set(moduleKey, pluginData);
+
+        answer(contents, chosenLoader);
         return null;
       }
     }
 
-    this.onLoadAsync(internalID, null, null);
+    answer(null, null);
     return null;
   })(internalID, path, namespace, isServerSide, loaderName, generateDefer);
 
@@ -583,6 +849,7 @@ export function runOnLoadPlugins(
     promiseResult.then(
       () => {},
       e => {
+        this.pendingRequests.$delete(internalID);
         this.addError(internalID, e);
       },
     );

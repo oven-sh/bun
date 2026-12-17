@@ -183,7 +183,7 @@ export const result = handle.val;
     expect(buildExit).toBe(0);
 
     const out = await Bun.file(`${dir}/out.js`).text();
-    expect(out).toContain("using handle =");
+    expect(out).toContain("using resource = handle =");
 
     await using runProc = Bun.spawn({
       cmd: [bunExe(), "out.js"],
@@ -199,7 +199,7 @@ export const result = handle.val;
   });
 
   test("adjacent using declarations are not merged", () => {
-    const t = new Bun.Transpiler({ target: "bun", minify: { syntax: true } });
+    const t = new Bun.Transpiler({ target: "bun", minify: { syntax: true } } as Bun.TranspilerOptions);
     const out = t.transformSync(
       `function f() {
   using a = open();

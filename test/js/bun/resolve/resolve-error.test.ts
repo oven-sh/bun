@@ -1,8 +1,93 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, normalizeBunSnapshot, tempDir } from "harness";
 import path from "node:path";
 
 describe("ResolveMessage", () => {
+  it("carries what the resolver logged while failing as notes", async () => {
+    // The resolver records the reason it gave up (here: the dependency's
+    // package.json does not parse) in the log of the failing resolve. That
+    // used to be discarded, leaving a bare "Cannot find package".
+    using dir = tempDir("resolve-error-notes", {
+      "index.js": `import "badjson";\n`,
+      "node_modules/badjson/package.json": `{ "name": "badjson", "main":\n`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("");
+    expect(normalizeBunSnapshot(stderr, String(dir))).toMatchInlineSnapshot(`
+      "error: Cannot find package 'badjson' from '<dir>/index.js'
+
+      1 | { "name": "badjson", "main":
+                                      ^
+      note: Unexpected end of file
+         at <dir>/node_modules/badjson/package.json:1:29
+
+      Bun v<bun-version>"
+    `);
+    expect(exitCode).toBe(1);
+  });
+
+  it('of a build says why "exports" or "imports" led to no file', async () => {
+    const specifiers = [
+      ..."/dist/main.js /dist/locales/ca /locales/folder /locales/missing /require /invalid /locales/../x"
+        .split(" ")
+        .map(subpath => "pkg" + subpath),
+      "#missing",
+      "not-installed",
+    ];
+    using dir = tempDir("resolve-error-exports", {
+      "entry.js": specifiers.map(specifier => `import "${specifier}";`).join("\n"),
+      "package.json": `{ "imports": {} }`,
+      "node_modules/pkg/package.json": JSON.stringify({
+        exports: {
+          ".": "./dist/main.js",
+          "./locales/*": "./dist/locales/*",
+          "./require": { require: "./dist/main.js" },
+          "./invalid": "dist/main.js",
+        },
+      }),
+      "node_modules/pkg/dist/main.js": "",
+      "node_modules/pkg/dist/locales/ca.js": "",
+      "node_modules/pkg/dist/locales/folder/index.js": "",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "entry.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr.match(/^(error|note): .*/gm)!.join("\n")).toMatchInlineSnapshot(`
+      "error: Could not resolve: "pkg/dist/main.js"
+      note: The path "./dist/main.js" is not exported by "node_modules/pkg/package.json"
+      note: Import from "pkg" to get the file "./dist/main.js"
+      error: Could not resolve: "pkg/dist/locales/ca"
+      note: The path "./dist/locales/ca" is not exported by "node_modules/pkg/package.json"
+      note: Import from "pkg/locales/ca.js" to get the file "./dist/locales/ca.js"
+      error: Could not resolve: "pkg/locales/folder"
+      note: Importing the directory "./dist/locales/folder" is forbidden by "node_modules/pkg/package.json"
+      note: Import from "pkg/locales/folder/index.js" to get the file "./dist/locales/folder/index.js"
+      error: Could not resolve: "pkg/locales/missing"
+      note: The module "./dist/locales/missing" that "node_modules/pkg/package.json" names was not found on the file system
+      error: Could not resolve: "pkg/require"
+      note: None of the conditions for "./require" in "node_modules/pkg/package.json" match the active conditions ("import", "browser", "module", "node-addons", "default", "development")
+      error: Could not resolve: "pkg/invalid"
+      note: The package target "dist/main.js" in "node_modules/pkg/package.json" is invalid
+      error: Could not resolve: "pkg/locales/../x"
+      note: The path "./locales/../x" is invalid for "node_modules/pkg/package.json"
+      error: Could not resolve: "#missing"
+      note: The package import "#missing" is not defined in the "imports" map of "package.json"
+      error: Could not resolve: "not-installed". Maybe you need to "bun install"?"
+    `);
+    expect(exitCode).toBe(1);
+  });
+
   it("position object does not segfault", async () => {
     try {
       await import("./file-importing-nonexistent-file.js");
@@ -239,6 +324,134 @@ describe.concurrent("long import path overflow", () => {
     using dir = makeDir();
     // Walk-up loop indexed into a fixed [256]DirEntryResolveQueueItem
     await run(String(dir), `\`/\${"a/".repeat(300)}x\``);
+  });
+});
+
+// The resolver builds every candidate path in a MAX_PATH_BYTES buffer and treats one that's too long as missing.
+describe.concurrent("candidate paths longer than a path buffer", () => {
+  const longName = Buffer.alloc(MAX_PATH_BYTES, "a").toString();
+
+  // package.json and node_modules/ keep the resolver from auto-installing the bare specifiers.
+  async function run(files: Record<string, string>) {
+    using dir = tempDir("resolve-too-long", {
+      "package.json": `{"name": "test", "version": "0.0.0"}`,
+      "node_modules/.keep": "",
+      ...files,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { result: stdout && JSON.parse(stdout), stderr, exitCode };
+  }
+
+  const helpers = `
+    const outcome = fn => { try { return "resolved: " + fn(); } catch (e) { return e.code; } };
+  `;
+
+  it("throws MODULE_NOT_FOUND for a missing file whose path length is near the limit", async () => {
+    const lengths = [-5, -4, -1, 0, 1, 300].map(delta => MAX_PATH_BYTES + delta);
+    expect(
+      await run({
+        "main.cjs": `${helpers}
+          const cwd = process.cwd();
+          const out = {};
+          for (const length of ${JSON.stringify(lengths)}) {
+            const file = cwd + "/" + Buffer.alloc(length - Buffer.byteLength(cwd) - 1, "f").toString();
+            out[length] = [outcome(() => require(file)), outcome(() => require.resolve(file))];
+          }
+          console.log(JSON.stringify(out));`,
+      }),
+    ).toEqual({
+      result: Object.fromEntries(lengths.map(length => [length, ["MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]])),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("throws when package.json main or module is too long", async () => {
+    expect(
+      await run({
+        "node_modules/relative/package.json": JSON.stringify({ name: "relative", main: `./${longName}` }),
+        "node_modules/absolute/package.json": JSON.stringify({ name: "absolute", module: `/${longName}` }),
+        "main.cjs": `${helpers}
+          import("absolute").then(() => "resolved", e => e.code).then(absolute => {
+            console.log(JSON.stringify({ relative: outcome(() => require("relative")), absolute }));
+          });`,
+      }),
+    ).toEqual({
+      result: { relative: "MODULE_NOT_FOUND", absolute: "ERR_MODULE_NOT_FOUND" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("throws MODULE_NOT_FOUND when a require.extensions key is too long", async () => {
+    expect(
+      await run({
+        "dir/.keep": "",
+        "main.cjs": `${helpers}
+          require.extensions[${JSON.stringify("." + longName)}] = () => {};
+          console.log(JSON.stringify({
+            file: outcome(() => require("./missing")),
+            directory: outcome(() => require("./dir")),
+          }));`,
+      }),
+    ).toEqual({
+      result: { file: "MODULE_NOT_FOUND", directory: "MODULE_NOT_FOUND" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("fails the build when the package.json browser field remaps main to a path that's too long", async () => {
+    expect(
+      await run({
+        "node_modules/m/package.json": JSON.stringify({
+          name: "m",
+          main: "./x.js",
+          browser: { "./x.js": `./${longName}` },
+        }),
+        "node_modules/m/x.js": "module.exports = 1;",
+        "entry.js": `import "m";`,
+        "main.cjs": `
+          Bun.build({ entrypoints: ["./entry.js"], target: "browser", throw: false }).then(build => {
+            console.log(JSON.stringify({ success: build.success, messages: build.logs.map(log => log.message) }));
+          });`,
+      }),
+    ).toEqual({
+      result: { success: false, messages: ['Could not resolve: "m". Maybe you need to "bun install"?'] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("skips tsconfig.json extends, baseUrl and paths values that are too long", async () => {
+    // Each use.cjs uses the tsconfig.json next to it.
+    expect(
+      await run({
+        "extends/tsconfig.json": JSON.stringify({ extends: `./${longName}` }),
+        "extends/use.cjs": `module.exports = "loaded";`,
+        "baseUrl/tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: longName } }),
+        "baseUrl/use.cjs": `module.exports = require("x");`,
+        "paths/tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { x: [longName] } } }),
+        "paths/use.cjs": `module.exports = require("x");`,
+        "main.cjs": `${helpers}
+          console.log(JSON.stringify({
+            extends: outcome(() => require("./extends/use.cjs")),
+            baseUrl: outcome(() => require("./baseUrl/use.cjs")),
+            paths: outcome(() => require("./paths/use.cjs")),
+          }));`,
+      }),
+    ).toEqual({
+      result: { extends: "resolved: loaded", baseUrl: "MODULE_NOT_FOUND", paths: "MODULE_NOT_FOUND" },
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

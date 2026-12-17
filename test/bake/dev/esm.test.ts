@@ -1,7 +1,25 @@
 // ESM tests are about various esm features in development mode.
 import { expect } from "bun:test";
+import { isWindows } from "harness";
 import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
+devTest("a bytes import has only a default export", {
+  framework: minimalFramework,
+  files: {
+    "a.bin": "abc",
+    "table.cjs": `module.exports = new Uint8Array(1); module.exports.named = "named";`,
+    "routes/index.ts": `
+      import * as ns from '../a.bin' with { type: "bytes" };
+      import { named } from '../table.cjs';
+      export default function(req, meta) {
+        return new Response(Object.keys(ns) + " " + ns.default[0] + " " + named);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("default 97 named");
+  },
+});
 const liveBindingTest = devTest("live bindings with `var`", {
   framework: minimalFramework,
   files: {
@@ -40,6 +58,19 @@ const liveBindingTest = devTest("live bindings with `var`", {
     );
     await dev.fetch("/").equals("Value: -1");
     await dev.fetch("/").equals("Value: -2");
+  },
+});
+devTest("a tagged template with non-ASCII text works on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      export default function (req, meta) {
+        return new Response(String.raw\`日本 \\n é\`);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("日本 \\n é");
   },
 });
 devTest("live bindings through export clause", {
@@ -112,6 +143,19 @@ devTest("live bindings through export from", {
 //   },
 //   test: liveBindingTest.test,
 // });
+devTest("an export named __proto__", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `export const __proto__ = 1;`,
+    "routes/index.ts": `
+      import { __proto__ as value } from '../module';
+      export default () => new Response('Value: ' + value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Value: 1");
+  },
+});
 devTest("export { x as y }", {
   framework: minimalFramework,
   files: {
@@ -225,6 +269,24 @@ devTest("export * as namespace", {
       export const x = 1;
       export const y = 2;
       export const ns = "FAIL";
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client();
+    await c.expectMessage("PASS");
+  },
+});
+devTest("an import of CommonJS is called on its module", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { get } from './cjs';
+      console.log(get());
+    `,
+    "cjs.js": `
+      module.exports = { value: "PASS", get() { return this.value } };
     `,
   },
   async test(dev) {
@@ -540,6 +602,35 @@ devTest("error report endpoint tolerates a browser url whose normalized origin i
   },
 });
 
+devTest("saving a route that forms an import circle with a module of another route", {
+  framework: minimalFramework,
+  files: {
+    "nav.ts": `
+      import { title } from './routes/index';
+      export const nav = () => 'nav ' + title;
+    `,
+    "routes/index.ts": `
+      import { nav } from '../nav';
+      export const title = 'v1';
+      export default () => new Response('one ' + nav());
+    `,
+    "routes/two.ts": `
+      import { nav } from '../nav';
+      export default () => new Response('two ' + nav());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("one nav v1");
+    await dev.fetch("/two").equals("two nav v1");
+    await dev.patch("routes/index.ts", {
+      find: "v1",
+      replace: "v2",
+    });
+    await dev.fetch("/").equals("one nav v2");
+    await dev.fetch("/two").equals("two nav v2");
+  },
+});
+
 devTest("html routes reject requests whose host header does not match the dev server", {
   files: {
     "index.html": emptyHtmlFile({
@@ -563,5 +654,57 @@ devTest("html routes reject requests whose host header does not match the dev se
     const normal = await dev.fetch("/");
     expect(await normal.text()).toContain("/_bun/client/");
     expect(normal.status).toBe(200);
+  },
+});
+
+// A host that the resolver reads as a number passes the check, because DNS
+// cannot rebind it. Outside Windows that covers the IPv4 shorthand, which wget
+// and Python send as typed. ares_inet_pton also took an IPv6 text with "/bits"
+// or with a shortened IPv4 part, and no resolver reads those.
+devTest("html routes accept a numeric host header and reject one that no resolver reads", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      console.log("loaded");
+    `,
+  },
+  async test(dev) {
+    const statuses = async (hosts: string[]) =>
+      Object.fromEntries(
+        await Promise.all(
+          hosts.map(async host => {
+            const res = await dev.fetch("/", { headers: { Host: host } });
+            await res.text();
+            return [host, res.status];
+          }),
+        ),
+      );
+
+    const numeric = [
+      "127.0.0.1",
+      "127.0.0.1:3000",
+      "10.0.0.1",
+      "[::1]",
+      "[::1]:3000",
+      "[::ffff:127.0.0.1]",
+      // The longest text of an address, 45 bytes.
+      "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:3000",
+    ];
+    expect(await statuses(numeric)).toEqual(Object.fromEntries(numeric.map(host => [host, 200])));
+
+    const shorthand = ["127.1", "127.1:3000", "10", "0x7f000001", "127.000.000.001", "1.2.3"];
+    expect(await statuses(shorthand)).toEqual(Object.fromEntries(shorthand.map(host => [host, isWindows ? 403 : 200])));
+
+    // inet_aton stops at whitespace, and the check does not.
+    const unread = [
+      "[::1/64]",
+      "[::1/128]:3000",
+      "[::ffff:127.1]",
+      "127.0.0.1 rebound-host.example",
+      "rebound-host.example",
+    ];
+    expect(await statuses(unread)).toEqual(Object.fromEntries(unread.map(host => [host, 403])));
   },
 });

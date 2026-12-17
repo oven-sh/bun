@@ -1,19 +1,17 @@
 use core::mem::size_of;
 
-use bun_collections::DynamicBitSet as Bitset;
-#[cfg(debug_assertions)]
-use bun_core::strings;
-
-// `use super::{self as lockfile, ...}` and bare `use super as lockfile;` are both
-// rejected by rustc (E0432: "no `super` in the root" — rust-lang/rust#48067), so the
-// parent-module alias is spelled via its crate path instead.
+use super::bun_lockb::StreamType;
 use super::{
-    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, PackageIDList, Stream,
-    StringBuffer, Tree, assert_no_uninitialized_padding, tree,
+    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, ResolutionList, Stream,
+    StringBuffer, Tree, tree,
 };
-use crate::lockfile_real as lockfile;
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, PackageID, PackageManager, dependency, invalid_package_id};
+use crate::{
+    Aligner, DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, dependency,
+};
+use bun_collections::{IdSlice, IdVec};
+use bun_core::Unaligned;
+use bun_io::Write as _;
 
 #[derive(Default)]
 pub struct Buffers {
@@ -21,7 +19,7 @@ pub struct Buffers {
     pub hoisted_dependencies: DependencyIDList,
     /// This is the underlying buffer used for the `resolutions` external slices inside of `Package`
     /// Should be the same length as `dependencies`
-    pub resolutions: PackageIDList,
+    pub resolutions: ResolutionList,
     /// This is the underlying buffer used for the `dependencies` external slices inside of `Package`
     pub dependencies: DependencyList,
     /// This is the underlying buffer used for any `Semver.ExternalString` instance in the lockfile
@@ -30,34 +28,20 @@ pub struct Buffers {
     pub string_bytes: StringBuffer,
 }
 
-// The Vec-backed field types drop automatically; no explicit `Drop` impl is
-// needed.
-
 impl Buffers {
-    pub(crate) fn preallocate(&mut self, that: &Buffers) -> Result<(), bun_alloc::AllocError> {
-        self.trees
-            .reserve(that.trees.len().saturating_sub(self.trees.len()));
-        self.resolutions.reserve(
-            that.resolutions
-                .len()
-                .saturating_sub(self.resolutions.len()),
+    pub(crate) fn preallocate(&mut self, that: &Buffers) {
+        macro_rules! reserve {
+            ($($field:ident),*) => {
+                $(self.$field.reserve(that.$field.len().saturating_sub(self.$field.len()));)*
+            };
+        }
+        reserve!(
+            trees,
+            resolutions,
+            dependencies,
+            extern_strings,
+            string_bytes
         );
-        self.dependencies.reserve(
-            that.dependencies
-                .len()
-                .saturating_sub(self.dependencies.len()),
-        );
-        self.extern_strings.reserve(
-            that.extern_strings
-                .len()
-                .saturating_sub(self.extern_strings.len()),
-        );
-        self.string_bytes.reserve(
-            that.string_bytes
-                .len()
-                .saturating_sub(self.string_bytes.len()),
-        );
-        Ok(())
     }
 }
 
@@ -74,51 +58,29 @@ mod sizes {
     ///
     /// This is the alignment of a slice descriptor (a `(*T, usize)` fat
     /// pointer) — i.e. pointer alignment, not element alignment. This 8-byte
-    /// boundary is load-bearing for on-disk parity AND for
-    /// `read_array::<ExternalString>` (which has a `u64` field) to produce an aligned `&[T]`.
+    /// boundary is load-bearing for on-disk parity, and `read_array` rejects a payload off its element's alignment.
     pub(super) const ALIGN_TYPE_0: usize = align_of::<usize>();
     const _: () = assert!(ALIGN_TYPE_0 == align_of::<&[Tree]>());
 }
 
-pub(crate) fn read_array<T: Copy>(stream: &mut Stream) -> crate::Result<Vec<T>> {
+pub(crate) fn read_array<T: bun_core::AnyBitPattern>(stream: &mut Stream) -> crate::Result<Vec<T>> {
     let start_pos = stream.read_int_le::<u64>()?;
 
-    // If its 0xDEADBEEF, then that means the value was never written in the lockfile.
-    if start_pos == 0xDEAD_BEEF {
-        return Err(crate::Error::CorruptLockfile);
-    }
-
-    // These are absolute numbers, it shouldn't be zero.
-    // There's a prefix before any of the arrays, so it can never be zero here.
-    if start_pos == 0 {
-        return Err(crate::Error::CorruptLockfile);
-    }
-
-    // We shouldn't be going backwards.
-    if start_pos < (stream.pos as u64).saturating_sub(size_of::<u64>() as u64) {
+    // 0xDEADBEEF: never written. Positions are absolute, follow a prefix and do not go backwards.
+    if start_pos == 0xDEAD_BEEF
+        || start_pos == 0
+        || start_pos < (stream.pos as u64).saturating_sub(size_of::<u64>() as u64)
+    {
         return Err(crate::Error::CorruptLockfile);
     }
 
     let end_pos = stream.read_int_le::<u64>()?;
 
-    // If its 0xDEADBEEF, then that means the value was never written in the lockfile.
-    // That shouldn't happen.
-    if end_pos == 0xDEAD_BEEF {
-        return Err(crate::Error::CorruptLockfile);
-    }
-
-    // These are absolute numbers, it shouldn't be zero.
-    if end_pos == 0 {
-        return Err(crate::Error::CorruptLockfile);
-    }
-
-    // Prevent integer overflow.
-    if start_pos > end_pos {
-        return Err(crate::Error::CorruptLockfile);
-    }
-
-    // Prevent buffer overflow.
-    if end_pos > stream.buffer.len() as u64 {
+    if end_pos == 0xDEAD_BEEF
+        || end_pos == 0
+        || start_pos > end_pos
+        || end_pos > stream.buffer.len() as u64
+    {
         return Err(crate::Error::CorruptLockfile);
     }
 
@@ -127,54 +89,34 @@ pub(crate) fn read_array<T: Copy>(stream: &mut Stream) -> crate::Result<Vec<T>> 
     stream.pos = end_pos as usize;
 
     if byte_len == 0 {
-        // Empty arrays are written by `write_array`'s else-branch without an
-        // `Aligner::write_with_align` pad, so their recorded start offset need not
-        // be aligned.
+        // `write_array` doesn't pad before an empty array, so its start may be unaligned.
         return Ok(Vec::new());
     }
 
-    if start_pos % core::mem::align_of::<T>() as u64 != 0 || byte_len % size_of::<T>() as u64 != 0 {
+    // The copy below does not need it, but the writer aligns every payload.
+    if start_pos % core::mem::align_of::<T>() as u64 != 0 {
         return Err(crate::Error::CorruptLockfile);
     }
 
-    let start_pos = start_pos as usize;
-    let end_pos = end_pos as usize;
-    // SAFETY: `start_pos..end_pos` is in-bounds (checked above) and the lockfile
-    // writer aligned the payload to `align_of::<T>()` via `Aligner::write`.
-    let misaligned: &[T] = unsafe {
-        bun_core::ffi::slice(
-            stream.buffer.as_ptr().add(start_pos).cast::<T>(),
-            (end_pos - start_pos) / size_of::<T>(),
-        )
-    };
-
-    Ok(misaligned.to_vec())
+    bun_core::vec_from_bytes(&stream.buffer[start_pos as usize..end_pos as usize])
+        .ok_or(crate::Error::CorruptLockfile)
 }
 
-pub(crate) fn write_array<S, T>(
-    stream: &mut S,
+/// `NoUninit` is what keeps garbage out of the lockfile: see `padding_checker.rs`.
+pub(crate) fn write_array<T: bun_core::NoUninit>(
+    stream: &mut StreamType<'_>,
     array: &[T],
     prefix: &'static str,
-) -> crate::Result<()>
-where
-    // One type plays both the positional-stream and append-writer roles —
-    // `StreamType` impls both `PositionalStream` (get_pos/pwrite) and
-    // `bun_io::Write` (append) — so there are never two `&mut` to one buffer.
-    S: lockfile::PositionalStream + bun_io::Write,
-{
-    // This call is a zero-cost intent marker only — it carries no trait bound (see the
-    // doc comment on `assert_no_uninitialized_padding`). The actual compile-time
-    // enforcement is the per-type `const` field-offset asserts and the
-    // `layout_asserts` size/align pins in src/install/padding_checker.rs; any new
-    // `T` serialized through here must be added to that audit.
-    assert_no_uninitialized_padding(array);
+) -> crate::Result<()> {
+    write_array_bytes(stream, bun_core::slice_as_bytes(array), prefix)
+}
 
-    // SAFETY: `T` has no uninitialized padding (audited via the per-type layout
-    // asserts in padding_checker.rs); reading its bytes is sound.
-    let bytes: &[u8] =
-        unsafe { bun_core::ffi::slice(array.as_ptr().cast::<u8>(), core::mem::size_of_val(array)) };
-
-    let start_pos = stream.get_pos()?;
+fn write_array_bytes(
+    stream: &mut StreamType<'_>,
+    bytes: &[u8],
+    prefix: &'static str,
+) -> crate::Result<()> {
+    let start_pos = stream.get_pos();
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
 
@@ -182,50 +124,29 @@ where
     // inert, but we emit the exact historical bytes so that re-saving an
     // unchanged lockfile is a byte no-op. Call sites pass the verbatim
     // type-name string (including its sizeof/alignof suffix) as a literal.
-    stream.write_all(prefix.as_bytes())?;
+    stream.write_all(prefix.as_bytes());
 
+    let mut real_start_pos = stream.get_pos() as u64;
     if !bytes.is_empty() {
-        let pos = stream.get_pos()? as u64;
-        let _ = Aligner::write_with_align(sizes::ALIGN_TYPE_0, &mut *stream, pos)?;
-
-        let real_start_pos = stream.get_pos()? as u64;
-        stream.write_all(bytes)?;
-        let real_end_pos = stream.get_pos()? as u64;
-        let positioned: [u64; 2] = [real_start_pos, real_end_pos];
-        // `[u64; 2]` and `[u8; 16]` are both `Pod` of equal size — `bytemuck`
-        // gives the byte view without `unsafe`.
-        let positioned_bytes: &[u8; 16] = bytemuck::cast_ref(&positioned);
-        let mut written: usize = 0;
-        while written < 16 {
-            written += stream.pwrite(&positioned_bytes[written..], start_pos + written);
-        }
-    } else {
-        let real_end_pos = stream.get_pos()? as u64;
-        let positioned: [u64; 2] = [real_end_pos, real_end_pos];
-        // `[u64; 2]` and `[u8; 16]` are both `Pod` of equal size — `bytemuck`
-        // gives the byte view without `unsafe`.
-        let positioned_bytes: &[u8; 16] = bytemuck::cast_ref(&positioned);
-        let mut written: usize = 0;
-        while written < 16 {
-            written += stream.pwrite(&positioned_bytes[written..], start_pos + written);
-        }
+        let _ = Aligner::write_with_align(sizes::ALIGN_TYPE_0, &mut *stream, real_start_pos)?;
+        real_start_pos = stream.get_pos() as u64;
+        stream.write_all(bytes);
+    }
+    let positioned: [u64; 2] = [real_start_pos, stream.get_pos() as u64];
+    let positioned_bytes = bun_core::bytes_of(&positioned);
+    let mut written: usize = 0;
+    while written < 16 {
+        written += stream.pwrite(&positioned_bytes[written..], start_pos + written);
     }
     Ok(())
 }
 
-pub(crate) fn save<S>(
+pub(crate) fn save(
     lockfile: &Lockfile,
     options: &PackageManagerOptions,
-    stream: &mut S,
-) -> crate::Result<()>
-where
-    // See `write_array` — a single bound avoids two `&mut` to the same object.
-    S: lockfile::PositionalStream + bun_io::Write,
-{
+    stream: &mut StreamType<'_>,
+) -> crate::Result<()> {
     let buffers = &lockfile.buffers;
-
-    // The fields are saved unrolled in declaration order (see `sizes` module
-    // note).
 
     macro_rules! save_generic_field {
         ($field:ident, $name:literal, $elem:ty, $prefix:literal) => {{
@@ -244,20 +165,12 @@ where
         if options.log_level.is_verbose() {
             bun_core::pretty_errorln!("Saving {} {}", buffers.trees.len(), "trees");
         }
-        // Write the explicit `Tree.External` form so the on-disk layout is
-        // independent of `repr(Rust)` field order: 20 bytes/tree, fields in
-        // the `[id|dep_id|parent|off|len]` order that `load` decodes via
-        // `Tree.toTree`.
-        let mut clone: Vec<tree::External> = Vec::with_capacity(buffers.trees.len());
-        for &item in buffers.trees.as_slice() {
-            clone.push(Tree::to_external(item));
-        }
+        let trees: Vec<tree::External> = (buffers.trees.iter_enumerated())
+            .map(|(id, tree)| tree::External::new(id, tree))
+            .collect();
         write_array(
             stream,
-            clone.as_slice(),
-            // Verbatim historical type-name string. It reports `4 alignof` even
-            // though we serialize `tree::External` (`[u8;20]`, align 1). The
-            // reader ignores this string; only the exact bytes matter.
+            trees.as_slice(),
             "\n<install.lockfile.Tree> 20 sizeof, 4 alignof\n",
         )?;
     }
@@ -274,7 +187,7 @@ where
     save_generic_field!(
         resolutions,
         "resolutions",
-        PackageID,
+        OptionalPackageID,
         "\n<u32> 4 sizeof, 4 alignof\n"
     );
 
@@ -288,44 +201,22 @@ where
         // We store pointers in Version.Value, so we can't just write it directly
         let remaining = buffers.dependencies.as_slice();
 
-        #[cfg(debug_assertions)]
+        #[cfg(all(windows, debug_assertions))]
         {
-            use bun_install::dependency::version::Tag;
-            const SEP_WINDOWS: u8 = b'\\';
             for dep in remaining {
-                // SAFETY: `dep.version.value` is a tag-discriminated union; each
-                // arm reads only the field corresponding to `dep.version.tag`.
-                match dep.version.tag {
-                    Tag::Folder => {
-                        let folder = lockfile.str(dep.version.folder());
-                        if strings::contains_char(folder, SEP_WINDOWS) {
-                            panic!("workspace windows separator: {}\n", bstr::BStr::new(folder));
-                        }
-                    }
-                    Tag::Tarball => {
-                        if let crate::dependency::URI::Local(local) = dep.version.tarball().uri {
-                            let tarball = lockfile.str(&local);
-                            if strings::contains_char(tarball, SEP_WINDOWS) {
-                                panic!("tarball windows separator: {}", bstr::BStr::new(tarball));
-                            }
-                        }
-                    }
-                    Tag::Workspace => {
-                        let workspace = lockfile.str(dep.version.workspace());
-                        if strings::contains_char(workspace, SEP_WINDOWS) {
-                            panic!(
-                                "workspace windows separator: {}\n",
-                                bstr::BStr::new(workspace)
-                            );
-                        }
-                    }
-                    Tag::Symlink => {
-                        let symlink = lockfile.str(dep.version.symlink());
-                        if strings::contains_char(symlink, SEP_WINDOWS) {
-                            panic!("symlink windows separator: {}\n", bstr::BStr::new(symlink));
-                        }
-                    }
-                    _ => {}
+                let path = match &dep.version.value {
+                    dependency::Value::Folder(path)
+                    | dependency::Value::Workspace(path)
+                    | dependency::Value::Symlink(path)
+                    | dependency::Value::Tarball(dependency::TarballInfo {
+                        uri: dependency::URI::Local(path),
+                        ..
+                    }) => path,
+                    _ => continue,
+                };
+                let path = lockfile.str(path);
+                if bun_core::strings::contains_char(path, b'\\') {
+                    panic!("windows separator in a path: {}", bstr::BStr::new(path));
                 }
             }
         }
@@ -362,52 +253,20 @@ where
     Ok(())
 }
 
-impl Buffers {
-    pub(crate) fn legacy_package_to_dependency_id(
-        &self,
-        dependency_visited: Option<&mut Bitset>,
-        package_id: PackageID,
-    ) -> crate::Result<DependencyID> {
-        match package_id {
-            0 => return Ok(tree::ROOT_DEP_ID),
-            id if id == invalid_package_id => return Ok(invalid_package_id),
-            _ => {
-                // `dependency_visited` is captured once outside the loop
-                // instead of re-matched per iteration (borrowck).
-                let mut visited = dependency_visited;
-                for (dep_id, &pkg_id) in self.resolutions.iter().enumerate() {
-                    if pkg_id == package_id {
-                        if let Some(visited) = visited.as_deref_mut() {
-                            if visited.is_set(dep_id) {
-                                continue;
-                            }
-                            visited.set(dep_id);
-                        }
-                        return Ok(dep_id as DependencyID);
-                    }
-                }
-            }
-        }
-        Err(crate::Error::LockfileIsMissingResolutionData)
-    }
-}
-
 pub(crate) fn load(
     stream: &mut Stream,
-    log: &mut bun_ast::Log,
-    pm_: Option<&mut PackageManager>,
+    log: &bun_ast::Log,
+    options: Option<&PackageManagerOptions>,
+    packages_len: usize,
 ) -> crate::Result<Buffers> {
     let mut this = Buffers::default();
     let external_dependency_list_: Vec<dependency::External>;
 
-    // The fields are loaded unrolled in declaration order (see `sizes` module
-    // note).
-
     macro_rules! load_generic_field {
         ($field:ident, $name:literal, $elem:ty) => {{
-            this.$field = read_array::<$elem>(stream)?;
-            if let Some(pm) = pm_.as_deref() {
-                if pm.options.log_level.is_verbose() {
+            this.$field = read_array::<$elem>(stream)?.into();
+            if let Some(options) = options {
+                if options.log_level.is_verbose() {
                     bun_core::pretty_errorln!("Loaded {} {}", this.$field.len(), $name);
                 }
             }
@@ -415,28 +274,21 @@ pub(crate) fn load(
     }
 
     // -- trees --
-    {
-        let tree_list: Vec<tree::External> = read_array(stream)?;
-        // `set_len` then `iter_mut()` would form `&mut Tree` to uninitialized
-        // memory (UB), so we push into the reserved capacity instead.
-        this.trees = tree::List::with_capacity(tree_list.len());
-        for from in &tree_list {
-            this.trees.push(Tree::to_tree(*from));
-        }
-        debug_assert_eq!(tree_list.len(), this.trees.len());
-    }
+    let mut trees: Vec<tree::External> = (read_array(stream)?.into_iter())
+        .map(Unaligned::get)
+        .collect();
 
     // -- hoisted_dependencies --
     load_generic_field!(hoisted_dependencies, "hoisted_dependencies", DependencyID);
 
     // -- resolutions --
-    load_generic_field!(resolutions, "resolutions", PackageID);
+    load_generic_field!(resolutions, "resolutions", OptionalPackageID);
 
     // -- dependencies --
     {
         external_dependency_list_ = read_array::<dependency::External>(stream)?;
-        if let Some(pm) = pm_.as_deref() {
-            if pm.options.log_level.is_verbose() {
+        if let Some(options) = options {
+            if options.log_level.is_verbose() {
                 bun_core::pretty_errorln!(
                     "Loaded {} {}",
                     external_dependency_list_.len(),
@@ -459,44 +311,83 @@ pub(crate) fn load(
     let string_buf = this.string_bytes.as_slice();
     let mut extern_context = dependency::Context {
         log,
-        // allocator dropped — global mimalloc
         buffer: string_buf,
-        package_manager: pm_,
     };
-    // `set_len` then `as_mut_slice()` would form `&mut Dependency` to
-    // uninitialized memory (UB even when write-only), so we push into the
-    // reserved capacity instead.
     for ext in external_dependency_list {
         this.dependencies
             .push(dependency::to_dependency(*ext, &mut extern_context));
     }
     debug_assert!(external_dependency_list.len() == this.dependencies.len());
 
-    // Legacy tree structure stores package IDs instead of dependency IDs
-    if !this.trees.is_empty() && this.trees[0].dependency_id != tree::ROOT_DEP_ID {
-        let mut visited = Bitset::init_empty(this.dependencies.len())?;
-        // Iterate by index so
-        // `legacy_package_to_dependency_id` can borrow `&self` while we hold
-        // `&mut this.trees[i]`.
-        for i in 0..this.trees.len() {
-            let package_id = this.trees[i].dependency_id;
-            this.trees[i].dependency_id =
-                this.legacy_package_to_dependency_id(Some(&mut visited), package_id)?;
-        }
-        visited.set_range_value(
-            bun_collections::bit_set::Range {
-                start: 0,
-                end: this.dependencies.len(),
-            },
-            false,
-        );
-        for i in 0..this.hoisted_dependencies.len() {
-            let pid = this.hoisted_dependencies[i];
-            this.hoisted_dependencies[i] =
-                this.legacy_package_to_dependency_id(Some(&mut visited), pid)?;
-        }
-        // `visited` drops here.
+    if (trees.first()).is_some_and(|root| root.dependency_id != tree::External::ROOT_DEPENDENCY) {
+        upgrade_legacy_trees(&mut trees, &mut this, packages_len)?;
     }
+    this.trees = (trees.into_iter().enumerate())
+        .map(|(position, tree)| tree.tree_at(position))
+        .collect::<Option<_>>()
+        .ok_or(crate::Error::InvalidLockfile)?;
 
     Ok(this)
+}
+
+/// Legacy tree structure stores package IDs instead of dependency IDs
+fn upgrade_legacy_trees(
+    trees: &mut Vec<tree::External>,
+    buffers: &mut Buffers,
+    packages_len: usize,
+) -> crate::Result<()> {
+    use tree::External;
+
+    // Each mention of a package is the next dependency that resolves to it.
+    let mut first: IdVec<PackageID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, packages_len);
+    let mut next: IdVec<DependencyID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, buffers.resolutions.len());
+    for (dependency_id, &package_id) in buffers.resolutions.iter_enumerated().rev() {
+        if let Some(head) = first.get_mut(package_id) {
+            next[dependency_id] = core::mem::replace(head, dependency_id.into());
+        }
+    }
+    let take =
+        |heads: &mut IdSlice<PackageID, OptionalDependencyID>, number: u32| -> crate::Result<u32> {
+            if number == External::NONE {
+                return Ok(number);
+            }
+            match PackageID::new(number) {
+                PackageID::ROOT => Ok(External::ROOT_DEPENDENCY),
+                package_id => {
+                    let missing = || crate::Error::LockfileIsMissingResolutionData;
+                    let head = heads.get_mut(package_id).ok_or_else(missing)?;
+                    let id = head.get().ok_or_else(missing)?;
+                    *head = next[id];
+                    Ok(id.get())
+                }
+            }
+        };
+    let mut heads = first.clone();
+    for tree in trees.iter_mut() {
+        tree.dependency_id = take(&mut heads, tree.dependency_id)?;
+    }
+    for id in &mut buffers.hoisted_dependencies {
+        *id = DependencyID::new(take(&mut first, id.get())?);
+    }
+
+    // Those writers (before v0.5.7) also left unused slots in the list.
+    let mut kept: u32 = 0;
+    let new_ids: Vec<u32> = (trees.iter())
+        .map(|tree| {
+            let id = kept;
+            kept += u32::from(tree.id != External::NONE);
+            id
+        })
+        .collect();
+    trees.retain(|tree| tree.id != External::NONE);
+    for tree in trees {
+        for id in [&mut tree.id, &mut tree.parent] {
+            if *id != External::NONE {
+                *id = *(new_ids.get(*id as usize)).ok_or(crate::Error::InvalidLockfile)?;
+            }
+        }
+    }
+    Ok(())
 }

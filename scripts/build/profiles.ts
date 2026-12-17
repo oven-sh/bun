@@ -17,7 +17,7 @@
  *   release-local      → Release build, local WebKit
  *   release-assertions → Release + runtime assertions enabled
  *   release-asan       → Release + address sanitizer
- *   ci-*               → CI-specific modes (cpp-only/link-only/full)
+ *   ci-build           → what CI runs: the full build, linked from an object archive
  *
  * If you don't specify a profile, `debug` is used.
  */
@@ -144,15 +144,15 @@ export const profiles = {
   },
 
   /**
-   * Release + assertions + logs. RelWithDebInfo → cargo `release` profile
-   * with `debug-assertions = true` (runtime safety checks), matching the
-   * old cmake build:assert script.
+   * Release + assertions. `assertions: true` sets `debug-assertions = true`
+   * in the cargo `release` profile and `ASSERT_ENABLED=1` in C++ (runtime
+   * safety checks). RelWithDebInfo comes from the old cmake build:assert
+   * script. With the prebuilt WebKit it builds exactly as Release does.
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
     webkit: "prebuilt",
     assertions: true,
-    logs: true,
   },
 
   /**
@@ -168,65 +168,20 @@ export const profiles = {
     assertions: true,
   },
 
-  /** CI: compile C++ to libbun.a only (parallelized with the cargo build). */
-  "ci-cpp-only": {
-    buildType: "Release",
-    mode: "cpp-only",
-    ci: true,
-    buildkite: true,
-    webkit: "prebuilt",
-  },
-
-  /**
-   * CI: compile libbun_runtime.a only. Target platform via --os/--arch
-   * overrides (cargo `--target <triple>`). Superseded in CI by
-   * `ci-rust-and-link`; kept for ad-hoc rust-only builds.
-   */
-  "ci-rust-only": {
-    buildType: "Release",
-    mode: "rust-only",
-    ci: true,
-    buildkite: true,
-    webkit: "prebuilt",
-  },
-
-  /** CI: link prebuilt objects downloaded from sibling BuildKite jobs. */
-  "ci-link-only": {
-    buildType: "Release",
-    mode: "link-only",
-    ci: true,
-    buildkite: true,
-    webkit: "prebuilt",
-  },
-
-  /**
-   * CI: cargo build + link on one machine. Polls the sibling build-cpp step
-   * for its archive/dep-lib artifacts, then links and packages. Saves an
-   * agent spawn vs rust-only → link-only. Resolves the full toolchain (link
-   * needs ld/strip/rc), unlike rust-only.
-   */
-  "ci-rust-and-link": {
-    buildType: "Release",
-    mode: "rust-and-link",
-    ci: true,
-    buildkite: true,
-    webkit: "prebuilt",
-  },
-
-  /** CI: deps + C++ + cargo + link on one agent; libbun-*.a, libbun_runtime.a and dep libs are uploaded as artifacts. */
+  /** CI: a release build on one agent; build.ts packages and uploads the zips (scripts/build/ci.ts). */
   "ci-build": {
     buildType: "Release",
-    mode: "archive-link",
     ci: true,
     buildkite: true,
     webkit: "prebuilt",
+    trimmable: true,
   },
 } as const satisfies Record<string, PartialConfig>;
 
 /**
  * Look up a profile by name.
  */
-/** Profiles that were removed, with what replaces them — a build dir configured under one says so on its next regen. */
+/** Profiles that were removed, with what replaces them. */
 const retiredProfiles: Record<string, string> = {
   btg: "--profile=release (LTO is on by default now)",
   "ci-release": "--profile=release --ci=on --buildkite=on (LTO is on by default now)",
@@ -234,9 +189,7 @@ const retiredProfiles: Record<string, string> = {
 
 export function getProfile(name: string): PartialConfig {
   if (name in retiredProfiles) {
-    throw new BuildError(`Profile "${name}" no longer exists; use ${retiredProfiles[name]}`, {
-      hint: "Re-run the build script with the new flags for this build dir (that rewrites its configure.json), or remove the build dir",
-    });
+    throw new BuildError(`Profile "${name}" no longer exists; use ${retiredProfiles[name]}`);
   }
   if (name in profiles) {
     // The const assertion means values are readonly; spread into mutable PartialConfig.

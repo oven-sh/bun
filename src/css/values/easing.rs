@@ -66,12 +66,7 @@ bun_core::comptime_string_map! {
 }
 
 impl EasingFunction {
-    pub fn parse(input: &mut css::Parser) -> Result<EasingFunction> {
-        // Reshaped for borrowck — `try_parse(|i| i.expect_ident())`
-        // ties the returned slice to the closure's `&mut Parser` borrow, so the
-        // ident can't escape. Read the next token by value (Token slices are
-        // `'static` placeholders for the not-yet-threaded `'bump`) and dispatch
-        // on Ident vs Function in one go; on any other token, error.
+    pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> Result<'bump, EasingFunction> {
         let location = input.current_source_location();
         let tok = *input.next()?;
         if let Token::Ident(ident) = tok {
@@ -135,62 +130,39 @@ impl EasingFunction {
             EasingFunction::EaseIn => dest.write_str("ease-in"),
             EasingFunction::EaseOut => dest.write_str("ease-out"),
             EasingFunction::EaseInOut => dest.write_str("ease-in-out"),
-            _ => {
+            EasingFunction::CubicBezier(cb) => {
+                let is = |x1, y1, x2, y2| *cb == CubicBezier { x1, y1, x2, y2 };
                 if self.is_ease() {
                     return dest.write_str("ease");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.42,
-                    y1: 0.0,
-                    x2: 1.0,
-                    y2: 1.0,
-                }) {
+                } else if is(0.42, 0.0, 1.0, 1.0) {
                     return dest.write_str("ease-in");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.0,
-                    y1: 0.0,
-                    x2: 0.58,
-                    y2: 1.0,
-                }) {
+                } else if is(0.0, 0.0, 0.58, 1.0) {
                     return dest.write_str("ease-out");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.42,
-                    y1: 0.0,
-                    x2: 0.58,
-                    y2: 1.0,
-                }) {
+                } else if is(0.42, 0.0, 0.58, 1.0) {
                     return dest.write_str("ease-in-out");
                 }
 
-                match self {
-                    EasingFunction::CubicBezier(cb) => {
-                        dest.write_str("cubic-bezier(")?;
-                        CSSNumberFns::to_css(cb.x1, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.y1, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.x2, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.y2, dest)?;
-                        dest.write_char(b')')
-                    }
-                    EasingFunction::Steps(steps) => {
-                        if steps.count == 1 && steps.position == StepPosition::Start {
-                            return dest.write_str("step-start");
-                        }
-                        if steps.count == 1 && steps.position == StepPosition::End {
-                            return dest.write_str("step-end");
-                        }
-                        dest.write_fmt(format_args!("steps({}", steps.count))?;
-                        dest.delim(b',', false)?;
-                        steps.position.to_css(dest)?;
-                        dest.write_char(b')')
-                    }
-                    EasingFunction::Linear
-                    | EasingFunction::Ease
-                    | EasingFunction::EaseIn
-                    | EasingFunction::EaseOut
-                    | EasingFunction::EaseInOut => unreachable!(),
+                dest.write_str("cubic-bezier(")?;
+                CSSNumberFns::to_css(cb.x1, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.y1, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.x2, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.y2, dest)?;
+                dest.write_char(b')')
+            }
+            EasingFunction::Steps(steps) => {
+                if steps.count == 1 && steps.position == StepPosition::Start {
+                    return dest.write_str("step-start");
                 }
+                if steps.count == 1 && steps.position == StepPosition::End {
+                    return dest.write_str("step-end");
+                }
+                dest.write_fmt(format_args!("steps({}", steps.count))?;
+                dest.delim(b',', false)?;
+                steps.position.to_css(dest)?;
+                dest.write_char(b')')
             }
         }
     }
@@ -258,12 +230,9 @@ impl StepPosition {
         dest.write_str(<&'static str>::from(self))
     }
 
-    pub fn parse(input: &mut css::Parser) -> Result<StepPosition> {
+    pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> Result<'bump, StepPosition> {
         let location = input.current_source_location();
-        let tok = *input.next()?;
-        let Token::Ident(ident) = tok else {
-            return Err(location.new_unexpected_token_error(tok));
-        };
+        let ident = input.expect_ident()?;
         let keyword = if let Some(e) = STEP_POSITION_KEYWORDS.get_ascii_case_insensitive(ident) {
             match e {
                 StepPositionKeyword::Start => StepPosition::Start,

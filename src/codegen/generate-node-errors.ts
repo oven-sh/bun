@@ -1,12 +1,9 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import NodeErrors from "../jsc/bindings/ErrorCode.ts";
-import { writeIfNotChanged } from "./helpers.ts";
-const outputDir = process.argv[2];
+import { readOptions, writeOutputs } from "./generator.ts";
 
-if (!outputDir) {
-  throw new Error("Missing output directory");
-}
+const { codegenPath, typesPath } = readOptions({ codegenPath: "path", typesPath: "path" });
 
 const extra_count = NodeErrors.map(x => x.slice(3))
   .filter(x => x.length > 0)
@@ -146,7 +143,11 @@ for (const [code, constructor, name, ...other_constructors] of NodeErrors) {
 declare function $${code}(message: string): ${namedError};\n`;
 }
 
-writeIfNotChanged(path.join(outputDir, "ErrorCode+List.h"), enumHeader);
-writeIfNotChanged(path.join(outputDir, "ErrorCode+Data.h"), listHeader);
-writeIfNotChanged(path.join(outputDir, "ErrorCode.d.ts"), dts);
-writeIfNotChanged(path.join(outputDir, "ErrorCode.generated.rs"), rustSource);
+writeOutputs(
+  new Map([
+    [path.join(codegenPath, "ErrorCode+List.h"), enumHeader],
+    [path.join(codegenPath, "ErrorCode+Data.h"), listHeader],
+    [path.join(typesPath, "ErrorCode.d.ts"), dts],
+    [path.join(codegenPath, "ErrorCode.generated.rs"), rustSource],
+  ]),
+);

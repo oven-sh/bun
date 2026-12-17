@@ -60,8 +60,10 @@ declare module "buffer" {
 
     /**
      * Returns a readable stream of the blob's contents
+     *
+     * @param chunkSize the number of bytes to read at a time
      */
-    stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+    stream(chunkSize?: number): ReadableStream<Uint8Array<ArrayBuffer>>;
   }
 }
 
@@ -103,7 +105,9 @@ declare global {
        * the kernel's memorystatus thresholds. On Linux (PSI) and Windows the
        * event is always emitted with `"critical"`. On Linux, the underlying
        * PSI trigger requires `CAP_SYS_RESOURCE` on kernels before 6.6; when
-       * unavailable the event is never emitted.
+       * unavailable the event is never emitted. On Windows it is emitted when
+       * available physical memory is low, or when the system is close to its
+       * commit limit and the page file does not grow.
        *
        * This listener does not keep the event loop alive.
        */
@@ -160,6 +164,7 @@ declare global {
       };
       binding(m: "uv"): {
         errname(code: number): string;
+        getErrorMap(): Map<number, [name: string, description: string]>;
         UV_E2BIG: number;
         UV_EACCES: number;
         UV_EADDRINUSE: number;
@@ -348,12 +353,28 @@ declare module "node:fs/promises" {
   function exists(path: Bun.PathLike): Promise<boolean>;
 }
 
+declare module "node:fs" {
+  interface StreamOptions {
+    /**
+     * A raw Win32 `HANDLE` to read from or write to, in place of a path or `fd`.
+     * Use it for a handle that is not a CRT file descriptor, such as an
+     * anonymous pipe handle inherited from another process.
+     *
+     * The stream wraps the handle in a file descriptor that it owns and
+     * closes. Windows only: on other platforms the constructor throws
+     * `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. It cannot be combined with `fd`
+     * or `fs`.
+     */
+    windowsHandle?: bigint | undefined;
+  }
+}
+
 declare module "node:tls" {
   interface BunConnectionOptions extends Omit<ConnectionOptions, "key" | "ca" | "tls" | "cert"> {
     /**
      * Override the trusted CA certificates. The default is the list of
      * well-known CAs curated by Mozilla; setting this option replaces
-     * that list entirely.
+     * that list entirely. An empty array trusts no CA.
      */
     ca?: string | Buffer | NodeJS.TypedArray | Bun.BunFile | Array<string | Buffer | Bun.BunFile> | undefined;
     /**

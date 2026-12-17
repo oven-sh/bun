@@ -7,7 +7,7 @@
 //!
 //! Corresponds to `src/ReactiveScopes/BuildReactiveFunction.ts`.
 
-use std::collections::HashSet;
+use crate::collections::FxHashSet as HashSet;
 
 use crate::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, ErrorCategory, SourceLocation, cold_invariant,
@@ -61,18 +61,10 @@ pub(crate) fn build_reactive_function(
 
 #[derive(Debug)]
 enum ControlFlowTarget {
-    If {
-        block: BlockId,
-        id: u32,
-    },
-    Switch {
-        block: BlockId,
-        id: u32,
-    },
-    Case {
-        block: BlockId,
-        id: u32,
-    },
+    /// What follows any other terminal, or a `case` that an earlier one falls into.
+    Break { block: BlockId, id: u32 },
+    /// Without a `block` if what follows is unreachable, or belongs to a target further out.
+    Switch { block: Option<BlockId>, id: u32 },
     Loop {
         block: BlockId,
         continue_block: BlockId,
@@ -83,26 +75,40 @@ enum ControlFlowTarget {
 }
 
 impl ControlFlowTarget {
-    fn block(&self) -> BlockId {
-        match self {
-            ControlFlowTarget::If { block, .. }
-            | ControlFlowTarget::Switch { block, .. }
-            | ControlFlowTarget::Case { block, .. }
-            | ControlFlowTarget::Loop { block, .. } => *block,
+    fn block(&self) -> Option<BlockId> {
+        match *self {
+            ControlFlowTarget::Break { block, .. } | ControlFlowTarget::Loop { block, .. } => {
+                Some(block)
+            }
+            ControlFlowTarget::Switch { block, .. } => block,
         }
     }
 
     fn id(&self) -> u32 {
-        match self {
-            ControlFlowTarget::If { id, .. }
+        match *self {
+            ControlFlowTarget::Break { id, .. }
             | ControlFlowTarget::Switch { id, .. }
-            | ControlFlowTarget::Case { id, .. }
-            | ControlFlowTarget::Loop { id, .. } => *id,
+            | ControlFlowTarget::Loop { id, .. } => id,
         }
     }
 
-    fn is_loop(&self) -> bool {
-        matches!(self, ControlFlowTarget::Loop { .. })
+    fn captures_break(&self) -> bool {
+        match self {
+            ControlFlowTarget::Switch { .. } | ControlFlowTarget::Loop { .. } => true,
+            ControlFlowTarget::Break { .. } => false,
+        }
+    }
+
+    fn captures_continue(&self) -> bool {
+        match self {
+            ControlFlowTarget::Loop { .. } => true,
+            ControlFlowTarget::Switch { .. } | ControlFlowTarget::Break { .. } => false,
+        }
+    }
+
+    /// Whether control that reaches its end goes straight on to the target around it.
+    fn falls_outwards(&self) -> bool {
+        self.block().is_none()
     }
 }
 
@@ -125,10 +131,10 @@ impl<'a> Context<'a> {
         Self {
             ir,
             next_schedule_id: 0,
-            emitted: HashSet::new(),
-            scope_fallthroughs: HashSet::new(),
-            scheduled: HashSet::new(),
-            catch_handlers: HashSet::new(),
+            emitted: HashSet::default(),
+            scope_fallthroughs: HashSet::default(),
+            scheduled: HashSet::default(),
+            catch_handlers: HashSet::default(),
             control_flow_stack: Vec::new(),
         }
     }
@@ -146,7 +152,7 @@ impl<'a> Context<'a> {
         !matches!(block.terminal, Terminal::Unreachable { .. })
     }
 
-    fn schedule(&mut self, block: BlockId, target_type: &str) -> Result<u32, CompilerDiagnostic> {
+    fn schedule(&mut self, block: BlockId) -> Result<u32, CompilerDiagnostic> {
         let id = self.next_schedule_id;
         self.next_schedule_id += 1;
         if self.scheduled.contains(&block) {
@@ -157,20 +163,18 @@ impl<'a> Context<'a> {
             ));
         }
         self.scheduled.insert(block);
-        let target = match target_type {
-            "if" => ControlFlowTarget::If { block, id },
-            "switch" => ControlFlowTarget::Switch { block, id },
-            "case" => ControlFlowTarget::Case { block, id },
-            _ => {
-                return Err(CompilerDiagnostic::new(
-                    ErrorCategory::Invariant,
-                    format!("Unknown target type: {}", target_type),
-                    None,
-                ));
-            }
-        };
-        self.control_flow_stack.push(target);
+        self.control_flow_stack
+            .push(ControlFlowTarget::Break { block, id });
         Ok(id)
+    }
+
+    fn schedule_switch(&mut self, block: Option<BlockId>) -> u32 {
+        let id = self.next_schedule_id;
+        self.next_schedule_id += 1;
+        self.scheduled.extend(block);
+        self.control_flow_stack
+            .push(ControlFlowTarget::Switch { block, id });
+        id
     }
 
     fn schedule_loop(
@@ -213,7 +217,7 @@ impl<'a> Context<'a> {
         let last = self
             .control_flow_stack
             .pop()
-            .expect("Can only unschedule the last target");
+            .ok_or_else(|| cold_invariant("Can only unschedule the last target", None, None))?;
         if last.id() != schedule_id {
             return Err(cold_invariant("Can only unschedule the last target", None, None).into());
         }
@@ -235,9 +239,13 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            _ => {
-                self.scheduled.remove(&last.block());
+            ControlFlowTarget::Break { block, .. }
+            | ControlFlowTarget::Switch {
+                block: Some(block), ..
+            } => {
+                self.scheduled.remove(block);
             }
+            ControlFlowTarget::Switch { block: None, .. } => {}
         }
         Ok(())
     }
@@ -253,60 +261,57 @@ impl<'a> Context<'a> {
         self.scheduled.contains(&block) || self.catch_handlers.contains(&block)
     }
 
+    /// The innermost target that `is_wanted`, and the targets that a jump to it leaves.
+    fn find_target(
+        &self,
+        is_wanted: impl FnMut(&ControlFlowTarget) -> bool,
+    ) -> Option<(&ControlFlowTarget, &[ControlFlowTarget])> {
+        let at = self.control_flow_stack.iter().rposition(is_wanted)?;
+        self.control_flow_stack[at..].split_first()
+    }
+
     fn get_break_target(
         &self,
         block: BlockId,
     ) -> Result<(BlockId, ReactiveTerminalTargetKind), CompilerDiagnostic> {
-        let mut has_preceding_loop = false;
-        for i in (0..self.control_flow_stack.len()).rev() {
-            let target = &self.control_flow_stack[i];
-            if target.block() == block {
-                let kind = if target.is_loop() {
-                    if has_preceding_loop {
-                        ReactiveTerminalTargetKind::Labeled
-                    } else {
-                        ReactiveTerminalTargetKind::Unlabeled
-                    }
-                } else if i == self.control_flow_stack.len() - 1 {
+        let Some((target, left)) = self.find_target(|target| target.block() == Some(block)) else {
+            return Err(CompilerDiagnostic::new(
+                ErrorCategory::Invariant,
+                format!("Expected a break target for bb{}", block.0),
+                None,
+            ));
+        };
+        let kind = match target {
+            ControlFlowTarget::Loop { .. } => {
+                if left.iter().any(ControlFlowTarget::captures_break) {
+                    ReactiveTerminalTargetKind::Labeled
+                } else {
+                    ReactiveTerminalTargetKind::Unlabeled
+                }
+            }
+            ControlFlowTarget::Break { .. } | ControlFlowTarget::Switch { .. } => {
+                if left.iter().all(ControlFlowTarget::falls_outwards) {
                     ReactiveTerminalTargetKind::Implicit
                 } else {
                     ReactiveTerminalTargetKind::Labeled
-                };
-                return Ok((target.block(), kind));
+                }
             }
-            has_preceding_loop = has_preceding_loop || target.is_loop();
-        }
-        Err(CompilerDiagnostic::new(
-            ErrorCategory::Invariant,
-            format!("Expected a break target for bb{}", block.0),
-            None,
-        ))
+        };
+        Ok((block, kind))
     }
 
     fn get_continue_target(&self, block: BlockId) -> Option<(BlockId, ReactiveTerminalTargetKind)> {
-        let mut has_preceding_loop = false;
-        for i in (0..self.control_flow_stack.len()).rev() {
-            let target = &self.control_flow_stack[i];
-            if let ControlFlowTarget::Loop {
-                block: fallthrough_block,
-                continue_block,
-                ..
-            } = target
-            {
-                if *continue_block == block {
-                    let kind = if has_preceding_loop {
-                        ReactiveTerminalTargetKind::Labeled
-                    } else if i == self.control_flow_stack.len() - 1 {
-                        ReactiveTerminalTargetKind::Implicit
-                    } else {
-                        ReactiveTerminalTargetKind::Unlabeled
-                    };
-                    return Some((*fallthrough_block, kind));
-                }
-            }
-            has_preceding_loop = has_preceding_loop || target.is_loop();
-        }
-        None
+        let (target, left) = self.find_target(|target| {
+            matches!(target, ControlFlowTarget::Loop { continue_block, .. } if *continue_block == block)
+        })?;
+        let kind = if left.iter().any(ControlFlowTarget::captures_continue) {
+            ReactiveTerminalTargetKind::Labeled
+        } else if left.iter().all(ControlFlowTarget::falls_outwards) {
+            ReactiveTerminalTargetKind::Implicit
+        } else {
+            ReactiveTerminalTargetKind::Unlabeled
+        };
+        Some((target.block()?, kind))
     }
 }
 
@@ -332,6 +337,10 @@ impl<'a, 'b> Driver<'a, 'b> {
         mut block_id: BlockId,
         block_value: &mut ReactiveBlock,
     ) -> Result<(), CompilerDiagnostic> {
+        // Bounds the tree for its walkers (the two visitor traits, codegen, `Clone`, drop): they take less stack a level.
+        if !self.env.has_stack() {
+            return Err(crate::lowering::nested_too_deeply());
+        }
         // Use a loop to avoid deep recursion for fallthrough chains.
         // Each terminal that would tail-call visit_block(fallthrough, block_value)
         // instead sets next_block and continues the loop.
@@ -390,7 +399,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                     };
 
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     let consequent_block = if self.cx.is_scheduled(*consequent) {
@@ -455,9 +464,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         } else {
                             None
                         };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "switch")?);
-                    }
+                    schedule_ids.push(self.cx.schedule_switch(fallthrough_id));
 
                     // TS processes cases in reverse order, then reverses the result.
                     // This ensures that later cases are scheduled when earlier cases
@@ -480,12 +487,13 @@ impl<'a, 'b> Driver<'a, 'b> {
                         }
 
                         let consequent = self.traverse_block(case_block_id)?;
-                        let case_schedule_id = self.cx.schedule(case_block_id, "case")?;
+                        let case_schedule_id = self.cx.schedule(case_block_id)?;
                         schedule_ids.push(case_schedule_id);
 
                         reactive_cases.push(ReactiveSwitchCase {
                             test: case.test.clone(),
                             block: Some(consequent),
+                            loc: case.loc,
                         });
                     }
                     reactive_cases.reverse();
@@ -822,7 +830,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                             None
                         };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     if self.cx.is_scheduled(*label_block) {
@@ -868,7 +876,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     let result = self.visit_value_block_terminal(&terminal)?;
@@ -901,7 +909,16 @@ impl<'a, 'b> Driver<'a, 'b> {
                             block_value.push(stmt);
                         }
                         GotoVariant::Try => {
-                            // noop
+                            // The `try` terminal visits the target. This check isn't in upstream. It catches
+                            // a pass that removed the terminal without merging the target, which drops code.
+                            if !self.cx.is_scheduled(*goto_block) {
+                                return Err(cold_invariant(
+                                    "Expected the fallthrough of a try to be scheduled",
+                                    Some(format!("bb{} is not scheduled", goto_block.0)),
+                                    None,
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
@@ -916,6 +933,8 @@ impl<'a, 'b> Driver<'a, 'b> {
                     block: try_block,
                     handler_binding,
                     handler,
+                    handler_loc,
+                    handler_body_loc,
                     fallthrough,
                     id,
                     loc,
@@ -927,7 +946,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                             None
                         };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
                     self.cx.schedule_catch_handler(*handler);
 
@@ -940,6 +959,8 @@ impl<'a, 'b> Driver<'a, 'b> {
                             block: try_body,
                             handler_binding: handler_binding.clone(),
                             handler: handler_body,
+                            handler_loc: *handler_loc,
+                            handler_body_loc: *handler_body_loc,
                             id: *id,
                             loc: *loc,
                         },
@@ -964,7 +985,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                         self.cx.scope_fallthroughs.insert(ft);
                     }
 
@@ -999,7 +1020,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                         self.cx.scope_fallthroughs.insert(ft);
                     }
 
@@ -1111,6 +1132,10 @@ impl<'a, 'b> Driver<'a, 'b> {
         loc: Option<SourceLocation>,
         fallthrough: Option<BlockId>,
     ) -> Result<ValueBlockResult, CompilerDiagnostic> {
+        // As in `visit_block`, for a value in a value.
+        if !self.env.has_stack() {
+            return Err(crate::lowering::nested_too_deeply());
+        }
         let block = &self.hir.body.blocks[&block_id];
         let block_id_val = block.id;
         let terminal = block.terminal.clone();
@@ -1145,14 +1170,14 @@ impl<'a, 'b> Driver<'a, 'b> {
                         id: *term_id,
                     })
                 } else {
-                    Ok(self.extract_value_block_result(&instructions, block_id_val, loc))
+                    self.extract_value_block_result(&instructions, block_id_val, loc)
                 }
             }
             Terminal::Goto { .. } => {
                 if instructions.is_empty() {
                     return Err(empty_goto_invariant(block_id, loc));
                 }
-                Ok(self.extract_value_block_result(&instructions, block_id_val, loc))
+                self.extract_value_block_result(&instructions, block_id_val, loc)
             }
             Terminal::MaybeThrow { continuation, .. } => {
                 let continuation_id = *continuation;
@@ -1162,7 +1187,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                 let cont_block_id = continuation_block.id;
 
                 if cont_instructions_empty && cont_is_goto {
-                    Ok(self.extract_value_block_result(&instructions, cont_block_id, loc))
+                    self.extract_value_block_result(&instructions, cont_block_id, loc)
                 } else {
                     let continuation = self.visit_value_block(continuation_id, loc, fallthrough)?;
                     Ok(self.wrap_with_sequence(&instructions, continuation, loc))
@@ -1382,10 +1407,10 @@ impl<'a, 'b> Driver<'a, 'b> {
         instructions: &[crate::hir::InstructionId],
         block_id: BlockId,
         loc: Option<SourceLocation>,
-    ) -> ValueBlockResult {
+    ) -> Result<ValueBlockResult, CompilerDiagnostic> {
         let last_id = instructions
             .last()
-            .expect("Expected non-empty instructions");
+            .ok_or_else(|| cold_invariant("Expected non-empty instructions", None, loc))?;
         let last_instr = &self.hir.instructions[last_id.0 as usize];
 
         let remaining: Vec<ReactiveInstruction> = instructions[..instructions.len() - 1]
@@ -1433,7 +1458,7 @@ impl<'a, 'b> Driver<'a, 'b> {
         };
         let id = last_instr.id;
 
-        if remaining.is_empty() {
+        Ok(if remaining.is_empty() {
             ValueBlockResult {
                 block: block_id,
                 place,
@@ -1452,7 +1477,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                 },
                 id,
             }
-        }
+        })
     }
 
     fn wrap_with_sequence(

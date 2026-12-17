@@ -9,23 +9,23 @@ pub(crate) mod parse_skip_typescript;
 pub(crate) mod parse_stmt;
 pub mod parse_suffix;
 pub(crate) mod parse_typescript;
+pub(crate) mod reassignments;
 
 use bun_collections::VecExt;
 
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 
 use crate::Error;
-use bun_core::strings;
 
 use bun_ast::LexerLog as _;
 
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
+    AwaitOrYield, ClassSide, DeferredArrowArgErrors, DeferredErrors, ExprListLoc,
     FnOrArrowDataParse, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
-    ParseClassOptions, ParseStatementOptions, ParsedPath, PropertyOpts, SkipTypeParameterResult,
-    StmtList, TypeParameterFlag,
+    ParseClassOptions, ParseStatementOptions, ParsedPath, Placement, PropertyOpts,
+    SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
 };
 use bun_ast as js_ast;
 use bun_ast::expr::EFlags;
@@ -36,7 +36,7 @@ use bun_ast::{B, Binding, E, Expr, ExprNodeIndex, ExprNodeList, Flags, G, LocRef
 // File-split mixin: Round-C lowered `const JSX: JSXTransformType` → `J: JsxT`,
 // so this is a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn parse_expr_or_bindings(
         &mut self,
@@ -61,6 +61,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> Result<(), Error> {
         self.parse_expr_common(level, None, flags, expr)
     }
+    // Otherwise it is copied into the handler of every operator.
+    #[inline(never)]
     pub(crate) fn parse_expr_common(
         &mut self,
         level: Level,
@@ -72,10 +74,40 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Err(crate::Error::StackOverflow);
         }
 
+        if self.lexer.has_pure_comment_before || self.lexer.has_no_side_effects_comment_before {
+            return self.parse_annotated_expr(level, errors, flags, expr);
+        }
+        *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
+
+        // About half of all expressions end here
+        let token = self.lexer.token;
+        if matches!(
+            token,
+            T::TCloseParen | T::TCloseBracket | T::TCloseBrace | T::TSemicolon
+        ) | ((token == T::TComma) & level.gte(Level::Comma))
+        {
+            return Ok(());
+        }
+        self.parse_suffix(expr, level, errors, flags)
+    }
+
+    #[inline(never)]
+    fn parse_annotated_expr(
+        &mut self,
+        level: Level,
+        mut errors: Option<&mut DeferredErrors>,
+        flags: EFlags,
+        expr: &mut Expr,
+    ) -> Result<(), Error> {
         let had_pure_comment_before =
             self.lexer.has_pure_comment_before && !self.options.ignore_dce_annotations;
+        let had_no_side_effects_comment_before = self.lexer.has_no_side_effects_comment_before;
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
         // `errors` is reborrowed via as_deref_mut for each call site.
+
+        if had_no_side_effects_comment_before {
+            self.attach_no_side_effects_comment(expr);
+        }
 
         // There is no formal spec for "__PURE__" comments but from reverse-
         // engineering, it looks like they apply to the next CallExpression or
@@ -99,35 +131,144 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(())
     }
 
-    pub(crate) fn parse_yield_expr(&mut self, loc: bun_ast::Loc) -> Result<Expr, Error> {
-        let p = self;
-        // Parse a yield-from expression, which yields from an iterator
-        let is_star = p.lexer.token == T::TAsterisk;
-
-        if is_star {
-            if p.lexer.has_newline_before {
-                p.lexer.unexpected()?;
-                return Err(crate::Error::SyntaxError);
-            }
-            p.lexer.next()?;
+    #[cold]
+    fn attach_no_side_effects_comment(&self, expr: &mut Expr) {
+        if self.options.ignore_dce_annotations {
+            return;
         }
+        match &mut expr.data {
+            js_ast::expr::Data::EArrow(e) => e.flags |= Flags::Arrow::HasNoSideEffectsComment,
+            js_ast::expr::Data::EFunction(e) => {
+                e.func.flags |= Flags::Function::HasNoSideEffectsComment;
+            }
+            _ => {}
+        }
+    }
 
-        let mut value: Option<ExprNodeIndex> = None;
-        match p.lexer.token {
-            T::TCloseBrace
-            | T::TCloseParen
-            | T::TCloseBracket
-            | T::TColon
-            | T::TComma
-            | T::TSemicolon => {}
-            _ => {
-                if is_star || !p.lexer.has_newline_before {
-                    value = Some(p.parse_expr(Level::Yield)?);
+    #[cold]
+    pub(crate) fn parse_stmt_after_no_side_effects_comment(
+        &mut self,
+        opts: &mut ParseStatementOptions<'a>,
+    ) -> Result<Stmt, Error> {
+        self.lexer.has_no_side_effects_comment_before = false;
+        let stmt = self.parse_stmt(opts)?;
+        self.attach_no_side_effects_comment_to_stmt(stmt);
+        Ok(stmt)
+    }
+
+    #[cold]
+    pub(crate) fn attach_no_side_effects_comment_to_stmt(&mut self, mut stmt: Stmt) {
+        if let js_ast::StmtData::SExportDefault(export) = stmt.data
+            && let js_ast::StmtOrExpr::Stmt(value) = export.value
+        {
+            stmt = value;
+        }
+        match stmt.data {
+            js_ast::StmtData::SFunction(mut s) if !self.options.ignore_dce_annotations => {
+                s.func.flags |= Flags::Function::HasNoSideEffectsComment;
+                if let Some(name) = s.func.name {
+                    self.reassignments.has_annotated_function = true;
+                    self.symbols[name.ref_.inner_index() as usize]
+                        .set_call_can_be_unwrapped_if_unused(true);
                 }
             }
+            // As in Rollup, the comment only counts for the first declaration of a "const".
+            js_ast::StmtData::SLocal(mut s) if s.kind == S::Kind::KConst => {
+                if let Some(decl) = s.decls.first_mut()
+                    && let Some(value) = &mut decl.value
+                {
+                    self.attach_no_side_effects_comment(value);
+                    if value.has_no_side_effects_comment() {
+                        self.declare_without_side_effects(decl.binding);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cold]
+    fn declare_without_side_effects(&mut self, binding: js_ast::Binding) {
+        // The binding of a "declare const" has no symbol.
+        if let js_ast::b::B::BIdentifier(id) = binding.data
+            && id.r#ref.is_symbol()
+        {
+            self.symbols[id.r#ref.inner_index() as usize].set_call_can_be_unwrapped_if_unused(true);
+        }
+    }
+
+    pub(crate) fn meaning_of_await_before_token(&mut self) -> AwaitOrYield {
+        if self.fn_or_arrow_data_parse.await_is_undecided
+            && self.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowIdent
+            && !self.is_binary_operator()
+            && self.is_start_of_expression()
+            && !self.is_call_of_await()
+        {
+            self.decide_top_level_await();
+        }
+        self.fn_or_arrow_data_parse.allow_await
+    }
+
+    /// The function can be a global, or be declared further down.
+    #[cold]
+    fn is_call_of_await(&self) -> bool {
+        let has_text = |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
+        self.lexer.token == T::TOpenParen
+            && (self.source.path.text.ends_with(b".cjs")
+                || has_text(b"function await(")
+                || has_text(b"function await ("))
+    }
+
+    fn meaning_of_await_at_statement_start(&mut self) -> AwaitOrYield {
+        if self.fn_or_arrow_data_parse.await_is_undecided
+            && self.next_token_matches(|p| p.lexer.is_contextual_keyword(b"using"))
+        {
+            self.decide_top_level_await();
+        }
+        self.fn_or_arrow_data_parse.allow_await
+    }
+
+    pub(crate) fn parse_yield_expr(&mut self, loc: bun_ast::Loc) -> Result<Expr, Error> {
+        let p = self;
+        let mut is_star = false;
+        let mut value: Option<ExprNodeIndex> = None;
+        // Nothing after a line break belongs to the "yield".
+        if !p.lexer.has_newline_before {
+            // Parse a yield-from expression, which yields from an iterator
+            is_star = p.lexer.token == T::TAsterisk;
+            if is_star {
+                p.lexer.next()?;
+            }
+            // After "*" the operand is parsed whatever follows.
+            if is_star || p.is_start_of_expression_or_shift_assign() {
+                value = Some(p.parse_expr(Level::Yield)?);
+            }
         }
 
+        // `parseAssignmentExpressionOrHigher` returns it as it is: like the body of an arrow
+        // function it ends the assignment expression.
+        p.after_arrow_body_loc = p.lexer.loc();
         Ok(p.new_expr(E::Yield { value, is_star }, loc))
+    }
+
+    /// `isStartOfExpression`. TypeScript's scanner always produces `>` first and only rescans on request, so until then `>>=` and `>>>=`
+    /// count as binary operators, and a binary operator counts as the start of an expression with a missing left operand.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_start_of_expression_or_shift_assign(&mut self) -> bool {
+        self.is_start_of_expression()
+            || matches!(
+                self.lexer.token,
+                T::TGreaterThanGreaterThanEquals | T::TGreaterThanGreaterThanGreaterThanEquals
+            )
+    }
+
+    fn written_class_decorators(&self) -> G::ClassDecorators {
+        if self.options.features.standard_decorators {
+            G::ClassDecorators::StandardToLower
+        } else {
+            G::ClassDecorators::Present
+        }
     }
 
     // By the time we call this, the identifier and type parameters have already
@@ -140,8 +281,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> Result<G::Class, Error> {
         let p = self;
         let mut extends: Option<Expr> = None;
-        let mut has_decorators: bool = false;
-        let mut has_auto_accessor: bool = false;
+        let mut has_auto_accessor = false;
+        let mut decorators = match class_opts.ts_decorators {
+            [] => G::ClassDecorators::None,
+            _ => p.written_class_decorators(),
+        };
 
         if p.lexer.token == T::TExtends {
             p.lexer.next()?;
@@ -155,7 +299,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // does and it probably doesn't have that high of a performance overhead
             // because "extends" clauses aren't that frequent, so it should be ok.
             if Self::IS_TYPESCRIPT_ENABLED {
-                let _ = p.skip_type_script_type_arguments::<false, false>()?; // isInsideJSXElement
+                let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
             }
         }
 
@@ -176,6 +320,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let body_loc = p.lexer.loc();
         p.lexer.expect(T::TOpenBrace)?;
         let mut properties = BumpVec::<G::Property>::new_in(p.arena);
+        let mut has_constructor = false;
 
         // Allow "in" and private fields inside class bodies
         let old_allow_in = p.allow_in;
@@ -184,9 +329,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.allow_private_identifiers = true;
 
         // A scope is needed for private identifiers
-        let scope_index = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc);
 
         while !p.lexer.token.is_close_brace_or_eof() {
             if p.lexer.token == T::TSemicolon {
@@ -198,7 +341,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // reinitialized here every iteration before any read, so declare
             // per-iteration.
             let mut opts = PropertyOpts {
-                is_class: true,
+                placement: Placement::Class {
+                    side: ClassSide::Instance,
+                    is_ts_abstract: false,
+                },
                 allow_ts_decorators: class_opts.allow_ts_decorators,
                 class_has_extends: extends.is_some(),
                 has_argument_decorators: false,
@@ -207,27 +353,54 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // Parse decorators for this property
             let first_decorator_loc = p.lexer.loc();
-            let property_scope_index = p.scopes_in_order.len();
+            let property_scope_index = p.current_scope.children.len();
             if opts.allow_ts_decorators {
-                opts.ts_decorators = p.parse_type_script_decorators()?;
+                opts.ts_decorators = p.parse_type_script_decorators()?.into();
                 opts.has_class_decorators = class_opts.ts_decorators.len() > 0;
-                has_decorators = has_decorators || opts.ts_decorators.len() > 0;
             }
 
             // This property may turn out to be a type in TypeScript, which should be ignored
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
-                // read fields before move (G::Property is not Copy).
-                let prop_kind = property.kind;
-                let prop_key = property.key;
+                if let Some(starts) = &mut p.starts_for_parse_only {
+                    let named_at = match property.class_static_block_ref() {
+                        Some(block) => Some(block.loc),
+                        None => property.key.map(|key| key.loc),
+                    };
+                    if let Some(named_at) = named_at {
+                        starts
+                            .class_elements
+                            .insert(named_at.start, first_decorator_loc.start);
+                    }
+                }
+                if property.flags.contains(Flags::Property::IsMethod)
+                    && property
+                        .flags
+                        .is_disjoint(Flags::Property::IsStatic | Flags::Property::IsComputed)
+                    && let Some(key) = property.key
+                    && key
+                        .data
+                        .as_e_string()
+                        .is_some_and(|name| name.eql_comptime(b"constructor"))
+                    && core::mem::replace(&mut has_constructor, true)
+                {
+                    p.log().add_error(
+                        Some(p.source),
+                        key.loc,
+                        b"Classes cannot contain more than one constructor",
+                    );
+                }
                 properties.push(property);
-                has_auto_accessor =
-                    has_auto_accessor || prop_kind == js_ast::g::PropertyKind::AutoAccessor;
+                if property.kind == G::PropertyKind::AutoAccessor {
+                    has_auto_accessor = true;
+                }
 
-                // Forbid decorators on class constructors
                 if opts.ts_decorators.len() > 0 {
-                    if let Some(key) = prop_key {
+                    decorators = p.written_class_decorators();
+
+                    // Forbid decorators on class constructors
+                    if let Some(key) = property.key {
                         if let js_ast::expr::Data::EString(str_) = &key.data {
                             if str_.eql_comptime(b"constructor") {
                                 p.log().add_error(
@@ -240,18 +413,22 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
 
-                has_decorators = has_decorators || opts.has_argument_decorators;
+                if opts.has_argument_decorators && decorators == G::ClassDecorators::None {
+                    decorators = G::ClassDecorators::Present;
+                }
             } else {
+                if opts.ts_decorators.len() > 0 && decorators == G::ClassDecorators::None {
+                    decorators = G::ClassDecorators::Present;
+                }
                 // The property was dropped (e.g. a TypeScript overload signature or
                 // abstract method), which drops its decorators and computed key too.
-                // Discard any scopes recorded while parsing them or the visit pass
-                // will hit a scope order mismatch.
+                // Discard any scopes recorded while parsing them.
                 p.discard_scopes_up_to(property_scope_index);
             }
         }
 
         if class_opts.is_type_script_declare {
-            p.pop_and_discard_scope(scope_index);
+            p.pop_and_discard_scope();
         } else {
             p.pop_scope();
         }
@@ -261,20 +438,19 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
-        let has_any_decorators = has_decorators || class_opts.ts_decorators.len() > 0;
-        // `Expr: Copy` — safe arena-slice → owned Vec (one memcpy, no double-drop).
-        let ts_decorators = ExprNodeList::from_arena_slice(class_opts.ts_decorators);
         Ok(G::Class {
             class_name: name,
             extends,
             close_brace_loc,
-            ts_decorators,
+            // `class_opts` holds a shared slice; the visit pass writes to this one.
+            ts_decorators: ExprNodeList::from_arena_slice(class_opts.ts_decorators)
+                .leak()
+                .into(),
             class_keyword,
             body_loc,
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
-            has_decorators: has_any_decorators,
-            should_lower_standard_decorators: p.options.features.standard_decorators
-                && (has_any_decorators || has_auto_accessor),
+            decorators,
+            has_auto_accessor,
         })
     }
 
@@ -374,34 +550,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         })
     }
 
-    pub(crate) fn parse_jsx_prop_value_identifier(
-        &mut self,
-        previous_string_with_backslash_loc: &mut bun_ast::Loc,
-    ) -> Result<Expr, Error> {
-        let p = self;
-        // Use NextInsideJSXElement() not Next() so we can parse a JSX-style string literal
-        p.lexer.next_inside_jsx_element()?;
-        if p.lexer.token == T::TStringLiteral {
-            previous_string_with_backslash_loc.start = p
-                .lexer
-                .loc()
-                .start
-                .max(p.lexer.previous_backslash_quote_in_jsx.loc.start);
-            let estr = p.lexer.to_e_string()?;
-            let expr = p.new_expr(estr, *previous_string_with_backslash_loc);
-
-            p.lexer.next_inside_jsx_element()?;
-            Ok(expr)
-        } else {
-            // Use Expect() not ExpectInsideJSXElement() so we can parse expression tokens
-            p.lexer.expect(T::TOpenBrace)?;
-            let value = p.parse_expr(Level::Lowest)?;
-
-            p.lexer.expect_inside_jsx_element(T::TCloseBrace)?;
-            Ok(value)
-        }
-    }
-
     /// This assumes that the open parenthesis has already been parsed by the caller
     pub(crate) fn parse_paren_expr(
         &mut self,
@@ -412,7 +560,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let p = self;
         let mut items_list = BumpVec::<Expr>::new_in(p.arena);
         let mut errors = DeferredErrors::default();
-        let mut arrow_arg_errors = DeferredArrowArgErrors::default();
         let mut spread_range = bun_ast::Range::default();
         let mut type_colon_range = bun_ast::Range::default();
         let mut comma_after_spread = bun_ast::Loc::EMPTY;
@@ -424,7 +571,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // values that introduce new scopes and declare new symbols. If this is an
         // arrow function, then those new scopes will need to be parented under the
         // scope of the arrow function itself.
-        let scope_index = p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc);
 
         // Allow "in" inside parentheses
         let old_allow_in = p.allow_in;
@@ -432,7 +579,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         // Forbid "await" and "yield", but only for arrow functions
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
-        p.fn_or_arrow_data_parse.arrow_arg_errors = arrow_arg_errors;
+        p.fn_or_arrow_data_parse.arrow_arg_errors = DeferredArrowArgErrors::default();
         p.fn_or_arrow_data_parse.track_arrow_arg_errors = true;
 
         // Scan over the comma-separated arguments or expressions
@@ -495,6 +642,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.allow_in = old_allow_in;
 
         // Also restore "await" and "yield" expression errors
+        let mut arrow_arg_errors = p.fn_or_arrow_data_parse.arrow_arg_errors;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
 
         // Are these arguments to an arrow function?
@@ -542,6 +690,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 });
             }
 
+            if let Some(loc) = errors.invalid_parens
+                && invalid_log.is_empty()
+            {
+                invalid_log.push(crate::parser::InvalidLoc {
+                    loc,
+                    kind: crate::parser::InvalidLocTag::Parentheses,
+                });
+            }
+
             let mut arrow_data = FnOrArrowDataParse {
                 allow_await: if opts.is_async {
                     AwaitOrYield::AllowExpr
@@ -570,7 +727,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 } else {
                     // Otherwise, do the less expensive check
-                    is_arrow_fn = p.try_skip_type_script_arrow_return_type_with_backtracking();
+                    is_arrow_fn = p.try_skip_type_script_arrow_return_type_with_backtracking()?;
                 }
             }
 
@@ -586,7 +743,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
+                let mut arrow = p.parse_arrow_body(
+                    args_slice,
+                    &mut arrow_data,
+                    opts.is_after_question_and_before_colon,
+                )?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -597,7 +758,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // If we get here, it's not an arrow function so undo the pushing of the
         // scope we did earlier. This needs to flatten any child scopes into the
         // parent scope as if the scope was never pushed in the first place.
-        p.pop_and_flatten_scope(scope_index);
+        p.pop_and_flatten_scope();
 
         // If this isn't an arrow function, then types aren't allowed
         if type_colon_range.len > 0 {
@@ -620,6 +781,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Ok(p.new_expr(
                 E::Call {
                     target: async_expr,
+                    kind: E::CallKind::Plain,
                     args: ExprNodeList::from_arena_slice(items),
                     ..Default::default()
                 },
@@ -677,12 +839,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let is_identifier = p.lexer.token == T::TIdentifier;
 
-        if !opts.is_name_optional
+        if !opts.is_name_optional()
             || (is_identifier
                 && (!Self::IS_TYPESCRIPT_ENABLED || p.lexer.identifier != b"implements"))
         {
             let name_loc = p.lexer.loc();
             let name_text = p.lexer.identifier;
+            p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
 
             // We must return here
@@ -693,9 +856,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return Err(crate::Error::SyntaxError);
             }
 
-            if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                && name_text == b"await"
-            {
+            if p.is_await_reserved() && name_text == b"await" {
                 p.log().add_range_error(
                     Some(p.source),
                     p.lexer.range(),
@@ -708,9 +869,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ref_: js_ast::Ref::NONE,
             });
             if !opts.is_typescript_declare {
-                name.as_mut().unwrap().ref_ = p
-                    .declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text)
-                    .expect("unreachable");
+                name.as_mut().unwrap().ref_ =
+                    p.declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text);
             }
         }
 
@@ -730,15 +890,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             class_opts.ts_decorators = dec.values;
         }
 
-        let scope_index = p
-            .push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc);
         let class = p.parse_class(class_keyword, name, &class_opts)?;
 
         if Self::IS_TYPESCRIPT_ENABLED {
             if opts.is_typescript_declare {
-                p.pop_and_discard_scope(scope_index);
-                if opts.scope.is_namespace() && opts.is_export {
+                p.pop_and_discard_scope();
+                if opts.scope.is_namespace() && opts.is_export() {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
@@ -750,29 +908,26 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(p.s(
             S::Class {
                 class,
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
             },
             loc,
         ))
     }
 
-    pub(crate) fn parse_clause_alias(&mut self, _kind: &[u8]) -> Result<&'a [u8], Error> {
+    pub(crate) fn parse_clause_alias(&mut self, kind: &[u8]) -> Result<&'a [u8], Error> {
         let p = self;
         let loc = p.lexer.loc();
 
         // The alias may now be a utf-16 (not wtf-16) string (see https://github.com/tc39/ecma262/pull/2154)
         if p.lexer.token == T::TStringLiteral {
-            let estr = p.lexer.to_e_string()?;
-            if estr.is_utf8() {
-                // SAFETY: E::String slices are arena-owned for 'a.
-                return Ok(unsafe { bun_collections::detach_lifetime(estr.slice8()) });
-            } else {
-                // Lone surrogates are replaced with U+FFFD; the surrogate-error
-                // diagnostic path is dropped until the strict variant lands.
-                let alias_utf8 = strings::to_utf8_alloc_with_type(estr.slice16());
-                let leaked: &'a [u8] = p.arena.alloc_slice_copy(&alias_utf8);
-                return Ok(leaked);
+            let alias = p.lexer.to_e_string()?;
+            if !alias.is_utf8()
+                && let Some(problem) =
+                    char::decode_utf16(alias.slice16().iter().copied()).find_map(Result::err)
+            {
+                p.log().add_range_error_fmt(Some(p.source), p.lexer.range(), format_args!("This {} alias is invalid because it contains the unpaired Unicode surrogate U+{:X}", bstr::BStr::new(kind), problem.unpaired_surrogate()));
             }
+            return Ok(alias.string(p.arena));
         }
 
         // The alias may be a keyword
@@ -788,15 +943,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     pub(crate) fn parse_expr_or_let_stmt(
         &mut self,
         opts: &mut ParseStatementOptions<'a>,
-    ) -> Result<ExprOrLetStmt, Error> {
+    ) -> Result<js_ast::StmtOrExpr, Error> {
         let p = self;
         let token_range = p.lexer.range();
 
         if p.lexer.token != T::TIdentifier {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         let raw = p.lexer.raw();
@@ -814,26 +966,22 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         let decls = p.parse_and_declare_decls(js_ast::symbol::Kind::Other, opts)?;
-                        let decls_slice = bun_collections::RawSlice::new(decls.slice());
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                                S::Local {
-                                    kind: js_ast::LocalKind::KLet,
-                                    decls,
-                                    is_export: opts.is_export,
-                                    ..Default::default()
-                                },
-                                token_range.loc,
-                            )),
-                            decls: decls_slice,
-                        });
+                        return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                            S::Local {
+                                kind: js_ast::LocalKind::KLet,
+                                decls,
+                                is_export: opts.is_export(),
+                                ..Default::default()
+                            },
+                            token_range.loc,
+                        )));
                     }
                 }
                 _ => {}
             }
         } else if raw == b"using" {
             // Handle an "using" declaration
-            if opts.is_export {
+            if opts.is_export() {
                 p.log().add_error(
                     Some(p.source),
                     token_range.loc,
@@ -843,14 +991,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             p.lexer.next()?;
 
-            if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before {
+            // "for (using of x)" assigns to "using", and "for (using of = x;;)" declares "of"
+            let is_for_of_target = opts.is_for_loop_init
+                && p.lexer.is_contextual_keyword(b"of")
+                && !p.next_token_matches(|p| matches!(p.lexer.token, T::TEquals | T::TColon));
+
+            if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before && !is_for_of_target {
                 if opts.lexical_decl != LexicalDecl::AllowAll {
                     p.forbid_lexical_decl(token_range.loc);
                 }
                 // p.markSyntaxFeature(.using, token_range.loc);
                 opts.is_using_statement = true;
                 let decls = p.parse_and_declare_decls(js_ast::symbol::Kind::Constant, opts)?;
-                let decls_slice = bun_collections::RawSlice::new(decls.slice());
                 if opts.is_typescript_declare {
                     // TypeScript does not allow "using" declarations in ambient
                     // contexts ("declare using x", "declare namespace { using x }").
@@ -863,25 +1015,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         b"Cannot use \"declare\" with a \"using\" declaration",
                     );
                 } else if !opts.is_for_loop_init {
-                    p.require_initializers(js_ast::LocalKind::KUsing, decls.slice())?;
+                    p.require_initializers(js_ast::LocalKind::KUsing, decls.slice());
                 }
-                return Ok(ExprOrLetStmt {
-                    stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                        S::Local {
-                            kind: js_ast::LocalKind::KUsing,
-                            decls,
-                            is_export: false,
-                            ..Default::default()
-                        },
-                        token_range.loc,
-                    )),
-                    decls: decls_slice,
-                });
+                return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                    S::Local {
+                        kind: js_ast::LocalKind::KUsing,
+                        decls,
+                        is_export: false,
+                        ..Default::default()
+                    },
+                    token_range.loc,
+                )));
             }
-        } else if p.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowExpr && raw == b"await"
+        } else if raw == b"await"
+            && p.meaning_of_await_at_statement_start() == AwaitOrYield::AllowExpr
+            && p.next_token_matches(|p| p.is_await_before_operand(p.lexer.token))
         {
             // Handle an "await using" declaration
-            if opts.is_export {
+            if opts.is_export() {
                 p.log().add_error(
                     Some(p.source),
                     token_range.loc,
@@ -910,7 +1061,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         opts.is_using_statement = true;
                         let decls =
                             p.parse_and_declare_decls(js_ast::symbol::Kind::Constant, opts)?;
-                        let decls_slice = bun_collections::RawSlice::new(decls.slice());
                         if opts.is_typescript_declare {
                             p.log().add_error(
                                 Some(p.source),
@@ -918,20 +1068,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 b"Cannot use \"declare\" with an \"await using\" declaration",
                             );
                         } else if !opts.is_for_loop_init {
-                            p.require_initializers(js_ast::LocalKind::KAwaitUsing, decls.slice())?;
+                            p.require_initializers(js_ast::LocalKind::KAwaitUsing, decls.slice());
                         }
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                                S::Local {
-                                    kind: js_ast::LocalKind::KAwaitUsing,
-                                    decls,
-                                    is_export: false,
-                                    ..Default::default()
-                                },
-                                token_range.loc,
-                            )),
-                            decls: decls_slice,
-                        });
+                        return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                            S::Local {
+                                kind: js_ast::LocalKind::KAwaitUsing,
+                                decls,
+                                is_export: false,
+                                ..Default::default()
+                            },
+                            token_range.loc,
+                        )));
                     }
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
@@ -953,33 +1100,22 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.parse_suffix(&mut value, Level::Prefix, None, EFlags::None)?;
             let mut expr = p.new_expr(E::Await { value }, token_range.loc);
             p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(expr),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(expr));
         } else {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         // Parse the remainder of this expression that starts with an identifier
         let ref_ = p.store_name_in_ref(raw);
-        let mut result = ExprOrLetStmt {
-            stmt_or_expr: js_ast::StmtOrExpr::Expr(p.new_expr(
-                E::Identifier {
-                    ref_,
-                    ..Default::default()
-                },
-                token_range.loc,
-            )),
-            ..Default::default()
-        };
-        if let js_ast::StmtOrExpr::Expr(ref mut e) = result.stmt_or_expr {
-            p.parse_suffix(e, Level::Lowest, None, EFlags::None)?;
-        }
-        Ok(result)
+        let mut expr = p.new_expr(
+            E::Identifier {
+                ref_,
+                ..Default::default()
+            },
+            token_range.loc,
+        );
+        p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
+        Ok(js_ast::StmtOrExpr::Expr(expr))
     }
 
     pub(crate) fn parse_binding(&mut self, opts: ParseBindingOptions) -> Result<Binding, Error> {
@@ -992,8 +1128,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         match p.lexer.token {
             T::TIdentifier => {
                 let name = p.lexer.identifier;
-                if (p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name == b"await")
+                if (p.is_await_reserved() && name == b"await")
                     || (p.fn_or_arrow_data_parse.allow_yield != AwaitOrYield::AllowIdent
                         && name == b"yield")
                 {
@@ -1005,6 +1140,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     );
                 }
 
+                p.record_await_binding(name);
                 let ref_ = p.store_name_in_ref(name);
                 p.lexer.next()?;
                 return Ok(p.b(B::Identifier { r#ref: ref_ }, loc));
@@ -1138,6 +1274,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     if p.lexer.has_newline_before {
                         is_single_line = false;
                     }
+                    let close_brace_loc = p.lexer.loc();
                     p.lexer.expect(T::TCloseBrace)?;
 
                     return Ok(p.b(
@@ -1146,6 +1283,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 properties.into_bump_slice_mut(),
                             ),
                             is_single_line,
+                            close_brace_loc,
                         },
                         loc,
                     ));
@@ -1165,11 +1303,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let p = self;
         // Every match arm below assigns `key` (or `return`s) before any read.
         let key: Expr;
-        let mut is_computed = false;
+        let mut flags = Flags::PROPERTY_NONE;
 
         match p.lexer.token {
             T::TDotDotDot => {
                 p.lexer.next()?;
+                p.forbid_await_or_yield_as_name(p.lexer.identifier, p.lexer.loc());
                 let ident_ref = p.store_name_in_ref(p.lexer.identifier);
                 let value = p.b(B::Identifier { r#ref: ident_ref }, p.lexer.loc());
                 p.lexer.expect(T::TIdentifier)?;
@@ -1186,6 +1325,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.lexer.next()?;
             }
             T::TStringLiteral => {
+                // Not `PreferQuotedKey`, unlike in esbuild: libraries read these names in `fn.toString()`.
                 key = p.parse_string_literal()?;
             }
             T::TBigIntegerLiteral => {
@@ -1199,7 +1339,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 p.lexer.next()?;
             }
             T::TOpenBracket => {
-                is_computed = true;
+                flags |= Flags::Property::IsComputed;
                 p.lexer.next()?;
                 key = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseBracket)?;
@@ -1223,6 +1363,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
 
                 if p.lexer.token != T::TColon && p.lexer.token != T::TOpenParen {
+                    p.forbid_await_or_yield_as_name(name, loc);
                     let ref_ = p.store_name_in_ref(name);
                     let value = p.b(B::Identifier { r#ref: ref_ }, loc);
                     let mut default_value: Option<Expr> = None;
@@ -1251,11 +1392,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         Ok(B::Property {
-            flags: if is_computed {
-                Flags::Property::IsComputed.into()
-            } else {
-                Flags::PROPERTY_NONE
-            },
+            flags,
             key,
             value,
             default_value,
@@ -1286,8 +1423,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let mut local = p.parse_binding(ParseBindingOptions {
                 is_using_statement: opts.is_using_statement,
             })?;
-            p.declare_binding(kind, &mut local, opts)
-                .expect("unreachable");
+            p.declare_binding(kind, &mut local, opts);
 
             // Skip over types
             if Self::IS_TYPESCRIPT_ENABLED {
@@ -1307,7 +1443,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             if p.lexer.token == T::TEquals {
                 p.lexer.next()?;
-                value = Some(p.parse_expr(Level::Comma)?);
+                let value = value.insert(p.parse_expr(Level::Comma)?);
+                if value.has_no_side_effects_comment() && kind == js_ast::symbol::Kind::Constant {
+                    p.declare_without_side_effects(local);
+                }
             }
 
             decls.push(G::Decl {
@@ -1326,14 +1465,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
     pub(crate) fn parse_path(&mut self) -> Result<ParsedPath<'a>, Error> {
         let p = self;
-        let path_text = p.lexer.to_utf8_e_string()?;
+        let text = p.lexer.utf8_string_value()?;
         let mut path = ParsedPath {
             loc: p.lexer.loc(),
-            // SAFETY: E::String slice8() is arena-owned for 'a.
-            text: unsafe { bun_collections::detach_lifetime(path_text.slice8()) },
+            text,
             is_macro: false,
             import_tag: bun_ast::ImportRecordTag::None,
-            loader: None,
+            attributes: Default::default(),
         };
 
         if p.lexer.token == T::TNoSubstitutionTemplateLiteral {
@@ -1342,114 +1480,132 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.lexer.expect(T::TStringLiteral)?;
         }
 
-        if !p.lexer.has_newline_before
-            && (
-                // Import Assertions are deprecated.
-                // Import Attributes are the new way to do this.
-                // But some code may still use "assert"
-                // We support both and treat them identically.
-                // Once Prettier & TypeScript support import attributes, we will add runtime support
-                p.lexer.is_contextual_keyword(b"assert") || p.lexer.token == T::TWith
-            )
+        if p.lexer.token == T::TWith
+            || (!p.lexer.has_newline_before && p.lexer.is_contextual_keyword(b"assert"))
         {
-            p.lexer.next()?;
-            p.lexer.expect(T::TOpenBrace)?;
-
-            #[derive(Copy, Clone, PartialEq, Eq)]
-            enum SupportedAttribute {
-                Type,
-                Embed,
-                BunBakeGraph,
-            }
-
-            let mut has_seen_embed_true = false;
-
-            while p.lexer.token != T::TCloseBrace {
-                let supported_attribute: Option<SupportedAttribute> = 'brk: {
-                    // Parse the key
-                    if p.lexer.is_identifier_or_keyword() {
-                        if p.lexer.identifier == b"type" {
-                            break 'brk Some(SupportedAttribute::Type);
-                        }
-                        if p.lexer.identifier == b"embed" {
-                            break 'brk Some(SupportedAttribute::Embed);
-                        }
-                        if p.lexer.identifier == b"bunBakeGraph" {
-                            break 'brk Some(SupportedAttribute::BunBakeGraph);
-                        }
-                    } else if p.lexer.token == T::TStringLiteral {
-                        let estr = p.lexer.to_utf8_e_string()?;
-                        let string_literal_text = estr.slice8();
-                        if string_literal_text == b"type" {
-                            break 'brk Some(SupportedAttribute::Type);
-                        }
-                        if string_literal_text == b"embed" {
-                            break 'brk Some(SupportedAttribute::Embed);
-                        }
-                        if string_literal_text == b"bunBakeGraph" {
-                            break 'brk Some(SupportedAttribute::BunBakeGraph);
-                        }
-                    } else {
-                        p.lexer.expect(T::TIdentifier)?;
-                    }
-
-                    break 'brk None;
-                };
-
-                p.lexer.next()?;
-                p.lexer.expect(T::TColon)?;
-
-                p.lexer.expect(T::TStringLiteral)?;
-                let estr = p.lexer.to_utf8_e_string()?;
-                let string_literal_text = estr.slice8();
-                if let Some(attr) = supported_attribute {
-                    match attr {
-                        SupportedAttribute::Type => {
-                            let type_attr = string_literal_text;
-                            if type_attr == b"macro" {
-                                path.is_macro = true;
-                            } else if let Some(loader) = bun_ast::Loader::from_string(type_attr) {
-                                path.loader = Some(loader);
-                                if loader == bun_ast::Loader::Sqlite && has_seen_embed_true {
-                                    path.loader = Some(bun_ast::Loader::SqliteEmbedded);
-                                }
-                            } else {
-                                // unknown loader; consider erroring
-                            }
-                        }
-                        SupportedAttribute::Embed => {
-                            if string_literal_text == b"true" {
-                                has_seen_embed_true = true;
-                                if path.loader == Some(bun_ast::Loader::Sqlite) {
-                                    path.loader = Some(bun_ast::Loader::SqliteEmbedded);
-                                }
-                            }
-                        }
-                        SupportedAttribute::BunBakeGraph => {
-                            if string_literal_text == b"ssr" {
-                                path.import_tag = bun_ast::ImportRecordTag::BakeResolveToSsrGraph;
-                            } else {
-                                let r = p.lexer.range();
-                                p.lexer.add_range_error(
-                                    r,
-                                    format_args!("'bunBakeGraph' can only be set to 'ssr'"),
-                                )?;
-                            }
-                        }
-                    }
+            path.attributes = p.parse_import_attributes()?;
+            path.is_macro = path.attributes.has(b"type", b"macro");
+            if let Some(graph) = path.attributes.find(b"bunBakeGraph") {
+                if graph.value == b"ssr" {
+                    path.import_tag = bun_ast::ImportRecordTag::BakeResolveToSsrGraph;
+                } else {
+                    p.lexer.add_range_error(
+                        p.source.range_of_string(graph.value_loc),
+                        format_args!("'bunBakeGraph' can only be set to 'ssr'"),
+                    )?;
                 }
-
-                if p.lexer.token != T::TComma {
-                    break;
-                }
-
-                p.lexer.next()?;
             }
-
-            p.lexer.expect(T::TCloseBrace)?;
         }
 
         Ok(path)
+    }
+
+    #[cold]
+    fn parse_import_attributes(&mut self) -> Result<bun_ast::ImportAttributes<'a>, Error> {
+        let p = self;
+        let what = if p.lexer.token == T::TWith {
+            "attribute"
+        } else {
+            "assertion"
+        };
+        p.lexer.next()?;
+        p.lexer.expect(T::TOpenBrace)?;
+
+        let mut entries = BumpVec::new_in(p.arena);
+        let mut duplicates = bun_collections::HashMap::<&[u8], bun_ast::Range>::default();
+        while p.lexer.token != T::TCloseBrace {
+            let key_range = p.lexer.range();
+            let key = if p.lexer.is_identifier_or_keyword() {
+                p.lexer.identifier
+            } else if p.lexer.token == T::TStringLiteral {
+                p.lexer.utf8_string_value()?
+            } else {
+                p.lexer.expected(T::TIdentifier)?;
+                return Err(Error::SyntaxError);
+            };
+            if let Some(first) = duplicates.insert(key, key_range) {
+                let key = bun_core::fmt::quote(key);
+                p.log().add_range_error_fmt_with_note(
+                    Some(p.source),
+                    key_range,
+                    format_args!("Duplicate import {what} {key}"),
+                    format_args!("The first {key} was here"),
+                    first,
+                );
+            }
+            p.lexer.next()?;
+            p.lexer.expect(T::TColon)?;
+
+            if p.lexer.token == T::TStringLiteral {
+                entries.push(bun_ast::ImportAttribute {
+                    key,
+                    value: p.lexer.utf8_string_value()?,
+                    key_loc: key_range.loc,
+                    value_loc: p.lexer.loc(),
+                });
+            }
+            p.lexer.expect(T::TStringLiteral)?;
+
+            if p.lexer.token != T::TComma {
+                break;
+            }
+            p.lexer.next()?;
+        }
+
+        p.lexer.expect(T::TCloseBrace)?;
+        Ok(bun_ast::ImportAttributes {
+            entries: entries.into_bump_slice(),
+        })
+    }
+
+    /// What the string literal statement at `loc`, a member of a directive prologue, becomes:
+    /// an `S::Directive`, or an `S::Empty` when it is dropped. `None` leaves it as it is.
+    /// `is_prologue` is false for the string that `keep_directives` keeps at the start of a
+    /// list that has no prologue: it does not make the code strict.
+    #[cold]
+    #[inline(never)]
+    fn directive_data(
+        &mut self,
+        loc: bun_ast::Loc,
+        string: &E::String,
+        is_prologue: bool,
+    ) -> Option<js_ast::stmt::Data> {
+        let p = self;
+        let source: &'a bun_ast::Source<'a> = p.source;
+        let dropped = Some(js_ast::stmt::Data::SEmpty(S::Empty {}));
+        let is_use_strict = is_prologue && is_use_strict_token(source.contents(), loc);
+
+        if is_use_strict {
+            mark_use_strict(p.current_scope, p.outer_scopes.last_mut());
+        }
+
+        let value: &'a [u8] = if p.options.keep_directives {
+            // The text is kept as written because an escape makes it a different directive.
+            string_token_text(source.contents(), loc)
+        } else if !is_use_strict && string.eql_comptime(b"use strict") {
+            // `"use\x20strict"` has the value of a Use Strict Directive but is not one, and
+            // the printer writes the value. As the last statement of a REPL line it stays a
+            // string expression, which is the result of the line.
+            return if p.options.repl_mode
+                && p.is_in_module_scope()
+                && p.lexer.token == T::TEndOfFile
+            {
+                None
+            } else {
+                dropped
+            };
+        } else if string.eql_comptime(b"use asm") && !p.options.repl_mode {
+            // In the REPL the directive stays a string
+            // statement so it evaluates as the result,
+            // like node ('use asm' prints 'use asm').
+            return dropped;
+        } else {
+            string.string(p.arena)
+        };
+        let directive = S::Directive {
+            value: bun_ast::StoreStr::new(value),
+        };
+        Some(Stmt::alloc(directive, loc).data)
     }
 
     pub(crate) fn parse_stmts_up_to(
@@ -1463,12 +1619,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let mut return_without_semicolon_start: i32 = -1;
         opts.lexical_decl = LexicalDecl::AllowAll;
-        let mut is_directive_prologue = true;
+        let is_prologue = core::mem::take(&mut opts.allow_directive_prologue);
+        // `keep_directives` keeps the string that starts any list of statements, as it is written.
+        let mut is_directive_prologue = is_prologue || p.options.keep_directives;
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
                 let loc = p.lexer.loc();
-                stmts.push(p.s(S::Comment { text: comment.text }, loc));
+                let text = p.comment_text(comment.loc, comment.text.slice()).into();
+                stmts.push(p.s(S::Comment { text }, loc));
             }
             p.lexer.comments_to_preserve_before.clear();
 
@@ -1490,35 +1649,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // Parse one or more directives at the beginning
             if is_directive_prologue {
                 is_directive_prologue = false;
-                if let js_ast::stmt::Data::SExpr(expr) = &stmt.data {
-                    if let js_ast::expr::Data::EString(str_) = &expr.value.data {
-                        if !str_.prefer_template {
-                            is_directive_prologue = true;
-
-                            if str_.eql_comptime(b"use strict") {
-                                skip = true;
-                                // Track "use strict" directives
-                                p.current_scope_mut().strict_mode =
-                                    StrictModeKind::ExplicitStrictMode;
-                                if p.current_scope == p.module_scope {
-                                    p.module_scope_directive_loc = stmt.loc;
-                                }
-                            } else if str_.eql_comptime(b"use asm") && !p.options.repl_mode {
-                                // In the REPL the directive stays a string
-                                // statement so it evaluates as the result,
-                                // like node ('use asm' prints 'use asm').
-                                skip = true;
-                                stmt.data = js_ast::stmt::Data::SEmpty(S::Empty {});
-                            } else {
-                                let bytes = str_.string(p.arena).expect("OOM");
-                                stmt = Stmt::alloc(
-                                    S::Directive {
-                                        value: bun_ast::StoreStr::new(bytes),
-                                    },
-                                    stmt.loc,
-                                );
-                            }
-                        }
+                if let js_ast::stmt::Data::SExpr(expr) = &stmt.data
+                    && let js_ast::expr::Data::EString(str_) = &expr.value.data
+                    // A directive is a string literal token that starts the statement:
+                    // `("use strict")` and a template literal end the prologue.
+                    && !str_.prefer_template
+                    && expr.value.loc.start == stmt.loc.start
+                {
+                    is_directive_prologue = true;
+                    let string = *str_;
+                    if let Some(data) = p.directive_data(stmt.loc, &string, is_prologue) {
+                        skip = matches!(data, js_ast::stmt::Data::SEmpty(_));
+                        stmt.data = data;
                     }
                 }
             }
@@ -1580,6 +1722,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         flags: EFlags,
     ) -> Result<Expr, Error> {
         let p = self;
+        if let Some(starts) = &mut p.starts_for_parse_only {
+            starts
+                .async_arrow_parameters
+                .insert(async_range.loc.start, p.lexer.loc().start);
+        }
         // "async function() {}"
         if !p.lexer.has_newline_before && p.lexer.token == T::TFunction {
             return p.parse_fn_expr(async_range.loc, true);
@@ -1599,17 +1746,19 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             binding: arg_binding,
                             ..Default::default()
                         });
-                        let _ = p
-                            .push_scope_for_parse_pass(
-                                js_ast::scope::Kind::FunctionArgs,
-                                async_range.loc,
-                            )
-                            .expect("unreachable");
+                        p.push_scope_for_parse_pass(
+                            js_ast::scope::Kind::FunctionArgs,
+                            async_range.loc,
+                        );
                         let mut data = FnOrArrowDataParse {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(args, &mut data)?;
+                        let arrow_body = p.parse_arrow_body(
+                            args,
+                            &mut data,
+                            flags == EFlags::AfterQuestionAndBeforeColon,
+                        )?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1622,7 +1771,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         // In TypeScript, "async <ident>" not followed by "=>" treats "async" as
                         // a plain identifier (e.g. "async as T"), matching tsc's two-token
                         // lookahead in isUnParenthesizedAsyncArrowFunctionWorker (TypeScript#8444).
-                        let is_arrow_fn = !Self::IS_TYPESCRIPT_ENABLED
+                        // Nor is "for await (async of x)" an arrow function.
+                        let is_arrow_fn = !(Self::IS_TYPESCRIPT_ENABLED
+                            || p.lexer.identifier == b"of")
                             || p.check_for_arrow_after_the_current_token();
 
                         if is_arrow_fn {
@@ -1636,10 +1787,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 });
                             p.lexer.next()?;
 
-                            let _ = p.push_scope_for_parse_pass(
+                            p.push_scope_for_parse_pass(
                                 js_ast::scope::Kind::FunctionArgs,
                                 async_range.loc,
-                            )?;
+                            );
 
                             let mut data = FnOrArrowDataParse {
                                 allow_await: AwaitOrYield::AllowExpr,
@@ -1647,7 +1798,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(args, &mut data) {
+                            let mut arrow_body = match p.parse_arrow_body(
+                                args,
+                                &mut data,
+                                flags == EFlags::AfterQuestionAndBeforeColon,
+                            ) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();
@@ -1685,7 +1840,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     {
                         match p
                             .try_skip_type_script_type_parameters_then_open_paren_with_backtracking(
-                            ) {
+                            )? {
                             SkipTypeParameterResult::DidNotSkipAnything => {}
                             result => {
                                 p.lexer.next()?;
@@ -1719,4 +1874,38 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             async_range.loc,
         ))
     }
+}
+
+/// A Use Strict Directive is the token `"use strict"` or `'use strict'`. An escape or a line
+/// continuation gives the same string value but no directive.
+fn is_use_strict_token(contents: &[u8], loc: bun_ast::Loc) -> bool {
+    const RAW: &[u8] = b"use strict";
+    let start = loc.i() + 1;
+    let end = start + RAW.len();
+    contents.get(start..end) == Some(RAW) && contents.get(end) == contents.get(loc.i())
+}
+
+/// What a Use Strict Directive does to the scope of the body it starts.
+fn mark_use_strict(scope: &mut js_ast::Scope, parent: Option<&mut &mut js_ast::Scope>) {
+    scope.strict_mode = StrictModeKind::ExplicitStrictMode;
+    // The directive of a function body also makes its parameters strict:
+    // `function f(arguments) { "use strict" }` is a syntax error.
+    if scope.kind == js_ast::scope::Kind::FunctionBody
+        && let Some(parent) = parent
+        && parent.kind == js_ast::scope::Kind::FunctionArgs
+        && parent.strict_mode == StrictModeKind::SloppyMode
+    {
+        // The scopes that they already hold follow in `hoist_symbols`: this attempt at a function can still be abandoned.
+        parent.strict_mode = StrictModeKind::ExplicitStrictMode;
+    }
+}
+
+/// The text between the quotes of the string literal token at `loc`, as it is written.
+fn string_token_text(contents: &[u8], loc: bun_ast::Loc) -> &[u8] {
+    let text = &contents[loc.i()..];
+    let mut end = 1;
+    while text.get(end).is_some_and(|c| *c != text[0]) {
+        end += 1 + usize::from(text[end] == b'\\');
+    }
+    &text[1..end.min(text.len())]
 }

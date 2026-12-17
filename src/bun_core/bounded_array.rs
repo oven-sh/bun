@@ -48,15 +48,9 @@ pub struct BoundedArrayAligned<T, const BUFFER_CAPACITY: usize> {
     len: usize,
 }
 
-// See the `len` field note above; collapsed to `usize`.
-type Length = usize;
-
 impl<T, const BUFFER_CAPACITY: usize> Default for BoundedArrayAligned<T, BUFFER_CAPACITY> {
     fn default() -> Self {
-        Self {
-            buffer: [const { MaybeUninit::uninit() }; BUFFER_CAPACITY],
-            len: 0,
-        }
+        Self::new()
     }
 }
 
@@ -67,6 +61,13 @@ impl<T, const BUFFER_CAPACITY: usize> Drop for BoundedArrayAligned<T, BUFFER_CAP
 }
 
 impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
+    pub const fn new() -> Self {
+        Self {
+            buffer: [const { MaybeUninit::uninit() }; BUFFER_CAPACITY],
+            len: 0,
+        }
+    }
+
     /// Set the actual length of the slice.
     /// Returns error.Overflow if it exceeds the length of the backing array.
     pub(crate) fn init(len: usize) -> Result<Self, OverflowError> {
@@ -74,7 +75,7 @@ impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
             return Err(OverflowError::Overflow);
         }
         let mut s = Self::default();
-        s.len = Length::try_from(len).expect("int cast");
+        s.len = len;
         Ok(s)
     }
 
@@ -195,8 +196,8 @@ impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
     {
         let old_len = self.len;
         let new_len: usize = old_len + items.len();
-        self.len = Length::try_from(new_len).expect("int cast");
-        self.slice()[old_len..][..items.len()].copy_from_slice(items);
+        self.len = new_len;
+        self.buffer[old_len..new_len].write_copy_of_slice(items);
     }
 }
 

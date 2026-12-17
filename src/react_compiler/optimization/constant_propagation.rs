@@ -26,15 +26,16 @@
 
 use crate::collections::IdMap;
 use crate::diagnostics::JsString;
+use crate::hir::assert_terminal_blocks_exist::assert_terminal_successors_exist;
 use crate::hir::cfg_utils::{
-    get_reverse_postordered_blocks, mark_instruction_ids, mark_predecessors,
-    remove_dead_do_while_statements, remove_unnecessary_try_catch, remove_unreachable_for_updates,
+    mark_instruction_ids, mark_predecessors, remove_dead_do_while_statements,
+    remove_unnecessary_try_catch, remove_unreachable_for_updates, reverse_postorder_blocks,
 };
 use crate::hir::environment::Environment;
 use crate::hir::{
     BinaryOperator, BlockKind, FloatValue, FunctionId, GotoVariant, HirFunction, IdentifierId,
-    InstructionValue, NonLocalBinding, Phi, Place, PrimitiveValue, PropertyLiteral, SourceLocation,
-    Terminal, UnaryOperator, UpdateOperator, format_js_number,
+    Instruction, InstructionValue, NonLocalBinding, Phi, Place, PrimitiveValue, PropertyLiteral,
+    SourceLocation, Terminal, UnaryOperator, UpdateOperator,
 };
 use crate::ssa::enter_ssa::placeholder_function;
 
@@ -67,6 +68,14 @@ impl Constant {
     }
 }
 
+/// Not in upstream: what is folded is printed at each use, and each `s += s` doubles it. A longer string stays a variable.
+/// In bytes or in UTF-16 units: it only bounds the output.
+const MAX_FOLDED_STRING_LEN: usize = 4096;
+
+fn is_long_string(value: &PrimitiveValue) -> bool {
+    matches!(value, PrimitiveValue::String(s) if s.estring().len() > MAX_FOLDED_STRING_LEN)
+}
+
 /// Map of known constant values. Iteration order does not affect correctness —
 /// this map is only used for lookups.
 type Constants = IdMap<IdentifierId, Constant>;
@@ -85,6 +94,10 @@ fn constant_propagation_impl(
     env: &mut Environment,
     constants: &mut Constants,
 ) {
+    if !env.has_stack() {
+        return;
+    }
+
     loop {
         let have_terminals_changed = apply_constant_propagation(func, env, constants);
         if !have_terminals_changed {
@@ -94,7 +107,9 @@ fn constant_propagation_impl(
          * If terminals have changed then blocks may have become newly unreachable.
          * Re-run minification of the graph (incl reordering instruction ids)
          */
-        func.body.blocks = get_reverse_postordered_blocks(&func.body, &func.instructions);
+        if let Err(invariant) = reverse_postorder_blocks(&mut func.body) {
+            return env.record_diagnostic(invariant);
+        }
         remove_unreachable_for_updates(&mut func.body);
         remove_dead_do_while_statements(&mut func.body);
         remove_unnecessary_try_catch(&mut func.body);
@@ -119,11 +134,16 @@ fn constant_propagation_impl(
          * Finally, merge together any blocks that are now guaranteed to execute
          * consecutively
          */
-        merge_consecutive_blocks(func, &mut env.functions);
+        if let Err(invariant) = merge_consecutive_blocks(func, &mut env.functions) {
+            env.record_diagnostic(invariant);
+            break;
+        }
 
-        // TODO: port assertConsistentIdentifiers(fn) and assertTerminalSuccessorsExist(fn)
-        // from TS HIR validation. These are debug assertions that verify structural
-        // invariants after the CFG cleanup helpers run.
+        // TODO: port assertConsistentIdentifiers(fn).
+        if let Err(invariant) = assert_terminal_successors_exist(func) {
+            env.record_diagnostic(invariant);
+            break;
+        }
     }
 }
 
@@ -134,16 +154,14 @@ fn apply_constant_propagation(
 ) -> bool {
     let mut has_changes = false;
 
-    let block_ids: Vec<_> = func.body.blocks.keys().copied().collect();
-    for block_id in block_ids {
-        let block = &func.body.blocks[&block_id];
-
+    let instructions = &mut func.instructions;
+    for block in func.body.blocks.values_mut() {
         // Initialize phi values if all operands have the same known constant value
         let phi_updates: Vec<(IdentifierId, Constant)> = block
             .phis
             .iter()
             .filter_map(|phi| {
-                let value = evaluate_phi(phi, constants)?;
+                let value = evaluate_phi(phi, constants, env)?;
                 Some((phi.place.identifier, value))
             })
             .collect();
@@ -151,27 +169,23 @@ fn apply_constant_propagation(
             constants.insert(id, value);
         }
 
-        let block = &func.body.blocks[&block_id];
-        let instr_ids = block.instructions.clone();
-        let block_kind = block.kind;
-        let instr_count = instr_ids.len();
+        let instr_count = block.instructions.len();
 
-        for (i, instr_id) in instr_ids.iter().enumerate() {
-            if block_kind == BlockKind::Sequence && i == instr_count - 1 {
+        for (i, instr_id) in block.instructions.iter().enumerate() {
+            if block.kind == BlockKind::Sequence && i == instr_count - 1 {
                 /*
                  * evaluating the last value of a value block can break order of evaluation,
                  * skip these instructions
                  */
                 continue;
             }
-            let result = evaluate_instruction(constants, func, env, *instr_id);
+            let instr = &mut instructions[instr_id.0 as usize];
+            let result = evaluate_instruction(constants, instr, env);
             if let Some(value) = result {
-                let lvalue_id = func.instructions[instr_id.0 as usize].lvalue.identifier;
-                constants.insert(lvalue_id, value);
+                constants.insert(instr.lvalue.identifier, value);
             }
         }
 
-        let block = &func.body.blocks[&block_id];
         match &block.terminal {
             Terminal::If {
                 test,
@@ -182,10 +196,7 @@ fn apply_constant_propagation(
                 ..
             } => {
                 let test_value = read(constants, test);
-                if let Some(Constant::Primitive {
-                    value: ref prim, ..
-                }) = test_value
-                {
+                if let Some(Constant::Primitive { value: prim, .. }) = test_value {
                     has_changes = true;
                     let target_block_id = if is_truthy(prim) {
                         *consequent
@@ -198,7 +209,7 @@ fn apply_constant_propagation(
                         id: *id,
                         loc: *loc,
                     };
-                    func.body.blocks.get_mut(&block_id).unwrap().terminal = terminal;
+                    block.terminal = terminal;
                 }
             }
             Terminal::Unsupported { .. }
@@ -234,7 +245,7 @@ fn apply_constant_propagation(
 // Phi evaluation
 // =============================================================================
 
-fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
+fn evaluate_phi(phi: &Phi, constants: &Constants, env: &Environment) -> Option<Constant> {
     let mut value: Option<Constant> = None;
     for (_pred, operand) in &phi.operands {
         let operand_value = constants.get(operand.identifier)?;
@@ -247,8 +258,13 @@ fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
             }
             Some(current) => match (current, operand_value) {
                 (Constant::Primitive { value: a, .. }, Constant::Primitive { value: b, .. }) => {
-                    // Use JS strict equality semantics: NaN !== NaN
-                    if !js_strict_equal(a, b) {
+                    // To `===`, -0 and 0 are one value.
+                    let is_same = if env.config.numbers_are_those_of_the_engine {
+                        a == b
+                    } else {
+                        js_strict_equal(a, b)
+                    };
+                    if !is_same {
                         return None;
                     }
                 }
@@ -278,11 +294,9 @@ fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
 
 fn evaluate_instruction(
     constants: &mut Constants,
-    func: &mut HirFunction,
+    instr: &mut Instruction,
     env: &mut Environment,
-    instr_id: crate::hir::InstructionId,
 ) -> Option<Constant> {
-    let instr = &func.instructions[instr_id.0 as usize];
     match &instr.value {
         InstructionValue::Primitive { value, loc } => Some(Constant::Primitive {
             value: value.clone(),
@@ -298,34 +312,32 @@ fn evaluate_instruction(
             loc,
         } => {
             let prop_value = read(constants, property);
-            if let Some(Constant::Primitive {
-                value: ref prim, ..
-            }) = prop_value
-            {
+            if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
                             bun_ast::data_store_dupe_str(s.as_bytes().expect("guarded")),
                         ));
-                        func.instructions[instr_id.0 as usize].value =
-                            InstructionValue::PropertyLoad {
-                                object,
-                                property: new_property,
-                                loc,
-                            };
+                        instr.value = InstructionValue::PropertyLoad {
+                            object,
+                            property: new_property,
+                            loc,
+                        };
                     }
                     PrimitiveValue::Number(n) => {
                         let object = object.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::Number(*n);
-                        func.instructions[instr_id.0 as usize].value =
-                            InstructionValue::PropertyLoad {
-                                object,
-                                property: new_property,
-                                loc,
-                            };
+                        instr.value = InstructionValue::PropertyLoad {
+                            object,
+                            property: new_property,
+                            loc,
+                        };
                     }
                     PrimitiveValue::Null
                     | PrimitiveValue::Undefined
@@ -342,38 +354,36 @@ fn evaluate_instruction(
             loc,
         } => {
             let prop_value = read(constants, property);
-            if let Some(Constant::Primitive {
-                value: ref prim, ..
-            }) = prop_value
-            {
+            if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let store_value = value.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
                             bun_ast::data_store_dupe_str(s.as_bytes().expect("guarded")),
                         ));
-                        func.instructions[instr_id.0 as usize].value =
-                            InstructionValue::PropertyStore {
-                                object,
-                                property: new_property,
-                                value: store_value,
-                                loc,
-                            };
+                        instr.value = InstructionValue::PropertyStore {
+                            object,
+                            property: new_property,
+                            value: store_value,
+                            loc,
+                        };
                     }
                     PrimitiveValue::Number(n) => {
                         let object = object.clone();
                         let store_value = value.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::Number(*n);
-                        func.instructions[instr_id.0 as usize].value =
-                            InstructionValue::PropertyStore {
-                                object,
-                                property: new_property,
-                                value: store_value,
-                                loc,
-                            };
+                        instr.value = InstructionValue::PropertyStore {
+                            object,
+                            property: new_property,
+                            value: store_value,
+                            loc,
+                        };
                     }
                     PrimitiveValue::Null
                     | PrimitiveValue::Undefined
@@ -446,17 +456,14 @@ fn evaluate_instruction(
         } => match operator {
             UnaryOperator::Not => {
                 let operand = read(constants, value);
-                if let Some(Constant::Primitive {
-                    value: ref prim, ..
-                }) = operand
-                {
+                if let Some(Constant::Primitive { value: prim, .. }) = operand {
                     let negated = !is_truthy(prim);
                     let loc = *loc;
                     let result = Constant::Primitive {
                         value: PrimitiveValue::Boolean(negated),
                         loc,
                     };
-                    func.instructions[instr_id.0 as usize].value = InstructionValue::Primitive {
+                    instr.value = InstructionValue::Primitive {
                         value: PrimitiveValue::Boolean(negated),
                         loc,
                     };
@@ -477,7 +484,7 @@ fn evaluate_instruction(
                         value: PrimitiveValue::Number(FloatValue::new(negated)),
                         loc,
                     };
-                    func.instructions[instr_id.0 as usize].value = InstructionValue::Primitive {
+                    instr.value = InstructionValue::Primitive {
                         value: PrimitiveValue::Number(FloatValue::new(negated)),
                         loc,
                     };
@@ -501,12 +508,17 @@ fn evaluate_instruction(
             if let (
                 Some(Constant::Primitive { value: lhs, .. }),
                 Some(Constant::Primitive { value: rhs, .. }),
-            ) = (&lhs_value, &rhs_value)
+            ) = (lhs_value, rhs_value)
             {
-                let result = evaluate_binary_op(*operator, lhs, rhs);
+                let pow = if env.config.numbers_are_those_of_the_engine {
+                    bun_ast::math::pow
+                } else {
+                    bun_ast::math::libm_pow
+                };
+                let result = evaluate_binary_op(*operator, lhs, rhs, pow);
                 if let Some(ref prim) = result {
                     let loc = *loc;
-                    func.instructions[instr_id.0 as usize].value = InstructionValue::Primitive {
+                    instr.value = InstructionValue::Primitive {
                         value: prim.clone(),
                         loc,
                     };
@@ -525,7 +537,7 @@ fn evaluate_instruction(
         } => {
             let object_value = read(constants, object);
             if let Some(Constant::Primitive {
-                value: PrimitiveValue::String(ref s),
+                value: PrimitiveValue::String(s),
                 ..
             }) = object_value
             {
@@ -538,11 +550,10 @@ fn evaluate_instruction(
                             value: PrimitiveValue::Number(FloatValue::new(len)),
                             loc,
                         };
-                        func.instructions[instr_id.0 as usize].value =
-                            InstructionValue::Primitive {
-                                value: PrimitiveValue::Number(FloatValue::new(len)),
-                                loc,
-                            };
+                        instr.value = InstructionValue::Primitive {
+                            value: PrimitiveValue::Number(FloatValue::new(len)),
+                            loc,
+                        };
                         return Some(result);
                     }
                 }
@@ -565,7 +576,7 @@ fn evaluate_instruction(
                 }
                 let loc = *loc;
                 let value = PrimitiveValue::String(JsString::from_wtf8_bytes(&result));
-                func.instructions[instr_id.0 as usize].value = InstructionValue::Primitive {
+                instr.value = InstructionValue::Primitive {
                     value: value.clone(),
                     loc,
                 };
@@ -587,7 +598,7 @@ fn evaluate_instruction(
             for sub_expr in subexprs {
                 let sub_expr_value = read(constants, sub_expr);
                 let sub_prim = match sub_expr_value {
-                    Some(Constant::Primitive { ref value, .. }) => value,
+                    Some(Constant::Primitive { value, .. }) => value,
                     _ => return None,
                 };
 
@@ -597,11 +608,15 @@ fn evaluate_instruction(
                         result.extend_from_slice(if *b { b"true" } else { b"false" })
                     }
                     PrimitiveValue::Number(n) => {
-                        result.extend_from_slice(format_js_number(n.value()).as_bytes())
+                        let mut buffer = [0; 124];
+                        result.extend_from_slice(bun_core::fmt::FormatDouble::dtoa(
+                            &mut buffer,
+                            n.value(),
+                        ))
                     }
                     PrimitiveValue::String(s) => match s.as_bytes() {
-                        Some(b) => result.extend_from_slice(b),
-                        None => return None,
+                        Some(b) if !is_long_string(sub_prim) => result.extend_from_slice(b),
+                        _ => return None,
                     },
                     // TS rejects undefined subexpression values
                     PrimitiveValue::Undefined => return None,
@@ -609,30 +624,32 @@ fn evaluate_instruction(
 
                 result.extend_from_slice(quasis[quasi_index].cooked.unwrap().slice());
                 quasi_index += 1;
+                if result.len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
             }
 
             let loc = *loc;
             let value = PrimitiveValue::String(JsString::from_wtf8_bytes(&result));
-            func.instructions[instr_id.0 as usize].value = InstructionValue::Primitive {
+            instr.value = InstructionValue::Primitive {
                 value: value.clone(),
                 loc,
             };
             Some(Constant::Primitive { value, loc })
         }
         InstructionValue::LoadLocal { place, .. } => {
-            let place_value = read(constants, place);
-            if let Some(ref constant) = place_value {
-                // Replace the LoadLocal with the constant value (including the constant's original loc)
-                func.instructions[instr_id.0 as usize].value =
-                    constant.clone().into_instruction_value();
+            let constant = read(constants, place)?.clone();
+            // `if (s)`, `s.length` and `s === t` still fold.
+            if matches!(&constant, Constant::Primitive { value, .. } if is_long_string(value)) {
+                return Some(constant);
             }
-            place_value
+            // Replace the LoadLocal with the constant value (including the constant's original loc)
+            instr.value = constant.clone().into_instruction_value();
+            Some(constant)
         }
         InstructionValue::StoreLocal { lvalue, value, .. } => {
-            let place_value = read(constants, value);
-            if let Some(ref constant) = place_value {
-                let lvalue_id = lvalue.place.identifier;
-                constants.insert(lvalue_id, constant.clone());
+            if let Some(constant) = read(constants, value).cloned() {
+                constants.insert(lvalue.place.identifier, constant);
             }
             // Not in upstream: see `PostfixUpdate`.
             None
@@ -669,7 +686,7 @@ fn evaluate_instruction(
                     if let InstructionValue::StartMemoize {
                         deps: Some(ref mut deps),
                         ..
-                    } = func.instructions[instr_id.0 as usize].value
+                    } = instr.value
                     {
                         if let crate::hir::ManualMemoDependencyRoot::NamedLocal {
                             constant, ..
@@ -738,8 +755,8 @@ fn apply_update(operation: UpdateOperator, value: f64) -> f64 {
     }
 }
 
-fn read(constants: &Constants, place: &Place) -> Option<Constant> {
-    constants.get(place.identifier).cloned()
+fn read<'a>(constants: &'a Constants, place: &Place) -> Option<&'a Constant> {
+    constants.get(place.identifier)
 }
 
 // =============================================================================
@@ -820,7 +837,7 @@ fn is_reserved_word(s: &[u8]) -> bool {
 }
 
 fn push_units(out: &mut Vec<u16>, s: &bun_ast::E::EString) {
-    if s.is_utf16 {
+    if s.is_utf16() {
         out.extend_from_slice(s.slice16());
     } else {
         out.extend(s.slice8().iter().map(|&b| b as u16));
@@ -866,6 +883,7 @@ fn evaluate_binary_op(
     operator: BinaryOperator,
     lhs: &PrimitiveValue,
     rhs: &PrimitiveValue,
+    pow: fn(f64, f64) -> f64,
 ) -> Option<PrimitiveValue> {
     match operator {
         BinaryOperator::Add => match (lhs, rhs) {
@@ -873,6 +891,9 @@ fn evaluate_binary_op(
                 FloatValue::new(l.value() + r.value()),
             )),
             (PrimitiveValue::String(l), PrimitiveValue::String(r)) => {
+                if l.estring().len() + r.estring().len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
                 match (l.as_bytes(), r.as_bytes()) {
                     (Some(lb), Some(rb)) => {
                         let mut joined = Vec::with_capacity(lb.len() + rb.len());
@@ -919,7 +940,7 @@ fn evaluate_binary_op(
         },
         BinaryOperator::Exponent => match (lhs, rhs) {
             (PrimitiveValue::Number(l), PrimitiveValue::Number(r)) => Some(PrimitiveValue::Number(
-                FloatValue::new(l.value().powf(r.value())),
+                FloatValue::new(pow(l.value(), r.value())),
             )),
             _ => None,
         },
@@ -1021,46 +1042,6 @@ fn js_strict_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
     }
 }
 
-/// Convert a string to a number using JS `ToNumber` semantics.
-/// In JS: `""` → 0, `" "` → 0, `" 42 "` → 42, `"0x1A"` → 26, `"Infinity"` → Infinity.
-fn js_to_number(s: &[u8]) -> f64 {
-    let Ok(s) = core::str::from_utf8(s) else {
-        return f64::NAN;
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return 0.0;
-    }
-    if trimmed == "Infinity" || trimmed == "+Infinity" {
-        return f64::INFINITY;
-    }
-    if trimmed == "-Infinity" {
-        return f64::NEG_INFINITY;
-    }
-    // Handle hex literals (0x/0X)
-    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
-        return match u64::from_str_radix(&trimmed[2..], 16) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    // Handle octal literals (0o/0O)
-    if trimmed.starts_with("0o") || trimmed.starts_with("0O") {
-        return match u64::from_str_radix(&trimmed[2..], 8) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    // Handle binary literals (0b/0B)
-    if trimmed.starts_with("0b") || trimmed.starts_with("0B") {
-        return match u64::from_str_radix(&trimmed[2..], 2) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
-}
-
 fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
     match (lhs, rhs) {
         (PrimitiveValue::Null, PrimitiveValue::Null) => true,
@@ -1081,8 +1062,13 @@ fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
         (PrimitiveValue::Number(n), PrimitiveValue::String(s))
         | (PrimitiveValue::String(s), PrimitiveValue::Number(n)) => {
             // String is coerced to number using JS ToNumber semantics.
-            // Non-ASCII content (UTF-16 storage) cannot be numeric → NaN.
-            let sv = s.as_bytes().map(js_to_number).unwrap_or(f64::NAN);
+            // UTF-16 storage can be a number too: U+00A0 and U+FEFF are whitespace.
+            let sv = match s.as_bytes() {
+                Some(bytes) => bun_core::fmt::js_string_to_number(bytes),
+                None => bun_core::fmt::js_string_to_number(&bun_core::strings::to_utf8_alloc(
+                    s.estring().slice16(),
+                )),
+            };
             let nv = n.value();
             if nv.is_nan() || sv.is_nan() {
                 false
@@ -1109,20 +1095,13 @@ fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
 
 /// ECMAScript ToInt32: convert f64 to i32 with modular (wrapping) semantics.
 fn js_to_int32(n: f64) -> i32 {
-    if n.is_nan() || n.is_infinite() || n == 0.0 {
-        return 0;
-    }
-    // Truncate, then wrap to 32 bits
-    let int64 = (n.trunc() as i64) & 0xFFFFFFFF;
-    // Reinterpret as signed i32
-    if int64 >= 0x80000000 {
-        (int64 as u32) as i32
-    } else {
-        int64 as i32
-    }
+    js_to_uint32(n) as i32
 }
 
 /// ECMAScript ToUint32: convert f64 to u32 with modular (wrapping) semantics.
 fn js_to_uint32(n: f64) -> u32 {
-    js_to_int32(n) as u32
+    if !n.is_finite() {
+        return 0;
+    }
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
 }

@@ -1,7 +1,10 @@
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
+use bun_paths::portable::{self, from_portable_rooted};
+use bun_sys::converted_spelling;
 use enumset::{EnumSet, EnumSetType};
 
 // D042: `options::jsx::{Pragma, Runtime, ImportSource, RUNTIME_MAP, ...}` is
@@ -40,44 +43,44 @@ impl JsonCache {
     #[inline]
     fn parse(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
             &bun_alloc::Arena,
         ) -> Result<bun_ast::Expr, bun_parsers::Error>,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
+    ) -> Option<bun_ast::Expr> {
+        let temp_log = bun_ast::Log::init();
         let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
-        let result = func(source, &mut temp_log, bump).ok();
-        let _ = temp_log.append_to_maybe_recycled(log, source);
-        Ok(result)
+        let result = func(source, &temp_log, bump).ok();
+        temp_log.append_to(log);
+        result
     }
 
     #[inline]
     fn parse_rows(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
         ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
-        let result = func(source, &mut temp_log).ok();
-        let _ = temp_log.append_to_maybe_recycled(log, source);
-        Ok(result)
+    ) -> Option<json_parser::ParsedJson> {
+        let temp_log = bun_ast::Log::init();
+        let result = func(source, &temp_log).ok();
+        temp_log.append_to(log);
+        result
     }
 
     /// Parses tsconfig.json/jsconfig.json source as JSONC into the immutable row AST.
     #[inline]
     pub(crate) fn parse_tsconfig(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
     }
 
@@ -85,9 +88,9 @@ impl JsonCache {
     #[inline]
     pub(crate) fn parse_package_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
     }
 
@@ -96,10 +99,10 @@ impl JsonCache {
     #[inline]
     pub fn parse_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         mode: JsonMode,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         // tsconfig.* and jsconfig.* files are JSON files, but they are not valid JSON files.
         // They are JSON files with comments and trailing commas.
         // Sometimes tooling expects this to work.
@@ -159,10 +162,17 @@ pub struct TSConfigJSON {
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
-    pub emit_decorator_metadata: bool,
-    pub experimental_decorators: bool,
+    pub emit_decorator_metadata: Option<bool>,
+    pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
+    pub(crate) has_compiler_options: bool,
+}
+
+pub(crate) struct PathsWildcardMatch<'a> {
+    pub(crate) prefix: &'a [u8],
+    pub(crate) suffix: &'a [u8],
+    pub(crate) original_paths: &'a [Box<[u8]>],
 }
 
 impl Default for TSConfigJSON {
@@ -176,9 +186,10 @@ impl Default for TSConfigJSON {
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
             preserve_imports_not_used_as_values: Some(false),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
+            emit_decorator_metadata: None,
+            experimental_decorators: None,
             use_define_for_class_fields: None,
+            has_compiler_options: false,
         }
     }
 }
@@ -226,6 +237,67 @@ impl TSConfigJSON {
         !self.base_url.is_empty()
     }
 
+    pub(crate) fn abs_base_url_for_paths(&self) -> &[u8] {
+        // The explicit base URL should take precedence over the implicit base URL
+        // if present. This matters when a tsconfig.json file overrides "baseUrl"
+        // from another extended tsconfig.json file but doesn't override "paths".
+        if self.has_base_url() {
+            &self.base_url
+        } else {
+            &self.base_url_for_paths
+        }
+    }
+
+    pub(crate) fn match_paths_wildcard(&self, path: &[u8]) -> Option<PathsWildcardMatch<'_>> {
+        let mut longest_match: Option<PathsWildcardMatch> = None;
+
+        for (key, original_paths) in self.paths.keys().iter().zip(self.paths.values().iter()) {
+            if let Some(star) = strings::index_of_char_usize(key, b'*') {
+                let prefix = &key[..star];
+                let suffix = &key[star + 1..];
+
+                // Find the match with the longest prefix. If two matches have the same
+                // prefix length, pick the one with the longest suffix. This second edge
+                // case isn't handled by the TypeScript compiler, but we handle it
+                // because we want the output to always be deterministic
+                if path.len() >= prefix.len() + suffix.len()
+                    && path.starts_with(prefix)
+                    && path.ends_with(suffix)
+                    && longest_match.as_ref().is_none_or(|longest| {
+                        (prefix.len(), suffix.len()) > (longest.prefix.len(), longest.suffix.len())
+                    })
+                {
+                    longest_match = Some(PathsWildcardMatch {
+                        prefix,
+                        suffix,
+                        original_paths,
+                    });
+                }
+            }
+        }
+
+        longest_match
+    }
+
+    /// A key other than "*", which is "baseUrl" by another name.
+    pub(crate) fn has_paths_key_for(&self, path: &[u8]) -> bool {
+        self.paths.keys().iter().any(|key| **key == *path)
+            || (self.match_paths_wildcard(path))
+                .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
+    }
+
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
+        }
+    }
+
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
         let mut out = current;
 
@@ -239,6 +311,7 @@ impl TSConfigJSON {
 
         if self.jsx_flags.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
+            out.package_name.clone_from(&self.jsx.package_name);
         }
 
         if self.jsx_flags.contains(JsxField::Runtime) {
@@ -264,10 +337,7 @@ impl TSConfigJSON {
     // "${configDir}" with "./" and then convert it to an absolute path sometimes.
     // We convert it to an absolute path during module resolution, so we shouldn't need to do that here.
     // https://github.com/microsoft/TypeScript/blob/ef802b1e4ddaf8d6e61d6005614dd796520448f8/src/compiler/commandLineParser.ts#L3243-L3245
-    fn str_replacing_templates(
-        input: Box<[u8]>,
-        source: &bun_ast::Source,
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    fn str_replacing_templates(input: Box<[u8]>, source: &bun_ast::Source) -> Box<[u8]> {
         const TEMPLATE: &[u8] = b"${configDir}";
         let mut remaining: &[u8] = &input;
         let mut string_builder = bun_core::StringBuilder {
@@ -286,11 +356,11 @@ impl TSConfigJSON {
 
         // If we didn't find any template variables, return the original string without allocating.
         if remaining.len() == input.len() {
-            return Ok(input);
+            return input;
         }
 
         string_builder.count_z(remaining);
-        string_builder.allocate()?;
+        string_builder.allocate();
 
         remaining = &input;
         while let Some(index) = strings::index_of(remaining, TEMPLATE) {
@@ -304,14 +374,16 @@ impl TSConfigJSON {
 
         let len = string_builder.len - 1;
         let written = string_builder.allocated_slice();
-        Ok(Box::from(&written[..len]))
+        Box::from(&written[..len])
     }
 
+    #[inline(never)]
     pub fn parse(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
+    ) -> Option<Box<TSConfigJSON>> {
+        bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
         // TypeScript compiler.
@@ -321,10 +393,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source).ok().flatten() {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -361,7 +430,7 @@ impl TSConfigJSON {
         if let Some(extends_value) = extends_value {
             if !source.path.is_node_module() {
                 if let Some(str) = extends_value.as_str() {
-                    result.extends = Box::from(str);
+                    result.extends = converted_spelling(str, from_portable_rooted).into();
                 }
             }
         }
@@ -369,6 +438,7 @@ impl TSConfigJSON {
 
         // Parse "compilerOptions"
         if let Some(compiler_opts) = compiler_opts {
+            result.has_compiler_options = true;
             // Single pass over `compilerOptions`' properties; first occurrence
             // of each key wins (matching `asProperty`).
             let mut base_url_v: Option<&bun_ast::E::JsonValue> = None;
@@ -423,23 +493,20 @@ impl TSConfigJSON {
             // Parse "baseUrl"
             if let Some(base_url_prop) = base_url_v {
                 if let Some(base_url) = base_url_prop.as_str() {
-                    result.base_url =
-                        match Self::str_replacing_templates(Box::from(base_url), source) {
-                            Ok(v) => v,
-                            Err(_) => return Ok(None),
-                        };
+                    let base_url = converted_spelling(base_url, from_portable_rooted);
+                    result.base_url = Self::str_replacing_templates(Box::from(base_url), source);
                     has_base_url = true;
                 }
             }
 
             // Parse "emitDecoratorMetadata"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
-                result.emit_decorator_metadata = val;
+                result.emit_decorator_metadata = Some(val);
             }
 
             // Parse "experimentalDecorators"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = experimental_decorators_v {
-                result.experimental_decorators = val;
+                result.experimental_decorators = Some(val);
             }
 
             // Parse "useDefineForClassFields"
@@ -496,7 +563,8 @@ impl TSConfigJSON {
             // Parse "jsxImportSource"
             if let Some(jsx_prop) = jsx_import_source_v {
                 if let Some(str) = jsx_prop.as_str() {
-                    result.jsx.package_name = str.to_vec().into();
+                    result.jsx.package_name =
+                        portable::from_portable_specifier(str).into_owned().into();
                     result.jsx.set_import_source();
                     result.jsx_flags.insert(JsxField::ImportSource);
                 }
@@ -614,13 +682,12 @@ impl TSConfigJSON {
                                         });
                                         if let Some(str_) = item.as_str() {
                                             let item_loc = this_item_loc;
-                                            let str = match Self::str_replacing_templates(
+                                            let str_ =
+                                                converted_spelling(str_, from_portable_rooted);
+                                            let str = Self::str_replacing_templates(
                                                 Box::from(str_),
                                                 source,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(_) => return Ok(None),
-                                            };
+                                            );
                                             // errdefer allocator.free(str) — handled by Drop.
                                             if Self::is_valid_tsconfig_path_pattern(
                                                 &str, log, source, item_loc,
@@ -640,7 +707,7 @@ impl TSConfigJSON {
                                         // (the extends-merge in the resolver) pass the stored slice
                                         // to the allocator, which requires the original length.
                                         values.shrink_to_fit();
-                                        let _ = result.paths.put(Box::from(key), values);
+                                        result.paths.put(Box::from(key), values);
                                     }
                                     // else: Every entry was invalid; nothing to store. `values` drops here.
                                 }
@@ -665,12 +732,12 @@ impl TSConfigJSON {
             debug_assert!(!result.base_url.is_empty());
         }
 
-        Ok(Some(TSConfigJSON::new(result)))
+        Some(TSConfigJSON::new(result))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
@@ -700,7 +767,7 @@ impl TSConfigJSON {
     /// a warning, unless `text` is empty) when `text` is not a dotted chain
     /// of identifiers.
     pub(crate) fn parse_member_expression_for_jsx(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
         text: &[u8],
@@ -735,7 +802,7 @@ impl TSConfigJSON {
 
     pub(crate) fn is_valid_tsconfig_path_no_base_url_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
@@ -764,12 +831,12 @@ impl TSConfigJSON {
         }
 
         // Relative "./" or "../" or ".\\" or "..\\"
-        if c0 == b'.' && (bun_paths::is_sep_any(c1) || (c1 == b'.' && bun_paths::is_sep_any(c2))) {
+        if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
             return true;
         }
 
         // Absolute DOS "c:/" or "c:\\"
-        if c1 == b':' && bun_paths::is_sep_any(c2) {
+        if c1 == b':' && portable::is_sep(c2) {
             match c0 {
                 b'a'..=b'z' | b'A'..=b'Z' => {
                     return true;
@@ -779,7 +846,7 @@ impl TSConfigJSON {
         }
 
         // Absolute unix "/"
-        if bun_paths::is_sep_any(c0) {
+        if portable::is_sep(c0) {
             return true;
         }
 

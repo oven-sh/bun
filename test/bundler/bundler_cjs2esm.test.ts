@@ -33,6 +33,29 @@ describe("bundler", () => {
       stdout: "foo",
     },
   });
+  for (const exported of ["module.exports", "exports"]) {
+    itBundled(`cjs2esm/ConstantUsedOnceByAssignmentTo-${exported}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { sum, quick } from "./lib.js";
+          console.log(sum, quick);
+        `,
+        "/lib.js": /* js */ `
+          function add(a, b) { return a + b; }
+          if (add(1, 1) === 2) {
+            const sum = add(1, 2);
+            ${exported}.sum = sum;
+            const quick = add(sum, 1);
+            ${exported}.quick = quick;
+          }
+        `,
+      },
+      minifySyntax: true,
+      run: {
+        stdout: "3 4",
+      },
+    });
+  }
   itBundled("cjs2esm/ImportNamedFromExportStarCJSModuleRef", {
     files: {
       "/entry.js": /* js */ `
@@ -750,18 +773,26 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  // Bun would start a server for a default export with a `fetch`.
+  itBundled("cjs2esm/EntryPointHasOnlyNamedExports", {
+    files: {
+      "/entry.js": `exports.fetch = url => url`,
+    },
+    runtimeFiles: {
+      "/test.js": `import * as out from "./out.js"; console.log(Object.keys(out).join())`,
+    },
+    cjs2esm: true,
+    run: { file: "/test.js", stdout: "fetch" },
+  });
   itBundled("cjs2esm/ModuleExportsRenamingNoDeopt", {
     files: {
       "/entry.js": /* js */ `
-        eval('exports = { xyz: 123 }; module.exports = { xyz: 456 }');
-        let w = () => [module.exports, module.exports.xyz]; // rewrite to exports, exports.xyz
-        let x = () => [exports, exports.xyz];               // keep as is
+        let w = () => [capture(module.exports), capture(module.exports.xyz)];
+        let x = () => [capture(exports), capture(exports.xyz)];
         console.log(JSON.stringify([w(), x()]));
       `,
     },
-    run: {
-      stdout: '[[{"xyz":123},123],[{"xyz":123},123]]',
-    },
+    capture: ["exports", "exports.xyz", "exports", "exports.xyz"],
   });
   itBundled("cjs2esm/ModuleExportsRenamingAssignDeOpt", {
     files: {
@@ -1387,6 +1418,43 @@ describe("bundler", () => {
       stdout: "helped:x helped:y helped:z true",
     },
   });
+  // `--minify-syntax` rewrites `X["name"]` to `X.name`. The new node is still the
+  // call target or the template tag, so the call still passes `X` as `this`.
+  itBundled("cjs2esm/DefaultImportComputedMemberKeepsThisMinifySyntax", {
+    files: {
+      "/entry.js": /* js */ `
+        import st from "./lib.cjs";
+        console.log(st["parse"]("y"), st["tag"]\`z\`);
+      `,
+      ...thisReadingLib,
+    },
+    cjs2esm: true,
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain('console.log(exports_lib.parse("y"), exports_lib.tag`z`);');
+    },
+    run: {
+      stdout: "helped:y helped:z",
+    },
+  });
+  itBundled("cjs2esm/StarImportComputedMemberKeepsThisMinifySyntax", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log(ns["parse"]("y"), ns["tag"]\`z\`);
+      `,
+      ...thisReadingLib,
+    },
+    cjs2esm: true,
+    minifySyntax: true,
+    onAfterBundle(api) {
+      // Each access keeps a receiver. The printed name of `ns` is not part of this test.
+      expect(api.readFile("/out.js")).toMatch(/console\.log\(\w+\.parse\("y"\), \w+\.tag`z`\);/);
+    },
+    run: {
+      stdout: "helped:y helped:z",
+    },
+  });
   itBundled("cjs2esm/StarImportMethodCallThroughExportStarKeepsThis", {
     files: {
       "/entry.js": /* js */ `
@@ -1509,6 +1577,31 @@ describe("bundler", () => {
       stdout: "helped:in helped:module helped:tag",
     },
   });
+  itBundled("cjs2esm/SelfComputedMemberKeepsThisMinifySyntax", {
+    files: {
+      "/entry.js": /* js */ `
+        import { internal, viaTag } from "./lib.cjs";
+        console.log(internal(), viaTag());
+      `,
+      "/lib.cjs": /* js */ `
+        exports.parse = function (s) { return this._helper(s); };
+        exports._helper = function (s) { return "helped:" + s; };
+        exports.tag = function (strings) { return this._helper(strings[0]); };
+        exports.internal = function () { return exports["parse"]("in"); };
+        exports.viaTag = function () { return exports["tag"]\`tag\`; };
+      `,
+    },
+    cjs2esm: true,
+    minifySyntax: true,
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).toContain('return exports_lib.parse("in");');
+      expect(out).toContain("return exports_lib.tag`tag`;");
+    },
+    run: {
+      stdout: "helped:in helped:tag",
+    },
+  });
   itBundled("cjs2esm/SelfMethodCallWithoutThisBindsDirectly", {
     files: {
       "/entry.js": /* js */ `
@@ -1582,6 +1675,37 @@ describe("bundler", () => {
       stdout: "function",
     },
   });
+  for (const minifySyntax of [false, true]) {
+    // In each of these files `module.exports.a` ends up as 1.
+    const cases = Object.entries({
+      varExports: `module.exports.a = 1; var exports = {}; exports.a = 2`,
+      nestedVarExports: `module.exports.a = 1; { var exports = {} } exports.a = 2`,
+      varModule: `var module = { id: 1, exports: {} }; exports.a = module.id; module.exports.a = 2`,
+      assignedModule: `exports.a = 1; module = { exports: {} }; module.exports.a = 2`,
+      passedModule: `(m => { m.exports = {} })(module); module.exports.a = 1`,
+      evalModule: `eval("module.exports = {}"); module.exports.a = 1`,
+      replacedAfterDeopt: `function f() { module.exports.a = 1 } this.b = 2; module.exports = {}; f()`,
+      unusedThis: `exports.a = 1; this`,
+      proto: `exports.__proto__ = { a: 1 }`,
+      returnAfter: `exports.a = 1; if (!globalThis.never) return; exports.a = 2`,
+      returnBefore: `if (globalThis.never) return; exports.a = 1`,
+      usesArguments: `exports.a = 2; arguments[0].a = 1`,
+      newTarget: `exports.a = new.target ?? 1`,
+      indirectCall: `exports.f = function () { return this === exports ? 2 : 1 }; exports.a = (0, exports.f)()`,
+      indirectAndMethodCall: `exports.f = function () { return this?.f ? 2 : 1 }; exports.b = exports.f(); exports.a = (0, exports.f)()`,
+    });
+    itBundled(`cjs2esm/KeepsCommonJSMeaning${minifySyntax ? "Minify" : ""}`, {
+      files: {
+        "/entry.js": cases
+          .map(([name]) => `import ${name} from "./${name}"; console.log("${name}", ${name}.a)`)
+          .join("\n"),
+        ...Object.fromEntries(cases.map(([name, code]) => [`/${name}.js`, code])),
+      },
+      minifySyntax,
+      bundleWarnings: {},
+      run: { stdout: cases.map(([name]) => `${name} 1`).join("\n") },
+    });
+  }
   // `require()` of a lifted file keeps it in a `__commonJS` wrapper. A call of its own
   // export must not bring an export table for the lifted bindings into the wrapper.
   itBundled("cjs2esm/SelfMethodCallInRequiredFileKeepsExports", {

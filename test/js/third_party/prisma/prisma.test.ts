@@ -22,10 +22,10 @@ for (const type of ["sqlite", "postgres" /*"mssql", "mongodb"*/]) {
   let Client: typeof PrismaClient;
 
   const env_name = `TLS_${type.toUpperCase()}_DATABASE_URL`;
-  let database_url = type !== "sqlite" ? getSecret(env_name) : null;
+  // Every test below is inside `describe.skipIf(isCI)`, so don't ask Buildkite for the secret or
+  // spawn the expensive `prisma generate` / `prisma migrate` subprocesses in CI.
+  let database_url = type !== "sqlite" && !isCI ? getSecret(env_name) : null;
 
-  // Every test below is inside `describe.skipIf(isCI)`, so don't spawn the
-  // expensive `prisma generate` / `prisma migrate` subprocesses in CI.
   Client = isCI
     ? undefined!
     : await generateClient(type, {
@@ -165,7 +165,7 @@ for (const type of ["sqlite", "postgres" /*"mssql", "mongodb"*/]) {
               // console.log(line);
               // await appendFile("rss.csv", line + "\n");
             }
-            const queries = [];
+            const queries: Promise<unknown>[] = [];
             for (let i = 0; i < batchSize; i++) {
               queries.push(prisma.$queryRaw`SELECT 1`);
             }
@@ -264,7 +264,7 @@ for (const type of ["sqlite", "postgres" /*"mssql", "mongodb"*/]) {
 
         expect(usersWithPosts.length).toBe(1);
 
-        expect(async () => await prisma.user.deleteMany({ where: { testId } })).toThrow();
+        await expect(async () => await prisma.user.deleteMany({ where: { testId } })).toThrow();
 
         const deletedPosts = await prisma.post.deleteMany({ where: { testId } });
 
@@ -322,7 +322,7 @@ for (const type of ["sqlite", "postgres" /*"mssql", "mongodb"*/]) {
 
     bunIt("generates client successfully", async () => {
       try {
-        generate(type);
+        (generate as (type: string) => void)(type);
       } catch (err: any) {
         // already generated from previous test, ignore error
         if (err.message.indexOf("EPERM: operation not permitted, unlink") === -1) throw err;

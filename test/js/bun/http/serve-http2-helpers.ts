@@ -23,6 +23,7 @@ export type FixtureOptions = {
   http3?: boolean;
   idleTimeout?: number;
   execArgv?: string[];
+  env?: NodeJS.Dict<string>;
 };
 
 // Not bunRun: that helper ignores stdin and awaits exit, and this server must
@@ -53,7 +54,7 @@ async function spawnFixture(opts: FixtureOptions, dir: ReturnType<typeof tempDir
       ...(opts.http1 === false ? ["--no-http1"] : []),
       ...(opts.http3 ? ["--http3"] : []),
     ],
-    env: bunEnv,
+    env: opts.env ?? bunEnv,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -137,7 +138,11 @@ export class SharedSession {
   }
 }
 
-export type H2Result = { status: number; headers: http2.IncomingHttpHeaders; body: Buffer };
+export type H2Result = {
+  status: number;
+  headers: http2.IncomingHttpHeaders & http2.IncomingHttpStatusHeader;
+  body: Buffer;
+};
 export function request(
   session: http2.ClientHttp2Session,
   headers: http2.OutgoingHttpHeaders,
@@ -149,7 +154,7 @@ export function request(
     const chunks: Buffer[] = [];
     let responseHeaders: http2.IncomingHttpHeaders = {};
     req.on("response", h => (responseHeaders = h));
-    req.on("data", c => chunks.push(c));
+    req.on("data", c => chunks.push(c as Buffer));
     req.on("end", () =>
       resolve({ status: Number(responseHeaders[":status"]), headers: responseHeaders, body: Buffer.concat(chunks) }),
     );
@@ -224,18 +229,25 @@ export class RawH2 {
   closed = false;
 
   static async connect(port: number, secure: boolean, opts: { sendPreface?: boolean; settings?: Buffer } = {}) {
-    const c = new RawH2();
+    let socket!: net.Socket | tls.TLSSocket;
     await new Promise<void>((resolve, reject) => {
       const onErr = (e: Error) => reject(e);
       if (secure) {
-        c.socket = tls.connect({ port, host: "127.0.0.1", ALPNProtocols: ["h2"], rejectUnauthorized: false }, () =>
+        socket = tls.connect({ port, host: "127.0.0.1", ALPNProtocols: ["h2"], rejectUnauthorized: false }, () =>
           resolve(),
         );
       } else {
-        c.socket = net.connect({ port, host: "127.0.0.1" }, () => resolve());
+        socket = net.connect({ port, host: "127.0.0.1" }, () => resolve());
       }
-      c.socket.once("error", onErr);
+      socket.once("error", onErr);
     });
+    return RawH2.over(socket, opts);
+  }
+
+  /** Speaks HTTP/2 over a socket that's already connected (and, for TLS, past its handshake). */
+  static over(socket: net.Socket | tls.TLSSocket, opts: { sendPreface?: boolean; settings?: Buffer } = {}) {
+    const c = new RawH2();
+    c.socket = socket;
     c.socket.on("data", (d: Buffer) => c.onData(d));
     c.socket.on("close", () => {
       c.closed = true;

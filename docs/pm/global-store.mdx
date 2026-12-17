@@ -3,11 +3,9 @@ title: "Global virtual store"
 description: "Install packages once. Every project links to the same copy."
 ---
 
-Every project on your machine depends on the same handful of heavy packages — `typescript`, `next`, `webpack`, `@babel/*`, `react-dom`. Without a shared store, every `node_modules` gets its own copy, and every fresh `bun install` writes them all out again.
+With the global virtual store, Bun writes each package to one shared folder on your machine, and the `node_modules` of every project links to it. A second checkout, a branch worktree or a CI workspace reuses the copy that's already on disk.
 
-The global virtual store changes that to **install once, link everywhere**. Package files live in one shared cache; each project's `node_modules` is a thin tree of symlinks into it. A second checkout, a new branch worktree, a CI workspace — they all point at the copy that's already on disk.
-
-The result: warm installs are roughly **7× faster** (one symlink per package instead of copying every file), and `node_modules` shrinks from hundreds of megabytes per project to a few megabytes of links.
+Installs with a warm cache are about **7× faster**, because Bun creates one symlink per package instead of copying its files. `node_modules` shrinks from hundreds of megabytes to a few megabytes of links.
 
 ## Enabling
 
@@ -28,21 +26,6 @@ BUN_INSTALL_GLOBAL_STORE=1 bun install --linker isolated
 ```
 
 To explicitly opt out (the default), set `globalStore = false` or `BUN_INSTALL_GLOBAL_STORE=0`.
-
-## Why it's fast
-
-Without the global store, the isolated linker calls `clonefileat()` (macOS) or `link()`/`copyfile()` (other platforms) for every package on every install, even when the package cache is warm and `node_modules` is the only thing missing. Profiling a warm install of a 1,400-package fixture on macOS showed the main thread spending **95.4 % of its time inside `clonefileat`**:
-
-```
-Sort by top of stack (bun install --linker isolated, warm cache):
-    clonefileat        891 / 934 samples
-    __openat            15
-    __read_nocancel     10
-```
-
-`clonefileat` on APFS holds a volume-wide kernel lock, so spreading the work across more threads barely helps. Eight threads only improved a 2,830-directory clone from 959 ms to 743 ms. The fix is to not call it at all on the warm path.
-
-With the global store, the warm path is one `access()` (does the global entry exist?) plus one `symlink()` (point the project at it) per package.
 
 ## Benchmarks
 
@@ -104,31 +87,33 @@ project/node_modules/
 └── react -> .bun/react@18.3.1/node_modules/react
 ```
 
-The 16-hex `entry_hash` suffix encodes the entry's **resolved dependency closure**: the package's own store path and tarball integrity, plus the hash of every dependency it links to. Two projects that resolve `react@18.3.1` to the same set of transitive versions share one global directory. A project that resolves a transitive dependency to a different version gets a separate global entry whose dep symlinks point at the right siblings. Packages that participate in a dependency cycle share one hash computed over the whole strongly-connected component. The key is therefore independent of which member a given project's dependency graph happened to reach first.
+An entry's folder name ends in a hash of the package and the versions of everything it links to. Two projects that resolve a package and all of its dependencies to the same versions share one entry. A project that resolves one of them to another version gets an entry of its own. A Bun release that changes what an entry holds makes new entries and leaves the old ones unused.
 
 ## What stays project-local
 
-An entry only lives in the global store when it can be safely shared. Entries fall back to a per-project `node_modules/.bun/<storepath>/` directory when:
+Bun only shares an entry when no project can change it. These packages get a folder of their own in the project's `node_modules/.bun/` instead:
 
-- the package has a **patch** applied via `bun patch` — the patched contents are project-specific;
-- the package is listed in **`trustedDependencies`** (or trusted via `bun add --trust`) — its lifecycle script may mutate the install directory, and a script running through the project symlink would mutate the shared copy;
-- the package, or **any** dependency it links to, is a `workspace:`, `file:`, or `link:` dependency — those resolve to project-local paths that other projects can't see.
+| Package                                                                                             | Why it isn't shared                                                       |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Patched with `bun patch`                                                                            | The patched files belong to one project                                   |
+| In `trustedDependencies`, or a dependency of a trusted package                                      | A lifecycle script could change the shared copy                           |
+| A `workspace:`, `file:` or `link:` dependency, or a package that links to one                       | Those are paths in one project                                            |
+| A library with a peer dependency that the project has `@types` for, like `react` and `@types/react` | TypeScript looks for the types next to the shared copy, where they aren't |
+| Any package, when the path of the cache contains a backslash (macOS and Linux)                      | Node.js can't `import` from such a path                                   |
 
-Ineligibility propagates: if `your-app` depends on `internal-utils` which is a workspace package, `internal-utils` is project-local, and so is every entry that links to it. When an entry loses eligibility between installs (newly patched, newly trusted), Bun detaches it from the global store and rebuilds it project-locally on the next install. The shared entry stays untouched.
+Anything that links to such an entry stays in the project too. When an entry stops being shareable, for example after you patch it, the next install rebuilds it in the project and leaves the shared copy alone.
 
 ## Peer dependencies
 
-Bun folds resolved peer dependencies (required and optional) into each global entry as dep symlinks. These peer dependencies contribute to the entry's hash. Bun synthesizes an implicit `"*"` optional peer for packages that list a name only in `peerDependenciesMeta` without a matching `peerDependencies` entry (matching pnpm and yarn). As a result, a package like `webpack` that declares `webpack-cli` only in `peerDependenciesMeta` still gets a `webpack-cli` symlink in its global entry when one is installed in the project.
+An entry links to the peer dependencies it resolved to, and they count toward its hash. A name listed only in `peerDependenciesMeta` counts as an optional peer, as in pnpm and Yarn: `webpack`, which lists `webpack-cli` only there, still links to `webpack-cli` when the project installs it.
 
 ## Tradeoffs
 
 ### Phantom-dependency fallback
 
-When packages live under the project's `node_modules/.bun/`, Node's module resolution walks up through `node_modules/.bun/node_modules/` — the hidden hoisted layer — before reaching the project root. With the global store, packages realpath into `<cache>/links/`, so that layer is no longer on the resolution path from inside a package.
+A package in the global store can't see the project's `node_modules/.bun/node_modules` fallback folder, because its real path is in `<cache>/links/`. So a package that imports something it never declared in `dependencies`, `peerDependencies` or `peerDependenciesMeta` fails. Add the import to that package's dependencies, or set `globalStore = false`.
 
-In practice this only affects **true phantom dependencies**: a package doing `require('helper')` for something it never declared in `dependencies`, `peerDependencies`, or `peerDependenciesMeta`. If you hit this, add the helper to the consuming package's dependencies (the right fix) or set `globalStore = false`.
-
-[`publicHoistPattern`](/runtime/bunfig#install-publichoistpattern) and [`hoistPattern`](/runtime/bunfig#install-hoistpattern) hoist into the project's `node_modules`, which packages inside the global store can't reach. They still work for resolving hoisted packages from your own source code.
+For the same reason, [`publicHoistPattern`](/runtime/bunfig#install-publichoistpattern) and [`hoistPattern`](/runtime/bunfig#install-hoistpattern) don't reach packages in the global store. They still work for imports from your own code.
 
 ### `node_modules` is mostly symlinks
 
@@ -136,11 +121,17 @@ Tools that scan `node_modules` without following symlinks, or that compare file 
 
 ### Disk usage
 
-Each unique `(package, version, resolved-dependency-set)` triple gets one directory in `<cache>/links/`. Across many projects that's a large net win: one copy on disk instead of one per checkout. But the store does grow over time as new versions and new peer-dependency combinations land. Run `bun pm cache rm` to clear the cache including the global store; the next install repopulates only what that project needs.
+Every package version, with each set of dependency versions it links to, gets one folder in `<cache>/links/`. That's one copy on disk instead of one per checkout, but the store grows as new versions come in. `bun pm cache rm` clears the cache and the global store, and the next install adds back only what that project needs. [`bun pm cache prune`](/pm/cli/pm#cache) removes old downloads but leaves the global store alone.
+
+<Warning>
+  `bun pm cache rm` deletes `<cache>/links/`. Every project that uses the global store symlinks into that directory, so
+  each of them breaks until you run `bun install` in it again. Do not run `bun pm cache rm` to refresh stale registry
+  metadata. Use `bun add <pkg> --force` or `bun update <pkg>` instead. See [Cache](/pm/cli/install#cache).
+</Warning>
 
 ### Concurrency
 
-Multiple `bun install` processes (parallel CI jobs, concurrent workspace builds) may race to populate the same global entry. Each process builds the entire entry (package files, dependency symlinks, bin links) under a private `<entry>.tmp-<random>/` staging directory. As the final step, it renames that directory into place. The loser of the rename sees `EEXIST` and discards its identical staging tree. A writer that crashes mid-build leaves only an unreferenced staging directory that the next install ignores. A published entry is therefore always complete; there is no separate completeness sentinel.
+Several installs can fill the store at the same time, such as parallel CI jobs. Each one builds an entry in a temporary folder and moves it into place when it's complete, so an install never sees a half-written entry, even after another one crashed.
 
 ## Related documentation
 

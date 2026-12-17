@@ -1,5 +1,4 @@
 //! Core AST node payload types and arena-slice helpers.
-#![allow(non_snake_case)]
 
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
@@ -8,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, Index, Ref, Scope, Stmt, symbol};
+use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -73,11 +72,7 @@ impl<T> StoreRef<T> {
     /// constants). Mutation through the resulting `StoreRef` is UB.
     #[inline]
     pub const fn from_static(r: &'static T) -> Self {
-        // SAFETY: `r` is a non-null, aligned, dereferenceable `'static`
-        // reference. Provenance is shared/read-only: the pointee is *never*
-        // written through — `DerefMut` on a `StoreRef` produced here is UB and
-        // callers must not do so (audited: only `Deref`/`get()` reads occur).
-        StoreRef(unsafe { NonNull::new_unchecked(core::ptr::from_ref(r).cast_mut()) })
+        StoreRef(NonNull::from_ref(r))
     }
     /// Borrow the pointee (explicit form of `Deref`).
     #[inline]
@@ -186,10 +181,8 @@ impl StoreStr {
     #[inline]
     pub const fn new(s: &[u8]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&[u8]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_ptr().cast_mut()) };
         StoreStr {
-            ptr,
+            ptr: NonNull::from_ref(s).cast(),
             len: s.len() as u32,
         }
     }
@@ -363,10 +356,8 @@ impl<T> StoreSlice<T> {
     #[inline]
     pub const fn new(s: &[T]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&[T]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_ptr().cast_mut()) };
         StoreSlice {
-            ptr,
+            ptr: NonNull::from_ref(s).cast(),
             len: s.len() as u32,
         }
     }
@@ -377,17 +368,10 @@ impl<T> StoreSlice<T> {
     #[inline]
     pub fn new_mut(s: &mut [T]) -> Self {
         debug_assert!(s.len() <= u32::MAX as usize);
-        // SAFETY: `&mut [T]` always has a non-null data pointer.
-        let ptr = unsafe { NonNull::new_unchecked(s.as_mut_ptr()) };
         StoreSlice {
-            ptr,
+            ptr: NonNull::from_mut(s).cast(),
             len: s.len() as u32,
         }
-    }
-
-    #[inline]
-    pub const fn as_ptr(self) -> *const T {
-        self.ptr.as_ptr()
     }
 
     /// Re-borrow as `&[T]`. Same safety contract as `StoreStr::slice` /
@@ -537,6 +521,8 @@ pub enum ImportItemStatus {
     None,
     /// The linker doesn't report import/export mismatch errors
     Generated,
+    /// Only `emitDecoratorMetadata` reads this import, so a missing export is taken for a type
+    MaybeType,
     /// The printer will replace this import with "undefined"
     Missing,
 }
@@ -570,6 +556,7 @@ impl Default for LocRef {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClauseItem {
     /// The local alias used for the imported/exported symbol in the current module.
     /// For imports: `import { foo as bar }` - "bar" is the alias
@@ -643,11 +630,7 @@ impl NameMinifier {
         }
     }
 
-    pub fn number_to_minified_name(
-        &self,
-        name: &mut Vec<u8>,
-        i_: isize,
-    ) -> core::result::Result<(), bun_alloc::AllocError> {
+    pub fn number_to_minified_name(&self, name: &mut Vec<u8>, i_: isize) {
         name.clear();
         let mut i = i_;
         let mut j = usize::try_from(i.rem_euclid(54)).expect("int cast");
@@ -660,7 +643,6 @@ impl NameMinifier {
             name.extend_from_slice(&self.tail[j..j + 1]);
             i = i.div_euclid(CHAR_FREQ_COUNT as isize);
         }
-        Ok(())
     }
 }
 
@@ -699,6 +681,7 @@ pub struct Catch {
 pub struct Finally {
     pub loc: crate::Loc,
     pub stmts: StmtNodeList,
+    pub body_loc: crate::Loc,
 }
 
 pub struct Case {
@@ -971,7 +954,7 @@ impl DeclaredSymbol {
         ctx: &mut C,
         f: impl Fn(&mut C, Ref),
     ) {
-        let entries = decls.entries.slice();
+        let entries = &decls.entries;
         let is_top_level: &[bool] = entries.items::<"is_top_level", bool>();
         let refs: &[Ref] = entries.items::<"ref_", Ref>();
 
@@ -1011,7 +994,8 @@ pub type DependencyList = bun_alloc::AstVec<Dependency>;
 /// splitting.
 pub struct Part {
     pub stmts: StoreSlice<Stmt>,
-    pub scopes: StoreSlice<*mut Scope>, // TODO: &'bump mut [&'bump mut Scope]
+    /// `start..end` in the module scope's `children`.
+    pub scopes: [u32; 2],
 
     /// Each is an index into the file-level import record list
     pub import_record_indices: PartImportRecordIndices,
@@ -1024,6 +1008,9 @@ pub struct Part {
 
     /// An estimate of the number of uses of all symbols used within this part.
     pub symbol_uses: PartSymbolUseMap,
+
+    /// Those of `symbol_uses` that are calls. The linker subtracts the ones that get inlined.
+    pub symbol_call_uses: crate::StoreSlice<SymbolCallUse>,
 
     /// This tracks property accesses off of imported symbols. We don't know
     /// during parsing if an imported symbol is going to be an inlined enum
@@ -1076,6 +1063,14 @@ pub type PartSymbolPropertyUseMap = ArrayHashMap<
     bun_alloc::AstAlloc,
 >;
 
+#[derive(Clone, Copy)]
+pub struct SymbolCallUse {
+    pub ref_: Ref,
+    pub is_single_non_spread_arg: bool,
+    /// The React Compiler can move the callee out of the call.
+    pub callee_may_move: bool,
+}
+
 /// The reads of one `X.name` in `Part::import_symbol_property_uses`.
 #[derive(Default, Clone, Copy)]
 pub struct PropertyUse {
@@ -1088,10 +1083,11 @@ impl Default for Part {
     fn default() -> Self {
         Self {
             stmts: StoreSlice::EMPTY,
-            scopes: StoreSlice::EMPTY,
+            scopes: [0, 0],
             import_record_indices: PartImportRecordIndices::new_in(bun_alloc::AstAlloc),
             declared_symbols: DeclaredSymbolList::default(),
             symbol_uses: PartSymbolUseMap::default(),
+            symbol_call_uses: crate::StoreSlice::EMPTY,
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,
@@ -1216,6 +1212,15 @@ pub mod math {
     #[inline]
     pub fn pow(x: f64, y: f64) -> f64 {
         Bun__JSC__operationMathPow(x, y)
+    }
+
+    /// `**` with the digits of libm, for what is compared with a program that has them. libm answers 1 where
+    /// JavaScript has NaN: `1 ** NaN`, `(-1) ** Infinity`.
+    pub fn libm_pow(base: f64, exponent: f64) -> f64 {
+        if base.abs() == 1.0 && !exponent.is_finite() {
+            return f64::NAN;
+        }
+        base.powf(exponent)
     }
 }
 // ─── from bun_bundler::v2::MangledProps ─────────────────────────────────────

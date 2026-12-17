@@ -1,5 +1,5 @@
 // Tier-0 leaf crate: pure Win32 typedefs/consts/externs over `core` only.
-// `no_std` so the standalone `bun_shim_impl.exe` (which depends on nothing
+// `no_std` so the standalone `bun-shim-impl.exe` (which depends on nothing
 // else from the workspace) links without the Rust runtime / CRT (no libc).
 #![no_std]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
@@ -8,10 +8,6 @@ pub mod externs;
 // Surface the tier-0 typedefs/consts/externs at the crate root so
 // `bun_sys::windows`'s `pub use bun_windows_sys::Foo;` re-exports resolve.
 pub use externs::*;
-
-// `bun.windows.libuv` is NOT re-exported here — this is the bottom-tier Win32
-// externs crate and must stay leaf. The `bun.windows.libuv` alias lives in the
-// higher-tier `bun_sys::windows` module (`pub use bun_libuv_sys as libuv`).
 
 /// `NTSTATUS` value namespace (`ntstatus.h`). The `NTSTATUS` newtype carries
 /// these as associated consts, but `bun_sys::windows` glob-imports them as

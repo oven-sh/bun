@@ -1755,10 +1755,7 @@ impl Disk {
 
     fn compile_schema(&self, path: &[u8], text: &[u8]) -> Cow<'static, [u8]> {
         // `already_read` has what a schema compiles to, not the schema.
-        let read = |path: &[u8]| match self.read_as_written(&from_native(path)) {
-            Some(text) => Ok(Some(text.into_owned())),
-            None => bun_protobuf::read_from_disk(path),
-        };
+        let read = |path: &[u8]| self.read_imported_schema(path);
         let options = bun_protobuf::Options {
             target: bun_protobuf::Target::Bun,
             read: &read,
@@ -1772,6 +1769,20 @@ impl Disk {
                 Cow::Borrowed(b"export {};")
             }
         }
+    }
+
+    /// `path` is a native path.
+    pub fn read_imported_schema(&self, path: &[u8]) -> bun_protobuf::Read {
+        if let Some(before_read) = &self.before_read {
+            let path = from_native(path);
+            // A watcher can open it, which waits for the writer of a named pipe.
+            let kind = stat(&path).map(|it| bun_sys::kind_from_mode(it.st_mode as _));
+            if let None | Some(EntryKind::File | EntryKind::Directory) = kind {
+                before_read(&path);
+            }
+        }
+        let bytes = bun_protobuf::read_from_disk(path)?;
+        Ok(bytes.map(|bytes| decoded(bytes, false).into_owned()))
     }
 
     fn read_as_written(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {

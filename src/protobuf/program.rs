@@ -105,6 +105,10 @@ pub(crate) fn load(
         schema,
         imports: Vec::new(),
     }];
+    // Links can give a file any number of names.
+    const MAX_FILES: usize = 4096;
+    const MAX_BYTES: usize = 256 << 20;
+    let mut bytes = 0;
     let mut next = ROOT;
     while next < files.len() {
         let is_well_known = matches!(files[next].origin, Origin::WellKnown(_));
@@ -118,14 +122,19 @@ pub(crate) fn load(
                 false => Ok(None),
             };
             let LoadedFile { origin, text, .. } = &files[next];
-            let found = found.map_err(|failure| locate(next, origin, text, failure))?;
-            let Some((origin, text)) = found else {
+            let at_import = |failure| locate(next, origin, text, failure);
+            let Some((origin, text)) = found.map_err(at_import)? else {
                 imports.push(None);
                 continue;
             };
             if let Some(loaded) = files.iter().position(|file| file.origin == origin) {
                 imports.push(Some(loaded));
                 continue;
+            }
+            bytes += text.len();
+            if files.len() > MAX_FILES || bytes > MAX_BYTES {
+                let message = format!("More than {MAX_FILES} files or 256 MiB are imported");
+                return Err(at_import(Failure::new(import.path.span, message)));
             }
             let schema = parser::parse(&text)
                 .map_err(|failure| locate(files.len(), &origin, &text, failure))?;

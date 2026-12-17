@@ -264,7 +264,7 @@ Fields and methods are in `lowerCamelCase`. A name that collides with another na
 
 ### Imports
 
-Bun looks for an imported schema in the directory of the importing file, then in each directory above it. The well-known types `any`, `api`, `duration`, `empty`, `field_mask`, `source_context`, `struct`, `timestamp`, `type` and `wrappers` are built in, as plain messages. An import that is not found is an error only if a type is missing, so files that declare only options, such as `google/api/annotations.proto`, can be absent.
+Bun looks for an imported schema in the directory of the importing file, then in each directory above it. It has to be a regular file of at most 64 MiB. The well-known types `any`, `api`, `duration`, `empty`, `field_mask`, `source_context`, `struct`, `timestamp`, `type` and `wrappers` are built in, as plain messages. An import that is not found is an error only if a type is missing, so files that declare only options, such as `google/api/annotations.proto`, can be absent.
 
 ### Types in your editor
 

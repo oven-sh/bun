@@ -373,9 +373,13 @@ impl<'a> PluginModules<'a> {
             None => self.schemas.insert_ref(path.to_vec(), OnceLock::new()),
         };
         let compiled = cell.get_or_init(|| {
-            let read = |path: &[u8]| match self.disk.read(&from_native(path)) {
-                Some(text) => Ok(Some(text.into_owned())),
-                None => bun_protobuf::read_from_disk(path),
+            let read = |path: &[u8]| {
+                let host_path = from_native(path);
+                let in_memory_path = to_path(&host_path, self.disk.case_sensitivity());
+                match self.in_memory_files.get(&*in_memory_path) {
+                    Some(contents) => Ok(Some(contents.to_vec())),
+                    None => self.disk.read_imported_schema(path),
+                }
             };
             let log = Log::init();
             let options = bun_protobuf::Options {

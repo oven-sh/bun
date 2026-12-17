@@ -937,7 +937,7 @@ pub(crate) fn read_imported_schema(
 ) -> bun_protobuf::Read {
     let read = bun_protobuf::read_from_disk(path);
     if let Some(watcher) = watcher
-        && !matches!(read, Ok(None))
+        && !matches!(read, Ok(None) | Err(bun_protobuf::NOT_A_FILE))
         && !strings::contains(path, b"node_modules")
     {
         watcher.add_file_by_path_slow(path);

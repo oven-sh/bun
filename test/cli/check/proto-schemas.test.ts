@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { unsupported } from "../../aot/harness/compiler";
 
 async function check(files: Record<string, string>, compilerOptions: object, ...args: string[]) {
   const tsconfig = {
@@ -233,7 +234,7 @@ test.concurrent("--loader decides what is a schema", async () => {
 
 test.concurrent.each([
   "check",
-  "check --aot main.ts",
+  ...(unsupported ? [] : ["check --aot main.ts"]),
   "--check",
   "run --check",
   "lint --type-aware --type-check main.ts",
@@ -265,7 +266,7 @@ test.concurrent("bun check says what is wrong with [loader]", async () => {
   expect(exitCode).toBe(1);
 });
 
-test.concurrent("the rest of [loader] hides no error from bun check --aot", async () => {
+test.concurrent.skipIf(unsupported)("the rest of [loader] hides no error from bun check --aot", async () => {
   const files = {
     "main.ts": `import { a } from "./a.foo";\nexport const n: string = a;\n`,
     "a.foo": `export const a: number = 1;\n`,

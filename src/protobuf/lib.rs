@@ -74,11 +74,32 @@ pub fn compile_or_log(
     module.map_err(|error| error.add_to(log, path, schema)).ok()
 }
 
+/// Why a named pipe, a socket or a device is not read.
+pub const NOT_A_FILE: &[u8] = b"it is not a regular file";
+
 pub fn read_from_disk(path: &[u8]) -> Read {
-    match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
-        Ok(text) => Ok(Some(text)),
+    use bun_sys::{EntryKind, Fd, File, O};
+    const MAX_SIZE: usize = 64 << 20;
+    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+    let file = match File::openat(Fd::cwd(), path, O::RDONLY | O::NONBLOCK, 0) {
+        Ok(file) => file,
         // A directory far above the project may refuse to be searched.
-        Err(_) if !bun_sys::exists_z(&bun_paths::Path::from(path)) => Ok(None),
-        Err(error) => Err(error.name()),
+        Err(_) if !bun_sys::exists_z(&bun_paths::Path::from(path)) => return Ok(None),
+        Err(error) => return Err(error.name()),
+    };
+    let found = file.stat().map_err(|error| error.name())?;
+    match bun_sys::kind_from_mode(found.st_mode as _) {
+        EntryKind::File => {}
+        EntryKind::Directory => return Err(b"EISDIR"),
+        _ => return Err(NOT_A_FILE),
     }
+    // Files in `/proc` have more than their size says.
+    let (mut text, mut part) = (Vec::new(), vec![0; 16 << 10]);
+    while text.len() <= MAX_SIZE {
+        match file.read(&mut part).map_err(|error| error.name())? {
+            0 => return Ok(Some(text)),
+            count => text.extend_from_slice(&part[..count]),
+        }
+    }
+    Err(b"it is larger than 64 MiB")
 }

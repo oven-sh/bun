@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
+import { chmodSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { unsupported } from "../../../../aot/harness/compiler";
 import * as editions from "./editions.proto";
 import * as names from "./names.proto";
 import { Closed, Defaults, Legacy, Required } from "./proto2.proto";
@@ -510,6 +513,68 @@ describe("a mistake in a schema", () => {
     const { stderr, exitCode } = await run(files, "-p", `require("./app/a.proto")`);
     expect(stderr).toMatch(/error: Cannot read ".*b\.proto": E[A-Z]+\n\s+at .*a\.proto:2:8/);
     expect(exitCode).toBe(1);
+  });
+
+  describe.each(["main.ts", "build main.ts", "check main.ts", ...(unsupported ? [] : ["check --aot main.ts"])])(
+    "bun %s ends",
+    command => {
+      async function importing(name: string, prepare: (dir: string) => void = () => {}) {
+        using dir = tempDir("proto-endless", {
+          "main.ts": `import "./a.proto";\n`,
+          "a.proto": `${proto3}import public "${name}";`,
+        });
+        prepare(String(dir));
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...command.split(" ")],
+          cwd: String(dir),
+          env: bunEnv,
+          stderr: "pipe",
+          timeout: 30_000,
+          killSignal: "SIGKILL",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { error: /\berror:? (?:Cannot read ".*": )?(.*)/.exec(stdout + stderr)?.[1], exitCode };
+      }
+      const fails = (error: string) => ({ error, exitCode: 1 });
+      const sized = (size: number) => (dir: string) => {
+        writeFileSync(join(dir, "b.proto"), `${proto3}//`);
+        truncateSync(join(dir, "b.proto"), size);
+      };
+
+      // Windows has neither in its file system.
+      test.concurrent.skipIf(isWindows)("if a named pipe or a device is imported", async () => {
+        const pipe = (dir: string) => mkfifo(join(dir, "pipe"));
+        expect(await importing("pipe", pipe)).toEqual(fails("it is not a regular file"));
+        expect(await importing("dev/null")).toEqual(fails("it is not a regular file"));
+        expect(await importing("pipe/", pipe)).toEqual({ error: undefined, exitCode: 0 });
+      });
+
+      test.concurrent("if a large file is imported", async () => {
+        expect(await importing("b.proto", sized(2 ** 26 + 1))).toEqual(fails("it is larger than 64 MiB"));
+      });
+
+      test.concurrent.skipIf(!isLinux)("if a file has more than its size says", async () => {
+        expect(await importing("proc/self/pagemap")).toEqual(fails("it is larger than 64 MiB"));
+      });
+
+      test.concurrent.skipIf(isWindows)("if links give a file names without end", async () => {
+        const links = (dir: string) => {
+          writeFileSync(join(dir, "b.proto"), `${proto3}import public "c/b.proto"; import public "d/b.proto";`);
+          for (const name of ["c", "d"]) symlinkSync(".", join(dir, name));
+        };
+        expect(await importing("b.proto", links)).toEqual(fails("More than 4096 files or 256 MiB are imported"));
+      });
+    },
+  );
+
+  test.concurrent.skipIf(isWindows || process.getuid?.() === 0)("an import without permission says so", async () => {
+    using dir = tempDir("proto-eacces", {
+      "app/a.proto": `${proto3}import "b.proto";`,
+      "app/b.proto": "",
+      "b.proto": "",
+    });
+    chmodSync(join(String(dir), "app/b.proto"), 0);
+    expect(() => require(join(String(dir), "app/a.proto"))).toThrow(/Cannot read ".*b\.proto": EACCES/);
   });
 
   test.concurrent("names the imports that were not found, if a type is missing", async () => {

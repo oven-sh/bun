@@ -1156,7 +1156,7 @@ static bool positionOfAwait(JSC::JSGlobalObject* globalObject, JSC::CyclicModule
 // Whether a checkpoint has something to run: a scheduled tick, a queued microtask, or a rejection that is still to be reported.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__hasJobsForCheckpoint(Zig::GlobalObject* globalObject)
 {
-    auto* nextTickQueue = globalObject->m_nextTickQueue.get();
+    auto* nextTickQueue = Bun::JSNextTickQueue::ofCurrentThread(globalObject);
     return (nextTickQueue && !nextTickQueue->isEmpty()) || !globalObject->vm().defaultMicrotaskQueue().isEmpty() || globalObject->hasRejectedPromisesToReport();
 }
 

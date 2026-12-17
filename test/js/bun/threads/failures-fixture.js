@@ -324,6 +324,29 @@ const scenarios = {
     const { promise, reject } = Promise.withResolvers();
     new Thread(() => (setImmediate(() => new Thread(reject, error)), promise)).join();
   },
+  "a listener for rejections queues a job"() {
+    const [job, waitsFor] = process.argv.slice(3);
+    new Thread(() => {
+      const mayEnd = new Latch();
+      const timer = waitsFor === "a timer" && setTimeout(fail, 2 ** 30);
+      const server = waitsFor === "a server" && Bun.serve({ port: 0, fetch: fail });
+      if (waitsFor === "asyncJoin()") new Thread(() => mayEnd.wait()).asyncJoin();
+      // Many times, because any wakeup of the loop also runs the job.
+      let left = 100;
+      function next() {
+        if (left--) return void setImmediate(() => void Promise.reject(error));
+        console.log("done");
+        clearTimeout(timer);
+        if (server) server.stop();
+        mayEnd.open();
+      }
+      const awaits = async () => (await null, next());
+      const listeners = { "awaits": awaits, "calls nextTick()": () => process.nextTick(next), "throws": fail };
+      process.on("unhandledRejection", listeners[job]);
+      if (job === "throws") process.on("uncaughtException", awaits);
+      next();
+    });
+  },
   "the main thread joins": () => joinAndHandleLate(failLater),
   "a thread joins": () => new Thread(joinAndHandleLate, failLater),
   "a joiner returns it": () => joinAndHandleLate(() => new Thread(failLater).join()),

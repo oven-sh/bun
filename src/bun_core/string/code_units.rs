@@ -278,13 +278,6 @@ impl<'a> EncodedSlice<'a> {
         }
     }
 
-    pub fn last_index_of_ascii(self, character: u8) -> Option<usize> {
-        match self.code_units() {
-            CodeUnits::U8(units) => strings::last_index_of_char_t(units, character),
-            CodeUnits::U16(units) => strings::last_index_of_char_t(units, character.into()),
-        }
-    }
-
     /// What comes before and after the first `separator`.
     #[inline]
     pub fn split_once_ascii(self, separator: u8) -> Option<(Self, Self)> {

@@ -8,8 +8,8 @@ import { built, spawned } from "./harness/commands";
 import { test } from "./supported";
 
 const headerSize = 40;
-// One for the program, and two for each of thirty cuts.
-const leastFreeSlots = 61;
+// Tools that start a program through Detours handle no more.
+const mostSections = 32;
 
 function sectionTableOf(path: string) {
   const bytes = Buffer.alloc(4096);
@@ -48,7 +48,7 @@ const describeTable = (name: string, table: ReturnType<typeof sectionTableOf>) =
 test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", () => {
   const table = sectionTableOf(bunExe());
   console.error(describeTable("bun", table));
-  expect(table.freeSlots).toBeGreaterThanOrEqual(leastFreeSlots);
+  expect(table.count + table.freeSlots).toBeGreaterThanOrEqual(mostSections);
 });
 
 test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--trim"]]])(
@@ -63,7 +63,10 @@ test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--tri
     );
     if (flags.includes("--trim") && build.stderr.includes("this build of Bun doesn't support --trim")) return;
     built(build);
-    console.error(describeTable(`bun build --compile ${flags.join(" ")}`, sectionTableOf(join(folder, "program.exe"))));
+    const executable = join(folder, "program.exe");
+    const table = sectionTableOf(executable);
+    console.error(describeTable(`bun build --compile ${flags.join(" ")}, ${Bun.file(executable).size} bytes`, table));
+    expect(table.count).toBeLessThanOrEqual(mostSections);
     const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
     expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
   },

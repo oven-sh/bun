@@ -166,7 +166,8 @@ const debugEntryBytes = 28;
 const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
 const canBeRead = 0x4000_0000;
-const maxSectionCount = 96;
+// Tools that start a program through Detours handle no more.
+const maxSectionCount = 32;
 const cutSectionName = ".trimmed";
 export const stateBytes = 536;
 export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];

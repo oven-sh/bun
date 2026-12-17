@@ -14,6 +14,8 @@ use crate::pe::{
 use crate::{Error, read_struct, write_struct};
 
 const MAX_SECTIONS: usize = 96;
+/// Tools that start a program through Detours handle no more.
+pub(crate) const MAX_SECTIONS_FOR_DETOURS: usize = 32;
 // The hole, and the piece behind it.
 const SLOTS_FOR_A_CUT: usize = 2;
 const MIN_CUT_ALIGNMENT: u64 = 4096;
@@ -579,7 +581,10 @@ fn create_new_sections(headers: &Headers, cuts: &[AddressRange]) -> Result<Vec<N
             .sort_by_number(|new_section| new_section.header.virtual_address);
     }
     join_holes_that_touch(&mut new_sections);
-    if new_sections.len() + slots_kept_for_a_program(&headers.sections) > MAX_SECTIONS {
+    let kept_slots = slots_kept_for_a_program(&headers.sections);
+    let max_sections =
+        (headers.sections.len() + kept_slots).clamp(MAX_SECTIONS_FOR_DETOURS, MAX_SECTIONS);
+    if new_sections.len() + kept_slots > max_sections {
         return Err(ImageError::TooManyCuts.into());
     }
     Ok(new_sections)
@@ -815,7 +820,7 @@ fn slots_kept_for_the_end_of_the_function_table(headers: &Headers) -> usize {
 fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
     let room_end = (headers.sections.first()).map_or(0, |first| first.virtual_address as usize);
     let room = room_end.saturating_sub(headers.layout.section_headers_offset);
-    let slots = MAX_SECTIONS.min(room / size_of::<SectionHeader>());
+    let slots = MAX_SECTIONS_FOR_DETOURS.min(room / size_of::<SectionHeader>());
     slots.saturating_sub(section_count + slots_kept_for_a_program(&headers.sections))
 }
 

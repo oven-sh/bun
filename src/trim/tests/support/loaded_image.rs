@@ -17,7 +17,8 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_UUID: u32 = 0x1b;
 const LC_MAIN: u32 = 0x8000_0028;
 
-const PE_MAX_SECTIONS: usize = 96;
+/// Windows takes 96. Tools that start a program through Detours take no more than this.
+const PE_MAX_SECTIONS: usize = 32;
 const PE_SECTION_BYTES: usize = 40;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const PE_REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
@@ -463,7 +464,7 @@ fn load_pe(file: &[u8]) -> LoadedImage {
     let count = u16_at(file, header + 6) as usize;
     assert!(
         count <= PE_MAX_SECTIONS,
-        "Windows does not load {count} sections"
+        "{count} sections are more than Detours handles"
     );
     let optional = header + 24;
     let table = optional + u16_at(file, header + 20) as usize;

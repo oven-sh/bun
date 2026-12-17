@@ -389,7 +389,10 @@ const cases: Record<string, () => unknown> = {
   },
 
   "SQLite connections belong to their thread"() {
-    for (const Connection of [Database, DatabaseSync]) {
+    // Except those of bun:sqlite on the main thread: see sqlite.test.ts.
+    new Thread(check, Database).join();
+    check(DatabaseSync);
+    function check(Connection: typeof Database | typeof DatabaseSync) {
       const db = new Connection(":memory:");
       const statement = db.prepare("select 1 as one");
       refusedElsewhere(

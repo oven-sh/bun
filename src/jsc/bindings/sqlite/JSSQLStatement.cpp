@@ -50,6 +50,7 @@
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include "BunString.h"
 #include "BunJSThreads.h"
+#include <JavaScriptCore/ThreadAPI.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
@@ -117,6 +118,7 @@ public:
 using Bun::outPtr;
 using Bun::SqlitePtr;
 using Bun::SqliteSharedCache::CheckedSQL;
+using Bun::SqliteSharedCache::Tokens;
 
 // Another Thread of this VM would wait for one without parking.
 static thread_local unsigned numberOfHeldSqliteMutexes;
@@ -238,8 +240,10 @@ static bool tryLetOtherThreadsOfVMRun(Seconds duration)
     ++Bun::numberOfThreadsParkedInSqlite;
     // An event ends the wait early, and the busy handler adds up what it has asked for.
     MonotonicTime deadline = MonotonicTime::now() + duration;
-    while (JSC::ThreadScheduler::waitForEvents(*vm, -1, duration) && !vm->hasPendingTermination() && (duration = deadline - MonotonicTime::now()) > 0_s) {
-    }
+    JSC::ThreadScheduler::waitWithLocksSetAside(*vm, [&] {
+        while (JSC::ThreadScheduler::waitForEvents(*vm, -1, duration) && !vm->hasPendingTermination() && (duration = deadline - MonotonicTime::now()) > 0_s) {
+        }
+    });
     --Bun::numberOfThreadsParkedInSqlite;
     return true;
 }
@@ -264,7 +268,7 @@ extern "C" void Bun__initializeSQLite()
     std::call_once(onceFlag, [] {
         // Statistics put one process-wide mutex around every malloc and free.
         sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
-        // A connection is only used by the thread that opened it, so it gets a mutex only with SQLITE_OPEN_FULLMUTEX.
+        // A connection is only used by one thread at a time, so it gets a mutex only with SQLITE_OPEN_FULLMUTEX.
         sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
         enableFastMallocForSQLite();
         if (JSC::threadsEnabled()) {
@@ -304,8 +308,12 @@ static constexpr int DEFAULT_SQLITE_FLAGS = SQLITE_OPEN_READWRITE | SQLITE_OPEN_
 static constexpr unsigned int DEFAULT_SQLITE_PREPARE_FLAGS = SQLITE_PREPARE_PERSISTENT;
 static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NORMALIZE | SQLITE_PREPARE_NO_VTAB;
 
-#define CHECK_THIS                                                                                               \
-    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, castedThis)) [[unlikely]]                               \
+#define CHECK_THIS     \
+    ConnectionUse use; \
+    CHECK_THIS_FOR(use)
+
+#define CHECK_THIS_FOR(use)                                                                                      \
+    if (JSC::threadsEnabled() && !use.begin(lexicalGlobalObject, castedThis)) [[unlikely]]                       \
         return {};                                                                                               \
     if (!castedThis) [[unlikely]] {                                                                              \
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s)); \
@@ -332,10 +340,111 @@ class JSSQLStatement;
 static ASCIILiteral finalizedMessage(const JSSQLStatement* statement);
 }
 
+// With threads, they take turns at a connection that the main thread has opened. A turn is one call, and goes on for as long as a
+// transaction or an iterator is open. Only the thread that is in a call touches SQLite, the connection and its statements.
+class SharedConnection {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SharedConnection);
+
+public:
+    using ThreadID = uint64_t;
+    static constexpr ThreadID nobody = 0;
+
+    explicit SharedConnection(VersionSqlite3& connection)
+        : m_connection(connection)
+    {
+    }
+
+    // Parks. False with an exception pending.
+    bool enter(JSC::JSGlobalObject*);
+    // If another thread is in a call, that one closes the connection when it leaves.
+    bool tryEnterToClose(JSC::VM&);
+    void leave();
+    bool isKeptBy(ThreadID thread)
+    {
+        Locker locker { lock };
+        return m_keeper == thread;
+    }
+
+    // Between enter() and leave(). False with an exception pending.
+    void didPrepare(sqlite3_stmt*);
+    bool willBind(JSC::JSGlobalObject*, JSC::ThrowScope&, WebCore::JSSQLStatement*, JSC::JSValue arguments);
+    bool willRun(JSC::JSGlobalObject*, JSC::ThrowScope&, sqlite3_stmt*);
+    void didOpenCursor(WebCore::JSSQLStatement*);
+    void didAddFunction() { m_hasFunctions = true; }
+    void setHasHook(bool hasHook) { m_hasHook = hasHook; }
+    void willOnlyCallSQLite() { m_isOnlyInSQLite.store(m_depth == 1 && !m_hasFunctions && !m_hasHook, std::memory_order_relaxed); }
+    // Whether the file of this ATTACH or VACUUM INTO, which has just been prepared, could turn out to be a shared cache.
+    bool hasUncheckedFile(sqlite3_stmt* stmt) const { return m_caller == mainThread && CheckedSQL::wouldNeedCheck(sqlite3_sql(stmt)); }
+
+    // These cannot wait. They leave their work to the thread that is in a call, if there is one.
+    void didCollect(WebCore::JSSQLStatement*);
+    void didCollectDatabase();
+    void didAbandonRun(WebCore::JSSQLStatement*, int runCount);
+    static void didEndThread(Bun::ThreadState&);
+
+    // Also guards VersionSqlite3::statements, and keeps those cells from being destroyed.
+    WTF::Lock lock;
+
+private:
+    static constexpr ThreadID mainThread = 1;
+    // Whoever is in requestCleanup(). It can come between two calls of a turn.
+    static constexpr ThreadID cleaner = 2;
+    static constexpr ThreadID unknownThread = std::numeric_limits<ThreadID>::max();
+    static ThreadID currentThread(JSC::VM& vm) { return vm.isThreadVM() ? cleaner + JSC::ThreadScheduler::becomeOwner(vm) : mainThread; }
+    static constexpr Seconds defaultPatience = 5_s;
+
+    bool waitForTurn(JSC::VM&, ThreadID) WTF_REQUIRES_LOCK(lock);
+    void wakeNext();
+    void readBusyTimeout();
+    void switchTo(JSC::VM&, ThreadID);
+    void requestCleanup(const auto& note);
+    void cleanUp() WTF_REQUIRES_LOCK(lock);
+    bool isFreeFor(ThreadID thread) const { return !m_caller && (!m_keeper || m_keeper == thread); }
+
+    VersionSqlite3& m_connection;
+
+    // Under the lock.
+    ThreadID m_caller { nobody };
+    // It has the transaction and the cursors.
+    ThreadID m_keeper { nobody };
+    Vector<WebCore::JSSQLStatement*> m_cursors;
+    struct Waiter {
+        ThreadID thread;
+        Ref<JSC::ThreadWaiter> sleeper;
+    };
+    Vector<Waiter> m_waiters;
+    // Since when the current turn has kept a thread waiting. Zero if it has not.
+    MonotonicTime m_contendedSince;
+    // A switch of threads costs more than most calls, so the queue is only served once in a while.
+    MonotonicTime m_endOfOvertaking;
+    Seconds m_patience { defaultPatience };
+    Vector<SqlitePtr<sqlite3_stmt>> m_collected;
+    Vector<ThreadID> m_endedThreads;
+    Vector<std::pair<WebCore::JSSQLStatement*, int>> m_abandonedRuns;
+    bool m_mustClose { false };
+
+    // The rest of the call runs no script, so it cannot be waiting for a waiter.
+    std::atomic<bool> m_isOnlyInSQLite { false };
+    std::atomic<bool> m_mayHaveSharedCache { false };
+    std::atomic<bool> m_wasUsedByThread { false };
+    std::atomic<bool> m_wasCollected { false };
+
+    // The caller's.
+    unsigned m_depth { 0 };
+    ThreadID m_lastCaller { mainThread };
+    ThreadID m_lastWriter { nobody };
+    HashMap<ThreadID, int64_t> m_lastInsertRowids;
+    bool m_hasFunctions { false };
+    bool m_hasHook { false };
+    bool m_mayHaveNewTimeout { false };
+    // Never cleared: the code of that transaction may go on at any time and on any thread, where each write would be committed by itself.
+    bool m_hasLostTransaction { false };
+};
+
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(VersionSqlite3);
 
 // One connection. Its Database's JSSQLDatabase cell and each of its JSSQLStatements hold a reference; the last one closes it.
-class VersionSqlite3 final : public WTF::RefCounted<VersionSqlite3> {
+class VersionSqlite3 final : public Bun::SharedRefCounted<VersionSqlite3> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(VersionSqlite3, VersionSqlite3);
 
 public:
@@ -343,9 +452,12 @@ public:
     ~VersionSqlite3();
 
     SqlitePtr<sqlite3> db;
+    // Null if only the thread that opened it may use it.
+    std::unique_ptr<SharedConnection> shared;
     const uint32_t seat { Bun__JSThreads__currentSeat() };
     // The VM (main thread or worker) that opened this connection. Its sqliteDatabases()[liveIndex] is this record.
-    JSC::VM* const vm;
+    // Null after leaveVM().
+    JSC::VM* vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
     const WebCore::ScriptExecutionContextIdentifier graphContext;
     WTF::HashSet<WebCore::JSSQLStatement*> statements;
@@ -368,6 +480,15 @@ public:
     bool mayOrphanStatements = false;
 
     sqlite3* handle() const { return closed ? nullptr : db.get(); }
+
+    void leaveVM();
+
+    ALWAYS_INLINE std::unique_lock<WTF::Lock> lockStatements()
+    {
+        if (shared) [[unlikely]]
+            return std::unique_lock { shared->lock };
+        return {};
+    }
 
     // The image that Database.deserialize() gave to SQLite. The collector's threads call this.
     size_t extraMemorySize() const { return db ? deserializedSize : 0; }
@@ -395,6 +516,8 @@ private:
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(VersionSqlite3);
 
+static void watchForTransactions(Bun::ThreadState&);
+
 Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, SqlitePtr<sqlite3>&& handle, size_t deserializedSize)
 {
     static std::atomic<uint64_t> nextHandleNumber { 0 };
@@ -407,19 +530,21 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
     if (Bun::isSpawnedThread(vm)) [[unlikely]] {
         Bun__JSThreads__willUseEventLoop();
         record->mayOrphanStatements = true;
-        Bun::threadState(vm)->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
-        Bun::threadState(vm)->isInTransactionOfBunSQLite = [](JSC::VM& vm) {
-            return WebCore::clientData(vm)->sqliteDatabases().containsIf([](auto* record) {
-                return record->seat == Bun__JSThreads__currentSeat() && record->db && !sqlite3_get_autocommit(record->db.get());
-            });
-        };
-    }
+        watchForTransactions(*Bun::threadState(vm));
+    } else if (JSC::threadsEnabled()) [[unlikely]]
+        record->shared = makeUnique<SharedConnection>(record.get());
     return record;
 }
 
 VersionSqlite3::~VersionSqlite3()
 {
-    auto& live = WebCore::clientData(*vm)->sqliteDatabases();
+    if (vm)
+        leaveVM();
+}
+
+void VersionSqlite3::leaveVM()
+{
+    auto& live = WebCore::clientData(*std::exchange(vm, nullptr))->sqliteDatabases();
     auto* last = live.takeLast();
     if (last != this) {
         live[liveIndex] = last;
@@ -445,8 +570,12 @@ extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 // Not inlined: the link cuts the Sqlite feature at this call, and link-time optimization would copy the body into the caller's guard.
 extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
 {
+    if (auto* state = Bun::threadState(globalObject->vm()); state && state->usesOfSQLite) [[unlikely]]
+        SharedConnection::didEndThread(*state);
     for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
         if (!Bun__JSThreads__isClosingSeat(record->seat))
+            continue;
+        if (record->shared && !record->shared->tryEnterToClose(globalObject->vm()))
             continue;
         if (record->inCallback)
             record->abandonStatements();
@@ -456,6 +585,8 @@ extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSG
             // index hasn't written yet, so a write finalized after it would commit rows that are missing from the index.
             record->close(true, false);
         }
+        if (record->shared)
+            record->shared->leave();
     }
 }
 
@@ -465,13 +596,19 @@ extern "C" void Bun__closeSQLiteDatabasesOfGraphContext(WebCore::ScriptExecution
     // A graph is disposed on its VM's thread. Its context's own vm() is null once the realm that made the graph is collected.
     Vector<Ref<VersionSqlite3>> owned;
     for (auto* record : WebCore::clientData(defaultGlobalObject()->vm())->sqliteDatabases()) {
-        // One that is calling the script that disposes the graph stays open until it is collected.
-        if (record->graphContext == graphContext && record->db && !record->inCallback)
+        if (record->graphContext == graphContext)
             owned.append(*record);
     }
-    // The JSSQLDatabase and its callbacks may already be dead, so don't run JS here.
-    for (auto& record : owned)
-        record->close(true, false);
+    for (auto& record : owned) {
+        if (record->shared && !record->shared->tryEnterToClose(defaultGlobalObject()->vm()))
+            continue;
+        // One that is calling the script that disposes the graph stays open until it is collected.
+        // The JSSQLDatabase and its callbacks may already be dead, so don't run JS here.
+        if (record->db && !record->inCallback)
+            record->close(true, false);
+        if (record->shared)
+            record->shared->leave();
+    }
 }
 
 namespace WebCore {
@@ -678,6 +815,12 @@ private:
     {
     }
 
+    ~JSSQLDatabase()
+    {
+        if (m_record->shared) [[unlikely]]
+            m_record->shared->didCollectDatabase();
+    }
+
     const Ref<VersionSqlite3> m_record;
 };
 
@@ -703,15 +846,46 @@ Structure* createJSSQLDatabaseStructure(JSGlobalObject* globalObject)
     return JSSQLDatabase::createStructure(globalObject->vm(), globalObject);
 }
 
+// In each host function, ahead of whatever touches SQLite in its destructor.
+class ConnectionUse {
+    WTF_MAKE_NONCOPYABLE(ConnectionUse);
+
+public:
+    ConnectionUse() = default;
+    ALWAYS_INLINE ~ConnectionUse()
+    {
+        if (m_database) [[unlikely]]
+            shared()->leave();
+    }
+
+    // Only with threads. False with an exception pending.
+    ALWAYS_INLINE bool begin(JSC::JSGlobalObject*, JSSQLStatement*);
+    ALWAYS_INLINE bool begin(JSC::JSGlobalObject* globalObject, JSC::JSCell* used, JSSQLDatabase* database)
+    {
+        if (!database || !database->record().shared)
+            return !Bun::throwIfOfAnotherThreadSlow(globalObject, used);
+        if (!database->record().shared->enter(globalObject))
+            return false;
+        m_database = database;
+        return true;
+    }
+
+    SharedConnection* shared() const { return m_database ? m_database->record().shared.get() : nullptr; }
+
+private:
+    // The cell, so that it outlives the call.
+    JSSQLDatabase* m_database { nullptr };
+};
+
 // The handle is an argument of the call, so that frame keeps the cell and its record alive. Null with an exception pending.
-static VersionSqlite3* databaseForHandle(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSC::JSValue handle)
+static VersionSqlite3* databaseForHandle(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, ConnectionUse& use, JSC::JSValue handle)
 {
     auto* database = dynamicDowncast<JSSQLDatabase>(handle);
     if (!database) [[unlikely]] {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Invalid database handle"_s));
         return nullptr;
     }
-    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, database)) [[unlikely]]
+    if (JSC::threadsEnabled() && !use.begin(lexicalGlobalObject, database, database)) [[unlikely]]
         return nullptr;
     CHECK_NOT_BUSY(&database->record())
     return &database->record();
@@ -731,8 +905,10 @@ public:
     {
         Structure* structure = globalObject->JSSQLStatementStructure();
         JSSQLStatement* ptr = new (NotNull, JSC::allocateCell<JSSQLStatement>(globalObject->vm())) JSSQLStatement(structure, *globalObject, WTF::move(stmt), database);
-        if (database)
+        if (database) {
+            auto locker = database->record().lockStatements();
             database->record().statements.add(ptr);
+        }
         ptr->finishCreation(globalObject->vm());
         return ptr;
     }
@@ -784,10 +960,14 @@ public:
     JSC::WriteBarrier<JSC::JSObject> columnNameTransform;
     const size_t m_statementSize;
     SQLiteBindingsMap m_bindingNames;
+    // Nobody for the values of db.prepare(), which are for every thread.
+    SharedConnection::ThreadID boundBy { SharedConnection::nobody };
+    int abandonedRun { -1 };
     bool useBigInt64 : 1 = false;
     // Created by db.query(); close(false) finalizes these but leaves db.prepare() statements usable.
     bool ownedByDatabase : 1 = false;
     bool finalizedByClose : 1 = false;
+    bool hasUncheckedFile : 1 = false;
 
 protected:
     JSSQLStatement(JSC::Structure* structure, JSDOMGlobalObject& globalObject, SqlitePtr<sqlite3_stmt>&& handle, JSSQLDatabase* database)
@@ -805,6 +985,11 @@ private:
     void buildRowShape(JSC::JSGlobalObject*);
     Identifier columnKey(JSC::JSGlobalObject*, int column);
 };
+
+ALWAYS_INLINE bool ConnectionUse::begin(JSC::JSGlobalObject* globalObject, JSSQLStatement* statement)
+{
+    return !statement || begin(globalObject, statement, statement->m_database.get());
+}
 
 static ASCIILiteral finalizedMessage(const JSSQLStatement* statement)
 {
@@ -1413,7 +1598,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSerialize, (JSC::JSGlobalObject * lexical
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -1432,6 +1618,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSerialize, (JSC::JSGlobalObject * lexical
         return {};
     }
 
+    if (auto* shared = use.shared()) [[unlikely]]
+        shared->willOnlyCallSQLite();
     sqlite3_int64 length = -1;
     unsigned char* data = sqlite3_serialize(db, attachedName.legacyCStringPointer(), &length, 0);
     if (data == nullptr && length) [[unlikely]] {
@@ -1447,7 +1635,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -1578,6 +1767,12 @@ static std::optional<int64_t> runStatements(JSC::JSGlobalObject* lexicalGlobalOb
                     return std::nullopt;
             }
 
+            if (auto& shared = versionDB->shared) [[unlikely]] {
+                shared->didPrepare(statement.stmt);
+                if (!shared->willRun(lexicalGlobalObject, scope, statement.stmt))
+                    return std::nullopt;
+            }
+
             const bool canWrite = !sqlite3_stmt_readonly(statement.stmt);
             const int64_t totalChangesBefore = canWrite ? sqlite3_total_changes64(db) : 0;
 
@@ -1613,7 +1808,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteFunction, (JSC::JSGlobalObject * l
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
     sqlite3* db = versionDB->handle();
@@ -1686,7 +1882,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementIsInTransactionFunction, (JSC::JSGlobalOb
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -1710,7 +1907,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementPrepareStatementFunction, (JSC::JSGlobalO
     JSC::JSValue prepareFlagsValue = callFrame->argument(3);
     JSC::JSValue internalFlagsValue = callFrame->argument(4);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -1762,6 +1960,11 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementPrepareStatementFunction, (JSC::JSGlobalO
 
     JSSQLStatement* sqlStatement = JSSQLStatement::create(
         static_cast<Zig::GlobalObject*>(lexicalGlobalObject), WTF::move(statement), uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0)));
+
+    if (auto* shared = use.shared()) [[unlikely]] {
+        shared->didPrepare(sqlStatement->stmt.get());
+        sqlStatement->hasUncheckedFile = shared->hasUncheckedFile(sqlStatement->stmt.get());
+    }
 
     if (internalFlagsValue.isInt32()) {
         const int32_t internalFlags = internalFlagsValue.asInt32();
@@ -1831,7 +2034,10 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
 
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
     sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db))));
+    auto* database = JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db));
+    if (auto& shared = database->record().shared; shared && Bun::SqliteSharedCache::isAskedFor(path.legacyCStringPointer(), openFlags)) [[unlikely]]
+        shared = nullptr;
+    RELEASE_AND_RETURN(scope, JSValue::encode(database));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -1839,7 +2045,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObj
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -1850,6 +2057,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObj
         return JSValue::encode(jsUndefined());
     }
 
+    if (auto* shared = use.shared()) [[unlikely]]
+        shared->willOnlyCallSQLite();
     int statusCode = versionDB->close(force);
     if (!versionDB->db)
         uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0))->dropCallbacks();
@@ -1898,7 +2107,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDefineFunction, (JSC::JSGlobalObject * le
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
     auto* database = uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0));
@@ -1945,6 +2155,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDefineFunction, (JSC::JSGlobalObject * le
     }
 
     database->m_callbacks.set(vm, database, name, argumentCount, roots);
+    if (auto* shared = use.shared()) [[unlikely]]
+        shared->didAddFunction();
     return JSValue::encode(jsUndefined());
 }
 
@@ -1998,9 +2210,9 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
 }
 
 // (handle, operation). Null with an exception pending.
-static JSC::WriteBarrier<JSObject>* updateHookOf(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSC::CallFrame* callFrame)
+static JSC::WriteBarrier<JSObject>* updateHookOf(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, ConnectionUse& use, JSC::CallFrame* callFrame)
 {
-    if (!databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0))) [[unlikely]]
+    if (!databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0))) [[unlikely]]
         return nullptr;
 
     JSValue operation = callFrame->argument(1);
@@ -2017,7 +2229,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementGetUpdateHookFunction, (JSC::JSGlobalObje
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto* hook = updateHookOf(lexicalGlobalObject, scope, callFrame);
+    ConnectionUse use;
+    auto* hook = updateHookOf(lexicalGlobalObject, scope, use, callFrame);
     if (!hook) [[unlikely]]
         return {};
     return JSValue::encode(*hook ? JSValue(hook->get()) : jsNull());
@@ -2029,7 +2242,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetUpdateHookFunction, (JSC::JSGlobalObje
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto* hook = updateHookOf(lexicalGlobalObject, scope, callFrame);
+    ConnectionUse use;
+    auto* hook = updateHookOf(lexicalGlobalObject, scope, use, callFrame);
     if (!hook) [[unlikely]]
         return {};
     auto* database = uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0));
@@ -2054,6 +2268,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetUpdateHookFunction, (JSC::JSGlobalObje
     sqlite3_update_hook(db, hasHook ? callUpdateHook : nullptr, database);
     database->record().hasUpdateHook |= hasHook;
     database->record().mayOrphanStatements |= hasHook;
+    if (auto* shared = use.shared()) [[unlikely]]
+        shared->setHasHook(hasHook);
     return JSValue::encode(jsUndefined());
 }
 
@@ -2066,7 +2282,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFcntlFunction, (JSC::JSGlobalObject * lex
     JSValue opNumber = callFrame->argument(2);
     JSValue resultValue = callFrame->argument(3);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -2143,7 +2360,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementHandleNumberFunction, (JSC::JSGlobalObjec
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
+    ConnectionUse use;
+    VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, use, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
 
@@ -2278,11 +2496,16 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetPrototypeFunction, (JSGlobalObject * l
 }
 
 // The run that starts here takes the cursor from the one before it. Null with an exception pending.
-static JSSQLStatement* resetAndBind(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSC::JSValue thisValue, JSC::JSValue arguments)
+// Inline, so that nothing is left of `use` in the caller's copy without threads.
+static ALWAYS_INLINE JSSQLStatement* resetAndBind(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, ConnectionUse& use, JSC::JSValue thisValue, JSC::JSValue arguments)
 {
     auto* castedThis = dynamicDowncast<JSSQLStatement>(thisValue);
-    CHECK_THIS
+    CHECK_THIS_FOR(use)
     CHECK_PREPARED
+
+    auto* shared = use.shared();
+    if (shared && !shared->willBind(lexicalGlobalObject, scope, castedThis, arguments)) [[unlikely]]
+        return nullptr;
 
     auto* stmt = castedThis->stmt.get();
     if (sqlite3_reset(stmt) != SQLITE_OK) [[unlikely]] {
@@ -2291,6 +2514,9 @@ static JSSQLStatement* resetAndBind(JSC::JSGlobalObject* lexicalGlobalObject, JS
     }
 
     if (!arguments.isUndefined() && !SQLiteBinder { lexicalGlobalObject, scope, castedThis->version_db.get(), stmt, castedThis, castedThis->m_bindingNames, castedThis->useBigInt64 }.bind(arguments))
+        return nullptr;
+
+    if (shared && !shared->willRun(lexicalGlobalObject, scope, stmt)) [[unlikely]]
         return nullptr;
 
     return castedThis;
@@ -2394,11 +2620,12 @@ static JSC::EncodedJSValue stepIterator(JSC::JSGlobalObject* lexicalGlobalObject
     return JSValue::encode(constructResultObject(lexicalGlobalObject, castedThis));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionIterate, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionIterate, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(0));
     if (!castedThis)
         return {};
 
@@ -2407,10 +2634,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionIterate, (JSC::JS
     RETURN_IF_EXCEPTION(scope, {});
     // iterateNext() goes on from this row.
     run.stmt = nullptr;
+    if (auto* shared = use.shared()) [[unlikely]]
+        shared->didOpenCursor(castedThis);
     return row;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2422,6 +2651,10 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject
     auto* stmt = castedThis->stmt.get();
     // Not busy: a call that failed to bind has reset the statement without a new run.
     if (callFrame->argument(0) != jsNumber(runCount(stmt)) || !sqlite3_stmt_busy(stmt)) {
+        if (use.shared() && callFrame->argument(0) == jsNumber(castedThis->abandonedRun)) {
+            JSC::throwConcurrentAccessError(lexicalGlobalObject, scope, "This iterator was closed because the thread that began it has ended"_s);
+            return {};
+        }
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "This iterator was invalidated: its statement was run again. Use db.prepare() to get a statement with a cursor of its own."_s));
         return {};
     }
@@ -2439,7 +2672,15 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateEnd, (JSC::JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* castedThis = dynamicDowncast<JSSQLStatement>(callFrame->thisValue());
 
-    CHECK_THIS
+    ConnectionUse use;
+    if (JSC::threadsEnabled() && !use.begin(lexicalGlobalObject, castedThis)) [[unlikely]] {
+        // The generator ends with this error, so nothing else would close its cursor.
+        if (castedThis->version_db && castedThis->version_db->shared && callFrame->argument(0).isInt32())
+            castedThis->version_db->shared->didAbandonRun(castedThis, callFrame->argument(0).asInt32());
+        return {};
+    }
+    if (!castedThis) [[unlikely]]
+        return throwVMError(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s));
 
     auto* stmt = castedThis->stmt.get();
     if (!stmt)
@@ -2455,11 +2696,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateEnd, (JSC::JSGlobalObject 
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionAll, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionAll, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(0));
     if (!castedThis)
         return {};
 
@@ -2480,11 +2722,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionAll, (JSC::JSGlob
     return rows;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionGet, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionGet, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(0));
     if (!castedThis)
         return {};
 
@@ -2508,11 +2751,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionGet, (JSC::JSGlob
     return row;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRows, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionRows, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(0));
     if (!castedThis)
         return {};
 
@@ -2525,11 +2769,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRows, (JSC::JSGlo
     return rows;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRawRows, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionRawRows, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(0));
     if (!castedThis)
         return {};
 
@@ -2540,11 +2785,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRawRows, (JSC::JS
     return rows;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRun, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementExecuteStatementFunctionRun, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(1));
+    ConnectionUse use;
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, use, callFrame->thisValue(), callFrame->argument(1));
     if (!castedThis)
         return {};
 
@@ -2658,6 +2904,11 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexical
         return {};
     }
 
+    if (auto* shared = use.shared()) [[unlikely]] {
+        if (!shared->willBind(lexicalGlobalObject, scope, castedThis, jsUndefined()) || !shared->willRun(lexicalGlobalObject, scope, stmt))
+            return {};
+    }
+
     if (sqlite3_reset(stmt) != SQLITE_OK) {
         throwException(lexicalGlobalObject, scope, createSQLiteError(lexicalGlobalObject, sqlite3_db_handle(stmt)));
         return {};
@@ -2753,6 +3004,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetColumnNameTransformFunction, (JSC::JSG
     }
 
     castedThis->columnNameTransform.setMayBeNull(vm, castedThis, value.getObject());
+    if (auto* shared = use.shared(); shared && value.isObject()) [[unlikely]]
+        shared->didAddFunction();
     castedThis->dropRowShape();
     return JSValue::encode(jsUndefined());
 }
@@ -2787,6 +3040,10 @@ void JSSQLStatement::finishCreation(VM& vm)
 JSSQLStatement::~JSSQLStatement()
 {
     if (this->version_db) {
+        if (auto& shared = this->version_db->shared) [[unlikely]] {
+            shared->didCollect(this);
+            return;
+        }
         this->version_db->statements.remove(this);
         if (this->version_db->mayOrphanStatements && stmt && (Bun::numberOfThreadsParkedInSqlite || (this->version_db->hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt.get())))) {
             this->version_db->orphans.append(WTF::move(stmt));
@@ -2854,7 +3111,7 @@ JSValue createJSSQLStatementConstructor(Zig::GlobalObject* globalObject)
 int VersionSqlite3::close(bool force, bool mayCallScript)
 {
     // Finalizing can run JS, and a GC during that JS can remove entries from `statements`, so move the handles out first.
-    for (auto* statement : statements) {
+    for (auto locker = lockStatements(); auto* statement : statements) {
         if (!statement->stmt || !(force || statement->ownedByDatabase))
             continue;
         orphans.append(WTF::move(statement->stmt));
@@ -2876,17 +3133,17 @@ int VersionSqlite3::close(bool force, bool mayCallScript)
 
 void VersionSqlite3::abandonStatements()
 {
-    for (auto* statement : statements)
+    for (auto locker = lockStatements(); auto* statement : statements)
         (void)statement->stmt.release();
 }
 
 void VersionSqlite3::finalizeOrphans(JSC::JSGlobalObject* globalObject)
 {
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*vm);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
     while (!orphans.isEmpty()) {
         sqlite3_finalize(orphans.takeLast().release());
         // An exception from a user function is unrelated to the current call, so report it instead of throwing it.
-        if (auto* exception = scope.exception(); exception && !vm->hasPendingTerminationException()) [[unlikely]] {
+        if (auto* exception = scope.exception(); exception && !globalObject->vm().hasPendingTerminationException()) [[unlikely]] {
             scope.clearException();
             Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
         }
@@ -2900,7 +3157,7 @@ void VersionSqlite3::closeIfDrained()
 {
     if (!closed || !db)
         return;
-    for (auto* statement : statements) {
+    for (auto locker = lockStatements(); auto* statement : statements) {
         if (statement->stmt)
             return;
     }
@@ -2908,4 +3165,347 @@ void VersionSqlite3::closeIfDrained()
     while (!orphans.isEmpty())
         Bun::sqliteFinalize(orphans.takeLast(), false);
     db = nullptr;
+}
+
+struct UseOfSharedConnection {
+    Ref<VersionSqlite3> connection;
+    SharedConnection::ThreadID thread;
+    uint32_t seat;
+};
+
+// By the Threads of the VM that have not ended.
+static Vector<UseOfSharedConnection>& usesOfSharedConnections(Bun::ThreadState& state)
+{
+    struct Uses final : Bun::ThreadState::UsesOfSQLite {
+        Vector<UseOfSharedConnection> all;
+    };
+    if (!state.usesOfSQLite)
+        state.usesOfSQLite = makeUnique<Uses>();
+    return static_cast<Uses&>(*state.usesOfSQLite).all;
+}
+
+static bool refuse(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, ASCIILiteral message)
+{
+    JSC::throwConcurrentAccessError(globalObject, scope, message);
+    return false;
+}
+
+static Tokens tokensOf(sqlite3_stmt* stmt)
+{
+    Tokens tokens { sqlite3_sql(stmt) };
+    while (tokens.skip(";"_s)) {
+    }
+    return tokens;
+}
+
+// That pragma takes effect when it is prepared, and when it runs again.
+static bool isAboutBusyTimeout(sqlite3_stmt* stmt)
+{
+    Tokens tokens = tokensOf(stmt);
+    return tokens.is("pragma"_s) && StringView::fromLatin1(tokens.end).containsIgnoringASCIICase("busy_timeout"_s);
+}
+
+static void watchForTransactions(Bun::ThreadState& state)
+{
+    state.mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+    state.isInTransactionOfBunSQLite = [](JSC::VM& vm) {
+        const uint32_t seat = Bun__JSThreads__currentSeat();
+        auto isInTransaction = [&](auto* record) { return record->seat == seat && record->db && !sqlite3_get_autocommit(record->db.get()); };
+        auto isKept = [&](auto& use) { return use.seat == seat && use.connection->shared->isKeptBy(use.thread); };
+        return WebCore::clientData(vm)->sqliteDatabases().containsIf(isInTransaction) || usesOfSharedConnections(*Bun::threadState(vm)).containsIf(isKept);
+    };
+}
+
+NEVER_INLINE bool SharedConnection::enter(JSC::JSGlobalObject* globalObject)
+{
+    auto& vm = globalObject->vm();
+    // The callers test the result and not the exception.
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    const ThreadID thread = currentThread(vm);
+    ASCIILiteral refusal;
+    {
+        Locker locker { lock };
+        bool mayGoAhead = m_caller == thread || (isFreeFor(thread) && (m_keeper || m_waiters.isEmpty() || MonotonicTime::now() < m_endOfOvertaking));
+        if (!mayGoAhead && !waitForTurn(vm, thread))
+            refusal = "Timed out waiting for another thread's transaction, iterator or callback on this Database. If that thread isn't waiting for this one, raise PRAGMA busy_timeout"_s;
+        else if (m_mayHaveSharedCache && thread != mainThread)
+            refusal = "This Database can only be used on the main thread, which may have attached a shared cache to it. Write the file of ATTACH as a string literal without cache=shared"_s;
+        if (refusal.isNull())
+            m_caller = thread;
+        else
+            wakeNext();
+    }
+    if (!refusal.isNull()) [[unlikely]] {
+        if (!scope.exception()) {
+            auto throwScope = DECLARE_THROW_SCOPE(vm);
+            refuse(globalObject, throwScope, refusal);
+        }
+        return !scope.exception();
+    }
+    ++m_depth;
+    if (m_lastCaller != thread)
+        switchTo(vm, thread);
+    return true;
+}
+
+// Script can wait for this thread in ways that nothing sees, such as a promise or a loop. So only a time limit rules out a hang.
+bool SharedConnection::waitForTurn(JSC::VM& vm, ThreadID thread)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    auto position = [&] { return m_waiters.findIf([&](auto& waiter) { return waiter.thread == thread; }); };
+    m_waiters.append({ thread, JSC::ThreadWaiter::createSync(vm) });
+    bool hasTurn = false;
+    while (!hasTurn) {
+        MonotonicTime now = MonotonicTime::now();
+        if (!m_contendedSince && !isFreeFor(thread))
+            m_contendedSince = now;
+        // Only one waiter is woken, and its native thread may be busy with something else.
+        MonotonicTime deadline = now + (isFreeFor(thread) ? 5_ms : 250_ms);
+        if (bool isKept = m_keeper && m_keeper != thread; isKept || (m_caller && m_caller != cleaner && !m_isOnlyInSQLite))
+            deadline = std::min(deadline, m_contendedSince + (isKept ? m_patience : std::max(m_patience, defaultPatience)));
+        if (deadline <= now)
+            break;
+
+        Ref sleeper = JSC::ThreadWaiter::createSync(vm);
+        m_waiters[position()].sleeper = sleeper.copyRef();
+        lock.unlock();
+        // A getter can be called under the lock of its cell.
+        JSC::ThreadScheduler::waitWithLocksSetAside(vm, [&] { sleeper->sleep(deadline); });
+        lock.lock();
+        if (scope.exception())
+            break;
+        hasTurn = isFreeFor(thread);
+    }
+    m_waiters.removeAt(position());
+    if (!hasTurn)
+        return false;
+    MonotonicTime now = MonotonicTime::now();
+    m_endOfOvertaking = now + 1_ms;
+    if (!m_contendedSince && !m_waiters.isEmpty())
+        m_contendedSince = now;
+    return true;
+}
+
+void SharedConnection::wakeNext()
+{
+    for (auto& waiter : m_waiters) {
+        if (isFreeFor(waiter.thread) && waiter.sleeper->wake())
+            return;
+    }
+}
+
+void SharedConnection::switchTo(JSC::VM& vm, ThreadID thread)
+{
+    sqlite3* db = m_connection.db.get();
+    if (!db)
+        return;
+    if (ThreadID last = std::exchange(m_lastCaller, thread))
+        m_lastInsertRowids.set(last, sqlite3_last_insert_rowid(db));
+    auto entry = m_lastInsertRowids.add(thread, 0);
+    sqlite3_set_last_insert_rowid(db, entry.iterator->value);
+    if (!entry.isNewEntry)
+        return;
+
+    ASSERT(thread != mainThread);
+    if (!m_wasUsedByThread.exchange(true))
+        Bun::SqliteSharedCache::addCheck(db);
+    watchForTransactions(*Bun::threadState(vm));
+    // For didEndThread().
+    Bun__JSThreads__willUseEventLoop();
+    auto& uses = usesOfSharedConnections(*Bun::threadState(vm));
+    uses.removeAllMatching([](auto& use) { return use.connection->shared->m_wasCollected.load(); });
+    uses.append({ m_connection, thread, Bun__JSThreads__currentSeat() });
+}
+
+bool SharedConnection::tryEnterToClose(JSC::VM& vm)
+{
+    Locker locker { lock };
+    const ThreadID thread = currentThread(vm);
+    if (m_caller && m_caller != thread) {
+        m_mustClose = true;
+        return false;
+    }
+    m_caller = thread;
+    ++m_depth;
+    return true;
+}
+
+NEVER_INLINE void SharedConnection::leave()
+{
+    if (--m_depth)
+        return;
+    if (std::exchange(m_mayHaveNewTimeout, false) && m_connection.db) [[unlikely]]
+        readBusyTimeout();
+    Locker locker { lock };
+    while (m_mustClose || !m_collected.isEmpty() || !m_endedThreads.isEmpty() || !m_abandonedRuns.isEmpty()) [[unlikely]]
+        cleanUp();
+    m_isOnlyInSQLite.store(false, std::memory_order_relaxed);
+
+    m_cursors.removeAllMatching([](auto* statement) { return !statement->stmt || !sqlite3_stmt_busy(statement->stmt.get()); });
+    sqlite3* db = m_connection.db.get();
+    if (m_cursors.isEmpty() && (!db || m_hasLostTransaction || sqlite3_get_autocommit(db))) {
+        m_keeper = nobody;
+        m_contendedSince = {};
+    } else if (!m_keeper)
+        m_keeper = m_caller;
+    if (std::exchange(m_caller, nobody) != m_keeper)
+        wakeNext();
+}
+
+void SharedConnection::cleanUp()
+{
+    auto collected = std::exchange(m_collected, {});
+    auto endedThreads = std::exchange(m_endedThreads, {});
+    const bool mustClose = std::exchange(m_mustClose, false);
+    const bool keeperHasEnded = endedThreads.contains(m_keeper);
+    Vector<sqlite3_stmt*> abandonedCursors;
+    for (auto* statement : m_cursors) {
+        if (auto* stmt = statement->stmt.get(); stmt && (keeperHasEnded || m_abandonedRuns.contains(std::pair { statement, WebCore::runCount(stmt) }))) {
+            abandonedCursors.append(stmt);
+            statement->abandonedRun = WebCore::runCount(stmt);
+        }
+    }
+    m_abandonedRuns.clear();
+    lock.unlock();
+
+    WTF::SetForScope forbidScript { Bun::sqliteScriptIsForbidden, true };
+    auto endRun = [&](sqlite3_stmt* stmt) {
+        const bool commits = Bun::sqliteCommitsWhenFinalized(stmt);
+        m_hasLostTransaction |= sqlite3_reset(stmt) != SQLITE_OK && commits;
+    };
+    for (auto* cursor : abandonedCursors)
+        endRun(cursor);
+    for (ThreadID thread : endedThreads) {
+        m_lastInsertRowids.remove(thread);
+        if (m_lastCaller == thread)
+            m_lastCaller = nobody;
+    }
+    for (auto& stmt : collected) {
+        if (m_connection.hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt.get()))
+            m_connection.orphans.append(WTF::move(stmt));
+        else if (m_wasUsedByThread)
+            endRun(stmt.get());
+    }
+    collected.clear();
+    if (sqlite3* db = m_connection.db.get(); db && (keeperHasEnded || m_hasLostTransaction) && !sqlite3_get_autocommit(db)) {
+        m_hasLostTransaction = true;
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    if (mustClose && m_connection.db)
+        m_connection.close(true, false);
+    m_connection.closeIfDrained();
+
+    lock.lock();
+}
+
+void SharedConnection::requestCleanup(const auto& note)
+{
+    {
+        Locker locker { lock };
+        note();
+        if (m_caller || (m_mayHaveSharedCache && Bun::SqliteSharedCache::isRefusedHere()))
+            return;
+        m_caller = cleaner;
+    }
+    ++m_depth;
+    leave();
+}
+
+void SharedConnection::didCollect(WebCore::JSSQLStatement* statement)
+{
+    requestCleanup([&] {
+        m_connection.statements.remove(statement);
+        m_cursors.removeFirst(statement);
+        m_abandonedRuns.removeAllMatching([&](auto& run) { return run.first == statement; });
+        if (statement->stmt)
+            m_collected.append(WTF::move(statement->stmt));
+    });
+}
+
+void SharedConnection::didAbandonRun(WebCore::JSSQLStatement* statement, int runCount)
+{
+    requestCleanup([&] { m_abandonedRuns.append({ statement, runCount }); });
+}
+
+void SharedConnection::didCollectDatabase()
+{
+    if (!m_wasUsedByThread)
+        return;
+    // Another thread may have the last reference, and for any length of time.
+    m_connection.leaveVM();
+    requestCleanup([&] { m_wasCollected = m_mustClose = true; });
+}
+
+void SharedConnection::didEndThread(Bun::ThreadState& state)
+{
+    auto& uses = usesOfSharedConnections(state);
+    for (auto& use : std::exchange(uses, {})) {
+        auto& shared = *use.connection->shared;
+        if (Bun__JSThreads__isClosingSeat(use.seat))
+            shared.requestCleanup([&] { shared.m_endedThreads.append(use.thread); });
+        else
+            uses.append(WTF::move(use));
+    }
+}
+
+void SharedConnection::didOpenCursor(WebCore::JSSQLStatement* statement)
+{
+    Locker locker { lock };
+    m_cursors.appendIfNotContains(statement);
+}
+
+void SharedConnection::didPrepare(sqlite3_stmt* stmt)
+{
+    Tokens tokens = tokensOf(stmt);
+    if (tokens.is("attach"_s) && hasUncheckedFile(stmt))
+        m_mayHaveSharedCache = true;
+    m_mayHaveNewTimeout |= isAboutBusyTimeout(stmt);
+}
+
+// A waiter cannot ask SQLite.
+void SharedConnection::readBusyTimeout()
+{
+    SqlitePtr<sqlite3_stmt> query;
+    if (sqlite3_prepare_v3(m_connection.db.get(), "PRAGMA busy_timeout", -1, 0, outPtr(query), nullptr) != SQLITE_OK)
+        return;
+    int64_t milliseconds = sqlite3_step(query.get()) == SQLITE_ROW ? sqlite3_column_int64(query.get(), 0) : 0;
+    Locker locker { lock };
+    m_patience = milliseconds > 0 ? Seconds::fromMilliseconds(milliseconds) : defaultPatience;
+}
+
+bool SharedConnection::willBind(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, WebCore::JSSQLStatement* statement, JSC::JSValue arguments)
+{
+    if (statement->hasUncheckedFile && m_caller != mainThread)
+        return refuse(globalObject, scope, "The file of this VACUUM INTO could be a shared cache. Prepare the statement on the thread that runs it"_s);
+    auto* values = dynamicDowncast<JSC::JSArray>(arguments);
+    if (values ? values->length() : !arguments.isUndefined())
+        statement->boundBy = m_caller;
+    else if (statement->boundBy && statement->boundBy != m_caller && sqlite3_bind_parameter_count(statement->stmt.get()))
+        return refuse(globalObject, scope, "This Statement has the values that another thread has bound. Pass the values on each call"_s);
+    return true;
+}
+
+bool SharedConnection::willRun(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, sqlite3_stmt* stmt)
+{
+    if (m_hasLostTransaction) [[unlikely]]
+        return refuse(globalObject, scope, "A thread has left a transaction unfinished, and its changes were undone. Close this Database and open it again"_s);
+    m_mayHaveNewTimeout |= isAboutBusyTimeout(stmt);
+    // Unlike the last rowid, this count cannot be put back.
+    if (m_lastWriter && m_lastWriter != m_caller) {
+        // CREATE TRIGGER does not call it.
+        Tokens tokens = tokensOf(stmt);
+        for (bool creates = tokens.is("create"_s); !creates && *tokens.start; tokens.advance()) {
+            if (Tokens call = tokens; call.skip("changes"_s) && call.skip("("_s) && call.is(")"_s))
+                return refuse(globalObject, scope, "changes() would count the rows of another thread. Use the result of run(), or a transaction"_s);
+        }
+    }
+    if (m_lastWriter != m_caller && !sqlite3_stmt_readonly(stmt)) {
+        Tokens tokens = tokensOf(stmt);
+        if (!m_lastWriter || tokens.is("insert"_s) || tokens.is("update"_s) || tokens.is("delete"_s) || tokens.is("replace"_s) || tokens.is("with"_s))
+            m_lastWriter = m_caller;
+        else if (!tokens.is("begin"_s) && !tokens.is("pragma"_s))
+            m_lastWriter = unknownThread; // CREATE INDEX leaves the count, and CREATE VIRTUAL TABLE may not.
+    }
+    willOnlyCallSQLite();
+    return true;
 }

@@ -47,9 +47,14 @@ inline bool isInURI(StringView uri)
 }
 
 // Without SQLITE_OPEN_URI some libraries still read URIs.
+inline bool isAskedFor(const char* path, int flags)
+{
+    return ((flags & SQLITE_OPEN_SHAREDCACHE) && !(flags & SQLITE_OPEN_PRIVATECACHE)) || isInURI(StringView::fromLatin1(path));
+}
+
 inline bool refusesToOpen(const char* path, int flags)
 {
-    return isRefusedHere() && (((flags & SQLITE_OPEN_SHAREDCACHE) && !(flags & SQLITE_OPEN_PRIVATECACHE)) || isInURI(StringView::fromLatin1(path)));
+    return isRefusedHere() && isAskedFor(path, flags);
 }
 
 // An extension can make a shared cache the default.
@@ -189,6 +194,14 @@ public:
     {
         if (isRefusedHere()) [[unlikely]]
             addChecks(extent);
+    }
+
+    // For the main thread, where nothing is checked.
+    static bool wouldNeedCheck(const char* statement)
+    {
+        CheckedSQL checked { statement, FirstStatement };
+        checked.addChecks(FirstStatement);
+        return checked.text() != statement;
     }
 
     const char* text() const { return m_text.empty() ? m_original : m_text.c_str(); }

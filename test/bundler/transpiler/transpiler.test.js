@@ -3668,6 +3668,14 @@ console.log(<div {...obj} key="after" />);`),
         ["r = x as import('m')<C> | undefined", "r = x;\n"],
         ["r = x as import('m')<C>[]", "r = x;\n"],
         ["r = x as import('m')<C> < 5", "r = x < 5;\n"],
+        // "<=" cannot start type arguments.
+        ["r = x as import('m') <= y", "r = x <= y;\n"],
+        ["r = x satisfies typeof import('m') <= y", "r = x <= y;\n"],
+        ["r = x as import('m')<C> <= y", "r = x <= y;\n"],
+        ["r = x as Foo <= y", "r = x <= y;\n"],
+        ["r = x as A.B <= y", "r = x <= y;\n"],
+        ["r = x as typeof z <= y", "r = x <= y;\n"],
+        ["r = i++ as Foo <= y", "r = i++ <= y;\n"],
         ["f(x as import('m')<C>, 1)", "f(x, 1);\n"],
         ["r = x as import('m')<C>\n++y", "r = x;\n++y;\n"],
         ["r = x as import('m')\n<C>(y)", "r = x < C > y;\n"],
@@ -3683,6 +3691,8 @@ console.log(<div {...obj} key="after" />);`),
       }
       ts.expectParseError("y as any(1)", 'Expected ";" but found "("');
       ts.expectParseError("r = x as import('m')<C>(y)", 'Expected ";" but found "("');
+      ts.expectParseError("r = x as Foo <<= y", 'Expected ";" but found "<<="');
+      ts.expectParseError("r = x as import('m') < y", 'Expected ">" but found end of file');
     });
 
     it("TypeScript: an import type takes type arguments", () => {

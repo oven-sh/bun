@@ -1313,14 +1313,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
-        match self.lexer.token {
-            T::TLessThan
-            | T::TLessThanEquals
-            | T::TLessThanLessThan
-            | T::TLessThanLessThanEquals => {}
-            _ => {
-                return Ok(false);
-            }
+        // No type starts with "=", so "<=" and "<<=" are operators. esbuild reads them as "<" and "=".
+        if !matches!(self.lexer.token, T::TLessThan | T::TLessThanLessThan) {
+            return Ok(false);
         }
 
         self.lexer.expect_less_than::<false>()?;

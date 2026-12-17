@@ -126,7 +126,7 @@ img.avif({ quality: 60 }); // macOS / Windows only
 
 With `maxBytes`, `jpeg()` tries `quality` first and then up to five lower qualities, decoding the source once. If none of them fits, you get the smallest, which is over `maxBytes`, so check the size if the limit is a hard one.
 
-`palette: true` quantizes to a ≤256-color palette and emits an indexed (color-type 3) PNG, optionally with Floyd–Steinberg `dither`. The indexed PNG is typically 3–5× smaller than truecolor for screenshots and UI assets.
+`palette: true` quantizes to a palette of at most `colors` entries (256 by default) and emits an indexed (color-type 3) PNG, optionally with Floyd–Steinberg `dither`. An image with no more distinct colors than that keeps every pixel. Without `dither`, the indexed PNG of a screenshot is typically 2–5× smaller than truecolor at 256 colors.
 
 ## Terminals
 

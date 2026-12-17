@@ -6308,27 +6308,81 @@ impl NodeFS {
         flavor: Flavor,
     ) -> Maybe<ret::Readdir> {
         let Some(list) = graph.readdir(path, recursive) else {
-            let code = if graph.contains_file(path) || graph.is_source_file(path) {
-                E::ENOTDIR
-            } else {
-                E::ENOENT
-            };
+            let code = Self::errno_without_folder(graph, path);
             return Err(sys::Error::from_code(code, sys::Tag::scandir).with_path(args.path.slice()));
         };
 
         let mut entries: Vec<T> = Vec::with_capacity(list.len());
-        Self::append_embedded_entries(list, args, recursive, flavor, &mut entries);
+        Self::append_embedded_entries(
+            list,
+            args.path.as_written(),
+            args.encoding,
+            recursive,
+            flavor,
+            &mut entries,
+        );
         Ok(T::into_readdir(entries))
+    }
+
+    /// Why the executable has no folder at `path`: a file is there, or nothing is.
+    fn errno_without_folder(graph: &bun_standalone_graph::Graph, path: &[u8]) -> E {
+        if graph.contains_file(path) || graph.is_source_file(path) {
+            E::ENOTDIR
+        } else {
+            E::ENOENT
+        }
+    }
+
+    /// What `Graph::readdir` is asked for when the `Dir` of `path` is read. No descriptor keeps naming a folder of the executable, so a relative path is resolved here, against the working directory of the open.
+    fn opendir_standalone(
+        graph: &bun_standalone_graph::Graph,
+        path: &[u8],
+        args: &args::Opendir,
+    ) -> Maybe<Box<[u8]>> {
+        let key: Option<Box<[u8]>> = if paths::is_absolute(path) {
+            Some(path.into())
+        } else {
+            let mut working_directory = paths::path_buffer_pool::get();
+            let length = sys::getcwd(&mut working_directory[..]).ok();
+            length.map(|length| {
+                Path::resolve_as_os(&working_directory[..length], path)
+                    .as_bytes()
+                    .into()
+            })
+        };
+        match key {
+            Some(key) if graph.find_dir(&key) => Ok(key),
+            _ => {
+                let code = Self::errno_without_folder(graph, path);
+                Err(sys::Error::from_code(code, sys::Tag::opendir).with_path(args.path.slice()))
+            }
+        }
+    }
+
+    /// The one read of a `Dir` that `opendir_standalone` opened: every entry at once, as `readdir` lists them. `written` is what `Dirent.parentPath` shows. A folder that is gone since has no entries.
+    pub(crate) fn dir_read_standalone<T: ReaddirEntry>(
+        key: &[u8],
+        written: &[u8],
+        encoding: Encoding,
+        recursive: bool,
+        flavor: Flavor,
+    ) -> Vec<T> {
+        let list = standalone_module_graph()
+            .and_then(|graph| graph.readdir(key, recursive))
+            .unwrap_or_default();
+        let mut entries: Vec<T> = Vec::with_capacity(list.len());
+        Self::append_embedded_entries(list, written, encoding, recursive, flavor, &mut entries);
+        entries
     }
 
     fn append_embedded_entries<T: ReaddirEntry>(
         list: Vec<(Box<[u8]>, SourcePathKind)>,
-        args: &args::Readdir,
+        input_path: &[u8],
+        encoding: Encoding,
         recursive: bool,
         flavor: Flavor,
         entries: &mut Vec<T>,
     ) {
-        let input_path = args.path.as_written();
         let root_path = if T::IS_DIRENT {
             BunString::clone_utf8(input_path)
         } else {
@@ -6353,11 +6407,11 @@ impl NodeFS {
                     &name,
                     dirent_path,
                     kind,
-                    args.encoding,
+                    encoding,
                     flavor == Flavor::Sync,
                 );
             } else {
-                T::append_entry(entries, &name, &root_path, kind, args.encoding);
+                T::append_entry(entries, &name, &root_path, kind, encoding);
             }
         }
     }

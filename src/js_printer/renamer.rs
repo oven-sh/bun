@@ -390,9 +390,8 @@ impl MinifyRenamer {
 
                 // Make sure we never generate a reserved name. We only have to worry
                 // about collisions with reserved identifiers for normal symbols, and we
-                // only have to worry about collisions with keywords for labels. We do
-                // not have to worry about either for private names because they start
-                // with a "#" character.
+                // only have to worry about collisions with keywords for labels. A
+                // private name can only collide with one that a direct "eval" keeps.
                 match ns {
                     symbol::SlotNamespace::Default => {
                         let needs_capital = slots[data.slot as usize].needs_capital_for_jsx;
@@ -411,6 +410,11 @@ impl MinifyRenamer {
                     }
                     symbol::SlotNamespace::PrivateName => {
                         name_buf.insert(0, b'#');
+                        while self.reserved_names.contains_key(name_buf.as_slice()) {
+                            name_minifier.number_to_minified_name(&mut name_buf, next_name);
+                            next_name += 1;
+                            name_buf.insert(0, b'#');
+                        }
                     }
                     _ => {}
                 }

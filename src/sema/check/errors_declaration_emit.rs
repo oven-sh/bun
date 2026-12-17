@@ -44,7 +44,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
+pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -3099,9 +3099,8 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
 
     /// `ReportTruncationError`, which isn't deferred.
     fn report_truncation_error(&mut self, c: &mut Checker<'p, '_>) {
-        if self.error_location().is_some() {
-            let location =
-                c.get_error_range_for_node(self.current_source_file, self.error_location());
+        if let Some(node) = self.error_location().some() {
+            let location = c.get_error_range_for_node(self.current_source_file, node);
             self.add_diagnostic(location, 7056, Vec::new());
         }
     }

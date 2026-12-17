@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isWindows, tls } from "harness";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
@@ -13,6 +13,7 @@ import {
   canTrim,
   describeBytesRemovedWith,
   model,
+  sizeLeftIn,
   sizeOfCopiedTable,
   tempDirForAotBuilds,
   trimFeatureNamed,
@@ -366,7 +367,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     inFolderOfItsOwn("compile-trim-remove", async own => work(await buildTo(join(own, "built"), entry, trim, how)));
   const env = { ...bunEnv, LIBC: libc, BUN: bunExe(), KEY: tls.key, CERT: tls.cert };
   const sizeOf = ({ executable }: { executable: string }) =>
-    statSync(fileOf(executable)).size - sizeOfCopiedTable(executable);
+    sizeLeftIn(fileOf(executable)) - sizeOfCopiedTable(executable);
   const isRemovedFrom = ({ executable }: { executable: string }, feature: string) =>
     readRemovedFeatures(fileOf(executable))!.includes(model.features.find(({ name }) => name === feature)!.index);
 

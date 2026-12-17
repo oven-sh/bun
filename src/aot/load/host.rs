@@ -1,5 +1,8 @@
+use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
-use bun_core::strings::{contains_char, is_all_whitespace};
+use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -20,10 +23,11 @@ use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
-    CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
-    FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest,
-    ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
-    is_declaration_file_name, join, parent_directory, to_path, to_path_in,
+    CodeRequest, CodeResolution, ComputedCodeRequest, EarlyTransformRequest, ExternalKind,
+    FileSearch, FileStamp, FinishedFile, FoundCode, Host, HostPayload, HostResolution,
+    LoaderRequest, MacroRequest, ModuleDetection, ParsedCode, PhaseRequest, ScriptKind,
+    TransformRequest, TreeChange, is_declaration_file_name, join, parent_directory, to_path,
+    to_path_in,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -36,6 +40,7 @@ use bun_sema_parser::{
 };
 use bun_threading::Guarded;
 
+use crate::builtins::table::{RuntimeModule, object_replacing_namespace};
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
@@ -60,7 +65,7 @@ use crate::load::disk_delegation::{
 use crate::load::externals::{contains, is_external};
 use crate::load::import_functions;
 use crate::load::import_meta_glob;
-use crate::load::import_phases::refuse_import_phases;
+use crate::load::import_phases::{self, Imported};
 use crate::load::is_host_path;
 use crate::load::known_evaluations::{self, CodeBeside};
 use crate::load::loaders::{
@@ -99,13 +104,17 @@ use crate::statistics::{Stage, StepClock};
 const BUNDLE_MODULE: &[u8] = b"bun:bundle";
 const EMPTY_MODULE: &[u8] = b"export {};";
 const JSON_PARSE_ERROR: &[u8] = b"JSON Parse error: Unable to parse JSON string";
-const PAGE_NOT_NAMED_AS_ONE: &[u8] =
-    b"bun test --aot imports an HTML page only from a file that is named as one, like page.html";
+const PAGE_NOT_NAMED_AS_ONE: &[u8] = b"export default undefined;\n\
+    throw new Error(\"bun test --aot imports an HTML page only from a file that is named as one, like page.html\");\n";
 const EXTENSIONS_OF_ENTRY_POINT_SOURCES: [&[u8]; 7] =
     [b"ts", b"tsx", b"jsx", b"mjs", b"mts", b"cjs", b"cts"];
 
 fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Vec<u8>> {
-    let first = syntax_errors_of(hir).next()?;
+    let types_in_javascript = || {
+        let mut diagnostics = hir.diagnostics.iter();
+        diagnostics.find(|it| it.kind == hir::DiagnosticKind::Js)
+    };
+    let first = syntax_errors_of(hir).next().or_else(types_in_javascript)?;
     let mut sentence = Vec::new();
     if let Some((_, template)) = bun_sema::messages::message(first.code) {
         bun_sema::messages::format(&mut sentence, template, &first.args);
@@ -409,6 +418,20 @@ impl<'a> LoadHost<'a> {
         self.has_found_entry_points
             .store(!paths.is_empty(), Ordering::Relaxed);
         *self.found_entry_point_paths.lock() = paths;
+    }
+
+    /// The folder of the installed package that `file` lies in.
+    pub(crate) fn package_folder_of(&self, file: &[u8]) -> Option<Vec<u8>> {
+        let folder = self.input.provider.find_package_folder(to_native(file));
+        folder.map(|it| from_native(&it))
+    }
+
+    pub(crate) fn addons_of_package(&self, folder: &[u8]) -> Vec<Vec<u8>> {
+        let addons = self
+            .input
+            .provider
+            .list_addons_of_package(to_native(folder));
+        addons.iter().map(|it| from_native(it)).collect()
     }
 
     pub(crate) fn note_files_of_packages_that_worker_may_start(&self, files: &[Vec<u8>]) {
@@ -824,6 +847,24 @@ impl<'a> LoadHost<'a> {
         matches!(module.text, StoredText::OfPlugin(_)).then_some(module.loader)
     }
 
+    /// `None`: no plugin of the build loads `path`.
+    fn is_web_assembly_of_plugin(&self, path: &[u8]) -> Option<bool> {
+        if self.input.options.aot.runs_in_place || !self.is_read_by_plugin(path) {
+            return None;
+        }
+        let file = self.modules_with_queries.file_behind(path);
+        let default_loader = self.default_loader(file);
+        // A plugin that waits for `defer()` answers after the import is resolved.
+        if matches!(
+            self.plugins.read(file, default_loader),
+            ModuleText::Deferred
+        ) {
+            return (default_loader == Loader::File).then_some(true);
+        }
+        let loader = self.plugin_loader(path)?;
+        Some(loader == Loader::Wasm || (loader == Loader::File && file.ends_with(b".wasm")))
+    }
+
     fn loader_in_place_of_typed_file(&self, path: &[u8]) -> Option<Loader> {
         if is_host_path(path) || is_declaration_file_name(path) {
             return None;
@@ -1154,6 +1195,7 @@ impl LoadHost<'_> {
             atoms,
             request,
             source,
+            self.plugins.resolve_dir(&file).as_deref(),
             &|specifier, text| modules.add_text(&file, specifier, text),
         );
         source.depends_on_more_than_source |= change != TreeChange::Unchanged;
@@ -1181,12 +1223,19 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &ParsedSource,
+        source: &mut ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
+        let sources_of_texts = RefCell::new(Vec::new());
+        let note_file_read = |file: &[u8]| {
+            let file = self.disk.realpath(file);
+            sources_of_texts
+                .borrow_mut()
+                .push(to_native(&file).to_vec());
+        };
         // A coverage report has no lines for what a string holds.
-        match source.kind == SourceKind::Program
+        let change = match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1198,11 +1247,19 @@ impl LoadHost<'_> {
                         true => self.disk.read(file).map(Cow::into_owned),
                         false => None,
                     },
+                    note_file_read: match self.input.options.lists_modules {
+                        true => Some(&note_file_read),
+                        false => None,
+                    },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        }
+        };
+        source
+            .sources_of_texts
+            .extend(sources_of_texts.into_inner());
+        change
     }
 
     /// A coverage report counts the lines of a factory.
@@ -1258,6 +1315,11 @@ impl CodeHost for LoadHost<'_> {
             return HostResolution::Erased;
         }
         let modules = &self.modules_with_queries;
+        if request.specifier == import_phases::TARGET
+            && let Some(path) = modules.target_of_phase(request.importer)
+        {
+            return HostResolution::Path(path.to_vec());
+        }
         if request.form == CodeImportForm::WrittenByHost
             && let Some(path) =
                 modules.find_text(modules.file_behind(request.importer), request.specifier)
@@ -1287,7 +1349,10 @@ impl CodeHost for LoadHost<'_> {
             | CodeImportForm::Dynamic
             | CodeImportForm::ResolveOnly
             | CodeImportForm::WrittenByHost
-            | CodeImportForm::Guess => self.plugins.resolve(request),
+            | CodeImportForm::Guess => {
+                let importer_file = self.modules_with_queries.file_behind(request.importer);
+                self.plugins.resolve(request, importer_file)
+            }
         };
         match resolution {
             PluginResolution::Path(path) => return HostResolution::Path(path),
@@ -1348,12 +1413,14 @@ impl CodeHost for LoadHost<'_> {
         if !self.input.provider.has_resolve_plugins() {
             return;
         }
+        let resolve_dir = self.resolve_dir_of(importer).unwrap_or_default();
         let requests = imports.map(|(specifier, kind, form)| CodeRequest {
             specifier,
             importer,
-            directory: b"",
+            directory: &resolve_dir,
             kind,
             form,
+            attributes: &[],
         });
         // As `resolve_code()` asks them.
         let is_asked_of_plugins = |request: &CodeRequest<'_>| {
@@ -1371,7 +1438,8 @@ impl CodeHost for LoadHost<'_> {
                 && self.runtime_resolution(specifier).is_none()
         };
         let requests: Vec<CodeRequest<'_>> = requests.filter(is_asked_of_plugins).collect();
-        self.plugins.resolve_all(&requests);
+        let importer_file = self.modules_with_queries.file_behind(importer);
+        self.plugins.resolve_all(&requests, importer_file);
     }
 
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
@@ -1447,8 +1515,21 @@ impl CodeHost for LoadHost<'_> {
         aot.runs_tests && !aot.checks_only && self.default_loader(path) == Loader::Html
     }
 
+    fn leaves_type_to_run_time(&self, type_attribute: &[u8]) -> bool {
+        let aot = &self.input.options.aot;
+        aot.runs_tests
+            && !aot.checks_only
+            && Loader::from_string(type_attribute) == Some(Loader::Html)
+    }
+
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         crate::modules::names_file_with_side_effects(directory, entry, path)
+    }
+
+    fn note_import_attributes(&self, path: &[u8], attributes: Vec<(Vec<u8>, Vec<u8>)>) {
+        self.plugins
+            .import_attributes
+            .insert_ref(path.to_vec(), attributes);
     }
 
     fn leaves_packages_outside(&self) -> bool {
@@ -1466,7 +1547,7 @@ impl CodeHost for LoadHost<'_> {
         !is_host_path(path)
             && !self.is_read_by_plugin(path)
             && gives_data(loader)
-            && !(type_attribute.and_then(Loader::from_string))
+            && !(type_attribute.and_then(Loader::from_type_attribute))
                 .is_some_and(|written| is_taken_by_written_type(loader, written))
     }
 
@@ -1503,7 +1584,7 @@ impl CodeHost for LoadHost<'_> {
             return;
         };
         if !matches!(
-            Loader::from_string(written_type),
+            Loader::from_type_attribute(written_type),
             Some(Loader::Text | Loader::File)
         ) {
             return;
@@ -1533,6 +1614,87 @@ impl CodeHost for LoadHost<'_> {
         let path = self.begin_at_text_of_blob(&text, None)?;
         self.data_urls_in_program.lock().insert(text.name);
         Some(path)
+    }
+
+    fn create_module_of_phase(&self, request: &PhaseRequest<'_>) -> Option<Vec<u8>> {
+        let (target, is_external) = match request.target {
+            CodeResolution::File(file) => (file.host_module.is_none().then_some(file.path), false),
+            CodeResolution::HostModule(_) => (None, false),
+            CodeResolution::External { .. } => (None, true),
+            CodeResolution::Erased | CodeResolution::NotFound(_) => return None,
+        };
+        let modules = &self.modules_with_queries;
+        let runs_in_place = self.input.options.aot.runs_in_place;
+        let file_on_disk = target.filter(|path| !is_host_path(path));
+        let written_loader = request.type_attribute.and_then(Loader::from_type_attribute);
+        let is_web_assembly = |path: &[u8]| {
+            written_loader.unwrap_or_else(|| self.default_loader(path)) == Loader::Wasm
+        };
+        let host_module = match request.target {
+            CodeResolution::File(file) => file.host_module,
+            CodeResolution::HostModule(id) => Some(id),
+            _ => None,
+        };
+        let is_replaced_by_object = host_module
+            .and_then(|id| RuntimeModule::from_registry_id(id.0))
+            .and_then(object_replacing_namespace)
+            .is_some();
+        let mut type_attribute = request.type_attribute;
+        let imported = match (request.phase, target) {
+            (hir::ImportPhase::Defer, _) if is_replaced_by_object => {
+                Imported::DeferredNamespaceFromLoader
+            }
+            (hir::ImportPhase::Defer, _) => Imported::DeferredNamespace,
+            (_, Some(path))
+                if self
+                    .is_web_assembly_of_plugin(path)
+                    .unwrap_or_else(|| is_web_assembly(path)) =>
+            {
+                if runs_in_place {
+                    Imported::SourceOfFileInPlace {
+                        path: to_native(path),
+                    }
+                } else {
+                    // An executable does not know of --loader.
+                    if !path.ends_with(b".wasm") {
+                        type_attribute = Some(b"wasm");
+                    }
+                    Imported::SourceOfEmbeddedFile
+                }
+            }
+            _ if is_external => {
+                let name = request.specifier;
+                let path = split_once_char(name, b'?').map_or(name, |it| it.0);
+                let is_imported =
+                    is_web_assembly(path) || name.starts_with(b"data:application/wasm");
+                Imported::SourceOfExternal { is_imported }
+            }
+            _ => Imported::NoSource {
+                name: match file_on_disk {
+                    Some(path) => runs_in_place.then(|| to_native(modules.file_behind(path))),
+                    None => Some(request.specifier),
+                },
+            },
+        };
+        let attributes = [("type", type_attribute), ("embed", request.embed_attribute)];
+        let attributes = attributes.into_iter();
+        let attributes: Vec<_> = attributes
+            .filter_map(|(key, it)| Some((key, it?)))
+            .collect();
+        let specifier = target.map_or(request.specifier, |_| import_phases::TARGET);
+        let text = import_phases::write_module(&imported, specifier, &attributes);
+
+        // Every importer of a file shares one module, so that two `export *` of its source do not clash.
+        let (file, told_apart_by) = match file_on_disk {
+            Some(path) => (path, modules.find(path).map_or(&b""[..], |it| &it.query)),
+            None => (request.importer, request.specifier),
+        };
+        let hash = FxBuildHasher.hash_one((&text, told_apart_by));
+        let name = format!("%phase:{hash:x}");
+        // In place, a mock of a file stands for every module that is named after it.
+        let suffix: &[u8] = if runs_in_place { b".phase" } else { b"" };
+        let file = [modules.file_behind(file), suffix].concat();
+        Some(modules.add_module_of_phase(&file, name.as_bytes(), text, target))
     }
 
     fn create_file_of_database(&self, specifier: &[u8]) -> Option<Vec<u8>> {
@@ -1586,6 +1748,10 @@ impl CodeHost for LoadHost<'_> {
 
     fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
         LoadHost::directory_of(self, path)
+    }
+
+    fn resolve_dir_of(&self, path: &[u8]) -> Option<Vec<u8>> {
+        (self.plugins).resolve_dir(self.modules_with_queries.file_behind(path))
     }
 
     fn is_given_in_memory(&self, path: &[u8]) -> bool {
@@ -1671,7 +1837,7 @@ impl CodeHost for LoadHost<'_> {
                 messages.with_log(|log| log_diagnostic(log, Code::MacrosDisabled, &[]));
                 return without_attribute();
             }
-            Some(name) => match Loader::from_string(name) {
+            Some(name) => match Loader::from_type_attribute(name) {
                 Some(Loader::Sqlite) if is_embedded => Loader::SqliteEmbedded,
                 Some(loader) => loader,
                 None => return without_attribute(),
@@ -1682,6 +1848,22 @@ impl CodeHost for LoadHost<'_> {
 
     fn loads_as_code(&self, path: &[u8], loader: HostLoader) -> bool {
         script_kind_of(self.requested_loader(loader, path)).is_some()
+    }
+
+    fn is_ignored_by_re_export(&self, type_attribute: &[u8], specifier: &[u8]) -> bool {
+        let own = loader_by_path(
+            &self.input.options.load.loaders,
+            specifier,
+            CodeImportKind::Import,
+        );
+        Loader::from_type_attribute(type_attribute) == Some(Loader::Json)
+            && (Loader::Json.is_ignored_by_re_export_of(specifier)
+                || own.is_data()
+                || own.is_javascript_like())
+    }
+
+    fn is_implied_by_extension(&self, path: &[u8], loader: HostLoader) -> bool {
+        (self.requested_loader(loader, path)).is_implied_by_extension(bun_paths::extension(path))
     }
 
     fn read_code(&self, path: &[u8]) -> CodeRead {
@@ -1820,11 +2002,10 @@ impl CodeHost for LoadHost<'_> {
             !is_from_plugin && script_kind_of(self.default_loader(path)).is_some();
         let parse_data = |loader: Loader, plugin_module: Option<PluginModuleName>| {
             // The text was read as the file's name says, with its byte order mark taken off.
-            let reads_raw_bytes = crate::load::loaders::reads_raw_bytes;
             let is_decoded = !is_from_plugin
                 && !is_background_read
-                && reads_raw_bytes(loader)
-                && !reads_raw_bytes(self.default_loader(path));
+                && loader.reads_raw_bytes()
+                && !self.default_loader(path).reads_raw_bytes();
             let file = self.modules_with_queries.file_behind(path);
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))
@@ -1890,9 +2071,7 @@ impl CodeHost for LoadHost<'_> {
                     && load.runs_tests()
                     && self.default_loader(path) != Loader::Html;
                 let failure = source.parse_failure.take();
-                let failure = failure
-                    .or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
-                if let Some(failure) = failure {
+                if failure.is_some() || is_page_named_otherwise {
                     let options = CompileParseOptions {
                         path,
                         script_kind: Some(ScriptKind::Js),
@@ -1902,12 +2081,16 @@ impl CodeHost for LoadHost<'_> {
                         accepts_legacy_octal: false,
                         ignores_pure_comments: false,
                     };
+                    let stand_in = match failure {
+                        Some(_) => EMPTY_MODULE,
+                        None => PAGE_NOT_NAMED_AS_ONE,
+                    };
                     return ParsedCode {
-                        hir: parse_for_compile(arena, &options, EMPTY_MODULE, atoms),
+                        hir: parse_for_compile(arena, &options, stand_in, atoms),
                         host_values: &[],
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
-                            parse_failure: Some(failure),
+                            parse_failure: failure,
                             is_language_assumed: is_page_named_otherwise,
                             refused_at: (source.refused_at.take())
                                 .filter(|_| is_read_by_nobody_later),
@@ -2009,7 +2192,10 @@ impl CodeHost for LoadHost<'_> {
         if is_only_read_as_typescript || self.runs_despite_its_name(path) {
             hir.check_directive = Some(false);
         }
-        let diagnostics = refuse_import_phases(&hir);
+        if self.modules_with_queries.is_module_of_phase(path) {
+            import_phases::name_helpers(&mut hir, atoms);
+            hir.check_directive = Some(false);
+        }
         ParsedCode {
             hir,
             host_values: &[],
@@ -2019,7 +2205,6 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
-                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2109,6 +2294,17 @@ impl CodeHost for LoadHost<'_> {
             true => Vec::new(),
             false => known_evaluations::find_settled_evals(hir, bound, atoms),
         }
+    }
+
+    #[optimize(size)]
+    fn write_defined_paths<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        request: &mut TransformRequest<'_, 's>,
+        defined_this: &[ExprId],
+    ) -> TreeChange {
+        super::defined_paths::write_defined_paths(arena, atoms, request, defined_this)
     }
 
     fn declare_constants<'s>(

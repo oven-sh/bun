@@ -16,9 +16,45 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/native-files-of-packages.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/import-phases-in-a-trimmed-executable.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-is-commonjs-by-module-require.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-package-that-is-installed-while-the-program-runs.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/javascript-of-a-package-may-store-into-a-constant.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/module-type-by-extension.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
     "asan": 240000
+  },
+  "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts": {
+    "default": 10000,
+    "asan": 40000
   },
   "aot/addons-without-a-temporary-folder.test.ts": {
     "default": 60000,
@@ -48,9 +84,17 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/compile-working-directory.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/joined-and-cut-keys.test.ts": {
     "default": 4000,
     "asan": 16000
+  },
+  "aot/minified-executables-drop-the-same-names.test.ts": {
+    "default": 10000,
+    "asan": 40000
   },
   "aot/what-a-function-puts-in-place-of-matches.test.ts": {
     "default": 7000,
@@ -1375,6 +1419,10 @@
   "aot/a-package-patches-fetch-and-the-timers-through-a-helper.test.ts": {
     "default": 530,
     "asan": 1500
+  },
+  "aot/a-package-that-is-not-installed-is-asked-for-in-a-loop.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "aot/a-package-that-asks-whether-jest-is-there-opens-no-export.test.ts": {
     "default": 2000,

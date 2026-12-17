@@ -42,8 +42,19 @@ pub(super) fn is_block_function_declaration(hir: &File<'_>, f: FnId) -> bool {
         && !func.flags.contains(Flags::AMBIENT)
 }
 
+/// Like any module, such a file is strict code in TypeScript.
+fn has_typescript_commonjs_syntax(hir: &File<'_>) -> bool {
+    let erased = Flags::TYPE_ONLY | Flags::AMBIENT;
+    let mut imports = hir.import_equals.iter();
+    imports.any(|import| {
+        matches!(import.target, ImportEqualsTarget::Require(_)) && !import.flags.intersects(erased)
+    }) || (hir.ids(hir.body))
+        .any(|statement: StmtId| matches!(hir[statement].kind, StmtKind::ExportAssign(_)))
+}
+
 impl Declarations<'_, '_> {
     pub(super) fn hoist_block_functions(&mut self) {
+        let are_hoisted = !has_typescript_commonjs_syntax(self.hir);
         for index in 0..self.hir.fns.len() {
             let f = FnId(index as u32);
             let Some((scope, position)) = self.function_declaration_position(f) else {
@@ -61,6 +72,7 @@ impl Declarations<'_, '_> {
                 .flags
                 .intersects(Flags::ASYNC | Flags::GENERATOR);
             if is_plain
+                && are_hoisted
                 && self.is_sloppy(scope)
                 && let Some(target) = self.find_annex_b_target(f, start)
             {
@@ -154,8 +166,12 @@ impl Declarations<'_, '_> {
             _ => return None,
         };
         let is_var = |&decl: &Decl| declaration_kind(hir, bound, decl) == DeclarationKind::Var;
+        let mut copies = bound.runtime.declarations.parameter_var_copies.iter();
         declared
-            .is_none_or(|symbol| bound.symbols[symbol.idx()].decls.iter().all(is_var))
+            .is_none_or(|symbol| {
+                bound.symbols[symbol.idx()].decls.iter().all(is_var)
+                    && !copies.any(|copy| copy.variable == symbol)
+            })
             .then_some(owner)
     }
 

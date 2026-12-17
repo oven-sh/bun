@@ -30,6 +30,7 @@ pub(crate) fn run_before_parse(
             contents,
             loader,
             origin: SourceOrigin::File,
+            ..
         } => (&**contents, *loader),
         // The bundler parses what `onLoad` yields as it is.
         Loaded::Source {
@@ -101,6 +102,7 @@ fn run_plugins(
             contents: Cow::Owned(entry.contents.to_vec()),
             loader,
             origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })),
         Ok(_) => Ok(None),
         Err(error) => {
@@ -139,6 +141,7 @@ mod tests {
                     contents: Cow::Borrowed(b"let a;"),
                     loader: Loader::Ts,
                     origin: SourceOrigin::Plugin,
+                    resolve_dir: None,
                 };
                 assert!(matches!(
                     run_before_parse(context, MODULE, source, &mut log),
@@ -146,6 +149,7 @@ mod tests {
                         contents: Cow::Borrowed(b"let a;"),
                         loader: Loader::Ts,
                         origin: SourceOrigin::Plugin,
+                        ..
                     })
                 ));
                 assert!(matches!(

@@ -20,6 +20,8 @@ pub enum RuntimeValueKind {
 pub enum DefineValue<'s> {
     Constant(Constant),
     GlobalPath(&'s [Atom]),
+    /// `this` or `import.meta`, which nothing can be assigned to.
+    Syntax(&'s [Atom]),
     Data(&'s DataValue<'s>),
     RuntimeValue(RuntimeValueKind),
     RuntimeConstant(Constant),
@@ -37,6 +39,17 @@ pub struct Define<'s> {
     pub value: DefineValue<'s>,
 }
 
+/// The first name of a `GlobalPath` that starts at `import.meta`.
+pub const NAME_OF_IMPORT_META: &[u8] = b"import.meta";
+
+/// A path of `FoldOptions::defines` that is in the table of Bun's parser too.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct DefineOfParser<'s> {
+    pub path: DefinePath<'s>,
+    /// `a["b"]` and `a?.b` are replaced, not only `a.b`.
+    pub matches_every_form: bool,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct PathInPlace<'s> {
     pub path: DefinePath<'s>,
@@ -48,8 +61,10 @@ pub struct PathInPlace<'s> {
 #[derive(Copy, Clone, Default, Debug)]
 pub struct FoldOptions<'s> {
     pub defines: &'s [Define<'s>],
+    pub of_parser: &'s [DefineOfParser<'s>],
     pub user_defined: &'s [DefinePath<'s>],
     pub dropped_calls: &'s [DefinePath<'s>],
+    pub dropped_labels: &'s [Atom],
     pub features: &'s [Atom],
     pub features_are_unknown: bool,
     pub preserves_unused_imports: bool,
@@ -71,6 +86,7 @@ pub enum StoredByMocks<'s> {
 pub(super) struct TrieNode<'s> {
     pub(super) edges: &'s [(Atom, u32)],
     pub(super) value: Option<DefineValue<'s>>,
+    pub(super) of_parser: Option<DefineOfParser<'s>>,
     pub(super) is_user_defined: bool,
     pub(super) ends_dropped_path: bool,
 }
@@ -82,6 +98,7 @@ pub struct FoldInputs<'s> {
     pub(super) root_filter: u64,
     pub(super) names_in_place: &'s [PathInPlace<'s>],
     pub(super) names_in_place_for_bun_run: &'s [PathInPlace<'s>],
+    pub(super) dropped_labels: &'s [Atom],
     pub(super) features: &'s [Atom],
     pub(super) features_are_unknown: bool,
     pub(super) preserves_unused_imports: bool,
@@ -113,23 +130,12 @@ impl LinkForm {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(super) enum LastLink {
-    Name,
-    /// At or below the end of a path whose calls are dropped.
-    DroppedName,
-    Index,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct PathState {
     pub(super) node: Option<u32>,
     pub(super) has_optional_link: bool,
-    pub(super) last_link: LastLink,
+    pub(super) ends_with_index: bool,
+    pub(super) is_dropped: bool,
     pub(super) has_dynamic_root: bool,
-}
-
-impl PathState {
-    pub(super) fn is_dropped(self) -> bool {
-        self.last_link == LastLink::DroppedName
-    }
+    /// The parser would not replace it: its root is an import, or the parser wrote it.
+    pub(super) is_left_by_parser: bool,
 }

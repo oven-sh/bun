@@ -1,6 +1,6 @@
 import { builtinFeatureUses, readTrimTable } from "bun:internal-for-testing";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir, tempDirWithBunTypes } from "harness";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { guardFeatureOf } from "../../scripts/build/trim/builtin-uses";
 import {
@@ -85,7 +85,7 @@ const table: TrimTable | undefined = readTableOfThisBun();
 export const canTrim: boolean = table !== undefined;
 
 /** What a build with --trim says. */
-export function probeTrim(): { stderr: string; exitCode: number } {
+export function probeTrim(): { stderr: string; exitCode: number | null } {
   using probe = tempDir("compile-trim-probe", { "hello.ts": 'console.log("hello world");' });
   const probed = Bun.spawnSync({
     cmd: [bunExe(), "build", "--compile", "--trim", "hello.ts", "--outfile", "hello"],
@@ -211,6 +211,26 @@ function nameOf(index: number): FeatureName {
 export function featuresThatKeep(address: number, removed: readonly FeatureName[]): FeatureName[] | undefined {
   const range = table?.ranges.find(({ start, end }) => start <= address && address < end);
   return range && table!.sets[range.set]!.map(nameOf).filter(name => !removed.includes(name));
+}
+
+const wordsOfBlock = 128;
+// What --trim writes over data and over code: src/trim/removable_features/trap.rs.
+const fillers = [0, 0xf4f4f4f4];
+
+/**
+ * The size of an executable without what --trim has removed, to be compared with that of another build. A Windows executable has at most 32
+ * sections, so only the largest holes leave its file. The others are filled, and blocks that hold only filler do not count.
+ */
+export function sizeLeftIn(path: string): number {
+  if (!isWindows) return statSync(path).size;
+  const file = readFileSync(path);
+  const words = new Uint32Array(file.buffer, file.byteOffset, file.length >> 2);
+  let blocks = 0;
+  for (let start = 0; start < words.length; start += wordsOfBlock) {
+    const first = words[start]!;
+    if (!fillers.includes(first) || words.subarray(start, start + wordsOfBlock).some(word => word !== first)) blocks++;
+  }
+  return blocks * wordsOfBlock * 4;
 }
 
 // How many bytes of this Bun leave with `removed` while every other feature stays.

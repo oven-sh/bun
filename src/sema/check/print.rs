@@ -3426,7 +3426,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         for (i, node) in nodes.into_iter().enumerate() {
             let flag = flags.get(i).copied().unwrap_or(ElemFlags::REQUIRED);
             // `NewNamedTupleMember`
-            if flag.label().is_some() {
+            if let Some(label) = flag.label().some() {
                 let dots: &[u8] = if flag.intersects(ElemFlags::REST | ElemFlags::VARIADIC) {
                     b"..."
                 } else {
@@ -3442,7 +3442,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 } else {
                     node.text
                 };
-                parts.push(cat!(dots, self.text(flag.label()), question, b": ", ty));
+                parts.push(cat!(dots, self.text(label), question, b": ", ty));
                 continue;
             }
             parts.push(if flag.contains(ElemFlags::REST) {
@@ -5883,8 +5883,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getTupleElementLabel` for element `index` of the tuple type of the rest parameter `rest`.
     fn tuple_element_label(&self, rest: &Parameter, index: usize, flags: ElemFlags) -> Vec<u8> {
-        if flags.label().is_some() {
-            return self.text(flags.label());
+        if let Some(label) = flags.label().some() {
+            return self.text(label);
         }
         let Some((file, parameter)) = rest.declaration else {
             return cat!(rest.name, b"_", itoa(&mut ItoaBuf::new(), index));

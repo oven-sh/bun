@@ -1116,8 +1116,9 @@ impl Parser<'_, '_> {
         let mut jsx_factory: Box<[u8]> = Box::default();
         let mut jsx_fragment: Box<[u8]> = Box::default();
         let mut jsx_import_source: Box<[u8]> = Box::default();
-        let mut jsx_runtime = api::JsxRuntime::Automatic;
+        let mut jsx_runtime = api::JsxRuntime::_none;
         let mut jsx_dev = true;
+        let mut jsx_dev_origin = api::JsxOrigin::Default;
 
         if let Some(expr) = json.get(b"jsx") {
             if let Some(value) = expr.as_string(self.bump) {
@@ -1126,9 +1127,11 @@ impl Parser<'_, '_> {
                 } else if value == b"react-jsx" {
                     jsx_runtime = api::JsxRuntime::Automatic;
                     jsx_dev = false;
+                    jsx_dev_origin = api::JsxOrigin::Stated;
                 } else if value == b"react-jsxDEV" {
                     jsx_runtime = api::JsxRuntime::Automatic;
                     jsx_dev = true;
+                    jsx_dev_origin = api::JsxOrigin::Stated;
                 } else {
                     self.add_error(
                         expr.loc,
@@ -1163,8 +1166,11 @@ impl Parser<'_, '_> {
                 if !jsx_import_source.is_empty() {
                     jsx.import_source = jsx_import_source;
                 }
-                jsx.runtime = jsx_runtime;
+                if jsx_runtime != api::JsxRuntime::_none {
+                    jsx.runtime = jsx_runtime;
+                }
                 jsx.development = jsx_dev;
+                jsx.development_origin = jsx_dev_origin;
             } else {
                 self.ctx.args.jsx = Some(api::Jsx {
                     factory: jsx_factory,
@@ -1172,6 +1178,7 @@ impl Parser<'_, '_> {
                     import_source: jsx_import_source,
                     runtime: jsx_runtime,
                     development: jsx_dev,
+                    development_origin: jsx_dev_origin,
                     ..Default::default()
                 });
             }
@@ -1236,7 +1243,7 @@ impl Parser<'_, '_> {
                 }
                 let value = item.value.as_ref().expect("infallible: prop has value");
                 self.expect_string(value)?;
-                let Some(loader) = bun_ast::Loader::from_string(
+                let Some(loader) = bun_ast::Loader::from_option(
                     value
                         .as_string(self.bump)
                         .expect("infallible: type checked"),
@@ -1769,6 +1776,38 @@ impl Parser<'_, '_> {
             }
         }
 
+        if let Some(allowed_hosts) = serve_obj.get(b"allowedHosts") {
+            if allowed_hosts.as_bool() == Some(true) {
+                self.ctx.args.serve_allowed_hosts = api::AllowedHosts::Any;
+            } else if let ExprData::EArray(arr) = &allowed_hosts.data {
+                let raw = arr.items.slice();
+                let mut hosts: Vec<Box<[u8]>> = Vec::with_capacity(raw.len());
+                for item in raw {
+                    self.expect_string(item)?;
+                    let host = estring_to_owned(
+                        item.data
+                            .e_string()
+                            .expect("infallible: variant checked")
+                            .get(),
+                        self.bump,
+                    );
+                    if !api::AllowedHosts::is_valid_entry(&host) {
+                        self.add_error(
+                            item.loc,
+                            b"Expected allowedHosts entry to be a hostname without a scheme, port, or path (a leading \".\" allows subdomains, and a name that isn't ASCII needs its \"xn--\" form)",
+                        )?;
+                    }
+                    hosts.push(host);
+                }
+                self.ctx.args.serve_allowed_hosts = api::AllowedHosts::List(hosts);
+            } else {
+                self.add_error(
+                    allowed_hosts.loc,
+                    b"Expected allowedHosts to be an array of hostnames or true",
+                )?;
+            }
+        }
+
         if let Some(minify) = serve_obj.get(b"minify") {
             if let Some(v) = minify.as_bool() {
                 self.ctx.args.serve_minify_syntax = Some(v);
@@ -1816,6 +1855,33 @@ impl Parser<'_, '_> {
             } else {
                 self.add_error(sourcemap.loc, b"Expected sourcemap to be boolean or string")?;
             }
+        }
+
+        if let Some(css_target) = serve_obj.get(b"cssTarget") {
+            use bun_bundler::bun_css::targets::{Browsers, EXPECTED_TARGET};
+            let items = match &css_target.data {
+                ExprData::EArray(array) => array.items.slice(),
+                _ => core::slice::from_ref(&css_target),
+            };
+            if items.is_empty() {
+                self.add_error(
+                    css_target.loc,
+                    b"Expected cssTarget to have at least one target",
+                )?;
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = Box::<[u8]>::from(self.expect_utf8(item)?);
+                if let Err(target) = Browsers::default().add_targets(&value) {
+                    let target = bun_core::fmt::quote(target);
+                    return self.add_error_format(
+                        item.loc,
+                        format_args!("Invalid cssTarget {target}. {EXPECTED_TARGET}"),
+                    );
+                }
+                values.push(value);
+            }
+            self.ctx.args.serve_css_target = values;
         }
 
         if let Some(expr) = serve_obj.get(b"define") {

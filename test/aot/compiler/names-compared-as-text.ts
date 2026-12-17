@@ -306,6 +306,17 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
   },
   {
+    paths: /^src\/aot\/modules\/commonjs_exports\.rs$/,
+    lines: /\bknown::exports\b/,
+    reason:
+      "whether a file that gets hold of the objects of other modules may delete or redefine their `exports`: any object counts but the parameter of the module itself, as the binder says, and a key of that name elsewhere only makes the build expect more",
+  },
+  {
+    paths: /^src\/sema\/import_sites\/named_paths\.rs$/,
+    lines: /FUNCTIONS\.contains\(&atoms\.bytes\(\*it\)\)/,
+    reason: "what node:child_process exports, found by the record of the import",
+  },
+  {
     paths: /^src\/aot\/modules\/wrapped\.rs$/,
     lines: /\bknown::call\b/,
     reason:
@@ -512,6 +523,16 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     lines: /contains_char\((?:path|atoms\.bytes\(name\)), b'\.'\)/,
     reason:
       "whether a name that the build's --define gives is a dotted path: the text is the build's, not a name of the program",
+  },
+  {
+    paths: /^src\/aot\/load\/defined_paths\.rs$/,
+    lines: /name != known::this/,
+    reason: "the name that this pass writes for a `this` that the build's --define replaces: no program can spell it",
+  },
+  {
+    paths: /^src\/sema\/fold\/define_trie\.rs$/,
+    lines: /state\.is_dropped && name != known::bind/,
+    reason: "a member behind a path that the build's --drop names: the parser keeps `.bind` there by its text",
   },
   {
     paths: /^src\/aot\/known_helpers\/private_state\.rs$/,

@@ -3,7 +3,9 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, RelocateVars, RelocateVarsMode, UsedAs};
+use crate::parser::{
+    self as js_parser, DroppedCalls, ExprOut, RelocateVars, RelocateVarsMode, UsedAs,
+};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
@@ -36,16 +38,6 @@ fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
     Some(s.data.len() as u32)
 }
 
-#[inline]
-fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
-    if !s.is_utf16() {
-        s.data == other
-    } else {
-        let s16 = s.slice16();
-        s16.len() == other.len() && s16.iter().zip(other).all(|(&c, &b)| c == b as u16)
-    }
-}
-
 // File-split mixin pattern: a direct `impl P` block.
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
@@ -56,7 +48,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> RelocateVars {
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
-        if p.is_in_module_scope() {
+        // The linker does not look for a "var" in the body of "if (x) var y".
+        if p.is_in_module_scope() && !(p.options.bundle && p.is_inside_single_stmt_body) {
             return RelocateVars {
                 ok: false,
                 ..Default::default()
@@ -72,8 +65,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
         }
 
+        RelocateVars {
+            stmt: p.relocate_vars_to_top_level(decls, mode),
+            ok: true,
+        }
+    }
+
+    /// Returns the assignments that take the place of `decls`, if there are any.
+    pub(crate) fn relocate_vars_to_top_level(
+        &mut self,
+        decls: &[G::Decl],
+        mode: RelocateVarsMode,
+    ) -> Option<js_ast::Stmt> {
+        let p = self;
         let mut value: Expr = Expr::EMPTY;
         for decl in decls {
+            if decl.value.is_some() || mode == RelocateVarsMode::ForInOrForOf {
+                p.note_nested_var_assignment(&decl.binding);
+            }
             let binding =
                 Binding::to_expr(&decl.binding, p.arena, p, Self::wrap_identifier_hoisting);
             if let Some(decl_value) = decl.value {
@@ -84,31 +93,92 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if matches!(value.data, js_ast::ExprData::EMissing(_)) {
-            return RelocateVars {
-                ok: true,
-                ..Default::default()
-            };
+            return None;
         }
 
-        RelocateVars {
-            stmt: Some(p.s(
-                S::SExpr {
-                    value,
-                    does_not_affect_tree_shaking: false,
-                },
-                value.loc,
-            )),
-            ok: true,
+        Some(p.s(
+            S::SExpr {
+                value,
+                does_not_affect_tree_shaking: false,
+            },
+            value.loc,
+        ))
+    }
+
+    /// Dev server: a `var` in a nested statement assigns the top-level `var` of that name.
+    pub(crate) fn note_nested_var_assignment(&mut self, binding: &Binding) {
+        if !self.options.features.hot_module_reloading {
+            return;
+        }
+        match binding.data {
+            js_ast::b::B::BMissing(_) => {}
+            js_ast::b::B::BIdentifier(id) => {
+                Self::record_assignment(&mut self.symbols, id.r#ref);
+            }
+            js_ast::b::B::BArray(array) => {
+                for item in array.items.iter() {
+                    self.note_nested_var_assignment(&item.binding);
+                }
+            }
+            js_ast::b::B::BObject(object) => {
+                for item in object.properties.iter() {
+                    self.note_nested_var_assignment(&item.value);
+                }
+            }
         }
     }
 
-    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    /// Dev server, native `using x = v`: `using tmp = v; var x = tmp;`, as the functions outside the body closure read `x`.
+    pub(crate) fn alias_top_level_using(
+        &mut self,
+        stmts: &mut bun_alloc::ArenaVec<'a, js_ast::Stmt>,
+        data: &S::Local,
+        loc: bun_ast::Loc,
+    ) {
+        for decl in data.decls.slice() {
+            let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
+                unreachable!("a `using` declaration binds identifiers")
+            };
+            let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
+            let resource = self.generate_temp_ref(Some(name));
+            bun_core::handle_oom(self.declared_symbols.append(js_ast::DeclaredSymbol {
+                ref_: resource,
+                is_top_level: true,
+            }));
+            self.record_usage(resource);
+            let resource_binding =
+                self.b(js_ast::b::Identifier { r#ref: resource }, decl.binding.loc);
+            stmts.push(self.s(
+                S::Local {
+                    kind: data.kind,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: resource_binding,
+                        value: decl.value,
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            stmts.push(self.s(
+                S::Local {
+                    kind: js_ast::s::Kind::KVar,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: decl.binding,
+                        value: Some(Expr::init_identifier(resource, decl.binding.loc)),
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+        }
+    }
+
+    /// CommonJS has no `import.meta`, so a library prints it as `(import_meta ??= {})`.
     pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
         if !self.options.features.is_library
             || !self.options.bundle
             || self.options.output_format != js_parser::options::Format::Cjs
             || self.is_control_flow_dead
-            || self.is_revisit_for_substitution
             || self.is_source_runtime()
         {
             return;
@@ -118,14 +188,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
         }
         self.record_usage(self.import_meta_ref);
-        self.import_metas.push((loc, b""));
+        self.import_metas.push((loc, None));
     }
 
-    fn note_property_of_import_meta(&mut self, loc: bun_ast::Loc, name: &'a [u8]) {
-        if matches!(name, b"main" | b"hot") {
+    fn note_property_of_import_meta(
+        &mut self,
+        loc: bun_ast::Loc,
+        name: &'a [u8],
+        is_assigned: bool,
+    ) {
+        let is_special = matches!(name, b"main" | b"hot");
+        // The target of an assignment is not replaced, so it still needs the object.
+        if is_assigned && (is_special || is_inlined_in_commonjs(name)) {
+            return;
+        }
+        if is_special {
             self.forget_import_meta(loc);
         } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
-            it.1 = name;
+            it.1 = Some(name);
             if is_inlined_in_commonjs(name) {
                 self.ignore_usage(self.import_meta_ref);
             }
@@ -145,9 +225,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         for &(loc, name) in &self.import_metas {
             let (dot, value) = match name {
-                b"" => ("", "an empty object"),
-                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
-                _ => (".", "undefined"),
+                None => ("", "an empty object"),
+                Some(name) if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                Some(_) => (".", "undefined"),
             };
             let note = b"Use the \"esm\" output format to keep \"import.meta\"";
             self.log().add_range_warning_fmt_with_notes(
@@ -156,7 +236,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
                 format_args!(
                     "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
-                    bstr::BStr::new(name)
+                    bstr::BStr::new(name.unwrap_or_default())
                 ),
             );
         }
@@ -172,9 +252,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &'a [u8],
         name_loc: bun_ast::Loc,
         used_as: UsedAs,
+        out: &mut ExprOut,
     ) -> Option<Expr> {
         let p = self;
         let name_static = E::Str::new(name);
+
+        let property_of_empty_object = || {
+            let dot = E::Dot {
+                target: Expr::init(E::Object::default(), target.loc),
+                name: name_static,
+                name_loc,
+                ..Default::default()
+            };
+            Expr::init(dot, loc)
+        };
 
         let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
 
@@ -249,14 +340,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // something else without paying the cost of a whole-tree traversal during
                     // module linking just to rewrite these EDot expressions.
                     if p.options.bundle {
-                        if p.import_items_for_namespace.contains_key(&id.ref_) {
+                        if let Some(items) = p.import_items_for_namespace.get(&id.ref_) {
                             // Note: split into lookup → (maybe new_symbol) → re-borrow for borrowck.
-                            let existing = p
-                                .import_items_for_namespace
-                                .get(&id.ref_)
-                                .unwrap()
-                                .get(name)
-                                .copied();
+                            let existing = items.get(name).copied();
                             let ref_ = match existing {
                                 Some(loc_ref) => loc_ref.ref_,
                                 None => {
@@ -272,7 +358,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         .get_mut(&id.ref_)
                                         .unwrap()
                                         .put(name, new_item);
-                                    p.is_import_item.insert(new_ref, ());
+                                    p.is_import_item.insert(new_ref);
 
                                     let symbol = &mut p.symbols[new_ref.inner_index() as usize];
 
@@ -328,9 +414,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     ref_,
                                     ..Default::default()
                                 },
-                                Some(name),
                                 used_as,
-                                false,
                             ));
                         }
                     }
@@ -339,10 +423,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget && name == b"require" {
+                        if used_as == UsedAs::CallTarget
+                            && name == b"require"
+                            && !p.is_module_hidden
+                        {
+                            // Only a bundle renames a local "require" that would shadow this one
+                            if !p.options.bundle {
+                                let found =
+                                    p.find_symbol_with_record_usage::<false>(name_loc, name);
+                                if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
+                                    return None;
+                                }
+                            }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
+                            if p.is_module_hidden {
+                                p.deoptimize_common_js_named_exports();
+                                return None;
+                            }
+
                             if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }
@@ -448,28 +550,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 data: js_ast::ExprData::ESpecial(E::Special::ModuleExports),
                                 loc: name_loc,
                             });
-                        } else if p.options.bundle && name == b"id" && !used_as.is_assigned() {
-                            // inline module.id
-                            p.ignore_usage(p.module_ref);
-                            return Some(p.new_expr(e_string_init(p.source.path.pretty), name_loc));
-                        } else if p.options.bundle && name == b"filename" && !used_as.is_assigned()
+                        } else if p.options.bundle
+                            && matches!(name, b"id" | b"filename" | b"path")
+                            && !used_as.is_assigned()
+                            && !p.is_redeclared(b"module", p.module_ref)
                         {
-                            // inline module.filename
+                            // inline module.id, module.filename and module.path
                             p.ignore_usage(p.module_ref);
-                            return Some(
-                                p.new_expr(e_string_init(p.source.path.name().filename), name_loc),
-                            );
-                        } else if p.options.bundle && name == b"path" && !used_as.is_assigned() {
-                            // inline module.path
-                            p.ignore_usage(p.module_ref);
-                            return Some(p.new_expr(e_string_init(p.source.path.pretty), name_loc));
+                            let value = match name {
+                                b"filename" => p.source.path.name().filename,
+                                _ => p.source.path.pretty,
+                            };
+                            return Some(p.new_expr(e_string_init(value), name_loc));
                         }
                     }
 
                     if p.should_unwrap_common_js_to_esm() {
                         if !p.is_control_flow_dead && id.ref_.eql(p.exports_ref) {
                             if !p.commonjs_named_exports_deoptimized {
-                                if used_as == UsedAs::DeleteTarget {
+                                if used_as == UsedAs::DeleteTarget
+                                    || name == b"__proto__"
+                                    || p.may_be_behind_commonjs_check()
+                                {
                                     p.deoptimize_common_js_named_exports();
                                     return None;
                                 }
@@ -535,9 +637,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EString(str_) => {
-                    if p.options.features.minify_syntax {
+                    if p.options.features.minify_syntax && !used_as.is_assigned_or_deleted() {
                         // minify "long-string".length to 11
-                        if name == b"length" && !used_as.is_assigned_or_deleted() {
+                        if name == b"length" {
                             if let Some(len) = e_string_javascript_length(&str_) {
                                 return Some(p.new_expr(E::Number::new(len as f64), loc));
                             }
@@ -549,49 +651,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     continue 'sw;
                 }
                 js_ast::ExprData::EObject(obj) => {
-                    if FeatureFlags::INLINE_PROPERTIES_IN_TRANSPILER {
-                        if p.options.features.minify_syntax {
-                            // Rewrite a property access like this:
-                            //   { f: () => {} }.f
-                            // To:
-                            //   () => {}
-                            //
-                            // To avoid thinking too much about edgecases, only do this for:
-                            //   1) Objects with a single property
-                            //   2) Not a method, not a computed property
-                            if obj.properties.len_u32() == 1
-                                && !used_as.is_assigned_or_deleted()
-                                && !used_as.is_callee()
-                            {
-                                let prop: &G::Property = &obj.properties.slice()[0];
-                                if let (Some(value), Some(key)) = (prop.value, prop.key) {
-                                    if prop.flags.len() == 0
-                                        && matches!(key.data, js_ast::ExprData::EString(_))
-                                        && e_string_eql_bytes(
-                                            &key.data
-                                                .e_string()
-                                                .expect("infallible: variant checked"),
-                                            name,
-                                        )
-                                        && name != b"__proto__"
-                                        && value.can_be_inlined_from_property_access()
-                                        && !value.is_anonymous_named()
-                                    {
-                                        return Some(value);
-                                    }
-                                }
-                            }
-                        }
+                    if FeatureFlags::INLINE_PROPERTIES_IN_TRANSPILER
+                        && p.options.features.minify_syntax
+                        && !used_as.is_assigned_or_deleted()
+                        && !used_as.is_callee()
+                    {
+                        return p.fold_property_of_object_literal(loc, &obj, name);
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
-                    p.note_property_of_import_meta(target.loc, name);
+                    let is_assigned = used_as.is_assigned();
+                    p.note_property_of_import_meta(target.loc, name, is_assigned);
 
-                    if name == b"main" {
+                    if name == b"main" && !is_assigned {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
 
-                    if name == b"hot" {
+                    if name == b"hot" && !is_assigned {
                         return Some(Expr {
                             data: js_ast::ExprData::ESpecial(
                                 if p.options.features.hot_module_reloading {
@@ -602,6 +678,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             ),
                             loc,
                         });
+                    }
+
+                    if is_assigned {
+                        // "import.meta" does not parse in CommonJS. A library replaces all of it, with a warning.
+                        let is_replaced = name == b"hot"
+                            && p.options.bundle
+                            && p.options.output_format == js_parser::options::Format::Cjs
+                            && !p.options.features.is_library;
+                        return is_replaced.then(property_of_empty_object);
                     }
 
                     // Inline import.meta properties for Bake
@@ -676,7 +761,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if p.should_unwrap_common_js_to_esm() {
                             if !p.is_control_flow_dead {
                                 if !p.commonjs_named_exports_deoptimized {
-                                    if used_as == UsedAs::DeleteTarget {
+                                    if used_as == UsedAs::DeleteTarget
+                                        || name == b"__proto__"
+                                        || p.may_be_behind_commonjs_check()
+                                    {
                                         p.deoptimize_common_js_named_exports();
                                         return None;
                                     }
@@ -735,6 +823,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
                     }
+                    E::Special::HotDisabled if used_as.is_assigned() => {
+                        return Some(property_of_empty_object());
+                    }
                     E::Special::HotEnabled | E::Special::HotDisabled => {
                         let enabled = p.options.features.hot_module_reloading;
                         if name == b"data" {
@@ -749,7 +840,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if name == b"accept" {
                             if !enabled {
-                                p.method_call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,
@@ -783,7 +874,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 ));
                             } else {
-                                p.method_call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,

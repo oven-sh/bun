@@ -3,6 +3,7 @@
 // `__thread` slot, vs the `thread_local!`
 // macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
+#![feature(hint_prefetch)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
 use core::cell::Cell;
@@ -17,7 +18,16 @@ use bun_ptr::{CellExt as _, VecCellExt as _};
 // Discriminants are wire-stable for serialization.
 #[repr(u8)]
 #[derive(
-    Clone, Copy, PartialEq, Eq, Hash, Debug, Default, enum_map::Enum, strum::IntoStaticStr,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Debug,
+    Default,
+    enum_map::Enum,
+    strum::IntoStaticStr,
+    strum::FromRepr,
 )]
 pub enum ImportKind {
     /// An entry point provided to `bun run` or `bun`
@@ -190,7 +200,7 @@ impl Ref {
     /// (would require >268M symbols or a >268MB source-contents-slice offset).
     const INNER_BITS: u64 = (1u64 << 28) - 1;
     /// Bits 28..31 — opaque per-node flags (E::Identifier side-effect hints,
-    /// E::ImportIdentifier `was_originally_identifier`, E::CommonJSExportIdentifier
+    /// E::CommonJSExportIdentifier
     /// `base`). Never set by `pack()`; only via `set_user_bit`. Masked out of
     /// identity (`eq`/`hash`/`as_u64`).
     const USER_BITS_MASK: u64 = 0b111 << 28;
@@ -299,20 +309,12 @@ impl Ref {
     }
     /// Identity bits only (user/flag lane zeroed). Use when handing a
     /// flag-carrying `E::Identifier.ref_` to a context that stores its own
-    /// flags in the same lane (e.g. `E::ImportIdentifier::new`), so stale
+    /// flags in the same lane (e.g. `E::CommonJSExportIdentifier`), so stale
     /// `can_be_removed_if_unused`/`call_can_be_unwrapped_if_unused` bits don't
     /// leak across node kinds.
     #[inline]
     pub(crate) const fn without_user_bits(self) -> Ref {
         Ref(self.0 & !Self::USER_BITS_MASK)
-    }
-    /// Replace the identity bits with those of `self` while keeping `src`'s
-    /// user-bit lane. Used by `handle_identifier`'s `id_clone.ref_ = result.ref`
-    /// assignment — the flags ride in `ref_` and would otherwise be silently
-    /// zeroed by a whole-word write.
-    #[inline]
-    pub const fn with_user_bits_from(self, src: Ref) -> Ref {
-        Ref((self.0 & !Self::USER_BITS_MASK) | (src.0 & Self::USER_BITS_MASK))
     }
     #[inline]
     pub const fn eql(self, other: Ref) -> bool {
@@ -361,6 +363,16 @@ impl fmt::Display for Ref {
             self.source_index(),
             <&'static str>::from(self.tag()),
         )
+    }
+}
+
+/// Nodes of one size lie in source order, so a pass soon reads what comes after `node`.
+/// A large file is out of the cache by then, and has too many such runs for the hardware to follow.
+#[inline(always)]
+pub fn prefetch_after<T>(node: *const T) {
+    use core::hint::{Locality, prefetch_read};
+    for line in 0..size_of::<T>().div_ceil(64) {
+        prefetch_read(node.wrapping_byte_add(512 + 64 * line), Locality::L1);
     }
 }
 
@@ -528,6 +540,10 @@ impl Loc {
 // Location
 // ───────────────────────────────────────────────────────────────────────────
 
+/// How many bytes of a long line are shown on each side of a location.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_AFTER: usize = 80;
+
 /// Owns its bytes: a diagnostic outlives the [`Source`] it describes.
 #[derive(Clone)]
 pub struct Location {
@@ -570,7 +586,7 @@ impl Location {
     /// Writes `at file:line:column` on its own line, under a message of `kind`. Writes nothing if there's no file.
     pub fn write_place<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
         kind: Kind,
     ) -> fmt::Result {
         self.write_place_to(to, ENABLE_ANSI_COLORS, kind)
@@ -653,9 +669,9 @@ impl Location {
             let offset_in_line = clamp_error_offset(&source.contents, r.loc)
                 .saturating_sub(data.line_start)
                 .min(full_line.len());
-            if full_line.len() > 80 + offset_in_line {
-                let mut lo = offset_in_line.saturating_sub(40);
-                let mut hi = (offset_in_line + 80).min(full_line.len());
+            if full_line.len() > EXCERPT_AFTER + offset_in_line {
+                let mut lo = offset_in_line.saturating_sub(EXCERPT_BEFORE);
+                let mut hi = (offset_in_line + EXCERPT_AFTER).min(full_line.len());
                 while lo > 0 && !bun_core::strings::is_utf8_char_boundary(full_line[lo]) {
                     lo -= 1;
                 }
@@ -724,7 +740,7 @@ impl Data {
     /// Laid out like a message of `kind`, under another label.
     pub fn write_labeled<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
         kind: Kind,
         label: Label,
         redact_sensitive_information: bool,
@@ -772,10 +788,13 @@ impl Data {
                     bun_core::strings::split(line_text, b"\n").collect();
                 let line_text = lines_before.pop().unwrap_or_default();
                 if location.column > 0 && !line_text.is_empty() {
-                    let mut line_offset_for_second_line: usize = width_before(
-                        line_text,
-                        usize::try_from(location.column - 1).expect("int cast"),
-                    );
+                    let mut column = usize::try_from(location.column - 1).expect("int cast");
+                    // The column is that of the whole line, which can be megabytes long
+                    if (EXCERPT_BEFORE + EXCERPT_AFTER..column).contains(&line_text_.len()) {
+                        column = bun_core::strings::wtf8_len_utf16(&line_text_[..EXCERPT_BEFORE])
+                            as usize;
+                    }
+                    let mut line_offset_for_second_line = width_before(line_text, column);
                     let gutter = bun_core::fmt::digit_count(location.line);
                     for (line, text) in
                         (location.line - lines_before.len() as i32..).zip(lines_before)
@@ -891,10 +910,8 @@ fn width_before(line: &[u8], units: usize) -> usize {
 }
 
 fn write_n_bytes(to: &mut dyn fmt::Write, b: u8, n: usize) -> fmt::Result {
-    for _ in 0..n {
-        to.write_char(b as char)?;
-    }
-    Ok(())
+    // `to` can be unbuffered
+    to.write_str(&char::from(b).encode_utf8(&mut [0; 4]).repeat(n))
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -970,7 +987,10 @@ impl Msg {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.write_format_to(to, ENABLE_ANSI_COLORS)
+        // `to` can be stderr without a buffer.
+        let mut text = String::new();
+        self.write_format_to(&mut text, ENABLE_ANSI_COLORS)?;
+        to.write_str(&text)
     }
 
     fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {
@@ -1483,6 +1503,28 @@ impl Log {
         import_kind: ImportKind,
         err: crate::Error,
     ) {
+        self.add_resolve_error_with_notes(
+            source,
+            r,
+            args,
+            specifier_arg,
+            import_kind,
+            err,
+            Box::default(),
+        )
+    }
+
+    #[cold]
+    pub fn add_resolve_error_with_notes(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        specifier_arg: &[u8],
+        import_kind: ImportKind,
+        err: crate::Error,
+        notes: Box<[Data]>,
+    ) {
         let text = alloc_print(args);
         // TODO: fix this. this is stupid, the specifier should be returned by
         // `alloc_print`. `fmt::Arguments` is opaque, so callers must pass
@@ -1500,6 +1542,7 @@ impl Log {
                 import_kind,
                 err,
             }),
+            notes,
             ..Default::default()
         };
 
@@ -1666,44 +1709,27 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_warning_fmt_line_col(
+    pub fn add_fmt_at(
         &self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
-        args: fmt::Arguments<'_>,
-    ) {
-        self.add_warning_fmt_line_col_with_notes(filepath, line, col, args, Box::default())
-    }
-
-    #[cold]
-    pub fn add_warning_fmt_line_col_with_notes(
-        &self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
+        kind: Kind,
+        location: Location,
         args: fmt::Arguments<'_>,
         notes: Box<[Data]>,
     ) {
-        if !Kind::Warn.should_print(self.level.get()) {
-            return;
+        match kind {
+            Kind::Err => self.errors.update(|n| n + 1),
+            _ if !kind.should_print(self.level.get()) => return,
+            Kind::Warn => self.warnings.update(|n| n + 1),
+            _ => {}
         }
-        self.warnings.update(|n| n + 1);
-
-        // TODO: do this properly
 
         let data = Data {
             text: alloc_print(args),
-            location: Some(Location {
-                file: Box::from(filepath),
-                line: i32::try_from(line).expect("int cast"),
-                column: i32::try_from(col).expect("int cast"),
-                ..Default::default()
-            }),
+            location: Some(location),
         };
 
         self.add_msg(Msg {
-            kind: Kind::Warn,
+            kind,
             data,
             notes,
             ..Default::default()
@@ -1884,6 +1910,13 @@ impl Log {
 
     pub fn add_msg(&self, msg: Msg) {
         self.msgs.push(msg);
+    }
+
+    pub fn add_and_count(&self, msg: Msg) {
+        self.errors.update(|n| n + u32::from(msg.kind == Kind::Err));
+        self.warnings
+            .update(|n| n + u32::from(msg.kind == Kind::Warn));
+        self.add_msg(msg);
     }
 
     /// Generic only over the text conversion; the body is shared so each
@@ -2142,9 +2175,7 @@ pub struct Source<'a> {
     /// `Owned` when the `Source` read the file itself ([`source_from_file`]).
     pub contents: Cow<'a, [u8]>,
 
-    /// Lazily-generated human-readable identifier name that is non-unique
-    /// Avoid accessing this directly most of the  time
-    ///
+    /// What generated symbols are named after, see [`Source::fmt_identifier`]. If empty, `path` is used.
     pub identifier_name: Cow<'a, [u8]>,
 
     pub index: Index,
@@ -2400,7 +2431,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn fmt_identifier(&self) -> bun_core::fmt::FormatValidIdentifier<'_> {
-        self.path.name().fmt_identifier()
+        if self.identifier_name.is_empty() {
+            self.path.name().fmt_identifier()
+        } else {
+            bun_core::fmt::fmt_identifier(&self.identifier_name)
+        }
     }
 
     pub fn range_of_identifier(&self, loc: Loc) -> Range {
@@ -2663,11 +2698,14 @@ pub mod expr;
 pub mod fold_string_addition;
 pub mod g;
 pub mod known_global;
+pub mod known_value;
 pub mod new_store;
+pub mod number_literal;
 pub mod op;
 pub mod s;
 pub mod scope;
 pub mod server_component_boundary;
+pub mod simplify;
 pub mod stmt;
 pub mod symbol;
 pub mod ts;
@@ -2683,13 +2721,15 @@ pub mod ast_result;
 pub mod import_record;
 pub mod loader;
 pub mod target;
+pub mod trivia;
 
 pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
 pub use import_record::{
-    Flags as ImportRecordFlags, ImportPhase, ImportRecord, Tag as ImportRecordTag,
+    Flags as ImportRecordFlags, ImportAttribute, ImportAttributes, ImportPhase, ImportRecord,
+    Tag as ImportRecordTag,
 };
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
@@ -2732,7 +2772,8 @@ pub mod flags {
 
     #[derive(EnumSetType, Debug)]
     pub enum JSXElement {
-        IsKeyAfterSpread,
+        IsInDerivedClassCtor,
+        IsTagMultiLine,
     }
     pub type JSXElementBitset = EnumSet<JSXElement>;
 
@@ -2742,6 +2783,7 @@ pub mod flags {
         IsMethod,
         IsStatic,
         WasShorthand,
+        PreferQuotedKey,
         IsSpread,
         /// The value is a function that returns the value. See `defer_requires.rs` in the parser.
         IsDeferredRequire,
@@ -2755,6 +2797,8 @@ pub mod flags {
         IsGenerator,
         HasRestArg,
         HasIfScope,
+        /// V8 compiles a function expression in parentheses at once: https://v8.dev/blog/preparser
+        IsParenthesized,
 
         IsForwardDeclaration,
 
@@ -2767,9 +2811,21 @@ pub mod flags {
         /// A `// eslint-disable… react-hooks/…` comment was scanned at or before
         /// this function's body close. The React Compiler skips such functions.
         HasReactHooksSuppression,
+
+        /// `@__NO_SIDE_EFFECTS__`
+        HasNoSideEffectsComment,
     }
     pub type FunctionSet = EnumSet<Function>;
     pub const FUNCTION_NONE: FunctionSet = EnumSet::empty();
+
+    /// Each means the same as in `Function`.
+    #[derive(EnumSetType, Debug)]
+    pub enum Arrow {
+        IsParenthesized,
+        HasReactHooksSuppression,
+        HasNoSideEffectsComment,
+    }
+    pub type ArrowSet = EnumSet<Arrow>;
 }
 
 /// Detected indentation of a [`Source`] (tab vs N-space). The JSON/TOML lexers

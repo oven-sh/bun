@@ -647,8 +647,7 @@ describe("bundler", () => {
   }
 
   // The minifier substitutes a single-use `const x = cond ? (await import()).a() : b`
-  // into its use and re-visits it; the re-visit must not mint a second,
-  // untracked record for the same import().
+  // into its use. That must not mint a second, untracked record for the same import().
   itBundled("dynamic_import_dce/MinifyRevisitDoesNotDuplicateRecord", {
     files: {
       "/entry.ts": /* ts */ `
@@ -1511,7 +1510,7 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* ts */ `
         export function tool() {
-          const { [String("c")]: c, ...rest } = require("./b.ts");
+          const { [String(["c"])]: c, ...rest } = require("./b.ts");
           return c + JSON.stringify(Object.keys(rest).sort());
         }
         console.log(tool());
@@ -3479,15 +3478,20 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         async function f() {
-          (await import("./b.js")).foo = 1;
-          console.log("ok");
+          let caught;
+          try {
+            (await import("./b.js")).foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError);
         }
         await f();
       `,
       "/b.js": `export const foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "ok" },
+    run: { stdout: "true" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },
@@ -3541,15 +3545,20 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         async function f() {
           const ns = await import("./a.js");
-          ns.foo = 1;
-          console.log(ns.foo, ns.bar);
+          let caught;
+          try {
+            ns.foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError, ns.foo, ns.bar);
         }
         await f();
       `,
       "/a.js": `export let foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "0 KEEP_BAR" },
+    run: { stdout: "true 0 KEEP_BAR" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },
@@ -3833,7 +3842,7 @@ describe("bundler", () => {
     },
     stdout: "before\nt start\nt end\ngot u late\nthen late",
     output(out) {
-      expect(out).toContain("await init_t().then(() => ({}))");
+      expect(out).toContain("await (init_t() || Promise.resolve().then(init_t)).then(() => ({}))");
     },
   });
 
@@ -3915,12 +3924,12 @@ describe("bundler", () => {
         export { hoisted as renamed };
         export function fn() { return "fn"; }
         take();
-        export var init = String("late");
+        export var init = String(["late"]);
         var redeclared = String(2);
         for (var forOf of ["of"]) {}
         for (var forIn in { in: 1 }) {}
-        var later = String("late");
-        var hoisted = String("late");
+        var later = String(["late"]);
+        var hoisted = String(["late"]);
         take();
         console.log(read());
         export const d = "DROPPED";
@@ -3968,7 +3977,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { w } from "./c.js";
-        export var v = String("V") + w();
+        export var v = String(["V"]) + w();
         export const d = "DROPPED";
       `,
       "/c.js": /* js */ `
@@ -3993,7 +4002,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { read } from "./a.js";
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(read());
         export const d = "DROPPED";
       `,
@@ -4026,7 +4035,7 @@ describe("bundler", () => {
         export { v } from "./c.js";
         export const d = "DROPPED";
       `,
-      "/c.js": `export var v = String("C");`,
+      "/c.js": `export var v = String(["C"]);`,
       "/d.js": /* js */ `
         import { take } from "./a.js";
         take();
@@ -4047,7 +4056,7 @@ describe("bundler", () => {
           get = () => v;
         }
         take();
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(get());
         export const d = "DROPPED";
       `,
@@ -4452,7 +4461,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },
@@ -4472,7 +4481,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { early, late } from "./a.js";
         early();
-        export let v = String("V");
+        export let v = String(["V"]);
         export const d = "DROPPED";
         console.log(late());
       `,
@@ -4507,10 +4516,10 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var a = String("a");
-        export let b = String("b");
-        export const c = String("c");
-        export class d { static x = String("d") }
+        export var a = String(["a"]);
+        export let b = String(["b"]);
+        export const c = String(["c"]);
+        export class d { static x = String(["d"]) }
         export function f() {}
         export const dropped = "DROPPED";
       `,
@@ -4573,7 +4582,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },

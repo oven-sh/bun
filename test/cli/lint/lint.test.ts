@@ -112,6 +112,34 @@ async function lint(files: Record<string, string>, args: string[], options: Opti
   };
 }
 
+/**
+ * Like `lint`, for a run that prints megabytes: into a file. At a pipe it would wait, against its limit, for this
+ * process, which the other tests of the group keep busy.
+ */
+async function lintIntoFile(files: Record<string, string>, args: string[]) {
+  using dir = tempDir("bun-lint", files);
+  using reports = tempDir("bun-lint-report", {});
+  const report = Bun.file(join(String(reports), "report"));
+  await using proc = spawn({
+    cmd: [...command, ...args],
+    env,
+    cwd: String(dir),
+    stdin: "ignore",
+    stdout: report,
+    stderr: "pipe",
+  });
+  const started = performance.now();
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0 && exitCode !== 1) {
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    // Without a byte it was still linting, and with all of them it did not come to its end.
+    console.error(
+      `bun lint ${args.join(" ")}: exit code ${exitCode} after ${seconds} s, ${statSync(report.name!).size} bytes written\n${stderr}`,
+    );
+  }
+  return { raw: await report.text(), exitCode };
+}
+
 /** Like `lint`, but runs in an existing directory and doesn't normalize the output. */
 async function run(cwd: string, args: string[]) {
   const stdio = { stdin: "ignore", stdout: "pipe", stderr: "pipe" } as const;
@@ -4679,6 +4707,206 @@ maybe(() => { return f; });
         ]);
       });
 
+      const assertionConfigs: [string, Record<string, string>][] = [
+        [
+          "a bunfig.toml",
+          { "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n"typescript/no-unnecessary-type-assertion" = "error"\n` },
+        ],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              categories: { correctness: "off" },
+              rules: { "no-var": "error", "typescript/no-unnecessary-type-assertion": "error" },
+            }),
+          },
+        ],
+      ];
+
+      // TypeScript 7 rejects it, as oxlint does. typescript-eslint's parser reads `(a + b as T) * c`.
+      test.each(assertionConfigs)("`a + b as T * c` is linted with %s", async (_, config) => {
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          ...config,
+          "a.ts": "declare let a: number, b: number;\nexport var x = a + b as number * 2;\n",
+        };
+        for (const [flag, expected] of [
+          ["--no-type-aware", ["2:8 no-var"]],
+          ["--type-aware", ["2:8 no-var", "2:16 no-unnecessary-type-assertion"]],
+        ] as const) {
+          const { stdout, exitCode } = await lint(texts, [flag, "-f", "unix", "a.ts"]);
+          const reports = stdout.matchAll(/a\.ts:(\d+:\d+): .*\b(no-var|no-unnecessary-type-assertion)\b/g);
+          expect(Array.from(reports, it => `${it[1]} ${it[2]}`)).toEqual([...expected]);
+          expect(exitCode).toBe(1);
+        }
+      });
+
+      // typescript-eslint's fix leaves out the parentheses.
+      test.each(assertionConfigs)(
+        "a fix that removes an assertion keeps what it grouped, with %s",
+        async (_, config) => {
+          const rows = [
+            ["a + b as number * 2", "(a + b) * 2"],
+            ["c || a + b as number * 2", "c || (a + b) * 2"],
+            ["a ** b as number ** 2", "(a ** b) ** 2"],
+            ["-a as number ** 2", "(-a) ** 2"],
+            ["a++ as number ** 2", "a++ ** 2"],
+            ["a - b as number - c", "a - b - c"],
+            ["a * b as number + c", "a * b + c"],
+            ["c + (a as number) * b", "c + (a) * b"],
+            ["(a + b) as number * c", "(a + b) * c"],
+            ["(a + b as number) * c", "(a + b) * c"],
+            ["<number>any as number ** 2", "(<number>any) ** 2"],
+            // With an .oxlintrc.json, the fixes are applied once, and one of the two is left.
+            ["a + b as number as number * c", ".oxlintrc.json" in config ? "(a + b as number) * c" : "(a + b) * c"],
+            [
+              "a + b as number /* d */ as number * c",
+              `${".oxlintrc.json" in config ? "(a + b as number)" : "(a + b)"} /* d */ * c`,
+            ],
+            ["a + b as unknown as number * c", "(a + b) * c"],
+            ["(a + b) as unknown as number * c", "(a + b) * c"],
+            ["-a as unknown as number ** 2", "(-a) ** 2"],
+            ["(a) as unknown as number * c", "a * c"],
+            ["c * <number>(a + b as unknown)", "c * (a + b)"],
+            ["-<number>(a + b as unknown)", "-(a + b)"],
+            ["-<number>(-a as unknown)", "-(-a)"],
+            ["<number>(a + b as unknown) * c", "(a + b) * c"],
+            ["(a + b) as unknown as number", "a + b"],
+            ["f((a + b) as unknown as number)", "f(a + b)"],
+            ["f((a, b) as unknown as number)", "f((a, b))"],
+            ["-<number>-a", "-(-a)"],
+            ["+<number>++o.p", "+(++o.p)"],
+            ["+<number>(++o.p as unknown)", "+(++o.p)"],
+            ["a+<number>(++o.p as unknown)", "a+(++o.p)"],
+            ["-<number>+a", "-+a"],
+            ["typeof<number>a", "typeof(a)"],
+            ["c % <number>(any as number ** b as unknown)", "c % (any as number ** b)"],
+            ["c + <number>(any as number ** b as unknown) * a", "c + (any as number ** b) * a"],
+            ["c || <number>(any as number ** b as unknown)", "c || any as number ** b"],
+            ["(a + b as number) as unknown as number /* d */ as number * c", "(a + b) /* d */ * c"],
+            ["<number><unknown>(a ^ any as number) | c", "(a ^ any as number) | c"],
+            ["n! as number * c", "n! * c"],
+          ];
+          const file = (expressions: string[]) =>
+            [
+              "let a = 1, b = 2, c = 3, any: any = 4;",
+              "declare const n: number | undefined;",
+              "const f = (x: number) => x, o = { p: 1 };",
+              ...expressions.map((it, at) => `export const x${at} = ${it};`),
+              "",
+            ].join("\n");
+          const statements = (first: string, second: string) =>
+            `const a = 1, b = 2, c = 3\nconst d = c\n${first}\n${second}\n`;
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(rows.map(it => it[0])),
+            // Without a `;`, the new parentheses would call `c`.
+            "b.ts": statements("a + b as number * d", "a + b as unknown as number * d"),
+          };
+          const names = ["a.ts", "b.ts"];
+          const result = await lint(texts, ["--type-aware", "--fix", ...names], { reads: names });
+          expect(result.files["a.ts"]).toBe(file(rows.map(it => it[1])));
+          expect(result.files["b.ts"]).toBe(statements(";(a + b) * d", ";(a + b) * d"));
+          expect(result.exitCode).toBe(".oxlintrc.json" in config ? 1 : 0);
+        },
+      );
+
+      // typescript-eslint's and oxlint's fixes don't.
+      test.each(assertionConfigs)(
+        "a fix that removes a type keeps what follows it apart, with %s",
+        async (_, config) => {
+          const rows = [
+            ["const x1 = a as string\n(o as any).p = 2", "const x1 = a;\n(o as any).p = 2"],
+            ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
+            ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
+            ["const x4 = a as unknown as string\n(o as any).p = 2", "const x4 = a;\n(o as any).p = 2"],
+            ["const x5 = () => a as string\n(o as any).p = 2", "const x5 = () => a;\n(o as any).p = 2"],
+            ["if (b) a as string\n(o as any).p = 2", "if (b) a;\n(o as any).p = 2"],
+            ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
+            ["const x6 = a as string\n;(o as any).p = 2", "const x6 = a\n;(o as any).p = 2"],
+            ["const x7 = `${a as string}`", "const x7 = `${a}`"],
+            // Both fixes are applied at once.
+            ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
+            // `g<string> + a` is `(g < string) > +a`.
+            ["const x9 = g<string> as G + a", "const x9 = (g<string>) + a"],
+            ["const y1 = (g<string>) as unknown as G + a", "const y1 = (g<string>) + a"],
+            ["const y2 = a + g<string> as string - c", "const y2 = (a + g<string>) - c"],
+            ["const y3 = g<string> as G * c", "const y3 = g<string> * c"],
+            ["const y4 = g<string> as G==g", "const y4 = (g<string>)==g"],
+            ["const y5 = a as (string)\nb + c as number * 2", "const y5 = a\n;(b + c) * 2"],
+            // One of the two fixes adds the `;`.
+            ["const y6 = a as string\n[a].length + c as number * 2", "const y6 = a;\n([a].length + c) * 2"],
+          ];
+          const file = (at: 0 | 1) =>
+            [
+              "declare const a: string, g: <T>(x: T) => T",
+              "type G = (x: string) => string",
+              "const b = 1, c = 2, o = { p: 1 }, l = [0]",
+              ...rows.map(it => it[at]),
+              "export {}\n",
+            ].join("\n");
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(0),
+          };
+          const result = await lint(texts, ["--type-aware", "--fix", "a.ts"], { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(file(1));
+        },
+      );
+
+      test.each([
+        {
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
+          before: "const x = n as string",
+          after: "const x = n!;",
+        },
+        {
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
+          before: 'const x = n as string==="";',
+          after: 'const x = n! ==="";',
+        },
+        {
+          rule: "jest/prefer-jest-mocked",
+          flag: "--fix",
+          before: "const x = f as jest.Mock",
+          after: "const x = jest.mocked(f);",
+        },
+        {
+          rule: "typescript/consistent-type-assertions",
+          options: { assertionStyle: "as", objectLiteralTypeAssertions: "never" },
+          flag: "--fix-suggestions",
+          before: "const x = { p: 1 } as { p: number }",
+          after: "const x: { p: number } = { p: 1 };",
+        },
+      ])("`$after` in place of `$before` keeps the next line apart", async ({ rule, options, flag, before, after }) => {
+        const file = (line: string) =>
+          `declare const n: string | undefined, f: () => void\n${line}\n[0].toString()\nexport {}\n`;
+        const severity = options ? ["error", options] : "error";
+        const configs = {
+          "bunfig.toml": `[lint.rules]\n"${rule}" = ${options ? `["error", { assertionStyle = "as", objectLiteralTypeAssertions = "never" }]` : '"error"'}\n`,
+          ".oxlintrc.json": JSON.stringify({
+            plugins: ["typescript", "jest"],
+            categories: { correctness: "off" },
+            rules: { [rule]: severity },
+          }),
+        };
+        for (const [name, config] of Object.entries(configs)) {
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            [name]: config,
+            "a.ts": file(before),
+          };
+          const flags = name === "bunfig.toml" ? ["--fix", flag] : [flag];
+          const result = await lint(texts, ["--type-aware", ...flags, "a.ts"], { reads: ["a.ts"] });
+          expect({ name, text: result.files["a.ts"] }).toEqual({ name, text: file(after) });
+        }
+      });
+
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {
         const texts = {
@@ -6651,7 +6879,7 @@ maybe(() => { return f; });
         files[`arrays-${depth}.js`] = `/* eslint no-restricted-syntax: [error, ${arrays}] */\n`;
         files[`objects-${depth}.js`] = `/* eslint "no-restricted-syntax": ["error", ${objects}] */\n`;
       }
-      const { raw, exitCode } = await lint(files, ["-f", "json"]);
+      const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
       expect(exitCode).toBe(1);
       const results: { errorCount: number }[] = JSON.parse(raw);
       expect(results.map(it => it.errorCount)).toEqual(Array(Object.keys(files).length - 1).fill(1));
@@ -6668,7 +6896,7 @@ maybe(() => { return f; });
       files[`objects-${depth}.js`] = `let ${"{a:".repeat(depth)}b${"}".repeat(depth)} = x;\n`;
       files[`rest-${depth}.js`] = `let ${"[...".repeat(depth)}a${"]".repeat(depth)} = x;\n`;
     }
-    const { raw, exitCode } = await lint(files, ["-f", "json"]);
+    const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
     expect(exitCode).toBe(1);
     const results: { messages: { ruleId: string | null }[] }[] = JSON.parse(raw);
     const rules = results.map(it => it.messages.map(it => it.ruleId ?? "refused").join());

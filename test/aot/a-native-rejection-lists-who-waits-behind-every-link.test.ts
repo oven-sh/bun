@@ -22,6 +22,8 @@ const links = {
   "finally": promise => promise.finally(() => {}),
   "finally of none": promise => promise.finally(undefined),
   "returned to finally": promise => Promise.resolve().finally(() => promise),
+  "compiled as a stream": promise => WebAssembly.compileStreaming(promise),
+  "instantiated as a stream": promise => WebAssembly.instantiateStreaming(promise, {}),
 };
 async function inner() { await operation(); }
 const sources = { operation, function: inner };
@@ -60,7 +62,7 @@ test("an error that native code rejects with lists who waits behind every link o
     run([join(directory, isWindows ? "program.exe" : "program")], directory, env),
   ]);
   const links = ["await", "then", "catch", "then of two", "then of none", "returned", "resolved with", "race"];
-  links.push("finally", "finally of none", "returned to finally");
+  links.push("finally", "finally of none", "returned to finally", "compiled as a stream", "instantiated as a stream");
   const stores = ["no store", "in a store"];
   const frames = { operation: "", function: "inner " };
   const rows = links.flatMap(link =>

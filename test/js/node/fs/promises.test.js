@@ -245,9 +245,11 @@ test("errors from fs.promises include async stack frames", async () => {
   expect(caught.stack).toContain("at async level1");
 });
 
+// Nothing can create a path under a file.
+const missingUnderThisFile = join(import.meta.path, "missing");
+
 describe("fs.promises async stack through finally()", () => {
-  // Nothing can create a path under a file.
-  const missing = join(import.meta.path, "missing");
+  const missing = missingUnderThisFile;
 
   describe.each([
     ["no async context", fn => fn()],
@@ -337,6 +339,23 @@ describe("fs.promises async stack through finally()", () => {
     expect(await finallyOnSubclass().catch(e => e.syscall)).toBe("open");
   });
 });
+
+// A streaming reaction has no cell either: its context holds the promise that was returned.
+describe.each(["compileStreaming", "instantiateStreaming"])(
+  "fs.promises async stack through WebAssembly.%s()",
+  method => {
+    test.each([
+      ["no async context", fn => fn()],
+      ["inside AsyncLocalStorage.run()", fn => new AsyncLocalStorage().run({}, fn)],
+    ])("%s", async (_, run) => {
+      async function streams() {
+        await WebAssembly[method](readFile(missingUnderThisFile), {});
+      }
+      const stack = await run(streams).catch(e => String(e.stack));
+      expect(stack).toContain("at async streams");
+    });
+  },
+);
 
 test("fs.promises async stack through Promise subclass", async () => {
   class MyPromise extends Promise {}

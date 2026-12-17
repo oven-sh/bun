@@ -14,6 +14,9 @@
 #include <JavaScriptCore/JSAsyncFunctionGenerator.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
+#if ENABLE(WEBASSEMBLY)
+#include <JavaScriptCore/JSWebAssemblyStreamingContext.h>
+#endif
 #include <JavaScriptCore/Options.h>
 #include <JavaScriptCore/StackFrame.h>
 #include <JavaScriptCore/UnlinkedCodeBlock.h>
@@ -22,15 +25,20 @@
 using namespace JSC;
 
 // A finally() reaction has no cell: its context is a record, and the record's promise() is the promise finally() returned.
+// A WebAssembly streaming reaction has none either: its context holds the promise compileStreaming() returned.
 static JSC::JSPromise* promiseInReactionContext(JSC::JSValue context)
 {
     if (!context || !context.isCell())
         return nullptr;
-    auto* record = dynamicDowncast<JSC::JSSlimPromiseReaction>(context.asCell());
-    if (!record)
-        return nullptr;
-    JSC::JSValue promise = record->promise();
-    return promise && promise.isCell() ? dynamicDowncast<JSC::JSPromise>(promise.asCell()) : nullptr;
+    if (auto* record = dynamicDowncast<JSC::JSSlimPromiseReaction>(context.asCell())) {
+        JSC::JSValue promise = record->promise();
+        return promise && promise.isCell() ? dynamicDowncast<JSC::JSPromise>(promise.asCell()) : nullptr;
+    }
+#if ENABLE(WEBASSEMBLY)
+    if (auto* streaming = dynamicDowncast<JSC::JSWebAssemblyStreamingContext>(context.asCell()))
+        return streaming->promise();
+#endif
+    return nullptr;
 }
 
 // collectAsyncStackFramesFromPromise for a process with compiled code: what awaits a promise is a JSAsyncFunctionGenerator or a suspended compiled async function, and the engine answers for both.
@@ -116,8 +124,9 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 // where there's no JS call stack, but the promise being rejected has an await
 // chain that tells us where the user's code is.
 //
-// It follows await, then()/catch()/finally(), `return promise` and Promise.race,
-// and stops at Promise.all/allSettled/any, Promise subclasses and thenables.
+// It follows await, then()/catch()/finally(), `return promise`, Promise.race and
+// WebAssembly streaming, and stops at Promise.all/allSettled/any, Promise
+// subclasses and thenables.
 static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
     if (!JSC::Options::useAsyncStackTrace() || !promise)

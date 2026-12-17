@@ -1317,18 +1317,24 @@ const cases = {
     const streams = [connected, net.connect(port, "127.0.0.1"), new (require("node:stream").PassThrough)()];
     const listeners = () => streams.map(stream => stream.eventNames().map(name => stream.listeners(name)));
     const before = listeners();
-    const wraps = [
-      socket => tls.connect({ socket }),
-      socket => new tls.TLSSocket(socket, { signal }),
+    const servers = [
       socket => new tls.TLSSocket(socket, { isServer: true, signal }),
-      socket => new tls.TLSSocket({ socket, signal }),
-      socket => new tls.TLSSocket().connect({ socket }),
       socket => tls.createServer().emit("connection", socket),
     ];
+    const clients = [
+      socket => tls.connect({ socket }).end("early"),
+      socket => new tls.TLSSocket(socket),
+      socket => new tls.TLSSocket().connect({ socket }),
+      socket => require("node:https").get({ socket }),
+      socket => require("node:http2").connect("https://localhost", { socket }),
+      () => new net.Socket({ socket: connected }).connect(port),
+    ];
     try {
-      new Thread(() => {
-        for (const stream of streams)
-          for (const wrap of wraps) assert.throws(() => wrap(stream), ConcurrentAccessError);
+      await new Thread(async () => {
+        for (const stream of streams) {
+          for (const wrap of servers) assert.throws(() => wrap(stream), ConcurrentAccessError);
+          for (const wrap of clients) await assert.rejects(once(wrap(stream), "close"), ConcurrentAccessError);
+        }
         assert.deepStrictEqual(getEventListeners(signal, "abort"), []);
       }).join();
       assert.deepStrictEqual(listeners(), before);
@@ -1339,7 +1345,60 @@ const cases = {
 
     const withoutOwner = new EventEmitter();
     for (const name of ["read", "write", "pipe", "pause", "resume", "end", "destroy"]) withoutOwner[name] = () => {};
-    await new Thread(() => void new tls.TLSSocket(withoutOwner).destroy()).asyncJoin();
+    await new Thread(() => void new tls.TLSSocket(withoutOwner, { isServer: true }).destroy()).asyncJoin();
+  },
+
+  async "a refused TLS wrap after a FIN, with pauseOnConnect, and on a reused socket"() {
+    const [net, tls] = [require("node:net"), require("node:tls")];
+    const { once } = require("node:events");
+    const { Duplex } = require("node:stream");
+    await using plain = net.createServer(socket => socket.end("unread"));
+    await using secure = tls.createServer(JSON.parse(process.env.TLS_OPTIONS), it => it.on("error", () => {}).resume());
+    const port = await listen(secure);
+    const socket = net.connect(await listen(plain), "127.0.0.1");
+    await pollUntil(() => socket._readableState.ended);
+    await new Thread(async () => {
+      const paused = tls.connect({ socket, pauseOnConnect: true });
+      paused.write("early");
+      await assert.rejects(once(paused, "close"), ConcurrentAccessError);
+      assert(paused.errored instanceof ConcurrentAccessError);
+
+      const own = net.connect(port, "127.0.0.1");
+      const transport = new Duplex({ read() {}, write: (chunk, _, done) => void own.write(chunk, done) });
+      own.on("data", chunk => transport.push(chunk));
+      let destroys = 0;
+      transport.destroy = () => destroys++;
+      try {
+        const reused = tls.connect({ socket: transport, rejectUnauthorized: false });
+        await once(reused, "secureConnect");
+        await once(reused.destroy(), "close");
+        const before = destroys;
+        await assert.rejects(once(reused.connect({ socket }), "close"), ConcurrentAccessError);
+        assert.strictEqual(destroys, before);
+      } finally {
+        own.destroy();
+      }
+    })
+      .asyncJoin()
+      .finally(() => socket.destroy());
+    assert.strictEqual(socket.listenerCount("error"), 0);
+  },
+
+  async "TLS runs over a thread's own socket, whatever stream of another thread is named"() {
+    const [net, tls] = [require("node:net"), require("node:tls")];
+    const { text } = require("node:stream/consumers");
+    await using server = tls.createServer(JSON.parse(process.env.TLS_OPTIONS), socket => socket.end("ok"));
+    const port = await listen(server);
+    const [forwarder, unused] = [new (require("node:stream").Duplex)(), new net.Socket()];
+    const options = { rejectUnauthorized: false };
+    await new Thread(async () => {
+      const own = net.connect(port, "127.0.0.1");
+      for (const name of ["on", "once", "removeListener", "write", "end", "pause", "resume", "destroy"])
+        forwarder[name] = own[name].bind(own);
+      assert.strictEqual(await text(tls.connect({ ...options, socket: forwarder })), "ok");
+      const client = new tls.TLSSocket(undefined, { socket: unused });
+      assert.strictEqual(await text(client.connect({ ...options, socket: net.connect(port, "127.0.0.1") })), "ok");
+    }).asyncJoin();
   },
 
   async "an SNICallback cannot select the SecureContext of another thread"() {

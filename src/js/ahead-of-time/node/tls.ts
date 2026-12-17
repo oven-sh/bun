@@ -743,7 +743,7 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       options = { ...options, allowHalfOpen: wrapped.allowHalfOpen, onread: null };
     }
   }
-  if (USES_THREADS) require("internal/threads").checkWrappedStream(isNetSocketOrDuplex ? socket : options.socket);
+  if (USES_THREADS && isNetSocketOrDuplex && options.isServer) require("internal/threads").checkDestination(socket);
 
   this._rejectUnauthorized = !!options.rejectUnauthorized;
 

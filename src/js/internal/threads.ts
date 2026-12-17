@@ -310,11 +310,6 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
-/** A stream of another implementation has no owner. */
-function checkWrappedStream(stream: any): void {
-  if (stream?.$owningThread !== undefined) checkOwner(stream, "A stream");
-}
-
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
   if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
@@ -360,6 +355,17 @@ function checkDestination(stream: any): void {
   if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
   // The sink of a tty.WriteStream for one of these is shared.
   if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+}
+
+/** Like `failsForSecureContext`. */
+function failsForWrappedStream(socket: any, stream: unknown): boolean {
+  try {
+    checkDestination(stream);
+    return false;
+  } catch (refusal) {
+    process.nextTick(() => socket.destroy(refusal));
+    return true;
+  }
 }
 
 function checkSource(stream: any): void {
@@ -493,9 +499,9 @@ export default {
   hasWarned,
   checkOwner,
   checkSecureContext,
-  checkWrappedStream,
   refusalOfSecureContext,
   failsForSecureContext,
+  failsForWrappedStream,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
   markAsCheckingOwner,

@@ -185,6 +185,8 @@ type Platform = Target & {
    * its first test is paid once a shard.
    */
   shardsOnPullRequest?: number;
+  /** On a pull request it runs its part of test/aot alone. Debian, with the same Bun and the same glibc, runs the tests of every lane. */
+  onlyAotOnPullRequest?: boolean;
 };
 
 type AzureVmTier = "build" | "test";
@@ -326,7 +328,8 @@ const testPlatforms: Platform[] = [
     release: "25.04",
     tier: "latest",
     shardsForPartOfAot: 26,
-    shardsOnPullRequest: 21,
+    shardsOnPullRequest: 16,
+    onlyAotOnPullRequest: true,
   },
   {
     os: "linux",
@@ -335,7 +338,8 @@ const testPlatforms: Platform[] = [
     release: "25.04",
     tier: "latest",
     shardsForPartOfAot: 26,
-    shardsOnPullRequest: 17,
+    shardsOnPullRequest: 14,
+    onlyAotOnPullRequest: true,
   },
   {
     os: "linux",
@@ -961,6 +965,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
     args.push(...(platform.excludeTests ?? []).map(test => `--exclude=${test}`));
+    if (platform.onlyAotOnPullRequest && isPullRequestBuild()) {
+      args.push("--only-tests-split-across-lanes", "--vendor=false");
+    }
   }
 
   const depends: string[] = [];

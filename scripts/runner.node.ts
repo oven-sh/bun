@@ -490,7 +490,8 @@ const isMusl = getAbi() === "musl";
 const distroOfAotTest = (path: string) =>
   /^aot\/(?:parallel\/|backend-packages\/|frameworks\/|trimmed-is-whole\/)/.test(path) ? "ubuntu" : "debian";
 const sharesAotTests = linuxDistro === "debian" || linuxDistro === "ubuntu";
-// Only these are split across the lanes. Every other test runs on every lane.
+// Only these are split across the lanes. Every other test runs on every lane, but for Ubuntu's on a pull request
+// (onlyAotOnPullRequest in .buildkite/ci.ts).
 const isSplitAcrossLanes = /^(?:aot|bundler\/trim-by-use)\//;
 // The builds of a program behind the first (test/aot/harness/ways.ts) ask the compiler, and are the same text again.
 const flagsOfAotDriver = (execPath: string) =>
@@ -498,7 +499,7 @@ const flagsOfAotDriver = (execPath: string) =>
 function runsOnThisLane(testPath: string, execPath: string) {
   const path = testPath.replaceAll("\\", "/");
   const beginsWithOneOf = (beginnings: string[]) => beginnings.some(beginning => path.startsWith(beginning));
-  if (!isSplitAcrossLanes.test(path)) return true;
+  if (!isSplitAcrossLanes.test(path)) return !options["only-tests-split-across-lanes"];
   if (hasSanitizer(execPath)) return !beginsWithOneOf(aotTestsThatFeedNothingNew);
   return (
     linuxDistro === distroOfAotTest(path) ||
@@ -607,6 +608,11 @@ const { values: options, positionals: filters } = parseArgs({
     ["vendor"]: {
       type: "string",
       default: undefined,
+    },
+    /** Leaves out every test that all lanes run: what stays is this lane's part of test/aot. */
+    ["only-tests-split-across-lanes"]: {
+      type: "boolean",
+      default: false,
     },
     ["retries"]: {
       type: "string",

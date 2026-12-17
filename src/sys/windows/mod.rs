@@ -505,7 +505,11 @@ pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
 /// `object_name` is a full NT object name.
 pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
     let mut handle: HANDLE = ptr::null_mut();
-    let rc = nt::with_object_attributes(None, Some(object_name), |attributes| {
+    let object = nt::Object::Named {
+        root: None,
+        name: object_name,
+    };
+    let rc = nt::with_object_attributes(object, |attributes| {
         // SAFETY: both pointers are valid for the call.
         unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
     });

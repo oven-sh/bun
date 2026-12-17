@@ -848,6 +848,7 @@ const bundlerOptionNames = [
   "compile",
   "conditions",
   "copyright",
+  "cssTarget",
   "define",
   "deprecatedNamespaceObjectSetters",
   "description",

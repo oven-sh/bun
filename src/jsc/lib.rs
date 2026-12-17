@@ -87,6 +87,7 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
+mod unsettled_top_level_await;
 mod validators;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;

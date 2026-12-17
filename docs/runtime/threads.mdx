@@ -33,6 +33,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
+- **winston** drops lines with no error when threads share a logger, so hold one `Lock` around each call. Its `File` and `Stream` transports only work on the thread that created their stream, even with a lock.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package). If you maintain a package, you can [add support for threads](#support-threads-in-your-package).
@@ -839,6 +840,21 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
+
+### Writing to one file
+
+A stream from `fs.createWriteStream()` is kept to its thread, even under a `Lock`. Share a file descriptor instead:
+
+```ts
+import { closeSync, openSync, writeFileSync } from "node:fs";
+
+const fd = openSync("app.log", "a");
+const lock = new Lock();
+const log = (line: string) => lock.hold(() => writeFileSync(fd, line + "\n"));
+
+await Promise.all(jobs.map(job => new Thread(work, job, log).asyncJoin()));
+closeSync(fd);
+```
 
 ### WebSockets of a server
 

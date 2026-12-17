@@ -54,22 +54,26 @@ test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", ()
 
 for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
   const isSkipped = !isWindows || (flags.includes("--trim") && !canTrim);
-  test.skipIf(isSkipped)(`an executable built with ${JSON.stringify(flags)} runs`, async () => {
-    using dir = tempDir("section-headers", { "program.js": `console.log("ran");` });
-    const folder = String(dir);
-    const build = await spawned(
-      [bunExe(), "build", "--compile", ...flags, "program.js", "--outfile", "program.exe"],
-      folder,
-      bunEnv,
-    );
-    built(build);
-    const executable = join(folder, "program.exe");
-    const table = sectionTableOf(executable);
-    console.error(describeTable(`bun build --compile ${flags.join(" ")}, ${Bun.file(executable).size} bytes`, table));
-    expect(table.count).toBeLessThanOrEqual(mostSections);
-    const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
-    expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
-  }, 300_000);
+  test.skipIf(isSkipped)(
+    `an executable built with ${JSON.stringify(flags)} runs`,
+    async () => {
+      using dir = tempDir("section-headers", { "program.js": `console.log("ran");` });
+      const folder = String(dir);
+      const build = await spawned(
+        [bunExe(), "build", "--compile", ...flags, "program.js", "--outfile", "program.exe"],
+        folder,
+        bunEnv,
+      );
+      built(build);
+      const executable = join(folder, "program.exe");
+      const table = sectionTableOf(executable);
+      console.error(describeTable(`bun build --compile ${flags.join(" ")}, ${Bun.file(executable).size} bytes`, table));
+      expect(table.count).toBeLessThanOrEqual(mostSections);
+      const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
+      expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
+    },
+    300_000,
+  );
 }
 
 // The sections that --trim removes have no data in the file. Other code in the process can still read through them.

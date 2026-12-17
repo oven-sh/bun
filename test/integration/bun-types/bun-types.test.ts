@@ -448,6 +448,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "node_cluster_binding.bind.ts": null,
   "node_crypto_binding.bind.ts": null,
   "node_fs_binding.bind.ts": null,
+  "node_fs_dir.bind.ts": null,
   "node_fs_stat_watcher.bind.ts": null,
   "node_fs_watcher.bind.ts": null,
   "node_http_binding.bind.ts": null,

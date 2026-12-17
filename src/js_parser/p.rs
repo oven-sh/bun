@@ -5415,10 +5415,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             debug_assert!(!self.runtime_imports.__require.is_empty());
             let r = self.runtime_identifier_ref(b"__require");
             self.ignore_usage(r);
-            self.symbols[self.require_ref.inner_index() as usize].use_count_estimate = self.symbols
-                [self.require_ref.inner_index() as usize]
-                .use_count_estimate
-                .saturating_sub(1);
+            // Only an ES module bundle and an entry point may treat the file as an ES module after this.
+            if self.options.output_format == options::Format::Esm
+                || self.options.import_meta_main_value.is_none()
+            {
+                let require = &mut self.symbols[self.require_ref.inner_index() as usize];
+                require.use_count_estimate = require.use_count_estimate.saturating_sub(1);
+            }
         }
     }
 

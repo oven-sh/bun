@@ -72,6 +72,7 @@ enum class BunErrorKind : uint8_t {
     TypeError = 1,
     SyntaxError = 2,
     RangeError = 3,
+    URIError = 4,
 };
 
 // `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.

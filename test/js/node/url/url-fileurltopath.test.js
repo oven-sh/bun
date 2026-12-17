@@ -48,6 +48,14 @@ describe("url.fileURLToPath", () => {
     }
   });
 
+  // On Windows the converter replaces bytes that are not UTF-8 with U+FFFD and returns a path.
+  test.todoIf(isWindows)("percent escapes that are not UTF-8", () => {
+    const fileURL = isWindows ? "file:///C:/dir/%FF" : "file:///dir/%FF";
+    for (const input of [fileURL, new URL(fileURL)]) {
+      assert.throws(() => url.fileURLToPath(input), { name: "URIError", message: "URI malformed" });
+    }
+  });
+
   test("a URL of another implementation", () => {
     const fileURL = isWindows ? "file:///C:/dir/foo%20bar" : "file:///dir/foo%20bar";
     const { href, protocol, hostname, pathname } = new URL(fileURL);

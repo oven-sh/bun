@@ -911,5 +911,9 @@ pub(crate) fn file_url_to_path<'a>(
     if cfg!(windows) && !is_absolute_path(path.to_encoded_slice()) {
         return Err(invalid_path("must be an absolute path"));
     }
+    // Empty: the percent escapes are not UTF-8. Node's `decodeURIComponent` throws this.
+    if path.is_empty() {
+        return Err(heap.uri_error(format_args!("URI malformed")));
+    }
     heap.create_string(path)
 }

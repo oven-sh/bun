@@ -42,6 +42,15 @@ describe("fileURLToPath", () => {
     expect(() => fileURLToPath(new URL("http:///path/to/file.js"))).toThrow();
   });
 
+  // On Windows the converter replaces bytes that are not UTF-8 with U+FFFD and returns a path.
+  it.todoIf(isWindows)("should throw a URIError when the percent escapes are not UTF-8", () => {
+    const href = `${pathToFileURL(process.cwd())}/%FF`;
+    for (const url of [href, new URL(href)]) {
+      expect(() => fileURLToPath(url)).toThrow(URIError);
+      expect(() => fileURLToPath(url)).toThrow("URI malformed");
+    }
+  });
+
   describe("should fail on non URLs", () => {
     const fuzz = [1, true, Symbol("foo"), {}, [], () => {}, null, undefined, NaN, Infinity, -Infinity, new Boolean()];
     fuzz.forEach(value => {

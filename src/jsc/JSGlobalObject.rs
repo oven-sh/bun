@@ -760,6 +760,10 @@ impl JSGlobalObject {
         self.error_instance(ErrorKind::RangeError, args)
     }
 
+    pub fn create_uri_error_instance(&self, args: Arguments<'_>) -> JSValue {
+        self.error_instance(ErrorKind::URIError, args)
+    }
+
     /// With `code: "ABORT_ERR"`. It has no `cause` if that is `undefined`.
     pub(crate) fn create_node_abort_error(&self, cause: JSValue) -> JSValue {
         Bun__wrapAbortError(self, cause)

@@ -2426,14 +2426,15 @@ describe("Http2Stream#state", () => {
     }
   });
 
-  const closed = {
+  // `received` is the DATA that the stream got. Under half of the window, no WINDOW_UPDATE gives it back.
+  const closed = (received = 0) => ({
     state: http2.constants.NGHTTP2_STREAM_STATE_CLOSED,
     weight: 16,
     sumDependencyWeight: 0,
     localClose: 1,
     remoteClose: 1,
-    localWindowSize: 65535,
-  };
+    localWindowSize: 65535 - received,
+  });
 
   // What `state` reads at each moment between the close on the wire and destroy(), on both sides. `respond` answers the request.
   async function statesWhileClosing(respond) {
@@ -2477,18 +2478,18 @@ describe("Http2Stream#state", () => {
       stream.end("response", callback);
     });
     expect(seen).toEqual({
-      "client close channel": closed,
-      "client 'end'": closed,
-      "server close channel": closed,
-      "server end() callback": closed,
-      "server 'finish'": closed,
+      "client close channel": closed("response".length),
+      "client 'end'": closed("response".length),
+      "server close channel": closed("request".length),
+      "server end() callback": closed("request".length),
+      "server 'finish'": closed("request".length),
     });
   });
 
   it("reports a closed stream to the side whose peer destroyed it", async () => {
     expect(await statesWhileClosing(stream => stream.destroy())).toEqual({
-      "client close channel": closed,
-      "client 'end'": closed,
+      "client close channel": closed(),
+      "client 'end'": closed(),
     });
   });
 
@@ -2496,7 +2497,7 @@ describe("Http2Stream#state", () => {
     "reports a closed stream to the close channel of the side whose peer reset it with code %d",
     async code => {
       const seen = await statesWhileClosing(stream => stream.close(code));
-      expect(seen["client close channel"]).toEqual(closed);
+      expect(seen["client close channel"]).toEqual(closed());
     },
   );
 
@@ -2561,6 +2562,159 @@ describe("Http2Stream#state", () => {
       client.destroy();
       server.close();
     }
+  });
+});
+
+// The expected values are what node v26.3.0 reports for the same exchange.
+describe("the receive windows in Http2Session#state and Http2Stream#state", () => {
+  const sessionWindows = session => {
+    const { effectiveLocalWindowSize, effectiveRecvDataLength, localWindowSize } = session.state;
+    return { effectiveLocalWindowSize, effectiveRecvDataLength, localWindowSize };
+  };
+  const windows = (session, stream) => ({ ...sessionWindows(session), stream: stream.state.localWindowSize });
+
+  function after1000Bytes(stream, then) {
+    let received = 0;
+    stream.on("data", chunk => {
+      if ((received += chunk.length) === 1000) then();
+    });
+  }
+
+  it("count the DATA that arrived since the last WINDOW_UPDATE", async () => {
+    const atServer = Promise.withResolvers();
+    const atClient = Promise.withResolvers();
+    const server = http2.createServer();
+    server.on("stream", stream => {
+      stream.on("error", atServer.reject);
+      after1000Bytes(stream, () => atServer.resolve(windows(stream.session, stream)));
+      stream.respond({ ":status": 200 });
+      stream.write(Buffer.alloc(1000, "a"));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    try {
+      client.on("error", atClient.reject);
+      const req = client.request({ ":path": "/", ":method": "POST" });
+      req.on("error", atClient.reject);
+      after1000Bytes(req, () => atClient.resolve(windows(client, req)));
+      req.write(Buffer.alloc(1000, "b"));
+      const [atClientSide, atServerSide] = await Promise.all([atClient.promise, atServer.promise]);
+      const expected = {
+        effectiveLocalWindowSize: 65535,
+        effectiveRecvDataLength: 1000,
+        localWindowSize: 64535,
+        stream: 64535,
+      };
+      expect({ client: atClientSide, server: atServerSide }).toEqual({ client: expected, server: expected });
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it("report no DATA on a new session", async () => {
+    const atServer = Promise.withResolvers();
+    const server = http2.createServer();
+    server.on("session", session => atServer.resolve(sessionWindows(session)));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    try {
+      client.on("error", atServer.reject);
+      await once(client, "connect");
+      const unused = { effectiveLocalWindowSize: 65535, effectiveRecvDataLength: 0, localWindowSize: 65535 };
+      expect({ client: sessionWindows(client), server: await atServer.promise }).toEqual({
+        client: unused,
+        server: unused,
+      });
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  // nghttp2 takes a smaller window out of the count of received bytes, so that count reads 0 until the peer has used the difference.
+  it.each([
+    ["1,000 bytes, then a larger window", ["data", 1 << 20], [1 << 20, 1000, (1 << 20) - 1000]],
+    ["1,000 bytes, then a smaller window", ["data", 20], [20, 0, 64535]],
+    ["a smaller window, then 1,000 bytes", [20, "data"], [20, 0, 64535]],
+    ["a window 535 smaller, then 1,000 bytes", [65000, "data"], [65000, 465, 64535]],
+  ])(
+    "setLocalWindowSize() moves the session and not the stream: %s",
+    async (_, steps, [effectiveLocalWindowSize, effectiveRecvDataLength, localWindowSize]) => {
+      const server = http2.createServer();
+      server.on("stream", stream => {
+        stream.on("error", () => {});
+        stream.respond({ ":status": 200 });
+        stream.write(Buffer.alloc(1000, "a"));
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      try {
+        const received = Promise.withResolvers();
+        client.on("error", received.reject);
+        await once(client, "connect");
+        let req;
+        for (const step of steps) {
+          if (step !== "data") {
+            client.setLocalWindowSize(step);
+            continue;
+          }
+          req = client.request({ ":path": "/" });
+          req.on("error", received.reject);
+          after1000Bytes(req, received.resolve);
+          await received.promise;
+        }
+        expect(windows(client, req)).toEqual({
+          effectiveLocalWindowSize,
+          effectiveRecvDataLength,
+          localWindowSize,
+          stream: 64535,
+        });
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    },
+  );
+
+  // The script of #43949: the server reads its stream after 1,000 bytes, in 'localSettings' for an initialWindowSize of 1024, and after that socket read.
+  async function afterAckedInitialWindowSize() {
+    const seen = Promise.withResolvers();
+    const server = http2.createServer();
+    server.on("stream", stream => {
+      stream.on("error", seen.reject);
+      after1000Bytes(stream, () => {
+        const afterData = stream.state.localWindowSize;
+        stream.session.on("localSettings", settings => {
+          if (settings.initialWindowSize !== 1024) return;
+          const inLocalSettings = stream.state.localWindowSize;
+          setImmediate(() => seen.resolve({ afterData, inLocalSettings, afterRead: stream.state.localWindowSize }));
+        });
+        stream.session.settings({ initialWindowSize: 1024 });
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    try {
+      client.on("error", seen.reject);
+      const req = client.request({ ":path": "/", ":method": "POST" });
+      req.on("error", seen.reject);
+      req.write(Buffer.alloc(1000, "b"));
+      return await seen.promise;
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  }
+
+  it("follow an initialWindowSize that the peer ACKed", async () => {
+    const { afterData, afterRead } = await afterAckedInitialWindowSize();
+    expect({ afterData, afterRead }).toEqual({ afterData: 64535, afterRead: 1024 });
+  });
+
+  // Reads 24: the WINDOW_UPDATE for the 1,000 bytes goes out when the socket read ends. nghttp2 queues it when it applies the ACK (#43949).
+  it.todo("follow an initialWindowSize that the peer ACKed, inside 'localSettings'", async () => {
+    expect((await afterAckedInitialWindowSize()).inLocalSettings).toBe(1024);
   });
 });
 

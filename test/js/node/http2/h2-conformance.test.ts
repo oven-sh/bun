@@ -3137,6 +3137,188 @@ describe("setLocalWindowSize() (RFC 9113 §6.9.1)", () => {
   });
 });
 
+// The expected values are what node v26.3.0 reports for the same frames, each frame in its own read.
+describe("the receive windows that state reports (RFC 9113 §6.9.1)", () => {
+  /** `[effectiveRecvDataLength, localWindowSize]` of the session, and `localWindowSize` of each stream. */
+  const windows = (session: http2.Http2Session, ...streams: http2.Http2Stream[]) => ({
+    session: [session.state.effectiveRecvDataLength, session.state.localWindowSize],
+    streams: streams.map(stream => stream.state.localWindowSize),
+  });
+
+  /** A server on one side of a duplexPair(). On the other side, a raw client with a POST open on stream 1. */
+  async function serverWithOpenStream(options: http2.ServerOptions = {}) {
+    const [clientSide, serverSide] = duplexPair();
+    const server = http2.createServer(options);
+    const opened = Promise.withResolvers<http2.ServerHttp2Stream>();
+    server.on("stream", stream => opened.resolve(stream.on("error", () => {})));
+    const c = new RawH2(clientSide);
+    server.emit("connection", serverSide);
+    c.sendPreface();
+    c.sendEmptySettings();
+    await c.waitFor(f => f.type === FrameType.SETTINGS && (f.flags & 0x1) === 0);
+    c.sendSettingsAck();
+    c.sendFrame(FrameType.HEADERS, 0x4 /* END_HEADERS */, 1, requestHeaderBlock("POST"));
+    const stream = await opened.promise;
+    const session = stream.session!;
+    session.on("error", () => {});
+    let pings = 0;
+    /** The PING ACK follows everything that the server wrote for the frames before the PING. */
+    async function served() {
+      const opaque = Buffer.alloc(8);
+      opaque.writeUInt32BE(++pings, 4);
+      c.sendFrame(FrameType.PING, 0, 0, opaque);
+      await c.waitFor(f => f.type === FrameType.PING && (f.flags & 0x1) !== 0 && f.payload.equals(opaque));
+    }
+    return {
+      c,
+      stream,
+      session,
+      served,
+      /** Sends one DATA frame on stream 1, and waits until the server has answered it. */
+      async data(payload: Buffer, flags = 0) {
+        c.sendFrame(FrameType.DATA, flags, 1, payload);
+        await served();
+      },
+      updates: (streamId: number) =>
+        c.frames
+          .filter(f => f.type === FrameType.WINDOW_UPDATE && f.streamId === streamId)
+          .map(f => f.payload.readUInt32BE(0)),
+      [Symbol.dispose]() {
+        c.destroy();
+        session.destroy();
+      },
+    };
+  }
+
+  test("count again from 0 after a WINDOW_UPDATE", async () => {
+    using peer = await serverWithOpenStream();
+    const { stream, session } = peer;
+    stream.resume();
+    const reads: ReturnType<typeof windows>[] = [];
+    // The second frame takes both windows past their half.
+    for (const size of [16384, 16384, 7232]) {
+      await peer.data(Buffer.alloc(size, 0x61));
+      reads.push(windows(session, stream));
+    }
+    expect({ reads, sessionUpdates: peer.updates(0), streamUpdates: peer.updates(1) }).toEqual({
+      reads: [
+        { session: [16384, 65535 - 16384], streams: [65535 - 16384] },
+        { session: [0, 65535], streams: [65535] },
+        { session: [7232, 65535 - 7232], streams: [65535 - 7232] },
+      ],
+      sessionUpdates: [32768],
+      streamUpdates: [32768],
+    });
+  });
+
+  test("count the padding of a DATA frame", async () => {
+    using peer = await serverWithOpenStream();
+    const { stream, session } = peer;
+    const delivered: number[] = [];
+    stream.on("data", (chunk: Buffer) => delivered.push(chunk.length));
+    // The Pad Length octet, 1,000 bytes of data, 10 bytes of padding.
+    const padded = Buffer.concat([Buffer.from([10]), Buffer.alloc(1000, 0x61), Buffer.alloc(10)]);
+    await peer.data(padded, 0x8 /* PADDED */);
+    const afterPadded = windows(session, stream);
+    // 100 bytes that are all padding.
+    await peer.data(Buffer.concat([Buffer.from([99]), Buffer.alloc(99)]), 0x8 /* PADDED */);
+    expect({ delivered, afterPadded, afterOnlyPadding: windows(session, stream) }).toEqual({
+      delivered: [1000],
+      afterPadded: { session: [1011, 65535 - 1011], streams: [65535 - 1011] },
+      afterOnlyPadding: { session: [1111, 65535 - 1111], streams: [65535 - 1111] },
+    });
+  });
+
+  // node counts the bytes of a frame as they arrive: [400, 65135] and 65135 between the two reads.
+  test("count a DATA frame when its header arrives", async () => {
+    using peer = await serverWithOpenStream();
+    const { c, stream, session } = peer;
+    const frame = encodeFrame(FrameType.DATA, 0, 1, Buffer.alloc(1000, 0x61));
+    const delivered = once(stream, "data");
+    c.send(frame.subarray(0, 9 + 400));
+    const [chunk] = await delivered;
+    const between = { delivered: chunk.length, ...windows(session, stream) };
+    c.send(frame.subarray(9 + 400));
+    await peer.served();
+    const after = { ...windows(session, stream), updates: [peer.updates(0), peer.updates(1)] };
+    expect({ between, after }).toEqual({
+      between: { delivered: 400, session: [1000, 65535 - 1000], streams: [65535 - 1000] },
+      after: { session: [1000, 65535 - 1000], streams: [65535 - 1000], updates: [[], []] },
+    });
+  });
+
+  test("a stream reports 0 while the ACKed initialWindowSize is under its unread DATA", async () => {
+    using peer = await serverWithOpenStream({ settings: { initialWindowSize: 200000 } });
+    const { c, stream, session } = peer;
+    stream.pause();
+    for (let i = 0; i < 5; i++) await peer.data(Buffer.alloc(16384, 0x61));
+    const unread = stream.state.localWindowSize;
+
+    /** Reads the stream in 'localSettings' for `value`, and after that read of the socket. */
+    async function ackInitialWindowSize(value: number) {
+      const { promise, resolve } = Promise.withResolvers<(number | undefined)[]>();
+      const onSettings = (settings: http2.Settings) => {
+        if (settings.initialWindowSize !== value) return;
+        session.off("localSettings", onSettings);
+        const inLocalSettings = stream.state.localWindowSize;
+        setImmediate(() => resolve([inLocalSettings, stream.state.localWindowSize]));
+      };
+      session.on("localSettings", onSettings);
+      const sent = c.frames.length;
+      session.settings({ initialWindowSize: value });
+      await c.waitFor(f => f.type === FrameType.SETTINGS && (f.flags & 0x1) === 0 && c.frames.indexOf(f) >= sent);
+      c.sendSettingsAck();
+      return await promise;
+    }
+    const under = await ackInitialWindowSize(1024);
+    const over = await ackInitialWindowSize(100000);
+    await peer.served();
+    const updatesWhilePaused = peer.updates(1);
+    stream.resume();
+    await c.waitFor(f => f.type === FrameType.WINDOW_UPDATE && f.streamId === 1);
+    const resumed = { window: stream.state.localWindowSize, updates: peer.updates(1) };
+    expect({ unread, under, over, updatesWhilePaused, resumed }).toEqual({
+      unread: 200000 - 81920,
+      under: [0, 0],
+      over: [100000 - 81920, 100000 - 81920],
+      updatesWhilePaused: [],
+      resumed: { window: 100000, updates: [81920] },
+    });
+  });
+
+  test("the session counts the DATA of every stream, and a stream counts its own", async () => {
+    const raw = await RawH2Server.listen();
+    const client = http2.connect(`http://127.0.0.1:${raw.port}`);
+    client.on("error", () => {});
+    try {
+      const first = client.request({ ":path": "/first" });
+      const second = client.request({ ":path": "/second" });
+      for (const req of [first, second]) req.on("error", () => {});
+      await raw.waitFor(f => f.type === FrameType.HEADERS && f.streamId === 3);
+      raw.sendFrame(FrameType.SETTINGS, 0, 0);
+      raw.sendFrame(FrameType.SETTINGS, 0x1 /* ACK */, 0);
+      const reads: ReturnType<typeof windows>[] = [];
+      for (const [req, size] of [
+        [first, 1000],
+        [second, 500],
+      ] as const) {
+        const received = once(req, "data");
+        raw.sendFrame(FrameType.HEADERS, 0x4 /* END_HEADERS */, req.id!, Buffer.from([0x88])); // :status 200
+        raw.sendFrame(FrameType.DATA, 0, req.id!, Buffer.alloc(size, 0x62));
+        await received;
+        reads.push(windows(client, first, second));
+      }
+      expect(reads).toEqual([
+        { session: [1000, 65535 - 1000], streams: [65535 - 1000, 65535] },
+        { session: [1500, 65535 - 1500], streams: [65535 - 1000, 65535 - 500] },
+      ]);
+    } finally {
+      client.destroy();
+      raw.close();
+    }
+  });
+});
+
 describe("SETTINGS_INITIAL_WINDOW_SIZE changes on open streams (RFC 9113 §6.9.2)", () => {
   const initialWindowSettings = (value: number) => {
     const payload = Buffer.alloc(6);

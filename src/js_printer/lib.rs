@@ -3694,7 +3694,7 @@ pub(crate) mod __gated_printer {
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
                         self.print(b"(");
-                        // In a cycle of imports, a function can run before the top of its file.
+                        // Not `var import_meta = {}`: in an import cycle this can run before the top of the file.
                         if self.options.import_meta_ref.is_valid() {
                             self.print_symbol(self.options.import_meta_ref);
                             self.print_space();
@@ -4245,6 +4245,10 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EIf(e) => {
+                    if expr.loc.is_empty() && self.try_to_print_dotted_type(e, level, flags) {
+                        return;
+                    }
+
                     let wrap = level.gte(Level::Conditional);
                     if wrap {
                         self.print(b"(");
@@ -7089,6 +7093,52 @@ pub(crate) mod __gated_printer {
                 .get(&import_ref)?
                 .get(name)?;
             Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
+        }
+
+        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker looked into `X`.
+        #[cold]
+        fn try_to_print_dotted_type(
+            &mut self,
+            e: &E::If,
+            level: Level,
+            flags: ExprFlagSet,
+        ) -> bool {
+            let mut guard = e.test;
+            while let ExprData::EBinary(binary) = guard.data {
+                guard = binary.left;
+            }
+            let ExprData::EUnary(type_of) = guard.data else {
+                return false;
+            };
+            if !(type_of.flags).contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
+                || !self.has_import_member_bindings(type_of.value)
+            {
+                return false;
+            }
+
+            let key = js_ast::dotted_type::key(e.no);
+            let names_no_value = self.import_member_binding(type_of.value, &key).is_some();
+            if names_no_value {
+                self.print_expr(e.yes, level, flags);
+                return true;
+            }
+
+            // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
+            debug_assert!(level.lt(Level::Conditional));
+            self.print_whitespacer(ws!(b"(() => { try { return "));
+            self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            self.print_whitespacer(ws!(b" } catch {} })() ?? "));
+            self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
+            true
+        }
+
+        #[cold]
+        fn has_import_member_bindings(&self, target: Expr) -> bool {
+            (self
+                .options
+                .import_member_bindings
+                .zip(self.import_ref(target)))
+            .is_some_and(|(bindings, import_ref)| bindings.contains(&import_ref))
         }
 
         pub(crate) fn try_to_get_imported_enum_value(

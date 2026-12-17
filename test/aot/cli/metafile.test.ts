@@ -427,6 +427,28 @@ console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)}
   );
 
   test(
+    "counts the class names of a CSS module that two pages share",
+    () =>
+      slot(async () => {
+        const name = Buffer.alloc(1000, "x").toString();
+        using dir = tempDir("aot-metafile-shared-css-module", {
+          "main.js": `import a from "./a.html";\nimport b from "./b.html";\nconsole.log(typeof a, typeof b);\n`,
+          "a.html": `<script type="module" src="./a.js"></script>\n`,
+          "b.html": `<script type="module" src="./b.js"></script>\n`,
+          "a.js": `import styles from "./shared.module.css";\nconsole.log("a", styles);\n`,
+          "b.js": `import styles from "./shared.module.css";\nconsole.log("b", styles);\n`,
+          "shared.module.css": `.${name} { top: 0 }\n`,
+        });
+        const folder = String(dir);
+        built(await bun(folder, "build", "--compile", "--aot", "--splitting", "--metafile=aot.json", "main.js"));
+        const [{ inputs }] = Object.values(read(join(folder, "aot.json")).outputs);
+        // Once in the stylesheet, and as a key and a value in each script.
+        expect(Math.floor(inputs["shared.module.css"].bytesInOutput / name.length)).toBe(5);
+      }),
+    buildLimit,
+  );
+
+  test(
     "lists the files of an HTML page that the build without --aot lists",
     () =>
       slot(async () => {

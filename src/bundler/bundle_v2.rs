@@ -2477,7 +2477,7 @@ pub mod bv2_impl {
                     let bun_ast::StmtData::SLazyExport(value) = part.stmts.first()?.data else {
                         return None;
                     };
-                    // An empty file can be `undefined`.
+                    // An empty file can have no value.
                     if let bun_ast::ExprData::EUndefined(_) = *value {
                         return None;
                     }

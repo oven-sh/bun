@@ -54,6 +54,7 @@ impl FileInfo {
         options: &BundleOptions,
         log: &Log,
         source: &Source,
+        loader: Loader,
         import_records: &[ImportRecord],
         source_map_comment: Option<Range>,
     ) -> Self {
@@ -65,7 +66,9 @@ impl FileInfo {
             let imports = import_records.iter().filter_map(Import::external);
             info.imports = imports.map(|it| (it.path.into(), it.kind)).collect();
         }
-        if options.source_map_that_fits_destination() != SourceMapOption::None {
+        if options.source_map_that_fits_destination() != SourceMapOption::None
+            && (loader.can_have_source_map() || loader.is_css())
+        {
             let mut quoted = MutableString::init_empty();
             bun_core::handle_oom(bun_js_printer::quote_for_json(
                 &source.contents,
@@ -84,7 +87,13 @@ impl FileInfo {
         info
     }
 
-    pub(crate) fn for_js(options: &BundleOptions, log: &Log, source: &Source, ast: &Ast) -> Self {
+    pub(crate) fn for_js(
+        options: &BundleOptions,
+        log: &Log,
+        source: &Source,
+        loader: Loader,
+        ast: &Ast,
+    ) -> Self {
         let mut list = LegalCommentList::default();
         list.add(&source.path, ast.trivia.legal_comments.iter().copied());
         let exports = ast.named_exports.keys().iter().filter(|_| options.metafile);
@@ -96,6 +105,7 @@ impl FileInfo {
                 options,
                 log,
                 source,
+                loader,
                 &ast.import_records,
                 ast.trivia.source_map_comment,
             )
@@ -119,6 +129,7 @@ impl FileInfo {
             options,
             log,
             source,
+            Loader::Css,
             import_records,
             comments.source_map_comment,
         );

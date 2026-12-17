@@ -378,7 +378,9 @@ pub(crate) mod cli {
     }
 
     fn dispatch(log: &'static bun_ast::Log) -> ! {
-        let slot = &mut core::mem::MaybeUninit::uninit();
+        // Not on the stack, where the GC takes a freed pointer left in its padding for a reference.
+        let slot = Box::leak(Box::<Command::ContextData>::new_zeroed());
+        bun_core::asan::ignore_object(slot.as_ptr().cast());
         if let Err(err) = Command::start(Command::UninitContext { slot, log }) {
             // Print accumulated diagnostics BEFORE the
             // generic `handle_root_error` "An internal error occurred (..)"
@@ -610,7 +612,7 @@ pub(crate) mod command {
     pub(crate) use bun_options_types::command_tag::{LOADS_CONFIG, USES_GLOBAL_OPTIONS};
     pub(crate) use bun_options_types::context::{Context, ContextData, HotReload};
 
-    /// `slot` is in the stack frame of `Cli::dispatch`, which never returns.
+    /// `slot` is leaked by `Cli::dispatch`.
     pub(crate) struct UninitContext<'a> {
         pub(crate) slot: &'a mut core::mem::MaybeUninit<ContextData>,
         pub(crate) log: &'static bun_ast::Log,
@@ -1533,6 +1535,20 @@ pub(crate) mod command {
         Err(crate::Error::UnrecognizedCommand)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn exec_test(uninit: UninitContext<'_>) -> CmdResult {
+        unsafe extern "C" {
+            safe fn Bun__zeroStackForTestCommand();
+        }
+
+        let ctx = init(Tag::TestCommand, uninit)?;
+        // `init` leaves freed pointers in slots that `exec` never writes and every GC scans.
+        Bun__zeroStackForTestCommand();
+        // A tail call would put its frame above what was zeroed.
+        core::hint::black_box(super::test_command::TestCommand::exec(ctx))
+    }
+
     /// Stamps out `#[cold] #[inline(never)] fn $name(log) { init($tag)?; $exec(ctx) }`
     /// for the trivial `init + exec` arms.
     macro_rules! cold_exec {
@@ -1563,7 +1579,6 @@ pub(crate) mod command {
         exec_remove             => (RemoveCommand,         super::remove_command::RemoveCommand::exec),
         exec_link               => (LinkCommand,           super::link_command::LinkCommand::exec),
         exec_unlink             => (UnlinkCommand,         super::unlink_command::UnlinkCommand::exec),
-        exec_test               => (TestCommand,           super::test_command::TestCommand::exec),
         exec_upgrade            => (UpgradeCommand,        super::upgrade_command::UpgradeCommand::exec),
     }
 

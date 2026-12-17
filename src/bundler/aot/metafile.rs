@@ -7,7 +7,7 @@ use std::io::Write;
 
 use bun_aot::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use bun_ast::{ExportsKind, ImportKind, ImportRecord, ImportRecordFlags};
-use bun_core::fmt::format_json_string_utf8;
+use bun_core::fmt::push_json_string;
 use bun_sema::util::FxHashMap;
 
 use crate::bundle_v2::write_metafile_output;
@@ -35,7 +35,7 @@ pub fn write_metafile(modules: &ModuleList, output: &MetafileOutput<'_>) -> Vec<
         write_input(&mut json, modules, input);
     }
     json.extend_from_slice(b"\n  },\n  \"outputs\": {\n    ");
-    write_string(&mut json, &[b"./", output.file_name].concat());
+    push_json_string(&mut json, &[b"./", output.file_name].concat());
     let _ = write!(json, ": {{\n      \"bytes\": {}", output.byte_count);
 
     json.extend_from_slice(b",\n      \"inputs\": {");
@@ -45,7 +45,7 @@ pub fn write_metafile(modules: &ModuleList, output: &MetafileOutput<'_>) -> Vec<
         } else {
             b",\n        "
         });
-        write_string(&mut json, &input.path);
+        push_json_string(&mut json, &input.path);
         let _ = write!(
             json,
             ": {{\n          \"bytesInOutput\": {}\n        }}",
@@ -58,7 +58,7 @@ pub fn write_metafile(modules: &ModuleList, output: &MetafileOutput<'_>) -> Vec<
     write_strings(&mut json, &modules.inlined_strings);
     if let Some(entry_point) = modules.entry_point {
         json.extend_from_slice(b",\n      \"entryPoint\": ");
-        write_string(&mut json, &modules.inputs[entry_point as usize].path);
+        push_json_string(&mut json, &modules.inputs[entry_point as usize].path);
     }
     json.extend_from_slice(b"\n    }\n  }\n}\n");
     json
@@ -92,7 +92,7 @@ pub fn write_metafile_files(json: &[u8], files: &MetafileFiles<'_>) -> Option<Bo
 }
 
 fn write_input(json: &mut Vec<u8>, modules: &ModuleList, input: &ModuleInput) {
-    write_string(json, &input.path);
+    push_json_string(json, &input.path);
     let _ = write!(json, ": {{\n      \"bytes\": {}", input.byte_count);
     json.extend_from_slice(b",\n      \"imports\": [");
     for (index, import) in input.imports.iter().enumerate() {
@@ -123,13 +123,13 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
         ImportTarget::External(path) => (path, None),
     };
     json.extend_from_slice(b"\n        {\n          \"path\": ");
-    write_string(json, path);
+    push_json_string(json, path);
     json.extend_from_slice(b",\n          \"kind\": \"");
     json.extend_from_slice(import.kind.label());
     json.push(b'"');
     if !import.original.is_empty() && import.original != *path {
         json.extend_from_slice(b",\n          \"original\": ");
-        write_string(json, &import.original);
+        push_json_string(json, &import.original);
     }
     if matches!(import.target, ImportTarget::External(_)) {
         json.extend_from_slice(b",\n          \"external\": true");
@@ -162,7 +162,8 @@ pub(super) fn list_inputs_of_pages(
         let printed = (compile_results.iter())
             .filter(|result| {
                 !matches!(result, crate::CompileResult::Html { .. })
-                    && in_chunk.contains(&result.source_index())
+                    && (in_chunk.contains(&result.source_index())
+                        || linker.is_copied_css_stub(result.source_index()))
             })
             .map(|result| (result.source_index(), result.code().len()));
         for (file, byte_count) in in_chunk.keys().iter().map(|&file| (file, 0)).chain(printed) {
@@ -286,20 +287,12 @@ fn write_strings(json: &mut Vec<u8>, strings: &[Vec<u8>]) {
         } else {
             b",\n        "
         });
-        write_string(json, string);
+        push_json_string(json, string);
     }
     if !strings.is_empty() {
         json.extend_from_slice(b"\n      ");
     }
     json.push(b']');
-}
-
-fn write_string(json: &mut Vec<u8>, text: &[u8]) {
-    let _ = write!(
-        json,
-        "{}",
-        format_json_string_utf8(text, Default::default())
-    );
 }
 
 #[cfg(test)]

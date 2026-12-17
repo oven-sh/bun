@@ -605,13 +605,13 @@ A request rejects with a `NotSupportedError` as the `cause` in these cases:
 - The options include `secureContext`, `pskCallback`, `localPort`, `fd`, `handle`, `proxyTls.checkServerIdentity`, or `proxyTls.socketPath`.
 - An `EnvHttpProxyAgent` has a `socketPath`.
 - The dispatcher is a `Pool`, `BalancedPool`, or `Client`, and the URL is not on its origin or redirects to another origin. undici sends such a request to the origin of the dispatcher.
-- The request streams a body to an `s3://` URL, and the upload cannot apply the options of the dispatcher.
+- The request streams a body to an `s3://` URL, and the upload cannot apply the options of the dispatcher. `rejectUnauthorized: false` on the global dispatcher is the exception: the upload starts and verifies the certificate.
 
 <Warning>
 
 A dispatcher does not guard everything that it guards in Node.js:
 
-- Bun does not call the `dispatch()` method of a dispatcher, so a check that you put there does not run. This includes a dispatcher from a copy of `undici` that is bundled into your code. Bun also ignores `factory`, `clientFactory`, `interceptors`, and `compose()`. Bun emits a `BUN_UNDICI_DISPATCH_IGNORED` process warning in these cases.
+- Bun does not call the `dispatch()` method of a dispatcher, so a check that you put there does not run. This includes a dispatcher from a copy of `undici` that is bundled into your code. Bun also ignores `factory`, `clientFactory`, `interceptors`, and `compose()`. Bun emits a `BUN_UNDICI_DISPATCH_IGNORED` warning in these cases.
 - `setGlobalDispatcher()` from a bundled copy of `undici` has no effect. Bun emits no warning.
 - `WebSocket` ignores its `dispatcher` option and the global dispatcher. Bun emits no warning.
 - A dispatcher does not apply to `file:`, `blob:`, and `data:` URLs. Check the protocol of a URL that you do not trust.

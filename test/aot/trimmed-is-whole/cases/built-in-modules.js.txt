@@ -147,6 +147,4 @@ console.log(await (await fetch(server.url.href)).text());
 server.stop(true);
 //// dispatcher-of-the-program
 //@ alone
-process.removeAllListeners("warning");
-process.on("warning", warning => console.log(warning.code));
 console.log(await fetch("http://127.0.0.1:1/", { dispatcher: { dispatch() {} } }).catch(error => error.name));

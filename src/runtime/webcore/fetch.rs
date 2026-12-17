@@ -301,7 +301,7 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
-    // Nor does one that a dispatcher routes, which has a pool of its own.
+    // Only script can tell whether the dispatcher lets a request dial it.
     if dispatcher::global_dispatcher(global_object).is_some() {
         return Ok(());
     }
@@ -1439,7 +1439,7 @@ fn fetch_impl(
             if let Some(session) = session.filter(|_| dispatcher_options.is_some())
                 && (request_has_dispatcher
                     || session.lookup().is_some()
-                    || session_check_server_identity
+                    || session.needs_tls_options()
                     || !unix_socket_path.is_empty()
                     || proxy_headers.is_some()
                     || proxy_per_scheme_has_options)

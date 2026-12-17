@@ -1,6 +1,6 @@
 import * as b from "bun-builtins-table";
 import lightStreams from "../../../js/ahead-of-time/internal/streams/load_all.ts";
-import { pathOfNativeBinding, pathOfNativeFunction } from "../paths.ts";
+import { pathOfNativeFunction } from "../paths.ts";
 import {
   asyncContextCell,
   callbacksOfFsCell,
@@ -480,15 +480,6 @@ const asyncFunctionsOfInterpreter = [b.functionIn("DisposableStackPrototype", "g
 // The overload for a delay that fits a timer says that it runs no code.
 const timersWithOtherDelays = ["setInterval", "setTimeout"].map(path => ({ path, when: b.whenCallRunsOtherCode }));
 
-// fetch() finds the dispatcher among its operands, in a Request, or where setGlobalDispatcher() of undici has put it.
-const dispatcherUsers: readonly b.CallingEntrySpec[] = [
-  ...["fetch", "Bun.fetch", "Request"].flatMap(path =>
-    ["input", "init"].map(operand => ({ path, when: b.whenOperandHasProperty(operand, "dispatcher") })),
-  ),
-  "Bun.FetchSession",
-  pathOfNativeBinding("Bindgen", "dispatcher.bind.ts", "setGlobal"),
-];
-
 // Each takes its callback first, and queues it with the error where it fails before anything is scheduled.
 const fsMethodsTakingCallback = [
   "access",
@@ -701,11 +692,6 @@ const nativeCalls = [
         file: "src/runtime/valkey_jsc/js_valkey.rs",
         caller: "dispatch",
         onBehalfOf: ["Bun.RedisClient.prototype.subscribe"],
-      },
-      {
-        file: "src/runtime/webcore/fetch/dispatcher.rs",
-        caller: "warn_about_dispatch",
-        onBehalfOf: dispatcherUsers,
       },
     ],
   }),

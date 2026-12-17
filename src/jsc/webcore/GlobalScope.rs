@@ -15,7 +15,6 @@ use crate::{JSObject, Stopped, WeakDomContext};
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
-    has_warned_about_dispatch: Cell<bool>,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -134,12 +133,6 @@ impl GlobalScope {
             Some(dispatcher) => js::set_global_dispatcher(Self::of(realm), realm, dispatcher),
             None => js::clear_global_dispatcher(Self::of(realm)),
         }
-    }
-
-    /// Returns whether it was marked before.
-    pub fn mark_warned_about_dispatch(heap: &JsHeap<'_>) -> bool {
-        let this = Self::of(heap.default_realm());
-        this.payload_guard().has_warned_about_dispatch.replace(true)
     }
 
     // ── node:worker_threads ──

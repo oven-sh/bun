@@ -6,7 +6,7 @@ const js = { capability: "js", throws: true } as const;
 
 /**
  * `resolver(dispatcher, href)` returns the session of the request. Without one, it returns whether `dispatcher` is
- * built in. What it throws rejects the request.
+ * a dispatcher. What it throws rejects the request.
  */
 export const setResolver = b.fn({ args: { resolver: b.object }, capability: "heap" });
 export const setGlobal = b.fn({ args: { dispatcher: b.object.optional }, capability: "heap" });

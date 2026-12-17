@@ -7,7 +7,10 @@ const ObjectDefineProperty = Object.defineProperty;
 const ObjectPrototype = Object.prototype;
 const ArrayPrototypeIncludes = Array.prototype.includes;
 const ArrayPrototypeMap = Array.prototype.map;
+const MathMax = Math.max;
 const MathMin = Math.min;
+const NumberIsFinite = Number.isFinite;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const kEmptyObject = ObjectCreate(null);
 const noop = () => {};
 
@@ -390,9 +393,12 @@ function makeRefusal(refusal: Refusal) {
   }
 }
 
-function resolveDispatcher(dispatcher: object, href: string) {
-  const route: Route | undefined = dispatcher[kRoute];
-  if (route === undefined) return dispatcher instanceof Dispatcher;
+function resolveDispatcher(dispatcher: Options, href: string) {
+  // Not an error: packages such as miniflare pass one, and work without it.
+  const hasDispatch = $isCallable(dispatcher.dispatch);
+  if (hasDispatch) warnIfIgnored("dispatch()", true);
+  const route: Route | undefined = dispatcher[kRoute as any];
+  if (route === undefined) return hasDispatch || dispatcher instanceof Dispatcher;
   if ("error" in route) throw fetchFailed(route.error);
   const { session, origins } = route;
   if (origins !== undefined && !ArrayPrototypeIncludes.$call(origins, new URL(href).origin)) {
@@ -403,13 +409,13 @@ function resolveDispatcher(dispatcher: object, href: string) {
 $bindgen("dispatcher.bind.ts", "setResolver")(resolveDispatcher);
 
 // What `describe` throws rejects the requests, like the options that undici hands to net.connect() and tls.connect().
-function setRoute(dispatcher: object, describe: () => SessionOptions | undefined, origins?: () => string[]) {
+function setRoute(dispatcher: object, describe: () => SessionOptions | undefined, origins?: string[]) {
   let route: Route;
   try {
     const options = describe();
     if (options === undefined) return;
     options.makeRefusal = makeRefusal;
-    route = { __proto__: null, session: createSession(options), origins: origins?.() } as Route;
+    route = { __proto__: null, session: createSession(options), origins } as Route;
   } catch (error) {
     route = { __proto__: null, error } as Route;
   }
@@ -566,14 +572,15 @@ function startLookup(connector: Options, id: number, hostname: string, port: num
   }
   // https://github.com/nodejs/undici/blob/v7.30.3/lib/core/connect.js#L75. The resolver of the system gives up by itself.
   const timeout = connector.timeout ?? (connector.lookup ? 10e3 : 0);
-  if (outcome.cancel !== undefined && timeout) {
+  // undici's timer never fires for what is not a number.
+  if (outcome.cancel !== undefined && +timeout) {
     timer = setTimeout(
       () => {
         // https://github.com/nodejs/undici/blob/v7.30.3/lib/core/util.js#L902-L911
         const attempted = `attempted address: ${hostname}:${port}, timeout: ${timeout}ms`;
         fail(new ConnectTimeoutError(`Connect Timeout Error (${attempted})`));
       },
-      MathMin(timeout, 2 ** 31 - 1),
+      MathMax(1, MathMin(timeout, 2 ** 31 - 1)),
     ).unref();
   }
   return outcome;
@@ -657,9 +664,17 @@ function describeAgent(options: Options, pinsOrigin = false): SessionOptions | u
 
 // https://github.com/nodejs/undici/blob/v7.30.3/lib/core/util.js#L177-L263
 function originOf(url: any): string {
-  if (typeof url === "string" || url instanceof URL) return new URL(url).origin;
-  const { origin, protocol, hostname, port } = url;
-  return new URL(origin ?? `${protocol}//${hostname}:${port ?? (protocol === "https:" ? 443 : 80)}`).origin;
+  if (typeof url === "string") url = new URL(url);
+  else if (!url || typeof url !== "object") {
+    throw new InvalidArgumentError("Invalid URL: The URL argument must be a non-null object.");
+  }
+  const { origin, protocol, hostname, port, path, pathname, search, hash } = url;
+  if (!RegExpPrototypeExec.$call(/^https?:/, origin || protocol)) {
+    throw new InvalidArgumentError("Invalid URL protocol: the URL must start with `http:` or `https:`.");
+  }
+  const rest = path ?? `${pathname || ""}${search || ""}`;
+  if ((rest && rest !== "/") || (hash && url instanceof URL)) throw new InvalidArgumentError("invalid url");
+  return new URL(origin ?? `${protocol}//${hostname || ""}:${port ?? (protocol === "https:" ? 443 : 80)}`).origin;
 }
 
 function proxyHref(uri: string | URL) {
@@ -700,11 +715,7 @@ class Pool extends Dispatcher {
   constructor(origin?: unknown, options?: object) {
     super();
     const copy = copyAgentOptions(options);
-    setRoute(
-      this,
-      () => describeAgent(copy, true),
-      () => [originOf(origin)],
-    );
+    setRoute(this, () => describeAgent(copy, true), [originOf(origin)]);
   }
 
   request() {}
@@ -714,11 +725,8 @@ class BalancedPool extends Dispatcher {
   constructor(upstreams: unknown = [], options?: object) {
     super();
     const copy = copyAgentOptions(options);
-    setRoute(
-      this,
-      () => describeAgent(copy, true),
-      () => ArrayPrototypeMap.$call($isJSArray(upstreams) ? upstreams : [upstreams], originOf) as string[],
-    );
+    const origins = ArrayPrototypeMap.$call($isJSArray(upstreams) ? upstreams : [upstreams], originOf) as string[];
+    setRoute(this, () => describeAgent(copy, true), origins);
   }
 }
 
@@ -726,11 +734,12 @@ class Client extends Dispatcher {
   constructor(origin?: unknown, options?: object) {
     super();
     const copy = copyAgentOptions(options);
-    setRoute(
-      this,
-      () => describeAgent(copy, true),
-      () => [originOf(origin)],
-    );
+    const { connectTimeout } = copy;
+    // Only this class checks it: https://github.com/nodejs/undici/blob/v7.30.3/lib/dispatcher/client.js#L155-L157
+    if (connectTimeout != null && (!NumberIsFinite(connectTimeout) || connectTimeout < 0)) {
+      throw new InvalidArgumentError("invalid connectTimeout");
+    }
+    setRoute(this, () => describeAgent(copy, true), [originOf(origin)]);
   }
 
   request() {}

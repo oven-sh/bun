@@ -1016,12 +1016,12 @@ describe("dispatcher", () => {
       },
     );
 
-    it("has all the time that a timeout beyond the range of a timer gives it", async () => {
+    it.each([Infinity, "10s"])("is not cut short by the timeout %p, which no timer can hold", async timeout => {
       await using server = serve();
       const lookup = (...args: Parameters<ReturnType<typeof resolveTo>>) =>
         // After a timer that has overflowed to 1 ms.
         setImmediate(setTimeout, resolveTo("127.0.0.1"), 2, ...args);
-      const dispatcher = new Agent({ connect: { lookup, timeout: Infinity } });
+      const dispatcher = new Agent({ connect: { lookup, timeout } });
       expect(await text(`http://name.test:${server.port}/`, { dispatcher })).toBe(`name.test:${server.port}/`);
     });
 
@@ -1484,6 +1484,26 @@ describe("dispatcher", () => {
   });
 
   describe.concurrent.each(["Pool", "Client", "BalancedPool"])("%s", name => {
+    it.each([
+      [null, "Invalid URL: The URL argument must be a non-null object."],
+      [1, "Invalid URL: The URL argument must be a non-null object."],
+      ["nope", "Invalid URL"],
+      ["ftp://a.test", "Invalid URL protocol: the URL must start with `http:` or `https:`."],
+      [{}, "Invalid URL protocol: the URL must start with `http:` or `https:`."],
+      ["http://a.test/path", "invalid url"],
+      [new URL("http://a.test/?search"), "invalid url"],
+      ["http://a.test/#hash", "invalid url"],
+      [{ origin: "http://a.test", path: "/path" }, "invalid url"],
+    ])("throws for the origin %p", (origin, message) => {
+      expect(() => new (undici as any)[name](origin)).toThrow(message);
+    });
+
+    it.each([-1, NaN, "10s", Infinity])("checks the connectTimeout %p only as a Client", connectTimeout => {
+      const make = () => new (undici as any)[name]("http://a.test", { connectTimeout });
+      if (name === "Client") expect(make).toThrow(new undiciErrors.InvalidArgumentError("invalid connectTimeout"));
+      else expect(make).not.toThrow();
+    });
+
     it("does not leave its origin", async () => {
       await using own = serve({ tls: agent1 });
       await using other = serve({ tls: agent1 });
@@ -1919,6 +1939,14 @@ describe("dispatcher", () => {
         for (const dispatcher of [
           new EnvHttpProxyAgent(),
           new ProxyAgent("${proxy.url}"),
+          new Agent({ connect: { rejectUnauthorized: false } }),
+          new Agent({ connect: { rejectUnauthorized: true } }),
+          new Agent({ connect: { ca: [] } }),
+          new Agent({ connect: { minVersion: "TLSv1.3" } }),
+          new ProxyAgent({ uri: "${proxy.url}", requestTls: { ca: [] } }),
+          new ProxyAgent({ uri: "${proxy.url}", proxyTls: { ca: [] } }),
+          new EnvHttpProxyAgent({ connect: { ca: [] } }),
+          new EnvHttpProxyAgent({ requestTls: { ca: [] } }),
           new ProxyAgent({ uri: "${proxy.url}", token: "secret" }),
           new EnvHttpProxyAgent({ httpProxy: "${proxy.url}" }),
           new EnvHttpProxyAgent({ noProxy: "" }),
@@ -1929,10 +1957,12 @@ describe("dispatcher", () => {
           setGlobalDispatcher(dispatcher);
           await put();
         }
-        await put({ dispatcher: new EnvHttpProxyAgent() });`,
+        await put({ dispatcher: new EnvHttpProxyAgent() });
+        setGlobalDispatcher(new Agent({ connect: { checkServerIdentity() {} } }));
+        await put({ tls: {} });`,
       );
-      expect(stdout).toEqual(["200", "200", ...Array(7).fill("UND_ERR_NOT_SUPPORTED")]);
-      expect([server.seen.length, proxy.connections.length]).toEqual([2, 1]);
+      expect(stdout).toEqual([...Array(3).fill("200"), ...Array(15).fill("UND_ERR_NOT_SUPPORTED")]);
+      expect([server.seen.length, proxy.connections.length]).toEqual([3, 1]);
       expect(exitCode).toBe(0);
     });
 
@@ -1947,7 +1977,8 @@ describe("dispatcher", () => {
         setGlobalDispatcher(new ProxyAgent("http://p.test"));
         fetch.preconnect("http://127.0.0.1:" + first.port);
         setGlobalDispatcher(new Agent());
-        fetch.preconnect("http://127.0.0.1:" + last.port);`,
+        // fetch.preconnect() does nothing on Windows.
+        (process.platform === "win32" ? fetch : fetch.preconnect)("http://127.0.0.1:" + last.port);`,
       );
       expect({ stdout, exitCode }).toEqual({ stdout: ["last"], exitCode: 0 });
     });
@@ -1958,18 +1989,34 @@ describe("dispatcher", () => {
       process.on("warning", warning => console.log(warning.code, warning.message));
       const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
       const get = async dispatcher => (await fetch(server.url, { dispatcher })).status;`;
-    const dispatchWarning =
-      "BUN_UNDICI_DISPATCH_IGNORED fetch() does not call the dispatch() method of a dispatcher in Bun. What it checks or reroutes does not apply.";
+    const warning = (name: string) => `The "${name}" of an undici dispatcher does not apply in Bun.`;
 
     it.each([
-      ["without undici", `const dispatcher = { dispatch() {} };`],
+      [[], {}, `warn: [BUN_UNDICI_DISPATCH_IGNORED] ${warning("dispatch()")}\n`],
+      [["--no-warnings"], {}, ""],
+      [[], { NODE_NO_WARNINGS: "1" }, ""],
+    ])("dispatch(): without undici, %j %j", async (flags, env, expected) => {
+      const script = `${prelude} console.log(await get({ dispatch() {} }), await get({ dispatch() {} })); server.stop(true);`;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...flags, "-e", script],
+        env: { ...bunEnv, ...proxyFreeEnv, ...env },
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "200 200\n", stderr: expected, exitCode: 0 });
+    });
+
+    it.each([
       ["a subclass", `const dispatcher = new (class extends require("undici").Dispatcher { dispatch() {} })();`],
       ["the global one", `require("undici").setGlobalDispatcher({ dispatch() {} }); let dispatcher;`],
     ])("dispatch(): %s", async (_, setup) => {
       const { stdout, exitCode } = await run(
         `${prelude} ${setup} console.log(await get(dispatcher), await get(dispatcher)); server.stop(true);`,
       );
-      expect({ stdout, exitCode }).toEqual({ stdout: [dispatchWarning, "200 200"], exitCode: 0 });
+      expect({ stdout, exitCode }).toEqual({
+        stdout: [`BUN_UNDICI_DISPATCH_IGNORED ${warning("dispatch()")}`, "200 200"],
+        exitCode: 0,
+      });
     });
 
     it("factory, clientFactory, interceptors, compose(), and the dispatch() in a RetryAgent", async () => {
@@ -1987,7 +2034,7 @@ describe("dispatcher", () => {
       );
       expect(stdout).toEqual(
         ["factory", "interceptors", "clientFactory", "dispatch()", "compose()"].map(
-          name => `BUN_UNDICI_DISPATCH_IGNORED The "${name}" of an undici dispatcher does not apply in Bun.`,
+          name => `BUN_UNDICI_DISPATCH_IGNORED ${warning(name)}`,
         ),
       );
       expect(exitCode).toBe(0);

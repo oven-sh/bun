@@ -1,6 +1,7 @@
 //! The `dispatcher` option of `fetch()`. `thirdparty/undici.ts` says which session a dispatcher stands for.
 
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_core::{String as BunString, ZBox};
 use bun_http::HTTPThread;
@@ -11,6 +12,7 @@ use bun_jsc::{CommonString, JSGlobalObject, JSObject, JSValue, JsResult, StringJ
 use bun_sys::posix::sockaddr_storage;
 
 use super::fetch_session::{FetchSession, SessionHold};
+use crate::cli::arguments::Bun__Node__ProcessNoWarnings;
 use crate::socket::socket_address::Bun__parseIpAddress;
 use crate::webcore::Request;
 
@@ -101,22 +103,21 @@ pub(crate) fn route_of(
     dispatcher: JSValue,
     href: &BunString,
 ) -> JsResult<Route> {
-    let has_dispatch = (dispatcher.get(global, "dispatch")?).is_some_and(|it| it.is_callable());
-    if has_dispatch {
-        warn_about_dispatch(global)?;
-    }
     let resolver = JsScope::of(global, |cx| {
         GlobalScope::dispatcher_resolver(&cx.heap).map(JsLocal::to_js)
     });
     let Some(resolver) = resolver else {
+        if (dispatcher.get(global, "dispatch")?).is_some_and(|it| it.is_callable()) {
+            warn_about_dispatch();
+        }
         return Ok(Route::Plain);
     };
     let arguments = [dispatcher, href.to_js(global)?];
     let route = resolver.call_for_running_script(global, JSValue::UNDEFINED, &arguments)?;
     // `undefined`, which a VM that is stopping returns without a call, is refused as a session.
     Ok(match route.get_boolean() {
-        Some(is_built_in) if is_built_in || has_dispatch => Route::Plain,
-        Some(_) => Route::NotADispatcher,
+        Some(true) => Route::Plain,
+        Some(false) => Route::NotADispatcher,
         None => Route::Session(SessionHold::from_js(global, route)?),
     })
 }
@@ -140,21 +141,17 @@ impl Refusal {
     }
 }
 
-/// Not an error: packages such as miniflare pass one, and work without it.
+/// Not a process warning: what emits one would be compiled into every program that names `fetch` or `Request`.
 #[cold]
-fn warn_about_dispatch(global: &JSGlobalObject) -> JsResult<()> {
-    if JsScope::of(global, |cx| {
-        GlobalScope::mark_warned_about_dispatch(&cx.heap)
-    }) {
-        return Ok(());
+fn warn_about_dispatch() {
+    static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+    if HAS_WARNED.swap(true, Ordering::Relaxed)
+        || Bun__Node__ProcessNoWarnings.load(Ordering::Relaxed)
+        || bun_core::env_var::NODE_NO_WARNINGS.get() == Some(b"1")
+    {
+        return;
     }
-    let message = BunString::static_(
-        "fetch() does not call the dispatch() method of a dispatcher in Bun. What it checks or reroutes does not apply.",
+    bun_core::warn!(
+        "[BUN_UNDICI_DISPATCH_IGNORED] The \"dispatch()\" of an undici dispatcher does not apply in Bun."
     );
-    global.emit_warning(
-        message.to_js(global)?,
-        JSValue::UNDEFINED,
-        BunString::static_("BUN_UNDICI_DISPATCH_IGNORED").to_js(global)?,
-        JSValue::UNDEFINED,
-    )
 }

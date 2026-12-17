@@ -233,6 +233,12 @@ impl SessionTls {
         Some(config)
     }
 
+    /// False for `rejectUnauthorized: false` alone: a connection made without it only checks more.
+    fn is_needed(&self) -> bool {
+        (self.given.as_ref()).is_some_and(|given| given.requires_custom_request_ctx)
+            || self.reject_unauthorized == Some(true)
+    }
+
     pub(crate) fn for_peer(&self, vm: &VirtualMachine) -> http::PeerTls {
         http::PeerTls {
             props: (self.ssl_config(vm)).or_else(|| crate::socket::http_client_defaults(vm)),
@@ -320,6 +326,13 @@ impl SessionHold {
     }
     pub(crate) fn check_server_identity(&self) -> Option<JSValue> {
         js::check_server_identity_get_cached(self.session().this_value.try_get()?)
+    }
+    pub(crate) fn needs_tls_options(&self) -> bool {
+        let is_needed = |tls: &Option<SessionTls>| tls.as_ref().is_some_and(SessionTls::is_needed);
+        self.session().tls.is_needed()
+            || self.check_server_identity().is_some()
+            || (self.dispatcher())
+                .is_some_and(|it| is_needed(&it.proxy_tls) || is_needed(&it.tunneled_tls))
     }
     pub(crate) fn tunneled_check_server_identity(&self) -> Option<JSValue> {
         js::tunneled_check_server_identity_get_cached(self.session().this_value.try_get()?)

@@ -1,6 +1,6 @@
 import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir, tls as tlsCert, withoutAsanQuarantine } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { Duplex } from "node:stream";
@@ -153,6 +153,92 @@ describe.each([true, false])("a request outlives the writable callback it ends i
       pendingAfter: 0,
       body: sha256(chunk),
     });
+  });
+});
+
+// The client doesn't read, so the server's close waits for TLS records that the kernel hasn't taken.
+describe.concurrent("a connection error while TLS output is backed up", () => {
+  test("later input is not buffered", async () => {
+    await using fx = await startFixture({ tls: true, env: withoutAsanQuarantine(bunEnv) });
+    const rssMiB = async () => {
+      const res = await fetch(`https://127.0.0.1:${fx.port}/rss`, { tls: { rejectUnauthorized: false } });
+      return Number(await res.text()) / 1024 / 1024;
+    };
+    const raw = await RawH2.connect(fx.port, true);
+    try {
+      raw.socket.pause();
+      const before = await rssMiB();
+      // The unread acks exceed the limit on queued control frames. Shifted by a byte, so every TLS record ends inside a frame.
+      const ping = frame(T.PING, 0, 0, Buffer.alloc(8));
+      const pings = Buffer.alloc(ping.length * 8192 + 1, ping);
+      raw.write(pings.subarray(0, 1));
+      for (let sent = 0; sent < 128 * 1024 * 1024; sent += pings.length) {
+        // The server closes as soon as the kernel takes its last records, which can happen at any point.
+        if (await new Promise(resolve => raw.socket.write(pings.subarray(1), resolve))) break;
+      }
+      expect((await rssMiB()) - before).toBeLessThan(isASAN || isDebug ? 48 : 32);
+    } finally {
+      raw.close();
+    }
+  });
+
+  test.each([
+    ["at a frame boundary", 0],
+    ["inside a frame", 4],
+  ])("the request body stops at the error when its read starts %s", async (_name, split) => {
+    let pulls = 0;
+    const download = new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(64 * 1024));
+      },
+    });
+    const upload = Promise.withResolvers<ReadableStreamDefaultReader<Uint8Array>>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: tlsCert,
+      http2: true,
+      fetch(req) {
+        if (req.method === "GET") return new Response(download);
+        upload.resolve(req.body!.getReader());
+        return new Promise<Response>(() => {});
+      },
+    });
+    // Windows wide enough that flow control never holds the response back.
+    const raw = await RawH2.connect(server.port!, true, { settings: Buffer.from([0, 4, 0x40, 0, 0, 0]) });
+    try {
+      raw.socket.on("error", upload.reject).on("close", () => upload.reject(new Error("closed before the upload")));
+      raw.socket.pause();
+      raw.write(frame(T.WINDOW_UPDATE, 0, 0, Buffer.from([0x40, 0, 0, 0])));
+      raw.headers(1, baseHeaders("/"));
+      raw.headers(3, baseHeaders("/", "POST"), F.END_HEADERS);
+      const reader = await upload.promise;
+      const read = () =>
+        reader.read().then(
+          ({ value }) => value && Buffer.from(value).toString(),
+          error => error.name,
+        );
+      const data = (text: string, flags = 0) => frame(T.DATA, flags, 3, Buffer.from(text));
+      const pingOnStream = frame(T.PING, 0, 3, Buffer.alloc(8));
+
+      // The kernel's buffers grow for a while, and the server fills them after each read.
+      for (let stalledReads = 0; stalledReads < 4;) {
+        const before = pulls;
+        raw.write(data("."));
+        expect(await read()).toBe(".");
+        stalledReads = pulls === before ? stalledReads + 1 : 0;
+      }
+
+      raw.write(Buffer.concat([data("a"), data("b").subarray(0, split)]));
+      expect(await read()).toBe("a");
+      raw.write(Buffer.concat([data("b").subarray(split), pingOnStream]));
+      expect(await read()).toBe("b");
+      raw.socket.end(data("c", F.END_STREAM));
+      expect(await read()).toBe("AbortError");
+    } finally {
+      raw.close();
+    }
   });
 });
 

@@ -20,6 +20,25 @@ devTest("a bytes import has only a default export", {
     await dev.fetch("/").equals("default 97 named");
   },
 });
+devTest("top-level return beside an import", {
+  framework: minimalFramework,
+  files: {
+    "value.ts": `export const value = 1;`,
+    "setup.ts": `
+      import { value } from './value';
+      globalThis.result = value;
+      if (value) return;
+      globalThis.result = 2;
+    `,
+    "routes/index.ts": `
+      import '../setup';
+      export default () => new Response('Result: ' + globalThis.result);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Result: 1");
+  },
+});
 const liveBindingTest = devTest("live bindings with `var`", {
   framework: minimalFramework,
   files: {
@@ -2479,6 +2498,24 @@ devTest("dynamic import of a throwing module rejects again on retry", {
     // The throws are caught in user code, so no error overlay appears.
     await using c = await dev.client("/");
     await c.expectMessage("first: boom", "second: boom");
+  },
+});
+devTest("an unused call of a @__NO_SIDE_EFFECTS__ function runs", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `
+      export const names = [];
+      /* @__NO_SIDE_EFFECTS__ */ function define(name) { names.push(name); }
+      define("a");
+      define("b");
+    `,
+    "routes/index.ts": `
+      import { names } from '../module';
+      export default () => new Response('Names: ' + names);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Names: a,b");
   },
 });
 devTest("an export named __proto__", {

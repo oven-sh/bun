@@ -701,6 +701,7 @@ mod tests {
             slot_costs: Some(SlotCosts {
                 free_slots,
                 slots_for_a_cut: 2,
+                saved_in_span: vec![0; 3],
                 saved_at_ends: vec![[1, 2], [2, 2], [0, 0]],
             }),
         };
@@ -731,6 +732,38 @@ mod tests {
         let plan = choose_cuts(&model(2), &removable);
         assert_eq!(plan.cuts.len(), 4);
         assert_eq!(plan.uncut, None);
+    }
+
+    #[test]
+    fn slots_go_to_the_span_where_a_cut_takes_fewer() {
+        let model = |free_slots| CutModel {
+            format: ExecutableFormat::Pe,
+            alignment: PAGE,
+            capacity: CutCapacity::Cuts(free_slots / 2),
+            cuttable_spans: vec![range(0, 8 * PAGE), range(8 * PAGE, 16 * PAGE)],
+            spans_cut_only_at_end: Vec::new(),
+            slot_costs: Some(SlotCosts {
+                free_slots,
+                slots_for_a_cut: 2,
+                saved_in_span: vec![0, 1],
+                saved_at_ends: vec![[1, 1], [0, 1]],
+            }),
+        };
+        let removable = [
+            cuttable(PAGE, 4 * PAGE, Contents::Code),
+            cuttable(9 * PAGE, 11 * PAGE, Contents::Data),
+            cuttable(14 * PAGE, 16 * PAGE, Contents::Data),
+        ];
+        let [code, data, end_of_data] = [
+            range(PAGE, 4 * PAGE),
+            range(9 * PAGE, 11 * PAGE),
+            range(14 * PAGE, 16 * PAGE),
+        ];
+        let slots = [code, data, end_of_data].map(|cut| model(0).slots_for(cut));
+        assert_eq!(slots, [2, 1, 0]);
+        assert_eq!(choose_cuts(&model(0), &removable).cuts, [end_of_data]);
+        assert_eq!(choose_cuts(&model(2), &removable).cuts, [data, end_of_data]);
+        assert_eq!(choose_cuts(&model(3), &removable).cuts.len(), 3);
     }
 
     #[test]

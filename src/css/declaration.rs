@@ -175,7 +175,7 @@ impl<'bump> DeclarationBlock<'bump> {
 
         while let Some(res) = parser.next() {
             if let Err(e) = res {
-                if options.error_recovery {
+                if options.error_recovery == css::ErrorRecovery::All {
                     options.warn(&e);
                     continue;
                 }

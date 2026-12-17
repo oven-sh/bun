@@ -1527,7 +1527,7 @@ describe("bundler", () => {
     snapshotSourceMap: {
       "entry.js.map": {
         files: ["../node_modules/react/index.js", "../entry.js"],
-        mappingsExactMatch: "inBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
+        mappingsExactMatch: "2lBAAA,sBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
       },
     },
   });
@@ -4386,6 +4386,76 @@ describe("bundler", () => {
       expect(api.readFile("out.js")).not.toMatch(/delete\s+x\b/);
     },
     run: { stdout: "true 1" },
+  });
+  // `delete a` is a SyntaxError in the ES module that the bundle becomes. It is
+  // `false` for a declared variable, and it does not run or remove anything.
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/DeleteDeclaredVariable${minify ? "Minify" : ""}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          const a = 0;
+          let b = { c: 1 };
+          function d(e) {
+            return [delete e, delete d, delete arguments, e];
+          }
+          console.log(delete a, delete (b), delete b.c, b.c, d(2).join());
+        `,
+      },
+      format: "esm",
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      run: { stdout: "false false true undefined false,false,false,2" },
+    });
+  }
+  // The "use strict" of the entry point covers the whole bundle.
+  for (const format of ["cjs", "iife"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`edgecase/DeleteDeclaredVariableBelowUseStrict${format.toUpperCase()}${minify ? "Minify" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            "use strict";
+            const sloppy = require("./sloppy.cjs");
+            console.log(sloppy, (function () { return this; })());
+          `,
+          "/sloppy.cjs": /* js */ `
+            const a = 0;
+            let b = { c: 1 };
+            function d(e) {
+              return [delete e, delete d, delete arguments, e];
+            }
+            module.exports = [delete a, delete (b), delete b.c, b.c, d(2)].join();
+          `,
+        },
+        format,
+        outfile: "/out.cjs",
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: { stdout: "false,false,true,,false,false,false,2 undefined" },
+      });
+    }
+  }
+  // Sloppy code can still delete a variable that `eval` declares.
+  itBundled("edgecase/DeleteDeclaredVariableInCommonJSOutput", {
+    files: {
+      "/entry.cjs": /* js */ `
+        var a = 1;
+        function b() {
+          eval("var a = 2");
+          return [delete a, a];
+        }
+        function c() {
+          const d = () => delete a;
+          eval("var a = 2");
+          return [d(), a];
+        }
+        console.log(delete a, b().join(), c().join());
+      `,
+    },
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "false true,1 true,1" },
   });
   // The bundler rewrites bare `require`/`require.main`/`require.resolve` to an
   // ERequireCallTarget / ERequireMain / ERequireResolveCallTarget that prints

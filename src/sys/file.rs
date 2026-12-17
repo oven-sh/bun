@@ -182,12 +182,16 @@ impl File {
         read(self.handle, buf)
     }
     pub fn write_all(&self, mut buf: &[u8]) -> Maybe<()> {
+        self.write_all_advancing(&mut buf)
+    }
+    /// `buf` is left with what did not reach the file.
+    pub fn write_all_advancing(&self, buf: &mut &[u8]) -> Maybe<()> {
         while !buf.is_empty() {
             let n = write(self.handle, buf)?;
             if n == 0 {
                 return Ok(());
             }
-            buf = &buf[n..];
+            *buf = &buf[n..];
         }
         Ok(())
     }
@@ -350,6 +354,13 @@ impl File {
         let f = Self::openat(dir, path, O::RDONLY, 0)?;
         // `Drop` closes the fd on all paths (no leak on read failure).
         f.read_to_end()
+    }
+    /// The first bytes of the file, at most as many as `buffer` holds.
+    pub fn read_start<'a>(dir: impl AsFd, path: &[u8], buffer: &'a mut [u8]) -> Maybe<&'a [u8]> {
+        // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+        let file = Self::openat(dir.as_fd(), path, O::RDONLY | O::NONBLOCK, 0)?;
+        let length = file.read_all(buffer)?;
+        Ok(&buffer[..length])
     }
     /// Normalize a
     /// user-provided relative path against the resolver's cached

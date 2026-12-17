@@ -30,6 +30,21 @@ import path, { join } from "node:path";
       );
     });
 
+    test("the caret of a warning on a long line is under the excerpt", async () => {
+      const calls = Buffer.alloc(4000, "f();").toString();
+      using dir = tempDir("long-line", { "entry.js": `${calls}A = 1;${calls}` });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--define=A=0", "entry.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [excerpt, caret] = (await proc.stderr.text()).split("\n");
+      expect([excerpt.indexOf("A"), caret.indexOf("^")]).toEqual([44, 44]);
+      expect(await proc.exited).toBe(0);
+    });
+
     async function testCompile(outfile: string) {
       const { exited } = Bun.spawn({
         cmd: [
@@ -570,6 +585,66 @@ test("exits with the build error when a build fails while the IO pool is still r
   expect(exitCode).toBe(1);
 });
 
+describe.concurrent("the helpers that --no-bundle inlines", () => {
+  const decorated = `const d = () => {}; class A { @d accessor a = 1; @d accessor b = 2 } console.log(new A().a);`;
+
+  async function run(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.user) };
+  }
+
+  test.each([[[]], [["--minify"]]])("work whatever each file declares: %j", async flags => {
+    const sources = [
+      decorated,
+      `export class Symbol {} ${decorated}`,
+      `export function undefined() {} ${decorated}`,
+      `export let $; ${decorated}`,
+      `export let $, _; ${decorated}`,
+      `export function f(resource) { using a = resource; ${Array.from({ length: 60 }, (_, i) => `var v${i} = f;`).join("")} } f(); console.log(1)`,
+    ];
+    const names = sources.map((_, i) => `${i}.js`);
+    using dir = tempDir("inlined-helpers", {
+      ...Object.fromEntries(names.map((name, i) => [name, sources[i]])),
+      "out/all.js": names.map(name => `import "./${name}";`).join(""),
+    });
+    await run(String(dir), "build", "--no-bundle", "--outdir=out", ...flags, ...names);
+    expect((await run(String(dir), "out/all.js")).stdout).toBe(sources.map(() => "1\n").join(""));
+  });
+
+  test("have short names with --minify", async () => {
+    using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
+    const { stdout } = await run(String(dir), "build", "--no-bundle", "--minify", "a.js");
+    expect(stdout).toMatch(/\$[0-9a-f]{8}\(\)\[0\]\(/);
+    expect(stdout).not.toMatch(/__helpers|decorators/);
+  });
+
+  test("leave the names of a banner alone", async () => {
+    using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
+    await run(
+      String(dir),
+      "build",
+      "--no-bundle",
+      "--minify",
+      '--banner=import { $ } from "bun";',
+      "--outdir=out",
+      "a.js",
+    );
+    expect((await run(String(dir), "out/a.js")).stdout).toBe("1\n");
+  });
+
+  // The output is the same either way, so only the time shows it.
+  test.serial("are not parsed again for each file", async () => {
+    const files = Array.from({ length: 300 }, (_, i) => [`${i}.js`, `using a = f(${i});`]);
+    using dir = tempDir("inlined-helpers", Object.fromEntries(files));
+    const build = (target: string) => run(String(dir), "build", "--no-bundle", "*.js", "--outdir=out", target);
+    const [inlined, native] = [await build("--target=node"), await build("--target=bun")];
+    const clockTicks = 50_000;
+    expect(inlined.cpuTime).toBeLessThan(native.cpuTime * 3 + clockTicks);
+  });
+});
+
 // https://github.com/oven-sh/bun/issues/9859
 describe.concurrent("output files", () => {
   const files = {
@@ -677,6 +752,18 @@ describe.concurrent("output files", () => {
       stderr: `error: ${message}`,
       exitCode: 1,
       changed: [],
+    });
+  });
+
+  test('a "#" in the name of the project is not the suffix of a URL', async () => {
+    using dir = tempDir("output-files", {
+      "site/index.js": "invalid syntax",
+      "site#2/index.html": `<script src="/a.js?v=1"></script>`,
+      "site#2/a.js": "f()",
+    });
+    expect(await build(join(String(dir), "site#2"), "index.html --outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 0,
     });
   });
 

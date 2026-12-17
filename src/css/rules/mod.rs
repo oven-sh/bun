@@ -282,21 +282,6 @@ fn decl_block_to_css(
     dest.write_char(b'}')
 }
 
-/// `VendorPrefix` serialization. Lives here because the
-/// canonical `impl VendorPrefix` block in lib.rs hasn't grown a `to_css`
-/// yet and `rules/` is the only caller.
-#[inline]
-fn vendor_prefix_to_css(prefix: css::VendorPrefix, dest: &mut Printer) -> Result<(), PrintErr> {
-    use css::VendorPrefix as VP;
-    match prefix.bits() {
-        b if b == VP::WEBKIT.bits() => dest.write_str("-webkit-"),
-        b if b == VP::MOZ.bits() => dest.write_str("-moz-"),
-        b if b == VP::MS.bits() => dest.write_str("-ms-"),
-        b if b == VP::O.bits() => dest.write_str("-o-"),
-        _ => Ok(()),
-    }
-}
-
 /// Port of `DashedIdentFns.toCss` → `Printer.writeDashedIdent`. The
 /// non-css-module path (the only one any current rule reaches) is
 /// `--` + `serialize_name(rest)`.

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { itBundled } from "./expectBundled";
 
 const reflectMetadata = `
@@ -736,6 +736,55 @@ describe("bundler", () => {
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
     },
     run: { stdout: "q\nq\n1 2" },
+  });
+
+  const typeNamedLikeParameter = {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Imported } from "./imported";
+        Reflect.metadata = (key, value) => (_, member) => {
+          if (key !== "design:type") console.log(member, key, [value].flat().map(it => it?.name).join());
+        };
+        const dec = (..._) => {};
+        namespace NS { export class Inner {} }
+        class User {
+          @dec returns(User): User { return User; }
+          @dec takes(User, other: User): User { return other; }
+          @dec dotted(NS, other: NS.Inner): NS.Inner { return other; }
+          @dec imported(Imported): Imported { return Imported; }
+          @dec guard(later: unknown): later is User { return true; }
+        }
+        class Model { constructor(@dec User, user: User, Model, model: Model) {} }
+        const later = 1;
+      `,
+      "/imported.ts": `export class Imported {}`,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    stdout: `
+        returns design:returntype User
+        returns design:paramtypes Object
+        takes design:returntype User
+        takes design:paramtypes Object,User
+        dotted design:returntype Inner
+        dotted design:paramtypes Object,Inner
+        imported design:returntype Imported
+        imported design:paramtypes Object
+        guard design:returntype Boolean
+        guard design:paramtypes Object
+        undefined design:paramtypes Object,User,Object,Model
+      `,
+  };
+  itBundled("decorator_metadata/TypeNamedLikeParameter", {
+    files: typeNamedLikeParameter.files,
+    run: { stdout: typeNamedLikeParameter.stdout },
+  });
+  test.concurrent("the type of a decorated method is not its parameter in bun run", async () => {
+    using dir = tempDir("type-named-like-parameter", typeNamedLikeParameter.files);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "entry.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout.trim().split("\n")).toEqual(typeNamedLikeParameter.stdout.trim().split(/\n\s*/));
+    expect(exitCode).toBe(0);
   });
 
   itBundled("decorator_metadata/TypeSerialization", {

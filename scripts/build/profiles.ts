@@ -144,15 +144,15 @@ export const profiles = {
   },
 
   /**
-   * Release + assertions + logs. RelWithDebInfo → cargo `release` profile
-   * with `debug-assertions = true` (runtime safety checks), matching the
-   * old cmake build:assert script.
+   * Release + assertions. `assertions: true` sets `debug-assertions = true`
+   * in the cargo `release` profile and `ASSERT_ENABLED=1` in C++ (runtime
+   * safety checks). RelWithDebInfo comes from the old cmake build:assert
+   * script. With the prebuilt WebKit it builds exactly as Release does.
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
     webkit: "prebuilt",
     assertions: true,
-    logs: true,
   },
 
   /**

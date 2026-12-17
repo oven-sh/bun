@@ -12,8 +12,9 @@ use bun_lint::types::utils::{
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
     TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
-    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon,
+    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
 };
+use bun_lint::utils::estree_compat::get_node_by_range_index;
 use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
     is_start_of_expression_statement_needing_parentheses,
@@ -1037,7 +1038,30 @@ fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
     };
     // The left side of `**` is an update expression.
     let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
-    left == node && is_lower
+    left == node && is_lower || would_compare_type_arguments(node, operand)
+}
+
+/// `f<A> as T + b` would be `(f < A) > +b` without the assertion `node`.
+fn would_compare_type_arguments(node: Expr, operand: Expr) -> bool {
+    use BinOp::{Add, EqEq, EqEqEq, Ge, Gt, Lt, Shr, Sub, UShr};
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let file = node.file();
+    let is_before_operator = match op {
+        Add | Sub | Lt | Gt | Ge | Shr | UShr => true,
+        // `>==` is read as `>=` and `=`.
+        EqEq | EqEqEq => file.token_after(node).is_some_and(|it| it.start() == node.span().end),
+        _ => false,
+    };
+    left == node
+        && is_before_operator
+        && !node.is_parenthesized()
+        && operand.tag() != ExprTag::Jsx
+        && file.last_token(operand).is_some_and(|it| it.text().ends_with(b">"))
 }
 
 /// [`get_precedence`], with one for `a!` and `f<T>` too.
@@ -1092,6 +1116,7 @@ fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
         _ => get_binary_operator_precedence(BinOp::Comma),
     };
     get_operand_precedence(operand) <= highest
+        || would_compare_type_arguments(node, operand)
         || starts_with_operand_of_as(operand) && get_binary_operator_precedence(BinOp::Lt) <= highest
         || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
 }
@@ -1104,10 +1129,29 @@ fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> 
 
 /// What to write before the operand of `node` to put it in parentheses.
 fn opening_parenthesis(node: Expr) -> &'static str {
-    match is_start_of_expression_statement(node) && needs_preceding_semicolon(node) {
+    let needs_semicolon = || needs_preceding_semicolon(node) || follows_assertion(node);
+    match is_start_of_expression_statement(node) && needs_semicolon() {
         true => ";(",
         false => "(",
     }
+}
+
+/// True if the token before `node` ends an `a as T`, whose fix can be applied together with the one of `node` and doesn't
+/// add a `;` itself.
+fn follows_assertion(node: Expr) -> bool {
+    let file = node.file();
+    file.token_before(node).is_some_and(|before| {
+        let at = get_node_by_range_index(file, before.start());
+        // The type in `a as (T)` ends before the `)`.
+        std::iter::once(at)
+            .chain(at.ancestors())
+            .take_while(|it| it.span().end <= before.end())
+            .any(|it| {
+                matches!(it, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst)
+                    && e.span().end == before.end()
+                    && semicolon_in_place_of_type(e).is_empty())
+            })
+    })
 }
 
 fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<Fix>> {
@@ -1138,7 +1182,10 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
     }
     let as_token = file.tokens_after(expression).find(|it| it.kind() == TokenKind::Identifier && it.is("as"))?;
     let token_before_as = file.tokens_before(as_token).with_comments().next()?;
-    let remove = fixer.remove(Span::new(token_before_as.end(), node.span().end));
+    let remove = fixer.replace(
+        Span::new(token_before_as.end(), node.span().end),
+        semicolon_in_place_of_type(node),
+    );
     Some(match operand_needs_parentheses(node, expression) {
         true => vec![
             fixer.insert_before(expression, opening_parenthesis(node)),
@@ -1256,9 +1303,13 @@ impl NoUnnecessaryTypeAssertion {
                     || is_grouped && parentheses_are_needed(node, original_expr)
                     || operand_needs_parentheses(node, original_expr)
                     || joins_token_before(node, text);
+                let semicolon = semicolon_in_place_of_type(node).as_bytes();
                 match needs_parens {
-                    true => fixer.replace(node, [opening_parenthesis(node).as_bytes(), text, b")"].concat()),
-                    false => fixer.replace(node, text),
+                    true => fixer.replace(
+                        node,
+                        [opening_parenthesis(node).as_bytes(), text, b")", semicolon].concat(),
+                    ),
+                    false => fixer.replace(node, [text, semicolon].concat()),
                 }
             });
         }

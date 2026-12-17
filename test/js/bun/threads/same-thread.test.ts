@@ -449,7 +449,7 @@ describe.concurrent("an error beside a Thread that computes", () => {
   const start = `
     import { isMainThread, Worker, workerData } from "node:worker_threads";
     const words = workerData ?? new Int32Array(new SharedArrayBuffer(12));
-    const [added, putOff, stop] = words.keys();
+    const [added, leaked, stop] = words.keys();
     const open = word => (Atomics.store(words, word, 1), Atomics.notify(words, word));
     const wait = word => Atomics.wait(words, word, 0);
     const compute = () => { while (!Atomics.load(words, stop)); };
@@ -460,7 +460,7 @@ describe.concurrent("an error beside a Thread that computes", () => {
       wait(added);
       resolve();
     }
-    function leak(afterwards = () => open(putOff)) {
+    function leak(afterwards = () => open(leaked)) {
       send();
       Promise.try(fail);
       setImmediate(setImmediate, afterwards);
@@ -507,7 +507,7 @@ describe.concurrent("an error beside a Thread that computes", () => {
   test.each(
     endings.flatMap(row => (row[1] === "root" ? ["Thread"] : ["Thread", "root"]).map(it => [it, ...row] as const)),
   )("on a %s of a %s, when a %s calls %s", async (rejecter, group, ender, ending, expected) => {
-    const endOn = (thread: string) => (thread === ender ? `wait(putOff); ${ending};` : "");
+    const endOn = (thread: string) => (thread === ender ? `wait(leaked); ${ending};` : "");
     const main = `
       if (${group === "Worker"} && isMainThread) {
         new Worker(import.meta.filename, { workerData: words });
@@ -519,12 +519,12 @@ describe.concurrent("an error beside a Thread that computes", () => {
     expect(await runProgram({ "main.mjs": start + main }, noTimer)).toMatchObject(expected);
   });
 
-  test.each(["leak(() => process.exit(0))", "new Thread(leak, () => process.exit(0))"])(
-    "gets ahead of %s",
-    async main => {
-      expect(await runProgram({ "main.mjs": start + main }, noTimer)).toMatchObject(shown);
-    },
-  );
+  test.each([
+    ["leak(() => process.exit(0))", shown],
+    ["new Thread(leak, () => process.exit(0))", reported],
+  ])("gets ahead of %s", async (main, expected) => {
+    expect(await runProgram({ "main.mjs": start + main }, noTimer)).toMatchObject(expected);
+  });
 
   test.each([
     [
@@ -600,7 +600,7 @@ describe.concurrent("an error beside a Thread that computes", () => {
       expect(await runTests(`test("own", ${body}); ${next}`, noTimer)).toEqual(failed);
     });
 
-    test("at the deadline, past its timeout and under fake timers", async () => {
+    test("under fake timers", async () => {
       const source = `afterAll(() => open(stop)); test("own", () => { jest.useFakeTimers(); leak(); }, 900); ${next}`;
       expect(await runTests(source)).toEqual(failed);
     });

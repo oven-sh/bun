@@ -496,7 +496,7 @@ A callback on another thread may be too late to handle an error. Bun reports an 
 - `Promise.allSettled(results)` for a batch that can settle in another order than you await it in.
 - `thread.asyncJoin().catch(() => {})` before you hand a `Thread` to a supervisor. The supervisor's `join()` or `asyncJoin()` still throws.
 
-Under `bun test`, an error that a `Thread` throws after it has let a test end can fail the next test, or be lost if no test is left. End a test with `await thread.asyncJoin()`.
+Under `bun test`, an error in the turn of a `Thread` that has let a test end can fail the next test, or be lost if no test is left. End a test with `await thread.asyncJoin()`.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
 

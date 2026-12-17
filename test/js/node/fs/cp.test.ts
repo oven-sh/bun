@@ -725,7 +725,7 @@ describe.skipIf(isWindows)("a device is copied as an empty file", () => {
     expect(fs.readFileSync(dest, "utf8")).toBe("keep");
   });
 
-  test("a device is not copied onto a device", () => {
+  test.skipIf(!isLinux)("a device is not copied onto a device", () => {
     expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "EINVAL" }));
   });
 

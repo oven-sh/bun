@@ -1150,7 +1150,7 @@ it.skipIf(!isLinux).each(["--hot", "--watch"])(
     for (let i = 0; i < 2; i++) {
       const from = readFileSync(trace, "latin1").length;
       mkdirSync(join(cwd, "fence", String(i)));
-      while (!readFileSync(trace, "latin1").slice(from).includes("fence/")) await Bun.sleep(1);
+      while (!runner.killed && !readFileSync(trace, "latin1").slice(from).includes("fence/")) await Bun.sleep(1);
     }
 
     writeFileSync(join(String(dir), "next"), `export default 1;`);

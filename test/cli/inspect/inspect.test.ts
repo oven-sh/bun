@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isPosix, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -866,20 +866,35 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
   webSocket.close();
 });
 
-test.concurrent.each([
-  ["sends long strings in full", String(5 * 1024 * 1024), 2 * 1024 * 1024],
-  ["truncates strings that do not fit in the event", String(3 * 1024 * 1024), 64 * 1024],
-])("LifecycleReporter.error %s", async (_, maxStringLength, length) => {
+test.concurrent.each(
+  [
+    ["sends long strings in full", {}, 2 * 1024 * 1024],
+    [
+      "truncates strings that do not fit in the event",
+      { BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(3 * 1024 * 1024) },
+      64 * 1024,
+    ],
+    [
+      "truncates strings if the event cannot be allocated",
+      // `Malloc` makes WTF allocate with malloc, which is what ASAN limits.
+      isASAN && {
+        Malloc: "1",
+        ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:allocator_may_return_null=1:max_allocation_size_mb=10:detect_leaks=0`,
+      },
+      64 * 1024,
+    ],
+  ].filter(([, env]) => env) as [string, object, number][],
+)("LifecycleReporter.error %s", async (_, env, length) => {
   await using child = spawn({
     cmd: [
       bunExe(),
       "--inspect-wait=ws://127.0.0.1:0/",
       "-e",
-      `setInterval(() => {}, 1000);
+      `process.on("exit", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0));
        const text = Buffer.alloc(2 * 1024 * 1024, "a").toString();
        reportError(Object.assign(new Error(text), { name: text }));`,
     ],
-    env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: maxStringLength },
+    env: { ...bunEnv, ...env },
     stdout: "ignore",
     stderr: "pipe",
   });

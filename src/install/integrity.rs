@@ -165,6 +165,14 @@ impl Integrity {
         &self.value[0..self.tag.digest_len()]
     }
 
+    /// Clears an unknown tag and the bytes after the digest.
+    pub(crate) fn canonicalize(&mut self) {
+        if !self.tag.is_supported() {
+            self.tag = Tag::UNKNOWN;
+        }
+        self.value[self.tag.digest_len()..].fill(0);
+    }
+
     /// Compute a sha512 integrity hash from raw bytes (e.g. a downloaded tarball).
     pub(crate) fn for_bytes(bytes: &[u8]) -> Integrity {
         let mut value: [u8; DIGEST_BUF_LEN] = EMPTY_DIGEST_BUF;

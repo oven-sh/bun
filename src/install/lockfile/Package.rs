@@ -3542,8 +3542,10 @@ pub mod serializer {
                     // need to check if any values were created from an older version of bun
                     // (currently just `has_install_script`). If any are found, the values need
                     // to be updated before saving the lockfile.
-                    let metas: &[Meta] = list.items::<"meta", Meta>();
-                    *needs_update |= metas.iter().any(Meta::needs_update);
+                    for meta in list.items_mut::<"meta", Meta>() {
+                        *needs_update |= meta.needs_update();
+                        meta.integrity.canonicalize();
+                    }
                 }
             } else if matches!(field, PackageField::Scripts) {
                 bytes.fill(0);

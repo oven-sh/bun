@@ -4,7 +4,7 @@
 
 use bun_ast::{Kind, Location, Metadata, Msg};
 use bun_core::fmt::PushFmt as _;
-use bun_core::fmt::{JSONFormatterUTF8Options, format_json_string_utf8, substitute_named};
+use bun_core::fmt::{push_json_string, substitute_named};
 use bun_core::strings;
 use bun_jsc::exception_list::{JsException, StackTrace};
 
@@ -42,9 +42,9 @@ impl DevErrorPage<'_> {
     /// Field names and enum values follow `packages/bun-error/schema.ts`.
     fn write_json(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(b"{\"message\":");
-        write_string(w, self.message);
+        push_json_string(w, self.message);
         w.extend_from_slice(b",\"cwd\":");
-        write_string(w, self.cwd);
+        push_json_string(w, self.cwd);
 
         w.extend_from_slice(b",\"problems\":{\"exceptions\":[");
         for (i, exception) in self.exceptions.iter().enumerate() {
@@ -52,9 +52,9 @@ impl DevErrorPage<'_> {
                 w.push(b',');
             }
             w.extend_from_slice(b"{\"name\":");
-            write_string(w, &exception.name);
+            push_json_string(w, &exception.name);
             w.extend_from_slice(b",\"message\":");
-            write_string(w, &exception.message);
+            push_json_string(w, &exception.message);
             w.push_fmt(format_args!(
                 ",\"runtime_type\":{},\"code\":{}",
                 exception.runtime_type.0, exception.code.0
@@ -93,9 +93,9 @@ fn write_stack_trace(w: &mut Vec<u8>, stack: &StackTrace) {
             w.push(b',');
         }
         w.extend_from_slice(b"{\"function_name\":");
-        write_string(w, &frame.function_name);
+        push_json_string(w, &frame.function_name);
         w.extend_from_slice(b",\"file\":");
-        write_string(w, &frame.file);
+        push_json_string(w, &frame.file);
         w.push_fmt(format_args!(
             ",\"scope\":{},\"position\":{{\"line\":{},\"column\":{}}}}}",
             frame.code_type.0,
@@ -150,18 +150,18 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
         Metadata::Resolve(resolve) => resolve.specifier.slice(&msg.data.text),
         Metadata::Build | Metadata::TypeScript { .. } => b"",
     };
-    write_string(w, specifier);
+    push_json_string(w, specifier);
     w.push_fmt(format_args!(",\"build\":{}}}}}", specifier.is_empty()));
 }
 
 fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>) {
     w.extend_from_slice(b"{\"text\":");
-    write_string(w, text);
+    push_json_string(w, text);
     if let Some(location) = location {
         w.extend_from_slice(b",\"location\":{\"file\":");
-        write_string(w, &location.file);
+        push_json_string(w, &location.file);
         w.extend_from_slice(b",\"namespace\":");
-        write_string(w, &location.namespace);
+        push_json_string(w, &location.namespace);
         w.extend_from_slice(b",\"line_text\":");
         write_source_line(w, location.line_text.as_deref().unwrap_or(b""));
         w.push_fmt(format_args!(
@@ -177,20 +177,13 @@ const MAX_SOURCE_LINE_LENGTH: usize = 1024;
 
 fn write_source_line(w: &mut Vec<u8>, text: &[u8]) {
     if text.len() <= MAX_SOURCE_LINE_LENGTH {
-        return write_string(w, text);
+        return push_json_string(w, text);
     }
     let mut end = MAX_SOURCE_LINE_LENGTH;
     while end > 0 && !strings::is_utf8_char_boundary(text[end]) {
         end -= 1;
     }
-    write_string(w, &[&text[..end], "…".as_bytes()].concat());
-}
-
-fn write_string(w: &mut Vec<u8>, bytes: &[u8]) {
-    w.push_fmt(format_args!(
-        "{}",
-        format_json_string_utf8(bytes, JSONFormatterUTF8Options::default())
-    ));
+    push_json_string(w, &[&text[..end], "…".as_bytes()].concat());
 }
 
 /// The JSON is embedded in a `<script>` element, so `</script` and `<!--`

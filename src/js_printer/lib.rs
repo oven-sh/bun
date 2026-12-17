@@ -1382,7 +1382,7 @@ use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
 /// Whether the file that reads `import.meta.main` is the main module. A bundler output can hold
 /// the code of several entry points, so the linker decides this for each file it prints.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum MainRead<'a> {
     /// The printed code asks its own module at run time, as `import.meta.main` or as
     /// `require.main == module`.

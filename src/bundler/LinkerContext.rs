@@ -2150,12 +2150,24 @@ impl<'a> LinkerContext<'_, 'a> {
                         crate::chunk::QueryKind::Chunk | crate::chunk::QueryKind::ChunkId => {
                             out.push(piece.query.index())
                         }
-                        crate::chunk::QueryKind::Scb | crate::chunk::QueryKind::EntryPointUrl => {
+                        crate::chunk::QueryKind::Scb => {
                             out.push(
                                 self.graph.files.items_entry_point_chunk_index()
                                     [piece.query.index() as usize]
                                     .load(Ordering::Relaxed),
                             );
+                        }
+                        crate::chunk::QueryKind::EntryPointUrl => {
+                            let entry_point = self.graph.files.items_entry_point_chunk_index()
+                                [piece.query.index() as usize]
+                                .load(Ordering::Relaxed);
+                            // This chunk has the path of the output, and nothing else of it.
+                            let template = &chunks[entry_point as usize].template;
+                            hash.write(&template.placeholder.dir);
+                            hash.write(&template.placeholder.name);
+                            if template.needs(crate::options::PlaceholderField::Hash) {
+                                out.push(entry_point);
+                            }
                         }
                         crate::chunk::QueryKind::None | crate::chunk::QueryKind::HtmlImport => {}
                     }

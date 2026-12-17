@@ -1935,6 +1935,43 @@ describe("a slice of a file as stdin", () => {
     expect(await proc.exited).toBe(0);
   });
 
+  it.concurrent("counts from the end of the file in the shell's directory", async () => {
+    using dir = tempDir("spawn-stdin-slice-end", { sub: { "only-in-sub.txt": content } });
+    const script = `
+      const file = Bun.file("only-in-sub.txt");
+      const results = [];
+      for (const slice of [file.slice(-7), file.slice(-7, -2), file.slice(0, -2), file.slice(2).slice(-3), file.slice(7)]) {
+        results.push(await Bun.$\`cat < \${slice}\`.cwd("sub").text());
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual([
+      content.slice(-7),
+      content.slice(-7, -2),
+      content.slice(0, -2),
+      content.slice(-3),
+      content.slice(7),
+    ]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.concurrent("is not returned as a stream", async () => {
+    using dir = tempDir("spawn-stdin-slice-property", { "src.txt": content });
+    const slice = Bun.file(path.join(String(dir), "src.txt")).slice(7, 14);
+    for (const stdin of [slice, new Response(slice), slice.stream()]) {
+      await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+      expect(proc.stdin).toBeUndefined();
+      expect(await proc.stdout.text()).toBe("payload");
+    }
+  });
+
   // The size of a file in /proc is 0.
   it.concurrent.skipIf(!isLinux)("is sent when the file does not tell its size", async () => {
     const stdin = Bun.file("/proc/self/status").slice(0, 5);

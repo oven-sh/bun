@@ -4407,6 +4407,31 @@ pub(crate) fn resolve_file_path(blob: &Blob, dir: &[u8]) {
         let path = PathOrFileDescriptor::Path(PathLike::owned(path.as_bytes().to_vec()));
         let store = Store::init_file(path, None);
         blob.store.set(store.ok());
+        count_from_known_end(blob);
+    }
+}
+
+/// `slice(-7)` of a missing file counts from `MAX_SIZE`. This counts from the size of the file that `blob` has now.
+fn count_from_known_end(blob: &Blob) {
+    const FROM_END: SizeType = MAX_SIZE / 2;
+    let start = blob.offset.get();
+    let end = start.saturating_add(blob.sliced_size()).min(MAX_SIZE);
+    if start < FROM_END && (end < FROM_END || end == MAX_SIZE) {
+        return;
+    }
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return;
+    };
+    if let Ok(stat) = stat_file(file)
+        && bun_sys::S::ISREG(stat.st_mode as _)
+    {
+        let file_size = stat.st_size.max(0) as SizeType;
+        let [start, end] = [start, end].map(|index| match index < FROM_END {
+            true => index,
+            false => file_size.saturating_sub(MAX_SIZE - index.min(MAX_SIZE)),
+        });
+        blob.offset.set(start);
+        blob.size.set(end.saturating_sub(start));
     }
 }
 

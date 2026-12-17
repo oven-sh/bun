@@ -1174,6 +1174,15 @@ fn spawn_maybe_sync(
     let mut promise_for_stream: JSValue = JSValue::ZERO;
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
+        // A slice of a file, for which `stdin` is undefined, as for a whole file.
+        Stdio::ReadableStream(stream)
+            if matches!(
+                stream.source().get(),
+                WebCore::readable_stream::Source::File(_)
+            ) =>
+        {
+            Some(JSValue::UNDEFINED)
+        }
         Stdio::ReadableStream(stream) => Some(stream.value()),
         _ => None,
     };

@@ -383,6 +383,65 @@ Ran 1 test across 1 file."
   expect(result.exitCode).toBe(0);
 });
 
+test("a function that a later one of its name overwrites in a block did not run", () => {
+  using dir = tempDir("cov", {
+    "bunfig.toml": `
+[test]
+coverageSkipTestFiles = true
+`,
+    "lib.cjs": `function twice() {
+  {
+    function inner() {
+      return 1;
+    }
+    function inner() {
+      return 2;
+    }
+    return inner();
+  }
+}
+module.exports = { twice };
+`,
+    "lib.test.js": `
+import { test, expect } from "bun:test";
+const { twice } = require("./lib.cjs");
+test("calls the function", () => {
+  expect(twice()).toBe(2);
+});
+`,
+  });
+
+  const result = Bun.spawnSync([bunExe(), "test", "--coverage"], {
+    cwd: dir,
+    env: {
+      ...bunEnv,
+    },
+    stdio: [null, null, "pipe"],
+  });
+
+  let stderr = result.stderr.toString("utf-8");
+  // Normalize output for cross-platform consistency
+  stderr = normalizeBunSnapshot(stderr, dir);
+
+  // Node.js reports the same two percentages for this file.
+  expect(stderr).toMatchInlineSnapshot(`
+    "lib.test.js:
+    (pass) calls the function
+    -----------|---------|---------|-------------------
+    File       | % Funcs | % Lines | Uncovered Line #s
+    -----------|---------|---------|-------------------
+    All files  |   66.67 |   83.33 |
+     lib.cjs   |   66.67 |   83.33 | 3
+    -----------|---------|---------|-------------------
+
+     1 pass
+     0 fail
+     1 expect() calls
+    Ran 1 test across 1 file."
+  `);
+  expect(result.exitCode).toBe(0);
+});
+
 test("coveragePathIgnorePatterns - partial coverage without nan", () => {
   using dir = tempDir("cov", {
     "bunfig.toml": `

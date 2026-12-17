@@ -17,7 +17,7 @@ use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
     ARGUMENTS_STR, FnOnlyDataVisit, FnOrArrowDataVisit, Form, HookCalls, ImportItemForNamespaceMap,
     PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
-    UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
+    UsedAs, VisitArgsOpts, VisitDeclOpts, WrapMode, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
@@ -61,6 +61,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
         false
+    }
+
+    /// From its start, a block of sloppy code holds the last function of a name. Wherever a declaration of the name
+    /// stands, the engine stores that function to the `var` of the name. So where the engine hoists, a declaration
+    /// that a later one overwrites stays too, as `function f() {}`: its own body never runs.
+    #[cold]
+    pub(crate) fn keep_overwritten_block_function(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        stmt: Stmt,
+        function: &mut S::Function,
+    ) {
+        let StmtData::SFunction(node) = stmt.data else {
+            return;
+        };
+        if !function.func.flags.contains(flags::Function::HoistedByEngine)
+            // The React Compiler may build the body again from these statements.
+            || self.react_compiler_may_replace_body
+            // Only the module loader and the REPL run the text as a script. For any other caller,
+            // `settle_overwritten_block_functions` would take the declaration back.
+            || !(self.options.features.commonjs_at_runtime || self.options.repl_mode)
+        {
+            return;
+        }
+        function.func.args = js_ast::StoreSlice::EMPTY;
+        function.func.body.stmts = js_ast::StoreSlice::EMPTY;
+        self.kept_overwritten_block_functions.push(node);
+        stmts.push(stmt);
+    }
+
+    /// Takes back what `keep_overwritten_block_function` kept, unless the text runs as a script: as a CommonJS file
+    /// (`bun -e` prints one without its wrapper) or as a line of the REPL. A module is strict code, where a second
+    /// declaration of the name is a SyntaxError.
+    #[cold]
+    pub(crate) fn settle_overwritten_block_functions(&mut self, wrap_mode: WrapMode) {
+        if wrap_mode == WrapMode::BunCommonjs || self.options.repl_mode {
+            return;
+        }
+        for mut function in self.kept_overwritten_block_functions.drain(..) {
+            function.func.name = None;
+            function.func.flags.insert(flags::Function::IsRemoved);
+        }
     }
 
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
@@ -1440,7 +1482,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         {
                             hoisted_start = Some(visited.len());
                         }
-                        StmtData::SFunction(data) => {
+                        StmtData::SFunction(mut data) => {
                             // Manually hoist block-level function declarations to preserve semantics.
                             // This is only done for function declarations that are not generators
                             // or async functions, since this is a backwards-compatibility hack from
@@ -1495,6 +1537,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     {
                                         function_named_arguments = Some(name);
                                     }
+                                }
+                                // None of the above took the declaration: it stays as it is, and the
+                                // engine hoists it. `keep_overwritten_block_function` reads this.
+                                if hoisted_ref.is_some()
+                                    && hoisted_start.is_none()
+                                    && function_in_switch.is_none()
+                                    && function_named_arguments.is_none()
+                                {
+                                    data.func.flags.insert(flags::Function::HoistedByEngine);
                                 }
                             }
                         }

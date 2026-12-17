@@ -106,6 +106,16 @@ function freezeUnderStores(flags: string) {
   const box = { regExp: new RegExp(pattern, flags), begun: 0, refused: 0 };
   const rounds = 300;
   let changes = 0;
+  const values = [3, "6", { valueOf: () => 9 }, 2.5, 0];
+  const assign = (regExp: RegExp, i: number) => (regExp.lastIndex = i);
+  const stores: ((regExp: RegExp, i: number) => unknown)[] = [assign, (regExp, i) => assign(regExp, [i] as any)];
+  if (flags)
+    stores.push(
+      regExp => regExp.exec(text),
+      regExp => regExp.test(text),
+      regExp => text.replace(regExp, ""),
+      assign,
+    );
   const thread = new Thread(() => {
     for (let round = 0, last; round < rounds; round++) {
       while (box.regExp === last);
@@ -113,9 +123,9 @@ function freezeUnderStores(flags: string) {
       regExp.lastIndex = 1;
       Atomics.add(box, "begun", 1);
       try {
-        for (let i = 1; ; i++) regExp.lastIndex = i;
+        for (let i = 1; ; i++) stores[round % stores.length]!(regExp, i);
       } catch {
-        if (regExp.lastIndex !== 0) changes++;
+        if (regExp.lastIndex !== values[round % values.length]) changes++;
         Atomics.add(box, "refused", 1);
       }
     }
@@ -123,7 +133,9 @@ function freezeUnderStores(flags: string) {
   for (let round = 0; round < rounds; round++) {
     const { regExp } = box;
     while (Atomics.load(box, "begun") === round);
-    const { lastIndex } = Object.defineProperty(regExp, "lastIndex", { writable: false });
+    const lastIndex = values[round % values.length];
+    Reflect.set(regExp, "lastIndex", lastIndex);
+    Object.defineProperty(regExp, "lastIndex", { writable: false });
     while (Atomics.load(box, "refused") === round);
     if (regExp.lastIndex !== lastIndex) changes++;
     box.regExp = new RegExp(pattern, flags);
@@ -417,10 +429,22 @@ const cases: Record<string, () => unknown> = {
 
   "what is given to another thread"() {
     class Subclass extends RegExp {}
+    class LeavesString extends RegExp {
+      exec(subject: string) {
+        const match = super.exec(subject);
+        Reflect.set(this, "lastIndex", String(this.lastIndex));
+        return match;
+      }
+    }
     function* scanWith(regExp: RegExp) {
       for (let match; (match = regExp.exec(text));) yield match;
     }
-    const iterators = [text.matchAll(words), text.matchAll(new Subclass(words)), scanWith(/\w+/g)];
+    const iterators = [
+      text.matchAll(words),
+      text.matchAll(new Subclass(words)),
+      text.matchAll(new LeavesString(words)),
+      scanWith(/\w+/g),
+    ];
     return iterators.map(iterator => {
       const next = () => iterator.next().value?.index;
       return [next(), new Thread(next).join(), next()].join();
@@ -476,7 +500,7 @@ const cases: Record<string, () => unknown> = {
     });
   },
 
-  "freezing while another thread stores": () => freezeUnderStores("y"),
+  "freezing while another thread stores": () => freezeUnderStores("y") + freezeUnderStores("g"),
   "freezing one that is neither global nor sticky": () => freezeUnderStores(""),
 
   async "synchronization changes nothing"() {
@@ -542,10 +566,12 @@ const cases: Record<string, () => unknown> = {
       await promise;
       yield words.exec(text)?.index;
       yield words.exec(text)?.index;
+      yield words.exec(text)?.index;
     })();
     const first = generator.next();
     new Thread(() => resolve()).join();
-    return [(await first).value, (await generator.next()).value];
+    const found = [(await first).value, (await generator.next()).value];
+    for await (const index of generator) return [...found, index];
   },
 
   "turns under a Lock"() {

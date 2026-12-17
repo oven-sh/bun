@@ -199,8 +199,8 @@ const cases = {
     const junk = [0, 3, -7, 1e9, 2.5, "1", null, { valueOf: () => 1 }];
     inThreads(3, id => {
       for (let i = 0; i < 3000 * scale; i++) {
+        if (i % 3 === 0) pattern.lastIndex = junk[i % junk.length];
         if (!id) {
-          pattern.lastIndex = junk[i % junk.length];
           if (i % 100 === 0) pattern.compile(i % 200 ? "(\\w)(\\w)" : "(\\w)((((\\w))))", "g");
           continue;
         }

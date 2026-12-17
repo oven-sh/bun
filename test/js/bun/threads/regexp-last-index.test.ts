@@ -25,7 +25,7 @@ const cases = Object.entries({
   "an object in lastIndex does not outlive its use": [2, 0, true],
   "a species constructor that returns a RegExp of the program": [0, 6],
   "a step of an iterator that throws": [0, "threw", 6],
-  "what is given to another thread": ["0,3,6", "0,3,6", "0,0,3"],
+  "what is given to another thread": ["0,3,6", "0,3,6", "0,3,6", "0,0,3"],
   "matches before the first thread": [6, 3, 6],
   "threads that are preempted": [0, 1, 2, 3, 4, 5],
   "other values, collection and freezing": ["cc", 8, true, 8, false],
@@ -34,7 +34,7 @@ const cases = Object.entries({
   "freezing one that is neither global nor sticky": 0,
   "synchronization changes nothing": [Array(9).fill("3,3").join(" ")],
   "a loop that awaits other threads": numbers,
-  "an async generator that awaits another thread": [3, 6],
+  "an async generator that awaits another thread": [3, 6, 9],
   "turns under a Lock": Array.from({ length: 20 }, (_, i) => i >> 1).join(),
   "tokenizers that share a RegExp": [3, 6, 9, 11],
 }).map(([name, result]) => [name, JSON.stringify(result)]);
@@ -45,7 +45,11 @@ const optionsOfCase: Record<string, object> = {
   "a carrier that is used again": oneCarrier,
   "threads that wait": oneCarrier,
   "RegExps that die while their thread waits": oneCarrier,
-  "threads that change carriers": { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsMoveAtEveryWait: "1" },
+  "threads that change carriers": {
+    BUN_JSC_jsThreadCarriers: "2",
+    BUN_JSC_useJSThreadMigration: "1",
+    BUN_JSC_jsThreadsMoveAtEveryWait: "1",
+  },
 };
 
 async function run(...cmd: string[]) {
@@ -98,6 +102,17 @@ describe.each([
       const scanner = new Thread(() => { const scanner = scan(); scanner.next(); return scanner; }).join();
       const seen = new Thread(() => onlyRead.lastIndex).join();
       console.log([seen, onlyRead.lastIndex, result.at, result.regExp.lastIndex, box.regExp.lastIndex, scanner.next().value].join());
+    `,
+  ],
+  [
+    "reads that do not name lastIndex",
+    "0,0",
+    String.raw`
+      const keyed = /\w+/g, described = /\w+/y;
+      keyed.test("aa bb");
+      described.test("aa bb");
+      const key = "last" + (Date.now() > 0 ? "Index" : "");
+      console.log(new Thread(() => keyed[key] + "," + Object.getOwnPropertyDescriptors(described).lastIndex.value).join());
     `,
   ],
   [

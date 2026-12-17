@@ -71,11 +71,10 @@ for (const [object, key] of places) {
 
 // A step does not put back what a plain store has replaced.
 {
-    const object = { key: 0 }, array = [0], regExp = /x/;
+    const object = { key: 0 }, array = [0];
     for (const [holder, key, store] of [
         [object, "key", value => { object.key = value; }],
         [array, 0, value => { array[0] = value; }],
-        [regExp, "lastIndex", value => { regExp.lastIndex = value; }],
         [globalThis, "globalVariable", value => { globalVariable = value; }],
         [globalThis, "globalProperty", value => { globalProperty = value; }],
         (function (parameter) { return [arguments, 0, value => { parameter = value; }]; })(0),

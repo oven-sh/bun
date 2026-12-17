@@ -2455,11 +2455,10 @@ fn keep_linked_peer_variants(
         push_links_of_store_entry(name, &mut links);
     }
     let mut linked = reachable::Linked::default();
-    for pkg_id in pkg_res.ids() {
+    for pkg_id in importer_roots(manager, &|_| true) {
         let folder: Box<[u8]> = match pkg_res[pkg_id].kind() {
-            _ if pkg_id == PackageID::ROOT => ROOT_DIR.into(),
             ResolutionKind::Workspace(path) => join(path.slice(buf), b"node_modules"),
-            _ => continue,
+            _ => ROOT_DIR.into(),
         };
         if selection.is_some_and(|sel| !sel.selected.is_set(pkg_id)) {
             push_links(&folder, &mut links);

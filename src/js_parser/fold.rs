@@ -553,7 +553,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else if p.options.bundle
                             && matches!(name, b"id" | b"filename" | b"path")
                             && !used_as.is_assigned()
-                            && !p.is_redeclared(b"module", p.module_ref)
+                            && !p.is_module_hidden
+                            && !(p.is_redeclared(b"module", p.module_ref)
+                                && p.reassignments.may_assign(b"module", p.define))
                         {
                             // inline module.id, module.filename and module.path
                             p.ignore_usage(p.module_ref);

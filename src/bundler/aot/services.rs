@@ -13,7 +13,9 @@ use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::scoped::SetForScope;
 use bun_core::{ZBox, strings};
+use bun_exe_format::image::ExecutableFormat;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
+use bun_options_types::aot_options::{AotOptions, TargetArchitecture, TargetPlatform};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
 use bun_resolver::compiled_program::{
@@ -239,6 +241,7 @@ pub(crate) struct BundlerServices {
     assets: Box<[Vec<u8>]>,
     /// An asset below this folder is embedded under its path from the root, where the code beside it looks for it. Any other is embedded under its name alone.
     assets_root: Vec<u8>,
+    target_machine: TargetMachine,
     names_wanted: NamesWanted,
     names_of_packages: Guarded<NamesOfPackages>,
 }
@@ -362,33 +365,58 @@ fn is_native_program(path: &[u8]) -> bool {
     start == ELF || start.starts_with(b"MZ") || MACH_O.contains(&start)
 }
 
-/// Machine code for the processor and the operating system that the build runs on.
-fn is_machine_code_of_host(path: &[u8]) -> bool {
-    if !is_regular_file(path) {
-        return false;
+#[derive(Copy, Clone)]
+pub(crate) struct TargetMachine {
+    format: ExecutableFormat,
+    architecture: TargetArchitecture,
+}
+
+impl TargetMachine {
+    pub(crate) fn of(options: &AotOptions) -> TargetMachine {
+        use TargetPlatform::*;
+        TargetMachine {
+            format: match options.platform {
+                Some(Darwin) => ExecutableFormat::MachO,
+                Some(Windows) => ExecutableFormat::Pe,
+                Some(Linux | FreeBsd | Android) => ExecutableFormat::Elf,
+                None if cfg!(target_os = "macos") => ExecutableFormat::MachO,
+                None if cfg!(windows) => ExecutableFormat::Pe,
+                None => ExecutableFormat::Elf,
+            },
+            architecture: match options.architecture {
+                Some(architecture) => architecture,
+                None if cfg!(target_arch = "aarch64") => TargetArchitecture::Arm64,
+                None => TargetArchitecture::X64,
+            },
+        }
     }
-    let Ok(file) = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0) else {
-        return false;
-    };
-    let mut start = [0; 20];
-    if file.read_all(&mut start).unwrap_or(0) < start.len() {
-        return false;
+
+    fn has_machine_code_at(self, path: &[u8]) -> bool {
+        if !is_regular_file(path) {
+            return false;
+        }
+        let Ok(file) = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)
+        else {
+            return false;
+        };
+        let mut start = [0; 20];
+        file.read_all(&mut start).unwrap_or(0) == start.len() && self.has_format_of(&start)
     }
-    if cfg!(target_os = "macos") {
-        let processor: [u8; 4] = match cfg!(target_arch = "aarch64") {
-            true => [0x0c, 0, 0, 1],
-            false => [0x07, 0, 0, 1],
+
+    fn has_format_of(self, start: &[u8; 20]) -> bool {
+        let (of_elf, of_mach_o): ([u8; 2], [u8; 4]) = match self.architecture {
+            TargetArchitecture::X64 => ([0x3e, 0], [0x07, 0, 0, 1]),
+            TargetArchitecture::Arm64 => ([0xb7, 0], [0x0c, 0, 0, 1]),
         };
-        let is_universal = start.starts_with(b"\xca\xfe\xba\xbe");
-        is_universal || start.starts_with(b"\xcf\xfa\xed\xfe") && start[4..8] == processor
-    } else if cfg!(windows) {
-        start.starts_with(b"MZ")
-    } else {
-        let processor: [u8; 2] = match cfg!(target_arch = "aarch64") {
-            true => [0xb7, 0],
-            false => [0x3e, 0],
-        };
-        start.starts_with(b"\x7fELF") && start[18..20] == processor
+        let has_format = ExecutableFormat::from_magic(start) == Some(self.format);
+        match self.format {
+            ExecutableFormat::Elf => has_format && start[18..20] == of_elf,
+            ExecutableFormat::MachO => {
+                let is_universal = start.starts_with(b"\xca\xfe\xba\xbe");
+                is_universal || has_format && start[4..8] == of_mach_o
+            }
+            ExecutableFormat::Pe => has_format,
+        }
     }
 }
 
@@ -478,6 +506,7 @@ impl BundlerServices {
         module_prefix: &[u8],
         user_defined_names: &[Box<[u8]>],
         names_wanted: NamesWanted,
+        target_machine: TargetMachine,
     ) -> BundlerServices {
         let context = BuildContext {
             bundle,
@@ -499,6 +528,7 @@ impl BundlerServices {
             files_for_file_system: Guarded::new(FilesForFileSystem::default()),
             assets: Box::default(),
             assets_root: Vec::new(),
+            target_machine,
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
         }
@@ -1072,7 +1102,7 @@ impl SourceProvider for BundlerServices {
         addons.retain(|path| {
             path.ends_with(b".node")
                 && is_installed_package_file(path)
-                && is_machine_code_of_host(path)
+                && self.target_machine.has_machine_code_at(path)
         });
         // The tool that builds an addon leaves a copy of it in a folder of its own.
         addons.shared_sort_by_key(Vec::len);
@@ -1095,7 +1125,9 @@ impl SourceProvider for BundlerServices {
         let mut libraries = folder
             .and_then(list_folder)
             .map_or_else(Vec::new, |it| it.0);
-        libraries.retain(|path| is_shared_library_name(path) && is_machine_code_of_host(path));
+        libraries.retain(|path| {
+            is_shared_library_name(path) && self.target_machine.has_machine_code_at(path)
+        });
         libraries
     }
 
@@ -1158,13 +1190,51 @@ impl SourceProvider for BundlerServices {
 
 #[cfg(test)]
 mod tests {
-    use super::{BundlerServices, NamesWanted, with_ast_scope, with_test_context};
+    use super::{
+        AotOptions, BundlerServices, NamesWanted, TargetArchitecture, TargetMachine,
+        TargetPlatform, with_ast_scope, with_test_context,
+    };
     use bun_aot::SourceProvider;
     use bun_aot::load::source_provider::ModuleName;
     use bun_ast::{E, Expr, ExprData, Loc};
 
     fn allocate_array() -> Expr {
         Expr::init(E::Array::default(), Loc::EMPTY)
+    }
+
+    #[test]
+    fn target_takes_its_own_format_and_the_processor_that_the_first_bytes_tell() {
+        use {TargetArchitecture::*, TargetPlatform::*};
+        let starts: [&[u8; 20]; 6] = [
+            b"\x7fELF..............\x3e\0",
+            b"\x7fELF..............\xb7\0",
+            b"\xcf\xfa\xed\xfe\x07\0\0\x01............",
+            b"\xcf\xfa\xed\xfe\x0c\0\0\x01............",
+            b"\xca\xfe\xba\xbe................",
+            b"MZ..................",
+        ];
+        for (platform, architecture, taken) in [
+            (Linux, X64, &[0][..]),
+            (Linux, Arm64, &[1]),
+            (Android, Arm64, &[1]),
+            (FreeBsd, X64, &[0]),
+            (Darwin, X64, &[2, 4]),
+            (Darwin, Arm64, &[3, 4]),
+            (Windows, X64, &[5]),
+            (Windows, Arm64, &[5]),
+        ] {
+            let machine = TargetMachine::of(&AotOptions {
+                platform: Some(platform),
+                architecture: Some(architecture),
+                ..AotOptions::default()
+            });
+            let found = (0..starts.len()).filter(|&at| machine.has_format_of(starts[at]));
+            assert_eq!(
+                found.collect::<Vec<_>>(),
+                taken,
+                "{platform:?} {architecture:?}"
+            );
+        }
     }
 
     #[test]
@@ -1182,6 +1252,7 @@ mod tests {
                         loads_code_from_disk: false,
                         root_directory: Box::default(),
                     },
+                    TargetMachine::of(&AotOptions::default()),
                 );
                 for namespace in [&b"file"[..], b"virtual"] {
                     assert!(!services.has_load_plugin(ModuleName {

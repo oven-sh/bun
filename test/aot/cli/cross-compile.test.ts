@@ -13,7 +13,7 @@ import "../harness/real-executables";
 import { withoutDebugInformation } from "../harness/without-debug-information";
 import { describe, test, unsupported } from "../supported";
 import { findImage, imageHeader } from "./compiled-image";
-import { entryPoints, outputOn, project, projectToObfuscate } from "./cross-compile-project";
+import { entryPoints, machineCodeFor, outputOn, project, projectToObfuscate } from "./cross-compile-project";
 
 const env = { ...bunEnv, NO_COLOR: "1" };
 const interpreterForbidden = { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" };
@@ -234,6 +234,7 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     expect(readEntryPointsInOrder(join(folder, "there", "out.exe"))).toEqual([
       String.raw`B:\~BUN\_.._\_.._\shared\job.ts`,
       String.raw`B:\~BUN\root\imports\loaded.ts`,
+      String.raw`B:\~BUN\root\node_modules\prebuilt\prebuilds\pe.node`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\joined.cjs`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
       String.raw`B:\~BUN\root\src\a\worker.ts`,
@@ -254,7 +255,13 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
         .map(rest => /^[\w./\\-]*/.exec(rest)![0].replaceAll("\\", "/"))
         .sort();
     const names = namesBehindImage("there", /B:[\\/]~BUN[\\/]/);
-    expect(names).toEqual(namesBehindImage("here", /\/\$bunfs\//));
+    const [[addonHere, libraryHere], [addon, library]] = [
+      machineCodeFor(process.platform, process.arch),
+      machineCodeFor("win32", process.arch),
+    ];
+    const namesHere = namesBehindImage("here", /\/\$bunfs\//);
+    expect(names).toEqual(namesHere.map(name => name.replace(addonHere, addon).replace(libraryHere, library)).sort());
+    expect(names).toContain(`root/node_modules/prebuilt/prebuilds/${library}`);
     expect(names).toContain("_.._/_.._/shared/job.ts");
 
     const { file, image, behind } = readImage(join(folder, "there", "out.exe"));

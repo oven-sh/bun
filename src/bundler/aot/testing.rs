@@ -1,7 +1,7 @@
 //! For tests of the front end that stop behind a stage of their own: what `build` hands `bun_aot::compile`.
 
 use super::options::{OptionsInput, options_from_bundler};
-use super::services::{BundlerServices, NamesWanted};
+use super::services::{BundlerServices, NamesWanted, TargetMachine};
 use crate::Transpiler;
 use crate::bundle_v2::BundleV2;
 use bun_alloc::Arena;
@@ -110,6 +110,7 @@ pub fn with_front_end_inputs<R>(
             loads_code_from_disk: inputs.options.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
+        TargetMachine::of(inputs.options),
     );
     let mut compiler_log = Log::init();
     let result = then(&options, &services, &mut compiler_log);

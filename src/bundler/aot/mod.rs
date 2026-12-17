@@ -40,7 +40,7 @@ use options::{OptionsInput, options_from_bundler};
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
-use services::{BundlerServices, NamesWanted, is_at_or_below};
+use services::{BundlerServices, NamesWanted, TargetMachine, is_at_or_below};
 
 pub struct PluginSetup<'a> {
     pub plugins: NonNull<JSBundlerPlugin>,
@@ -212,6 +212,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             loads_code_from_disk: aot.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
+        TargetMachine::of(aot),
     )
     .with_assets(assets_by_absolute_paths, assets_root);
     let mut said_by_compiler = Log::init();

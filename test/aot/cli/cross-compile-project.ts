@@ -1,3 +1,18 @@
+const machineCode = [
+  ["elf-x64", "so", "\x7fELF..............\x3e\0"],
+  ["elf-arm64", "so", "\x7fELF..............\xb7\0"],
+  ["mach-o-x64", "dylib", "\xcf\xfa\xed\xfe\x07\0\0\x01............"],
+  ["mach-o-arm64", "dylib", "\xcf\xfa\xed\xfe\x0c\0\0\x01............"],
+  ["pe", "dll", "MZ.................."],
+];
+
+/** The addon and the library, of those in the package `prebuilt`. */
+export function machineCodeFor(platform: string, arch: string) {
+  if (platform === "win32") return ["pe.node", "pe.dll"];
+  if (platform === "darwin") return [`mach-o-${arch}.node`, `mach-o-${arch}.dylib`];
+  return [`elf-${arch}.node`, `elf-${arch}.so`];
+}
+
 // A project that names its files in every way that the executable has to write down, for cross-compile*.test.ts.
 export const project = {
   "app/package.json": JSON.stringify({
@@ -52,6 +67,7 @@ const load = (name: string) => import(name);
 console.log("by default", (await load(process.env.NO_SUCH_VARIABLE ?? "#loaded")).name);
 const tool = require("tool");
 console.log("package", tool.data(), tool.isAbsolute(), tool.lastFolders(), await answerOf(tool.startWorkerOfText()));
+console.log("addons", require("prebuilt"));
 console.log("fork", await answerOf(fork(path.join(import.meta.dir, "kid.ts"))), await answerOf(tool.fork()));
 
 const names = {
@@ -153,6 +169,20 @@ exports.startWorkerOfText = () =>
   "app/node_modules/tool/lib/plugin.cjs": `exports.name = "plugin";\n`,
   "app/node_modules/tool/lib/joined.cjs": `process.send("joined", () => process.disconnect());\n`,
   "app/node_modules/tool/lib/data.txt": "data",
+  "app/node_modules/lists/package.json": `{ "name": "lists" }`,
+  "app/node_modules/lists/index.js": `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => fs.readdirSync(path.join(folder, "prebuilds")).sort().join();
+`,
+  "app/node_modules/prebuilt/package.json": `{ "name": "prebuilt" }`,
+  "app/node_modules/prebuilt/index.js": `module.exports = require("lists")(__dirname);\n`,
+  ...Object.fromEntries(
+    machineCode.flatMap(([name, library, start]) =>
+      ["node", library].map(extension => [
+        `app/node_modules/prebuilt/prebuilds/${name}.${extension}`,
+        Buffer.from(start, "latin1"),
+      ]),
+    ),
+  ),
   "shared/above.ts": `export const above = () => import.meta.path;\n`,
   "shared/job.ts": `import { parentPort } from "node:worker_threads";\nparentPort!.postMessage("job");\n`,
   "shared/note.txt": "note",
@@ -188,6 +218,7 @@ export function outputOn(platform: string, arch: string) {
     "resolved imports,resolved.ts imports,resolved.ts",
     "by default loaded",
     "package data true node_modules,tool,lib index.cjs",
+    `addons ${machineCodeFor(platform, arch).sort().join()}`,
     "fork kid joined",
     "C 1,3,5,7,9 3 24",
     `NaN ${Array(12).fill(0).join()}`,

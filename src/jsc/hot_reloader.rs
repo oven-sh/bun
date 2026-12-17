@@ -360,6 +360,15 @@ impl HotReloader {
     }
 }
 
+/// Until `path` stops naming `file`, the watch on the file itself reports its changes.
+#[cfg(not(windows))]
+fn was_replaced(file: &bun_sys::File, path: &Path) -> bool {
+    match (bun_sys::fstat(file.handle()), bun_sys::stat(path)) {
+        (Ok(old), Ok(new)) => (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino),
+        _ => true,
+    }
+}
+
 impl bun_watcher::WatcherContext for HotReloader {
     fn on_error(&mut self, err: bun_sys::Error) {
         // `bun_sys::Error::name()` does the errno→tag-name lookup.
@@ -549,105 +558,81 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        if let Some(dir_ent) = entries_option {
-                            let mut last_file_hash: bun_watcher::HashType =
-                                bun_watcher::HashType::MAX;
+                        let mut last_file_hash: bun_watcher::HashType = bun_watcher::HashType::MAX;
 
-                            for &changed_name in affected {
-                                if matches!(changed_name.first(), None | Some(b'~' | b'.')) {
-                                    continue;
+                        for &changed_name in affected {
+                            if matches!(changed_name.first(), None | Some(b'~' | b'.')) {
+                                continue;
+                            }
+
+                            let loader = self
+                                .loaders
+                                .get(PathName::find_extname(changed_name))
+                                .copied()
+                                .unwrap_or(bun_ast::Loader::File);
+                            if loader != bun_ast::Loader::File {
+                                // Probe `.data` under the `entries` lock; a
+                                // resolver rewrites the map in place under
+                                // that lock. The entry stays valid after
+                                // unlock (EntryStore-owned).
+                                let looked_up = entries_option.and_then(|dir_ent| {
+                                    let _entries_lock = rfs.entries.lock();
+                                    dir_ent.try_entries().ok()?.get(changed_name)
+                                });
+                                let mut abs_path: &[u8] = b"";
+                                if let Some(file_ent) = looked_up {
+                                    // reset the file descriptor
+                                    let ent = file_ent.entry();
+                                    {
+                                        // Every cached-`Entry` rewrite takes
+                                        // the per-entry mutex.
+                                        let _entry_guard = ent.lock();
+                                        ent.set_fd_locked(Fd::INVALID);
+                                        ent.need_stat
+                                            .store(true, core::sync::atomic::Ordering::Release);
+                                    }
+                                    abs_path = ent.abs_path().as_bytes();
+                                }
+                                // The resolver forgets the path when it reads the directory again.
+                                let is_cached = !abs_path.is_empty();
+                                if !is_cached {
+                                    changed_path.set(file_path);
+                                    changed_path.push(changed_name);
+                                    abs_path = &changed_path;
                                 }
 
-                                let loader = self
-                                    .loaders
-                                    .get(PathName::find_extname(changed_name))
-                                    .copied()
-                                    .unwrap_or(bun_ast::Loader::File);
-                                // Note: the post-assignment `_ = prev_entry_id`
-                                // below documents the intentional dead store.
-                                let mut prev_entry_id: usize = usize::MAX;
-                                if loader != bun_ast::Loader::File {
-                                    // Both arms of `'brk` assign these before
-                                    // any read.
-                                    let path_string: bun_ptr::Interned;
-                                    let file_hash: bun_watcher::HashType;
-                                    let abs_path: &[u8] = 'brk: {
-                                        // Probe `.data` under the `entries` lock; a
-                                        // resolver at a newer generation rewrites
-                                        // the map in place under that lock. The
-                                        // entry stays valid after unlock
-                                        // (EntryStore-owned).
-                                        let looked_up = {
-                                            let _entries_lock = rfs.entries.lock();
-                                            (dir_ent.try_entries().ok())
-                                                .and_then(|it| it.get(changed_name))
-                                        };
-                                        if let Some(file_ent) = looked_up {
-                                            // reset the file descriptor
-                                            let ent = file_ent.entry();
-                                            {
-                                                // Every cached-`Entry` rewrite takes
-                                                // the per-entry mutex.
-                                                let _entry_guard = ent.lock();
-                                                ent.set_fd_locked(Fd::INVALID);
-                                                ent.need_stat.store(
-                                                    true,
-                                                    core::sync::atomic::Ordering::Release,
-                                                );
-                                            }
-                                            path_string = ent.abs_path();
-                                            file_hash = Watcher::get_hash(path_string.as_bytes());
-                                            for (entry_id, hash) in hashes.iter().enumerate() {
-                                                if *hash == file_hash {
-                                                    if files[entry_id].is_some() {
-                                                        if prev_entry_id != entry_id {
-                                                            self.changed_paths
-                                                                .record(path_string.as_bytes());
-                                                            changed = true;
-                                                            if self.verbose {
-                                                                Self::debug(format_args!(
-                                                                    "Removing file: {}",
-                                                                    bstr::BStr::new(
-                                                                        path_string.as_bytes()
-                                                                    )
-                                                                ));
-                                                            }
-                                                            evictions.append_assume_capacity(
-                                                                entry_id
-                                                                    as bun_watcher::WatchItemIndex,
-                                                            );
-                                                        }
-                                                    }
-
-                                                    prev_entry_id = entry_id;
-                                                    _ = prev_entry_id;
-                                                    break;
-                                                }
-                                            }
-
-                                            break 'brk path_string.as_bytes();
-                                        } else {
-                                            changed_path.set(file_path);
-                                            changed_path.push(changed_name);
-                                            file_hash = Watcher::get_hash(&changed_path);
-                                            break 'brk &changed_path;
-                                        }
-                                    };
-
-                                    // skip consecutive duplicates
-                                    if last_file_hash == file_hash {
-                                        continue;
-                                    }
-                                    last_file_hash = file_hash;
-
+                                let file_hash = Watcher::get_hash(abs_path);
+                                if let Some(entry_id) =
+                                    hashes.iter().position(|hash| *hash == file_hash)
+                                    && let Some(file) = &files[entry_id]
+                                    && (is_cached || was_replaced(file, &changed_path))
+                                {
+                                    self.changed_paths.record(abs_path);
+                                    changed = true;
                                     if self.verbose {
                                         Self::debug(format_args!(
-                                            "File change: {}",
-                                            bstr::BStr::new(
-                                                Path::relative(top_level_dir, abs_path).as_bytes()
-                                            )
+                                            "Removing file: {}",
+                                            bstr::BStr::new(abs_path)
                                         ));
                                     }
+                                    evictions.append_assume_capacity(
+                                        entry_id as bun_watcher::WatchItemIndex,
+                                    );
+                                }
+
+                                // skip consecutive duplicates
+                                if last_file_hash == file_hash {
+                                    continue;
+                                }
+                                last_file_hash = file_hash;
+
+                                if self.verbose {
+                                    Self::debug(format_args!(
+                                        "File change: {}",
+                                        bstr::BStr::new(
+                                            Path::relative(top_level_dir, abs_path).as_bytes()
+                                        )
+                                    ));
                                 }
                             }
                         }

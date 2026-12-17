@@ -1015,6 +1015,107 @@ it.todoIf(!isWindows)("reloads when a deleted import is recreated", async () => 
   expect(await stdout("second")).toBe(true);
 });
 
+it.each(["--hot", "--watch"])("%s finds a file that a require failed to find before the reload", async flag => {
+  using dir = tempDir("hot-failed-require", {
+    "lib/imported.js": `export default 0;`,
+    "main.js": `
+      import version from "./lib/imported.js";
+      let added = "missing";
+      try { added = require("./lib/added"); } catch {}
+      console.log("version", version, added);
+      globalThis.timer ??= setInterval(() => {}, 1e6);
+    `,
+  });
+  const lib = join(String(dir), "lib");
+  await using runner = spawn({
+    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const stdout = follow(runner.stdout);
+  expect(await stdout("version 0 missing")).toBe(true);
+
+  writeFileSync(join(lib, "added.js"), `module.exports = "found";`);
+  for (const version of [1, 2]) {
+    // One write, where the default flag truncates first.
+    writeFileSync(join(lib, "imported.js"), `export default ${version};`, { flag: "r+" });
+    expect(await stdout(`version ${version} found`)).toBe(true);
+  }
+});
+
+it("keeps watching an import that is written in place after its folder was listed again", async () => {
+  using dir = tempDir("hot-written-import", {
+    "lib/imported.js": `// 0`,
+    "main.js": `
+      // Only once, so that no reload watches the file anew.
+      await (globalThis.imported ??= import("./lib/imported.js").then(() => {
+        try { require("./lib/missing.js"); } catch {}
+      }));
+      console.log(require("fs").readFileSync("lib/imported.js", "utf8"));
+      globalThis.timer ??= setInterval(() => {}, 1e6);
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const stdout = follow(runner.stdout);
+  expect(await stdout("// 0")).toBe(true);
+
+  for (const version of [1, 2, 3]) {
+    writeFileSync(join(String(dir), "lib", "imported.js"), `// ${version}`, { flag: "r+" });
+    expect(await stdout(`// ${version}`)).toBe(true);
+  }
+});
+
+// Windows refuses to rename over the watched file.
+it.skipIf(isWindows).each([
+  ["--hot", "after its folder was listed again", ""],
+  ["--watch", "after its folder was listed again", ""],
+  ["--hot", "while resolves succeed in its folder", "other.js"],
+  ["--hot", "while resolves fail in its folder", "missing.js"],
+])("%s reloads when an import is replaced %s", async (flag, _, resolved) => {
+  using dir = tempDir("hot-replaced-import", {
+    "src/lib/imported.js": `export default 0;`,
+    "src/lib/other.js": "",
+    "src/worker.js": `
+      postMessage("started");
+      for (;;) try { Bun.resolveSync("./lib/${resolved}", import.meta.dir); } catch {}
+    `,
+    "src/main.js": `
+      import version from "./lib/imported.js";
+      if ("${resolved}") await (globalThis.started ??= new Promise(resolve => (new Worker("./worker.js").onmessage = resolve)));
+      else try { require("./lib/missing.js"); } catch {}
+      console.log("version " + version + ".");
+      globalThis.timer ??= setInterval(() => {}, 1e6);
+    `,
+  });
+  const root = String(dir);
+  await using runner = spawn({
+    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: join(root, "src"),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const stdout = follow(runner.stdout);
+  expect(await stdout("version 0.")).toBe(true);
+
+  for (let version = 1; version <= 5; version++) {
+    writeFileSync(join(root, "next"), `export default ${version};`);
+    renameSync(join(root, "next"), join(root, "src", "lib", "imported.js"));
+    expect(await stdout(`version ${version}.`)).toBe(true);
+  }
+});
+
 // The Windows watcher never reads the cached listing.
 it.skipIf(isWindows)("survives a directory event for a folder whose cached listing failed to read", async () => {
   using dir = tempDir("hot-dir-read-error", {

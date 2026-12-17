@@ -1329,13 +1329,13 @@ impl PackageFiles<'_> {
     fn install_with_clonefile_each_dir(
         &mut self,
         destination_dir: &Dir,
-        is_folder: bool,
+        resolution_tag: resolution::Tag,
     ) -> crate::Result<InstallResult> {
         let cached_package_dir = match open_dir(self.cache_dir, self.cache_dir_subpath) {
             Ok(d) => d,
             Err(err) => return Ok(InstallResult::fail(err, Step::OpeningCacheDir)),
         };
-        let mut walker_ = walk_package(cached_package_dir, is_folder);
+        let mut walker_ = walk_package(cached_package_dir, resolution_tag);
         walker_.resolve_unknown_entry_types = true;
 
         fn copy(destination_dir_: &Dir, walker: &mut Walker) -> crate::Result<()> {
@@ -1448,7 +1448,7 @@ impl PackageFiles<'_> {
         &mut self,
         destination_dir: &Dir,
         method: Method,
-        is_folder: bool,
+        resolution_tag: resolution::Tag,
     ) -> Result<InstallDirState, Box<Failure>> {
         let destbase = destination_dir;
         let destpath = self.destination_dir_subpath;
@@ -1476,7 +1476,7 @@ impl PackageFiles<'_> {
             Err(err) => return Err(Failure::boxed(err, Step::OpeningCacheDir)),
         };
 
-        let mut walker = walk_package(cached_package_dir, is_folder);
+        let mut walker = walk_package(cached_package_dir, resolution_tag);
         walker.resolve_unknown_entry_types = true;
 
         #[cfg(not(windows))]
@@ -1508,11 +1508,16 @@ impl PackageFiles<'_> {
         }
     }
 
-    fn install_with_copyfile(&mut self, destination_dir: &Dir, is_folder: bool) -> InstallResult {
-        let mut state = match self.init_install_dir(destination_dir, Method::Copyfile, is_folder) {
-            Ok(state) => state,
-            Err(failure) => return InstallResult::Failure(failure),
-        };
+    fn install_with_copyfile(
+        &mut self,
+        destination_dir: &Dir,
+        resolution_tag: resolution::Tag,
+    ) -> InstallResult {
+        let mut state =
+            match self.init_install_dir(destination_dir, Method::Copyfile, resolution_tag) {
+                Ok(state) => state,
+                Err(failure) => return InstallResult::Failure(failure),
+            };
 
         #[cold]
         fn copy_failed(err: crate::Error, path: &OSPathSlice, file: &mut Vec<u8>) -> crate::Error {
@@ -1620,9 +1625,9 @@ impl PackageFiles<'_> {
     fn install_with_hardlink(
         &mut self,
         dest_dir: &Dir,
-        is_folder: bool,
+        resolution_tag: resolution::Tag,
     ) -> crate::Result<InstallResult> {
-        let mut state = match self.init_install_dir(dest_dir, Method::Hardlink, is_folder) {
+        let mut state = match self.init_install_dir(dest_dir, Method::Hardlink, resolution_tag) {
             Ok(state) => state,
             Err(failure) => return Ok(InstallResult::Failure(failure)),
         };
@@ -1706,8 +1711,12 @@ impl PackageFiles<'_> {
     }
 
     #[must_use]
-    fn install_with_symlink(&mut self, dest_dir: &Dir, is_folder: bool) -> InstallResult {
-        let mut state = match self.init_install_dir(dest_dir, Method::Symlink, is_folder) {
+    fn install_with_symlink(
+        &mut self,
+        dest_dir: &Dir,
+        resolution_tag: resolution::Tag,
+    ) -> InstallResult {
+        let mut state = match self.init_install_dir(dest_dir, Method::Symlink, resolution_tag) {
             Ok(state) => state,
             Err(failure) => return InstallResult::Failure(failure),
         };
@@ -2191,14 +2200,14 @@ impl PackageFiles<'_> {
             Method::Clonefile => self.install_with_clonefile(destination_dir),
             #[cfg(target_os = "macos")]
             Method::ClonefileEachDir => {
-                self.install_with_clonefile_each_dir(destination_dir, is_folder)
+                self.install_with_clonefile_each_dir(destination_dir, resolution_tag)
             }
             #[cfg(not(target_os = "macos"))]
             Method::Clonefile | Method::ClonefileEachDir => Ok(InstallResult::Success),
-            Method::Hardlink => self.install_with_hardlink(destination_dir, is_folder),
-            Method::Symlink => Ok(self.install_with_symlink(destination_dir, is_folder)),
+            Method::Hardlink => self.install_with_hardlink(destination_dir, resolution_tag),
+            Method::Symlink => Ok(self.install_with_symlink(destination_dir, resolution_tag)),
             // TODO: linux io_uring
-            Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, is_folder)),
+            Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, resolution_tag)),
         };
         match result {
             Ok(result) => result,
@@ -2207,7 +2216,7 @@ impl PackageFiles<'_> {
                 if !is_folder {
                     SUPPORTED_METHOD.store(Method::Copyfile as u8, Ordering::Relaxed);
                 }
-                self.install_with_copyfile(destination_dir, is_folder)
+                self.install_with_copyfile(destination_dir, resolution_tag)
             }
             Err(err @ crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => {
                 InstallResult::fail(err, Step::OpeningCacheDir)
@@ -2219,7 +2228,8 @@ impl PackageFiles<'_> {
 
 type Walker = walker_skippable::Walker;
 
-fn walk_package(dir: Dir, is_folder: bool) -> Walker {
+fn walk_package(dir: Dir, resolution_tag: resolution::Tag) -> Walker {
+    let is_folder = resolution_tag == resolution::Tag::Folder;
     let (skip_files, skip_dirs): (&[&OSPathSlice], &[&OSPathSlice]) = if is_folder {
         (
             &[bun_paths::os_path_literal!(".bun-tag")],

@@ -8,6 +8,7 @@ use bun_core::strings::BOM;
 use crate::bun_css::css_modules::{
     ComposesGraph, ComposesVisitor, Config, ExportedName, scoped_name,
 };
+use crate::bun_css::css_parser::ErrorRecovery;
 use crate::bun_css::{BundlerStyleSheet, ParserOptions};
 use crate::bun_fs::{FileSystem, Path, PathResolverExt as _, as_interned_path};
 use crate::{Transpiler, generic_path_with_pretty_initialized};
@@ -112,7 +113,7 @@ impl<'a> CssModuleFile<'a> {
         file.source.contents = Cow::Borrowed(contents);
 
         let mut options = ParserOptions::default(Some(log));
-        options.error_recovery = true;
+        options.error_recovery = ErrorRecovery::All;
         options.filename = path.pretty;
         options.css_modules = Config::for_file(loader, path.pretty);
         match BundlerStyleSheet::parse_bundler(
@@ -127,7 +128,7 @@ impl<'a> CssModuleFile<'a> {
                 file.symbols = extra.symbols;
                 Ok(file)
             }
-            // With `error_recovery` on, the parser only fails when it runs out of stack.
+            // With `ErrorRecovery::All`, the parser only fails when it runs out of stack.
             Err(_) => Err(Failure::StackOverflow),
         }
     }

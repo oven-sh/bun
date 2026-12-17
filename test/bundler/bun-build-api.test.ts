@@ -1,6 +1,6 @@
 import assert from "assert";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -9,6 +9,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isRoot,
   isWindows,
   MAX_PATH_BYTES,
   substDrive,
@@ -61,6 +62,22 @@ describe("Bun.build", () => {
     expect(await outputs[0].text()).toContain("console.log(1);");
   });
 
+  test.concurrent("a package of an isolated install is not read again in its store", async () => {
+    const store = "node_modules/.bun/pkg@1/node_modules/pkg";
+    using dir = tempDir("bun-build-api-isolated-store", {
+      "entry.js": `import "pkg";`,
+      [`${store}/package.json`]: `{ "name": "pkg", "sideEffects": ["./index.js"] }`,
+      [`${store}/index.js`]: `console.log("kept");`,
+      "node_modules/.bun/package.json": `{ <%= invalid %> }`,
+    });
+    symlinkSync(join(String(dir), store), join(String(dir), "node_modules/pkg"), "junction");
+    expect(await bunRun(["build", "--minify", join(String(dir), "entry.js")])).toMatchObject({
+      stdout: `console.log("kept");`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,
@@ -79,16 +96,16 @@ describe("Bun.build", () => {
     expect((await bunRun(outputs[0].path)).stdout).toBe("div object");
   });
 
-  test.concurrent.each([false, true])(
-    "a file behind a symlink that has no tsconfig.json takes that of the link (one above both: %p)",
-    async above => {
+  test.concurrent.each([{}, { "tsconfig.json": `{}` }, { "lib/tsconfig.json": `{}` }])(
+    "a file behind a symlink has the decorators of the link, with %j",
+    async files => {
       using dir = tempDir("bun-build-api-symlink-tsconfig", {
-        ...(above && { "tsconfig.json": `{}` }),
+        ...files,
         "app/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
         "app/entry.ts": `import "./link/model";`,
-        "lib/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
+        "lib/src/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
       });
-      symlinkSync(join(String(dir), "lib"), join(String(dir), "app/link"), "junction");
+      symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
       const { outputs } = await Bun.build({
         entrypoints: [join(String(dir), "app/entry.ts")],
         outdir: join(String(dir), "out"),
@@ -96,6 +113,34 @@ describe("Bun.build", () => {
       expect((await bunRun(outputs[0].path)).stdout).toBe("save");
     },
   );
+
+  test.concurrent.each([
+    [{ useDefineForClassFields: false, emitDecoratorMetadata: true }, {}, "metadata"],
+    [
+      { useDefineForClassFields: true },
+      { useDefineForClassFields: false, emitDecoratorMetadata: true },
+      "metadata field",
+    ],
+    [{ emitDecoratorMetadata: false }, { useDefineForClassFields: false, emitDecoratorMetadata: true }, ""],
+  ])("a file behind a symlink keeps its own %j over the %j of the link", async (own, ofLink, expected) => {
+    using dir = tempDir("bun-build-api-symlink-own-settings", {
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true, ...ofLink } }),
+      "app/entry.ts": `import "./link/model";`,
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions: own }),
+      "lib/src/model.ts": `
+        const seen = new Set();
+        Reflect.metadata = () => void seen.add("metadata");
+        const log = (_, key) => console.log(key);
+        class Model { field; @log save() {} }
+        console.log(...seen, ...Object.keys(new Model()));`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "app/entry.ts")],
+      outdir: join(String(dir), "out"),
+    });
+    expect(await bunRun(outputs[0].path)).toMatchObject({ stdout: `save\n${expected}`.trim(), exitCode: 0 });
+  });
 
   // A symlink to a file needs a privilege on Windows.
   test.concurrent.each(isWindows ? ["foo"] : ["foo", "foo/index.js"])(
@@ -173,6 +218,111 @@ describe("Bun.build", () => {
     const { outputs } = await Bun.build({ entrypoints: [join(String(dir), pattern)] });
     expect(await Promise.all(outputs.map(output => output.text()))).toEqual([expect.stringContaining(`"found"`)]);
   });
+
+  async function loggedByMatches(dir: string, pattern: string) {
+    const { outputs } = await Bun.build({ entrypoints: [dir + path.sep + pattern], root: dir });
+    return Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]));
+  }
+
+  test.concurrent.each([
+    ["packages/**/index.ts", ["a", "nested"]],
+    ["packages/**/*.ts", ["a", "nested"]],
+    ["packages/**", ["a", "nested"]],
+    ["packages/*/index.ts", ["a", "linked"]],
+    ["packages/*/./index.ts", ["a", "linked"]],
+    ["packages/*/**/index.ts", ["a", "nested", "linked"]],
+    ["packages/**/linked/*.ts", ["linked"]],
+    ["packages/**/.hidden/*.ts", ["hidden"]],
+    ["packages/linked/**/*.ts", ["linked"]],
+  ])("only ** stops at a link to a directory in the entry point %s", async (pattern, want) => {
+    using dir = tempDir("bun-build-api-glob-links", {
+      "packages/a/index.ts": `console.log("a")`,
+      "packages/a/nested/index.ts": `console.log("nested")`,
+      "packages/a/.hidden/index.ts": `console.log("hidden")`,
+      "packages/a/node_modules": {},
+      "store/dependency/index.ts": `console.log("dependency")`,
+      "store/linked/index.ts": `console.log("linked")`,
+    });
+    const at = (path: string) => join(String(dir), path);
+    symlinkSync(at("store/dependency"), at("packages/a/node_modules/dependency.ts"), "junction");
+    symlinkSync(at("store/linked"), at("packages/linked"), "junction");
+    expect(await loggedByMatches(String(dir), pattern)).toEqual(want);
+  });
+
+  test.concurrent("an entry point with **/src/** follows a link named src below a directory named src", async () => {
+    using dir = tempDir("bun-build-api-glob-nested-link", {
+      "src/x/a.ts": `console.log("real")`,
+      "store/b.ts": `console.log("linked")`,
+    });
+    symlinkSync(join(String(dir), "store"), join(String(dir), "src/x/src"), "junction");
+    expect(await loggedByMatches(String(dir), "**/src/**/*.ts")).toEqual(["real", "linked"]);
+  });
+
+  test.concurrent.each([
+    "src/**/*.js --outdir=out",
+    "src/**/*.js --outdir=out --library",
+    ...(unsupported
+      ? []
+      : ["src/**/*.js --outfile=out --compile --aot", "src/**/*.html --outdir=out --compile --aot --target=browser"]),
+  ])("an entry point with ** follows a link to a directory only with --aot: bun build %s", async args => {
+    using dir = tempDir("bun-build-cli-glob-links", {
+      "package.json": `{ "name": "app" }`,
+      "src/a.js": "",
+      "src/a.html": "",
+      "linked/b.js": `import "./missing.js";`,
+      "linked/b.html": `<script src="./missing.js"></script>`,
+    });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args.split(" ")],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stderr.text(), proc.exited])).toEqual(
+      args.includes("--aot") ? [expect.stringContaining(`Could not resolve: "./missing.js"`), 1] : ["", 0],
+    );
+  });
+
+  // A symlink to a file needs a privilege on Windows.
+  test.skipIf(isWindows)("an entry point with ** matches a link to a file", async () => {
+    using dir = tempDir("bun-build-api-glob-file-link", { "src/a": {}, "file.ts": `console.log("file")` });
+    symlinkSync("../../file.ts", join(String(dir), "src/a/link.ts"));
+    symlinkSync("../../missing.ts", join(String(dir), "src/a/broken.ts"));
+    expect(await loggedByMatches(String(dir), "src/**/*.ts")).toEqual(["file"]);
+  });
+
+  test.skipIf(unsupported)("an entry point with ** follows a link to a directory with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot", { "src/a.js": "", "linked/b.js": `import "./missing.js";` });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    const { logs } = await buildNoThrow({
+      entrypoints: [join(String(dir), "src/**/*.js")],
+      compile: { aot: true, outfile: join(String(dir), "out") },
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringContaining("./missing.js")]);
+  });
+
+  test.skipIf(unsupported)("an entry point with * can be standalone HTML with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot-html", { "pages/a.html": "<p>a</p>" });
+    const entrypoints = [join(String(dir), "pages/*.html")];
+    const { outputs } = await Bun.build({ entrypoints, target: "browser", compile: { aot: true } });
+    expect(await Promise.all(outputs.map(it => it.text()))).toEqual([expect.stringContaining("<p>a</p>")]);
+  });
+
+  test.skipIf(isWindows || isRoot)(
+    "an entry point with ** fails if it cannot read a directory that can match",
+    async () => {
+      using dir = tempDir("bun-build-api-glob-unreadable", { "api/src/main.ts": `console.log("api")`, "api/data": {} });
+      chmodSync(join(String(dir), "api/data"), 0);
+      try {
+        expect(await loggedByMatches(String(dir), "*/src/**/main.ts")).toEqual(["api"]);
+        await expect(loggedByMatches(String(dir), "**/main.ts")).rejects.toThrow("Bundle failed");
+      } finally {
+        chmodSync(join(String(dir), "api/data"), 0o755);
+      }
+    },
+  );
 
   test.concurrent.each([
     ["*.ts", true, /./, ["*.ts"], ["plugin"]],
@@ -265,6 +415,18 @@ describe("Bun.build", () => {
     `;
     using dir = tempDir("bun-build-api-chdir", files);
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
+  });
+
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
   });
 
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
@@ -2713,6 +2875,37 @@ test.skipIf(!isDebug && !isASAN)(
     // Observed (2 warmup + 8 measured, settled): ~220-250MB with the free,
     // ~590-650MB without it.
     expect(growth).toBeLessThan(400 * 1024 * 1024);
+  },
+  120_000,
+);
+
+// The path is too long for Windows.
+test.skipIf(isWindows)(
+  "Bun.build with preserveSymlinks does not leak a path for each import",
+  async () => {
+    const folder = Array(MAX_PATH_BYTES / 256 - 1)
+      .fill(Buffer.alloc(250, "a"))
+      .join("/");
+    const imports = 1000;
+    using dir = tempDir("preserve-symlinks-leak", {
+      [folder]: {},
+      "lib/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }`,
+      "lib/a.js": "",
+      "lib/index.js": Array(imports).fill(`import "@/a.js";`).join(""),
+    });
+    const link = join(String(dir), folder, "link");
+    symlinkSync(join(String(dir), "lib"), link);
+    const buildsToLeak80MiB = Math.ceil((80 * 1024 * 1024) / (imports * link.length));
+    const code = `
+    async function build(count) {
+      while (count--) await Bun.build({ entrypoints: [${JSON.stringify(join(link, "index.js"))}], preserveSymlinks: true });
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(${buildsToLeak80MiB})) - before) / 1024 / 1024 }));
+  `;
+    await expectRssDeltaBelow(["-e", code], { release: 40, debug: 50 });
   },
   120_000,
 );

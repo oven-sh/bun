@@ -206,12 +206,12 @@ const programs: Record<
   "a function in a dead switch beside eval": {
     code: `
       function test() {
-        try {} catch { switch (y) { case 1: function f() {} default: eval(""); } }
+        if (0) { switch (y) { case 1: function f() {} break; default: eval(""); } }
         return typeof f;
       }
       console.log(test());`,
     output: "undefined",
-    runs: ["run", "--target=bun", "--minify", "--minify-restructure"],
+    runs: ["run", "--format=cjs", "--format=cjs --minify"],
   },
   "a function in a block named like a parameter of the CommonJS wrapper": {
     code: `

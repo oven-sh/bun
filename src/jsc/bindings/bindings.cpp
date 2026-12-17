@@ -117,6 +117,7 @@
 #include "JavaScriptCore/TypedArrayController.h"
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/WasmFaultSignalHandler.h"
+#include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "DOMExceptionBinding.h"
 #include "helpers.h"
@@ -5510,16 +5511,6 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 }
 
 #pragma mark - JSC::VM
-
-// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
-// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
-{
-    // The frames down to the collector take 2.3 KB in a debug build.
-    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
-    for (auto& word : words)
-        word = 0;
-}
 
 // The request that collectNow() takes lies in its caller's frame. Over an old pointer, its padding would keep a cell alive.
 static NEVER_INLINE void collectInClearedFrame(JSC::Heap& heap)

@@ -541,7 +541,7 @@ impl BlobExt for Blob {
                 // Version 4: a file-backed slice's window end. Written before
                 // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
                 // on the wire and the receiver stats it locally, like v3.
-                writer.write_int_le::<u64>(self.size.get())?;
+                writer.write_int_le::<u64>(self.sliced_size())?;
                 self.resolve_size();
                 file.serialize(writer)?;
             }
@@ -1214,6 +1214,7 @@ impl BlobExt for Blob {
         let blob = self.dupe();
         blob.offset.set(offset);
         blob.size.set(len);
+        blob.size_is_from_stat.set(false);
 
         let content_type_was_allocated = content_type.is_owned() && !content_type.is_empty();
         // infer the content type if it was not specified
@@ -1241,26 +1242,31 @@ impl BlobExt for Blob {
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
 
-        if self.size.get() == 0 {
-            return Ok(Blob::default().into_js(global_this));
-        }
-
-        let size_i64 = i64::try_from(self.size.get()).unwrap_or(i64::MAX);
-
-        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
-        let mut relative_start: i64 = 0;
-        // If the optional end parameter is not used, let relativeEnd be size.
-        let mut relative_end: i64 = size_i64;
-
         // A string in place of `start` or `end` is the content type.
         let (start, end, content_type) = match (start.to_js(), end.to_js(), content_type.to_js()) {
             (start, _, _) if start.is_string() => (JSValue::UNDEFINED, JSValue::UNDEFINED, start),
             (start, end, _) if end.is_string() => (start, JSValue::UNDEFINED, end),
             args => args,
         };
+        let [start, end] = [start, end].map(|index| index.is_number().then(|| index.to_int64()));
 
-        if start.is_number() {
-            let start = start.to_int64();
+        let is_negative = [start, end].into_iter().flatten().any(|index| index < 0);
+        let size = if is_negative || self.size_is_from_stat.get() {
+            current_size(self)
+        } else {
+            self.size.get()
+        };
+        if size == 0 {
+            return Ok(Blob::default().into_js(global_this));
+        }
+        let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+
+        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
+        let mut relative_start: i64 = 0;
+        // If the optional end parameter is not used, let relativeEnd be size.
+        let mut relative_end: i64 = size_i64;
+
+        if let Some(start) = start {
             if start < 0 {
                 relative_start = start.saturating_add(size_i64).max(0);
             } else {
@@ -1268,8 +1274,7 @@ impl BlobExt for Blob {
             }
         }
 
-        if end.is_number() {
-            let end = end.to_int64();
+        if let Some(end) = end {
             if end < 0 {
                 relative_end = end.saturating_add(size_i64).max(0);
             } else {
@@ -1505,6 +1510,9 @@ impl BlobExt for Blob {
             store::Data::File(file) => {
                 if file.seekable().is_none() {
                     resolve_file_stat(file);
+                }
+                if self.size.get() == MAX_SIZE {
+                    self.size_is_from_stat.set(true);
                 }
 
                 let (seekable, store_size) = (file.seekable(), file.max_size());
@@ -1999,6 +2007,7 @@ impl BlobExt for Blob {
                                         blob.reported_estimated_size.get(),
                                     ),
                                     size: Cell::new(blob.size.get()),
+                                    size_is_from_stat: Cell::new(blob.size_is_from_stat.get()),
                                     offset: Cell::new(blob.offset.get()),
                                     store: JsCell::new(blob.take_store()), // ← the move
                                     content_type: JsCell::new(blob.content_type.get().clone()),
@@ -3081,9 +3090,10 @@ pub(crate) fn write_file_with_source_destination(
         return Ok(CopyFile::create(
             destination_store,
             source_store,
-            #[cfg(not(windows))]
-            destination_blob.offset.get(),
-            destination_blob.size.get(),
+            source_blob.offset.get(),
+            source_blob
+                .sliced_size()
+                .min(destination_blob.sliced_size()),
             cx,
             options.mkdirp_if_not_exists.unwrap_or(true),
             options.mode,
@@ -4356,23 +4366,50 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
     }
 }
 
-/// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
-    let stat = match &file.pathlike {
+/// Stats a file again, since it can have grown.
+fn current_size(blob: &Blob) -> SizeType {
+    if let Some(store::Data::File(file)) = blob.store().map(|store| &store.data)
+        && let Ok(stat) = stat_file(file)
+        && bun_sys::S::ISREG(stat.st_mode as _)
+    {
+        // resolve_size() cuts a slice to the stat that is kept.
+        if file.seekable().is_some() {
+            keep_file_stat(file, &stat);
+        }
+        let file_size = stat.st_size.max(0) as SizeType;
+        return window_size(
+            blob.sliced_size(),
+            file_size.saturating_sub(blob.offset.get()),
+        );
+    }
+    blob.size.get()
+}
+
+fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+    match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
         }
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
-    };
+    }
+}
+
+/// resolve file stat like size, last_modified
+fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
-    let Ok(stat) = stat else { return };
+    if let Ok(stat) = stat_file(file) {
+        keep_file_stat(file, &stat);
+    }
+}
+
+fn keep_file_stat(file: &store::File, stat: &bun_sys::Stat) {
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
         ((stat.st_size.max(0)) as u64) as SizeType
     } else {
         MAX_SIZE
     };
     file.set_stat(stat.st_mode as bun_sys::Mode, max_size);
-    file.set_last_modified(stat_to_js_mtime(&stat));
+    file.set_last_modified(stat_to_js_mtime(stat));
 }
 
 /// Whether a second Blob over `store` reads the same bytes from the start.

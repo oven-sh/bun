@@ -1,7 +1,8 @@
 //! blocking, but off the main thread
 
+use core::cell::Cell;
+
 use crate::node::fs as node_fs;
-#[cfg(not(target_os = "freebsd"))]
 use crate::webcore::blob::MAX_SIZE;
 use crate::webcore::blob::creating_parents;
 use crate::webcore::blob::write_file::{note_written, settle};
@@ -26,6 +27,7 @@ pub(crate) struct CopyFile {
     destination_cached_mode: Mode,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     destination_is_atty: bool,
+    /// Where the copy starts in the source.
     offset: SizeType,
     max_length: SizeType,
     mkdirp: bool,
@@ -92,6 +94,11 @@ impl CopyFile {
         value
     }
 
+    /// Whether a `slice()` bounds the copy.
+    fn has_window(&self) -> bool {
+        self.offset > 0 || self.max_length != MAX_SIZE
+    }
+
     fn opens_destination(&self) -> bool {
         !self.destination.data.as_file().pathlike.is_fd()
     }
@@ -100,94 +107,142 @@ impl CopyFile {
         let source_file = &self.source.data.as_file().pathlike;
         let destination_file = &self.destination.data.as_file().pathlike;
 
-        #[cfg(not(target_os = "macos"))]
-        let known_stat: Option<Stat> = None;
         // clonefile() is the fastest way to copy a file, so it goes first.
         #[cfg(target_os = "macos")]
-        let known_stat = match (source_file, destination_file) {
-            (PathOrFileDescriptor::Path(from), PathOrFileDescriptor::Path(to))
-                if self.offset == 0 =>
-            {
-                let from = &Path::from(from.slice());
-                let stat = bun_sys::stat(from)?;
-                if bun_sys::S::ISDIR(stat.st_mode as u32) {
-                    return Err(unsupported_directory_error());
-                }
-                if bun_sys::S::ISREG(stat.st_mode as u32) {
-                    let to = &Path::from(to.slice());
-                    // The destination may exist or be on a network volume: then go on to fcopyfile.
-                    let clone = || bun_sys::clonefile(from, to);
-                    if creating_parents(&mut self.mkdirp, to.as_bytes(), clone).is_ok() {
-                        return Ok(self.finish_clone(to, &stat)?);
+        if let (PathOrFileDescriptor::Path(from), PathOrFileDescriptor::Path(to)) =
+            (source_file, destination_file)
+            && !self.has_window()
+        {
+            let from = &Path::from(from.slice());
+            let stat = bun_sys::stat(from)?;
+            if bun_sys::S::ISREG(stat.st_mode as u32) {
+                let to = &Path::from(to.slice());
+                // The destination may exist or be on a network volume: then go on to fcopyfile.
+                let clone = || bun_sys::clonefile(from, to);
+                if creating_parents(&mut self.mkdirp, to.as_bytes(), clone).is_ok() {
+                    // clonefile() copies the permissions of the source.
+                    if let Some(mode) = self.new_mode {
+                        bun_sys::chmod(to, mode)?;
                     }
+                    return Ok(size_of_file(&stat));
                 }
-                Some(stat)
             }
-            _ => None,
-        };
+        }
 
-        // Source first: if it fails, no destination file is left behind.
+        // Source first: if it fails, the destination is left as it is.
         let source = match source_file {
             PathOrFileDescriptor::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),
             PathOrFileDescriptor::Path(path) => {
                 File::open(&Path::from(path.slice()), OPEN_SOURCE_FLAGS, 0)?.into()
             }
         };
+        let stat = bun_sys::fstat(source.fd())?;
+        if bun_sys::S::ISDIR(stat.st_mode as Mode) {
+            return Err(unsupported_directory_error());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let syscall = self.kernel_copy(stat.st_mode as Mode)?;
+
+        let is_source_file = Cell::new(false);
         let destination = match destination_file {
             PathOrFileDescriptor::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),
             PathOrFileDescriptor::Path(path) => {
                 let path = &Path::from(path.slice());
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
-                let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
+                let open = || {
+                    is_source_file.set(
+                        bun_sys::S::ISREG(stat.st_mode as Mode)
+                            && bun_sys::stat(path).is_ok_and(|destination| {
+                                (destination.st_dev, destination.st_ino)
+                                    == (stat.st_dev, stat.st_ino)
+                            }),
+                    );
+                    // O_TRUNC would empty the source before it is read.
+                    let truncate = if is_source_file.get() {
+                        0
+                    } else {
+                        bun_sys::O::TRUNC
+                    };
+                    File::open(path, OPEN_DESTINATION_FLAGS | truncate, mode)
+                };
                 creating_parents(&mut self.mkdirp, path.as_bytes(), open)?.into()
             }
         };
 
-        // open() sets the mode of a new file only.
-        let set_mode = || match self.new_mode {
-            Some(mode) => bun_sys::fchmod(destination.fd(), mode),
-            None => Ok(()),
-        };
-        let stat = match known_stat.map_or_else(|| bun_sys::fstat(source.fd()), Ok) {
-            Ok(stat) => stat,
-            Err(err) => {
-                // The destination may exist already, and fstat() has the error to report.
-                let _ = set_mode();
-                return Err(err.into());
-            }
-        };
-        let copied = self.copy_opened(source.fd(), destination.fd(), &stat)?;
-        set_mode()?;
-        Ok(copied)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn finish_clone(&self, to: &bun_core::ZStr, stat: &Stat) -> bun_sys::Result<SizeType> {
-        let size = size_of_file(stat);
-        let copied = if self.max_length != MAX_SIZE && self.max_length < size {
-            let _ = bun_sys::truncate(to, self.max_length as i64);
-            self.max_length
+        let copied = if is_source_file.get() {
+            self.copy_within(source.fd(), destination.fd(), &stat)?
         } else {
-            size
+            self.copy_opened(
+                source.fd(),
+                destination.fd(),
+                &stat,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                syscall,
+            )?
         };
-        // clonefile() copies the permissions of the source.
+        // open() sets the mode of a new file only.
         if let Some(mode) = self.new_mode {
-            bun_sys::chmod(to, mode)?;
+            bun_sys::fchmod(destination.fd(), mode)?;
         }
         Ok(copied)
     }
 
-    fn copy_opened(&self, src: Fd, dest: Fd, stat: &Stat) -> Result<SizeType, Box<SystemError>> {
-        let mode = stat.st_mode as Mode;
-        if bun_sys::S::ISDIR(mode) {
-            return Err(unsupported_directory_error());
+    /// Both descriptors are of one file, which is cut down to the copied part.
+    fn copy_within(&self, src: Fd, dest: Fd, stat: &Stat) -> bun_sys::Result<SizeType> {
+        let size = size_of_file(stat);
+        let mut copied = size.min(self.max_length);
+        if self.offset > 0 {
+            copied = 0;
+            bun_sys::set_file_offset(src, self.offset)?;
+            // The writes stay behind the reads.
+            read_write_loop_capped(src, dest, self.max_length, &mut copied)?;
         }
+        if copied < size {
+            bun_sys::ftruncate(dest, copied as i64)?;
+        }
+        Ok(copied)
+    }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn kernel_copy(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
+        use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
+        let dest_mode = self.destination_cached_mode;
+        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
+            // Bun.write(Bun.file("a"), Bun.file("b"))
+            Ok(TryWith::CopyFileRange)
+        } else if ISFIFO(mode) && ISFIFO(dest_mode) {
+            // $ bun run foo.js | bun run bar.js
+            Ok(TryWith::Splice)
+        } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
+            Ok(TryWith::Sendfile)
+        } else {
+            Err(unsupported_non_regular_file_error())
+        }
+    }
+
+    fn copy_opened(
+        &self,
+        src: Fd,
+        dest: Fd,
+        stat: &Stat,
+        #[cfg(any(target_os = "linux", target_os = "android"))] syscall: TryWith,
+    ) -> Result<SizeType, Box<SystemError>> {
+        let mode = stat.st_mode as Mode;
         let mut max_length = self.max_length;
+        if max_length == 0 {
+            return Ok(0);
+        }
+        if self.offset > 0 {
+            match bun_sys::set_file_offset(src, self.offset) {
+                Err(err) if bun_sys::S::ISREG(mode) => return Err(err.into()),
+                // A pipe cannot seek, and is read anyway.
+                _ => {}
+            }
+        }
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
         if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
-            max_length = (size_of_file(stat).min(max_length)).saturating_sub(self.offset);
+            max_length = (size_of_file(stat).saturating_sub(self.offset)).min(max_length);
             if max_length == 0 {
                 return Ok(0);
             }
@@ -201,27 +256,19 @@ impl CopyFile {
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
-            let dest_mode = self.destination_cached_mode;
-            let syscall = if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
-                // Bun.write(Bun.file("a"), Bun.file("b"))
-                TryWith::CopyFileRange
-            } else if ISFIFO(mode) && ISFIFO(dest_mode) {
-                // $ bun run foo.js | bun run bar.js
-                TryWith::Splice
-            } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
-                TryWith::Sendfile
-            } else {
-                return Err(unsupported_non_regular_file_error());
-            };
-            Ok(self.copy_in_kernel(syscall, src, dest, max_length)?)
+            let copied = self.copy_in_kernel(syscall, src, dest, max_length)?;
+            // A descriptor may be past its start, and the destination is preallocated.
+            if self.opens_destination() && copied < max_length {
+                let _ = bun_sys::ftruncate(dest, copied as i64);
+            }
+            Ok(copied)
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
             let mut copied = 0;
-            // Copying from offset 0 and trimming with ftruncate() needs a destination opened with O_TRUNC.
-            if !self.opens_destination() {
+            // The other ways copy the whole file.
+            if !self.opens_destination() || self.has_window() {
                 read_write_loop_capped(src, dest, max_length, &mut copied)?;
                 return Ok(copied);
             }
@@ -244,11 +291,6 @@ impl CopyFile {
             }
             #[cfg(target_os = "freebsd")]
             read_write_loop(src, dest, 0, &mut copied)?;
-
-            if size_of_file(stat) > max_length {
-                let _ = bun_sys::ftruncate(dest, max_length as i64);
-                copied = copied.min(max_length);
-            }
             Ok(copied)
         }
     }
@@ -303,10 +345,9 @@ impl CopyFile {
             }
         }
 
-        if self.opens_destination() {
+        if self.opens_destination() && !self.has_window() {
             let size = if unknown_size { 0 } else { remain };
             read_write_loop(src, dest, size, &mut copied)?;
-            let _ = bun_sys::ftruncate(dest, copied as i64);
         } else {
             let cap = if unknown_size {
                 MAX_SIZE
@@ -374,8 +415,7 @@ fn read_write_loop_capped(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const PREALLOCATE_LENGTH: SizeType = 2048 * 1024;
 
-const OPEN_DESTINATION_FLAGS: i32 =
-    bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY | bun_sys::O::TRUNC;
+const OPEN_DESTINATION_FLAGS: i32 = bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY;
 const OPEN_SOURCE_FLAGS: i32 = bun_sys::O::CLOEXEC | bun_sys::O::RDONLY;
 
 #[derive(Clone, Copy)]

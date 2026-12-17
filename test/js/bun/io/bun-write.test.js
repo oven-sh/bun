@@ -322,6 +322,207 @@ const IS_UV_FS_COPYFILE_DISABLED =
     expect(fs.statSync(existing).size).toBe(100);
   });
 
+  describe("Bun.write(dest, Bun.file(src).slice())", () => {
+    const content = "HEADER|payload|TRAILER";
+    const slices = [
+      ["slice(7, 14)", "payload", f => f.slice(7, 14)],
+      ["slice(0, 6)", "HEADER", f => f.slice(0, 6)],
+      ["slice(15)", "TRAILER", f => f.slice(15)],
+      ["slice(-7)", "TRAILER", f => f.slice(-7)],
+      ["slice(7, -8)", "payload", f => f.slice(7, -8)],
+      ["slice(7).slice(0, 7)", "payload", f => f.slice(7).slice(0, 7)],
+      ["slice(15, 1000)", "TRAILER", f => f.slice(15, 1000)],
+      ["slice(1000)", "", f => f.slice(1000)],
+      ["slice(3, 3)", "", f => f.slice(3, 3)],
+      ["slice()", content, f => f.slice()],
+      ["slice(7, 14) after .size", "payload", f => (f.size, f.slice(7, 14))],
+      ["slice(7, 14) in a Response", "payload", f => new Response(f.slice(7, 14))],
+      ["a clone of slice(7, 14)", "payload", f => structuredClone(f.slice(7, 14))],
+    ];
+
+    describe.each(slices)("%s", (_, expected, slice) => {
+      it.each(["a new file", "a longer file", "the same file", "a hard link to it"])("to %s", async to => {
+        using dir = tempDir("bun-write-slice", { "src.txt": content, "long.txt": Buffer.alloc(100, "x").toString() });
+        const src = join(String(dir), "src.txt");
+        const dest = {
+          "a new file": join(String(dir), "new", "out.txt"),
+          "a longer file": join(String(dir), "long.txt"),
+          "the same file": src,
+          "a hard link to it": join(String(dir), "link.txt"),
+        }[to];
+        if (to === "a hard link to it") fs.linkSync(src, dest);
+
+        const written = await Bun.write(dest, slice(Bun.file(src)));
+        expect({ written, content: fs.readFileSync(dest, "utf8") }).toEqual({
+          written: expected.length,
+          content: expected,
+        });
+      });
+    });
+
+    it.each(["another file", "the same file"])("copies several chunks to %s", async to => {
+      using dir = tempDir("bun-write-slice-chunks", {});
+      const src = join(String(dir), "src.bin");
+      const dest = to === "the same file" ? src : join(String(dir), "dest.bin");
+      const bytes = new Uint8Array(1_000_003);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+      fs.writeFileSync(src, bytes);
+
+      expect(await Bun.write(dest, Bun.file(src).slice(1001, 900_001))).toBe(899_000);
+      expect(fs.readFileSync(dest).equals(bytes.subarray(1001, 900_001))).toBe(true);
+    });
+
+    it("counts a negative index back from the current end of the file", async () => {
+      using dir = tempDir("bun-write-slice-negative", { "src.txt": "abc" });
+      const src = join(String(dir), "src.txt");
+      const file = Bun.file(src);
+      expect(await file.slice(-2).text()).toBe("bc");
+      fs.appendFileSync(src, "def");
+      expect(await file.slice(-2).text()).toBe("ef");
+      expect(file.size).toBe(6);
+    });
+
+    it("is not cut to a size that was read before the file grew", async () => {
+      using dir = tempDir("bun-write-slice-grown", { "src.txt": "abc" });
+      const src = join(String(dir), "src.txt");
+      const dest = join(String(dir), "dest.txt");
+      const file = Bun.file(src);
+      expect(file.size).toBe(3);
+      fs.appendFileSync(src, "def");
+      const copies = [];
+      for (const slice of [file.slice(), file.slice(2), file.slice(-2), file.slice(1, 5)]) {
+        await Bun.write(dest, slice);
+        copies.push(fs.readFileSync(dest, "utf8"));
+      }
+      expect(copies).toEqual(["abcdef", "cdef", "ef", "bcde"]);
+
+      fs.appendFileSync(src, "ghi");
+      const slice = file.slice(-2);
+      expect(await new Response(new Response(slice).body).text()).toBe("hi");
+      expect(await structuredClone(slice).text()).toBe("hi");
+      expect(await Bun.write(dest, slice)).toBe(2);
+      expect(fs.readFileSync(dest, "utf8")).toBe("hi");
+    });
+
+    it("copies what is left of a descriptor", async () => {
+      const size = 3 * 1024 * 1024;
+      using dir = tempDir("bun-write-descriptor", { "src.bin": Buffer.alloc(size, "x") });
+      const dest = join(String(dir), "dest.bin");
+      const fd = fs.openSync(join(String(dir), "src.bin"), "r");
+      try {
+        fs.readSync(fd, Buffer.alloc(size - 10));
+        // Windows reads a file descriptor from its start.
+        const expected = isWindows ? size : 10;
+        expect(await Bun.write(dest, Bun.file(fd))).toBe(expected);
+        expect(fs.statSync(dest).size).toBe(expected);
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it.skipIf(!isLinux)("is honored without copy_file_range()", async () => {
+      using dir = tempDir("bun-write-slice-fallback", { "src.txt": content });
+      const script = `
+        const written = [
+          await Bun.write("out.txt", Bun.file("src.txt").slice(7, 14)),
+          await Bun.write("src.txt", Bun.file("src.txt").slice(7, 14)),
+        ];
+        console.log(JSON.stringify([written, await Bun.file("out.txt").text(), await Bun.file("src.txt").text()]));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, BUN_CONFIG_DISABLE_COPY_FILE_RANGE: "1" },
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+        stdout: JSON.stringify([[7, 7], "payload", "payload"]),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // /dev/urandom never ends.
+    it.skipIf(isWindows)("ends the copy of a device", async () => {
+      using dir = tempDir("bun-write-slice-device", {});
+      const dest = join(String(dir), "key.bin");
+      expect(await Bun.write(dest, Bun.file("/dev/urandom").slice(0, 16))).toBe(16);
+      expect(fs.statSync(dest).size).toBe(16);
+    });
+  });
+
+  // https://github.com/oven-sh/bun/issues/20462
+  it.each(["the path", "a hard link", "a symlink", "a path through a new directory", "its descriptor"])(
+    "copying a file onto itself through %s keeps it",
+    async through => {
+      using dir = tempDir("bun-write-onto-itself", { "file.txt": "important data" });
+      const file = join(String(dir), "file.txt");
+      const other = join(String(dir), "other.txt");
+      let dest = file;
+      let source = file;
+      if (through === "a hard link") fs.linkSync(file, (dest = other));
+      else if (through === "a symlink") fs.symlinkSync(file, (dest = other));
+      else if (through === "a path through a new directory") dest = `${dir}/new/../file.txt`;
+      else if (through === "its descriptor") source = fs.openSync(file, "r");
+      try {
+        expect(await Bun.write(dest, Bun.file(source))).toBe(14);
+      } finally {
+        if (typeof source === "number") fs.closeSync(source);
+      }
+      expect(fs.readFileSync(file, "utf8")).toBe("important data");
+    },
+  );
+
+  it.skipIf(!isLinux)("a FIFO that cannot be copied leaves the destination as it is", async () => {
+    using dir = tempDir("bun-write-fifo-source", { "dest.txt": "important data" });
+    const dest = join(String(dir), "dest.txt");
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo);
+    const fd = fs.openSync(fifo, "r+");
+    try {
+      const error = await Bun.write(dest, Bun.file(fifo)).catch(e => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe("Non-regular files aren't supported yet");
+      expect(fs.readFileSync(dest, "utf8")).toBe("important data");
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it("a directory that cannot be copied leaves the destination as it is", async () => {
+    using dir = tempDir("bun-write-directory-source", { "dest.txt": "important data", "directory": {} });
+    const dest = join(String(dir), "dest.txt");
+    const error = await Bun.write(dest, Bun.file(join(String(dir), "directory"))).catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    if (!isWindows) expect(error.message).toBe("That doesn't work on folders");
+    expect(fs.readFileSync(dest, "utf8")).toBe("important data");
+  });
+
+  // https://github.com/oven-sh/bun/issues/4930
+  describe("a size that was read before does not bound the copy", () => {
+    it.each(["source", "destination"])("of the %s", async which => {
+      using dir = tempDir("bun-write-cached-size", { "file.txt": "short", "other.txt": "a longer text" });
+      const file = Bun.file(join(String(dir), "file.txt"));
+      const other = Bun.file(join(String(dir), "other.txt"));
+      const missing = Bun.file(join(String(dir), "missing.txt"));
+      expect([file.size, await missing.exists()]).toEqual([5, false]);
+
+      if (which === "destination") {
+        expect(await Bun.write(file, other)).toBe(13);
+        expect(await Bun.write(missing, other)).toBe(13);
+        expect(fs.readFileSync(file.name, "utf8")).toBe("a longer text");
+        expect(fs.readFileSync(missing.name, "utf8")).toBe("a longer text");
+      } else {
+        for (const source of [file, missing]) {
+          fs.writeFileSync(source.name, "a text that is longer");
+          expect(await Bun.write(other, source)).toBe(21);
+          expect(fs.readFileSync(other.name, "utf8")).toBe("a text that is longer");
+        }
+      }
+    });
+  });
+
   it("Bun.file", async () => {
     const file = path.join(import.meta.dir, "fetch.js.txt");
     await gcTick();

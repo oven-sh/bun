@@ -66,10 +66,8 @@ impl DirHandle {
 
     /// Gives back what `take_state` lent. A handle that was closed meanwhile stays closed: `state` is dropped, which closes the directory.
     pub(crate) fn put_back(&self, state: DirState) {
-        match self.state.take() {
-            None => self.state.set(Some(state)),
-            held => self.state.set(held),
-        }
+        let held = self.state.take();
+        self.state.set(Some(held.unwrap_or(state)));
     }
 
     /// Leaves the handle closed, and returns what it held for the caller to drop: that closes the descriptor. `None`: a read has it, and closes it in `put_back`.

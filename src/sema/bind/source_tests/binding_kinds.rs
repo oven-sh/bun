@@ -319,6 +319,20 @@ fn body_of_class_with_class_decorators_reads_and_stores_two_bindings() {
 }
 
 #[test]
+fn key_of_member_of_decorated_class_reads_the_own_binding() {
+    let text = "@d class C { static [C] = 1; [C.a.b]() {} [() => C]() {} } class P { [P]() {} }";
+    analyzed("a.mjs", text, |s| {
+        let inner = s.bound.inner_class_symbol(s.class("C"));
+        let own = s.bound.own_binding_of_decorated_class(inner);
+        let own = own.expect("the class has class decorators");
+        let found = [0, 1, 2].map(|nth| s.binding("C", nth));
+        assert_eq!(found, [own, own, inner].map(Binding::Symbol));
+        let plain = s.bound.inner_class_symbol(s.class("P"));
+        assert_eq!(s.binding("P", 0), Binding::Symbol(plain));
+    });
+}
+
+#[test]
 fn evaluated_text_finds_own_binding_of_class_with_class_decorators() {
     let text = r#"@d class C { static a() { return eval("C"); } }"#;
     analyzed("a.mjs", text, |s| {

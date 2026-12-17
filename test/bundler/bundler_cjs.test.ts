@@ -1886,3 +1886,93 @@ describe("bundler", () => {
     });
   }
 });
+
+// In Node.js `require`, `__dirname` and `__filename` are parameters, which a `var` of the same name leaves as they are.
+describe("a var named like a parameter of a CommonJS module", () => {
+  for (const [name, source, expected] of [
+    ["require", `var require; module.exports = typeof require + require("./dep.cjs");`, "functiondep"],
+    [
+      "a-list",
+      `var requirejs, require, define; module.exports = typeof requirejs + require("./dep.cjs");`,
+      "undefineddep",
+    ],
+    ["itself", `var require = require; module.exports = typeof require;`, "function"],
+    ["a-default", `var require = require || (() => "own"); module.exports = require("fs").constants.F_OK;`, "0"],
+    ["no-exports", `var require = require || (() => "own"); console.log(require("fs").constants.F_OK);`, "0\n{}"],
+    [
+      "a-function",
+      `var first = typeof require; var require = x => "own " + x; module.exports = first + require("a");`,
+      "functionown a",
+    ],
+    ["a-block", `if (false) { var require = 1; } module.exports = typeof require;`, "function"],
+    ["a-property", `var require, r = {}; r.require = 1; module.exports = require("./dep.cjs") + r.require;`, "dep1"],
+    ["dirname", `var __dirname, __filename; module.exports = typeof __dirname + typeof __filename;`, "stringstring"],
+    [
+      "own-function",
+      `function require(x) { return "own " + x; } module.exports = require("./dep.cjs");`,
+      "own ./dep.cjs",
+    ],
+    ["nested", `module.exports = (function () { var require; return typeof require; })();`, "undefined"],
+    ["a-pattern", `var { require } = { require: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["a-renamed-pattern", `var { a: require } = { a: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["an-array-pattern", `var [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "a-nested-pattern",
+      `var { a: [, { require }] } = { a: [0, { require: x => "mine " + x }] }; module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["a-comment", `var require /* not that one */ = x => "mine " + x; module.exports = require("fs");`, "mine fs"],
+    ["for-of", `for (var require of [x => "mine " + x]); module.exports = require("fs");`, "mine fs"],
+    [
+      "for-of-a-pattern",
+      `for (var { require } of [{ require: x => "mine " + x }]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["for-in", `for (var require in { key: 1 }); module.exports = require;`, "key"],
+    ["an-assigned-pattern", `var require; [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "an-assigned-loop",
+      `var require; for (require of [x => "mine " + x]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["counted", `var require; require++; module.exports = String(require);`, "NaN"],
+    ["only-in-a-comment", `/* require = 1 */ var require; module.exports = require("./dep.cjs");`, "dep"],
+    ["in-a-block-of-a-loop", `for (var require; ;) { module.exports = require("./dep.cjs"); break; }`, "dep"],
+  ]) {
+    for (const minifyIdentifiers of [false, true]) {
+      itBundled(`cjs/VarOfParameter-${name}${minifyIdentifiers ? "-minified" : ""}`, {
+        target: "bun",
+        minifyIdentifiers,
+        files: {
+          "/entry.cjs": `console.log(require("./file.cjs"));`,
+          "/file.cjs": source,
+          "/dep.cjs": `module.exports = "dep";`,
+        },
+        run: { stdout: expected },
+      });
+    }
+  }
+});
+
+describe("a CommonJS module that import()s itself and throws", () => {
+  for (const minifySyntax of [false, true]) {
+    itBundled(`cjs/ThrowingModuleImportsItself${minifySyntax ? "-minified" : ""}`, {
+      target: "bun",
+      minifySyntax,
+      minifyWhitespace: minifySyntax,
+      minifyIdentifiers: minifySyntax,
+      files: {
+        "/entry.cjs": `
+          try { require("./throws.cjs"); } catch {}
+          try { require("./throws.cjs"); } catch {}
+        `,
+        "/throws.cjs": `
+          console.log("runs");
+          import("./throws.cjs").catch(error => console.log(error.message));
+          throw new Error("thrown");
+        `,
+      },
+      run: { stdout: "runs\nruns\nruns\nthrown\nthrown\nthrown" },
+    });
+  }
+});

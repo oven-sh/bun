@@ -1,8 +1,9 @@
 //! `@__NO_SIDE_EFFECTS__` does not count for a function that can be replaced. The visit pass finds
 //! that out after it has removed the calls above the assignment, so the parse pass does, by name.
 
+use bun_ast::b::B;
 use bun_ast::symbol::{self, Symbol, follow_symbols};
-use bun_ast::{Expr, ExprData};
+use bun_ast::{Binding, Expr, ExprData};
 use bun_collections::HashMap;
 
 use crate::defines::Define;
@@ -12,10 +13,16 @@ use crate::p::P;
 pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
     calls_eval: bool,
+    gives_var_require_value: bool,
     names: Vec<&'a [u8]>,
 }
 
 impl Reassignments<'_> {
+    /// Whether a variable named `require` gets a value, in whichever scope it is.
+    pub(crate) fn assigns_require(&self) -> bool {
+        self.gives_var_require_value || self.names.contains(&b"require".as_slice())
+    }
+
     /// `symbols` are hoisted already.
     pub(crate) fn unmark_annotated_functions(self, symbols: &mut [Symbol], define: &Define) {
         if !self.has_annotated_function {
@@ -70,6 +77,27 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     pending.extend(e.properties.iter().filter_map(|it| it.value))
                 }
                 _ => self.note_assignment_to(&target),
+            }
+        }
+    }
+
+    /// For a `var` with an initializer, and the one of a for-in or for-of loop.
+    pub(crate) fn note_value_of_var(&mut self, binding: &Binding) {
+        match &binding.data {
+            B::BMissing(_) => {}
+            B::BIdentifier(id) => {
+                let is_require = self.load_name_from_ref(id.r#ref) == b"require";
+                self.reassignments.gives_var_require_value |= is_require;
+            }
+            B::BArray(array) => {
+                for item in array.items() {
+                    self.note_value_of_var(&item.binding);
+                }
+            }
+            B::BObject(object) => {
+                for property in object.properties() {
+                    self.note_value_of_var(&property.value);
+                }
             }
         }
     }

@@ -8,9 +8,7 @@ use bun_ptr::AliasableBox;
 
 use crate::js_threads::{self, alarms};
 use crate::webcore::WeakAbortSignal;
-use crate::{
-    CommonAbortReason, JSGlobalObject, JsResult, ScriptTimer, VirtualMachineRef as VirtualMachine,
-};
+use crate::{JSGlobalObject, JsResult, ScriptTimer, VirtualMachineRef as VirtualMachine};
 
 /// The timer of `AbortSignal.timeout()`.
 pub struct AbortSignalTimeout {
@@ -122,6 +120,6 @@ impl AbortSignalTimeout {
             return signal.cancel_timeout();
         }
         let _guard = vm.enter_event_loop_scope();
-        signal.signal(vm.global(), CommonAbortReason::Timeout);
+        signal.time_out(vm.global());
     }
 }

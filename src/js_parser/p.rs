@@ -243,6 +243,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
+    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    pub(crate) leaves_out_var_require: bool,
+    /// A `var require` that the file assigns.
+    pub(crate) assigned_var_require: Ref,
     pub(crate) module_ref: Ref,
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
@@ -2787,13 +2791,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // ECMAScript modules are always interpreted as strict mode. This has to be
         // done before "hoistSymbols" because strict mode can alter hoisting (!).
-        if self.esm_import_keyword.len > 0 {
+        // A line of the REPL becomes sloppy code, whatever it imports or awaits.
+        let becomes_sloppy = self.options.repl_mode;
+        if self.esm_import_keyword.len > 0 && !becomes_sloppy {
             self.module_scope_mut()
                 .recursive_set_strict_mode(js_ast::StrictModeKind::ImplicitStrictModeImport);
         } else if self.esm_export_keyword.len > 0 {
             self.module_scope_mut()
                 .recursive_set_strict_mode(js_ast::StrictModeKind::ImplicitStrictModeExport);
-        } else if self.top_level_await_keyword.len > 0 {
+        } else if self.top_level_await_keyword.len > 0 && !becomes_sloppy {
             self.module_scope_mut()
                 .recursive_set_strict_mode(js_ast::StrictModeKind::ImplicitStrictModeTopLevelAwait);
         }
@@ -2801,8 +2807,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
-        core::mem::take(&mut self.reassignments)
-            .unmark_annotated_functions(&mut self.symbols, self.define);
+        let reassignments = core::mem::take(&mut self.reassignments);
+        let var_require = self.find_var_of_module(b"require");
+        let assigns_require = var_require.is_some() && reassignments.assigns_require();
+        reassignments.unmark_annotated_functions(&mut self.symbols, self.define);
 
         let mut generated_symbols_count: u32 = 3;
 
@@ -2823,11 +2831,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.declare_exports_and_module();
 
-        self.require_ref = self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require");
-        self.dirname_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname");
-        self.filename_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename");
+        // In Node.js these are parameters, and a `var` of the same name keeps the value of a parameter.
+        self.require_ref = match var_require {
+            Some(var) if !assigns_require => {
+                self.symbols[var.inner_index() as usize].kind = js_ast::symbol::Kind::Unbound;
+                self.leaves_out_var_require = true;
+                var
+            }
+            _ => {
+                self.assigned_var_require = var_require.unwrap_or(Ref::NONE);
+                self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require")
+            }
+        };
+        self.dirname_ref = match self.find_var_of_module(b"__dirname") {
+            Some(var) => var,
+            None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname"),
+        };
+        self.filename_ref = match self.find_var_of_module(b"__filename") {
+            Some(var) => var,
+            None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename"),
+        };
 
         if self.options.features.react_fast_refresh {
             self.react_refresh.create_signature_ref =
@@ -4282,6 +4305,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn is_strict_mode_output_format(&self) -> bool {
         self.options.bundle && self.options.output_format.is_esm()
+    }
+
+    pub(crate) fn is_var_require(&self, ref_: Ref) -> bool {
+        let link = self.symbols[ref_.inner_index() as usize].link.get();
+        ref_.eql(self.require_ref) || link.eql(self.require_ref)
+    }
+
+    /// The `var` of that name at the top level of a CommonJS module in a bundle.
+    fn find_var_of_module(&self, name: &'static [u8]) -> Option<Ref> {
+        if !self.options.bundle
+            || self.has_es_module_syntax
+            || self.options.module_type == options::ModuleType::Esm
+        {
+            return None;
+        }
+        let name_hash = Scope::get_member_hash(name);
+        let member = self.module_scope().get_member_with_hash(name, name_hash)?;
+        let symbol = &self.symbols[member.ref_.inner_index() as usize];
+        (symbol.kind == js_ast::symbol::Kind::Hoisted).then_some(member.ref_)
     }
 
     /// Declare an ambient symbol resolvable BY NAME via [`Self::find_symbol`]
@@ -8606,6 +8648,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             metadata_use_counts: Default::default(),
             exports_ref: Ref::NONE,
             require_ref: Ref::NONE,
+            leaves_out_var_require: false,
+            assigned_var_require: Ref::NONE,
             module_ref: Ref::NONE,
             filename_ref: Ref::NONE,
             dirname_ref: Ref::NONE,

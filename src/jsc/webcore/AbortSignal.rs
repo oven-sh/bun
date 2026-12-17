@@ -474,6 +474,15 @@ impl AbortSignal {
         }
     }
 
+    /// In the async context that `AbortSignal.timeout()` was called in.
+    pub(crate) fn time_out(&self, global: &JSGlobalObject) {
+        JsScope::of(global, |cx| {
+            let object = self.object(&cx.heap);
+            let stores = object.and_then(|it| js::async_context(it, &cx.heap));
+            cx.with_async_context(stores, |_| self.signal(global, CommonAbortReason::Timeout));
+        });
+    }
+
     pub(super) fn abort_for(&self, cx: &mut JsScope<'_>, reason: CommonAbortReason) -> Outcome {
         if self.aborted() {
             return Ok(());
@@ -817,7 +826,11 @@ impl AbortSignalRef {
         let weak = WeakAbortSignal(Weak::clone(&signal.this));
         let timeout = ArmedTimeout::new(weak, milliseconds);
         signal.links().timeout.replace(Some(timeout));
-        signal.object_in(heap)
+        let object = signal.object_in(heap);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(object, heap, stores);
+        }
+        object
     }
 
     pub(crate) fn any<'a>(cx: &mut JsScope<'a>, signals: JsLocal<'a>) -> Result<'a, Object<'a>> {

@@ -166,7 +166,7 @@ test("cyclic imports with async dependencies should generate async wrappers", as
     await Promise.resolve();
     AsyncEntryPoint();
 
-    //# debugId=B15FFD9F5198688564756E2164756E21
+    //# debugId=463D197729D6B6EF64756E2164756E21
     //# sourceMappingURL=entryBuild.js.map
     "
   `);

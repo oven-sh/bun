@@ -1892,6 +1892,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
             to_esm_ref,
             to_commonjs_ref,
+            import_once_ref: self.runtime_function(b"__importOnce"),
             module_preload_ref: if self.module_preload() {
                 self.preload_runtime_ref
             } else {
@@ -4129,14 +4130,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module, or of an `import()`ed file with exports of one, exports its namespace object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,
     ) -> bool {
-        meta_flags.needs_synthetic_default_export
-            && meta_flags.wrap != WrapKind::Cjs
-            && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+        meta_flags.default_export_is_namespace
+            || (meta_flags.needs_synthetic_default_export
+                && meta_flags.wrap != WrapKind::Cjs
+                && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
     }
 
     /// Resolves every named import in one file to its matching export,

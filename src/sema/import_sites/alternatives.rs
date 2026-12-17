@@ -50,6 +50,9 @@ const MOST_VALUES_JOINED: usize = 256;
 /// The same of a variable. Every mention of it makes a path of each.
 const MOST_VALUES_ASSIGNED: usize = 16;
 const MOST_VALUES_KEPT_FOR_READ: usize = 64;
+/// Where something may hold more objects, they are followed as one that has what any of them has: every mention of it
+/// would look into each.
+const MOST_SEPARATE_OBJECTS: usize = 16;
 const MOST_STORES_FOLLOWED: u32 = 1 << 16;
 /// How many expressions of one file are followed for what other code passes or makes.
 const MOST_PASSED_IN_FILE: u32 = 1 << 16;
@@ -777,6 +780,7 @@ struct Followed {
     values: Option<Values>,
     open_parameter: Option<OpenParameter>,
     reads_data_file: bool,
+    meets_stand_in: bool,
 }
 
 /// The shallowest variable and function in progress that an evaluation has met.
@@ -836,12 +840,19 @@ struct Findings {
         FxHashMap<ExprId, Option<Rc<FxHashSet<Vec<u8>>>>>,
     stored_under_keys: FxHashMap<ExprId, StoredUnderKeys>,
     stores_known: FxHashSet<(ExprId, ExprId)>,
+    /// The object literals that are followed as another one.
+    joined_into: FxHashMap<ExprId, ExprId>,
+    /// The literals that were joined into each of those.
+    joined_from: FxHashMap<ExprId, Vec<ExprId>>,
+    stores_split: FxHashMap<SymbolId, Rc<StoresOfVariable>>,
     /// By the object literal, and whether what is passed is followed.
     written_by_key: FxHashMap<(ExprId, bool), Option<Rc<WrittenByKey>>>,
     /// The expressions that were left where following this used them all up.
     ran_out_from: FxHashMap<(u32, FollowedKey), u32>,
     calls_of_resolvers: RefCell<FxHashMap<Vec<u8>, CallsUnderName>>,
     passed_spent: u32,
+    /// The parameters that the findings were made from. They don't hold for a caller that is the stand-in for one of them.
+    met_parameters: FxHashSet<SymbolId>,
 }
 
 /// What an object literal writes, as far as its syntax and constants tell.
@@ -857,6 +868,18 @@ struct WrittenByKey {
 struct StoredUnderKeys {
     in_order: Vec<(Vec<u8>, ExprId)>,
     by_key: FxHashMap<Vec<u8>, Vec<ExprId>>,
+}
+
+/// The stores into a variable.
+struct StoresOfVariable {
+    /// The object literals that are only reachable through the variable.
+    objects: Vec<Held>,
+    /// The other object literals.
+    objects_passed_elsewhere: Vec<ExprId>,
+    /// The indices of the other stores.
+    others: Vec<usize>,
+    /// The declarations behind the first one are `var name;`.
+    has_empty_redeclarations: bool,
 }
 
 #[derive(Default)]
@@ -897,6 +920,7 @@ struct Follower<'i, 'a, 's> {
     unchecked: Vec<SymbolId>,
     not_kept_since: Vec<SymbolId>,
     stored_since: Vec<(ExprId, ExprId)>,
+    joined_since: Vec<ExprId>,
     met_in_progress: MetInProgress,
     visited: FxHashSet<FollowedKey>,
     revisits_left: u32,
@@ -913,7 +937,7 @@ struct Follower<'i, 'a, 's> {
     passed_left: u32,
     is_following_passed: bool,
     failed_while_passed: FxHashSet<(u32, FollowedKey)>,
-    found_while_passed: FxHashMap<ExprId, Option<Values>>,
+    found_while_passed: FxHashMap<ExprId, (Option<Values>, bool)>,
     followed_while_in_progress: FxHashMap<(u32, FollowedKey), (Followed, u128)>,
     functions_in_progress: Vec<FnId>,
     /// Each was reached from the previous one by evaluating only expressions of that call.
@@ -925,7 +949,12 @@ struct Follower<'i, 'a, 's> {
     folder: Folder,
     open_parameters: Vec<OpenParameter>,
     stand_in: Option<StandIn>,
+    has_met_stand_in: Cell<bool>,
+    /// The findings hold for this stand-in only.
+    findings_need_stand_in: bool,
     asked_who_takes: FxHashMap<(ExprId, u32), bool>,
+    /// What `values_of_objects_passed_elsewhere` found, for as long as the answers in `asked_who_takes` stand.
+    objects_passed_elsewhere: FxHashMap<SymbolId, Values>,
     asked_while_open: Vec<(ExprId, u32)>,
     shallowest_being_asked: FxHashMap<ExprId, u32>,
     functions_whose_answers_are_asked: Vec<(FnId, u32)>,
@@ -997,6 +1026,7 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             unchecked: Vec::new(),
             not_kept_since: Vec::new(),
             stored_since: Vec::new(),
+            joined_since: Vec::new(),
             met_in_progress: MetInProgress::NONE,
             visited: FxHashSet::default(),
             revisits_left: max_revisited_expressions(inputs.hir, written_names.5.get()),
@@ -1021,7 +1051,10 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             folder,
             open_parameters: Vec::new(),
             stand_in: None,
+            has_met_stand_in: Cell::new(false),
+            findings_need_stand_in: false,
             asked_who_takes: FxHashMap::default(),
+            objects_passed_elsewhere: FxHashMap::default(),
             asked_while_open: Vec::new(),
             shallowest_being_asked: FxHashMap::default(),
             functions_whose_answers_are_asked: Vec::new(),
@@ -1280,15 +1313,32 @@ pub(super) fn find_caller_relative_alternatives(
     let of_any_caller = Follower::new(inputs, written_names, data_file_queries, false, folder);
     let folder = Folder::OfCaller;
     let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
-    if let Some(findings) = findings_of_file.0.borrow().get(&of_any_caller.mode()) {
-        (follower.findings.kept_as_written).clone_from(&findings.kept_as_written);
-    }
     follower.stand_in = Some(StandIn {
         parameter,
         property,
     });
     follower.keeps_known_alternatives = true;
-    find_alternatives_with(&mut follower, argument)
+    let mode = follower.mode();
+    let mut findings = findings_of_file.0.borrow_mut();
+    let kept_as_written = match findings.get(&of_any_caller.mode()) {
+        Some(of_any_caller) if !findings.contains_key(&mode) => {
+            of_any_caller.kept_as_written.clone()
+        }
+        _ => FxHashSet::default(),
+    };
+    let of_callers = findings.entry(mode).or_default();
+    of_callers.kept_as_written.extend(kept_as_written);
+    of_callers.passed_spent = 0;
+    match of_callers.met_parameters.contains(&parameter) {
+        true => (follower.findings.kept_as_written).clone_from(&of_callers.kept_as_written),
+        false => follower.findings_of_file = Some(findings_of_file),
+    }
+    drop(findings);
+    let found = find_alternatives_with(&mut follower, argument);
+    if follower.findings_need_stand_in && follower.findings_of_file.is_some() {
+        findings_of_file.0.borrow_mut().remove(&mode);
+    }
+    found
 }
 
 /// Methods of a list that hand each element to their callback.
@@ -1532,6 +1582,7 @@ impl Follower<'_, '_, '_> {
 
     fn values_once_settled(&mut self, argument: ExprId) -> Option<Values> {
         loop {
+            let joined_before = self.joined_since.len();
             self.passed_left = EXPRESSIONS_FOLLOWED_IN_ANY_FILE;
             self.failed_while_passed.clear();
             self.found_while_passed.clear();
@@ -1539,15 +1590,23 @@ impl Follower<'_, '_, '_> {
                 true => self.values_of_elements(argument),
                 false => self.values_of(argument),
             };
+            if self.joined_since.len() != joined_before && !self.was_ever_exhausted.get() {
+                self.forget_assumptions();
+                self.unchecked.clear();
+                continue;
+            }
             let known_before = (self.not_kept_since.len(), self.stored_since.len());
             while let Some(symbol) = self.unchecked.pop() {
+                self.has_met_stand_in.set(false);
                 if !self.is_kept_as_written(symbol)
                     && self.findings.not_kept_as_written.insert(symbol)
                 {
                     self.not_kept_since.push(symbol);
                 }
+                self.note_finding();
             }
-            let is_settled = (self.not_kept_since.len(), self.stored_since.len()) == known_before;
+            let is_settled = (self.not_kept_since.len(), self.stored_since.len()) == known_before
+                && self.joined_since.len() == joined_before;
             if self.was_ever_exhausted.get() {
                 self.forget_unsettled();
                 // What was taken to be kept as written needs no proof there.
@@ -1569,6 +1628,7 @@ impl Follower<'_, '_, '_> {
         self.followed.clear();
         self.kept_as_written.clear();
         self.asked_who_takes.clear();
+        self.objects_passed_elsewhere.clear();
         self.findings
             .objects_asked_whether_their_functions_see_them
             .clear();
@@ -1576,11 +1636,13 @@ impl Follower<'_, '_, '_> {
 
     fn settle(&mut self) {
         let findings = &mut self.findings;
-        findings.followed.extend(self.followed.drain());
+        let followed = self.followed.drain();
+        (findings.followed).extend(followed.filter(|it| !it.1.meets_stand_in));
         (findings.kept_as_written).extend(self.kept_as_written.drain());
         (findings.asked_who_takes).extend(self.asked_who_takes.drain());
         self.not_kept_since.clear();
         self.stored_since.clear();
+        self.joined_since.clear();
     }
 
     fn forget_unsettled(&mut self) {
@@ -1597,6 +1659,16 @@ impl Follower<'_, '_, '_> {
                 values.pop();
             }
         }
+        // They stay joined, with the properties that each is written with.
+        for literal in std::mem::take(&mut self.joined_since) {
+            if let Some(&into) = self.findings.joined_into.get(&literal) {
+                let written = self.find_plain_properties(literal).unwrap_or_default();
+                for (key, value) in written {
+                    self.add_store(into, &key, value);
+                }
+            }
+        }
+        self.stored_since.clear();
     }
 
     fn text_of(&self, constant: Constant) -> Option<Text> {
@@ -1714,6 +1786,10 @@ impl Follower<'_, '_, '_> {
         self.inputs.decisions.is_dead_expr(e)
     }
 
+    fn note_finding(&mut self) {
+        self.findings_need_stand_in |= self.has_met_stand_in.get();
+    }
+
     fn note_run_out(&self) {
         self.has_run_out.set(true);
         self.was_ever_exhausted.set(true);
@@ -1780,13 +1856,16 @@ impl Follower<'_, '_, '_> {
     /// What has no values without what is passed. Each expression is tried once.
     fn values_passed_to(&mut self, e: ExprId) -> Option<Values> {
         if let Some(found) = self.found_while_passed.get(&e) {
-            return found.clone();
+            self.has_met_stand_in
+                .set(self.has_met_stand_in.get() || found.1);
+            return found.0.clone();
         }
         let values = self.follow_passed(&mut |follower| follower.values_of_written(e));
         let is_itself = |value: &Held| matches!(value, Held::Itself(_) | Held::BelowItself(_));
         let is_apart = values.as_ref().is_none_or(|it| !it.iter().any(is_itself));
         if is_apart && self.calls_in_progress.is_empty() {
-            self.found_while_passed.insert(e, values.clone());
+            let found = (values.clone(), self.has_met_stand_in.get());
+            self.found_while_passed.insert(e, found);
         }
         values
     }
@@ -1841,6 +1920,7 @@ impl Follower<'_, '_, '_> {
 
     fn follow_once(&mut self, key: (u32, FollowedKey), mention: ExprId) -> Option<Values> {
         if self.is_following_passed && self.failed_while_passed.contains(&key) {
+            self.has_met_stand_in.set(self.stand_in.is_some());
             return None;
         }
         // What has no values may have some of what is passed.
@@ -1851,6 +1931,9 @@ impl Follower<'_, '_, '_> {
             if followed.reads_data_file {
                 self.has_read_data_file.set(true);
             }
+            if followed.meets_stand_in {
+                self.has_met_stand_in.set(true);
+            }
             return followed.values.clone();
         }
         if self.count_open_questions() == 0
@@ -1860,6 +1943,9 @@ impl Follower<'_, '_, '_> {
             self.open_parameters.extend(followed.open_parameter);
             if followed.reads_data_file {
                 self.has_read_data_file.set(true);
+            }
+            if followed.meets_stand_in {
+                self.has_met_stand_in.set(true);
             }
             self.met_in_progress.places |= met;
             return followed.values.clone();
@@ -1888,6 +1974,7 @@ impl Follower<'_, '_, '_> {
         let met_before = std::mem::replace(&mut self.met_in_progress, MetInProgress::NONE);
         let had_run_out = self.has_run_out.replace(false);
         let did_read_data_file = self.has_read_data_file.replace(false);
+        let had_met_stand_in = self.has_met_stand_in.replace(false);
         let did_read_kept_objects = self.has_read_kept_objects.replace(false);
         let values = match key.1 {
             FollowedKey::Expr(written) => self.values_of_written(written),
@@ -1898,6 +1985,7 @@ impl Follower<'_, '_, '_> {
         };
         let values =
             values.filter(|it| !self.is_following_passed || it.len() <= MOST_VALUES_JOINED);
+        let values = values.map(|it| self.join_objects(it));
         let met = self.met_in_progress;
         let met_around = match variables < MetInProgress::DEEPEST {
             true => met.places & ((1 << variables) - 1),
@@ -1922,6 +2010,7 @@ impl Follower<'_, '_, '_> {
                 values: values.clone(),
                 open_parameter: self.open_parameters.get(opened).copied(),
                 reads_data_file: self.has_read_data_file.get(),
+                meets_stand_in: self.has_met_stand_in.get(),
             };
             match depends_only_on_itself {
                 true => {
@@ -1930,7 +2019,11 @@ impl Follower<'_, '_, '_> {
                 false => self.keep_while_in_progress(key, followed, met_around),
             }
         }
-        if depends_only_on_itself && self.expressions_left.get() == 0 && !self.is_following_passed {
+        if depends_only_on_itself
+            && self.expressions_left.get() == 0
+            && !self.is_following_passed
+            && !self.has_met_stand_in.get()
+        {
             let left = self.findings.ran_out_from.entry(key).or_default();
             *left = left_before.max(*left);
         }
@@ -1944,6 +2037,8 @@ impl Follower<'_, '_, '_> {
         self.has_run_out.set(had_run_out || self.has_run_out.get());
         self.has_read_data_file
             .set(did_read_data_file || self.has_read_data_file.get());
+        self.has_met_stand_in
+            .set(had_met_stand_in || self.has_met_stand_in.get());
         values
     }
 
@@ -2092,7 +2187,10 @@ impl Follower<'_, '_, '_> {
             ExprKind::New(call) => self.values_of_new_url(hir[call]),
             ExprKind::TaggedTemplate(call) => self.values_of_raw_template(call),
             ExprKind::Array(items) => self.values_of_list(items),
-            ExprKind::Object(_) => Some(vec![Held::Object(e)]),
+            ExprKind::Object(_) => {
+                let joined = self.findings.joined_into.get(&e);
+                Some(vec![Held::Object(joined.copied().unwrap_or(e))])
+            }
             ExprKind::Fn(function) => Some(vec![Held::Function(function)]),
             ExprKind::ImportMeta if self.trusts_import_meta && self.folder == Folder::OfFile => {
                 Some(vec![Held::ImportMeta])
@@ -2613,12 +2711,16 @@ impl Follower<'_, '_, '_> {
         if let Some(stand_in) = self.stand_in
             && stand_in.parameter == symbol
         {
+            self.has_met_stand_in.set(true);
             let text = match self.folder {
                 Folder::OfFile | Folder::WorkingDirectory => Text::whole(STAND_IN),
                 Folder::OfCaller if stand_in.property.is_some() => return None,
                 Folder::OfCaller => caller_url_placeholder(),
             };
             return Some(vec![Held::Text(text)]);
+        }
+        if self.stand_in.is_some() && bound.binding_kind(symbol) == BindingKind::Parameter {
+            self.findings.met_parameters.insert(symbol);
         }
         let mut in_progress = self.places_in_progress.iter();
         if let Some(place) = in_progress.position(|it| it.place == Place::Variable(symbol)) {
@@ -3286,12 +3388,20 @@ impl Follower<'_, '_, '_> {
                 Distinct::from(declared.or_else(|| skips_unknown.then(Values::new))?)
             }
         };
-        for declaration in declared_again {
-            let &Decl::Var(pattern) = declaration else {
-                return None;
-            };
-            for value in self.values_of_declaration(symbol, pattern)? {
-                add(&mut values, value);
+        let split = match overwriting {
+            None => Some(self.split_stores(symbol, declared_again)),
+            Some(_) => None,
+        };
+        if split.as_ref().is_some_and(|it| it.has_empty_redeclarations) {
+            add(&mut values, Held::Primitive(Constant::Undefined));
+        } else {
+            for declaration in declared_again {
+                let &Decl::Var(pattern) = declaration else {
+                    return None;
+                };
+                for value in self.values_of_declaration(symbol, pattern)? {
+                    add(&mut values, value);
+                }
             }
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
@@ -3304,7 +3414,20 @@ impl Follower<'_, '_, '_> {
             values = Distinct::from(held.collect::<Values>());
         }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
-        for store in bound.stores_to(symbol) {
+        let all_stores = bound.stores_to(symbol);
+        let followed = match &split {
+            Some(split) => {
+                for object in &split.objects {
+                    add(&mut values, object.clone());
+                }
+                for object in self.values_of_objects_passed_elsewhere(symbol, split)? {
+                    add(&mut values, object);
+                }
+                split.others.clone()
+            }
+            None => (0..all_stores.len()).collect(),
+        };
+        for store in followed.into_iter().map(|it| &all_stores[it]) {
             if self.is_dead(store.target) {
                 continue;
             }
@@ -3360,6 +3483,116 @@ impl Follower<'_, '_, '_> {
         let values = self.add_entries_set(symbol, values.all);
         let values = self.add_pushed_values(symbol, pattern, values)?;
         self.add_values_added_to_set(symbol, values)
+    }
+
+    fn split_stores(&mut self, symbol: SymbolId, declared_again: &[Decl]) -> Rc<StoresOfVariable> {
+        if let Some(split) = self.findings.stores_split.get(&symbol) {
+            return Rc::clone(split);
+        }
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let is_empty = |declaration: &Decl| match *declaration {
+            Decl::Var(pattern) => match bound.pat_parent[pattern.idx()] {
+                PatParent::Var(declaration) => {
+                    let list = bound.parent_of_stmt(bound.var_stmt[declaration.idx()]);
+                    hir[declaration].init.is_none()
+                        && matches!(list, Parent::File | Parent::FnBody(_))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let mut objects: Distinct<Held> = Distinct::new();
+        let mut objects_passed_elsewhere = Vec::new();
+        let mut others = Vec::new();
+        for (index, store) in bound.stores_to(symbol).iter().enumerate() {
+            let is_plain = matches!(
+                store.kind,
+                StoreKind::Assign
+                    | StoreKind::CompoundAssign(BinOp::Or | BinOp::And | BinOp::Nullish)
+            );
+            let stored = match bound.parent_of_expr(self.outermost_cast(store.target)) {
+                Parent::Expr(assignment) if is_plain => match expr_kind(hir, assignment) {
+                    Some(ExprKind::Assign { value, .. }) => Some(hir.skip_type_assertions(value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match stored.filter(|&it| matches!(expr_kind(hir, it), Some(ExprKind::Object(_)))) {
+                Some(literal)
+                    if !self.is_dead(store.target)
+                        && !self.is_only_reachable_through(literal, symbol) =>
+                {
+                    objects_passed_elsewhere.push(literal);
+                }
+                Some(literal) if !self.is_dead(store.target) => {
+                    let joined = self.findings.joined_into.get(&literal);
+                    add(
+                        &mut objects,
+                        Held::Object(joined.copied().unwrap_or(literal)),
+                    );
+                }
+                _ => others.push(index),
+            }
+        }
+        let split = Rc::new(StoresOfVariable {
+            objects: objects.all,
+            objects_passed_elsewhere,
+            others,
+            has_empty_redeclarations: !declared_again.is_empty()
+                && declared_again.iter().all(is_empty),
+        });
+        self.findings.stores_split.insert(symbol, Rc::clone(&split));
+        split
+    }
+
+    /// Such as the `{}` in `symbol || (symbol = {})`: whoever gets it has read `symbol`.
+    fn is_only_reachable_through(&self, literal: ExprId, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let is_symbol =
+            |name: ExprId| bound.binding(hir.skip_type_assertions(name)) == Binding::Symbol(symbol);
+        let Parent::Expr(assignment) = bound.parent_of_expr(self.outermost_cast(literal)) else {
+            return false;
+        };
+        let ExprKind::Assign { op, target, .. } = hir[assignment].kind else {
+            return false;
+        };
+        if !is_symbol(target) {
+            return false;
+        }
+        if matches!(op, Some(BinOp::Or | BinOp::And | BinOp::Nullish)) {
+            return true;
+        }
+        let assigned = self.outermost_cast(assignment);
+        match bound.parent_of_expr(assigned) {
+            Parent::Stmt(statement) => matches!(hir[statement].kind, StmtKind::Expr(_)),
+            Parent::Expr(test) => {
+                matches!(hir[test].kind, ExprKind::Binary { op: BinOp::Or | BinOp::Nullish, left, right }
+                    if right == assigned && is_symbol(left))
+            }
+            _ => false,
+        }
+    }
+
+    fn values_of_objects_passed_elsewhere(
+        &mut self,
+        symbol: SymbolId,
+        stores: &StoresOfVariable,
+    ) -> Option<Values> {
+        let is_known = !self.takes_all_as_written && !self.is_following_passed;
+        if is_known && let Some(values) = self.objects_passed_elsewhere.get(&symbol) {
+            return Some(values.clone());
+        }
+        let mut values = Distinct::new();
+        for &literal in &stores.objects_passed_elsewhere {
+            for value in self.values_of_alternative(literal)? {
+                add(&mut values, value);
+            }
+        }
+        if is_known && !self.has_run_out.get() {
+            self.objects_passed_elsewhere
+                .insert(symbol, values.all.clone());
+        }
+        Some(values.all)
     }
 
     /// What the variable `symbol` holds, if its assignments are made of what it held or its declaration is unknown.
@@ -3465,6 +3698,7 @@ impl Follower<'_, '_, '_> {
             && bound.binding(source) == Binding::Symbol(stand_in.parameter)
             && bound.stores_to(symbol).is_empty()
         {
+            self.has_met_stand_in.set(true);
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }
         let opened = self.open_parameters.len();
@@ -4198,6 +4432,9 @@ impl Follower<'_, '_, '_> {
             None => self.shallowest_being_asked.remove(&e),
         };
         if !is_asked {
+            if !self.needs_no_contents_proof() {
+                self.objects_passed_elsewhere.clear();
+            }
             for leaned in self.asked_while_open.drain(begun..) {
                 if self.asked_who_takes.get(&leaned) == Some(&true) {
                     self.asked_who_takes.remove(&leaned);
@@ -4207,6 +4444,7 @@ impl Follower<'_, '_, '_> {
             self.asked_while_open.clear();
         }
         self.asked_who_takes.insert((e, layers), is_asked);
+        self.note_finding();
         is_asked
     }
 
@@ -4991,9 +5229,98 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn join_objects(&mut self, values: Values) -> Values {
+        if values.len() <= MOST_SEPARATE_OBJECTS {
+            return values;
+        }
+        let joined_into = &self.findings.joined_into;
+        let mut objects: Distinct<ExprId> = Distinct::new();
+        for held in &values {
+            if let Held::Object(literal) = held {
+                objects.add(joined_into.get(literal).copied().unwrap_or(*literal));
+            }
+        }
+        if objects.len() > MOST_SEPARATE_OBJECTS {
+            let joined_from = &self.findings.joined_from;
+            let mut into = (objects.iter().copied()).find(|it| joined_from.contains_key(it));
+            for &literal in objects.iter() {
+                if into == Some(literal) {
+                    continue;
+                }
+                let Some(written) = self.find_plain_properties(literal) else {
+                    continue;
+                };
+                match into {
+                    None => into = Some(literal),
+                    Some(into) => self.join_object(literal, into, written),
+                }
+            }
+        }
+        let joined_into = &self.findings.joined_into;
+        let mut all = Distinct::new();
+        for held in values {
+            let held = match held {
+                Held::Object(literal) => {
+                    Held::Object(joined_into.get(&literal).copied().unwrap_or(literal))
+                }
+                held => held,
+            };
+            add(&mut all, held);
+        }
+        all.all
+    }
+
+    fn join_object(&mut self, literal: ExprId, into: ExprId, written: Vec<(Vec<u8>, ExprId)>) {
+        let stored = self.findings.stored_under_keys.get(&literal);
+        let stored = stored.map_or_else(Vec::new, |it| it.in_order.clone());
+        for (key, value) in written.into_iter().chain(stored) {
+            self.add_store(into, &key, value);
+        }
+        let findings = &mut self.findings;
+        let mut joined = findings.joined_from.remove(&literal).unwrap_or_default();
+        joined.push(literal);
+        for &it in &joined {
+            findings.joined_into.insert(it, into);
+        }
+        self.findings_need_stand_in |= self.has_met_stand_in.get();
+        self.joined_since.extend(&joined);
+        (findings.joined_from.entry(into).or_default()).extend(joined);
+        // They may lean on what the two held apart.
+        findings.followed.clear();
+        findings.stores_split.clear();
+        self.objects_passed_elsewhere.clear();
+    }
+
+    fn is_joined_into(&self, literal: ExprId) -> bool {
+        self.findings.joined_from.contains_key(&literal)
+    }
+
+    /// `None` if another object can't have them too.
+    fn find_plain_properties(&self, literal: ExprId) -> Option<Vec<(Vec<u8>, ExprId)>> {
+        let &ScanInputs { hir, atoms, .. } = self.inputs;
+        let Some(ExprKind::Object(properties)) = expr_kind(hir, literal) else {
+            return None;
+        };
+        let properties = properties.iter().map(|id| {
+            let property = &hir[id];
+            let is_plain = matches!(
+                property.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Method
+            );
+            let PropKey::Name(name) = hir.runtime_property_key(id) else {
+                return None;
+            };
+            let key = atoms.bytes(name);
+            let is_own = !is_proto_setter(property) && !matches!(key, b"toString" | b"valueOf");
+            (is_plain && is_own).then(|| (key.to_vec(), property.value))
+        });
+        properties.collect()
+    }
+
     fn add_store(&mut self, literal: ExprId, key: &[u8], value: ExprId) {
         if self.findings.stores_known.insert((literal, value)) {
             self.stored_since.push((literal, value));
+            self.note_finding();
             let stored = self.findings.stored_under_keys.entry(literal).or_default();
             stored.in_order.push((key.to_vec(), value));
             (stored.by_key.entry(key.to_vec()).or_default()).push(value);
@@ -5081,21 +5408,21 @@ impl Follower<'_, '_, '_> {
                         written.contains(key) || !may_change_or_hand_on_its_object(key)
                     });
                 }
-                let Some(written) = self.properties_of(literal) else {
-                    return false;
-                };
-                read.iter().all(|key| {
-                    let mut under_key = written.iter().filter(|it| it.0 == *key).peekable();
-                    match under_key.peek() {
-                        Some(_) => under_key.all(|it| {
-                            self.values_of(it.1).is_some_and(|named| {
+                self.lists_what_it_writes(literal)
+                    && read.iter().all(|key| {
+                        let Some(under_key) = self.values_under_key(literal, key) else {
+                            return false;
+                        };
+                        if under_key.is_empty() {
+                            return !may_change_or_hand_on_its_object(key);
+                        }
+                        under_key.into_iter().all(|value| {
+                            self.values_of(value).is_some_and(|named| {
                                 let mut named = named.iter();
                                 named.all(|it| self.cannot_change_what_it_is_called_on(it))
                             })
-                        }),
-                        None => !may_change_or_hand_on_its_object(key),
-                    }
-                })
+                        })
+                    })
             }
             Held::List(places) => {
                 let is_blind = |key: &Vec<u8>| {
@@ -5149,6 +5476,9 @@ impl Follower<'_, '_, '_> {
         &mut self,
         literal: ExprId,
     ) -> Option<Rc<FxHashSet<Vec<u8>>>> {
+        if self.is_joined_into(literal) {
+            return None;
+        }
         if let Some(known) = self
             .findings
             .objects_asked_whether_their_functions_see_them
@@ -5172,6 +5502,7 @@ impl Follower<'_, '_, '_> {
         self.findings
             .objects_asked_whether_their_functions_see_them
             .insert(literal, keys.clone());
+        self.note_finding();
         keys
     }
 
@@ -5332,6 +5663,7 @@ impl Follower<'_, '_, '_> {
             && stand_in.property == Some(name)
             && self.inputs.bound.binding(object) == Binding::Symbol(stand_in.parameter)
         {
+            self.has_met_stand_in.set(true);
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }
         if let Some(values) = self.values_of_field_of_class_written_here(object, key) {
@@ -6307,6 +6639,9 @@ impl Follower<'_, '_, '_> {
     /// The stores by their place in the text, if each runs at most once and in that order for each time the literal is made.
     /// What a file does itself it does once, also to an object that a function makes.
     fn order_stores(&self, literal: ExprId, held: &[ExprId]) -> Option<Vec<ExprId>> {
+        if self.is_joined_into(literal) {
+            return None;
+        }
         let hir = self.inputs.hir;
         let around = hir[literal].pos..hir[literal].end;
         let holder = self.find_holder_without_loop(literal);
@@ -7223,7 +7558,7 @@ impl Follower<'_, '_, '_> {
 
     fn find_export_of_path(&self, e: ExprId) -> Option<Atom> {
         let &ScanInputs { hir, atoms, .. } = self.inputs;
-        let known = Some(match self.keeps_known_alternatives {
+        let known = Some(match self.passes_wrappers() {
             true => &self.written_names.8,
             false => &self.written_names.1,
         });
@@ -7264,7 +7599,12 @@ impl Follower<'_, '_, '_> {
         names: &[&[u8]],
         known: Option<&MembersBehindNames>,
     ) -> Option<Atom> {
-        self.find_export_passing(callee, names, known, self.keeps_known_alternatives)
+        self.find_export_passing(callee, names, known, self.passes_wrappers())
+    }
+
+    /// What a wrapper makes of a module is taken on trust: `wildcard(require("path")).join`.
+    fn passes_wrappers(&self) -> bool {
+        self.keeps_known_alternatives || self.trusts_import_meta
     }
 
     fn find_export_passing(

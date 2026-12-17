@@ -278,7 +278,7 @@ export interface Answer extends Record<Column, string> {
   );
 
   test(
-    "lists the files whose text is compiled",
+    "lists the files that are read for the texts of new Function()",
     () =>
       slot(async () => {
         const text = (number: number) => `return n + ${number}; // text ${number}\n`;
@@ -297,7 +297,7 @@ exports.third = new Function("n", text("./third.txt"));
         });
         const folder = String(dir).replaceAll("\\", "/");
         // On Windows a path begins with a drive, and the build evaluates no text out of a file that is named that way.
-        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/two.txt"];
+        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/only-read.txt", "beside/two.txt"];
         const program = isWindows
           ? `console.log(third(1));\n`
           : `const one = new Function("n", readFileSync(import.meta.require.resolve("${folder}/beside/one.txt"), "utf8"));
@@ -341,7 +341,7 @@ console.log(one(1), two(1), third(1), read.length);
 
   // On Windows the build evaluates no text out of a file that is named by its whole path.
   test.skipIf(isWindows)(
-    "lists every file that gives a text, however many give the same one",
+    "lists every file that gives a text or decides on one, however many give the same one",
     () =>
       slot(async () => {
         const text = "return n + 1;\n";
@@ -350,6 +350,7 @@ console.log(one(1), two(1), third(1), read.length);
           "dir/b.txt": text,
           "dir/c.txt": text,
           "dir/unused.txt": text,
+          "dir/bytes.bin": Buffer.from([122, 122, 255, 128]),
           "other/a.txt": "return n + 10;\n",
           "other/inner/empty.txt": "",
           "other/linked.txt": text,
@@ -369,6 +370,22 @@ console.log(keep("${folder}/dir/a.txt")(1), keep("${folder}/dir/b.txt")(1));
 `;
         const constant = `${start}const build = code => new Function("n", code);
 console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)})(1));
+`;
+        const either = `${start}const build = code => new Function("n", code);
+const first = text("${folder}/dir/a.txt");
+console.log((first ? build(first) : build(text("${folder}/dir/b.txt")))(1));
+`;
+        const compared = `${start}const build = code => new Function("n", code);
+const first = text("${folder}/dir/a.txt");
+let last;
+for (const letter of ["r", "x"]) if (first[0] === letter) last = build("/*" + letter + "*/ return n + 1");
+console.log(last(1));
+`;
+        const ruledOut = `${start}const build = code => new Function("n", code);
+console.log(text("${folder}/dir/a.txt")[0] === "x" ? build("return n + 1")(1) : "none");
+`;
+        const measured = `${start}const build = code => new Function("n", code);
+console.log(build("return n + " + text("${folder}/dir/bytes.bin").length)(1));
 `;
         const cases: Record<string, { source: string; listed: string[]; printed: string }> = {
           "two-spellings": {
@@ -392,6 +409,10 @@ console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)}
             printed: "2 2",
           },
           "a-file-and-a-constant": { source: constant, listed: ["dir/a.txt"], printed: "2 2" },
+          "a-file-or-another-with-its-text": { source: either, listed: ["dir/a.txt"], printed: "2" },
+          "a-text-that-a-file-is-compared-with": { source: compared, listed: ["dir/a.txt"], printed: "2" },
+          "a-text-that-a-file-rules-out": { source: ruledOut, listed: ["dir/a.txt"], printed: "none" },
+          "a-file-that-is-not-utf-8": { source: measured, listed: ["dir/bytes.bin"], printed: "5" },
           "a-folder-above-a-link": {
             source: makes(`${folder}/dir/link/../a.txt`),
             listed: ["dir/a.txt"],

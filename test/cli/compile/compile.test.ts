@@ -69,13 +69,15 @@ describe.concurrent("bun compile", () => {
     });
   });
 
+  const untyped = {
+    "app.ts": `const rows = JSON.parse('[{"head":1}]');\nlet sum = 0;\nfor (let i = 0; i < 9; i++) for (const row of rows) sum += row.head;\nconsole.log(sum);`,
+  };
+  const said = ({ stdout, stderr }: { stdout: string; stderr: string }) => (stdout + stderr).split("\n");
+
   test.skipIf(!!unsupported)(
-    "prints four aligned rows, and --explain says how much is typed and why the rest is not",
+    "prints four aligned rows",
     async () => {
-      using dir = tempDir("compile-explain", {
-        "app.ts": `const rows = JSON.parse('[{"head":1}]');\nlet sum = 0;\nfor (let i = 0; i < 9; i++) for (const row of rows) sum += row.head;\nconsole.log(sum);`,
-      });
-      const said = ({ stdout, stderr }: { stdout: string; stderr: string }) => (stdout + stderr).split("\n");
+      using dir = tempDir("compile-rows", untyped);
       const built = await compile(String(dir), "app.ts");
       expect({ ...built, stdout: built.stdout.split("\n") }).toEqual({
         stdout: [
@@ -95,6 +97,14 @@ describe.concurrent("bun compile", () => {
       expect(labelEnds).toEqual([17, 17, 17, 17]);
       const megabytes = Number(/ (\d+\.\d) MB$/m.exec(built.stdout)![1]);
       expect(megabytes).toBeCloseTo(statSync(executable(String(dir), "app")).size / 1_000_000, 0);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!unsupported)(
+    "--explain says how much is typed and why the rest is not",
+    async () => {
+      using dir = tempDir("compile-explain", untyped);
       const explained = await compile(String(dir), "app.ts", "--explain");
       const summary = said(explained).filter(line => /of property accesses/.test(line));
       expect(summary).toEqual([
@@ -103,10 +113,18 @@ describe.concurrent("bun compile", () => {
       expect(said(explained)).toContainEqual(expect.stringMatching(/^(warn|note): The compiler can't tell /));
       expect(said(explained)).toContainEqual(expect.stringMatching(/^ fix: /));
       expect(
-        said(await bun(String(dir), "build", "--compile", "--aot", "app.ts", "--explain")).filter(
-          line => !/\[\d/.test(line),
-        ),
+        said(
+          await bun(String(dir), "build", "--compile", "--aot", ...withoutDebugInformation, "app.ts", "--explain"),
+        ).filter(line => !/\[\d/.test(line)),
       ).toEqual(said(explained).filter(line => !/\[\d/.test(line)));
+    },
+    120_000,
+  );
+
+  test.skipIf(!!unsupported)(
+    "--explain takes a format, and only with --aot",
+    async () => {
+      using dir = tempDir("compile-explain-format", untyped);
       expect(await bun(String(dir), "build", "--compile", "app.ts", "--explain")).toEqual({
         stdout: "",
         stderr: "error: --explain requires --aot\n",

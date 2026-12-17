@@ -115,6 +115,19 @@ export var __commonJSRetry = (cb, mod) => () => {
   }
 };
 
+// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+export var __importOnce = load => {
+  var errors = (__importErrors ??= new WeakMap());
+  if (errors.has(load)) throw errors.get(load);
+  try {
+    return load();
+  } catch (e) {
+    throw (errors.set(load, e), e);
+  }
+};
+/*__PURE__*/
+var __importErrors;
+
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
     value: name,

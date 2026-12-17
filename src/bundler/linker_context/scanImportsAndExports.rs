@@ -482,6 +482,22 @@ pub(crate) fn scan_imports_and_exports(
                     }
                 }
             }
+
+            if code_splitting && output_format == Format::Esm {
+                for source_index in &reachable {
+                    let id = source_index.get() as usize;
+                    if id < dependency_wrapper.import_records.len()
+                        && entry_point_kinds[id] == EntryPoint::Kind::DynamicImport
+                        && dependency_wrapper.exports_kind[id]
+                            == ExportsKind::EsmWithDynamicFallback
+                        && dependency_wrapper.exports_names_of_commonjs(source_index.get())
+                    {
+                        let flags = &mut dependency_wrapper.flags[id];
+                        flags.default_export_is_namespace = true;
+                        flags.needs_synthetic_default_export = true;
+                    }
+                }
+            }
         }
 
         // Step 3: Resolve "export * from" statements. This must be done after we
@@ -1074,6 +1090,7 @@ pub(crate) fn scan_imports_and_exports(
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
                 let mut promise_all_uses: u32 = 0;
+                let mut import_once_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
                 let mut preload_uses: u32 = 0;
@@ -1153,6 +1170,17 @@ pub(crate) fn scan_imports_and_exports(
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
+                            }
+                            if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
+                                let flag = match kind {
+                                    ImportKind::Require => {
+                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
+                                    }
+                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
+                                };
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(flag);
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1247,6 +1275,15 @@ pub(crate) fn scan_imports_and_exports(
                                 .flags
                                 .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
                             to_esm_uses += 1;
+                            if kind == ImportKind::Dynamic
+                                && other_flags.wrap == WrapKind::Cjs
+                                && other_flags.is_required_in_try
+                            {
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
+                                import_once_uses += 1;
+                            }
                         }
 
                         // If this is an ESM wrapper, also depend on the exports object
@@ -1423,6 +1460,13 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toESM",
                         to_esm_uses,
+                    );
+
+                    uses.generate_runtime_symbol_import_and_use(
+                        source_index,
+                        Index::part(part_index as u32),
+                        b"__importOnce",
+                        import_once_uses,
                     );
 
                     // If there's a CommonJS require of an ES6 module, then we're going to need the
@@ -1604,6 +1648,26 @@ impl DependencyWrapper<'_> {
             }
         }
 
+        false
+    }
+
+    /// Through "export *".
+    fn exports_names_of_commonjs(&self, source_index: IndexInt) -> bool {
+        let mut files = vec![source_index];
+        let mut next = 0;
+        while let Some(&file) = files.get(next) {
+            next += 1;
+            if self.exports_kind[file as usize] == ExportsKind::Cjs {
+                return true;
+            }
+            for &star in self.export_star_records[file as usize].iter() {
+                let other =
+                    self.import_records[file as usize].as_slice()[star as usize].source_index;
+                if other.is_valid() && !files.contains(&other.get()) {
+                    files.push(other.get());
+                }
+            }
+        }
         false
     }
 

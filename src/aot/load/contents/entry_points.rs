@@ -53,6 +53,7 @@ pub(crate) enum FoundBecause {
     PassedForParameter,
     FollowedFurtherThanBundler,
     WrittenInArm,
+    AddonOfPackage,
 }
 
 impl FoundBecause {
@@ -631,6 +632,27 @@ pub(crate) struct EntryPointFinder<'a, 'h> {
     case_sensitivity: CaseSensitivity,
     found: Guarded<FoundSoFar>,
     files_published_by_packages: Guarded<FxHashMap<Vec<u8>, FxHashSet<Vec<u8>>>>,
+    addons_of_packages: Guarded<AddonsOfPackages>,
+}
+
+#[derive(Default)]
+struct AddonsOfPackages {
+    files_looked_at: FxHashSet<Vec<u8>>,
+    files_that_name_addons: FxHashSet<Vec<u8>>,
+    /// By the folder of the package.
+    addons: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+/// `file` writes the name of an addon or its end, as in `load("a.node")` or `name + ".node"`.
+fn names_addon(code: &dyn CodeView<'_>, file: FileId) -> bool {
+    let mut rest = &code.hir(file).text[..];
+    while let Some(at) = strings::index_of(rest, b".node") {
+        rest = &rest[at + b".node".len()..];
+        if matches!(rest.first(), Some(b'"' | b'\'' | b'`')) {
+            return true;
+        }
+    }
+    false
 }
 
 const _: fn() = || {
@@ -649,6 +671,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             case_sensitivity: input.host.case_sensitivity(),
             found: Guarded::new(FoundSoFar::default()),
             files_published_by_packages: Guarded::new(FxHashMap::default()),
+            addons_of_packages: Guarded::new(AddonsOfPackages::default()),
             input,
         }
     }
@@ -708,6 +731,54 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let host = self.input.host;
         let in_parallel = |count: usize, work: &(dyn Fn(usize) + Sync)| host.parallel(count, work);
         filter_each(code.compiled_files(), &in_parallel, is_wanted)
+    }
+
+    /// The addons of packages that look for one when the program runs, where the build has followed no path to one.
+    fn list_addons_of_packages(&self, code: &dyn CodeView<'_>) -> Vec<Vec<u8>> {
+        let host = self.input.host;
+        let mut looked = self.addons_of_packages.lock();
+        let AddonsOfPackages {
+            files_looked_at,
+            files_that_name_addons,
+            addons,
+        } = &mut *looked;
+        let mut new_files: Vec<FileId> = Vec::new();
+        for &file in code.compiled_files() {
+            let file_name = code.file_name(file);
+            if is_in_node_modules(file_name) && files_looked_at.insert(file_name.to_vec()) {
+                new_files.push(file);
+                if names_addon(code, file) {
+                    files_that_name_addons.insert(file_name.to_vec());
+                }
+            }
+        }
+        for file in new_files {
+            let file_name = code.file_name(file);
+            let names_addon = |file: FileId| files_that_name_addons.contains(code.file_name(file));
+            // `load("a")`, where the package of `load` adds the ".node" and finds the folder of its caller.
+            let loads_what_names_addon = || {
+                let answers = code.answers(file).map_or(&[][..], |it| it.0);
+                (answers.iter()).any(|it| matches!(*it, CodeAnswer::File(it) if names_addon(it)))
+            };
+            let hands_on_own_folder = !code.analysis(file).own_folder_arguments.is_empty();
+            if !hands_on_own_folder && !names_addon(file) && !loads_what_names_addon() {
+                continue;
+            }
+            let Some(package) = host.package_folder_of(file_name) else {
+                continue;
+            };
+            let below = [&package[..], b"/"].concat();
+            let has_addon = |&file: &FileId| {
+                let file_name = code.file_name(file);
+                file_name.ends_with(b".node") && file_name.starts_with(&below)
+            };
+            if addons.contains_key(&package) || code.compiled_files().iter().any(has_addon) {
+                continue;
+            }
+            let of_package = host.addons_of_package(&package);
+            addons.insert(package, of_package);
+        }
+        addons.values().flatten().cloned().collect()
     }
 
     fn collect_mentions(&self, code: &dyn CodeView<'_>, found: &FoundSoFar) -> Vec<Mention> {
@@ -830,7 +901,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 sought.extend(contents.names.sought_from_unknown_folders.iter().copied());
                 let arms = contents.names.written_arms_of_unknown_names.iter();
                 let arms = arms.map(|&it| (it, NameSource::Written, Naming::Sure));
-                let guessed = contents.names.guessed_arms.iter().map(|&name| (name, true));
+                let guessed = contents
+                    .names
+                    .guessed_arms
+                    .iter()
+                    .map(|&(name, _)| (name, true));
                 let arms = arms.chain(
                     guessed.map(|it| (it, NameSource::Guessed, Naming::GuessThatMayBeLeftOut)),
                 );
@@ -1014,6 +1089,16 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     path_of_copy: None,
                 },
                 because: FoundBecause::FollowedFurtherThanBundler,
+                started_at: None,
+                named_by: None,
+            }));
+            let addons = self.list_addons_of_packages(code).into_iter();
+            mentions.extend(addons.map(|path| Mention {
+                named: Named::File {
+                    path,
+                    path_of_copy: None,
+                },
+                because: FoundBecause::AddonOfPackage,
                 started_at: None,
                 named_by: None,
             }));
@@ -1496,7 +1581,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
     ) -> bool {
         let fits = match loader_named_by_path(&self.input.options.load.loaders, path) {
             Some(loader) => {
-                script_kind_of(loader).is_some() || (gives_data(loader) && !because.is_for_worker())
+                script_kind_of(loader).is_some()
+                    || (gives_data(loader) && !because.is_for_worker())
+                    || (loader == Loader::Napi && because == FoundBecause::AddonOfPackage)
             }
             None => {
                 let name = &path[strings::last_index_of_char(path, b'/').map_or(0, |at| at + 1)..];

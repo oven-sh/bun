@@ -4231,6 +4231,10 @@ pub(crate) mod __gated_printer {
                     match &e.index.data {
                         ExprData::EPrivateIdentifier(priv_) => {
                             if !is_optional_chain_start {
+                                if self.prev_num_end == self.writer.written() {
+                                    // "1.#a" is a syntax error, so print "1 .#a" instead
+                                    self.print(b" ");
+                                }
                                 self.print(b".");
                             }
                             self.print_symbol_at(e.index.loc, priv_.ref_);

@@ -412,7 +412,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget && name == b"require" {
+                            // Only a bundle renames a local "require" that would shadow this one
+                            if !p.options.bundle {
+                                let found =
+                                    p.find_symbol_with_record_usage::<false>(name_loc, name);
+                                if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
+                                    return None;
+                                }
+                            }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
                             p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {

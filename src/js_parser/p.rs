@@ -511,6 +511,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+
+    /// The labels around the statement being visited, those of outer functions included.
+    pub(crate) open_labels: HashMap<&'a [u8], ()>,
     /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
     /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
     pub(crate) may_be_commonjs_with_imports: bool,
@@ -1979,13 +1982,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
             self.span_uses.push(ScopeUseSpan::whole_file(symbol));
-        } else if scope.kind == js_ast::scope::Kind::ClassBody {
-            // A field initializer is visited in the class body scope but may
-            // be printed inside the constructor.
-            let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
-            }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],
@@ -2801,7 +2797,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
-        core::mem::take(&mut self.reassignments)
+        self.reassignments
             .unmark_annotated_functions(&mut self.symbols, self.define);
 
         let mut generated_symbols_count: u32 = 3;
@@ -5413,10 +5409,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             debug_assert!(!self.runtime_imports.__require.is_empty());
             let r = self.runtime_identifier_ref(b"__require");
             self.ignore_usage(r);
-            self.symbols[self.require_ref.inner_index() as usize].use_count_estimate = self.symbols
-                [self.require_ref.inner_index() as usize]
-                .use_count_estimate
-                .saturating_sub(1);
+            // Only an ES module bundle and an entry point may treat the file as an ES module after this.
+            if self.options.output_format == options::Format::Esm
+                || self.options.import_meta_main_value.is_none()
+            {
+                let require = &mut self.symbols[self.require_ref.inner_index() as usize];
+                require.use_count_estimate = require.use_count_estimate.saturating_sub(1);
+            }
         }
     }
 
@@ -7835,11 +7834,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .expect("hot_module_reloading parse always has at least one part");
             let mut hmr_transform_ctx = ConvertESMExportsForHmr {
                 last_part,
-                is_in_node_modules: self.source.path.is_node_module(),
                 imports_seen: Default::default(),
-                export_star_props: Vec::new(),
-                export_props: Vec::new(),
+                exports: Vec::new(),
                 stmts: Vec::new(),
+                namespace_ref: Ref::NONE,
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be
@@ -8688,6 +8686,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),

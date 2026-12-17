@@ -1465,17 +1465,7 @@ impl Run<'_> {
             None => {}
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
-                    let result = promise.result(vm.jsc_vm());
-                    // A CJS entry runs synchronously in Node, so its top-level
-                    // throw is an uncaughtException; only an ESM entry
-                    // rejection reports origin "unhandledRejection".
-                    let origin = if vm.entry_point_is_commonjs() {
-                        ErrorOrigin::UncaughtException
-                    } else {
-                        ErrorOrigin::UnhandledRejection
-                    };
-                    let handled = vm.uncaught_exception(global, result, origin);
-                    promise.set_handled();
+                    let handled = report_rejected_entry_point(vm, global, promise);
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
 
@@ -1546,44 +1536,17 @@ impl Run<'_> {
                 vm.auto_tick_active();
             }
 
-            if ctx.runtime_options.eval.eval_and_print {
-                let to_print: JSValue = 'brk: {
-                    let result = vm
-                        .entry_point_result
-                        .value
-                        .get()
-                        .unwrap_or(JSValue::UNDEFINED);
-                    if let Some(promise) = result.as_any_promise() {
-                        match promise.status() {
-                            PromiseStatus::Pending => {
-                                result.then2(
-                                    global,
-                                    JSValue::UNDEFINED,
-                                    crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
-                                    crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
-                                );
-                                vm.tick();
-                                vm.auto_tick_active();
-                                while vm.is_event_loop_alive() {
-                                    vm.tick();
-                                    vm.auto_tick_active();
-                                }
-                                break 'brk result;
-                            }
-                            _ => break 'brk promise.result(vm.jsc_vm()),
-                        }
-                    }
-                    result
-                };
-                bun_jsc::ConsoleObject::message_with_type_and_level(
-                    bun_jsc::ConsoleObject::MessageType::Log,
-                    bun_jsc::ConsoleObject::MessageLevel::Log,
-                    global,
-                    &[to_print],
-                );
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            } else {
+                if prints {
+                    print_entry_point_result(vm, global);
+                }
+                vm.on_before_exit();
             }
-
-            vm.on_before_exit();
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1617,6 +1580,112 @@ impl Run<'_> {
             crate::napi::fix_dead_code_elimination
         );
         vm.global_exit();
+    }
+}
+
+/// Returns whether a listener handled the error.
+#[cold]
+fn report_rejected_entry_point(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) -> bool {
+    let result = promise.result(vm.jsc_vm());
+    // A CJS entry runs synchronously in Node, so its top-level
+    // throw is an uncaughtException; only an ESM entry
+    // rejection reports origin "unhandledRejection".
+    let origin = if vm.entry_point_is_commonjs() {
+        ErrorOrigin::UncaughtException
+    } else {
+        ErrorOrigin::UnhandledRejection
+    };
+    let handled = vm.uncaught_exception(global, result, origin);
+    promise.set_handled();
+    handled
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    // The rejection tracker doesn't cover this promise.
+    let mut is_reported = false;
+    let mut report_rejection = || {
+        if !is_reported && promise.status() == PromiseStatus::Rejected {
+            is_reported = true;
+            if !report_rejected_entry_point(vm, global, promise) {
+                exit_with_unhandled_note(vm);
+            }
+            vm.tick();
+        }
+    };
+    // As in Node, 'beforeExit' comes again only behind work of the loop.
+    let mut loop_was_alive = true;
+    while loop_was_alive && vm.emit_before_exit() {
+        report_rejection();
+        loop_was_alive = vm.is_event_loop_alive();
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            report_rejection();
+            if vm.is_event_loop_alive() {
+                // `auto_tick_active` would sleep after an immediate that settles the promise.
+                vm.event_loop().auto_tick();
+                report_rejection();
+                loop_was_alive = true;
+            }
+        }
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
+        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
     }
 }
 

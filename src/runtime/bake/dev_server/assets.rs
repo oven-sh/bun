@@ -49,7 +49,7 @@ impl DevServer {
         contents: AnyBlob,
         mime_type: &MimeType,
         content_hash: u64,
-    ) -> Result<EntryIndex, bun_alloc::AllocError> {
+    ) {
         debug_assert!(self.magic == Magic::Valid);
         let Self { graphs, server, .. } = self;
         let assets = &mut graphs.assets;
@@ -100,14 +100,14 @@ impl DevServer {
                 // `ArrayHashMap<u64, _>` keys the entry on the hash itself.
                 assets.needs_reindex = true;
                 debug_assert_eq!(assets.files.count(), assets.refs.len());
-                return Ok(entry_index);
+                return;
             } else {
                 assets.refs[entry_index.get_usize()] -= 1;
                 debug_assert!(assets.refs[entry_index.get_usize()] > 0);
             }
         } else {
             // Registers the file in the client graph.
-            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown)?;
+            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown);
         }
 
         assets.reindex_if_needed();
@@ -134,7 +134,6 @@ impl DevServer {
         let entry = EntryIndex::init(u32::try_from(file_index).expect("int cast"));
         assets.path_map.values_mut()[path_index] = entry;
         debug_assert_eq!(assets.files.count(), assets.refs.len());
-        Ok(entry)
     }
 }
 

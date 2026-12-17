@@ -511,11 +511,6 @@ impl<T> AstArenaVec<T> {
         self.items.len = len.min(self.len()) as u32;
     }
 
-    #[inline]
-    pub fn clear(&mut self) {
-        self.items.len = 0;
-    }
-
     fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
         let StoreSlice { ptr, len } = self.items;
         let spare = (self.capacity - len) as usize;
@@ -1603,7 +1598,7 @@ mod tests {
         let clone = list.try_deep_clone_with(bump, |n| Ok::<_, ()>(n + 1));
         assert_eq!(StoreSlice::from(clone.unwrap()).slice(), [6, 9, 13]);
         assert!(list.try_deep_clone_with(bump, |_| Err(())).is_err());
-        list.clear();
+        list.truncate(0);
         assert!(list.is_empty() && AstArenaVec::<u8>::new().is_empty());
         list.push(bump, 1);
         assert_eq!(list.slice(), [1]);

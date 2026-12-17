@@ -1,4 +1,4 @@
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, SysErrorJsc as _};
 use bun_sys::{self as sys, Fd};
 
 use crate::node::types::Flavor;
@@ -251,7 +251,7 @@ impl Stdio {
         body.to_blob_if_possible();
 
         if let Some(blob) = body.try_use_as_any_blob() {
-            return out_stdio.extract_blob(cx.global(), blob, i);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
         }
 
         if matches!(body, webcore::body::Value::Locked(_)) {
@@ -384,7 +384,8 @@ impl Stdio {
             *out_stdio = Stdio::Fd(fd);
             return Ok(());
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
-            return out_stdio.extract_blob(cx.global(), webcore::blob::Any::Blob(blob.dupe()), i);
+            let blob = webcore::blob::Any::Blob(blob.dupe());
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
             return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
@@ -394,7 +395,7 @@ impl Stdio {
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
             if let Some(blob) = stream.to_any_blob(cx.global()) {
-                return out_stdio.extract_blob(cx.global(), blob, i);
+                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
             }
 
             let name: &'static [u8] = match i {
@@ -453,6 +454,50 @@ impl Stdio {
         Err(cx.global().throw_invalid_arguments(format_args!(
             "stdio must be an array of 'inherit', 'ignore', or null"
         )))
+    }
+
+    fn extract_blob_or_slice(
+        &mut self,
+        cx: &bun_jsc::JsThread<'_>,
+        blob: webcore::blob::Any,
+        i: i32,
+        flavor: Flavor,
+    ) -> JsResult<()> {
+        let webcore::blob::Any::Blob(slice) = &blob else {
+            return self.extract_blob(cx.global(), blob, i);
+        };
+        let Some(StoreData::File(file)) = slice.store().map(|store| &store.data) else {
+            return self.extract_blob(cx.global(), blob, i);
+        };
+        if i != 0 || !webcore::blob::is_file_slice(slice) {
+            return self.extract_blob(cx.global(), blob, i);
+        }
+        let throw = |err: sys::Error| cx.global().throw_value(err.to_js(cx.global()));
+        if flavor == Flavor::Async {
+            // The child would only see the end of its input.
+            webcore::blob::stat_file(file).map_err(throw)?;
+            let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
+            if let Some(stream) = webcore::ReadableStream::from_js(stream, cx.global())? {
+                *self = Stdio::ReadableStream(stream);
+            }
+            return Ok(());
+        }
+        let args = crate::node::fs::args::ReadFile {
+            encoding: crate::node::types::Encoding::Buffer,
+            path: file.pathlike.clone(),
+            offset: slice.offset.get(),
+            max_size: Some(slice.sliced_size()),
+            ..Default::default()
+        };
+        let mut node_fs = crate::node::fs::NodeFS::default();
+        let bytes = node_fs
+            .read_file(&args, crate::node::fs::Flavor::Sync)
+            .map_err(throw)?;
+        *self = match bytes.slice() {
+            [] => Stdio::Ignore,
+            bytes => Stdio::Blob(webcore::blob::Any::from_owned_slice(bytes.to_vec())),
+        };
+        Ok(())
     }
 
     pub(crate) fn extract_blob(

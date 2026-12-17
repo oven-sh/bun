@@ -4389,7 +4389,16 @@ fn current_size(blob: &Blob) -> SizeType {
     blob.sliced_size()
 }
 
-fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+/// Whether this is a part of a regular or missing file, which its path alone does not tell.
+pub(crate) fn is_file_slice(blob: &Blob) -> bool {
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return false;
+    };
+    (blob.offset.get() > 0 || blob.sliced_size() != MAX_SIZE)
+        && stat_file(file).map_or(true, |stat| bun_sys::S::ISREG(stat.st_mode as _))
+}
+
+pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
     match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))

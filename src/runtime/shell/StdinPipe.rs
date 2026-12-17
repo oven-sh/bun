@@ -6,6 +6,7 @@ use bun_ptr::RefPtr;
 use bun_sys::File;
 
 use crate::shell::interpreter::ShellInterpreter;
+use crate::webcore::blob::is_file_slice;
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
 
@@ -16,7 +17,7 @@ pub(crate) struct StdinPipe {
 }
 
 impl StdinPipe {
-    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`.
+    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`, and a slice of one never does.
     pub(crate) fn open(
         interp: &ShellInterpreter,
         global: &JSGlobalObject,
@@ -27,9 +28,8 @@ impl StdinPipe {
         let context = (interp.context.get()).and_then(|id| vm.graph_context(id));
         let cx = global.js_thread(context.unwrap_or_else(|| vm.root_context()));
         let mut stream = body.stream_unless_at_hand(&cx)?;
-        if streams_files
-            && let body::Value::Blob(blob) = body
-            && (blob.needs_to_read_file() || blob.is_s3())
+        if let body::Value::Blob(blob) = body
+            && (streams_files && (blob.needs_to_read_file() || blob.is_s3()) || is_file_slice(blob))
         {
             stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
         }

@@ -641,6 +641,14 @@ test.concurrent.skipIf(!unshare).each([
   });
 });
 
+test.concurrent.each(["-v", "-d", "-r"])("rm %s of an empty operand leaves an empty working directory", async flag => {
+  using dir = tempDir("rm-empty-operand", { empty: {} });
+  const { exitCode, stderr } = await $`rm ${flag} ${""}`.cwd(path.join(String(dir), "empty")).quiet();
+  expect(readdirSync(String(dir))).toEqual(["empty"]);
+  expect(stderr.toString()).toBe("rm: No such file or directory\n");
+  expect(exitCode).toBe(1);
+});
+
 test("removes a directory that is written with ./", async () => {
   using dir = tempDir("rm-dot-slash", { "sub/b.txt": "" });
   const { exitCode } = await $`rm -r ./sub`.cwd(String(dir)).quiet();

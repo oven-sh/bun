@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 93f8e634ca4a580d298f7d96fd3fef1498f19f298adec147d4bca690baca71da.
+// Written against that file with the SHA-256 f385fe1f7dde14c311783edd39c9c70fdc407f40f37c81d69fc916226520cc48.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -2061,6 +2061,11 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
+        if (tls && !socket[kStopParsingOnCloseListener] && (socket.writableEnded || hasCorkedWriteCallback(socket))) {
+          socket.destroy();
+          return;
+        }
+
         const ownReadableState = socket.$ownReadableState;
         if (
           usesOwnClasses === true &&
@@ -2331,6 +2336,7 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
     attachConnection,
     attachSecureConnection,
     tls?.[kPsk],
+    attachUnparsedConnection,
     // Only uWS has the settings of listen({ tls }). connectionListener would serve a plain socket without them.
     tls?.secureContext ? leaveHttp : undefined,
   );
@@ -3375,6 +3381,14 @@ function parserOnIncoming(
   req: $Node.IncomingMessage,
   keepAlive: boolean,
 ) {
+  if (hasEndedTransport(socket) || (server[tlsSymbol] && !state.hadRequest && hasCorkedWriteCallback(socket)))
+    socket.destroy();
+  if (socket.destroyed) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   // A peer of an HTTPS server, or one that uWS had first, is refused in the same ways as under uWS.
   if (server[tlsSymbol] || (socket as any)._parent?._server === server) {
     if (!state.hadRequest && hasPendingUserWrite(socket, state)) holdRequests(server, socket, state);
@@ -3406,6 +3420,12 @@ function dispatchIncoming(
   req: $Node.IncomingMessage,
   keepAlive: boolean,
 ) {
+  if (socket.writableEnded && readOption(socket, "encrypted") && state.incoming.length === 0) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   resetSocketTimeout(server, socket);
 
   if (req.upgrade) {
@@ -3502,12 +3522,29 @@ function isWriting(socket: $Node.HttpSocket) {
 }
 
 let defaultWriteCallback: unknown;
-function hasPendingUserWrite(socket: $Node.HttpSocket, state: Pipeline | undefined) {
-  if (!isWriting(socket)) return false;
+function hasPendingWriteCallback(socket: $Node.HttpSocket) {
   defaultWriteCallback ??= (new (require("internal/streams/writable"))()._writableState as any).writecb;
   const { writecb, allNoop } = socket._writableState as any;
+  return writecb !== defaultWriteCallback || !allNoop;
+}
+
+// holdRequests() cannot wait for such a write.
+function hasCorkedWriteCallback(socket: $Node.HttpSocket) {
+  if (socket.writableCorked && hasPendingWriteCallback(socket)) return true;
+  const transport = socket._parent;
+  return !!transport?.writableCorked && hasPendingWriteCallback(transport as $Node.HttpSocket);
+}
+
+// The program ended the socket under this TLSSocket. One that has read its peer's FIN ends by itself.
+function hasEndedTransport(socket: $Node.HttpSocket) {
+  const transport = socket._parent;
+  return !!transport?.writableEnded && !transport.readableEnded && !socket.writableEnded;
+}
+
+function hasPendingUserWrite(socket: $Node.HttpSocket, state: Pipeline | undefined) {
+  if (!isWriting(socket)) return false;
   // `state` comes with a 'drain' listener of ours.
-  return writecb !== defaultWriteCallback || !allNoop || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
+  return hasPendingWriteCallback(socket) || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
 }
 
 // The callback of a write made ahead of the first request runs before that request is emitted.
@@ -3520,6 +3557,7 @@ function holdRequests(server: $Node.HttpServer, socket: $Node.HttpSocket, state:
 }
 
 function releaseRequest(server: $Node.HttpServer, socket: $Node.HttpSocket, state: Pipeline, next: number) {
+  if (hasEndedTransport(socket)) socket.destroy();
   if (isWriting(socket)) {
     // The immediate lets a program that awaits its write go first.
     socket.write(kEmptyBuffer, () => setImmediate(releaseRequest, server, socket, state, next));
@@ -3744,7 +3782,15 @@ function attachSecureConnection(server: $Node.HttpServer, socket: $Node.HttpServ
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
+  socket.end = nativeSocketEnd;
   nativeConnectionListener(server, socket);
+}
+
+function attachUnparsedConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
+  if (socket[kHandle] === undefined) return;
+  // For the timeouts and closeAllConnections().
+  server[kTrackedConnections].add(socket);
+  if (!socket[kHandedOff]) socket[kHandle].stopParsing();
 }
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L826-L829
@@ -3864,6 +3910,13 @@ function nativeSocketOnResume(this: $Node.HttpServerSocket) {
 }
 function onSocketPause(this: $Node.HttpServerSocket) {
   this._handle?.pause();
+}
+
+// _final waits for the writes ahead of it. As behind the FIN, no request follows meanwhile.
+function nativeSocketEnd(this: $Node.HttpServerSocket) {
+  NetSocket!.prototype.end.$apply(this, arguments);
+  if (this._writableState.writing) this[kHandle]?.refuseRequests();
+  return this;
 }
 
 // Without net.Socket's tick: what the response writes after socket.end() is dropped, as in Node, where both share the socket's Writable.

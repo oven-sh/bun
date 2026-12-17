@@ -13,7 +13,7 @@ test("CSS bundler maps logical border-radius properties to correct physical prop
   });
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", "input.css", "--target=browser", "--outdir", "out"],
+    cmd: [bunExe(), "build", "input.css", "--css-target=chrome80,safari14", "--outdir", "out"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",

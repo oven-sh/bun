@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9c8b2e0fe508c95cd2d68e0b5c5a6f2301f3d2fa88ee22c2c9742a63485fd2fd.
+// Written against that file with the SHA-256 5b82fdb8a71e76744f8d98f3ff40b1a9e26c9f225efe05d6fc289c7a5522d042.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -4531,9 +4531,13 @@ class ServerHttp2Session extends Http2Session {
       flags: number,
     ) {
       if (!self || typeof stream !== "object" || stream.closed) return;
+      const socket = self[bunHTTP2Socket];
       if (
         (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0 &&
-        (self.closed || self[bunHTTP2Socket]?.writable === false)
+        (self.closed ||
+          socket?.writable === false ||
+          socket?.destroyed ||
+          (socket?._parent?.writableEnded && !socket._parent.readableEnded))
       ) {
         // Refuse a request that crossed our GOAWAY or socket.end(), or its stream would keep the session open.
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
@@ -5166,7 +5170,7 @@ class ServerHttp2Session extends Http2Session {
         // A Duplex transport can deliver the peer's answer from inside the flush below. Drop it.
         this.#parser = null;
         // detach() flushes the corked GOAWAY, and #Handlers.write drops it once the socket has ended.
-        parser.detach(!error && this.#closeCalled);
+        parser.detach(!error && this.#closeCalled && !hasOwnEnding(socket));
       }
       settleUnreadClosedStreams(unread, error, endsGracefulClose, !socket || socket.destroyed);
       this.#connected = false;
@@ -5261,6 +5265,11 @@ function destroySessionSocketDelayedNT(socket: SessionSocket, error: Error | nul
     socket.destroy(error);
   }
 }
+// What the session still owes stays behind an end or a write of the socket's own.
+function hasOwnEnding(socket: SessionSocket | null | undefined) {
+  return !!socket && (socket.writableEnded || socket._writableState?.writing);
+}
+
 function endThenDestroySessionSocket(socket: SessionSocket, error: Error | null | undefined) {
   // libuv completes a shutdown in the next turn of the loop, so that node polls once ahead of its immediate.
   socket.end(() => setImmediate(() => setImmediate(destroySessionSocketDelayedNT, socket, error)));
@@ -6340,7 +6349,7 @@ class ClientHttp2Session extends Http2Session {
         }
         this.#parser = null;
         // Flushes the corked GOAWAY, so the socket ends afterwards (see the server session's destroy).
-        parser.detach(!error && this.#closeCalled);
+        parser.detach(!error && this.#closeCalled && !hasOwnEnding(socket));
       }
       settleUnreadClosedStreams(unread, error, endsGracefulClose, !socket || socket.destroyed);
       this.#connected = false;

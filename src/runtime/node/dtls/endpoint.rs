@@ -449,7 +449,6 @@ impl Endpoint {
         if options.reuse_port {
             flags |= uws::LIBUS_LISTEN_REUSE_PORT | uws::LIBUS_LISTEN_DISALLOW_REUSE_PORT_FAILURE;
         }
-        let mut errno: c_int = 0;
         // SAFETY: `close` closes the socket before the wrapper lets go of the endpoint, and each callback takes a ref.
         let created = unsafe {
             uws::udp::OwnedSocket::create(
@@ -463,14 +462,19 @@ impl Endpoint {
                     port,
                     options: flags,
                 },
-                &mut errno,
                 self.as_ptr(),
             )
         };
-        let Some(socket) = created else {
-            return refuse(
-                bun_sys::SystemErrno::init(i64::from(errno)).unwrap_or(bun_sys::E::EINVAL),
-            );
+        let socket = match created {
+            Ok(socket) => socket,
+            Err(failure) => {
+                let errno = bun_sys::SystemErrno::init(i64::from(failure.error));
+                return refuse(
+                    errno
+                        .filter(|_| failure.dns_error == 0)
+                        .unwrap_or(bun_sys::E::EINVAL),
+                );
+            }
         };
         let check = |status| match get_us_error::<true>(status, bun_sys::Tag::setsockopt) {
             Some(error) => Err(throw_uv_error(global, &error, "bind")),

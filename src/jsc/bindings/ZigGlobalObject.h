@@ -311,10 +311,10 @@ public:
     // With no script on the stack, makes the event loop's async context current: at a checkpoint, and where the host begins a load.
     void resetAsyncContextAtEventLoop(JSC::VM&);
 
-    bool hasRejectedPromises() const { return !m_aboutToBeNotifiedRejectedPromises.isEmpty(); }
+    bool hasRejectedPromisesToReport() const { return !m_aboutToBeNotifiedRejectedPromises.isEmpty(); }
     void handleRejectedPromises()
     {
-        if (hasRejectedPromises()) [[unlikely]]
+        if (hasRejectedPromisesToReport()) [[unlikely]]
             reportRejectedPromises();
     }
     void reportRejectedPromises();

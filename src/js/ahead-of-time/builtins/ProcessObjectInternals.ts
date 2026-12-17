@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 460b9c817d30b545b4bc30e1ef07164837345eef27458c750b7d4f6194545712.
+// Written against that file with the SHA-256 48e7347a2a2de3dbe3b4114576baae4352a1b1bbed6ef109cefc8b5e707b75bc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -195,7 +195,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
-    source.updateRef(forceUnref ? false : true);
+    source?.updateRef?.(forceUnref ? false : true);
 
     if (needsInternalReadRefresh) {
       needsInternalReadRefresh = false;

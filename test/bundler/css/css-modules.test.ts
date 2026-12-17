@@ -1032,6 +1032,18 @@ describe("css modules", () => {
       styles: {},
     },
     {
+      name: "a view transition name after a bare :global matches its declaration",
+      css: `:global .g { view-transition-name: hero } :global .h::view-transition-old(hero) { top: 0 } :global ::view-transition-new(root) { top: 1px }`,
+      out: `.g { view-transition-name: hero_H; } .h::view-transition-old(hero_H) { top: 0; } ::view-transition-new(root) { top: 1px; }`,
+      styles: {},
+    },
+    {
+      name: "the name in env() is global",
+      css: `.a { top: env(titlebar-area-height) }`,
+      out: `.a_H { top: env(titlebar-area-height); }`,
+      styles: { a: "a_H" },
+    },
+    {
       name: "a container name is global in the declaration and in the query",
       css: `.box { container: page / inline-size } @container page (width > 1px) { .x { color: red } }`,
       out: `.box_H { container: page / inline-size; } @container page (width > 1px) { .x_H { color: red; } }`,

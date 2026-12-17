@@ -814,6 +814,7 @@ describe("css parser", () => {
       "@font-feature-values Font One{font-display:swap;@styleset{Width:1 2}@swash{a:1}}",
     ],
     ["@position-try --a { top: anchor(bottom); margin: 0px 0px; }", "@position-try --a{top:anchor(bottom);margin:0}"],
+    ["@position-try --a { place-self: start auto }", "@position-try --a{place-self:start auto}"],
     ["@view-transition { navigation: auto; types: a b; }", "@view-transition{navigation:auto;types:a b}"],
     ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
   ]);
@@ -836,6 +837,27 @@ describe("css parser", () => {
   test.concurrent("a rule that has no effect is not an error in node_modules", async () => {
     const files = { "node_modules/pkg/a.css": `a { @import "b.css"; } .a { &-b { top: 0 } }` };
     expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({ css: expect.any(String), logs: [] });
+  });
+
+  test.concurrent("a rule that has no effect is an error in what a plugin loads", async () => {
+    using dir = tempDir("css-parser", { "entry.css": "" });
+    const contents = `@layer a { @import "b.css"; } .a { &-b { top: 0 } }`;
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.css")],
+      throw: false,
+      plugins: [
+        { name: "css", setup: build => void build.onLoad({ filter: /\.css$/ }, () => ({ contents, loader: "css" })) },
+      ],
+    });
+    expect(logs.map(log => `${log.level}: ${log.message}`)).toEqual([
+      "error: @import is only valid at the top level",
+      `error: ${typeAfterNesting}`,
+    ]);
+  });
+
+  test.concurrent("a url() in the parameters of @function is bundled", async () => {
+    const { css } = await minify(`@function --f(--a: url(./a.png)) { result: var(--a) }`, { "a.png": "a" });
+    expect(css).toContain("url(data:image/png;base64,YQ==)");
   });
 
   itBundled("css/UrlNoBundle", {

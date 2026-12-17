@@ -2479,7 +2479,7 @@ pub mod bv2_impl {
                     let bun_ast::StmtData::SLazyExport(value) = part.stmts.first()?.data else {
                         return None;
                     };
-                    // An empty file can be `undefined`.
+                    // An empty file can have no value.
                     if let bun_ast::ExprData::EUndefined(_) = *value {
                         return None;
                     }
@@ -6372,10 +6372,7 @@ pub mod bv2_impl {
                                 {
                                     last_error = Some(err.into());
                                     let notes = (self.transpiler_for_target(target).resolver)
-                                        .explain_esm_failure(
-                                            import_record.path.text,
-                                            import_record.kind,
-                                        );
+                                        .explain_esm_failure(import_record.kind);
                                     if !notes.is_empty() {
                                         log.add_resolve_error_with_notes(
                                             Some(source),

@@ -171,7 +171,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
+    /// CommonJS has no `import.meta`, so a library prints it as `(import_meta ??= {})`.
     pub(crate) fn note_import_meta(&mut self, loc: bun_ast::Loc) {
         if !self.options.features.is_library
             || !self.options.bundle
@@ -186,7 +186,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_generated_symbol(js_ast::symbol::Kind::Hoisted, b"import_meta");
         }
         self.record_usage(self.import_meta_ref);
-        self.import_metas.push((loc, b""));
+        self.import_metas.push((loc, None));
     }
 
     fn note_property_of_import_meta(
@@ -203,7 +203,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if is_special {
             self.forget_import_meta(loc);
         } else if let Some(it) = self.import_metas.iter_mut().rfind(|it| it.0 == loc) {
-            it.1 = name;
+            it.1 = Some(name);
             if is_inlined_in_commonjs(name) {
                 self.ignore_usage(self.import_meta_ref);
             }
@@ -223,9 +223,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         for &(loc, name) in &self.import_metas {
             let (dot, value) = match name {
-                b"" => ("", "an empty object"),
-                _ if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
-                _ => (".", "undefined"),
+                None => ("", "an empty object"),
+                Some(name) if is_inlined_in_commonjs(name) => (".", "its value on this machine"),
+                Some(_) => (".", "undefined"),
             };
             let note = b"Use the \"esm\" output format to keep \"import.meta\"";
             self.log().add_range_warning_fmt_with_notes(
@@ -234,7 +234,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
                 format_args!(
                     "The \"cjs\" output format replaces \"import.meta{dot}{}\" with {value}",
-                    bstr::BStr::new(name)
+                    bstr::BStr::new(name.unwrap_or_default())
                 ),
             );
         }
@@ -254,6 +254,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Option<Expr> {
         let p = self;
         let name_static = E::Str::new(name);
+
+        let property_of_empty_object = || {
+            let dot = E::Dot {
+                target: Expr::init(E::Object::default(), target.loc),
+                name: name_static,
+                name_loc,
+                ..Default::default()
+            };
+            Expr::init(dot, loc)
+        };
 
         let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
 
@@ -411,7 +421,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget && name == b"require" {
+                        if used_as == UsedAs::CallTarget
+                            && name == b"require"
+                            && !p.is_module_hidden
+                        {
                             // Only a bundle renames a local "require" that would shadow this one
                             if !p.options.bundle {
                                 let found =
@@ -425,6 +438,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
+                            if p.is_module_hidden {
+                                p.deoptimize_common_js_named_exports();
+                                return None;
+                            }
+
                             if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }
@@ -661,7 +679,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if is_assigned {
-                        return None;
+                        // "import.meta" does not parse in CommonJS. A library replaces all of it, with a warning.
+                        let is_replaced = name == b"hot"
+                            && p.options.bundle
+                            && p.options.output_format == js_parser::options::Format::Cjs
+                            && !p.options.features.is_library;
+                        return is_replaced.then(property_of_empty_object);
                     }
 
                     // Inline import.meta properties for Bake
@@ -799,16 +822,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     E::Special::HotDisabled if used_as.is_assigned() => {
-                        let target = Expr::init(E::Object::default(), target.loc);
-                        return Some(Expr::init(
-                            E::Dot {
-                                target,
-                                name: name_static,
-                                name_loc,
-                                ..Default::default()
-                            },
-                            loc,
-                        ));
+                        return Some(property_of_empty_object());
                     }
                     E::Special::HotEnabled | E::Special::HotDisabled => {
                         let enabled = p.options.features.hot_module_reloading;

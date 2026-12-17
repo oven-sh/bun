@@ -101,7 +101,7 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     class_loc: Loc,
     form: Form,
     /// Empty if a computed key names the class.
-    name_to_keep: Option<&'a [u8]>,
+    name_to_keep: Option<E::EString>,
     default_name: Ref,
     /// What the name of a class with standard class decorators means inside the class.
     pub(crate) inner_class_name_ref: Option<Ref>,
@@ -314,7 +314,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         class_loc: Loc,
         default_name: Ref,
         form: Form,
-        name_from_context: Option<&'a [u8]>,
+        name_from_context: Option<E::EString>,
     ) -> Option<Box<Self>> {
         let info = Self::compute_class_lowering_info(p, class, form)?;
         let arena = p.arena;
@@ -323,16 +323,19 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
 
         let name_to_keep = match class.class_name {
-            Some(name) => Some(p.load_name_from_ref(name.ref_)),
+            Some(name) => {
+                let name = p.load_name_from_ref(name.ref_);
+                Some(E::EString::init_re_encode_utf8(name, arena))
+            }
             None if form == Form::Expression => name_from_context,
-            None => Some(js_ast::ClauseItem::DEFAULT_ALIAS),
+            None => Some(E::EString::init(js_ast::ClauseItem::DEFAULT_ALIAS)),
         };
 
         // With experimental decorators, unlike in tsc, the name is the class as written: programs rely on `Foo.#x` and `Foo.name`.
-        let has_inner_name = class.class_name.is_some()
-            && info.decorators == Decorators::Standard
-            && !class.ts_decorators.is_empty();
-        let inner_class_name_ref = name_to_keep.filter(|_| has_inner_name).map(|name| {
+        let has_inner_name =
+            info.decorators == Decorators::Standard && !class.ts_decorators.is_empty();
+        let inner_class_name_ref = class.class_name.filter(|_| has_inner_name).map(|name| {
+            let name = p.load_name_from_ref(name.ref_);
             let name = p.temp_var_name(concat(arena, &[b"_", name]));
             p.new_symbol(SymbolKind::Other, name)
         });
@@ -519,8 +522,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .collect()
     }
 
-    /// Rewrites the visited `class` in place. Its body must be the current scope, which tells
-    /// the renamer that what is generated here can be printed anywhere in it.
+    /// Rewrites the visited `class` in place. Its body must be the current scope.
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
@@ -621,7 +623,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.info.decorators == Decorators::Standard && !class.ts_decorators.is_empty();
         let around = &p.fn_or_arrow_data_visit;
         if (has_own_stmts && (!around.is_in_loop_head || around.has_await_or_yield))
-            || (matches!(self.name_to_keep, Some([])) && !has_class_decorators)
+            || (matches!(&self.name_to_keep, Some(name) if name.is_blank())
+                && !has_class_decorators)
         {
             TempsPlace::Statement
         } else {
@@ -707,7 +710,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let (ref_, assign) = self.capture_key(p, key);
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
@@ -742,7 +745,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if let Some((element, mut before, must_capture)) = last_key {
             let mut key = element.key_no_side_effects;
             if must_capture {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let (ref_, assign) = self.capture_key(p, key);
                 before = before.join_with_comma(assign);
                 key = Self::use_ref(p, ref_, key.loc);
             }
@@ -759,6 +762,21 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..Default::default()
         });
         (self.out.static_prologue).push(delete(member(this(loc), key)));
+    }
+
+    /// `_computedKey = Reflect.ownKeys({ [key]: 0 })[0]`, so that each later use has the same
+    /// property key. Not a runtime helper: an undecorated `accessor` is printed without imports.
+    /// Where the file has a `Reflect` of its own, such as the class, the key stays as it is.
+    fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
+        let is_bound = |symbol: &js_ast::Symbol| symbol.kind != SymbolKind::Unbound;
+        if p.symbol_in_scope(b"Reflect").is_some_and(is_bound) {
+            return self.capture(p, b"_computedKey", key);
+        }
+        let loc = key.loc;
+        let reflect = Expr::init_identifier(p.find_symbol(loc, b"Reflect").r#ref, loc);
+        let holder = object(&[(key, number(0, loc))], loc);
+        let keys = call(dot(reflect, b"ownKeys", loc), &[holder], loc);
+        self.capture(p, b"_computedKey", member(keys, number(0, loc)))
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {
@@ -1307,7 +1325,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         };
         self.decorated_class_ref = Some(ref_);
         let decorated = Self::use_ref(p, ref_, loc);
-        let name = string(p.arena, self.name_to_keep.unwrap_or_default(), loc);
+        let name = match &self.name_to_keep {
+            Some(name) => name.shallow_clone(),
+            None => E::EString::default(),
+        };
+        let name = Expr::init(name, loc);
         let decorators = Self::use_ref(p, decorators_ref, loc);
         let args = [context, number(0, loc), name, decorators, this(loc)];
         let element = Self::call_runtime(p, loc, b"__decorateElement", &args);
@@ -1454,9 +1476,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 return value;
             }
         }
-        let value = match self.name_to_keep {
+        let value = match &self.name_to_keep {
             None => value,
-            Some(name) => Self::keep_name_in_output(p, value, string(p.arena, name, loc)),
+            Some(name) => {
+                Self::keep_name_in_output(p, value, Expr::init(name.shallow_clone(), loc))
+            }
         };
         call(Self::arrow(p, &self.out.temps, value, loc), &[], loc)
     }

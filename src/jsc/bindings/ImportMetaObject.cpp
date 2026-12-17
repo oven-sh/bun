@@ -506,6 +506,22 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
 extern "C" bool Bun__resolveWithOnResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query, bool loads);
 extern "C" void Bun__importMetaResolve(ErrorableString* result, JSC::JSGlobalObject* global, const BunString* specifier, const BunString* from, Bun::OwnedString* query);
 
+// The resolver only cuts off "file://", which leaves escapes, and a slash ahead of a drive letter.
+static String importerForResolver(const String& parent)
+{
+    if (!parent.startsWith("file:///"_s))
+        return parent;
+#if !OS(WINDOWS)
+    if (!parent.contains('%'))
+        return parent;
+#endif
+    WTF::URL url(parent);
+    if (url.path().containsIgnoringASCIICase("%2f"_s) || url.path().containsIgnoringASCIICase("%5c"_s))
+        return parent;
+    String path = url.fileSystemPath();
+    return isAbsolutePath(path) ? path : parent;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
@@ -623,7 +639,9 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
         }
 
         // Run it through the module resolver, errors at this point are actual errors.
-        Bun__importMetaResolve(&result, globalObject, &a, &b, &query);
+        String importer = importerForResolver(fromWTFString);
+        auto importerString = Bun::toString(importer);
+        Bun__importMetaResolve(&result, globalObject, &a, &importerString, &query);
         RETURN_IF_EXCEPTION(scope, {});
 
         // `npm:foo` resolves to itself in Node.js. This comes last because a tsconfig alias can have that shape.

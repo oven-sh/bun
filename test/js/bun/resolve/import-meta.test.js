@@ -23,6 +23,23 @@ it("import.meta.resolve belongs to its module", async () => {
   expect(import.meta.resolve).toBe(import.meta.resolve);
 });
 
+it.each(["sub", "a b"])("import.meta.resolve finds a package from a parent URL in %j", name => {
+  using folder = tempDir("import-meta-parent", { "node_modules/.keep": "", [`${name}/node_modules/p/index.js`]: "" });
+  const parent = Bun.pathToFileURL(join(String(folder), name, "a.js"));
+  const expected = join(String(folder), name, "node_modules/p/index.js");
+  for (const from of [parent, parent.href]) expect(Bun.fileURLToPath(import.meta.resolve("p", from))).toBe(expected);
+});
+
+it("import.meta.resolve does not decode a separator in a parent URL", () => {
+  using folder = tempDir("import-meta-parent", {
+    "node_modules/.keep": "",
+    "sub/package.json": JSON.stringify({ imports: { "#p": "./p.js" } }),
+    "sub/p.js": "",
+  });
+  expect(() => import.meta.resolve("#p", `${Bun.pathToFileURL(String(folder))}/x/..%2Fsub/a.js`)).toThrow("#p");
+  expect(import.meta.resolve("#p", `${Bun.pathToFileURL(String(folder))}/sub/a.js`)).toEndWith("/sub/p.js");
+});
+
 it("import.meta.resolve works through a Proxy", () => {
   expect(new Proxy(import.meta, {}).resolve("./a.js")).toBe(import.meta.resolve("./a.js"));
   const unbound = Reflect.get(import.meta, "resolve", {});

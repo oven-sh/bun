@@ -113,7 +113,7 @@ impl TokenSid {
     fn to_text(&self) -> Option<String> {
         let mut text: *mut u16 = null_mut();
         // SAFETY: a valid SID and a valid out-param.
-        if unsafe { ConvertSidToStringSidW(self.as_ptr(), &mut text) } == 0 {
+        if unsafe { ConvertSidToStringSidW(self.as_ptr(), &raw mut text) } == 0 {
             return None;
         }
         let text = Local(text);
@@ -241,7 +241,7 @@ impl User {
             bInheritHandle: 0,
         };
         // SAFETY: `path` is NUL-terminated; `descriptor` outlives the call.
-        unsafe { win32::CreateDirectoryW(path.as_ptr(), &mut attributes) != 0 }
+        unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) != 0 }
     }
 }
 

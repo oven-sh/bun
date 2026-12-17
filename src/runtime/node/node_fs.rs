@@ -1254,9 +1254,23 @@ mod _async_tasks {
         args::FdataSync = fd,
         args::Fsync = fd,
         args::Close,
-        args::DirClose,
-        args::DirRead,
     );
+    // SAFETY: it holds no JS value. The pool takes `held`, and a `DirState` is `Send`.
+    unsafe impl ThreadIsolatedArg for args::DirClose {}
+    impl FsArgument for args::DirClose {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::DirClose::from_js(ctx, arguments)
+        }
+    }
+    // SAFETY: in a job the `LentDir` holds its handle as a `StrongWrapper` (parsed under `will_be_async`), which the pool never touches, and the job is dropped on the JS thread. The pool reads `path`, and reads and replaces `state`: a `DirState` is `Send`.
+    unsafe impl ThreadIsolatedArg for args::DirRead {}
+    impl FsArgument for args::DirRead {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::DirRead::from_js(ctx, arguments)
+        }
+    }
     // SAFETY: same as `impl_fs_argument!`.
     unsafe impl ThreadIsolatedArg for args::Read {}
     impl FsArgument for args::Read {

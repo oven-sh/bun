@@ -8,6 +8,9 @@ use bun_core::WStr;
 use bun_windows_sys::externs as win32;
 use win32::{BOOL, DWORD, HANDLE};
 
+use super::{Win32Error, check};
+use crate::{E, Error, Fd, Maybe, Tag};
+
 type PSID = *mut c_void;
 
 const TOKEN_USER: c_int = 1;
@@ -165,13 +168,10 @@ impl User {
         })
     }
 
-    /// Returns whether there is a new folder at `path`.
-    fn create(&self, path: &WStr) -> bool {
+    fn create(&self, path: &WStr) -> Result<(), Win32Error> {
         let mut sid: *mut u16 = null_mut();
         // SAFETY: a valid SID and a valid out-param.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut sid) } == 0 {
-            return false;
-        }
+        check(unsafe { ConvertSidToStringSidW(self.sid(), &raw mut sid) })?;
         let sid = Local(sid);
         // SAFETY: the system wrote a NUL-terminated string.
         let user = String::from_utf16_lossy(unsafe { bun_core::ffi::wstr_units(sid.0) });
@@ -181,17 +181,14 @@ impl User {
                 .collect();
         let mut descriptor: *mut c_void = null_mut();
         // SAFETY: `text` is NUL-terminated; `descriptor` is a valid out-param.
-        if unsafe {
+        check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 text.as_ptr(),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 null_mut(),
             )
-        } == 0
-        {
-            return false;
-        }
+        })?;
         let descriptor = Local(descriptor);
         let mut attributes = win32::SECURITY_ATTRIBUTES {
             nLength: size_of::<win32::SECURITY_ATTRIBUTES>() as DWORD,
@@ -199,8 +196,22 @@ impl User {
             bInheritHandle: 0,
         };
         // SAFETY: `path` is NUL-terminated; `descriptor` outlives the call.
-        unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) != 0 }
+        check(unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) })
     }
+}
+
+/// Makes a folder that inherits no access from its parent. What is created in it is private too.
+pub fn make(path: &[u8]) -> Maybe<()> {
+    let user = User::current().ok_or_else(|| Error::from_code(E::EPERM, Tag::mkdir))?;
+    user.create(&crate::long_path(path, Tag::mkdir)?)
+        .map_err(|code| Error::from_win32(code, Tag::mkdir))
+}
+
+/// Whether only this user, SYSTEM and administrators own or can access `fd`. A reparse point (`O::NOFOLLOW` opens one) is never private.
+pub fn is_private(fd: Fd) -> bool {
+    super::GetFileInformationByHandle(fd.native())
+        .is_ok_and(|found| found.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        && User::current().is_some_and(|user| user.has_exclusive_access(fd.native()))
 }
 
 /// The folder at `path`, held open, if it's one that `user` can open and has for itself.
@@ -234,13 +245,13 @@ pub fn make_or_find(path: &[u8]) -> bool {
     let Some(user) = User::current() else {
         return false;
     };
-    let Ok(wide) = crate::long_path(path, crate::Tag::mkdir) else {
+    let Ok(wide) = crate::long_path(path, Tag::mkdir) else {
         return false;
     };
     let mut opened = None;
     // It tries twice: an empty folder that was there before makes room for a new one.
     for _ in 0..2 {
-        let is_new = user.create(&wide);
+        let is_new = user.create(&wide).is_ok();
         opened = open(&wide, &user);
         if opened.is_some() {
             break;

@@ -221,6 +221,23 @@ pub(crate) const DIRECT_EVALS: &[(&str, &str)] = &[
     ("a.ts", r#"(eval as any)("x");"#),
 ];
 
+pub(crate) const UNREACHABLE_EVALS: &[&str] = &[
+    r#"function f(o) { return o; eval("x"); }"#,
+    r#"function f(o) { throw o; if (o) eval("x"); }"#,
+    r#"function f(o) { while (true) { o(); } eval("x"); }"#,
+    r#"function f(o) { if (false) eval("x"); }"#,
+];
+
+pub(crate) const REACHABLE_EVALS: &[&str] = &[
+    r#"function f(o) { if (o) return; eval("x"); }"#,
+    r#"function f() { return g; function g() { eval("x"); } }"#,
+    r#"function f(o) { try { return o(); } finally { eval("x"); } }"#,
+    r#"function f(o) { try { throw o; } catch { eval("x"); } }"#,
+    r#"function* f() { try { while (true) yield; } finally { eval("x"); } }"#,
+    r#"function f(o) { out: { if (o) break out; return; } eval("x"); }"#,
+    r#"function f(o) { switch (o) { case 1: return; case 2: eval("x"); } }"#,
+];
+
 pub(crate) const INDIRECT_EVALS: &[&str] = &[
     r#"eval?.("x");"#,
     r#"(0, eval)("x");"#,

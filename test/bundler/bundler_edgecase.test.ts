@@ -11,6 +11,139 @@ const CDN_PUBLIC_PATH = "https://cdn.example/app/";
 const cdnUrls = (source: string) => [...source.matchAll(/"(https:\/\/cdn\.example\/[^"]+)"/g)].map(match => match[1]);
 
 describe("bundler", () => {
+  itBundled("edgecase/VarNamedArgumentsInBlock", {
+    files: {
+      "/entry.js": /* js */ `
+        function block() { if (0) { var arguments; } return typeof arguments; }
+        function loop() { for (var arguments in {}); return typeof arguments; }
+        function parameter(a = () => arguments) { { var arguments = 1; } return typeof arguments + " " + typeof a(); }
+        function catches() { try { throw 1; } catch (arguments) { var arguments = 2; } return typeof arguments; }
+        function named() { var arguments = 1; function arguments() {} return typeof arguments; }
+        function replaced(a = () => arguments) { function arguments() {} return typeof arguments + " " + typeof a(); }
+        console.log(block(), loop(), parameter(), catches(), named(), replaced());
+      `,
+    },
+    format: "cjs",
+    minifyIdentifiers: true,
+    run: { stdout: "object object number object object number function object", runtime: "node" },
+  });
+  itBundled("edgecase/FunctionInBlockNamedAsCatchParameter", {
+    files: {
+      "/entry.js": /* js */ `
+        function t() {
+          var inner;
+          try { throw 1; } catch (arguments) { { function arguments() {} } inner = typeof arguments; }
+          return inner + " " + typeof arguments;
+        }
+        console.log(t());
+      `,
+    },
+    format: "cjs",
+    run: { stdout: "number function", runtime: "node" },
+  });
+  itBundled("edgecase/FunctionInBlockAssigned", {
+    files: {
+      "/entry.js": /* js */ `
+        function before() { for (let i = 0; i < 2; i++) { f = 1; label: function f() {} } return typeof f; }
+        function behind() { { function f() {} f = 1; } return typeof f; }
+        function called() { { set(); function f() {} function set() { f = 1; } } return typeof f; }
+        function around() { f = 1; { function f() {} } return typeof f; }
+        console.log(before(), behind(), called(), around());
+      `,
+    },
+    format: "cjs",
+    run: { stdout: "number function number function", runtime: "node" },
+  });
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInBlockNamedAsParameter/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function block(f) { { function f() {} } return typeof f; }
+          function pattern({ f }) { if (f) { function f() {} } return typeof f; }
+          function rest(...f) { try { throw 1; } catch { function f() {} } return typeof f; }
+          function inSwitch(f) { switch (f) { default: function f() {} } return typeof f; }
+          function nested(f) { for (;;) { { function f() {} } break; } return typeof f; }
+          function variable(f) { var f; { function f() {} } return typeof f; }
+          function evaluates(f) { { function f() {} } eval(""); return typeof f; }
+          const arrow = (f = 1) => { { function f() {} } return typeof f; };
+          function ofOuter(f) { return (() => { { function f() {} } return typeof f; })(); }
+          function inBlock(f) { { function f() { return "called"; } return f(); } }
+          console.log(block(1), pattern({ f: 1 }), rest(1), inSwitch(1), nested(1), variable(1), evaluates(1), arrow());
+          console.log(ofOuter(1), inBlock(1));
+          const named = function own(n) { { function own() { return "inner"; } } return n ? own() : "outer"; };
+          console.log(named(1));
+        `,
+      },
+      format,
+      run: {
+        stdout: "number number object number number number number number\nfunction called\ninner",
+        runtime: "node",
+      },
+    });
+  }
+  itBundled("edgecase/VarDeclaredAgainInBlock", {
+    files: {
+      "/entry.js": /* js */ `
+        var inBlock = 1;
+        { console.log(inBlock); var inBlock = 2; }
+        var inTry = 3;
+        try { console.log(inTry); var inTry; } catch {}
+        var inLoop = 4;
+        for (let i = 0; i < 1; i++) { console.log(inLoop); var inLoop = 5; }
+        export {};
+      `,
+    },
+    run: { stdout: "1\n3\n4" },
+  });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInSwitch/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { other as imported } from "./other.js";
+          let top = 123;
+          switch (1) { default: function top() {} function other() {} }
+          const nested = 1;
+          { switch (2) { default: function nested() {} } }
+          function call(x) {
+            switch (x) {
+              case 0: return f();
+              case 1: function f() { return nested; } return f() + typeof top;
+            }
+          }
+          console.log(typeof top, typeof nested, typeof imported, call(0), call(1));
+        `,
+        "/other.js": `export let other = 1;`,
+      },
+      format,
+      run: { stdout: "number number number 1 1number" },
+    });
+  }
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInSwitchBelowLexicalDeclaration/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const f = 1;
+          { switch (2) { default: function f() {} } }
+          function loop() { for (let g = 1; ; ) { switch (1) { default: function g() {} } return typeof g; } }
+          function block() { let h = 1; { { function h() {} } } return typeof h; }
+          console.log(typeof f, loop(), block());
+        `,
+      },
+      format,
+      run: { stdout: "number number number", runtime: "node" },
+    });
+  }
+  for (const [name, body] of [
+    ["InFunction", `switch (x) { default: function f() {} function g() { eval("1"); } }`],
+    ["InLoop", `switch (x) { default: function f() {} while (x--) { eval("1"); } }`],
+    ["InNextCase", `switch (x) { case 1: function f() {} var other = 1; default: { eval("1"); } }`],
+  ]) {
+    itBundled(`edgecase/FunctionInSwitchBesideEval${name}`, {
+      files: { "/entry.js": `function m(x) { ${body} return typeof f; } console.log(m(1));` },
+      format: "iife",
+      run: { stdout: "function", runtime: "node" },
+    });
+  }
   itBundled("edgecase/EmptyFile", {
     files: {
       "/entry.js": "",
@@ -4253,6 +4386,43 @@ describe("bundler", () => {
       expect(api.readFile("out.js")).not.toMatch(/delete\s+x\b/);
     },
     run: { stdout: "true 1" },
+  });
+  // `delete a` is a SyntaxError in the ES module that the bundle becomes. It is
+  // `false` for a declared variable, and it does not run or remove anything.
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/DeleteDeclaredVariable${minify ? "Minify" : ""}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          const a = 0;
+          let b = { c: 1 };
+          function d(e) {
+            return [delete e, delete d, delete arguments, e];
+          }
+          console.log(delete a, delete (b), delete b.c, b.c, d(2).join());
+        `,
+      },
+      format: "esm",
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      run: { stdout: "false false true undefined false,false,false,2" },
+    });
+  }
+  // Sloppy code can still delete a variable that `eval` declares.
+  itBundled("edgecase/DeleteDeclaredVariableInCommonJSOutput", {
+    files: {
+      "/entry.cjs": /* js */ `
+        var a = 1;
+        function b() {
+          eval("var a = 2");
+          return [delete a, a];
+        }
+        console.log(delete a, b().join());
+      `,
+    },
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "false true,1" },
   });
   // The bundler rewrites bare `require`/`require.main`/`require.resolve` to an
   // ERequireCallTarget / ERequireMain / ERequireResolveCallTarget that prints

@@ -8,6 +8,7 @@ import {
   addMapping,
   clearDisconnectedSourceMaps,
   configureSourceMapGCSize,
+  derefMapping,
   getKnownSourceMaps,
   SourceMapURL,
 } from "./client/stack-trace";
@@ -86,7 +87,7 @@ const scriptTags: Map<string, PendingHmrQueue> =
   new Map<string, PendingHmrQueue>();
 (globalThis as any)[pendingScriptSymbol] = scriptTags;
 
-globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
+globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) => {
   const queue = scriptTags.get(id);
   let entry = queue?.shift() ?? null;
   if (queue && queue.length === 0) {
@@ -97,6 +98,10 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
     throw new Error("Unknown HMR script: " + id);
   }
 
+  for (const key of Object.keys(unchanged)) {
+    if (!unloadedModuleRegistry[key]) modules[key] = unchanged[key];
+  }
+
   const { script, size, url } = entry;
   const map: SourceMapURL = {
     id,
@@ -105,6 +110,7 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
     size,
   };
   addMapping(url, map);
+  if (map.refs === 0) derefMapping(map);
   script.remove();
   replaceModules(modules, map).catch(e => {
     console.error(e);

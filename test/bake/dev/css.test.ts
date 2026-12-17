@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures, type Dev } from "../bake-harness";
+import { devTest, emptyHtmlFile, imageFixtures, minimalFramework, type Dev } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -162,6 +162,30 @@ devTest("css import another css file", {
     await c.hardReload();
     await c.style("h1").color.expect.toBe("green");
     await c.style("body").color.expect.toBe("red");
+  },
+});
+devTest("css imported on the server is compiled for the browser", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import "../styles.css";
+      export default (req, meta) => Response.json(meta.styles);
+    `,
+    "styles.css": `.a { width: stretch; .b { color: red } }`,
+  },
+  async test(dev) {
+    const served = async () => {
+      const styles = await (await dev.fetch("/")).json();
+      expect(styles).toHaveLength(1);
+      return (await (await dev.fetch(styles[0])).text()).replace(/\s+/g, " ");
+    };
+    const compiled = (color: string) =>
+      `/* styles.css */ .a { width: -webkit-fill-available; width: -moz-available; width: stretch; } .a .b { color: ${color}; } `;
+    expect(await served()).toBe(compiled("red"));
+    await dev.write("styles.css", `.a { width: stretch; .b { color: tan } }`);
+    expect(await served()).toBe(compiled("tan"));
+    await dev.patch("routes/index.ts", { find: "export default", replace: "/* edited */ export default" });
+    expect(await served()).toBe(compiled("tan"));
   },
 });
 devTest("asset referenced in css", {
@@ -549,8 +573,7 @@ devTest("css hot update carries the edited stylesheet when another root fails in
     }
   },
 });
-// The incremental graph's stale bitset grows in steps of 512 files.
-const modulesPastFirstBitsetStep = Array.from({ length: 520 }, (_, i) => `m${i}`);
+const manyModules = Array.from({ length: 520 }, (_, i) => `m${i}`);
 devTest("css file imported from css first, then from a second page's script", {
   files: {
     "first.html": emptyHtmlFile({
@@ -574,18 +597,17 @@ devTest("css file imported from css first, then from a second page's script", {
       import "./child.css";
       console.log("second");
     `,
-    ...Object.fromEntries(modulesPastFirstBitsetStep.map(name => [`modules/${name}.ts`, `export default "${name}";`])),
+    ...Object.fromEntries(manyModules.map(name => [`modules/${name}.ts`, `export default "${name}";`])),
   },
   async test(dev) {
     await using c1 = await dev.client("/first");
     await c1.expectMessage("first");
 
-    // A bundle without css pushes the client graph past 512 files, so the bitset
-    // grows at the end of the bundle and the new bits mean "cached".
+    // A bundle without css pushes the client graph past 512 files.
     await dev.write(
       "first.ts",
       [
-        ...modulesPastFirstBitsetStep.map(name => `import "./modules/${name}";`),
+        ...manyModules.map(name => `import "./modules/${name}";`),
         `console.log("first with modules");`,
         `import.meta.hot.accept();`,
       ].join("\n"),

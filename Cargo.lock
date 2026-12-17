@@ -533,6 +533,7 @@ dependencies = [
  "bun_simdutf_sys",
  "bun_sort",
  "enumset",
+ "hashbrown 0.15.5",
  "strum",
  "thiserror",
 ]

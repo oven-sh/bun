@@ -1,11 +1,11 @@
 //! What the Web Crypto API adds to JSON Web Keys.
 
-use core::cmp::Ordering;
-use std::collections::BTreeSet;
-
+use bun_alloc::AllocError;
 use bun_boringssl_sys::RsaPrivateComponents;
-use bun_core::{SensitiveBytes, String, WTFString};
+use bun_core::{SensitiveBytes, String, StringView, WTFString, WTFStringImplExt as _};
 use bun_sort::SortByNumber as _;
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 
 use super::error::{INVALID_KEY_DATA, ensure};
 use super::{
@@ -39,47 +39,46 @@ pub struct JsonWebKey {
     pub y: Option<String>,
 }
 
-/// The hash saves comparing long names. A tree, because script can choose names whose hashes collide.
-struct HashedName(u32, String);
-
-impl Ord for HashedName {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.0.cmp(&other.0))
-            .then_with(|| (self.1.to_encoded_slice()).cmp_code_units(other.1.to_encoded_slice()))
-    }
-}
-
-impl PartialOrd for HashedName {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for HashedName {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for HashedName {}
-
 #[derive(Default)]
 pub struct KeyOps {
     known: KeyUsages,
-    unknown: BTreeSet<HashedName>,
-    has_duplicate: bool,
+    unknown: Vec<WTFString>,
+    has_obvious_duplicate: bool,
 }
 
 impl KeyOps {
-    pub fn add(&mut self, name: WTFString) {
-        if self.has_duplicate {
-            return;
+    pub fn add(&mut self, name: WTFString) -> core::result::Result<(), AllocError> {
+        if self.has_obvious_duplicate {
+            return Ok(());
         }
-        let (hash, name) = (name.hash(), String::from_wtf(name));
-        self.has_duplicate = !match KeyUsage::from_name(&name) {
-            Some(usage) => self.known.insert(usage),
-            None => self.unknown.insert(HashedName(hash, name)),
-        };
+        if let Some(usage) = KeyUsage::from_name(&StringView::from_encoded(name.to_encoded_slice()))
+        {
+            self.has_obvious_duplicate = !self.known.insert(usage);
+            return Ok(());
+        }
+        // So the holes of a sparse array take no memory.
+        self.has_obvious_duplicate =
+            (self.unknown.last()).is_some_and(|it| it.eq_code_units(&name));
+        self.unknown.try_reserve(1).map_err(|_| AllocError)?;
+        self.unknown.push(name);
+        Ok(())
+    }
+
+    fn has_duplicate(&self) -> core::result::Result<bool, AllocError> {
+        // The hash has 24 bits, and the table also reads the highest of 64.
+        let hash = |it: &&WTFString| u64::from(it.hash()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if self.has_obvious_duplicate {
+            return Ok(true);
+        }
+        let mut seen = HashTable::new();
+        for name in &self.unknown {
+            seen.try_reserve(1, hash).map_err(|_| AllocError)?;
+            match seen.entry(hash(&name), |it| it.eq_code_units(name), hash) {
+                Entry::Occupied(_) => return Ok(true),
+                Entry::Vacant(entry) => entry.insert(name),
+            };
+        }
+        Ok(false)
     }
 }
 
@@ -151,7 +150,11 @@ impl JsonWebKey {
             "Invalid JWK \"use\" Parameter",
         )?;
         if let Some(key_ops) = &self.key_ops {
-            ensure(!key_ops.has_duplicate, DataError, "Duplicate key operation")?;
+            ensure(
+                !key_ops.has_duplicate()?,
+                DataError,
+                "Duplicate key operation",
+            )?;
             ensure(
                 key_ops.known.is_superset(usages),
                 DataError,

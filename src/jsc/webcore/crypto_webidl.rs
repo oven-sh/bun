@@ -18,6 +18,8 @@ use crate::{
     JSString, JSType, StringJsc as _, WrapperGuard,
 };
 
+const NOT_A_DICTIONARY: &str = "cannot be converted to a dictionary";
+
 #[cold]
 fn dom_exception_with_cause<'a>(
     cx: &mut JsScope<'a>,
@@ -293,7 +295,12 @@ impl<'a> IdlValue<'a, '_> {
         cx: &mut JsScope<'a>,
         f: &mut dyn FnMut(&mut JsScope<'a>, IdlValue<'a, '_>) -> Result<'a, ()>,
     ) -> Result<'a, ()> {
+        /// No dense array is longer. A sparse one can be, and an iterator may never end.
+        const MAX_ELEMENTS: usize = 1 << 28;
         let mut visit = |cx: &mut JsScope<'a>, value, index| {
+            if index == MAX_ELEMENTS {
+                return Err(self.invalid_arg_type(&cx.heap, "has too many elements."));
+            }
             let (source, context) = (self.source, Context::Element(&self.context, index));
             let element = IdlValue {
                 value,
@@ -430,7 +437,7 @@ impl<'a> IdlValue<'a, '_> {
         if self.value.is_undefined_or_null() || self.value.to_js().is_object() {
             return Ok(());
         }
-        Err(self.invalid_arg_type(heap, "cannot be converted to a dictionary"))
+        Err(self.invalid_arg_type(heap, NOT_A_DICTIONARY))
     }
 
     fn get_string_member(
@@ -457,8 +464,8 @@ impl<'a> IdlValue<'a, '_> {
                 Some(value) => {
                     let mut key_ops = KeyOps::default();
                     value.for_each_element(cx, &mut |cx, name| {
-                        key_ops.add(name.to_dom_string(cx)?.as_value().to_wtf_string(cx)?);
-                        Ok(())
+                        let name = name.to_dom_string(cx)?.as_value().to_wtf_string(cx)?;
+                        Ok(key_ops.add(name)?)
                     })?;
                     Some(key_ops)
                 }
@@ -469,6 +476,10 @@ impl<'a> IdlValue<'a, '_> {
                 None => false,
                 Some(primes) => {
                     primes.for_each_element(cx, &mut |cx, prime| {
+                        // A sparse array ends at its first hole.
+                        if prime.value.is_undefined() {
+                            return Err(prime.invalid_arg_type(&cx.heap, NOT_A_DICTIONARY));
+                        }
                         prime.check_dictionary(&cx.heap)?;
                         for key in ["d", "r", "t"] {
                             prime.get_string_member(cx, key)?;

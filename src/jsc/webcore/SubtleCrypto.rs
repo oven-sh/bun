@@ -426,12 +426,11 @@ impl SubtleCrypto {
         let mut args = ArgumentReader::new(&cx.heap, "importKey", args, 5)?;
         let format = args.next().to_key_format(cx)?;
         let key_data = args.next();
-        let jwk;
+        let mut jwk = None;
         let key_data = if key_data.is_buffer_source() {
             KeyDataArgument::Bytes(key_data.to_buffer_source(&cx.heap)?)
         } else {
-            jwk = key_data.to_json_web_key(cx)?;
-            KeyDataArgument::Jwk(&jwk)
+            KeyDataArgument::Jwk(jwk.insert(key_data.to_json_web_key(cx)?))
         };
         let import_params = NewKeyArgs::parse(cx, &mut args)?.to_import_params(cx, format)?;
         let key = match (format, key_data) {
@@ -453,6 +452,7 @@ impl SubtleCrypto {
                 return Err(invalid_key_data(&cx.heap, "BufferSource", &received));
             }
         };
+        cx.heap.release(jwk)?;
         promise_from_output(cx, key.map(JobOutput::Key))
     }
 

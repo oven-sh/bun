@@ -2233,36 +2233,81 @@ describe("the order in which arguments are read", () => {
 });
 
 describe.each([
-  ["key_ops", (key_ops: unknown) => [{ key_ops }, ["encrypt"]], (i: number) => (i ? `op${i}` : "encrypt")],
-  ["oth", (oth: unknown) => [{ oth }, ["encrypt"]], () => ({})],
-  ["keyUsages", (usages: unknown) => [{}, usages], () => "encrypt"],
-])("%s", (_, place, element) => {
+  [
+    "key_ops",
+    (key_ops: unknown) => [{ key_ops }, ["encrypt"]],
+    (i: number) => (i ? `op${i}` : "encrypt"),
+    "key_ops in 2nd argument[1] is a Symbol and cannot be converted to a string.",
+  ],
+  [
+    "oth",
+    (oth: unknown) => [{ oth }, ["encrypt"]],
+    () => ({ d: "AQ", r: "AQ", t: "AQ" }),
+    "oth in 2nd argument[1] cannot be converted to a dictionary",
+  ],
+  [
+    "keyUsages",
+    (usages: unknown) => [{}, usages],
+    () => "encrypt",
+    "5th argument[1] is a Symbol and cannot be converted to a string.",
+  ],
+])("%s", (_, place, element, notConverted) => {
+  const jwk = { kty: "oct", k: Buffer.alloc(16).toString("base64url") };
+  const long = Array.from({ length: 70_000 }, (_, i) => element(i));
   const importKey = (sequence: unknown) => {
     const [members, usages] = place(sequence);
-    return subtle.importKey(
-      "jwk",
-      { kty: "oct", k: Buffer.alloc(16).toString("base64url"), ...members },
-      "AES-GCM",
-      true,
-      usages,
-    );
+    return subtle.importKey("jwk", { ...jwk, ...members }, "AES-GCM", true, usages);
   };
 
   it("can be long", async () => {
-    expect((await importKey(Array.from({ length: 70_000 }, (_, i) => element(i)))).usages).toEqual(["encrypt"]);
+    expect((await importKey(long)).usages).toEqual(["encrypt"]);
+    expect((await importKey(long.values())).usages).toEqual(["encrypt"]);
+  });
+
+  it("can be long in unwrapKey()", async () => {
+    const [members, usages] = place(long);
+    const wrappingKey = await importSecret("AES-GCM", ["encrypt", "unwrapKey"]);
+    const wrapped = await subtle.encrypt(gcm, wrappingKey, Buffer.from(JSON.stringify({ ...jwk, ...members })));
+    const key = await subtle.unwrapKey("jwk", wrapped, wrappingKey, gcm, "AES-GCM", true, usages);
+    expect(key.usages).toEqual(["encrypt"]);
   });
 
   it("closes its iterator at an element that cannot be converted", async () => {
+    let read = 0;
     const closed = jest.fn();
     function* elements() {
       try {
-        yield* [element(0), Symbol(), element(2)];
+        for (const it of [element(0), Symbol(), element(2)]) (read++, yield it);
       } finally {
         closed();
       }
     }
-    await expect(importKey(elements())).rejects.toBeInstanceOf(TypeError);
+    await expect(importKey(elements())).rejects.toMatchObject({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: `Failed to execute 'importKey' on 'SubtleCrypto': ${notConverted}`,
+    });
+    expect(read).toBe(2);
     expect(closed).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("a sparse oth is refused at its first hole", async () => {
+  await expect(
+    subtle.importKey("jwk", { oth: Array(2 ** 32 - 1) }, "AES-GCM", true, ["encrypt"]),
+  ).rejects.toMatchObject({
+    code: "ERR_INVALID_ARG_TYPE",
+    message: expect.stringContaining("oth in 2nd argument[0] cannot be converted to a dictionary"),
+  });
+});
+
+it.each([
+  ["far apart", ["a", ...Array.from({ length: 1000 }, (_, i) => `op${i}`), "a"]],
+  ["in 8 and in 16 bits", ["\u00e9a", "\u4f60\u00e9a".slice(1)]],
+])("unknown key operations are duplicates %s", async (_, unknown) => {
+  const jwk = { kty: "oct", k: Buffer.alloc(16).toString("base64url"), key_ops: ["encrypt", ...unknown] };
+  await expect(subtle.importKey("jwk", jwk, "AES-GCM", true, ["encrypt"])).rejects.toMatchObject({
+    name: "DataError",
+    message: "Duplicate key operation",
   });
 });
 

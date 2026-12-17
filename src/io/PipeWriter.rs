@@ -445,6 +445,7 @@ impl PosixStreamingWriter {
 
     #[cold]
     fn report_error_and_close(&self, handler: &impl WriteHandler, err: sys::Error) {
+        self.outgoing.reset();
         handler.on_error(err);
         self.close(handler);
     }
@@ -495,7 +496,6 @@ impl PosixStreamingWriter {
                 debug_assert!(!err.is_retry());
                 self.base.close_without_reporting();
                 self.is_done.set(true);
-                outgoing.reset();
             }
         }
         Some(rc)
@@ -1391,11 +1391,6 @@ impl WindowsStreamingWriter {
         }
         match self.base.end_write(handler, event) {
             Some(Ok(written)) => self.on_write_complete(handler, written),
-            // Close first: `on_error` may restart the writer on another file.
-            Some(Err(err)) if self.base.with_source(WriteSource::is_file) == Some(true) => {
-                self.close(handler);
-                handler.on_error(err);
-            }
             Some(Err(err)) => self.report_error_and_close(handler, err),
             None => {}
         }

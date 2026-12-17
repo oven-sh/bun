@@ -802,10 +802,17 @@ writeStreamPrototype._writev = function (data, cb) {
 writeStreamPrototype._destroy = function (err, cb) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
-    const end = sink.end(err);
-    if ($isPromise(end)) {
-      end.then(() => cb(err), cb);
-      return;
+    try {
+      const end = sink.end(err);
+      if ($isPromise(end)) {
+        end.then(
+          () => cb(err),
+          writeError => cb(err || writeError),
+        );
+        return;
+      }
+    } catch (writeError) {
+      err ||= writeError;
     }
   }
   // Usually for async IO it is safe to close a file descriptor

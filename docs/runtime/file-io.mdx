@@ -192,6 +192,8 @@ To flush the buffer and close the file:
 writer.end();
 ```
 
+A buffered chunk can fail after `.write()` returns, for example when the disk is full. The writer then drops later chunks, and the next `.flush()` or `.end()` throws that error.
+
 By default, the `bun` process stays alive until you explicitly close this `FileSink` with `.end()`. To opt out of this behavior, "unref" the instance.
 
 ```ts

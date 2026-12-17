@@ -91,13 +91,6 @@ pub enum IoEvent {
 
 #[cfg(windows)]
 impl IoEvent {
-    pub fn write_error(&self) -> Option<&bun_sys::Error> {
-        match self {
-            IoEvent::Write(crate::pipe_writer::WriteEvent::Err(err)) => Some(err),
-            _ => None,
-        }
-    }
-
     pub fn is_write_teardown(&self) -> bool {
         matches!(
             self,

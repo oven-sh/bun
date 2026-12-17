@@ -2954,6 +2954,15 @@ describe.concurrent("no-var with an .oxlintrc.json", () => {
     // Declared twice. --fix-dangerously doesn't write code that doesn't parse either.
     "parameter.js": ["export function orOne(a) {\n  var a = a || 1;\n  return a;\n}\n"],
     "twice.js": ["var a = 1;\nvar a = 2;\nexport { a };\n"],
+    "catch.js": [
+      "try {\n  f();\n} catch (e) {\n  var e = 2;\n  console.log(e);\n}\nfor (var i of []) f(() => i);\n",
+      "try {\n  f();\n} catch (e) {\n  var e = 2;\n  console.log(e);\n}\nfor (let i of []) f(() => i);\n",
+    ],
+    // The template can't see a `let` in a block.
+    "block.vue": [
+      "<script setup>\nif (f()) {\n  var a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",
+      "<script setup>\nif (f()) {\n  const a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",
+    ],
     "closure-in-loop.js": [
       "export const fns = [];\nfor (var i = 0; i < 2; i++) fns.push(() => i);\n",
       "export const fns = [];\nfor (let i = 0; i < 2; i++) fns.push(() => i);\n",
@@ -2982,6 +2991,17 @@ describe.concurrent("no-var with an .oxlintrc.json", () => {
       "var a = 1;\nvar b = 2;\nb++;\nfor (var i = 0; i < 2; i++) console.log(i);\nfor (var c of [a]) {\n  var d = c;\n  console.log(d);\n}\nexport { a, b };\n",
       "const a = 1;\nlet b = 2;\nb++;\nfor (let i = 0; i < 2; i++) console.log(i);\nfor (let c of [a]) {\n  const d = c;\n  console.log(d);\n}\nexport { a, b };\n",
     ],
+    "rest-element-in-let.js": [
+      "export function f(list) {\n  var [...rest] = list, other;\n  rest = other;\n  return rest;\n}\n",
+      "export function f(list) {\n  let [...rest] = list, other;\n  rest = other;\n  return rest;\n}\n",
+    ],
+    // The other script has an error before the fix.
+    "broken-script.vue": [
+      "<script>\nlet = = 1;\n</script>\n<script setup>\nvar a = 1;\n</script>\n",
+      "<script>\nlet = = 1;\n</script>\n<script setup>\nlet a = 1;\n</script>\n",
+    ],
+    // An Astro template can't assign.
+    "template.astro": ["---\nvar a = 1;\n---\n<p>{a}</p>\n", "---\nconst a = 1;\n---\n<p>{a}</p>\n"],
     // The template can assign to a top-level variable. oxlint writes `const`.
     "template.vue": [
       '<script setup>\nvar count = 0;\nfunction f() {\n  var a = 1;\n  return a;\n}\n</script>\n\n<template>\n  <button @click="count++">{{ count }}{{ f() }}</button>\n</template>\n',

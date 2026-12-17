@@ -1056,8 +1056,7 @@ pub(crate) fn lint(
             if file.config.language.is_oxlint() {
                 // If oxc already rejected the file, tsgolint's fixes are kept anyway.
                 if !was_rejected
-                    && !context.parses(file.path, &fixed.output, file.config)
-                    && context.parses(file.path, text, file.config)
+                    && context.is_broken_by_fixes(file.path, text, &fixed.output, file.config)
                 {
                     context.note_broken_fixes(file.path, fixed.applied);
                     *state = Fixing {

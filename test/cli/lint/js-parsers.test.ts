@@ -2880,8 +2880,8 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
 
   test("--fix fixes the scripts in place", async () => {
     const result = await lint(scripts, ["--fix", "-f", "json"], ["a.vue", "b.svelte", "c.astro", "d.vue"]);
-    // These are the exact bytes oxlint 1.87 writes, except that it writes `const` for a top-level `var`, which the template
-    // can assign to, and rewrites `export var`.
+    // These are the exact bytes oxlint 1.87 writes, except that it writes `const` for a top-level `var` in a.vue and
+    // b.svelte, which the template can assign to, and rewrites `export var`.
     expect(result.files).toMatchInlineSnapshot(`
       {
         "a.vue": 
@@ -2925,11 +2925,11 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
       ,
         "c.astro": 
       "---
-      const title: string = "x"; let y = 1;
+      const title: string = "x"; const y = 1;
       debugger;
       ---
       <html><body>{title}
-      <script>let z = 1; debugger;</script>
+      <script>const z = 1; debugger;</script>
       <script type="application/json">{"a": 1}</script>
       <script is:inline src="x.js" />
       </body></html>

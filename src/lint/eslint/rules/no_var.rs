@@ -298,27 +298,38 @@ fn oxlint_is_written_to(pat: Pat) -> bool {
     false
 }
 
-/// True if [`fix_as_oxlint`] can write `const` for a variable that's assigned later, because oxlint doesn't look at an array
+/// True if [`fix_as_oxlint`] writes `const` for a variable that's assigned later, because oxlint doesn't look at an array
 /// pattern's rest element.
-fn has_overlooked_write<'a>(declarations: List<'a, VarDecl<'a>>) -> bool {
-    declarations.iter().any(|declaration| {
-        let mut is_written = false;
-        declaration.pat().for_each_binding(&mut |pat| {
-            is_written |= pat
-                .symbol()
-                .is_some_and(|it| it.references().any(|it| it.is_write() && !it.is_init()));
-        });
-        is_written && !oxlint_is_written_to(declaration.pat())
-    })
+fn has_overlooked_write<'a>(statement: Stmt<'a>, declarations: List<'a, VarDecl<'a>>) -> bool {
+    !is_let_in_oxlint(statement, declarations)
+        && Node::Stmt(statement)
+            .declared_symbols()
+            .iter()
+            .any(|it| it.references().any(|it| it.is_write() && !it.is_init()))
 }
 
-/// True for a top-level declaration in a script of a component. The template can assign to it, and isn't parsed.
-fn is_visible_to_template(statement: Stmt<'_>) -> bool {
+/// True if a template can assign to the top-level variables of the script that `statement` is in. It isn't parsed.
+fn has_assigning_template(statement: Stmt<'_>) -> bool {
     let path = statement.file().path();
-    matches!(statement.parent(), Node::File(_))
-        && [&b".vue"[..], b".svelte", b".astro"]
+    path.ends_with(b".vue") || path.ends_with(b".svelte")
+}
+
+/// True for a top-level variable that's declared in a block, where `let` would hide it from the template.
+fn is_hoisted_to_template(statement: Stmt<'_>) -> bool {
+    has_assigning_template(statement)
+        && !matches!(statement.parent(), Node::File(_))
+        && Node::Stmt(statement)
+            .declared_symbols()
             .iter()
-            .any(|it| path.ends_with(it))
+            .any(|it| matches!(it.scope().node(), Node::File(_)))
+}
+
+/// True if [`fix_as_oxlint`] writes `let`. oxlint doesn't consider templates.
+fn is_let_in_oxlint<'a>(statement: Stmt<'a>, declarations: List<'a, VarDecl<'a>>) -> bool {
+    has_assigning_template(statement) && matches!(statement.parent(), Node::File(_))
+        || declarations
+            .iter()
+            .any(|it| it.init().is_none() || oxlint_is_written_to(it.pat()))
 }
 
 /// oxlint 1.87's fix. There's none if a variable is referenced outside the declaration's parent. The keyword is `const`
@@ -333,7 +344,12 @@ fn fix_as_oxlint<'a>(
 ) -> Option<Fix> {
     let var = var_keyword(statement)?;
     let variables = Node::Stmt(statement).declared_symbols();
-    if variables.iter().any(|it| it.declarations().len() >= 2) {
+    let scope = Node::Stmt(statement).scope();
+    let is_redeclared = |it: &Symbol<'a>| {
+        // A `catch` parameter shadows it.
+        it.declarations().len() >= 2 || scope.resolve_name(it.name()) != Some(*it)
+    };
+    if variables.iter().any(is_redeclared) {
         return None;
     }
     // A variable can't escape the file. A parameter's default value is outside the function's body.
@@ -360,14 +376,13 @@ fn fix_as_oxlint<'a>(
             return None;
         }
     }
-    let is_let = is_visible_to_template(statement)
-        || declarations
-            .iter()
-            .any(|it| it.init().is_none() || oxlint_is_written_to(it.pat()));
     let (file, span) = (fixer.file(), statement.span_without_export());
     let before = file.slice(Span::before(span.start, var));
     let after = file.slice(Span::after(var, span.end));
-    let keyword: &[u8] = if is_let { b"let" } else { b"const" };
+    let keyword: &[u8] = match is_let_in_oxlint(statement, declarations) {
+        true => b"let",
+        false => b"const",
+    };
     Some(fixer.replace(span, [before, keyword, after].concat()))
 }
 
@@ -437,7 +452,9 @@ impl Rule for NoVar {
         if is_oxlint {
             // oxlint doesn't check for reads before the declaration, or for closures in a loop.
             let is_safe = || {
-                cx.state.can_fix(statement, declarations) && !has_overlooked_write(declarations)
+                cx.state.can_fix(statement, declarations)
+                    && !has_overlooked_write(statement, declarations)
+                    && !is_hoisted_to_template(statement)
             };
             report.fix_where_safe(is_safe, |fixer| {
                 fix_as_oxlint(fixer, statement, declarations)

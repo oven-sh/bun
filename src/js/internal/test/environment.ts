@@ -371,7 +371,11 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     async close() {
       if (win.close && win.happyDOM.abort) {
         // A timer that the file left pending can start more while this waits, such as a requestAnimationFrame() loop.
-        const abortAgain = nativeSetTimeout(() => void win.happyDOM.abort()?.catch(() => {}), 100);
+        const abortAgain = nativeSetTimeout(async () => {
+          try {
+            await win.happyDOM.abort();
+          } catch {}
+        }, 100);
         try {
           await win.happyDOM.abort();
         } finally {

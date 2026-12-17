@@ -78,6 +78,8 @@ pub(crate) struct CssNode<'a> {
     /// A trailing `//` comment split off the end of the params or the value. It's printed after the `;`, or before the
     /// `{`, which then moves to the next line.
     pub(crate) line_comment: &'a [u8],
+    /// Everything before the `;` or the `{` of an at-rule, if it's printed as it's written.
+    pub(crate) head: &'a [u8],
     /// Flags that `postcss-less` and Prettier set on a Less node.
     pub(crate) extend: bool,
     pub(crate) mixin: bool,
@@ -389,6 +391,9 @@ impl<'a> Context<'a> {
         parsed: &mut Parsed,
     ) -> Result<bool, Rejected> {
         let parse = |text: Cow<'a, [u8]>, root_offset: u32, parsed: &mut Parsed| {
+            if !raw.head.is_empty() {
+                return Ok(Value::None);
+            }
             let Parsed { selectors, values } = parsed;
             values
                 .parse(&text, self.syntax, root_offset, selectors, &self.stack)
@@ -576,6 +581,7 @@ impl<'a> Context<'a> {
             raw_params: Cow::Borrowed(b""),
             custom_selector: None,
             line_comment: b"",
+            head: raw.head.of(self.original_text),
             extend: raw.extend,
             mixin: raw.mixin,
             function: raw.function,
@@ -802,7 +808,9 @@ impl<'a> Context<'a> {
             },
         ]));
         node.raw_params.clone_from(&params);
-        if self.syntax == Syntax::Less && self.convert_less_at_rule(raw, node, parsed)? {
+        if self.syntax == Syntax::Less
+            && (self.convert_less_at_rule(raw, node, parsed)? || !node.head.is_empty())
+        {
             return Ok(());
         }
         let name = node.name;
@@ -902,11 +910,17 @@ impl<'a> Context<'a> {
             node.value = Value::Parsed(value(&text, values, selectors)?);
         } else if postcss::is_media_at_rule(name) {
             node.params = if bun_core::strings::contains(&params, b"#{") {
+                // Prettier prints `@media #{$a} /* b */ {` as `@media #{$a} {`.
+                if raw.clean_params.is_some()
+                    || has_text(raw.after_name)
+                    || strings::trim_js_whitespace(&node.between) != node.line_comment
+                {
+                    let end = raw.params.end.max(raw.between.end);
+                    node.head =
+                        Range::new(raw.name.start.saturating_sub(1), end).of(self.original_text);
+                }
                 // Prettier's result for this case is discarded, so the string from `postcss` stays.
-                Params::Text(match &raw.clean_params {
-                    Some(clean) => Cow::Owned(clean.to_vec()),
-                    None => Cow::Borrowed(self.of(raw.params)),
-                })
+                Params::Text(Cow::Borrowed(self.of(raw.params)))
             } else if self.syntax != Syntax::Css
                 && strings::contains(&params, b"//")
                 && next_line_comment(&params, 0).is_some()

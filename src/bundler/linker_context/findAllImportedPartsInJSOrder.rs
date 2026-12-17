@@ -755,7 +755,7 @@ impl LoadTimeReads {
 
 /// What happens where a part prints.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LoadEffect {
+pub(crate) enum LoadEffect {
     /// Nothing: function declarations, imports, re-exports.
     Hoisted,
     /// A binding gets a value that evaluates nothing (`Expr::can_be_moved`): a function, a literal.
@@ -764,7 +764,7 @@ enum LoadEffect {
 }
 
 impl LoadEffect {
-    fn of(part: &bun_ast::Part) -> LoadEffect {
+    pub(crate) fn of(part: &bun_ast::Part) -> LoadEffect {
         let of_moved = |can_be_moved: bool| {
             if can_be_moved {
                 LoadEffect::Assigns
@@ -1471,6 +1471,10 @@ fn reached_chunks_in_order(
     // Start where the load enters this chunk.
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
     roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
+    let entry_point = chunk.entry_point.source_index();
+    if chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point) {
+        roots.insert(0, entry_point);
+    }
 
     let mut reached: Vec<u32> = Vec::new();
     let mut reached_set = AutoBitSet::init_empty(chunks_len)?;

@@ -114,6 +114,26 @@ export const chance: Patches[] = [
       ["distance >= kFar", "distance >= (c.r.end % 4 ? kFar : 100)"],
       ["std::size(c.w.graph.far) - 1", "std::size(c.w.graph.far) - 1 >> c.r.end / 4 % 8"],
       ["step = at - r.start < 2048 ? 256 : 1024;", "step = 1024 >> at % 7;"],
+      ["hops |= writer.hops;", "hops = (at + r.end) % 3;"],
+      ["kApart = 2048", "kApart = 40"],
+      ["kHopeless = 65536", "kHopeless = 6000"],
+      ["kHasTime = 8192, kNoCoincidence = 12", "kHasTime = 300, kNoCoincidence = 3"],
+      [
+        "const bool is_on = IsOn(trail, recent),",
+        `${dice("at + writer.r.end")}
+    if (dice & 1)
+        trail = { writer.anchor, writer.anchor, (dice & 2 ? recent : second) + (dice >> 2 & 63) - 32, dice >> 8 & 15, 0, dice >> 12 & 63 };
+    $&`,
+      ],
+      ["if (!CanHop(c.r, trail.end,", "if ((end + i) % 3 && !CanHop(c.r, trail.end,"],
+    ],
+    // Bytes get dropped and added, too.
+    "scripts/fuzz-compression/src/zstd/inputs.rs": [
+      ["let (distances, spacing) =", "let (mut distances, spacing) ="],
+      [
+        "literals(&mut all, &mut noise, changed);",
+        "$& distances = distances.map(|it| (it + [changed, 0][len % 2]).saturating_sub(len / 2 % 3 * (1 + len / 6 % 8 / 7 * 20)));",
+      ],
     ],
   },
 ];

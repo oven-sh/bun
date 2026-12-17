@@ -11,7 +11,7 @@ from prover.ir.staged import resized
 from prover.values import Value, formula, select
 
 from .linked import NEVER, PATH, WRITING, BitsFor, Searching, Write, larger, rising
-from .tables import EACH_RUNG, HASHING, INDEXING, ascending, climbing, steps
+from .tables import EACH_RUNG, HASHING, INDEXING, TRAILING, advancing, ascending, climbing, hopping, is_trail, steps
 from .world import BEHIND, BITS, SPAN, Ref, Step, cells, down, least, most, number, order, signed, up, wide
 
 same = lambda it: it
@@ -117,6 +117,55 @@ class Key(Painting):
             ULT(1 << 12, result & 0xFFFFFF), ULT(result, 1 << 24), (1 << 12) - (result & 0xFFFFFF) == a.c.far_count
         )
         return facts | {"key": self.is_key(s, c, a.spot, resized(result))}
+
+
+class Rival(Painting):
+    ghosts = small = ["top"]
+
+    def pre(self, s, a):
+        is_in = And(order(a.c.start, a.at, a.to, self.w.end), order(a.to + 16 - a.c.origin, a.top, SPAN))
+        facts = {"at": And(is_in, self.w.reaches(a.distance, a.at))}
+        return facts | self.is_chunk(a.c) | self.painted(s, a.c, a.top)
+
+    def post(self, s, a, result):
+        return {"distance": Or(result == a.distance, And(result != 0, self.w.reaches(result, a.at)))}
+
+    def cuts(self, a):
+        is_ahead = lambda s: {"from": And(order(a.c.start, s["from"], a.at + 257), order(16, s["ahead"], 1024))}
+        return [
+            Loop("ahead *= 4)", is_ahead, up("ahead")),
+            Loop("kind++)", lambda s: {"kind": ULE(s["kind"], self.classes)}, up("kind")),
+            Loop("to + 15);", lambda s: {"i": order(a.c.start, s["i"], a.at + 257)}, up("i"), defined=["key"]),
+        ]
+
+
+class Trace(Painting):
+    ghosts, small, refs = ["top"], ["top"], {"trail": "Trail"}
+    sets, writes = ["c.far_count", "c.best", *TRAILING], dict.fromkeys(["painted", "far"])
+
+    def pre(self, s, a):
+        is_in = And(order(a.c.origin + BEHIND, a.to, self.w.end), ULE(a.to + 16 - a.c.origin, a.top))
+        facts = {"to": And(is_in, order(BEHIND + 17, a.top, SPAN))}
+        return facts | self.is_chunk(a.c) | self.post(s, a, None)
+
+    def post(self, s, a, result):
+        c = a.c.now(s)
+        return is_trail(self.w, a.trail.now(s)) | {"best": c.is_defined} | self.painted(s, c, a.top)
+
+    def cuts(self, a):
+        periods = lambda s: [s.pointer(s["__begin"]).offset == it for it in (0, 4, 8, 12, 16)]
+        is_flag, flag = lambda s: {"run": ULE(s["is_run"], 1)}, dict(defined=["is_run"], forget={"is_run": 1})
+        return [
+            Loop(
+                "trail.start < to;",
+                lambda s: self.post(s, a, None),
+                lambda s: advancing(a.trail.now(s)),
+                defined=["best", "last"],
+            ),
+            Loop("period : {", is_flag, lambda s: s["__end"] - s["__begin"], periods, **flag),
+            Cut("&& !is_run", is_flag, **flag),
+            Note("= std::max(painted[", note=lambda s: {"spot": s["start"] - a.c.origin}),
+        ]
 
 
 class Pick(Painting):
@@ -755,7 +804,7 @@ class Walking(Spread, Derive):
 
 
 class WalkStep(Walking):
-    symbol, writes = "4Walk4StepE", Walking.writes | {"arrivals": None}
+    symbol, writes = "4Walk4StepI", Walking.writes | {"arrivals": None}
 
     def pre(self, s, a):
         facts = self.range_(a) | {"more": ULT(a.walk.at, a.last)} | self.priced(s) | self.walk(s, a, a.walk)
@@ -787,7 +836,22 @@ class OfferLong(Walking):
         return [Loop("from += 8)", lambda s: {"from": order(19, s["from"], 255)} | self.arrivals(s, a), up("from"))]
 
 
+class IsDearer(Derive):
+    writes, options = {}, {}
+
+    def pre(self, s, a):
+        is_in = And(ULE(a.at, self.w.end), order(3, a.len, self.w.end - a.at), ULT(a.distance, 1 << 31))
+        return {"match": And(is_in, ULE(a.recent, a.at + self.w.older_len))} | self.priced(s)
+
+    post = Step.post
+
+    def cuts(self, a):
+        return [hopping(self.w)]
+
+
 class Linger(WalkStep):
+    refs, sets = Walking.refs | {"hop": 8}, [*Walking.sets, "hop.it"]
+
     @property
     def options(self):
         return {"dead": ["kind++;"] * (self.flags[0] == 1)}
@@ -813,7 +877,7 @@ class Linger(WalkStep):
         )
 
     def cuts(self, a):
-        w, walk = self.w, lambda s: self.window(s, a, a.walk.now(s), True)
+        w, walk, hops = self.w, lambda s: self.window(s, a, a.walk.now(s), True), self.flags[1]
 
         def noted(s):
             is_near = Or(a.walk.at == a.first, self.are_near(a, a.walk.repeats[:1], a.walk.at))
@@ -822,17 +886,23 @@ class Linger(WalkStep):
 
         def repeating(s):
             len_, distance = s.lanes("repeated", 8)
-            facts = {"left": ULE(s["left"], 7), "flag": ULE(s["follows_match"], 1)}
+            most = number(7) if hops else wide(LShR(7, s["follows_match"]))
+            facts = {"left": ULE(wide(s["left"]), most), "flag": ULE(s["follows_match"], 1)}
+            facts["hop"] = a.hop.now(s).is_defined
             return facts | {"repeated": And(ULE(len_, 255), w.reaches(distance, a.base + a.walk.at))} | walk(s)
 
         def looking(s):
             lens = [LShR(w.get(s, "offers", a.walk.at + n * SPAN), 8) & 255 for n in range(self.flags[0])]
             return {"kind": Or([And(ULE(s["kind"], n), it == s["len"]) for n, it in enumerate(lens)])}
 
-        window = {"*walk": [range(0, 64, 4)]}
+        def other(s):
+            at = a.base + a.walk.at
+            return {"near": And(w.reaches(s["found"], at), ULE(s["whole"], w.end - at))}
+
+        window, both = {"*walk": [range(0, 64, 4)]}, {"found": 8, "whole": 8}
         skipped = lambda s: {"skipped": order(1, s["skipped"], least(a.last - a.walk.at, 255))}
         return self.arriving(a) + [
-            Cut("Match repeated = {};", noted, forget={"hits": 4}, defined=["hits"]),
+            *[Cut("Match repeated = {};", noted, forget={"hits": 4}, defined=["hits"])] * hops,
             Loop(
                 "left &= left - 1",
                 repeating,
@@ -841,14 +911,15 @@ class Linger(WalkStep):
                 defined=["left", "follows_match"],
             ),
             Loop("!= len)", looking, up("kind"), lambda s: [s["kind"] == it for it in range(3)], defined=["len"]),
+            *[Cut("if (whole / 2 >=", other, forget=both, defined=[*both])] * hops,
             Cut(
                 "const size_t whole =",
                 lambda s: {"near": w.reaches(s["distance"], a.base + a.walk.at)},
                 forget={"distance": 8},
                 defined=["distance"],
             ),
-            Cut("if (follows_match && at != from)", lambda s: self.arrivals(s, a)),
-            Apart("walk.Step(", lambda s: self.arrivals(s, a)),
+            Cut("if (follows_match && at != from)", lambda s: self.arrivals(s, a), defined=["len"]),
+            Apart("walk.Step<kHops>(", lambda s: self.arrivals(s, a)),
             *map(Cut, ["return { whole,", "walk.at += skipped;"]),
             Loop(
                 "skipped += 16",
@@ -898,7 +969,7 @@ class Parse(Linger):
 
         return [
             Note("const uint8_t* bytes =", note=lambda s: self.visit(s, a, a.first, True)),
-            Loop("while (walk.at < last)", walking, lambda s: ~walk(s).at, forget=all_),
+            Loop("while (walk.at < last)", walking, lambda s: ~walk(s).at, forget=all_, defined=["hop"]),
             Cut("const U32x8 price =", offered, forget={"low": 4, "high": 4}, defined=["low", "high"]),
             Cut(
                 "Store(repeats, walk.repeats);",
@@ -906,7 +977,7 @@ class Parse(Linger):
                 forget={"walk": [range(0, 64, 4)]},
             ),
             Cut("Walk saved = walk;", forget={"hits": 4}, defined=["hits"]),
-            *map(Cut, ["walk = saved;", "to = saved.at;", "walk.Step(w, before[1]);"]),
+            *map(Cut, ["walk = saved;", "to = saved.at;", "walk.Step<kHops>(w, before[1]);"]),
             Cut("state[0] = to - from;", note=unmark),
             Loop("while (walk.at < to)", walking, lambda s: ~walk(s).at, forget=all_),
             Loop("i < to; i++)", lambda s: {"i": ULE(a.first, s["i"])}, up("i"), defined=["sum"]),
@@ -969,7 +1040,7 @@ class Retrace(Walking):
 
 
 class SearchOptimal(Searching, Climb, Walking):
-    ghosts, small, refs, blank, post = (), (), {"ahead": "Lookahead"}, (), Step.post
+    ghosts, small, refs, blank, post = (), (), {"ahead": "Lookahead", "trail": "Trail"}, (), Step.post
     sets = [*Searching.sets, r"other.((log|used|is_open)\d+|next)"]
     writes = dict.fromkeys(INDEXING | Climb.writes | Spread.writes | Derive.writes | WalkStep.writes | Retrace.writes)
 
@@ -981,7 +1052,7 @@ class SearchOptimal(Searching, Climb, Walking):
         return facts | Searching.pre(self, s, a)
 
     def cuts(self, a):
-        w, ref = self.w, lambda s, name: Ref(s, s.address_of(name), self.layout(name)[2])
+        w, ref = self.w, self.ref
         top = lambda s: s["to"] + 16 - ref(s, "c").origin
 
         def known(s, applies):
@@ -997,7 +1068,8 @@ class SearchOptimal(Searching, Climb, Walking):
             facts |= self.ahead(s, ref(s, "ahead"), most(known, at), self.next_(s, "own")) | self.priced(
                 s, ULT(at, s["priced"])
             )
-            return self.always(s) | facts | self.spread(s, c, at - c.origin, known - c.origin + 1, applies=applies)
+            facts |= self.always(s) | self.trail(s) | {"hops": ULE(s["hops"], 1)}
+            return facts | self.spread(s, c, at - c.origin, known - c.origin + 1, applies=applies)
 
         def searching(s):
             at, goes_on = s["at"], And(ULE(s["at"], s["known"]), ULT(s["at"], w.end))
@@ -1033,7 +1105,8 @@ class SearchOptimal(Searching, Climb, Walking):
 
         return [
             Cut("const auto spread =", classes, forget={"c": [range(44, 52, 4)]}),
-            Loop("while (at < r.end)", searching, up("at"), note=lambda s: {"was": s["at"]}),
+            Cut("bool is_used_up =", self.trail, forget={"trail": 8}),
+            Loop("while (at < r.end)", searching, up("at"), note=lambda s: {"was": s["at"]}, defined=["hops"]),
             Cut("for (int32_t kind = 0;", range_, forget={"to": 8}, note=lambda s: {"top": top(s)}),
             Loop(
                 "kind < classes;",
@@ -1065,15 +1138,18 @@ class SearchOptimal(Searching, Climb, Walking):
 
 STEPS = {
     Key: 1,
+    Rival: 1,
+    Trace: 1,
     Pick: 4,
     Measure: 3,
     Trust: 1,
     Climb: 2,
     Spread: 3,
     Derive: 1,
-    WalkStep: 1,
+    WalkStep: 2,
     OfferLong: 1,
-    Linger: 3,
-    Parse: 6,
+    IsDearer: 1,
+    Linger: 6,
+    Parse: 12,
 }
 STEPS |= {Retrace: 1, SearchOptimal: 2}

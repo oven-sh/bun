@@ -45,7 +45,7 @@ use bun_wyhash::{Wyhash, Wyhash11};
 
 use crate::analytics;
 use crate::bun_progress::Progress;
-use crate::lockfile::tree::is_filtered_dependency_or_workspace;
+use crate::lockfile::tree::{dependency_is_contained_folder, is_filtered_dependency_or_workspace};
 use crate::lockfile::{self, Lockfile};
 use crate::network_task::ForTarballError;
 use crate::package_manager::Options::LogLevel;
@@ -358,21 +358,6 @@ pub fn store_folders(
         });
     }
     Ok(folders)
-}
-
-/// A `file:` path relative to the package declaring it, not to the project (local, `overrides`).
-fn dependency_is_contained_folder(
-    lockfile: &Lockfile,
-    declarer: &Resolution,
-    dep: &install::Dependency,
-) -> bool {
-    if declarer.tag.is_local_package() || dep.version.tag() != VersionTag::Folder {
-        return false;
-    }
-    let string_buf = lockfile.buffers.string_bytes.as_slice();
-    !lockfile
-        .overrides
-        .contains_name(dep.name_hash, dep.name.slice(string_buf), string_buf)
 }
 
 /// The `DependencyID`s that are contained folders, and the `PackageID`s only those resolve to.

@@ -1363,6 +1363,51 @@ pub(crate) fn is_filtered_dependency_or_workspace(
     !WorkspaceFilter::is_selected(workspace_filters, pkg_id)
 }
 
+/// Returns true if the folder `pkg_id` is only a copy inside the packages that bundle it.
+#[cold]
+fn only_bundlers_hold(
+    lockfile: &Lockfile,
+    resolution_lists: &IdSlice<PackageID, ResolutionSlice>,
+    dependencies: &IdSlice<DependencyID, Dependency>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+    pkg_id: OptionalPackageID,
+) -> bool {
+    let declarers = lockfile.packages.items_resolution();
+    let mut held = false;
+    for (declarer, rows) in resolution_lists.iter_enumerated() {
+        for row in rows.ids() {
+            let dep = &dependencies[row];
+            if resolutions[row] != pkg_id || dep.behavior.is_peer() {
+                continue;
+            }
+            if !dep.behavior.is_bundled()
+                || !dependency_is_contained_folder(lockfile, &declarers[declarer], dep)
+            {
+                return false;
+            }
+            held = true;
+        }
+    }
+    held
+}
+
+/// A `file:` path or a bundled copy inside its declarer, not in the project (local, `overrides`).
+pub(crate) fn dependency_is_contained_folder(
+    lockfile: &Lockfile,
+    declarer: &Resolution,
+    dep: &Dependency,
+) -> bool {
+    let inside = match dep.version.tag() {
+        crate::dependency::VersionTag::Folder => !declarer.tag.is_local_package(),
+        _ => dep.behavior.is_bundled(),
+    };
+    let string_buf = lockfile.buffers.string_bytes.as_slice();
+    inside
+        && !lockfile
+            .overrides
+            .contains_name(dep.name_hash, dep.name.slice(string_buf), string_buf)
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // process_subtree / hoist_dependency
 // ──────────────────────────────────────────────────────────────────────────
@@ -1519,6 +1564,18 @@ impl Tree {
                         | HoistDependencyResult::Served(_)) = hoist(hoist_root_id, &mut *builder)
                     {
                         break 'hoisted provided;
+                    }
+                    // Nothing installs a second copy of a folder that only its bundlers can reach.
+                    if dependency.behavior.is_peer()
+                        && only_bundlers_hold(
+                            lockfile,
+                            builder.resolution_lists,
+                            dependencies,
+                            &*builder.resolutions,
+                            pkg_id,
+                        )
+                    {
+                        continue 'dep;
                     }
 
                     // Folder packages never hoist, so a cycle between them would nest forever.

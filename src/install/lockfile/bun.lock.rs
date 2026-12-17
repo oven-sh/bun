@@ -1621,6 +1621,15 @@ impl<T> PkgMap<T> {
     }
 }
 
+/// `<name>@file:node_modules/<alias>` at `<dependent>/<alias>`: only the dependent's tarball fills it.
+fn is_folder_at_own_place(pkg_path: &[u8], resolved: &[u8]) -> bool {
+    strings::split_once(resolved, b"@file:node_modules/").is_some_and(|(_, alias)| {
+        pkg_path.len() > alias.len()
+            && pkg_path.ends_with(alias)
+            && pkg_path[pkg_path.len() - alias.len() - 1] == b'/'
+    })
+}
+
 fn object_rows(expr: &Expr) -> &[JSON::E::PropertyJSON] {
     match &expr.data {
         ExprData::EObjectJSON(o) => o.get().properties(),
@@ -2319,8 +2328,11 @@ pub(crate) fn parse_into_binary_lockfile(
             else {
                 continue;
             };
-            let Some(&JSON::E::JsonValue::Boolean(bundled)) = maybe_info_obj.get(b"bundled") else {
-                continue;
+            let bundled = match maybe_info_obj.get(b"bundled") {
+                Some(&JSON::E::JsonValue::Boolean(bundled)) => bundled,
+                // Bun 1.4.2 and older rewrite the entry of a shipped copy without the flag.
+                _ => matches!(pkg_info.items(), [resolved, _] if resolved.as_str()
+                    .is_some_and(|resolved| is_folder_at_own_place(pkg_path, resolved))),
             };
             if !bundled {
                 continue;

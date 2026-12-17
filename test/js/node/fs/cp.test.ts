@@ -726,7 +726,12 @@ describe.skipIf(isWindows)("a device is copied as an empty file", () => {
   });
 
   test("a device is not copied onto a device", () => {
-    expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "ENOTSUP" }));
+    expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "EINVAL" }));
+  });
+
+  test("a device is not copied onto a directory", () => {
+    using dir = tempDir("cp-device-directory", {});
+    expect(() => fs.copyFileSync("/dev/null", String(dir))).toThrow(expect.objectContaining({ code: "EISDIR" }));
   });
 });
 

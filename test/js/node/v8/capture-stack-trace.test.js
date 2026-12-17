@@ -2223,6 +2223,76 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+// The code of a suspended async function is not on the stack, so a collection can drop it for old age.
+const targetsFormattedAtCapture = [
+  ["a plain object", `({})`],
+  ["an Error whose stack was read", `(error => (error.stack, error))(new Error("x"))`],
+];
+const asyncCallSites = `(_, sites) => sites.filter(s => s.isAsync()).map(s => s.getFunctionName() + ":" + s.getLineNumber()).join()`;
+const collectsInVmGetter = (target, returned) =>
+  `const context = vm.createContext({ collect: () => Bun.gc(true) });
+   const target = vm.runInContext(${JSON.stringify(target)}, context);
+   vm.runInContext(${JSON.stringify(`Object.defineProperty(Error, "prepareStackTrace", { get() { collect(); return ${returned}; } })`)}, context);
+   const capture = () => { Error.captureStackTrace(target); };`;
+test.concurrent.each(
+  targetsFormattedAtCapture.flatMap(([name, target]) => [
+    [name, "a node:vm Error.prepareStackTrace getter that returns nothing", collectsInVmGetter(target, "undefined")],
+    [
+      name,
+      "a node:vm Error.prepareStackTrace getter that returns a function",
+      collectsInVmGetter(target, asyncCallSites),
+    ],
+    [
+      name,
+      // The call sites of the synchronous frames come first, and take more than gcMaxHeapSize.
+      "the allocation of the call sites",
+      `const target = ${target};
+       Error.stackTraceLimit = Infinity;
+       Error.prepareStackTrace = ${asyncCallSites};
+       function capture(depth = 3000) { if (depth) capture(depth - 1); else Error.captureStackTrace(target); }`,
+    ],
+  ]),
+)("Error.captureStackTrace on %s keeps its async frames through a collection in %s", async (_, __, setup) => {
+  const source = [
+    // heapSize() counts marked cells, so only a collection changes it.
+    `async function a() { await 1; const size = heapSize(); capture(); console.log("collected:", heapSize() !== size); }`,
+    `async function b() {`,
+    `  await a(); }`, // 3
+    `async function c() {`,
+    `  await b(); }`, // 5
+    `async function d() {`,
+    `  await c(); }`, // 7
+    `import vm from "node:vm";`,
+    `import { heapSize } from "bun:jsc";`,
+    setup,
+    `Bun.gc(true);`,
+    `await d();`,
+    `const lines = [...target.stack.matchAll(/at async (\\w+) \\(.*:(\\d+):\\d+\\)/g)];`,
+    `console.log(lines.length ? lines.map(([, name, line]) => name + ":" + line).join() : target.stack);`,
+  ].join("\n");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", source],
+    env: {
+      ...bunEnv,
+      BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1",
+      BUN_JSC_gcMaxHeapSize: String(64 * 1024),
+      BUN_JSC_useConcurrentGC: "0",
+      // A read of a dead cell crashes in a release build too.
+      BUN_JSC_useZombieMode: "1",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // The lines of the awaits. A frame that had lost its code before the walk has the line where its function starts.
+  expect({ stdout: stdout.trim(), stderr, signalCode: proc.signalCode }).toEqual({
+    stdout: "collected: true\nb:3,c:5,d:7",
+    stderr: "",
+    signalCode: null,
+  });
+  expect(exitCode).toBe(0);
+});
+
 test("Error.prepareStackTrace call sites keep their own file when a hidden frame is on the stack", async () => {
   // A bound function call is a frame with private implementation visibility. JSC omits it from the
   // trace unless showPrivateScriptsInStackTraces is on (debug builds turn it on); Bun then has to

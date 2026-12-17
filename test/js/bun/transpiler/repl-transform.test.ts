@@ -422,6 +422,13 @@ describe("Bun.Transpiler replMode", () => {
     });
   });
 
+  test("a function beside eval in a switch does not hide a variable when minified", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", replMode: true, minify: true });
+    const context = vm.createContext();
+    vm.runInContext(transpiler.transformSync(`switch (1) { case 1: function f() {} eval(""); } f = 5`), context);
+    expect(context.f).toBe(5);
+  });
+
   describe("import statements", () => {
     const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
 

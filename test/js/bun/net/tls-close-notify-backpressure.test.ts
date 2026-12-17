@@ -7,6 +7,7 @@ import { once } from "node:events";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
+import { Duplex } from "node:stream";
 import tls from "node:tls";
 
 // A close_notify that the kernel refuses waits for the writable event, and the close or the FIN behind it waits too.
@@ -501,6 +502,45 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       }
     });
   });
+});
+
+test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives its Duplex (%s)", async maxVersion => {
+  const side = (peer: () => Duplex) =>
+    new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        peer().push(chunk);
+        callback();
+      },
+      final(callback) {
+        peer().push(null);
+        callback();
+      },
+    });
+  const serverSide: Duplex = side(() => clientSide);
+  const clientSide: Duplex = side(() => serverSide);
+  serverSide.on("end", () => serverSide.destroy());
+
+  const events: string[] = [];
+  const closed = Promise.withResolvers<void>();
+  const options = { key: certs.key, cert: certs.cert, requestCert: true, rejectUnauthorized: false };
+  const server = tls.createServer(options, socket => {
+    socket.on("error", closed.reject);
+    socket.on("data", chunk => events.push(String(chunk)));
+    socket.on("end", () => events.push("end"));
+    socket.on("close", () => closed.resolve());
+    socket.write("hi", () => {});
+  });
+  server.on("tlsClientError", closed.reject);
+  server.emit("connection", serverSide);
+  const client = tls.connect({ socket: clientSide, rejectUnauthorized: false, maxVersion }, () => client.end("hello"));
+  client.on("error", closed.reject).resume();
+  try {
+    await closed.promise;
+    expect(events).toEqual(["hello", "end"]);
+  } finally {
+    client.destroy();
+  }
 });
 
 // On Windows the path is a named pipe, which has its own TLS engine.

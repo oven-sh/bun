@@ -456,6 +456,15 @@ function destroyNT(self, err) {
 }
 // Node's wrap 'close' -> destroy(): https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L739-L741
 function onUpgradedClose(self, connection) {
+  const held = self[kHeldReads];
+  if (held && held[held.length - 1] === null) {
+    // Two turns: a write that has finished may not have queued releaseHeldReads() yet.
+    setImmediate(() => setImmediate(closeBehindUpgraded, self, connection));
+  } else {
+    closeBehindUpgraded(self, connection);
+  }
+}
+function closeBehindUpgraded(self, connection) {
   if (self[kupgraded] !== connection) return;
   // The stream-level engine reads its transport with no backpressure, so the
   // transport can close after the peer's EOF with plaintext still unread.
@@ -1441,7 +1450,9 @@ function holdReads(self) {
   const onWritten = err => {
     // Behind the ticks and promise jobs that the callback queues.
     setImmediate(releaseHeldReads, self);
+    const wasDestroyed = self[kupgraded]?.destroyed;
     callback(err);
+    if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
   };
   if (last >= 0) buffered[last].callback = onWritten;
   else state.writecb = onWritten;

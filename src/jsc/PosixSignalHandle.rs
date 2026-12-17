@@ -15,11 +15,6 @@ pub struct PosixSignalHandle {
 }
 
 impl PosixSignalHandle {
-    // `pub const new = bun.TrivialNew(@This());`
-    pub(crate) fn new(init: Self) -> Box<Self> {
-        Box::new(init)
-    }
-
     /// Returns `false` if the ring is full. The caller wakes the loop on `true`.
     pub(crate) fn enqueue(&self, signal: u8) -> bool {
         self.ring.enqueue(signal)
@@ -273,10 +268,7 @@ extern "C" fn Bun__ensureSignalHandler() {
         // only this slot is reached.
         let handler = unsafe { &(*vm).event_loop.signal_handler };
         if handler.get().is_none() {
-            let boxed = PosixSignalHandle::new(PosixSignalHandle::default());
-            handler.set(Some(bun_ptr::BackRef::from(bun_core::heap::into_raw_nn(
-                boxed,
-            ))));
+            handler.set(Some(Box::leak(Box::default())));
         }
     }
 }

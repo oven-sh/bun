@@ -1144,6 +1144,9 @@ inline void Http2Connection::onData(const char *data, size_t length) {
 }
 
 inline bool Http2Connection::parse(const char *data, size_t length) {
+    /* While a TLS close waits for unsent records, the socket still delivers reads and is neither closed nor shut down. */
+    if (us_socket_ssl_close_waits_for_spill(s)) return false;
+
     if (prefaceOffset < http2::CLIENT_PREFACE_LEN) {
         size_t n = std::min<size_t>(http2::CLIENT_PREFACE_LEN - prefaceOffset, length);
         if (memcmp(data, http2::CLIENT_PREFACE + prefaceOffset, n) != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);

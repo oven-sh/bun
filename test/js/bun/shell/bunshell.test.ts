@@ -2987,7 +2987,10 @@ describe("condexprs", () => {
   TestBuilder.command`[[ -z "skldjfldsf" ]] && echo yes!`.exitCode(1).runAsTest("-z fail");
 
   TestBuilder.command`FOO="lkjdflskdjf"; [[ -n $FOO ]] && echo yes!`.stdout("yes!\n").runAsTest("-n");
-  TestBuilder.command`FOO="" [[ -n $FOO ]] && echo yes!`.exitCode(1).runAsTest("-n fail");
+  TestBuilder.command`FOO=""; [[ -n $FOO ]] && echo yes!`.exitCode(1).runAsTest("-n fail");
+  TestBuilder.command`FOO="" [[ -n $FOO ]] && echo yes!`
+    .error('Expected ";", "&&", "||", "|", or a newline but got: [[')
+    .runAsTest("after an assignment without a separator");
 
   TestBuilder.command`[[ -n hey ]] | echo hi | cat`.stdout("hi\n").runAsTest("precedence: pipeline");
 

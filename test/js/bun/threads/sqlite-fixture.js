@@ -128,7 +128,9 @@ const cases = {
     });
     for (const name of ["CHANGES", '"changes"', "`changes`", "[changes]"])
       refused(() => db.query(`select ${name} ( )`).get(), /^changes\(\)/);
-    for (const inside of ["*", "all", "distinct", "order by 1"])
+    // macOS uses the SQLite of the system.
+    const hasOrderBy = Bun.semver.satisfies(db.query("select sqlite_version() as version").get().version, ">=3.44");
+    for (const inside of ["*", "all", "distinct", ...(hasOrderBy ? ["order by 1"] : [])])
       refused(() => db.query(`select changes(${inside})`).get(), /^changes\(\)/);
     same(db.query("select 'changes()' as changes").values(), [["changes()"]]);
   },

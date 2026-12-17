@@ -802,6 +802,18 @@ describe("bundler", () => {
       run: { stdout },
     });
   }
+  itBundled("packagejson/BrowserBaseUrlUsesTheMapOfTheImporter", {
+    files: {
+      "/entry.ts": `import "lib/crypto"; import "lib/db"`,
+      "/package.json": `{ "browser": { "./lib/db.ts": "./web.ts" } }`,
+      "/tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
+      "/web.ts": `console.log("web")`,
+      "/lib/package.json": `{ "browser": { "crypto": false } }`,
+      "/lib/crypto.ts": `console.log("crypto")`,
+      "/lib/db.ts": `console.log("db")`,
+    },
+    run: { stdout: "crypto\nweb" },
+  });
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
     ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],

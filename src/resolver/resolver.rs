@@ -2321,14 +2321,16 @@ impl<'a> Resolver<'a> {
                 if self.care_about_browser_field
                     && !found.is_disabled
                     && !res.is_remapped
-                    && let Some(path) = match (res.package_json, remapped) {
-                        (Some(_), _) => Some(found.text),
+                    && let Some(remapped) = match (res.package_json, remapped) {
+                        (Some(_), _) => self.remap_file(found.text, kind, global_cache),
                         (None, None) => {
                             path_as_spelled_in_scope(source_dir_info, &as_path, found.text)
+                                .and_then(|path| {
+                                    self.remap_file_in(source_dir_info, path, kind, global_cache)
+                                })
                         }
                         (None, Some(_)) => None,
                     }
-                    && let Some(remapped) = self.remap_file(path, kind, global_cache)
                 {
                     res = remapped;
                 }
@@ -4553,6 +4555,16 @@ impl<'a> Resolver<'a> {
             return None;
         }
         let dir_info = (self.dir_info_cached(bun_paths::dirname_or_root(abs_path))).ok()??;
+        self.remap_file_in(dir_info, abs_path, kind, global_cache)
+    }
+
+    fn remap_file_in(
+        &mut self,
+        dir_info: DirInfoRef,
+        abs_path: &[u8],
+        kind: ast::ImportKind,
+        global_cache: GlobalCache,
+    ) -> Option<MatchResult> {
         let remapped = self.check_browser_map(dir_info, abs_path, BrowserPathKind::AbsolutePath)?;
         let mut out = MatchResult::default();
         let status = self.load_remapped(abs_path, remapped, kind, global_cache, &mut out);

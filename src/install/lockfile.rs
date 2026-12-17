@@ -1149,11 +1149,23 @@ impl Lockfile {
         id == tree::Id::ROOT || self.tree_owner_tag(id) == Some(ResolutionTag::Workspace)
     }
 
+    /// Returns true if tree `id` is inside a `link:` package, which brings its own `node_modules`.
+    pub fn is_tree_in_link_package(&self, id: tree::Id) -> bool {
+        tree::ancestors(self.buffers.trees.as_slice(), Some(id))
+            .any(|(id, _)| self.tree_owner_tag(id) == Some(ResolutionTag::Symlink))
+    }
+
+    pub(crate) fn tree_owner_declares(&self, id: tree::Id, dependency_id: DependencyID) -> bool {
+        self.tree_owner(id)
+            .and_then(|owner| self.buffers.resolutions[owner.dependency_id].get())
+            .is_some_and(|owner| self.packages.items_dependencies()[owner].contains(dependency_id))
+    }
+
     fn tree_owner(&self, id: tree::Id) -> Option<tree::Owner> {
         self.buffers.trees.get(id)?.owner
     }
 
-    fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
+    pub(crate) fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
         let dependency_id = self.tree_owner(id)?.dependency_id;
         let package_id = self.buffers.resolutions[dependency_id].get()?;
         Some(self.packages.items_resolution()[package_id].tag)

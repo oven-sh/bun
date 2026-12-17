@@ -1128,7 +1128,7 @@ pub(crate) fn is_npm_version(
     found_name == name && without_build(&found) == without_build(expected.as_bytes())
 }
 
-fn installed_package_json(package: &Dir) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+pub(crate) fn installed_package_json(package: &Dir) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let bytes = sys::File::read_from(package.fd(), b"package.json").ok()?;
     crate::initialize_store();
     let source = bun_ast::Source::init_path_string_owned(b"package.json", bytes);

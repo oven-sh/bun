@@ -10,6 +10,7 @@ use crate::bun_progress::{NodeId, Progress};
 
 use crate::PackageManager;
 use crate::bin_real as bin;
+use crate::linked_trees;
 use crate::lockfile::tree;
 use crate::lockfile_real::declared_workspaces;
 use crate::package_install;
@@ -138,13 +139,17 @@ pub(crate) fn install_hoisted_packages(
         (buffers.hoisted_dependencies.iter()).filter_map(|&row| buffers.resolutions[row].get());
     declared_workspaces::exit_if_used(this, &undeclared, placed);
 
+    let skipped = linked_trees::Skipped::init(&mut this.lockfile);
+
     if log_level.show_progress() {
-        let hoisted_len = this.lockfile.buffers.hoisted_dependencies.len();
+        let trees = this.lockfile.buffers.trees.iter();
+        let hoisted_len = trees.map(|tree| tree.dependencies.len as usize).sum();
         this.start_install_progress_bar(hoisted_len);
     }
 
+    let manager = this;
     let restore_manager = RestoreManager {
-        manager: this,
+        manager: &mut *manager,
         trees: original_trees,
         hoisted_dependencies: original_tree_dep_ids,
         log_level,
@@ -446,6 +451,12 @@ pub(crate) fn install_hoisted_packages(
         if log_level.show_progress() {
             this.progress.end_child(NodeId::Scripts);
         }
+    }
+
+    // Ends the progress bar.
+    drop(restore_manager);
+    if packages_to_install.is_none() && !log_level.is_silent() {
+        skipped.warn(&manager.lockfile);
     }
 
     Ok(summary)

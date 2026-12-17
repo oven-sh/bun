@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { tls as certs } from "harness";
+import { isWindows, tls as certs } from "harness";
 import { once } from "node:events";
 import net, { type AddressInfo } from "node:net";
 import tls from "node:tls";
@@ -43,7 +43,8 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
     if (paused) client.pause();
     const ended = paused ? undefined : once(client, "end");
     await new Promise<void>(resolve => peer.end("x", resolve));
-    await ended;
+    // Of a reader that is paused no event tells that its socket has read the end. A reset may drop what is still unread.
+    await (paused ? loopbackIsRead() : ended);
     return {
       client,
       peer,
@@ -65,7 +66,7 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
   }
 
   /** What came over the loopback before this connection was made has been read once it ends. */
-  async function resetHasCome() {
+  async function loopbackIsRead() {
     using other = await pair({ allowHalfOpen: false, paused: false });
     await other.closed;
   }
@@ -76,7 +77,7 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
     await once(p.peer, "close");
     // The first one makes the peer's kernel answer with a reset.
     expect(await p.write("hello", "write")).toBe(true);
-    await resetHasCome();
+    await loopbackIsRead();
     expect({ events: p.events, destroyed: p.client.destroyed }).toEqual({
       events: ["data x", "end", "write ok"],
       destroyed: false,
@@ -88,12 +89,21 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
 
   test.each([true, false])("a write in flight fails (allowHalfOpen: %s)", async allowHalfOpen => {
     using p = await pair({ allowHalfOpen, paused: true });
-    // More than the kernel takes.
+    // More than the kernel takes, but on Windows, where send() takes all of it. There the next write hears of the reset.
+    const isTakenWhole = isWindows && kind === "tcp";
     const written = p.write(Buffer.alloc(16 * 1024 * 1024, "b"), "write");
     p.peer.destroy();
-    await written;
+    expect(await written).toBe(isTakenWhole);
+    if (isTakenWhole) {
+      await loopbackIsRead();
+      expect(await p.write("hello", "next")).toBe(false);
+    }
     await p.closed;
-    expect(p.events).toEqual(["write write (true)", "error write (true)", "close true"]);
+    expect(p.events).toEqual([
+      ...(isTakenWhole ? ["write ok", "next write (true)"] : ["write write (true)"]),
+      "error write (true)",
+      "close true",
+    ]);
   });
 
   test("a reader that stopped still gets what the peer had sent", async () => {
@@ -101,7 +111,7 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
     p.peer.destroy();
     await once(p.peer, "close");
     expect(await p.write("hello", "write")).toBe(true);
-    await resetHasCome();
+    await loopbackIsRead();
     p.client.resume();
     await p.closed;
     expect(p.events).toEqual(["write ok", "data x", "end", "close false"]);

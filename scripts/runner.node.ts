@@ -1829,8 +1829,23 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   if (!failedResults.length) {
     await Promise.all(beforeFirstTest);
 
+    // These skip without ESLint. The other files still run if it cannot be installed.
+    const needsESLint = (path: string) => isNodeTest(path) && basename(path).startsWith("test-eslint-");
+    let eslintInstallError: string | undefined;
+    if (!isQuiet && tests.some(needsESLint)) {
+      total++;
+      const install = await runTest("test/js/node/tools/eslint/package.json", () =>
+        spawnBunInstall(execPath, {
+          args: ["install", "--frozen-lockfile", "--ignore-scripts"],
+          cwd: join(testsPath, "js/node/tools/eslint"),
+        }),
+      );
+      if (!install?.ok) eslintInstallError = `installing ESLint failed: ${install?.error}`;
+    }
+
     const runOneTest = async (testPath: string, concurrent: boolean, saysDuration = false) => {
       await awaitNapiPrebuild(testPath);
+      const eslintError = needsESLint(testPath) ? eslintInstallError : undefined;
       const absoluteTestPath = join(testsPath, testPath);
       const title = relative(cwd, absoluteTestPath).replaceAll(sep, "/");
       if (isNodeTest(testPath)) {
@@ -1977,6 +1992,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             if (nodeHelpersError && needsNodeHelpers.test(title)) {
               result = { ...result, ok: false, error: nodeHelpersError };
             }
+            if (eslintError) {
+              result = { ...result, ok: false, error: eslintError };
+            }
             const { ok, error, stdout, crashes, exitCode, signalCode, duration } = result;
             const mb = 1024 ** 3;
             let stdoutPreview = stdout.slice(0, mb).split("\n").slice(0, 50).join("\n");
@@ -1996,6 +2014,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             };
           },
           concurrent,
+          eslintError ? 1 : undefined,
         );
       } else {
         let attempt = 0;

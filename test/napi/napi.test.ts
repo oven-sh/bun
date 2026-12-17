@@ -429,6 +429,56 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       const expected = { stdout, stderr: "", exitCode: 0 };
       expect(await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())])).toEqual([expected, expected]);
     });
+
+    // Elsewhere, static destructors do not run at exit.
+    it.skipIf(!isWindows && !isMacOS && !isASAN)(
+      "a static destructor deletes a reference after the main VM is destroyed",
+      async () => {
+        const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_in_static_destructor.node"));
+        await using proc = spawn({
+          cmd: [bunExe(), "-e", `require(${addon}).keepRef();`],
+          env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+          stdout: "napi_delete_reference: 0",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+    );
+
+    // Only Windows ends the other threads first, wherever they are.
+    it.skipIf(!isWindows)("a static destructor deletes a reference of a worker that the exit has ended", async () => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_in_static_destructor.node"));
+      const worker = `
+        const addon = require(${addon});
+        addon.keepRef();
+        require("worker_threads").parentPort.postMessage(0);
+        addon.createAndDeleteRefsForever();
+      `;
+      const code = `
+        const { Worker } = require("worker_threads");
+        new Worker(${JSON.stringify(worker)}, { eval: true }).on("message", () => process.exit(7));
+      `;
+      const run = async () => {
+        await using proc = spawn({
+          cmd: [bunExe(), "-e", code],
+          // Destroying the VM would wait for the worker.
+          env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "0" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      expect(await Promise.all(Array.from({ length: 16 }, run))).toEqual(
+        Array(16).fill({ stdout: "napi_delete_reference: 0", stderr: "", exitCode: 7 }),
+      );
+    });
+
     it("prevents underflow when unref called on zero refcount", async () => {
       // This tests the fix for napi_reference_unref underflow protection
       await checkSameOutput("test_ref_unref_underflow", []);

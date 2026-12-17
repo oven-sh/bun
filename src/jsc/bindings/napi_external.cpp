@@ -5,8 +5,8 @@ namespace Bun {
 
 NapiExternal::~NapiExternal()
 {
-    bool immediate = m_env && !m_env->mustDeferFinalizers();
-    m_finalizer.call(WTF::move(m_env), m_value, immediate);
+    auto* env = m_env.get();
+    m_finalizer.call(env, m_value, env && !env->mustDeferFinalizers());
 }
 
 void NapiExternal::destroy(JSC::JSCell* cell)

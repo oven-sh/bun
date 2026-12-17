@@ -5,43 +5,6 @@
 namespace Zig {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(NapiRef);
-WTF_MAKE_TZONE_ALLOCATED_IMPL(NapiRefList);
-
-Ref<NapiRefList> NapiRefList::create(JSC::VM& vm)
-{
-    Ref list = adoptRef(*new NapiRefList);
-    list->ref(); // Balanced in willDestroyVM().
-    WebCore::clientData(vm)->addClient(list);
-    return list;
-}
-
-void NapiRefList::add(NapiRef& ref)
-{
-    Locker locker { m_lock };
-    m_refs.append(&ref);
-}
-
-void NapiRefList::remove(NapiRef& ref)
-{
-    // The VM cannot go away while this is held.
-    Locker locker { m_lock };
-    if (ref.isOnList())
-        ref.remove();
-    ref.strongRef.clear();
-    ref.weakValueRef.clear();
-}
-
-void NapiRefList::willDestroyVM()
-{
-    Ref protectedThis = adoptRef(*this);
-    Locker locker { m_lock };
-    m_refs.forEach([](NapiRef* ref) {
-        ref->remove();
-        ref->strongRef.clear();
-        ref->weakValueRef.clear();
-        ref->wasStrongAtTeardown = std::exchange(ref->refCount, 0) > 0;
-    });
-}
 
 void NapiRef::ref()
 {
@@ -70,6 +33,15 @@ void NapiRef::unref()
         // and use it to call the finalizer when GC'd
         strongRef.clear();
     }
+}
+
+void NapiRef::abandonHandles()
+{
+    // Clearing them would write to the memory that went away with the VM.
+    new (NotNull, &strongRef) JSC::Strong<JSC::Unknown>();
+    std::ignore = weakValueRef.leakImpl();
+    if (std::exchange(refCount, 0))
+        wasStrongAtTeardown = true;
 }
 
 void NapiRef::callFinalizerFromGC()

@@ -96,6 +96,7 @@ JSVMClientData::~JSVMClientData()
         client->remove();
         client->willDestroyVM();
     }
+    isVMDestroyed->store(true);
     ASSERT(m_sqliteDatabases.isEmpty());
 
     m_normalWorld = nullptr;

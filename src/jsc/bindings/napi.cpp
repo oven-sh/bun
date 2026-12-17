@@ -1241,6 +1241,14 @@ extern "C" JS_EXPORT napi_status node_api_post_finalizer(napi_env env,
     return napi_set_last_error(env, napi_ok);
 }
 
+static ALWAYS_INLINE NapiRef* refForUseInLiveEnv(napi_env env, napi_ref ref)
+{
+    NapiRef* napiRef = toJS(ref);
+    if (napiRef->env.ptr() != env) [[unlikely]]
+        napiRef->emptyIfVMIsDestroyed();
+    return napiRef;
+}
+
 extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
     uint32_t* result)
 {
@@ -1248,7 +1256,7 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
 
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
 
     if (napiRef->refCount > 0) {
         napiRef->unref();
@@ -1272,7 +1280,7 @@ extern "C" napi_status napi_get_reference_value(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
     NAPI_CHECK_ARG(env, result);
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
     *result = toNapi(napiRef->value(), toJS(env));
 
     NAPI_RETURN_SUCCESS(env);
@@ -1284,7 +1292,7 @@ extern "C" napi_status napi_reference_ref(napi_env env, napi_ref ref,
     NAPI_PREAMBLE_NO_PENDING_CHECK(env);
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
     napiRef->ref();
     if (result) [[likely]] {
         *result = napiRef->refCount;

@@ -19,7 +19,7 @@ class NapiExternal : public JSC::JSDestructibleObject {
 public:
     NapiExternal(JSC::VM& vm, JSC::Structure* structure, WTF::RefPtr<NapiEnv> env)
         : Base(vm, structure)
-        , m_env(WTF::move(env))
+        , m_env(env)
     {
     }
 
@@ -45,7 +45,7 @@ public:
 
     static NapiExternal* create(JSC::VM& vm, JSC::Structure* structure, void* value, void* finalizer_hint, napi_finalize callback, WTF::RefPtr<NapiEnv> env = nullptr)
     {
-        NapiExternal* accessor = new (NotNull, JSC::allocateCell<NapiExternal>(vm)) NapiExternal(vm, structure, WTF::move(env));
+        NapiExternal* accessor = new (NotNull, JSC::allocateCell<NapiExternal>(vm)) NapiExternal(vm, structure, env);
 
         accessor->finishCreation(vm, value, finalizer_hint, callback);
 

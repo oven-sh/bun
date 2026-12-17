@@ -1,0 +1,148 @@
+// require() of an ES module that an import of the program is still loading. The module can be linked and evaluated at once, unless something in its graph awaits.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+const main = `
+  import "./a.cjs";
+  import "./b.mjs";
+  console.log("main");
+`;
+const insideAnotherRequire = {
+  "main.mjs": main,
+  "a.cjs": `require("./x.mjs"); console.log("a");`,
+  "x.mjs": `import "./b.mjs"; import "./c.cjs"; console.log("x");`,
+  "c.cjs": `console.log("c", require("./b.mjs").b);`,
+};
+
+async function run(files: Record<string, string>) {
+  using dir = tempDir("require-esm-while-loading", files);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { lines: stdout.trim().split("\n"), stderr, exitCode };
+}
+
+test.concurrent.each([
+  {
+    name: "required directly",
+    files: {
+      "main.mjs": main,
+      "a.cjs": `console.log("a", require("./b.mjs").b);`,
+      "b.mjs": `export const b = 1; console.log("b");`,
+    },
+    lines: ["b", "a 1", "main"],
+  },
+  {
+    name: "imported by a module that is required",
+    files: {
+      "main.mjs": main,
+      "a.cjs": `require("./x.mjs"); console.log("a");`,
+      "x.mjs": `import "./b.mjs"; console.log("x");`,
+      "b.mjs": `export const b = 1; console.log("b");`,
+    },
+    lines: ["b", "x", "a", "main"],
+  },
+  {
+    name: "required inside another require()",
+    files: { ...insideAnotherRequire, "b.mjs": `export const b = 1; console.log("b");` },
+    lines: ["b", "c 1", "x", "a", "main"],
+  },
+  {
+    name: "required inside another require(), and it imports a CommonJS file",
+    files: {
+      ...insideAnotherRequire,
+      "b.mjs": `import d from "./d.cjs"; export const b = d.d; console.log("b");`,
+      "d.cjs": `exports.d = 1; console.log("d");`,
+    },
+    lines: ["d", "b", "c 1", "x", "a", "main"],
+  },
+  {
+    name: "required inside another require(), and it imports an ES module",
+    files: {
+      ...insideAnotherRequire,
+      "b.mjs": `import { d } from "./d.mjs"; export const b = d; console.log("b");`,
+      "d.mjs": `export const d = 1; console.log("d");`,
+    },
+    lines: ["d", "b", "c 1", "x", "a", "main"],
+  },
+  {
+    name: "required inside another require(), and it imports a JSON file",
+    files: {
+      ...insideAnotherRequire,
+      "b.mjs": `import d from "./d.json" with { type: "json" }; export const b = d.d; console.log("b");`,
+      "d.json": `{ "d": 1 }`,
+    },
+    lines: ["b", "c 1", "x", "a", "main"],
+  },
+  {
+    name: "required by a CommonJS file that an import() and an outer require() are loading",
+    files: {
+      "main.mjs": `import shim from "./shim.cjs"; import helper from "./helper.cjs"; console.log("main", shim, helper.got);`,
+      "shim.cjs": `module.exports = require("./hub.mjs").hub;`,
+      "hub.mjs": `import "./bridge.mjs"; import { leaf } from "./leaf.mjs"; export const hub = "hub sees " + leaf;`,
+      "bridge.mjs": `import "./helper.cjs";`,
+      "helper.cjs": `exports.got = require("./catalog.mjs").name;`,
+      "catalog.mjs": `import "./lib.cjs"; import "./more.cjs"; export const name = "catalog";`,
+      "lib.cjs": `import("./more.cjs");`,
+      "more.cjs": `console.log("more begins"); require("./leaf.mjs"); console.log("more ends");`,
+      "leaf.mjs": `export const leaf = "leaf";`,
+    },
+    lines: ["more begins", "more ends", "main hub sees leaf catalog"],
+  },
+])("an ES module that is being loaded: $name", async ({ files, lines }) => {
+  expect(await run(files)).toEqual({ lines, stderr: "", exitCode: 0 });
+});
+
+test.concurrent("an ES module that is being loaded and that throws", async () => {
+  const { lines, stderr, exitCode } = await run({
+    ...insideAnotherRequire,
+    "b.mjs": `console.log("b"); throw new Error("from b");`,
+    "c.cjs": `try { require("./b.mjs"); } catch (e) { console.log("c caught", e.message); }`,
+  });
+  expect(stderr).toContain("from b");
+  expect({ lines, exitCode }).toEqual({ lines: ["b", "c caught from b"], exitCode: 1 });
+});
+
+test.concurrent(
+  "an ES module that is being loaded and that awaits is refused, and its graph runs once",
+  async () => {
+    const { lines, exitCode } = await run({
+      "main.mjs": `import "./c.cjs"; import "./b.mjs"; console.log("main");`,
+      "c.cjs": `try { require("./x.mjs"); } catch { console.log("c"); }`,
+      "x.mjs": `import "./b.mjs"; import "./e.cjs"; console.log("x");`,
+      "e.cjs": `try { require("./b.mjs"); console.log("not refused"); } catch (e) { console.log("e", e.code); }`,
+      "b.mjs": `import "./d.mjs"; console.log("b"); await 0; console.log("b after");`,
+      "d.mjs": `console.log("d");`,
+    });
+    // Whether "d" and "b" come before the refusal depends on whether b.mjs has finished loading by then.
+    expect({ lines: lines.toSorted(), last: lines.at(-1), exitCode }).toEqual({
+      lines: ["b", "b after", "c", "d", "e ERR_REQUIRE_ASYNC_MODULE", "main", "x"],
+      last: "main",
+      exitCode: 0,
+    });
+  },
+);
+
+test.concurrent(
+  "an ES module that is being loaded and that leads back to a CommonJS file that is running is refused",
+  async () => {
+    const { lines, exitCode } = await run({
+      "main.mjs": `import "./entry.cjs"; console.log("main");`,
+      "entry.cjs": `require("./outer.mjs"); console.log("entry");`,
+      "outer.mjs": `import "./first.cjs"; import "./leaf.mjs"; console.log("outer");`,
+      "first.cjs": `require("./middle.mjs"); console.log("first");`,
+      "middle.mjs": `import "./second.cjs"; import "./leaf.mjs"; console.log("middle");`,
+      "second.cjs": `try { require("./leaf.mjs"); console.log("not refused"); } catch (e) { console.log("second", e.code); }`,
+      "leaf.mjs": `import "./outer.mjs"; console.log("leaf");`,
+    });
+    // Node.js doesn't refuse this one. Here it must not run a file twice.
+    expect(lines[0]).toBe("second ERR_REQUIRE_ASYNC_MODULE");
+    expect(lines).not.toContain("not refused");
+    expect({ last: lines.at(-1), exitCode }).toEqual({ last: "main", exitCode: 0 });
+  },
+);

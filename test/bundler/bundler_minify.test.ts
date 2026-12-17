@@ -59,6 +59,10 @@ describe("minified syntax", () => {
     "return 1 / (a ? 0 : -0)",
     "with ({ get a() { return log(1) } }) return [a ? a : b, a === null || a === undefined]",
     "with ({ Boolean: () => 1 }) return Boolean(a)",
+    "with ({ get c() { log(1) } }) { var c; switch (c) {} }",
+    "with ({ get c() { log(1) } }) { { var c; if (c) {} } }",
+    "with ({ get c() { log(1) } }) { var c; (() => { c })() }",
+    "with ({ get c() { return log(1) } }) { var c; return [c ? c : b, c === null || c === undefined] }",
     "(() => eval('var a = 1'))(); return a",
     "try { (() => document)() } catch { return 1 }",
     "a = (() => class {})(); return a.name",
@@ -1433,6 +1437,38 @@ describe("bundler", () => {
       api.expectFile("/out.js").toContain("using db = mk(), a = db.r, b = db.w");
     },
     run: { stdout: "[null,null] [1,null,null]" },
+  });
+  // These are only recognized when they are the callee itself. Other functions get the array as `this`.
+  itBundled("minify/CallOfArrayItemResolvedAtBuildTime", {
+    files: {
+      "/entry.js": /* js */ `
+        import { macro } from "./macro.ts" with { type: "macro" };
+        import * as macros from "./macro.ts" with { type: "macro" };
+        import { feature } from "bun:bundle";
+        import { getThis } from "./this.js";
+        console.log([require][0]("./a.cjs"));
+        console.log([require]?.[0]("./b.cjs"));
+        console.log([[require]][0][0]?.("./c.cjs"));
+        console.log(typeof [require.resolve][0]("./a.cjs"));
+        console.log([macro][0]("argument"));
+        console.log([macros.macro][0]("namespace"));
+        console.log([feature][0]("ON") ? "on" : "off");
+        console.log(Array.isArray([getThis][0]()));
+      `,
+      "/a.cjs": `module.exports = "a";`,
+      "/b.cjs": `module.exports = "b";`,
+      "/c.cjs": `module.exports = "c";`,
+      "/this.js": `export function getThis() { return this; }`,
+      "/macro.ts": `export function macro(value) { return "macro " + value; }`,
+    },
+    features: ["ON"],
+    minifySyntax: true,
+    target: "bun",
+    onAfterBundle(api) {
+      // The required files are also next to the output, so a call that is not bundled works too.
+      expect(api.readFile("/out.js").match(/\[[^\[\]]+\](\?\.)?\[0\]/g)).toEqual(["[getThis][0]"]);
+    },
+    run: { stdout: "a\nb\nc\nstring\nmacro argument\nmacro namespace\non\ntrue" },
   });
   itBundled("minify/InlineArraySpread", {
     files: {

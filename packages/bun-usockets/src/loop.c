@@ -477,34 +477,57 @@ static const int MAX_LOW_PRIO_SOCKETS_PER_LOOP_ITERATION = 5;
 static const int MIN_ACCEPTS_PER_BATCH = 32;
 /* A batch takes whatever comes for as long as it has been since the listener's last one, up to this. */
 static const uint64_t MAX_OPEN_ENDED_BATCH_NS = 50 * 1000 * 1000;
-/* Past that it goes on in rounds, for this many times as long as the rest of the loop has kept the queue waiting. */
-static const uint64_t ACCEPT_TIME_PER_WAITED_TIME = 4;
+/* Past that it goes on in rounds, for this many times as long as the rest of the loop took between the last two polls. */
+static const uint64_t ACCEPT_TIME_PER_WORKED_TIME = 4;
+/* Timers run ahead of the poll that reads an answered peer's next request, and node:http's keepAliveTimeout is 5 s. */
+static const uint64_t MAX_ACCEPT_TIME_NS = 2000 * 1000 * 1000ULL;
 /* A round is what is queued when it begins. The next is shorter by one in this many, so all add up to this many times the first at most. */
 static const int ACCEPT_ROUND_SHRINKS_BY_ONE_IN = 8;
+/* How far expected_work_ns is ahead of an iteration, and how fast it falls with each quicker one. */
+static const uint64_t EXPECTED_WORK_FACTOR = 2;
+/* More than a poll takes that returns at once. */
+static const uint64_t MIN_SLEEP_NS = 1000 * 1000;
 
 struct us_accept_batch_t {
-    uint64_t start, open_ended_ns, rounds_ns;
+    uint64_t start, open_ended_ns, rounds_ns, descriptor_ceiling;
     int accepted, last, round, round_end;
 };
 
+static uint64_t us_internal_min_ns(uint64_t a, uint64_t b) {
+    return a < b ? a : b;
+}
+
+void us_internal_allot_accept_time(struct us_loop_t *loop, uint64_t wait_start_ns) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    if (!data->last_poll_ns) {
+        return;
+    }
+    const uint64_t now = us_internal_monotonic_ns();
+    const uint64_t worked = now - data->accept_batches_ns - data->last_poll_ns;
+    data->last_poll_ns += worked;
+    if (wait_start_ns && now - wait_start_ns >= MIN_SLEEP_NS) {
+        data->accept_time_ns = data->expected_work_ns = 0;
+        return;
+    }
+    data->accept_time_ns = us_internal_min_ns(us_internal_min_ns(worked, data->expected_work_ns) * ACCEPT_TIME_PER_WORKED_TIME, MAX_ACCEPT_TIME_NS);
+    data->expected_work_ns /= EXPECTED_WORK_FACTOR;
+    if (data->expected_work_ns < worked * EXPECTED_WORK_FACTOR) {
+        data->expected_work_ns = worked * EXPECTED_WORK_FACTOR;
+    }
+}
+
 static struct us_accept_batch_t us_internal_accept_batch_begin(struct us_listen_socket_t *ls, struct us_loop_t *loop) {
     struct us_accept_batch_t batch = { .start = us_internal_monotonic_ns(), .last = INT_MAX, .round = INT_MAX };
-    const uint64_t now = batch.start - loop->data.accept_batches_ns;
-    const uint64_t away = now - ls->last_batch_ns;
-    batch.open_ended_ns = away < MAX_OPEN_ENDED_BATCH_NS ? away : MAX_OPEN_ENDED_BATCH_NS;
-    ls->last_batch_ns = now;
-
-    const uint64_t awake = now - loop->data.slept_ns;
-    const uint64_t since = ls->last_batch_awake_ns > loop->data.previous_poll_ns ? ls->last_batch_awake_ns : loop->data.previous_poll_ns;
-    /* What a TLS listener takes past the handshake budget is only parked. A listen() in a batch leaves previous_poll_ns ahead of the clock. */
-    if (!ls->ssl_ctx && awake > since) {
-        batch.rounds_ns = (awake - since) * ACCEPT_TIME_PER_WAITED_TIME;
-    }
-    ls->last_batch_awake_ns = awake;
+    const uint64_t away = batch.start - loop->data.accept_batches_ns - ls->last_batch_ns;
+    ls->last_batch_ns += away;
+    batch.open_ended_ns = us_internal_min_ns(away, MAX_OPEN_ENDED_BATCH_NS);
+    /* What a TLS listener takes past the handshake budget is only parked. */
+    batch.rounds_ns = ls->ssl_ctx ? 0 : loop->data.accept_time_ns;
     return batch;
 }
 
-static int us_internal_accept_batch_goes_on(struct us_accept_batch_t *batch, LIBUS_SOCKET_DESCRIPTOR listen_fd) {
+static int us_internal_accept_batch_goes_on(struct us_accept_batch_t *batch, struct us_loop_t *loop,
+                                            LIBUS_SOCKET_DESCRIPTOR listen_fd, LIBUS_SOCKET_DESCRIPTOR accepted_fd) {
     if (++batch->accepted < MIN_ACCEPTS_PER_BATCH) {
         return 1;
     }
@@ -515,7 +538,15 @@ static int us_internal_accept_batch_goes_on(struct us_accept_batch_t *batch, LIB
     if (elapsed < batch->open_ended_ns) {
         return 1;
     }
-    if (elapsed >= batch->rounds_ns) {
+    /* Parked handshakes get their turns by the iteration. */
+    if (elapsed >= batch->rounds_ns || loop->data.low_prio_head) {
+        return 0;
+    }
+    /* Only the poll gives back the descriptors of peers that have left. accept() takes the lowest that is free. */
+    if (!batch->descriptor_ceiling) {
+        batch->descriptor_ceiling = (uint64_t) accepted_fd / 2 + bsd_descriptor_limit() / 2;
+    }
+    if ((uint64_t) accepted_fd >= batch->descriptor_ceiling) {
         return 0;
     }
     if (batch->accepted < batch->round_end) {
@@ -531,6 +562,13 @@ static int us_internal_accept_batch_goes_on(struct us_accept_batch_t *batch, LIB
     batch->round = queued;
     batch->round_end = batch->accepted + queued;
     return queued > 0;
+}
+
+static void us_internal_accept_batch_end(struct us_accept_batch_t *batch, struct us_loop_t *loop) {
+    const uint64_t elapsed = us_internal_monotonic_ns() - batch->start;
+    loop->data.accept_batches_ns += elapsed;
+    /* Half: a flooded listener leaves time for those behind it, and all take less than twice what the first can. */
+    loop->data.accept_time_ns -= us_internal_min_ns(elapsed / 2, loop->data.accept_time_ns);
 }
 
 void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
@@ -762,18 +800,9 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
-    const int has_listeners = loop->data.num_listeners != 0;
-    const uint64_t wait_start_ns = has_listeners && can_sleep ? us_internal_monotonic_ns() : 0;
-
+    const uint64_t wait_start_ns = can_sleep && loop->data.last_poll_ns ? us_internal_monotonic_ns() : 0;
     us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
-
-    uint64_t poll_ns = 0;
-    if (has_listeners) {
-        const uint64_t wait_end_ns = us_internal_monotonic_ns();
-        if (can_sleep)
-            loop->data.slept_ns += wait_end_ns - wait_start_ns;
-        poll_ns = wait_end_ns - loop->data.accept_batches_ns - loop->data.slept_ns;
-    }
+    us_internal_allot_accept_time(loop, wait_start_ns);
 
     /* Before anything can allocate again. */
     if (handed_off)
@@ -783,8 +812,6 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
 
     us_internal_loop_dispatch(loop);
-    if (has_listeners)
-        loop->data.previous_poll_ns = poll_ns;
     us_internal_sweep_if_due(loop);
 
     /* Emit post callback */
@@ -909,12 +936,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         /* Only the poll gives these descriptors back, so they pile up if the peers that were just answered fill the queue again. */
                         if (s && s->lingering && ++lingering == MIN_ACCEPTS_PER_BATCH) {
                             const int queued = bsd_accept_queue_length(us_poll_fd(p));
-                            if (queued >= 0) batch.last = batch.accepted + queued;
+                            if (queued >= 0 || listen_socket->deferred_accept) batch.last = batch.accepted + (queued > 0 ? queued : 0);
                         }
 
-                    } while (us_internal_accept_batch_goes_on(&batch, us_poll_fd(p)) &&
+                    } while (us_internal_accept_batch_goes_on(&batch, loop, us_poll_fd(p), client_fd) &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
-                    loop->data.accept_batches_ns += us_internal_monotonic_ns() - batch.start;
+                    us_internal_accept_batch_end(&batch, loop);
                 }
             }
         break;

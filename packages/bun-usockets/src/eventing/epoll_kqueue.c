@@ -411,6 +411,7 @@ static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
             loop->num_ready_polls = 0;
             break;
         }
+        us_internal_allot_accept_time(loop, 0);
         us_internal_dispatch_ready_polls(loop);
     }
 }

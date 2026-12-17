@@ -361,15 +361,13 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     if (ssl_ctx) us_internal_ssl_ctx_up_ref(ssl_ctx);
     ls->server_names = NULL;
     ls->last_batch_ns = 0;
-    ls->last_batch_awake_ns = 0;
     ls->socket_ext_size = socket_ext_size;
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
 
-    struct us_internal_loop_data_t *data = &group->loop->data;
-    if (!data->num_listeners++) {
-        data->previous_poll_ns = us_internal_monotonic_ns() - data->accept_batches_ns - data->slept_ns;
+    if (!group->loop->data.last_poll_ns) {
+        group->loop->data.last_poll_ns = us_internal_monotonic_ns();
     }
 
     /* Link into the group so close_all() / test-isolation can find it. */
@@ -476,7 +474,6 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
         bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
         us_internal_listen_socket_ssl_free(ls);
-        loop->data.num_listeners--;
 
         /* Unlink from group->head_listen_sockets (singly-linked). */
         for (struct us_listen_socket_t **pp = &group->head_listen_sockets; *pp; pp = &(*pp)->next) {

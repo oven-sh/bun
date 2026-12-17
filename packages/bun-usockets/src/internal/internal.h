@@ -280,6 +280,8 @@ int us_internal_loop_prepare_wait(us_loop_r loop);
 /* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
 void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
 void us_internal_loop_dispatch(us_loop_r loop);
+/* After each poll. `wait_start_ns` is when it began, or 0 if it could not sleep. */
+void us_internal_allot_accept_time(us_loop_r loop, uint64_t wait_start_ns);
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -634,8 +636,6 @@ struct us_listen_socket_t {
   struct us_server_names_t *server_names;
   /* On a clock that stands still during accept batches: us_internal_monotonic_ns() less loop->data.accept_batches_ns. */
   uint64_t last_batch_ns;
-  /* The same less loop->data.slept_ns. */
-  uint64_t last_batch_awake_ns;
   unsigned int socket_ext_size;
   /* kind to stamp on accepted sockets. */
   unsigned char accept_kind;

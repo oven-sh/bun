@@ -224,6 +224,8 @@ ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
 int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
 /* How many connections wait for accept(), or -1 where that is unknown. */
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd);
+/* New descriptors are below this. */
+uint64_t bsd_descriptor_limit(void);
 /* Whether the peer's FIN has arrived, also behind input that is still unread. */
 int bsd_peer_ended(LIBUS_SOCKET_DESCRIPTOR fd);
 #if !defined(_WIN32)

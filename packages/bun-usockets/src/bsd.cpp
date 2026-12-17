@@ -1056,6 +1056,18 @@ int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
 #endif
 }
 
+uint64_t bsd_descriptor_limit(void) {
+#if defined(_WIN32)
+    return UINT64_MAX;
+#elif defined(__linux__)
+    /* -1 for no limit. */
+    return (uint64_t) sysconf(_SC_OPEN_MAX);
+#else
+    /* RLIMIT_NOFILE can be above kern.maxfilesperproc, and this is the lower of the two. */
+    return (uint64_t) getdtablesize();
+#endif
+}
+
 int bsd_peer_ended(LIBUS_SOCKET_DESCRIPTOR fd) {
 #ifdef _WIN32
     WSAPOLLFD p = { .fd = fd, .events = POLLRDNORM };

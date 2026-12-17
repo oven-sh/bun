@@ -60,15 +60,6 @@ mod ext {
     ) -> PrintResult<()> {
         this.to_css(dest)
     }
-
-    /// Inline of `CustomIdent::to_css`.
-    pub(super) fn custom_ident_to_css(this: &CustomIdent, dest: &mut Printer) -> PrintResult<()> {
-        let css_module_custom_idents_enabled = match &dest.css_module {
-            Some(m) => m.config.custom_idents,
-            None => false,
-        };
-        dest.write_ident(this.v, css_module_custom_idents_enabled)
-    }
 }
 
 // ─── Token protocol impls ──────────────────────────────────────────────────
@@ -1070,7 +1061,7 @@ impl<'bump> EnvironmentVariableName<'bump> {
         match self {
             EnvironmentVariableName::Ua(ua) => ua.to_css(dest),
             EnvironmentVariableName::Custom(custom) => ext::dashed_ident_ref_to_css(custom, dest),
-            EnvironmentVariableName::Unknown(unknown) => ext::custom_ident_to_css(unknown, dest),
+            EnvironmentVariableName::Unknown(unknown) => unknown.to_css_with_options(dest, false),
         }
     }
 }

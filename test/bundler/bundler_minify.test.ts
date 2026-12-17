@@ -2735,6 +2735,20 @@ describe("bundler", () => {
     },
   });
 
+  itMinified("minify/FastRefreshKeepsItsImport", {
+    files: {
+      "/entry.jsx": `export function App() { return useThing(); }`,
+      "/node_modules/react-refresh/runtime.js": /* js */ `
+        export const register = component => console.log(component.name);
+        export const createSignatureFunctionForTransform = () => component => component;
+      `,
+    },
+    backend: "cli",
+    external: ["react-refresh/runtime"],
+    reactFastRefresh: true,
+    run: { stdout: "App" },
+  });
+
   itMinified("minify/SameFilesAreBundled", {
     files: {
       "/entry.js": /* js */ `
@@ -2790,6 +2804,49 @@ describe("bundler", () => {
     },
     minifySyntax: true,
     run: { stdout: '["","","","",""]' },
+  });
+
+  itBundled("minify/FunctionTextHasNoSingleUseAlias", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log([
+          function (a, b) { const alias = a; return { ...b, c: alias.c }; },
+          (a, b) => { try { const alias = a; return { ...b, c: alias.c }; } catch {} },
+          function (a) { try { const alias = a; return JSON.stringify(alias.c); } catch {} },
+        ].map(String).filter(text => !/\\ba\\.c/.test(text)));
+
+        let n = 0;
+        function outer(a) { const before = n; return { ...a, before }; }
+        function array(a) { const before = [n]; return { ...a, before }; }
+        function local(b) { var a = { get c() { b++; } }; const before = b; return { ...a, before }; }
+        const counter = { get c() { n++; } };
+        console.log(outer(counter).before, ...array(counter).before, local(2).before);
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "[]\n0 1 2" })),
+  });
+
+  itBundled("minify/FunctionTextKeepsCallOfInlinedCommonJSExport", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        import { cjs, own } from "./lib.cjs";
+        console.log([
+          function (a) { const f = ns.cjs; return f(a); },
+          function (a) { const f = cjs; return f(a); },
+          own,
+        ].map(String).filter(text => !/return [\\w.]+\\(a\\)/.test(text)));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.own = function (a) { const f = exports.cjs; return f(a); };
+        Object.assign(exports, { cjs() {} });
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "[]" },
   });
 
   itBundled("minify/FunctionTextKeepsStartOfReturn", {
@@ -2886,6 +2943,45 @@ describe("bundler", () => {
     run: { stdout: "Named fourth fifth false" },
   });
 
+  describe("exports that are declared after a top-level throw stay", () => {
+    const sources = {
+      "if and else": "if (globalThis.missing) throw 'no'; else throw 'thrown'; let x; export { x }",
+      "let": "throw 'thrown'; let x = 1; export { x }",
+      "destructuring": "throw 'thrown'; export const { x } = { x: 1 }",
+      "class": "throw 'thrown'; class x {} export { x }",
+      "after using": "using f = null; globalThis.missing?.(); throw 'thrown'; class x {} export { x }",
+    };
+    const modes = [{ syntax: true }, { syntax: true, restructure: true }];
+
+    test.each(
+      Object.entries(sources).flatMap(([name, source]) => modes.map(minify => [name, minify, source] as const)),
+    )("%s, %j", async (_, minify, source) => {
+      using dir = tempDir("export-after-throw", {
+        "entry.js": source,
+        "import-bundled.mjs": "import { x } from './bundled.mjs'; x;",
+        "import-transpiled.mjs": "import { x } from './transpiled.mjs'; x;",
+      });
+      const { outputs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], minify });
+      await Bun.write(`${dir}/bundled.mjs`, outputs[0]);
+      const transpiler = new Bun.Transpiler({ target: "browser", minify } as any);
+      await Bun.write(`${dir}/transpiled.mjs`, transpiler.transformSync(source));
+
+      // A missing export is a SyntaxError before any of the file runs
+      const errorOf = (file: string) => import(`${dir}/${file}`).then(() => "nothing", String);
+      expect([await errorOf("import-bundled.mjs"), await errorOf("import-transpiled.mjs")]).toEqual([
+        "thrown",
+        "thrown",
+      ]);
+    });
+  });
+
+  test("declarations after a throw in a function are removed", () => {
+    const transpiler = new Bun.Transpiler({ minify: { syntax: true, whitespace: true } } as any);
+    expect(transpiler.transformSync("export function f() { throw 0; let a = 1; class b {} }")).toBe(
+      "export function f(){throw 0}",
+    );
+  });
+
   // Some libraries read `fn.toString()`.
   describe.concurrent("functions are only restructured on request", () => {
     const functions = [
@@ -2953,6 +3049,34 @@ describe("bundler", () => {
     run: { stdout: "called\n1,false,2,3,4,5,6,7,8,9" },
   });
 
+  itBundled("minify/SingleUseInliningRemovesDeadBranchesNoBundle", {
+    files: {
+      "/entry.js": /* js */ `
+        export function f(a) { let dev = DEV; const b = dev ? "REMOVE" : a; return [b, b]; }
+        export function g(a) { let dev = DEV; dev && a("REMOVE"); }
+      `,
+    },
+    define: { DEV: "false" },
+    bundling: false,
+    minifySyntax: true,
+    dce: true,
+  });
+
+  itBundled("minify/LiteralIsFoldedAfterInlining", {
+    files: {
+      "/entry.ts": /* ts */ `
+        enum E { S = "s" }
+        export function b(x) { let v = E.S; return x && \`a\${v}\`; }
+        export function c(x) { let v = { y: x }; return v.y + 1; }
+        export function d(x) { let v = { y: x }; return v.y() + 1; }
+      `,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=return ).*(?=;)/g)).toEqual(['x && "as"', "x + 1", "{ y: x }.y() + 1"]);
+    },
+  });
+
   itMinified("minify/InlinedImportPathUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `
@@ -2972,6 +3096,26 @@ describe("bundler", () => {
     },
     outdir: "/out",
     run: { file: "/out/entry.js", stdout: "a\nb\nc\nd\ne" },
+  });
+
+  itMinified("minify/InlinedPartOfImportPathIsBundled", {
+    files: {
+      "/entry.ts": /* ts */ `
+        enum E { S = "v1" }
+        for (const f of [
+          async () => { let s = E.S; const m = await import(\`./\${s}.js\`); return m.default ?? 0; },
+          async () => { let n = 1; const m = await import(\`./v\${n}.js\`); return m.default ?? 0; },
+          async m => { const paths = ["./v1.js"]; m = await import(paths[0]); return m.default; },
+          () => { const env = process.env; const off = (!env.FLAG).toString(); return "off=" + off; },
+          () => { const fns = [() => {}]; const o = { k: fns[0] }; return o.k.name === ""; },
+          () => { let name = NAME; return name[0] + NAME[2]; },
+        ]) console.log(await f());
+      `,
+      "/v1.js": `export default 1`,
+    },
+    outfile: "/out/entry.js",
+    define: { "process.env.FLAG": '"1"', NAME: '"Élan"' },
+    run: { stdout: "1\n1\n1\noff=false\ntrue\nÉa" },
   });
 
   itMinified("minify/HiddenImportPathIsNotBundled", {
@@ -3044,6 +3188,49 @@ describe("bundler", () => {
     bundling: false,
     onAfterBundle: api => api.expectFile("/out.js").toContain("import(path)"),
     run: { stdout: "1" },
+  });
+
+  itMinified("minify/InlinedMacroResultIsReducedToItsMember", {
+    files: {
+      "/entry.js": /* js */ `
+        import { load } from "./macro.js" with { type: "macro" };
+        const config = load();
+        console.log([
+          () => { let keys = config.keys; return "key=" + keys.public; },
+          () => { let all = config; return all.keys.beta ? "REMOVE" : "stable"; },
+          () => { let name = "public"; return "" + config.keys[name]; },
+          () => { let i = 1; return 1 + load().list[i].n; },
+          () => { let keys = config.keys; let text = String(keys.public); return text + "!"; },
+          () => { let keys = config.keys; return "" + keys.names?.[0]; },
+        ].map(f => f()).join());
+      `,
+      "/macro.js": /* js */ `
+        export const load = () => ({
+          keys: { public: "a", other: "REMOVE", beta: false, names: ["b", "REMOVE"] },
+          list: ["REMOVE", { n: 1, other: "REMOVE" }],
+        });
+      `,
+    },
+    dce: true,
+    run: { stdout: "key=a,stable,a,2,a!,b" },
+  });
+
+  itBundled("minify/InlinedMacroIsCalled", {
+    files: {
+      "/entry.js": /* js */ `
+        import { feature } from "bun:bundle";
+        import { echo } from "./macro.js" with { type: "macro" };
+        import * as macros from "./macro.js" with { type: "macro" };
+        console.log([
+          () => { const get = echo; return "v" + get(1); },
+          () => { const all = macros; return "v" + all.echo(2); },
+          () => { const has = feature; return has("A") ? "on" : "off"; },
+        ].map(f => f()).join());
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^v1,v2,off$/m })),
   });
 
   itMinified("minify/VariableComputedFromMacroCanBeAssigned", {
@@ -3149,6 +3336,49 @@ describe("bundler", () => {
     run: { stdout: "build\nbuild\nbuild\nrun\nrun" },
   });
 
+  itMinified("minify/PropertyOfInlinedModuleVariableIsRewritten", {
+    files: {
+      "/entry.js": /* js */ `
+        import { meta } from "./meta.js";
+        import cjs from "./lib.cjs";
+        console.log([...meta, ...cjs].map(f => f()).join());
+      `,
+      "/meta.js": /* js */ `
+        export const meta = [
+          () => { const meta = import.meta; return meta.main === true; },
+          () => { const meta = import.meta; return meta["file"] ?? 0; },
+          () => { const meta = import.meta; const hot = meta.hot; return hot ? 0 : "cold"; },
+        ];
+      `,
+      "/lib.cjs": /* js */ `
+        module.exports = [
+          () => { const m = module; return m.filename || 0; },
+          () => { const m = module; return m.require("./dep.cjs") || 0; },
+          () => { const r = require; return r.resolve("./dep.cjs").endsWith("dep.cjs") || 0; },
+          () => { const r = require; return r.main === module; },
+        ];
+        globalThis.unused = () => { const r = require; return r.resolve("./missing") || 0; };
+      `,
+      "/dep.cjs": `module.exports = "dep"`,
+    },
+    outfile: "/out/entry.js",
+    target: "bun",
+    format: "cjs",
+    run: { stdout: "false,meta.js,cold,lib.cjs,dep,true,false" },
+  });
+
+  itBundled("minify/InlinedModuleRequireThatIsBundledNeedsNoHelper", {
+    files: {
+      "/entry.js": `function f() { const m = module; return m.require("./dep.cjs") || 0; } console.log(f());`,
+      "/dep.cjs": `module.exports = 1`,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("__require");
+    },
+    run: { stdout: "1" },
+  });
+
   itMinified("minify/InlinedRequireUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `
@@ -3238,6 +3468,22 @@ describe("bundler", () => {
     runtimeFiles: { "/x.js": `export default "run time";` },
     target: "bun",
     run: { stdout: "run time\nbundled" },
+  });
+
+  itBundled("minify/LocalJSXFactoryKeepsOrderAndThis", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        /** @jsxRuntime classic */ /** @jsx L.h */
+        let state = "loading";
+        function load() { state = "ready"; return { h: tag => tag }; }
+        function order() { const L = load(); const element = <a />; return [state, element]; }
+        async function imported() { const L = await import("./lib.js"); return <b />; }
+        console.log(...order(), await imported());
+      `,
+      "/lib.js": `export const prefix = "x-"; export function h(tag) { return this.prefix + tag; }`,
+    },
+    minifySyntax: true,
+    run: ["/entry.jsx", "/out.js"].map(file => ({ file, stdout: "ready a x-b" })),
   });
 
   itMinified("minify/SingleUseInliningKeepsMeaning", {

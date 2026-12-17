@@ -428,6 +428,30 @@ pub(crate) fn plan<'s>(
         StmtKind::Import(import) => Some(import),
         _ => None,
     };
+    // As in `keep_bare_imports_before_static_ones` in hoist_test_mocks.rs.
+    let is_static = |&(statement, place): &(StmtId, Place)| match hir[statement].kind {
+        StmtKind::ExportNamed(export) => hir[export].has_module_specifier && !hir[export].type_only,
+        StmtKind::ExportStar { type_only, .. } => !type_only,
+        StmtKind::Import(import) => {
+            place == Place::InPlace
+                && !hir[import].type_only
+                && hir[import].phase == ImportPhase::Evaluation
+        }
+        _ => false,
+    };
+    if !file_of_run.is_entry_point()
+        && let Some(last_static) = places.iter().rposition(is_static)
+    {
+        for (statement, place) in &mut places[..last_static] {
+            let is_bare = |import: ImportId| {
+                let node = hir[import];
+                node.default == Atom::NONE && node.namespace == Atom::NONE && node.named.is_empty()
+            };
+            if *place == Place::LoweredImport && import_of(*statement).is_some_and(is_bare) {
+                *place = Place::InPlace;
+            }
+        }
+    }
     let lowered = places.iter().filter(|it| it.1 == Place::LoweredImport);
     let lowered: Vec<ImportId> = lowered.filter_map(|it| import_of(it.0)).collect();
     let mut uses = planner.find_uses(&lowered);

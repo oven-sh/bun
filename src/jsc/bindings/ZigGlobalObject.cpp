@@ -911,6 +911,18 @@ static bool isModuleEvaluated(JSC::AbstractModuleRecord* record)
     return record->moduleEnvironmentMayBeNull() != nullptr;
 }
 
+enum class ModuleBodyState : uint8_t { NotStarted,
+    Suspended,
+    RunningOrDone };
+
+static ModuleBodyState stateOfModuleBody(JSC::AbstractModuleRecord* record)
+{
+    JSValue state = record->internalField(JSC::AbstractModuleRecord::Field::State).get();
+    if (!state.isNumber() || state.asNumber() == static_cast<int32_t>(JSC::JSGenerator::State::Executing))
+        return ModuleBodyState::RunningOrDone;
+    return state.asNumber() == static_cast<int32_t>(JSC::JSGenerator::State::Init) ? ModuleBodyState::NotStarted : ModuleBodyState::Suspended;
+}
+
 // A non-TLA record that is mid-evaluation: require() re-entered it from
 // inside its own evaluation (a require cycle). Its namespace is live —
 // hoisted functions callable, bindings not yet initialized in TDZ — the same
@@ -918,7 +930,18 @@ static bool isModuleEvaluated(JSC::AbstractModuleRecord* record)
 static bool isModuleEvaluatingSync(JSC::AbstractModuleRecord* record)
 {
     auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
-    return cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluating && !cyclic->hasTLA() && !cyclic->evaluationError();
+    if (!cyclic || cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluating || cyclic->evaluationError())
+        return false;
+    return !cyclic->hasTLA() || (cyclic->asyncEvaluationOrder().isUnset() && stateOfModuleBody(cyclic) == ModuleBodyState::RunningOrDone);
+}
+
+// What an import in a cycle reads: the module is running, has run, or is to run once this import is done. Not one that waits.
+static bool isModuleEvaluatingWithoutWaiting(JSC::AbstractModuleRecord* record)
+{
+    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    if (!cyclic || cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluating || cyclic->evaluationError())
+        return false;
+    return cyclic->asyncEvaluationOrder().isUnset() || (cyclic->hasTLA() && stateOfModuleBody(cyclic) == ModuleBodyState::RunningOrDone);
 }
 
 static bool isModuleEvaluating(JSC::AbstractModuleRecord* record)
@@ -1357,6 +1380,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (compiled)
             return JSValue::encode(compiled);
     }
+    SetForScope throwsForAsyncModule(defaultGlobalObject(globalObject)->onLoadPlugins.isImportingWithoutWaiting, false);
     auto* entryBefore = loader->registryEntry(key);
     if (auto* entry = entryBefore) {
         if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
@@ -1450,6 +1474,70 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     Bun::evictModulesThatHaveLoaded(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(ns);
+}
+
+// The namespace of what `import(specifier)` would load, if nothing in that load has to be awaited. Otherwise undefined, and the load goes on.
+JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& plugins = defaultGlobalObject(globalObject)->onLoadPlugins;
+    auto* importMeta = dynamicDowncast<Zig::ImportMetaObject>(callFrame->thisValue());
+    // What a running factory imports is told apart by the import() calls that lead to it.
+    if (!importMeta || Bun::hasCompiledModules() || !plugins.runningModuleMocks.isEmpty())
+        return JSValue::encode(jsUndefined());
+    WTF::URL url(importMeta->url);
+    if (!url.protocolIsFile())
+        return JSValue::encode(jsUndefined());
+    auto specifier = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, importMeta->moduleGraph());
+    RETURN_IF_EXCEPTION(scope, {});
+
+    String referrer = makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark());
+    auto key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, specifier), JSC::Identifier::fromString(vm, referrer), nullptr, /* useImportMap */ true);
+    RETURN_IF_EXCEPTION(scope, {});
+    plugins.modulesImportingWithoutWaiting.add(referrer);
+
+    auto* entryBefore = loader->registryEntry(key);
+    if (entryBefore) {
+        auto* record = entryBefore->record();
+        if (isModuleEvaluated(record) || isModuleEvaluatingWithoutWaiting(record))
+            RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
+        // Another load is fetching it, or it waits.
+        auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+        if (!isModuleLoadSettled(entryBefore) && (!record || (cyclic && cyclic->status() >= JSC::CyclicModuleRecord::Status::Evaluating)))
+            return JSValue::encode(jsUndefined());
+    }
+
+    JSPromise* promise;
+    {
+        SetForScope leavesLoadPending(plugins.isImportingWithoutWaiting, true);
+        promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
+    }
+    RETURN_IF_EXCEPTION(scope, {});
+    promise->markAsHandled();
+    if (promise->status() == JSPromise::Status::Rejected) {
+        JSValue error = promise->result();
+        Bun::evictModulesThatHaveLoaded(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        scope.throwException(globalObject, error);
+        return {};
+    }
+
+    auto* entry = loader->registryEntry(key);
+    if (!entry)
+        entry = entryBefore;
+    auto* record = entry ? entry->record() : nullptr;
+    // The load of a module in a cycle with one that is running ends with that one.
+    if (!record || !(promise->status() == JSPromise::Status::Fulfilled || isModuleEvaluated(record) || isModuleEvaluatingWithoutWaiting(record)))
+        return JSValue::encode(jsUndefined());
+    auto* moduleNamespace = record->getModuleNamespace(globalObject, false);
+    RETURN_IF_EXCEPTION(scope, {});
+    Bun::evictModulesThatHaveLoaded(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(moduleNamespace);
 }
 
 #define WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ConstructorName)                                                                                                            \
@@ -5003,6 +5091,24 @@ extern "C" void Bun__noteEntryEvaluation(Zig::GlobalObject* globalObject)
     noteModuleEvaluation(globalObject, globalObject->moduleLoader());
 }
 
+// The `await`s that hoisting a mock put into the module were not reached. JSC marked the module as asynchronous before it ran,
+// and would have its importers wait for a microtask. Until it has left the evaluation stack, the mark can be taken off.
+static void didEvaluateModuleImportingWithoutWaiting(Zig::GlobalObject* globalObject, JSValue key, JSValue moduleRecord)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String name = key.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    if (!globalObject->onLoadPlugins.modulesImportingWithoutWaiting.remove(name))
+        return;
+    auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(moduleRecord);
+    if (!record || !record->hasTLA() || record->status() != JSC::CyclicModuleRecord::Status::Evaluating || stateOfModuleBody(record) != ModuleBodyState::RunningOrDone)
+        return;
+    record->setAsyncEvaluationOrder({});
+    // The reactions on the old one would finish the evaluation a second time.
+    record->asyncCapability(vm, JSC::JSPromise::create(vm, globalObject->promiseStructure()));
+}
+
 JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObject,
     JSModuleLoader* moduleLoader, JSValue key,
     JSValue moduleRecordValue, RefPtr<JSC::ScriptFetcher> scriptFetcher,
@@ -5014,7 +5120,13 @@ JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObj
     Bun::throwIfModuleGraphDisposed(lexicalGlobalObject, scope, Bun::moduleGraphOfLoader(lexicalGlobalObject, moduleLoader));
     RETURN_IF_EXCEPTION(scope, {});
     noteModuleEvaluation(defaultGlobalObject(lexicalGlobalObject), moduleLoader);
-    RELEASE_AND_RETURN(scope, moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));
+    JSC::JSValue result = moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode);
+    RETURN_IF_EXCEPTION(scope, result);
+    if (!defaultGlobalObject(lexicalGlobalObject)->onLoadPlugins.modulesImportingWithoutWaiting.isEmpty()) [[unlikely]] {
+        scope.release();
+        didEvaluateModuleImportingWithoutWaiting(defaultGlobalObject(lexicalGlobalObject), key, moduleRecordValue);
+    }
+    return result;
 }
 
 extern "C" bool Bun__VM__specifierIsEvalEntryPoint(void*, EncodedJSValue);

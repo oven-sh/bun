@@ -771,6 +771,9 @@ public:
         } else {
             Bun::reifyStaticPropertyTable(vm, ImportMetaObject::info(), ImportMetaObjectPrototypeValues, *this);
         }
+        // Only the transpiler calls it. See import_without_waiting_or() in hoist_test_mocks.rs.
+        if (isBunTest && !isBake)
+            putDirectNativeFunction(vm, globalObject(), JSC::Identifier::fromString(vm, "importWithoutWaiting"_s), 1, functionImportMeta__importWithoutWaiting, ImplementationVisibility::Private, NoIntrinsic, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
         Bun::putToStringTagWithoutTransition(vm, this, info());
     }
 

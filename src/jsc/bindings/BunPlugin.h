@@ -177,6 +177,10 @@ public:
         WTF::HashMap<String, unsigned> filesWithEarlierOriginal = {};
         // Files that a preload ran and a test mocked over the mock of the preload's hook, with the last test file that did.
         WTF::HashMap<String, unsigned> filesMockedOverHook = {};
+        // Modules whose running body has called import.meta.importWithoutWaiting().
+        WTF::HashSet<String> modulesImportingWithoutWaiting = {};
+        // Such an import is loading what it imports, so a mock whose factory has to be awaited is left pending instead of throwing.
+        bool isImportingWithoutWaiting = false;
         // Whether vi.resetModules() or jest.resetModules() has been called.
         bool wereModulesReset { false };
         // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.

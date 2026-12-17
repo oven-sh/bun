@@ -2959,6 +2959,10 @@ describe.concurrent("no-var with an .oxlintrc.json", () => {
       "try {\n  f();\n} catch (e) {\n  var e = 2;\n  console.log(e);\n}\nfor (let i of []) f(() => i);\n",
     ],
     // The template can't see a `let` in a block.
+    "block.astro": [
+      "---\nif (f()) {\n  var a = 1;\n}\n---\n<p>{a}</p>\n",
+      "---\nif (f()) {\n  const a = 1;\n}\n---\n<p>{a}</p>\n",
+    ],
     "block.vue": [
       "<script setup>\nif (f()) {\n  var a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",
       "<script setup>\nif (f()) {\n  const a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",

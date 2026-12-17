@@ -316,7 +316,8 @@ fn has_assigning_template(statement: Stmt<'_>) -> bool {
 
 /// True for a top-level variable that's declared in a block, where `let` would hide it from the template.
 fn is_hoisted_to_template(statement: Stmt<'_>) -> bool {
-    has_assigning_template(statement)
+    // An Astro template can read the variables, but not assign to them.
+    (has_assigning_template(statement) || statement.file().path().ends_with(b".astro"))
         && !matches!(statement.parent(), Node::File(_))
         && Node::Stmt(statement)
             .declared_symbols()

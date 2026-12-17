@@ -203,4 +203,28 @@ describe("an ES module that has to wait for the module that require()s it", () =
     });
     expect(result).toEqual({ lines: ["main", "required runs", "value"], stderr: "", exitCode: 0 });
   });
+
+  // Both refused modules are in one cycle, and the one whose body calls require() is what the other waits for.
+  const refusedTwice = {
+    "app.mjs": `import "./old.cjs"; import "./plugin.mjs"; console.log("app");`,
+    "old.cjs": `try { require("./plugin.mjs"); } catch { console.log("old refused"); }`,
+    "plugin.mjs": `
+      import "./awaits.mjs";
+      import { createRequire } from "node:module";
+      try {
+        createRequire(import.meta.url)("./app.mjs");
+      } catch {
+        console.log("plugin refused");
+      }
+    `,
+    "awaits.mjs": `await 0;`,
+  };
+
+  test.concurrent.each([
+    ["an import()", `await import("./app.mjs"); console.log("main");`],
+    ["an import statement", `import "./app.mjs"; console.log("main");`],
+  ])("runs when %s waits for both", async (_, main) => {
+    const result = await run({ ...refusedTwice, "main.mjs": main });
+    expect(result).toEqual({ lines: ["old refused", "plugin refused", "app", "main"], stderr: "", exitCode: 0 });
+  });
 });

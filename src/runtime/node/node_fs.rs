@@ -6544,11 +6544,10 @@ impl NodeFS {
 
         let origin = ListOrigin {
             path: args.path.slice(),
-            // The UTF-16 listing of Windows shows the path that was opened.
-            parent: if cfg!(windows) {
-                path.as_bytes()
-            } else {
-                args.path.as_written()
+            // The copy that was opened: the bytes of a Buffer path can change while the call runs. The UTF-16 listing of Windows shows it for a joined path too.
+            parent: match &args.path {
+                PathLike::Joined(joined) if !cfg!(windows) => &joined.written,
+                _ => path.as_bytes(),
             },
             encoding: args.encoding,
         };

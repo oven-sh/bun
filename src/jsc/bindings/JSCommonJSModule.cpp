@@ -1825,6 +1825,9 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     WTF::String path = filename->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    // Behind the path, `filename` can have a query with a separator in it.
+    if (const WTF::String& url = sourceProvider->sourceURL(); !url.isEmpty() && path.startsWith(url))
+        path = url;
     size_t index = path.reverseFind(PLATFORM_SEP, path.length());
     JSString* dirname = jsEmptyString(vm);
     if (index != WTF::notFound) {

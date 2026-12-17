@@ -79,3 +79,54 @@ test("the thread pool of the documentation", async () => {
   expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
   expect(await run(executable)).toEqual({ stdout, stderr: "", exitCode: 0 });
 }, 120_000);
+
+test("mapOnThreads() of the documentation", async () => {
+  const docs = await Bun.file(join(import.meta.dir, "../../../../docs/runtime/threads.mdx")).text();
+  const texts = ["1", "1 2 3 4 5 6"];
+  using dir = tempDir("threads-examples", {
+    "a.txt": texts[0],
+    "b.txt": texts[1],
+    "map.ts": `process.chdir(process.argv[2]!);
+      ${/```ts map-on-threads\.ts .*([^]*?)```/.exec(docs)![1]}
+      const cores = navigator.hardwareConcurrency;
+      const items = Array.from({ length: 4 * cores }, (_, i) => i);
+      const counter = () => ({ n: 0 });
+      function add(it: { n: number }) {
+        Atomics.add(it, "n", 1);
+        Atomics.notify(it, "n");
+      }
+      function waitFor(it: { n: number }, goal: number) {
+        for (let n; (n = Atomics.load(it, "n")) < goal; ) Atomics.wait(it, "n", n);
+      }
+      console.log(String(await mapOnThreads(items, i => i)) === String(items), await mapOnThreads([], String));
+
+      const [waiting, shared] = [counter(), Promise.withResolvers<void>()];
+      const ids = mapOnThreads(items, () => {
+        const id = shared.promise.then(() => Thread.current.id);
+        add(waiting);
+        return id;
+      });
+      waitFor(waiting, cores);
+      shared.resolve();
+      console.log((await ids).slice(cores).includes(0));
+
+      const [started, reported, ended] = [counter(), counter(), counter()];
+      console.log(await mapOnThreads(items, i => {
+        add(started);
+        waitFor(started, cores);
+        if (!i) throw new RangeError("of a job");
+        waitFor(reported, 1);
+        add(ended);
+      }).catch(String));
+      add(reported);
+      process.on("exit", () => console.log(started.n - cores, ended.n - cores));
+      export {};`,
+  });
+  const source = join(String(dir), "map.ts");
+  const executable = join(String(dir), isWindows ? "map.exe" : "map");
+  const sizes = texts.map(text => Bun.gzipSync(text).length).join(", ");
+  const expected = { stdout: `[ ${sizes} ]\ntrue []\nfalse\nRangeError: of a job\n0 -1`, stderr: "", exitCode: 0 };
+  expect(await run(bunExe(), "--useJSThreads", source, String(dir))).toEqual(expected);
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable, String(dir))).toEqual(expected);
+}, 120_000);

@@ -1337,7 +1337,7 @@ describe.concurrent("the userinfo of a git URL is masked as a whole", () => {
     expect(await Bun.file(join(cwd, patch)).exists()).toBe(true);
     // The patch is of the installed package.
     steps.push(await run(cwd, repo.env, ["install", "--force"]));
-    expect(steps[4].err).not.toContain("no longer applies");
+    expect(steps[4].err).not.toContain("was not used");
     expect(await Bun.file(join(cwd, "node_modules", "lib", "added.js")).exists()).toBe(true);
 
     for (const { out, err, exitCode } of steps) {

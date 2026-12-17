@@ -152,6 +152,18 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/ExternalReExportAsJSON+bytecode", {
+    compile: true,
+    format: "esm",
+    bytecode: true,
+    external: ["pkg"],
+    files: {
+      "/entry.ts": `import { config } from "./barrel"; console.log(config.a);`,
+      "/barrel.ts": `export { default as config } from "pkg/a.jsonc" with { type: "json" };`,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.jsonc": `{ /* comment */ "a": 1 }` },
+    run: { stdout: "1", setCwd: true },
+  });
   itBundled("compile/CopyLoaderAndBytes", {
     compile: true,
     files: {

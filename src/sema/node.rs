@@ -299,6 +299,11 @@ impl Node {
     pub fn is_some(self) -> bool {
         self.0 != u32::MAX
     }
+    /// `None` for `NONE`.
+    #[inline]
+    pub fn some(self) -> Option<Node> {
+        self.is_some().then_some(self)
+    }
     /// Returns the HIR node that this is, or is a part of.
     #[inline]
     pub fn row(self) -> Node {

@@ -1258,12 +1258,12 @@ impl<'a> Walk<'a> {
             }
             Kind::ImportType(ty) => self.import_type_parts(ty, out),
             // `...a: T` is a `TSNamedTupleMember` in a `TSRestType`.
-            Kind::TupleElem(element) if element.is_rest() && element.name().is_some() => {
+            Kind::TupleElem(element)
+                if element.is_rest()
+                    && let Some(name) = element.name() =>
+            {
                 out.push(Item {
-                    span: Span::new(
-                        element.name().map_or(item.span.start, |it| it.span().start),
-                        item.span.end,
-                    ),
+                    span: Span::new(name.span().start, item.span.end),
                     kind: Kind::NamedTupleMember(element),
                 })
             }

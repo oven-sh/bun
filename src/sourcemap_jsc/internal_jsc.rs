@@ -35,15 +35,13 @@ pub(crate) fn find<'a>(
     let Some(ism) = InternalSourceMap::new(blob) else {
         return Err(heap.error(format_args!("InternalSourceMap.find: invalid blob")));
     };
-    let line = line as i32;
-    let col = col as i32;
-    if line < 0 || col < 0 {
-        return Ok(None);
-    }
-    let Some(mapping) = ism.find(
-        Ordinal::from_zero_based(line),
-        Ordinal::from_zero_based(col),
+    let (Some(line), Some(col)) = (
+        Ordinal::try_from_zero_based(line as i32),
+        Ordinal::try_from_zero_based(col as i32),
     ) else {
+        return Ok(None);
+    };
+    let Some(mapping) = ism.find(line, col) else {
         return Ok(None);
     };
 

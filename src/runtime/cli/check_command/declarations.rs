@@ -514,7 +514,7 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
         let mut types = DeclarationFile::new(unique, declarations, Origin::Described(*what));
         types.beside_source = [&source[..], b".d.ts"].concat();
         types.entry_points.push(source);
-        types.exports = checker.declared_exports(file);
+        types.exports = checker.declared_exports(file, &|_| None);
         found.lock().insert(index, types)
     };
     let paths = Paths::EntryPoints(Entries {
@@ -683,7 +683,7 @@ fn emit_file(
         }
     }
     if let Some(entry_point) = found.entry_points.first() {
-        found.exports = checker.declared_exports(file);
+        found.exports = checker.declared_exports(file, linkage_of);
         if found.has_default_export() {
             found.assigned = checker.properties_assigned_at(&from_native(entry_point));
         }
@@ -714,7 +714,7 @@ fn describe_by_name(
         return None;
     };
     describe_imports(checker, file, &importer, described, linkage_of);
-    let exports = checker.exports_and_properties(*module);
+    let exports = checker.exports_and_properties(*module, linkage_of);
     let first = (entry_points.iter()).find(|it| it.specifiers.contains(specifier))?;
     let assigned = checker.properties_assigned_at(&from_native(&first.source));
     let mut described = described.lock();

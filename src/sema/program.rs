@@ -13048,7 +13048,7 @@ impl<'s> Files<'s> {
     }
 
     /// `symbol.Exports[InternalSymbolNameExportStar].Declarations`
-    fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
+    pub(crate) fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
         let mut stars = SmallVec::new();
         for &part in self.parts(symbol).iter() {
             for star in self.bound(part.file).export_stars.iter() {

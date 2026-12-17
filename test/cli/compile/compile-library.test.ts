@@ -1838,6 +1838,35 @@ export class B extends A {}\n`,
     expect(built.exitCode).toBe(0);
   });
 
+  test.each([
+    [`export * from "shapes";`, ["src/index.ts"]],
+    [`export * from "shapes";`, []],
+    [`export * from "./middle";`, ["src/index.ts"]],
+    [`export * from "shapes";\nexport * from "shapes/other";`, ["src/index.ts"]],
+    [`export * from "shapes";\nexport type * from "shapes/ghost";`, ["src/index.ts"]],
+  ])("the values of the external name of the package are not missing: %j %j", async (stars, entryPoints) => {
+    using dir = tempDir("library-export-star-own-name", {
+      "tsconfig.json": withOptions({}),
+      "package.json": shapes({
+        exports: { ".": "./dist/index.js", "./other": "./dist/other.js", "./ghost": "./src/ghost.ts" },
+      }),
+      "src/index.ts": `export const a = 1;\n`,
+      "src/other.ts": `${stars}\nexport * from "./ghost";\n`,
+      "src/middle.ts": `export * from "shapes";\n`,
+      "src/ghost.ts": `export declare const ghost: number;\n`,
+      "dist/index.d.ts": `export declare const a = 1;\n`,
+    });
+    const args = ["--dts", "--outdir=dist", "--external=shapes", "src/other.ts", ...entryPoints];
+    const built = await bun(String(dir), "build", ...args);
+    expect(built.stderr.match(/^warn: ".*/gm)).toEqual([
+      `warn: "other.js" does not export "ghost", which its types declare`,
+    ]);
+    expect(text(join(String(dir), "dist/other.d.ts"))).toBe(
+      `export * from "./other-2.js";\nexport type { ghost } from "./other-2.js";\n`,
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
   test.each(["./typo.js", "typo"])("an import of %j in a hand-written file in --outdir fails the build", async typo => {
     using dir = tempDir("library-typo-in-outdir", {
       "tsconfig.json": withOptions({}),

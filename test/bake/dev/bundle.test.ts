@@ -164,6 +164,29 @@ devTest("importing a file before it is created", {
     await c.expectMessage("value: 456");
   },
 });
+devTest("a linked package gets its first dependency", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "index.ts": `import "@app/utils";`,
+    // In a scope, which the server has not listed yet when the link is made.
+    "node_modules/@app/.keep": "",
+    "packages/utils/package.json": `{ "name": "@app/utils", "exports": "./src/lib/index.ts" }`,
+    "packages/utils/src/lib/index.ts": `export {};`,
+  },
+  async test(dev) {
+    fs.symlinkSync(dev.join("packages/utils"), dev.join("node_modules/@app/utils"), "junction");
+    expect((await dev.fetch("/")).status).toBe(200);
+
+    dev.mkdir("packages/utils/node_modules/dep");
+    fs.writeFileSync(dev.join("packages/utils/node_modules/dep/index.js"), `console.log("from dep");`);
+    await dev.write("packages/utils/src/lib/index.ts", `import "dep";`);
+
+    const page = await dev.fetch("/");
+    expect(page.status).toBe(200);
+    const script = (await page.text()).match(/src="([^"]+\.js)"/)![1];
+    await dev.fetch(script).expect.toInclude("from dep");
+  },
+});
 // After a failed resolution, the dev server evicts the specifier's path and its parent from the
 // resolver's directory cache. Here one of those two paths ends in a slash.
 devTest("recovers from an unresolved import of a path that ends in a slash", {
@@ -288,7 +311,8 @@ devTest("default export same-scope handling", {
     for (const file of filesExpectingMove) {
       await dev.writeNoChanges(file);
       const chunk = await c.getMostRecentHmrChunk();
-      expect(chunk).toMatch(/default:\s*(function|class)\s*MOVE/);
+      // A module with a body stores the class where the statement is: `namespace.default = class MOVE`.
+      expect(chunk).toMatch(/default\s*[:=]\s*(function|class)\s*MOVE/);
     }
 
     await dev.writeNoChanges("fixture7.ts");
@@ -535,6 +559,48 @@ devTest("repairing a missing import in a framework without server components", {
       `,
     );
     await dev.fetch("/").equals("index");
+  },
+});
+// A `"use client"` module is replaced on the server by a client reference
+// proxy, which the transform in `AstBuilder` generates. The dev server makes
+// the namespace object of a module before the body of the module runs, so the
+// body has to store each reference in it.
+devTest("the server reads the namespace of a client reference proxy after an update", {
+  // separateSSRGraph puts the proxy in the server graph, where an update
+  // loads it again.
+  framework: {
+    ...minimalFramework,
+    serverComponents: {
+      ...minimalFramework.serverComponents!,
+      separateSSRGraph: true,
+    },
+  },
+  files: {
+    "routes/index.ts": `
+      import * as Comp from '../components/Comp';
+      export default function (req, meta) {
+        return new Response(
+          'keys: ' + Object.keys(Comp).sort().join(',') +
+          ' | value: ' + typeof Comp.marker.value +
+          ' | uid: ' + Comp.marker.uid,
+        );
+      }
+    `,
+    "components/Comp.ts": `
+      "use client";
+      export const marker = "one";
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("keys: marker | value: function | uid: marker");
+    await dev.write(
+      "components/Comp.ts",
+      `
+        "use client";
+        export const marker = "two";
+      `,
+    );
+    await dev.fetch("/").equals("keys: marker | value: function | uid: marker");
   },
 });
 // Demoting a client component boundary deletes the file from the client graph, along with its directory watches.
@@ -1999,6 +2065,40 @@ devTest("top-level function keeps its name when another module declares the same
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("App App");
+  },
+});
+
+// An export of an import, or of a name that is assigned again, reserves no
+// second name, so a nested `<export>2` is not printed as `<export>22`.
+devTest("nested function keeps its name next to a live export of the same stem", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { nested as local } from "./local/index.js";
+      import { nested as dep } from "dep";
+      import { nested as assigned } from "./assigned.js";
+      console.log([local(), dep(), assigned()].join(" "));
+    `,
+    "assigned.js": `
+      export let count = 0;
+      export function inc() { count++; }
+      export function nested() { function count2() {} return count2.name; }
+    `,
+    "local/button.js": `export function Button() {}`,
+    "local/index.js": `
+      export { Button } from "./button.js";
+      export function nested() { function Button2() {} return Button2.name; }
+    `,
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", type: "module" }),
+    "node_modules/dep/button.js": `export function Button() {}`,
+    "node_modules/dep/index.js": `
+      export { Button } from "./button.js";
+      export function nested() { function Button2() {} return Button2.name; }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("Button2 Button2 count2");
   },
 });
 

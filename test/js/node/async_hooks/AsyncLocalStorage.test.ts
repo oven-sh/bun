@@ -1732,6 +1732,16 @@ describe("events run in the context that Node.js runs them in", () => {
       `,
       seen: "first=L second=L",
     };
+    cases["a signal whose first listener is in a ShadowRealm"] = {
+      source: `
+        const realm = new ShadowRealm();
+        L(() => realm.evaluate('void process.on("SIGUSR2", () => {})'));
+        const done = keepAlive();
+        process.on("SIGUSR2", () => { see("main")(); done(); });
+        process.kill(process.pid, "SIGUSR2");
+      `,
+      seen: "main=undefined",
+    };
   }
   for (const [name, { source, seen }] of Object.entries(cases)) {
     test.concurrent(name, async () => {

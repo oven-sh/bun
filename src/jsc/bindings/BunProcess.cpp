@@ -1719,6 +1719,14 @@ static bool hasListenerForSignal(int signalNumber)
     return signalsWithListeners && signalsWithListeners->contains(signalNumber);
 }
 
+static Zig::GlobalObject* realmOfSignalListener(EventEmitter& eventEmitter)
+{
+    // A `process` that a Thread has made has the Thread's context, whatever its realm. Only the default realm's gets signals.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return &defaultGlobalObject()->processObject()->wrapped() == &eventEmitter ? defaultGlobalObject() : nullptr;
+    return defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
+}
+
 static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     loadSignalNumberMap();
@@ -1749,9 +1757,10 @@ static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& ev
 
             if (isAdded) {
                 if (signalsWithListeners->add(signalNumber).isNewEntry) {
-                    auto* globalObject = defaultGlobalObject();
-                    JSValue asyncContext = Bun::asyncContextWithoutModuleGraphs(globalObject, globalObject->asyncContextData()->getInternalField(0));
-                    globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, asyncContext);
+                    if (auto* globalObject = realmOfSignalListener(eventEmitter)) {
+                        JSValue asyncContext = Bun::asyncContextWithoutModuleGraphs(globalObject, globalObject->asyncContextData()->getInternalField(0));
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, asyncContext);
+                    }
                     Bun__ensureSignalHandler();
 #if !OS(WINDOWS)
                     installForwardSignalHandler(signalNumber);
@@ -1761,8 +1770,8 @@ static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& ev
                 }
             } else {
                 if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
-                    auto* globalObject = defaultGlobalObject();
-                    globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, jsUndefined());
+                    if (auto* globalObject = realmOfSignalListener(eventEmitter))
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, jsUndefined());
                     // The watch-mode sticky signal keeps its OS handler installed; only the
                     // handler teardown is skipped. The set entry is still removed — it is the
                     // "has JS listeners" source of truth that e.g. self-kill flush consults.

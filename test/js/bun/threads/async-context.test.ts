@@ -28,6 +28,23 @@ describe.concurrent("the AsyncLocalStorage store of an event in a compiled progr
   describe.skipIf(locksEnvironment)("with Threads that share a VM", () => testCases(() => [executable()], oneVM));
 });
 
+test.concurrent.skipIf(isWindows).each([
+  ["on a Thread", `new Thread(listen).join()`],
+  ["again", `listen(); realm.evaluate('void process.removeAllListeners("SIGUSR2")'); listen()`],
+  ["to a process that a Thread has made", `new Thread(() => realm.evaluate("void process.pid")).join(); listen()`],
+])("a signal does not get the store of a ShadowRealm's listener that was added %s", async (_, add) => {
+  const source = `
+    const storage = new (require("node:async_hooks").AsyncLocalStorage)(), realm = new ShadowRealm();
+    const listen = () => storage.run("realm", () => realm.evaluate('void process.on("SIGUSR2", () => {})'));
+    ${add};
+    const timer = setInterval(() => {}, 1000);
+    process.on("SIGUSR2", () => (console.log(storage.getStore()), clearInterval(timer)));
+    process.kill(process.pid, "SIGUSR2");`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+});
+
 function testCases(command: () => string[], env: Record<string, string>) {
   async function passes(name: string) {
     await using proc = Bun.spawn({ cmd: [...command(), name], env: { ...bunEnv, ...env }, stderr: "pipe" });

@@ -1537,8 +1537,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
-        self.visit_expr(specifier);
+        if self.define.has_specifier_defines {
+            self.visit_specifier_with_defines(specifier);
+        } else {
+            self.visit_expr(specifier);
+        }
         self.options.features.minify_restructure = restructure;
+    }
+
+    /// See `Define::insert_in_specifiers`.
+    #[cold]
+    fn visit_specifier_with_defines(&mut self, specifier: &mut Expr) {
+        let was_in_specifier = self.is_in_specifier;
+        let mut path = specifier;
+        let mut choice;
+        while let Data::EIf(e_if) = path.data {
+            choice = e_if;
+            self.is_in_specifier = false;
+            let prev_in_branch = core::mem::replace(&mut self.in_branch_condition, true);
+            self.visit_expr(&mut choice.test);
+            self.in_branch_condition = prev_in_branch;
+            self.visit_specifier_with_defines(&mut choice.yes);
+            path = &mut choice.no;
+        }
+        self.is_in_specifier = true;
+        self.visit_expr(path);
+        self.is_in_specifier = was_in_specifier;
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {

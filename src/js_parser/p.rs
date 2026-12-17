@@ -511,6 +511,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+    /// See `Define::insert_in_specifiers`.
+    pub(crate) is_in_specifier: bool,
 
     /// The labels around the statement being visited, those of outer functions included.
     pub(crate) open_labels: HashMap<&'a [u8], ()>,
@@ -8686,6 +8688,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            is_in_specifier: false,
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,

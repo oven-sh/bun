@@ -3560,11 +3560,11 @@ static void addRequirer(Zig::GlobalObject* globalObject, ModuleImporters& import
     addImporter(importersOf, importerKey, importedKey);
 }
 
-// Linked, and something is about to run it or is running it.
+// Linked, and has yet to run, is running, or is waiting for a top-level await.
 static bool isUnfinished(JSC::AbstractModuleRecord* record)
 {
     auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
-    return cyclic && cyclic->status() >= JSC::CyclicModuleRecord::Status::Linked && cyclic->status() <= JSC::CyclicModuleRecord::Status::Evaluating;
+    return cyclic && cyclic->status() >= JSC::CyclicModuleRecord::Status::Linked && cyclic->status() < JSC::CyclicModuleRecord::Status::Evaluated;
 }
 
 static bool isInNodeModules(const String& path)
@@ -3576,17 +3576,24 @@ extern "C" bool Bun__isESModuleByExtensionOrPackageType(JSC::JSGlobalObject*, co
 
 // Vitest externalizes packages: Node loads them, outside the module graph that Vitest mocks and resets.
 // It inlines an ES module that Node would read as CommonJS (".js" in a package without "type": "module") and loads it like the project's modules.
-static bool isExternalizedByVitest(Zig::GlobalObject* globalObject, const String& key)
+static bool isExternalizedByVitest(Zig::GlobalObject* globalObject, const String& key, JSC::AbstractModuleRecord* record)
 {
     if (!isInNodeModules(key))
         return false;
-    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(globalObject->vm(), key));
-    if (!entry || !dynamicDowncast<JSC::JSModuleRecord>(entry->record()))
+    if (!dynamicDowncast<JSC::JSModuleRecord>(record))
         return true;
     size_t query = key.find('?');
     String path = query == notFound ? key : key.left(query);
     BunString borrowedPath = Bun::toString(path);
     return Bun__isESModuleByExtensionOrPackageType(globalObject, &borrowedPath);
+}
+
+static bool isExternalizedByVitest(Zig::GlobalObject* globalObject, const String& key)
+{
+    if (!isInNodeModules(key))
+        return false;
+    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(globalObject->vm(), key));
+    return isExternalizedByVitest(globalObject, key, entry ? entry->record() : nullptr);
 }
 
 struct ModulesToEvict {
@@ -4138,6 +4145,16 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
 #endif
         plugins.evictedPreloadModules.add(key, JSC::Strong<JSC::JSCell> { vm, entry->record() });
     };
+    // The test file goes on using what it has imported, except after vi.resetModules(), which is for importing it again.
+    auto isLeftLinked = [&](const String& key, JSC::AbstractModuleRecord* record) {
+        return isTestFileRunning && !evict.isEndOfTestFile && (isUnfinished(record) || (!evict.all && dynamicDowncast<JSC::CyclicModuleRecord>(record)))
+            && !isExternalizedByVitest(globalObject, key, record);
+    };
+    if (evict.all || evict.isEndOfTestFile) {
+        plugins.modulesOutsideRegistry.removeAllMatching([&](auto& module) {
+            return evict.isEndOfTestFile || !module || !isUnfinished(uncheckedDowncast<JSC::AbstractModuleRecord>(module.get()));
+        });
+    }
     bool clearsRegistry = evict.all && !evict.exceptPackages && loading.isEmpty();
     if (clearsRegistry) {
         for (auto& displaced : plugins.displacedPreloadModuleMocks)
@@ -4196,7 +4213,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             ASSERT(!loader->registryEntry(identifier) || neverLoads.contains(key) || !pendingLoadOf(globalObject, loader->registryEntry(identifier)));
             giveLoadedModuleBackToPreloadModuleMock(globalObject, key);
             keepPreloadModule(key, loader->getRegisteredMayBeNull(identifier, JSC::ScriptFetchParameters::Type::JavaScript));
-            if (auto* entry = loader->registryEntry(identifier); entry && entry->record() && (isUnfinished(entry->record()) || plugins.testFileOfModule.get(key) == plugins.testFile))
+            if (auto* entry = loader->registryEntry(identifier); entry && isLeftLinked(key, entry->record()))
                 plugins.modulesOutsideRegistry.append(JSC::Weak<JSC::JSCell> { entry->record() });
             loader->removeEntry(identifier);
             plugins.ranksAreStale = true;
@@ -5058,52 +5075,54 @@ __attribute__((minsize)) static bool hasUnevaluatedImporter(Zig::GlobalObject* g
     return false;
 }
 
-// Whether the project's own code goes on reading `record`, a package, through static imports that have been linked. Some of that code may have run, for this
-// test file or an earlier one, and nothing loads it again. `caller` is the module that mocks the package. While it loads, only what has yet to finish counts,
-// and not its own imports. Later, when it calls from a function, all that the test file has loaded counts: Vitest would have hoisted the call.
+static bool isLinkedTo(JSC::CyclicModuleRecord* importer, JSC::AbstractModuleRecord* record)
+{
+    for (auto& imported : importer->loadedModules().values()) {
+        if (imported.m_module.get() == record && !isSourcePhaseImportOnly(importer, imported))
+            return true;
+    }
+    return false;
+}
+
+// Whether the project's own code goes on reading `record`, a package, through static imports that nothing links again. `caller` is the module that mocks it.
+// While `caller` loads, that is what the unfinished modules import, whether it has run or not, but not what `caller` imports itself.
+// Later it calls from a function. Vitest would have hoisted that call, so all of the project's modules count. Which of them the test file uses is not known:
+// an `await import()` of a module that an earlier test file loaded leaves no trace.
 __attribute__((minsize)) static bool isLinkedToOwnCode(Zig::GlobalObject* globalObject, JSC::AbstractModuleRecord* record, const String& caller)
 {
-    auto& plugins = globalObject->onLoadPlugins;
-    Vector<JSC::CyclicModuleRecord*> loaded;
-    bool hasCallerRun = false;
+    Vector<JSC::CyclicModuleRecord*> modules;
+    bool isCallerLoading = false;
     auto add = [&](JSC::JSCell* cell) {
         auto* module = cell ? dynamicDowncast<JSC::CyclicModuleRecord>(cell) : nullptr;
         if (!module)
             return;
-        loaded.append(module);
-        if (module->status() == JSC::CyclicModuleRecord::Status::Evaluated && String(module->moduleKey().string()) == caller)
-            hasCallerRun = true;
+        modules.append(module);
+        isCallerLoading |= isUnfinished(module) && String(module->moduleKey().string()) == caller;
     };
     for (auto& entry : Bun::testFileModuleLoader(globalObject)->moduleMap().values())
         add(entry->record());
-    size_t inRegistry = loaded.size();
     // An earlier mock may have evicted the test file, along with what it imports.
-    for (auto& module : plugins.modulesOutsideRegistry)
+    for (auto& module : globalObject->onLoadPlugins.modulesOutsideRegistry)
         add(module.get());
 
-    Vector<JSC::CyclicModuleRecord*> importers;
-    HashSet<JSC::CyclicModuleRecord*> visited;
-    auto visit = [&](JSC::AbstractModuleRecord* module) {
-        auto* importer = dynamicDowncast<JSC::CyclicModuleRecord>(module);
-        if (!importer || !visited.add(importer).isNewEntry)
-            return;
-        String key(importer->moduleKey().string());
-        if ((hasCallerRun || key != caller) && !isExternalizedByVitest(globalObject, key))
-            importers.append(importer);
-    };
-    for (size_t i = 0; i < loaded.size(); i++) {
-        auto* module = loaded[i];
-        if (isUnfinished(module) || (hasCallerRun && (i >= inRegistry || plugins.testFileOfModule.get(String(module->moduleKey().string())) == plugins.testFile)))
-            visit(module);
+    if (!isCallerLoading) {
+        return modules.containsIf([&](auto* module) {
+            return isLinkedTo(module, record) && !isExternalizedByVitest(globalObject, String(module->moduleKey().string()), module);
+        });
     }
-    while (!importers.isEmpty()) {
-        auto* importer = importers.takeLast();
-        for (auto& imported : importer->loadedModules().values()) {
-            if (isSourcePhaseImportOnly(importer, imported))
-                continue;
-            if (imported.m_module.get() == record)
-                return true;
-            visit(imported.m_module.get());
+
+    modules.removeAllMatching([](auto* module) { return !isUnfinished(module); });
+    HashSet<JSC::CyclicModuleRecord*> visited;
+    while (!modules.isEmpty()) {
+        auto* module = modules.takeLast();
+        String key(module->moduleKey().string());
+        if (!visited.add(module).isNewEntry || key == caller || isExternalizedByVitest(globalObject, key, module))
+            continue;
+        if (isLinkedTo(module, record))
+            return true;
+        for (auto& imported : module->loadedModules().values()) {
+            if (auto* next = dynamicDowncast<JSC::CyclicModuleRecord>(imported.m_module.get()); next && !isSourcePhaseImportOnly(module, imported))
+                modules.append(next);
         }
     }
     return false;

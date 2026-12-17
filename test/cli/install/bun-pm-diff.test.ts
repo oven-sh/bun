@@ -2074,6 +2074,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       ),
       "assert-export.js": [`export*from"a"with{type:"json"}` + long, `export*from"a"assert{type:"json"}` + long],
       "await-assigned.cjs": ["await = f;\nawait[a];\n", "await = f;\nawait([a]);\n"],
+      "await-declared.cjs": ["function await() {}\nawait[a];\n", "function await() {}\nawait([a]);\n"],
       "await-dead.js": ["f", "f()"].map(it => `if (0) { let await; }\nawait /"/,/**/${it}//"\n`),
       "await-overload.mts": ["f", "f()"].map(it => `function await(): void;\nawait /"/,${it}//"\n`),
       "await-async-function.js": ["async()=>await /a/" + long, "async()=>await /a/;" + long],
@@ -2120,6 +2121,9 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       await-dead.js not parsed +1 -1
       2 │- await /"/,/**/f//"
       2 │+ await /"/,/**/f()//"
+      await-declared.cjs not parsed +1 -1
+      2 │- await[a];
+      2 │+ await([a]);
       await-decrement.js not parsed +1 -1
       1 │- await --/"/.a/*"+f()//*/
       1 │+ await --/"/.a;/*"+f()//*/

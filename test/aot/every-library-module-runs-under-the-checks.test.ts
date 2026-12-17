@@ -36,6 +36,7 @@ const heldByNoExecutable = new Set<string>([
   "internal:process/pre_execution",
   "internal:test/binding",
   "internal:test/environment",
+  "internal:test/exposed/modules/package_json_reader",
   "internal:test/exposed/timers",
   "internal:test/exposed/worker",
   "internal:test/globals",

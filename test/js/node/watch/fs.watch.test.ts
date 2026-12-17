@@ -5,6 +5,7 @@ import {
   bunExe,
   bunRun,
   bunRunAsScript,
+  dtUnknownReaddir,
   expectToEndAtThrow,
   isASAN,
   isDebug,
@@ -21,7 +22,7 @@ import { EventEmitter, once } from "node:events";
 import fs, { FSWatcher } from "node:fs";
 import path from "path";
 
-import { describe, expect, mock, test } from "bun:test";
+import { beforeAll, describe, expect, mock, test } from "bun:test";
 // Because macOS (and possibly other operating systems) can return a watcher
 // before it is actually watching, we need to repeat the operation to avoid
 // a race condition.
@@ -3001,4 +3002,32 @@ test.concurrent("async_hooks sees the end of a watcher that could not start", as
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stderr: "inherit" });
   expect(await proc.stdout.text()).toBe("ENOENT\ndestroyed\n");
   expect(await proc.exited).toBe(0);
+});
+
+describe.skipIf(!dtUnknownReaddir.available)("on a filesystem whose readdir reports DT_UNKNOWN", () => {
+  let env: NodeJS.Dict<string>;
+  beforeAll(async () => {
+    env = await dtUnknownReaddir.env();
+  }, 30_000);
+
+  test("a recursive watch covers subdirectories and does not follow links", async () => {
+    using dir = tempDir("watch-dt-unknown", {
+      "root/a/b/file": "",
+      "outside/file": "",
+      "main.cjs": `const fs = require("fs");
+        fs.symlinkSync("../outside", "root/link");
+        const seen = new Set();
+        const watcher = fs.watch("root", { recursive: true }, (_, name) => {
+          seen.add(name);
+          if (name === "last") watcher.close();
+        });
+        for (const file of ["outside/file", "root/a/b/file", "root/last"]) fs.writeFileSync(file, "x");
+        process.on("exit", () => console.log([...seen].join()));`,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"), env)).toMatchObject({
+      stdout: "a/b/file,last",
+      stderr: dtUnknownReaddir.marker,
+      exitCode: 0,
+    });
+  });
 });

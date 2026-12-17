@@ -1,7 +1,10 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include "AsyncContextFrame.h"
 #include "ErrorCode.h"
+#include "GeneratedTimer.h"
+#include "NodeV8Serdes.h"
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSArrayBufferView.h"
@@ -752,6 +755,22 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_webStreamParts, (JSC::JSGlobalObject * globa
         append(writable->m_writer.get());
     }
     return JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), parts));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_asyncContextOfTimer, (JSC::JSGlobalObject*, JSC::CallFrame* callFrame))
+{
+    JSValue callback;
+    if (auto* timeout = dynamicDowncast<Bindgen::Generated::JSTimeout>(callFrame->argument(0)))
+        callback = timeout->m_callback.get();
+    else if (auto* immediate = dynamicDowncast<Bindgen::Generated::JSImmediate>(callFrame->argument(0)))
+        callback = immediate->m_callback.get();
+    auto* frame = callback ? dynamicDowncast<AsyncContextFrame>(callback) : nullptr;
+    return JSValue::encode(frame ? frame->context.get() : jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_deserializeFromChannel, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    return JSValue::encode(deserializeFromChannel(defaultGlobalObject(globalObject), callFrame->argument(0)));
 }
 
 }

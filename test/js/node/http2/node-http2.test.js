@@ -3178,6 +3178,24 @@ it("http2 request.close() validates input and manages stream state", async done 
   });
 });
 
+it("request() takes a :method in an array of one", async () => {
+  const server = http2.createServer((req, res) => res.end(req.method));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  try {
+    await once(client, "connect");
+    expect(() => client.request({ ":method": ["GET", "PUT"] })).toThrow(
+      'Header field ":method" must only have a single value',
+    );
+    const request = client.request({ ":method": ["PUT"] });
+    request.end();
+    expect((await request.toArray()).join("")).toBe("PUT");
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
 it("http2 client.setNextStreamID validates input", async () => {
   const server = http2.createServer();
 

@@ -1855,6 +1855,108 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(result).toEqual({ stdout: "ERR_MODULE_NOT_FOUND", stderr: "", exitCode: 0 });
   });
 
+  function runInVFS(files, code, flags = []) {
+    const script = `const { posix, join, relative } = require("path");
+      const vfs = require("node:vfs").create();
+      for (const [name, text] of Object.entries(${JSON.stringify(files)})) {
+        vfs.mkdirSync(posix.dirname(name), { recursive: true });
+        vfs.writeFileSync(name, text);
+      }
+      const mount = vfs.mount();
+      ${code}`;
+    return bunRun(["--no-warnings", "--no-install", "--experimental-vfs", ...flags, "-e", script]);
+  }
+
+  test("a package.json in a virtual file system can start with a BOM", async () => {
+    const files = {
+      "/node_modules/a/package.json": '\uFEFF{ "main": "a.js" }',
+      "/node_modules/a/a.js": "module.exports = 'main'",
+      "/node_modules/b/package.json": '\uFEFF{ "exports": "./b.js" }',
+      "/node_modules/b/b.js": "module.exports = 'exports'",
+      "/app/index.js": "console.log(require('a'), require('b'))",
+    };
+    expect(await runInVFS(files, `require(join(mount, "app"))`)).toSpawn("main exports");
+  });
+
+  test("findPackageJSON() finds a package of a virtual file system by its name", async () => {
+    const files = {
+      "/app/package.json": '{ "name": "app", "exports": "./index.js" }',
+      "/app/node_modules/@scope/a/package.json": "{}",
+      "/node_modules/b/package.json": "{}",
+    };
+    const code = `for (const name of ["app", "@scope/a/sub", "b", "missing", "@scope"]) {
+        try {
+          console.log(relative(mount, require("module").findPackageJSON(name, join(mount, "app/index.js"))));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }`;
+    const found = Object.keys(files).map(name => ospath(name.slice(1)));
+    expect(await runInVFS(files, code)).toSpawn(
+      [...found, "ERR_MODULE_NOT_FOUND", "ERR_INVALID_MODULE_SPECIFIER"].join("\n"),
+    );
+  });
+
+  // Mount points are below /dev/null.
+  const makePackage = 'mount -t tmpfs none /dev && mkdir -p /dev/node_modules/outside && exec "$@"';
+  const withPrivateDev = ["unshare", "-rm", "sh", "-c", makePackage, "sh"];
+  const hasPrivateDev = !isWindows && Bun.which("unshare") && Bun.spawnSync([...withPrivateDev, "true"]).success;
+  test.skipIf(!hasPrivateDev)("findPackageJSON() stays inside a virtual file system", async () => {
+    const code = `for (const folder of ["/dev", require("node:vfs").create().mount()]) {
+        try {
+          console.log(require("module").findPackageJSON("outside", folder + "/index.js"));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }`;
+    await using proc = Bun.spawn({
+      cmd: [...withPrivateDev, bunExe(), "--no-warnings", "--experimental-vfs", "-e", code],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("/dev/node_modules/outside/package.json\nERR_MODULE_NOT_FOUND\n");
+    expect(exitCode).toBe(0);
+  });
+
+  const permission = ["--permission", "--allow-fs-vfs", "--allow-fs-read=*", "--allow-fs-write=*"];
+  test.each([
+    ["--no-addons", ["--no-addons"], "ERR_DLOPEN_DISABLED"],
+    ["no permission", permission, "ERR_DLOPEN_DISABLED"],
+    ["a dropped permission", [...permission, "--allow-addons"], "ERR_ACCESS_DENIED"],
+  ])("an addon is not copied out of a virtual file system with %s", async (_, flags, expected) => {
+    using dir = tempDir("vfs-addon-refused", {});
+    // An attempt to copy it would fail with ENOENT.
+    const code = `process.env.TMPDIR = process.env.TEMP = ${JSON.stringify(path.join(String(dir), "missing"))};
+      process.permission?.drop("addon");
+      try {
+        process.dlopen({ exports: {} }, join(mount, "app/addon.node"));
+      } catch (error) {
+        console.log(error.code);
+      }`;
+    expect(await runInVFS({ "/app/addon.node": "x" }, code, flags)).toSpawn(expected);
+  });
+
+  test.each([
+    ["--permission-audit", "ERR_DLOPEN_FAILED"],
+    ["--permission", "ERR_ACCESS_DENIED"],
+  ])("an addon in a virtual file system publishes one event under %s", async (flag, expected) => {
+    const code = `process.permission.drop("addon");
+      let events = 0;
+      require("diagnostics_channel").subscribe("node:permission-model:addon", () => events++);
+      try {
+        process.dlopen({ exports: {} }, join(mount, "app/addon.node"));
+      } catch (error) {
+        console.log(error.code, String(events));
+      }`;
+    const flags = [flag, ...permission.slice(1), "--allow-addons"];
+    expect(await runInVFS({ "/app/addon.node": "x" }, code, flags)).toSpawn(`${expected} 1`);
+  });
+
+  test("require() of the mount point of a virtual file system loads its index", async () => {
+    expect(await runInVFS({ "/index.js": "module.exports = 'ran'" }, "console.log(require(mount))")).toSpawn("ran");
+  });
+
   test("what findPackageJSON() finds can be loaded", async () => {
     const result = await run(
       {

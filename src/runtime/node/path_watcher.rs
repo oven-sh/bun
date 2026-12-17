@@ -491,6 +491,14 @@ impl WalkScratch {
         while let Ok(Some(entry)) = it.next() {
             let kind = match entry.kind() {
                 sys::EntryKind::Directory => WatchItemKind::Directory,
+                // FUSE, NFS and XFS with ftype=0 can leave `d_type` out.
+                sys::EntryKind::Unknown
+                    if sys::lstatat(dir.fd(), entry.name.as_zstr()).is_ok_and(|stat| {
+                        sys::kind_from_mode(stat.st_mode as sys::Mode) == sys::EntryKind::Directory
+                    }) =>
+                {
+                    WatchItemKind::Directory
+                }
                 _ => WatchItemKind::File,
             };
             if DIRS_ONLY && kind == WatchItemKind::File {

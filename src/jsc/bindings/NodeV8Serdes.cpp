@@ -15,6 +15,7 @@
 #include "JSDOMExceptionHandling.h"
 #include "GeneratedMessagePort.h"
 #include "JSX509Certificate.h"
+#include "NodeCommandLine.h"
 #include "ObjectBindings.h"
 #include "StructuredCloneBinding.h"
 #include "ZigGlobalObject.h"
@@ -118,8 +119,8 @@ enum ViewFlag : uint32_t {
 enum ChannelTag : uint32_t {
     View = 0,
     NotView = 1,
-    // Bun's structured clone format, prefixed with its length.
-    BunClone = 2,
+    // Bun's structured clone format, prefixed with its length. Far from the numbers that Node.js would use next.
+    BunClone = 'B',
 };
 
 struct ViewKind {
@@ -844,7 +845,10 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
     bool isKey = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>();
     if (isChannel(m_host) && (isKey || object->inherits<JSX509Certificate>()))
         return m_host == Host::BunChannel ? writeBunClone(globalObject, object) : throwUncloneable(globalObject, object);
-    if (isKey || object->inherits<Bindgen::Generated::JSMessagePort>())
+    bool isPort = object->inherits<Bindgen::Generated::JSMessagePort>();
+    if (isPort && isChannel(m_host) && Bun__pretendsToBeNode)
+        return writePlainObject(globalObject, object);
+    if (isKey || isPort)
         return writeHostObject(globalObject, object);
     if (isClonedAsPlainObject(globalObject, object))
         return writePlainObject(globalObject, object);
@@ -1626,6 +1630,9 @@ JSValue JSV8Deserializer::readHostObject(JSGlobalObject* globalObject)
         m_hasCalledScript = true;
         object = JSValue::decode(Bun__StructuredClone__deserializeFromAnotherProcess(globalObject, copy.span().data(), copy.size()));
         RETURN_IF_EXCEPTION(scope, {});
+    } else if (tag) {
+        throwError(globalObject, scope, ErrorCode::ERR_INVALID_STATE, "Invalid host object tag"_s);
+        return {};
     }
     return object && object.isObject() ? remember(vm, asObject(object), id) : nullptr;
 }

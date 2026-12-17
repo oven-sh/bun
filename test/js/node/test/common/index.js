@@ -183,6 +183,7 @@ if (process.argv.length === 2 &&
           if (options?.execution === 'async') return Promise.resolve();
         };
         require('v8').setFlagsFromString('--expose-gc'); // For workers and vm contexts.
+        if (flags.indexOf('--expose-internals') > flags.indexOf(flag)) continue;
         break;
       }
       if ((flag === "--expose-externalize-string" || flag === "--expose_externalize_string") && process.versions.bun) {

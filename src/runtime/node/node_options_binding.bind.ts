@@ -33,6 +33,10 @@ export const trustsWorkingDirectory = b.fn({ returns: b.bool });
 /** False if a new file belongs to somebody with fewer privileges than the process. */
 export const canStoreCodeOnDisk = b.fn({ returns: b.bool });
 
+export const allowsAddons = b.fn({ returns: b.bool });
+
+export const auditsPermissions = b.fn({ returns: b.bool });
+
 export const OptionInfo = b.dictionary({
   name: b.string,
   kind: b.i32,

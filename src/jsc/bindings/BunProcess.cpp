@@ -7640,7 +7640,7 @@ extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValu
   cwd                              Process_functionCwd                                 Function 1
   debugPort                        processDebugPort                                    CustomAccessor
   disconnect                       constructProcessDisconnect                          PropertyCallback
-  dlopen                           Process_functionDlopen                              Function 1
+  dlopen                           Process_functionDlopen                              Function 0
   emitWarning                      Process_emitWarning                                 Function 1
   env                              constructEnv                                        PropertyCallback
   execArgv                         constructExecArgv                                   PropertyCallback

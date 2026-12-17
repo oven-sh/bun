@@ -4486,7 +4486,7 @@ unsafe extern "C" {
 impl VirtualMachine {
     /// Whether native addons (`process.dlopen`) are allowed (`--no-addons` disables them).
     #[unsafe(export_name = "Bun__VM__allowAddons")]
-    pub(crate) extern "C" fn allow_addons(this: &VirtualMachine) -> bool {
+    pub extern "C" fn allow_addons(this: &VirtualMachine) -> bool {
         this.transpiler
             .transform_options()
             .allow_addons

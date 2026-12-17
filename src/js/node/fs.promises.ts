@@ -1767,6 +1767,9 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw new TypeError(`Unknown encoding: ${encoding}`);
   }
 
+  const flush = readOption(optionsOrEncoding, "flush") ?? false;
+  validateBoolean(flush, "options.flush");
+
   const mustClose = typeof fdOrPath !== "number";
   if (mustClose) {
     // Rely on fs.open for further argument validaiton.
@@ -1780,6 +1783,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
 
   try {
     await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
+    if (flush && mustClose) await fs.fsync(fdOrPath);
   } finally {
     if (mustClose) await fs.close(fdOrPath);
 

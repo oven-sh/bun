@@ -5325,6 +5325,9 @@ impl NodeFS {
                     let written = sys::write(file.fd(), data)?;
                     data = &data[written..];
                 }
+                if args.flush {
+                    sys::fsync(file.fd())?;
+                }
                 Ok(())
             }
         }
@@ -7661,8 +7664,13 @@ impl NodeFS {
             return Err(err);
         }
 
-        if args.flush {
-            let _ = sys::fsync(file.fd());
+        // Node does not sync a FileHandle, so one that cannot be synced (a pipe) must not fail.
+        if args.flush
+            && let Err(err) = sys::fsync(file.fd())
+            && (matches!(args.file, PathOrFileDescriptor::Path(_))
+                || matches!(err.get_errno(), E::EIO | E::ENOSPC | E::EDQUOT))
+        {
+            return Err(err);
         }
 
         Ok(())

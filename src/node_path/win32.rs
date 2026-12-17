@@ -27,6 +27,17 @@ pub(crate) fn has_drive<U: CodeUnit>(path: &[U]) -> bool {
     byte_at(path, 1) == COLON && path[0].to_u8_saturating().is_ascii_alphabetic()
 }
 
+/// `CON:`, `COM1:` and the like: <https://github.com/nodejs/node/blob/v26.12.1/lib/path.js#L73-L84>
+#[inline(always)]
+fn has_reserved_device<U: CodeUnit>(path: &[U]) -> bool {
+    let name = || [0, 1, 2].map(|at| byte_at(path, at).to_ascii_uppercase());
+    match (byte_at(path, 3), byte_at(path, 4)) {
+        (COLON, _) => matches!(&name(), b"CON" | b"PRN" | b"AUX" | b"NUL"),
+        (b'1'..=b'9' | 0xb9 | 0xb2 | 0xb3, COLON) => matches!(&name(), b"COM" | b"LPT"),
+        _ => false,
+    }
+}
+
 #[inline(always)]
 fn drive_len<U: CodeUnit>(path: &[U]) -> usize {
     if has_drive(path) { DRIVE_LEN } else { 0 }
@@ -181,7 +192,7 @@ pub fn normalize<'s, U: CodeUnit>(path: &[U], scratch: &'s mut Scratch) -> Resul
     let mut buffer = scratch.buffer(path.len() + PADDING)?;
     buffer.unfilled().append(&DOT_PREFIX.map(U::from_u8));
     buffer.unfilled().append(path);
-    let normalized = Padded::close(buffer).normalize();
+    let normalized = Padded::close(buffer).normalize_with(has_reserved_device(path));
     Ok(if normalized == path {
         Output::Arg(0)
     } else {
@@ -211,9 +222,14 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
         &self.0[Self::START..self.0.len() - 1]
     }
 
+    #[inline(always)]
+    pub(crate) fn normalize(self) -> &'s [U] {
+        self.normalize_with(false)
+    }
+
     /// <https://github.com/nodejs/node/blob/v26.12.1/lib/path.js#L350-L481>
     #[inline(never)]
-    pub(crate) fn normalize(self) -> &'s [U] {
+    fn normalize_with(self, prefixes_reserved_device: bool) -> &'s [U] {
         let padded = self.0;
         let end = padded.len() - 1;
         let path = &mut padded[Self::START..end];
@@ -272,7 +288,10 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
             padded[written] = backslash;
             written += 1;
         }
-        if !has_root && needs_dot_prefix(&padded[Self::START..written], had_colon_at_segment_end) {
+        if !has_root
+            && (needs_dot_prefix(&padded[Self::START..written], had_colon_at_segment_end)
+                || (prefixes_reserved_device && has_reserved_device(&padded[Self::START..written])))
+        {
             start = 0;
             padded[..Self::START].copy_from_slice(&DOT_PREFIX.map(U::from_u8));
         }

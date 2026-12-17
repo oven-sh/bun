@@ -290,6 +290,14 @@ pub(crate) fn can_store_code_on_disk() -> bool {
     bun_core::env_var::can_store_code_on_disk()
 }
 
+pub(crate) fn allows_addons() -> bool {
+    VirtualMachine::allow_addons(VirtualMachine::get())
+}
+
+pub(crate) fn audits_permissions() -> bool {
+    crate::permission::is_audit()
+}
+
 #[optimize(size)]
 pub(crate) fn option_table() -> impl Iterator<Item = OptionInfo> {
     node_options::all().iter().map(|option| OptionInfo {

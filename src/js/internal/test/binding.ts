@@ -118,7 +118,15 @@ function internalBinding(name: string) {
       return require("internal/quic/binding");
     // Bun's own binding: its functions take other arguments than node's, and native code does not call them.
     case "fs":
-      return require("internal/fs/binding");
+      return Object.assign(require("internal/fs/binding"), {
+        internalModuleStat: (path: string) => (require("node:module") as any)._stat(path),
+        openFileHandle(path: string, flags: number, mode: number) {
+          const { openSync, promises } = require("node:fs");
+          return new promises.$data.FileHandle(openSync(path, flags, mode), flags, path);
+        },
+      });
+    case "ipc_serdes":
+      return { deserialize: $newCppFunction("InternalForTesting.cpp", "jsFunction_deserializeFromChannel", 1) };
     case "uv": {
       // Add getErrorMessage (which node's uv binding exposes) derived from the same native uv_e
       // table so messages can never diverge. Cached: node returns a stable object.
@@ -188,7 +196,13 @@ function internalBinding(name: string) {
       // Bun has no graph of native objects. The tests of the options of heap snapshots do not read it.
       return { buildEmbedderGraph: () => [] };
     case "tls_wrap":
-      return { HAVE_SSL_TRACE: true };
+      return {
+        HAVE_SSL_TRACE: true,
+        // The `_handle` of a tls.TLSSocket that has not connected.
+        TLSWrap: function () {
+          return $bindgen("node_net_binding.bind.ts", "newDetachedSocket")(true);
+        },
+      };
     case "crypto":
       return {
         SecureContext: $bindgen("SecureContext.bind.ts", "SecureContext"),
@@ -196,7 +210,11 @@ function internalBinding(name: string) {
         clearBlockedSPKIsForTesting: $newCppFunction("NodeTLS.cpp", "clearBlockedSPKIsForTesting", 0),
       };
     case "process_methods":
-      return { causeSegfault: $bindgen("crash_handler_jsc.bind.ts", "crashHandler").segfault };
+      return {
+        causeSegfault: $bindgen("crash_handler_jsc.bind.ts", "crashHandler").segfault,
+        dlopenBinary: (module, filename, flags, bytes) =>
+          require("internal/vfs/setup").dlopenBinary(process.dlopen, module, filename, flags, bytes),
+      };
     case "builtins":
       return { builtinIds: $bindgen("node_options_binding.bind.ts", "builtinIds")() };
     case "cares_wrap":

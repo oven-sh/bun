@@ -737,6 +737,7 @@ const runsAsNode = new Set([
   "parallel/test-blob.js",
   "parallel/test-buffer-alloc.js",
   "parallel/test-buffer-constants.js",
+  "parallel/test-child-process-advanced-serialization-host-objects.js",
   "parallel/test-cli-bad-options.js",
   "parallel/test-cli-eval.js",
   "parallel/test-cli-node-options-disallowed.js",
@@ -910,7 +911,7 @@ function pathInNodeSuite(path: string): string {
 
 /** These skip without what test/js/node/tools/build-helpers.ts builds. */
 const needsNodeHelpers =
-  /test-(?:child-process-stdio-overlapped|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
+  /test-(?:child-process-stdio-overlapped|dlopen-binary|dlopen-binary-image-cleanup|permission-dlopen-binary|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
 
 /** These skip without a terminal. */
 const needsTerminal = /test-(?:repl-stdin-push-null|util-styletext)\.js$/;

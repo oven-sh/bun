@@ -331,6 +331,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
+    pub(crate) part_has_inferred_pure_call: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
     /// How many `this` expressions the visit pass has seen.
     pub(crate) this_expr_count: u32,
@@ -510,11 +511,15 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    /// Cached by `is_use_of_variable_named_await`.
+    pub(crate) may_declare_await: Option<bool>,
     pub(crate) labeled_functions: Vec<Ref>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
+    /// The parameters that the default value being checked cannot read yet: its own and the later ones.
+    uninitialized_args: Vec<Ref>,
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
@@ -1810,7 +1815,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbols = self.symbols.as_mut_slice();
 
         debug_assert_eq!(symbol_use_refs.len(), symbol_use_values.len());
+        let commonjs_refs = [self.exports_ref, self.module_ref, self.require_ref];
+        let may_be_commonjs = self.options.bundle
+            && self.esm_export_keyword.len == 0
+            && self.top_level_await_keyword.len == 0;
         for (r#ref, prev) in symbol_use_refs.iter().zip(symbol_use_values) {
+            // These counts decide the format of the file, or are compared with `namespace_tracked_uses`.
+            if self.part_has_inferred_pure_call
+                && ((may_be_commonjs && commonjs_refs.contains(r#ref))
+                    || self.dynamic_import_namespace_locals.contains_key(r#ref))
+            {
+                continue;
+            }
             symbols[r#ref.inner_index() as usize].use_count_estimate = symbols
                 [r#ref.inner_index() as usize]
                 .use_count_estimate
@@ -4636,8 +4652,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (self.define.parsed_extensions.iter()).any(|ext| path.text.ends_with(ext)))
         });
         if self.options.features.commonjs_at_runtime
-            && (record.loader)
-                .is_none_or(|it| it.is_implied_by_extension(bun_paths::extension(path.text)))
+            && record.loader.is_none_or(|it| {
+                let own = js_ast::Loader::of_specifier(path.text).unwrap_or(js_ast::Loader::Js);
+                it.is_implied_by(own) || it.is_implied_by_extension(bun_paths::extension(path.text))
+            })
         {
             record.set_attributes(Default::default());
         }
@@ -4826,6 +4844,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.symbol_call_uses.clear();
 
         self.had_commonjs_named_exports_this_visit = false;
+        self.part_has_inferred_pure_call = false;
 
         let arena = self.arena;
         let mut opts = PrependTempRefsOpts::default();
@@ -5621,19 +5640,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     fn iife_can_be_removed_if_unused(&mut self, args: &[G::Arg], body: &G::FnBody) -> bool {
         self.classes_may_throw = !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow;
-        let result = args.iter().all(|arg| {
-            matches!(arg.binding.data, js_ast::b::B::BIdentifier(_))
-                && arg
-                    .default
-                    .is_none_or(|value| self.expr_can_be_removed_if_unused(&value))
-        }) && body.stmts.iter().all(|stmt| match stmt.data {
-            js_ast::StmtData::SReturn(ret) => ret
-                .value
-                .is_none_or(|value| self.expr_can_be_removed_if_unused(&value)),
-            // See `may_be_feature_test`
-            js_ast::StmtData::STry(_) => false,
-            _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
+        let args_can_be_removed = args.iter().enumerate().all(|(i, arg)| {
+            if !matches!(arg.binding.data, js_ast::b::B::BIdentifier(_)) {
+                return false;
+            }
+            let Some(value) = arg.default else {
+                return true;
+            };
+            self.uninitialized_args.extend(args[i..].iter().filter_map(
+                |arg| match arg.binding.data {
+                    js_ast::b::B::BIdentifier(id) => Some(id.r#ref),
+                    _ => None,
+                },
+            ));
+            let can_be_removed = self.expr_can_be_removed_if_unused(&value);
+            self.uninitialized_args.clear();
+            can_be_removed
         });
+        let result = args_can_be_removed
+            && body.stmts.iter().all(|stmt| match stmt.data {
+                js_ast::StmtData::SReturn(ret) => ret
+                    .value
+                    .is_none_or(|value| self.expr_can_be_removed_if_unused(&value)),
+                // See `may_be_feature_test`
+                js_ast::StmtData::STry(_) => false,
+                _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
+            });
         self.classes_may_throw = false;
         result
     }
@@ -5762,7 +5794,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::ExprData::EIdentifier(ex) => {
                 debug_assert!(!ex.ref_.is_source_contents_slice()); // was not visited
 
-                if ex.must_keep_due_to_with_stmt() {
+                if ex.must_keep_due_to_with_stmt() || self.uninitialized_args.contains(&ex.ref_) {
                     return false;
                 }
 
@@ -5917,7 +5949,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // checks are not yet handled correctly by bun or esbuild, so this possibility is
                 // currently ignored.
                 js_ast::op::Code::UnTypeof => {
-                    if matches!(ex.value.data, js_ast::ExprData::EIdentifier(_))
+                    if matches!(ex.value.data, js_ast::ExprData::EIdentifier(id)
+                            if !self.uninitialized_args.contains(&id.ref_))
                         && ex
                             .flags
                             .contains(E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER)
@@ -6718,8 +6751,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         use js_ast::g::PropertyKind;
 
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
-            // Models that import each other use `declare`, and reading such a name would throw.
-            if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
+            // Unlike in tsc: `Object` for an alias would hide the type of the field that `declare` narrows.
+            if prop.kind != PropertyKind::Declare {
                 array.push(self.type_metadata(b"design:type", prop.ts_metadata, loc));
             }
             return;
@@ -6751,21 +6784,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
-    }
-
-    fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {
-        let root = match ts_metadata {
-            bun_ast::ts::Metadata::MIdentifier(ref_) => Some(ref_),
-            bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
-            _ => None,
-        };
-        root.is_some_and(|ref_| {
-            let name = self.load_name_from_ref(ref_);
-            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
-            (self.symbol_in_scope(name))
-                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
-                || namespaces.any(|it| it.exported_members.contains(name))
-        })
     }
 
     /// Unlike `find_symbol`, this has no side effects.
@@ -7246,10 +7264,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Returns false for a top-level `await` in dead code, which a bundle leaves out.
+    /// Returns false for a top-level `await` in dead code, if the output format cannot have one.
     #[cold]
     pub(crate) fn keep_top_level_await(&mut self, loc: bun_ast::Loc) -> bool {
-        if self.options.bundle && self.is_control_flow_dead {
+        if self.is_control_flow_dead && !self.options.features.top_level_await {
             return false;
         }
         self.live_top_level_await_keyword = js_lexer::range_of_identifier(self.source, loc);
@@ -8510,6 +8528,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            may_declare_await: None,
             labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
@@ -8607,6 +8626,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
+            part_has_inferred_pure_call: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,
             this_expr_count: 0,
             parse_pass_symbol_uses: None,
@@ -8650,6 +8670,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             may_have_const_value: Default::default(),
             export_default_alias_of_import: Ref::NONE,
             classes_may_throw: false,
+            uninitialized_args: Vec::new(),
             is_control_flow_dead: false,
             is_in_dead_clause: false,
             open_labels: Default::default(),

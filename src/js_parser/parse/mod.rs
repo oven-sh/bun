@@ -214,21 +214,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !self.is_postfix_update()
             && !self.is_binary_operator()
             && self.is_start_of_expression()
-            && !self.is_call_of_await()
+            && !self.is_use_of_variable_named_await()
         {
             self.decide_top_level_await();
         }
         self.fn_or_arrow_data_parse.allow_await
     }
 
-    /// The function can be a global, or be declared further down.
+    /// It can be a global in a `.cjs` file, a `var` above, or a `function await` anywhere.
     #[cold]
-    fn is_call_of_await(&self) -> bool {
-        let has_text = |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-        self.lexer.token == T::TOpenParen
-            && (self.source.path.text.ends_with(b".cjs")
-                || has_text(b"function await(")
-                || has_text(b"function await ("))
+    fn is_use_of_variable_named_await(&mut self) -> bool {
+        let can_follow_name = self.lexer.has_newline_before
+            || matches!(
+                self.lexer.token,
+                T::TOpenParen
+                    | T::TOpenBracket
+                    | T::TNoSubstitutionTemplateLiteral
+                    | T::TTemplateHead
+            );
+        can_follow_name
+            && *self.may_declare_await.get_or_insert_with(|| {
+                let has_text =
+                    |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
+                self.source.path.text.ends_with(b".cjs")
+                    || (self.symbols.iter()).any(|it| {
+                        it.kind == js_ast::symbol::Kind::Hoisted && it.original_name == b"await"
+                    })
+                    || has_text(b"function await(")
+                    || has_text(b"function await (")
+            })
     }
 
     /// Whether the "++" or "--" belongs to the name before it: "await++" and not "await ++x".
@@ -758,11 +772,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(
-                    args_slice,
-                    &mut arrow_data,
-                    opts.is_after_question_and_before_colon,
-                )?;
+                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -1771,11 +1781,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(
-                            args,
-                            &mut data,
-                            flags == EFlags::AfterQuestionAndBeforeColon,
-                        )?;
+                        let arrow_body = p.parse_arrow_body(args, &mut data)?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1815,11 +1821,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(
-                                args,
-                                &mut data,
-                                flags == EFlags::AfterQuestionAndBeforeColon,
-                            ) {
+                            let mut arrow_body = match p.parse_arrow_body(args, &mut data) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();

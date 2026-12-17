@@ -130,8 +130,14 @@ pub fn is_legal_comment(comment: &[u8]) -> bool {
 
 /// `/* @vite-ignore */`, `/* webpackIgnore: true */` and the like.
 pub fn is_magic_comment(comment: &[u8]) -> bool {
-    let text = strings::trim_left(comment, b"/* \t\r\n");
-    let is_option_of = |tool: &[u8]| matches!(text.strip_prefix(tool), Some([b'A'..=b'Z', ..]));
+    let mut text = comment;
+    while let [b'/' | b'*' | b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = text {
+        text = rest;
+    }
+    let is_option_of = |tool: &[u8]| {
+        matches!(text.strip_prefix(tool), Some([b'A'..=b'Z', ..]))
+            && strings::contains_char(text, b':')
+    };
     text.starts_with(b"@vite-ignore")
         || is_option_of(b"webpack")
         || is_option_of(b"rspack")

@@ -92,7 +92,8 @@ struct Element {
 pub(crate) struct SuperCtor {
     ref_: Ref,
     body_loc: Loc,
-    call_count: u32,
+    /// Also in dead code, which is no use of `ref_`.
+    is_called: bool,
 }
 
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
@@ -359,7 +360,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             SuperCtor {
                 ref_: p.new_symbol(SymbolKind::Other, name),
                 body_loc: ctor.func.body.loc,
-                call_count: 0,
+                is_called: false,
             }
         });
 
@@ -1389,12 +1390,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         mut stmts: BumpVec<'a, Stmt>,
     ) {
         let (arena, loc) = (p.arena, body.loc);
-        let Some(super_ctor) = self.super_ctor.filter(|it| it.call_count > 0) else {
+        // With only dead calls, esbuild starts the body with `stmts`, which throws.
+        let Some(super_ctor) = self.super_ctor.filter(|it| it.is_called) else {
             return insert_after_directives(arena, body, &stmts);
         };
 
         // It's likely that there's only one call, at the top level of the body.
-        if super_ctor.call_count == 1
+        if p.symbols[super_ctor.ref_.inner_index() as usize].use_count_estimate == 1
             && insert_after_top_level_super_call(arena, body, super_ctor.ref_, &stmts)
         {
             return p.ignore_usage(super_ctor.ref_);
@@ -1605,10 +1607,13 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         if let Some(super_ctor) = &mut self.super_ctor
             && target.loc.start > super_ctor.body_loc.start
         {
-            super_ctor.call_count += 1;
-            let ref_ = super_ctor.ref_;
-            self.record_usage(ref_);
-            *target = Expr::init_identifier(ref_, target.loc);
+            super_ctor.is_called = true;
+            // esbuild renames a dead call too, though there may be no shim for it to name.
+            if !self.is_control_flow_dead {
+                let ref_ = super_ctor.ref_;
+                self.record_usage(ref_);
+                *target = Expr::init_identifier(ref_, target.loc);
+            }
         }
     }
 }

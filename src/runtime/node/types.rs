@@ -738,7 +738,7 @@ pub(crate) trait PathLikeExt {
         })
     }
 
-    /// [`Self::from_js_required`], and the ENAMETOOLONG of a path that is too long names `syscall`.
+    /// [`Self::from_js_required`], and the ENAMETOOLONG of a path that is too long names `syscall` and shows the path as written.
     fn from_js_required_for_syscall(
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
@@ -996,7 +996,7 @@ impl PathLikeExt for PathLike<'_> {
     ) -> JsResult<PathLike<'static>> {
         let relative_paths = RelativePaths::StartAtWorkingDirectory;
         let path = path_like_resolved_by(global, str, relative_paths, will_be_async)?;
-        match Valid::path_too_long(path.slice(), None) {
+        match Valid::path_too_long(&path, None) {
             Some(err) => Err(global.throw_value(err.to_error_instance(global))),
             None => Ok(path),
         }
@@ -1101,17 +1101,20 @@ pub(crate) struct Valid;
 
 impl Valid {
     /// The ENAMETOOLONG the syscall would return: no `PathBuffer` fits this path plus its NUL.
-    /// The error names `syscall`. Without one it has no `syscall` property.
+    /// With a `syscall` the error names it and shows the path as written. Without one it has no `syscall` property and shows [`PathLike::slice`].
     pub(crate) fn path_too_long(
-        path: &[u8],
+        path: &PathLike<'_>,
         syscall: Option<bun_sys::Tag>,
     ) -> Option<bun_sys::SystemError> {
-        if path.len() < MAX_PATH_BYTES {
+        if path.slice().len() < MAX_PATH_BYTES {
             return None;
         }
-        let tag = syscall.unwrap_or(bun_sys::Tag::open);
+        let (tag, shown) = match syscall {
+            Some(tag) => (tag, path.as_written()),
+            None => (bun_sys::Tag::open, path.slice()),
+        };
         let mut system_error = bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, tag)
-            .with_path(path)
+            .with_path(shown)
             .to_system_error();
         if syscall.is_none() {
             system_error.syscall = bun_core::String::DEAD;
@@ -1126,7 +1129,7 @@ impl Valid {
         arguments: &mut ArgumentsSlice,
         syscall: Option<bun_sys::Tag>,
     ) -> JsResult<PathLike<'static>> {
-        let Some(err) = Self::path_too_long(path.slice(), syscall) else {
+        let Some(err) = Self::path_too_long(&path, syscall) else {
             return Ok(path);
         };
         drop(path);

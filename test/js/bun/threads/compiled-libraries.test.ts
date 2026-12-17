@@ -178,6 +178,9 @@ test.each([
   "an inherited value stays hidden",
   "an inherited setter stays hidden",
   "the key is computed",
+  "a value under a computed key becomes read-only",
+  "a value under a computed key becomes a getter",
+  "no store follows a definition under a computed key, and none beside it is lost",
   "a getter is hidden on the main thread",
   "a constructor function hides a symbol",
   "the getter of a literal replaces what it has spread",
@@ -199,6 +202,32 @@ test.each([
       stops: 0,
       exitCode: 0,
     });
+  },
+  120_000,
+);
+
+// A stop shows that the field has kept its access in line.
+test.concurrent.each([
+  ["a literal", `hide(object, "first")`, 0],
+  ["its default", `hide(object)`, 0],
+  ["a field that no literal names", `hide(object, "first"), hide(object, JSON.parse('"second"'))`, 10],
+  ["a field that Atomics load", `hide(object, "first"), Atomics.load(object, "first")`, 10],
+])(
+  "the stops of a helper that redefines a field, for %s",
+  async (_, calls, stops) => {
+    using dir = tempDir("threads-compiled-helper", {
+      "main.js": `
+      function hide(object, key = "first") { Object.defineProperty(object, key, { value: 1, enumerable: false }); }
+      console.log(new Thread(() => {
+        let sum = 0;
+        for (let i = 0; i < 10; i++) { const object = { first: i, second: 1 }; ${calls}; sum += object.first + object.second; }
+        return sum;
+      }).join());`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const flags = ["--aot-testing=ShareEverything", "--outfile", executable];
+    expect(await run([bunExe(), "compile", join(String(dir), "main.js"), ...flags])).toMatchObject({ exitCode: 0 });
+    expect(await runAndCountStops(executable)).toEqual({ stdout: "20\n", error: undefined, stops, exitCode: 0 });
   },
   120_000,
 );

@@ -127,6 +127,44 @@ if (CASE === "the key is computed") {
   );
 }
 
+if (CASE === "a value under a computed key becomes read-only") {
+  const fix = (object, name) => Object.defineProperty(object, name, { value: 1, writable: false });
+  isAlwaysThere(
+    () => ({ before: 0, lazy: 1 }),
+    object => (fix(object, "lazy"), fix(object, "added")),
+  );
+}
+
+if (CASE === "a value under a computed key becomes a getter") {
+  const compute = (object, name, get) => Object.defineProperty(object, name, { get });
+  const constant = (name, object, value) => compute(object, name, () => value);
+  let turn = 0;
+  isAlwaysThere(
+    () => ({ before: 0, lazy: 1 }),
+    object => constant(++turn % 2 ? "lazy" : "before", object, turn % 2),
+  );
+}
+
+if (CASE === "no store follows a definition under a computed key, and none beside it is lost") {
+  class Item {
+    lazy = 0;
+    count = 0;
+  }
+  const close = (item, name) => Object.defineProperty(item, name, { value: -1, writable: false, enumerable: false });
+  const { objects, uses } = race(
+    () => new Item(),
+    object => (close(object, "lazy"), close(object, "added")),
+    object => {
+      Atomics.add(object, "count", 1);
+      try {
+        if (object.lazy >= 0) for (let turn = 0; turn < 8; turn++) object.lazy = turn;
+      } catch {}
+    },
+  );
+  for (const object of objects.slice(1)) check(object.lazy === -1 && Object.keys(object).join() === "count", "stored");
+  check(objects.reduce((sum, object) => sum + object.count, 0) === uses, "an addition is lost");
+}
+
 if (CASE === "a getter is hidden on the main thread") {
   const threads = Array.from({ length: 100 }, (_, id) => {
     const info = {

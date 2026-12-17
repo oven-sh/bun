@@ -374,6 +374,8 @@ In a compiled executable the following can pause too, even on an object that onl
 | `Thread.restrict()`                                                                                                                                       | Restrict a few long-lived objects, not one for each request.                                                                                                                       |
 | Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field                                                                      | Declare every type that the field holds.                                                                                                                                           |
 
+A helper function around `Object.defineProperty()` usually doesn't pause either, if the descriptor is written in it, you call it directly with a string literal as the key, and it gets only a few kinds of objects.
+
 Packages and decorators can do these for you. Immer can pause for each class instance that it freezes, and MobX for each field that it makes observable. To avoid that, give plain objects to Immer and to MobX's `observable()`.
 
 ### Values of the wrong type

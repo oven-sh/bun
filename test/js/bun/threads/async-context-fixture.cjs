@@ -4,7 +4,10 @@ const { AsyncLocalStorage } = require("node:async_hooks");
 const storage = new AsyncLocalStorage();
 const store = () => storage.getStore();
 const storeAt = (target, name) =>
-  new Promise(resolve => target.addEventListener(name, () => resolve(store()), { once: true }));
+  new Promise((resolve, reject) => {
+    target.addEventListener(name, () => resolve(store()), { once: true });
+    for (const failure of ["error", "messageerror"]) target.addEventListener(failure, reject);
+  });
 const storeAtProcess = name => new Promise(resolve => process.once(name, () => resolve(store())));
 
 function gate() {

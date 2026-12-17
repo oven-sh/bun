@@ -373,16 +373,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let Some(E::TemplateTag { expr: tag, .. }) = &e_.tag {
             if Self::ALLOW_MACROS {
-                let ref_ = match &tag.data {
-                    Data::EImportIdentifier(ident) => Some(ident.ref_),
-                    Data::EDot(dot) => match &dot.target.data {
-                        Data::EIdentifier(id) => Some(id.ref_),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-
-                if let Some(ref_) = ref_
+                if let Some(ref_) = p.macro_ref_of(tag)
                     && !p.options.features.is_macro_runtime
                 {
                     // After a stack overflow, part of the template wasn't visited, so don't run the macro.
@@ -423,6 +414,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *e = e_.fold(p.arena, expr.loc);
             return;
         }
+    }
+
+    #[inline]
+    pub(super) fn macro_ref_of(&self, callee: &Expr) -> Option<Ref> {
+        let ref_ = match callee.data {
+            Data::EImportIdentifier(id) => id.ref_,
+            Data::EDot(dot) => dot.target.data.e_identifier()?.ref_,
+            _ => return None,
+        };
+        (Self::ALLOW_MACROS && self.macro_.refs.contains_key(&ref_)).then_some(ref_)
+    }
+
+    #[cold]
+    pub(super) fn expand_macro_call(
+        &mut self,
+        ref_: Ref,
+        call: Expr,
+        callee: Expr,
+    ) -> Option<Expr> {
+        // After a stack overflow, some arguments weren't visited, so don't run the macro.
+        if self.options.features.is_macro_runtime || self.reported_stack_overflow.get() {
+            return None;
+        }
+        let macro_ref_data = *self.macro_.refs.get(&ref_)?;
+        self.ignore_usage(ref_);
+        if self.is_control_flow_dead {
+            return Some(self.new_expr(E::Undefined {}, callee.loc));
+        }
+
+        let start_error_count = self.log().msgs.len();
+        let Ok(mut result) = self.call_macro(macro_ref_data, call, callee, call.loc) else {
+            if self.log().msgs.len() == start_error_count {
+                (self.log()).add_error(
+                    Some(self.source),
+                    call.loc,
+                    b"This macro threw an exception",
+                );
+            }
+            return Some(call);
+        };
+        if matches!(result.data, Data::ECall(..)) {
+            return None;
+        }
+        self.visit_expr(&mut result);
+        Some(result)
     }
 
     /// A macro that may not run logs an error and evaluates to `undefined`.
@@ -868,75 +904,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        let target = e_.target.unwrap_inlined();
-        let index = e_.index.unwrap_inlined();
-
         // `[x][0] = v`, `delete [x][0]` and `[x][0]()` use the temporary.
         if p.options.features.minify_syntax
             && !used_as.is_assigned_or_deleted()
             && !used_as.is_callee()
+            && let Some(item) = p.fold_index_of_literal(expr.loc, &e_)
         {
-            if let Some(number) = index.data.as_e_number() {
-                if number.value() >= 0.0
-                    && number.value() < (usize::MAX as f64)
-                    && number.value() % 1.0 == 0.0
-                {
-                    // "foo"[2] -> "o"
-                    if let Some(str_) = target.data.as_e_string() {
-                        if !str_.is_utf16() {
-                            let literal = str_.data;
-                            let num: usize = number.to_usize();
-                            debug_assert!(strings::is_all_ascii(&literal));
-                            if num < literal.len() {
-                                *e = p.new_expr(
-                                    E::String {
-                                        data: E::Str::new(&literal[num..num + 1]),
-                                        ..Default::default()
-                                    },
-                                    expr.loc,
-                                );
-                                return out;
-                            }
-                        }
-                    } else if let Some(array) = target.data.as_e_array() {
-                        let int: usize = number.value() as usize;
-                        // [x][0] -> x
-                        // ['a', 'b', 'c'][1] -> 'b'
-                        let inlined = if array.items.len_u32() == 1 && int == 0 {
-                            Some(*array.items.at(0))
-                        } else if int < array.items.len_u32() as usize
-                            && !array
-                                .items
-                                .iter()
-                                .any(|item| matches!(item.data, Data::ESpread(_)))
-                            && p.expr_can_be_removed_if_unused(&target)
-                        {
-                            Some(*array.items.at(int))
-                        } else {
-                            None
-                        };
-                        if let Some(inlined) = inlined {
-                            // "[null]?.[0].a" throws, and would look like a chain that was cut short
-                            if e_.optional_chain.is_some()
-                                && (inlined.is_missing()
-                                    || SideEffects::to_null_or_undefined(p, &inlined.data)
-                                        .is_some_and(|known| known.value))
-                            {
-                                return out;
-                            }
-                            // ['a', , 'c'][1] -> undefined
-                            if matches!(inlined.data, Data::EMissing(..)) {
-                                *e = p.new_expr(E::Undefined {}, inlined.loc);
-                                return out;
-                            }
-                            if inlined.can_be_inlined_from_property_access() {
-                                *e = inlined;
-                                return out;
-                            }
-                        }
-                    }
-                }
-            }
+            *e = item;
+            return out;
         }
 
         // Create an error for assigning to an import namespace when bundling. Even
@@ -963,6 +938,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // DerefMut into the same arena slot `expr.data` already points at,
         // so `*e` is already up to date.
         out
+    }
+
+    pub(super) fn fold_index_of_literal(
+        &mut self,
+        loc: bun_ast::Loc,
+        e: &E::Index,
+    ) -> Option<Expr> {
+        let number = e.index.unwrap_inlined().data.as_e_number()?.value();
+        let index = (number >= 0.0 && number % 1.0 == 0.0).then_some(number as usize)?;
+        let target = e.target.unwrap_inlined();
+
+        // "foo"[2] -> "o"
+        if let Some(string) = target.data.as_e_string().filter(|it| !it.is_utf16()) {
+            // A define can hold UTF-8
+            let start =
+                (string.data.slice().get(..=index)).filter(|it| strings::is_all_ascii(it))?;
+            return Some(self.new_expr(E::String::init(&start[index..]), loc));
+        }
+
+        // [x][0] -> x
+        // ['a', 'b', 'c'][1] -> 'b'
+        let array = target.data.as_e_array()?;
+        let item = *array.items.get(index)?;
+        if array.items.len() > 1
+            && ((array.items.iter()).any(|item| matches!(item.data, Data::ESpread(_)))
+                || !self.expr_can_be_removed_if_unused(&target))
+        {
+            return None;
+        }
+        // "[null]?.[0].a" throws, and would look like a chain that was cut short
+        if e.optional_chain.is_some()
+            && (item.is_missing()
+                || SideEffects::to_null_or_undefined(self, &item.data)
+                    .is_some_and(|known| known.value))
+        {
+            return None;
+        }
+        // ['a', , 'c'][1] -> undefined
+        if item.is_missing() {
+            return Some(self.new_expr(E::Undefined {}, item.loc));
+        }
+        item.can_be_inlined_from_property_access().then_some(item)
     }
 
     fn e_unary(p: &mut Self, e: &mut Expr) {
@@ -1734,23 +1751,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        let is_macro_ref: bool = if Self::ALLOW_MACROS {
-            let possible_macro_ref = match &e_.target.data {
-                Data::EImportIdentifier(ident) => Some(ident.ref_),
-                Data::EDot(dot) => {
-                    if let Data::EIdentifier(id) = &dot.target.data {
-                        Some(id.ref_)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            possible_macro_ref.is_some_and(|ref_| p.macro_.refs.contains_key(&ref_))
-        } else {
-            false
-        };
+        let macro_ref = p.macro_ref_of(&e_.target);
+        let is_macro_ref = macro_ref.is_some();
 
         {
             let old_ce = p.options.ignore_dce_annotations;
@@ -1985,50 +1987,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if Self::ALLOW_MACROS {
-            // After a stack overflow, some arguments weren't visited, so don't run the macro.
-            if is_macro_ref
-                && !p.options.features.is_macro_runtime
-                && !p.reported_stack_overflow.get()
-            {
-                let ref_ = match &e_.target.data {
-                    Data::EImportIdentifier(ident) => ident.ref_,
-                    Data::EDot(dot) => {
-                        dot.target
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                    }
-                    _ => unreachable!(),
-                };
-
-                let macro_ref_data = *p.macro_.refs.get(&ref_).unwrap();
-                p.ignore_usage(ref_);
-                if p.is_control_flow_dead {
-                    *e = p.new_expr(E::Undefined {}, e_.target.loc);
-                    return;
-                }
-
-                let start_error_count = p.log().msgs.len();
-                let Ok(macro_result) = p.call_macro(macro_ref_data, expr, e_.target, expr.loc)
-                else {
-                    if p.log().msgs.len() == start_error_count {
-                        p.log().add_error(
-                            Some(p.source),
-                            expr.loc,
-                            b"This macro threw an exception",
-                        );
-                    }
-                    return;
-                };
-
-                if !matches!(macro_result.data, Data::ECall(..)) {
-                    *e = macro_result;
-                    p.visit_expr(e);
-                    return;
-                }
-            }
+        if let Some(ref_) = macro_ref
+            && let Some(result) = p.expand_macro_call(ref_, expr, e_.target)
+        {
+            *e = result;
+            return;
         }
 
         // In fast refresh, any function call that looks like a hook (/^use[A-Z]/) is a
@@ -2165,7 +2128,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// Note: Caller must check `p.bundler_feature_flag_ref.is_valid()` before calling.
-    fn maybe_replace_bundler_feature_call(
+    pub(super) fn maybe_replace_bundler_feature_call(
         p: &mut Self,
         e_: &mut E::Call,
         loc: bun_ast::Loc,

@@ -1500,7 +1500,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 continue;
                             }
                             if p.current_scope.contains_direct_eval {
-                                functions_beside_eval.push((name.ref_, stmt));
+                                if places_of_functions
+                                    .iter()
+                                    .any(|(_, it)| it.ref_.eql(name.ref_))
+                                {
+                                    functions_beside_eval.push((name.ref_, stmt));
+                                } else {
+                                    non_fn_stmts.push(stmt);
+                                }
                                 continue;
                             }
                             // Nothing runs that could call it. A later case of a `switch` can still have a

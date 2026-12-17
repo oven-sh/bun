@@ -116,6 +116,14 @@ const programs: Record<
     output: "undefined function\nfunction",
     runs: ["run", "--format=cjs"],
   },
+  "a labelled function above a block with a function of its name beside eval": {
+    code: `
+      L: function f() { return 1; }
+      console.log(f());
+      { function f() { return 2; } eval(""); }`,
+    output: "1",
+    runs: ["run", "--format=cjs", "--no-bundle --minify"],
+  },
   "a function in a block beside an unreachable declaration of its name": {
     code: `
       var f = 1, g = 2, h = 3;
@@ -413,7 +421,7 @@ describe.concurrent.each(Object.entries(programs))(
         return { stdout: stdout.trim(), stderr, exitCode };
       }
       if (mode !== "run") {
-        const built = await run("build", "--target=bun", mode, file, "--outfile=built.js");
+        const built = await run("build", "--target=bun", ...mode.split(" "), file, "--outfile=built.js");
         expect(built).toMatchObject({ stderr: "", exitCode: 0 });
       }
       expect(await run("run", mode === "run" ? file : "built.js")).toEqual({ stdout: output, stderr: "", exitCode: 0 });

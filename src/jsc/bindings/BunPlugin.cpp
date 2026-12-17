@@ -474,12 +474,12 @@ JSC::JSObject* BunPlugin::Group::find(JSC::JSGlobalObject* globalObject, String&
     return nullptr;
 }
 
-// fileSystemPath() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
-static String relativeSpecifierToFileSystemPath(const URL& base, const String& specifier)
+// pathAndQueryOfFileURL() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
+static String relativeSpecifierToPathAndQuery(const URL& base, const String& specifier)
 {
-    String path = URL(base, specifier).fileSystemPath();
+    String path = Bun::pathAndQueryOfFileURL(URL(base, specifier));
     if (path.isNull()) [[unlikely]]
-        path = URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)).fileSystemPath();
+        path = Bun::pathAndQueryOfFileURL(URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)));
     return path;
 }
 
@@ -4864,7 +4864,7 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
     auto relativeURL = URL(url, specifier);
     if (!relativeURL.isValid())
         return false;
-    specifier = relativeURL.protocolIsFile() ? relativeSpecifierToFileSystemPath(url, specifier) : relativeURL.string();
+    specifier = relativeURL.protocolIsFile() ? relativeSpecifierToPathAndQuery(url, specifier) : relativeURL.string();
     specifierString = jsString(vm, specifier);
     return true;
 }
@@ -9223,7 +9223,7 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
         if (path.startsWith("./"_s) || path.startsWith(".."_s)) {
             auto url = WTF::URL::fileURLWithFileSystemPath(from);
             ASSERT(url.isValid());
-            joinedPath = relativeSpecifierToFileSystemPath(url, path);
+            joinedPath = relativeSpecifierToPathAndQuery(url, path);
         }
 
         return virtualModules->contains(joinedPath) ? std::optional<String> { joinedPath } : std::nullopt;

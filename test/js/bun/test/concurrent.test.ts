@@ -144,6 +144,7 @@ test.concurrent("describe.serial --concurrent", async () => {
     concurrent | 2 runs | describe.serial > describe.concurrent > test
     concurrent | 2 runs | describe.concurrent > describe > test
     concurrent | 2 runs | describe > describe > test
+    576 modifier chains | 0 mismatches
     task.concurrent | undefined | describe.sequential > test
     task.concurrent | true | test
     onTestFinished a
@@ -182,6 +183,7 @@ test.concurrent("describe.serial, no flag", async () => {
     concurrent | 2 runs | describe.serial > describe.concurrent > test
     concurrent | 2 runs | describe.concurrent > describe > test
     serial     | 2 runs | describe > describe > test
+    576 modifier chains | 0 mismatches
     task.concurrent | undefined | describe.sequential > test
     task.concurrent | undefined | test
     onTestFinished a

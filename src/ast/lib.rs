@@ -2813,6 +2813,14 @@ pub mod flags {
 
         /// `@__NO_SIDE_EFFECTS__`
         HasNoSideEffectsComment,
+
+        /// Only applicable to function statements. The parser took the statement back after the visit
+        /// pass, when it could no longer take it out of its list: it has no name and prints nothing.
+        IsRemoved,
+
+        /// Only applicable to function statements. A block of sloppy code declares it, and the parser
+        /// leaves the declaration for the engine to hoist.
+        HoistedByEngine,
     }
     pub type FunctionSet = EnumSet<Function>;
     pub const FUNCTION_NONE: FunctionSet = EnumSet::empty();

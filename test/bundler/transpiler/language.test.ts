@@ -157,6 +157,115 @@ const programs: Record<
       console.log(typeof inBlock, typeof inSwitch);`,
     output: "function 1\nundefined undefined",
   },
+  "two functions of one name in a block that control leaves between them": {
+    code: `
+      function afterBreak() { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); }
+      function afterThrow() { try { { function f() { return 1; } throw 0; function f() { return 2; } } } catch {} return f(); }
+      function threeOfThem() { out: { function f() { return 1; } break out; function f() { return 2; } function f() { return 3; } } return f(); }
+      function inLoop() { for (var i = 0, seen = []; i < 2; i++) { seen.push(typeof f); function f() { return 1; } continue; function f() { return 2; } } return seen + f(); }
+      function assigned() { out: { function f() { return 1; } f = 5; break out; function f() { return 2; } } return f(); }
+      function besideVar() { var f = 0; out: { function f() { return 1; } break out; function f() { return 2; } } return f(); }
+      function labeled() { out: { a: function f() { return 1; } break out; b: function f() { return 2; } } return f(); }
+      function besideLet() { let f = 0; { function f() { return 1; } function f() { return 2; } return f(); } }
+      out: { function atTopLevel() { return 1; } break out; function atTopLevel() { return 2; } }
+      console.log(afterBreak(), afterThrow(), threeOfThem(), inLoop(), assigned(), besideVar(), labeled(), besideLet(), atTopLevel());`,
+    output: "2 2 3 function,function2 2 2 2 2 2",
+  },
+  // From JSTests/stress/sloppy-mode-function-hoisting.js of WebKit.
+  "two functions of one name in a block that assigns to the name between them": {
+    code: `
+      function test() {
+        function outer() { return f; }
+        const seen = [outer()];
+        { seen.push(outer(), f()); f = 100; seen.push(outer()); function f() { return 1; } seen.push(outer()); f = 200; seen.push(outer()); function f() { return 2; } seen.push(outer()); }
+        return seen.join();
+      }
+      console.log(test());`,
+    output: ",,2,,100,100,200",
+  },
+  // A parameter or a `let` of the name keeps the engine from hoisting. Nothing is stored, so one declaration is enough.
+  "two functions of one name in a block beside a parameter or a let of that name": {
+    code: `
+      function besideParameter(f) { out: { function f() { return 1; } break out; function f() { return 2; } } return typeof f; }
+      function besideLet() { let f = 0; out: { function f() { return 1; } break out; function f() { return 2; } } return typeof f; }
+      console.log(besideParameter(0), besideLet(), (String(besideParameter) + besideLet).match(/function f/g).length);`,
+    output: "number number 2",
+    runs: ["run"],
+  },
+  "two functions of one name in a block of a generator, an async function, an arrow and a method": {
+    code: `
+      function* inGenerator() { out: { function f() { return 1; } break out; function f() { return 2; } } yield f(); }
+      async function inAsyncFunction() { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); }
+      const inArrow = () => { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); };
+      const object = { inMethod() { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); } };
+      inAsyncFunction().then(value => console.log(...inGenerator(), value, inArrow(), object.inMethod()));`,
+    output: "2 2 2 2",
+  },
+  // V8 also stores the function of the inner block, so Node.js prints 3. JavaScriptCore and test262
+  // (annexB/language/function-code/block-decl-nested-blocks-with-fun-decl.js) do not.
+  "two functions of one name in a block around a block with another": {
+    code: `
+      function test() { out: { function f() { return 1; } { function f() { return 3; } } break out; function f() { return 2; } } return f(); }
+      console.log(test());`,
+    output: "2",
+    runs: ["run"],
+  },
+  "two functions of one name in a switch that control leaves between them": {
+    code: `
+      function inTwoCases(x) { switch (x) { case 1: function f() { return 1; } break; case 2: function f() { return 2; } } return f(); }
+      function inOneCase() { switch (1) { case 1: function f() { return 1; } break; function f() { return 2; } } return f(); }
+      function inBlockOfCase() { switch (1) { case 1: { function f() { return 1; } break; function f() { return 2; } } } return f(); }
+      switch (1) { case 1: function atTopLevel() { return 1; } break; case 2: function atTopLevel() { return 2; } }
+      console.log(inTwoCases(1), inTwoCases(2), inOneCase(), inBlockOfCase(), atTopLevel());`,
+    output: "2 2 2 2 2",
+    runs: ["run"],
+  },
+  "two functions of one name in a block that control leaves beside eval": {
+    code: `
+      function test() { out: { function f() { return 1; } eval(""); break out; function f() { return 2; } } return f(); }
+      console.log(test());`,
+    output: "2",
+    runs: ["run"],
+  },
+  // In a generator the parser stores the function itself, so it keeps no declaration there: the text of `generator`
+  // has one, and the text of `plain` has two.
+  "two functions named arguments in a block": {
+    code: `
+      function plain() { out: { function arguments() { return 1; } break out; function arguments() { return 2; } } return arguments(); }
+      function* generator() { out: { function arguments() { return 1; } break out; function arguments() { return 2; } } yield arguments(); }
+      async function asyncFunction() { out: { function arguments() { return 1; } break out; function arguments() { return 2; } } return arguments(); }
+      function* underCatch() { try { throw 0; } catch (arguments) { out: { function arguments() { return 1; } break out; function arguments() { return 2; } } } yield typeof arguments; }
+      function* underWith() { with ({}) { out: { function arguments() { return 1; } break out; function arguments() { return 2; } } } yield typeof arguments; }
+      const declarations = fn => String(fn).match(/function arguments/g).length;
+      asyncFunction().then(value => console.log(plain(), ...generator(), value, ...underCatch(), ...underWith(), declarations(plain), declarations(generator)));`,
+    output: "2 2 2 function function 2 1",
+    runs: ["run"],
+  },
+  "two functions of one name in a block of a file that uses module.exports": {
+    file: "entry.js",
+    code: `
+      function test() { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); }
+      module.exports = test();
+      console.log(module.exports);`,
+    output: "2",
+  },
+  // A file with no sign of CommonJS runs as a module, which is strict code: its text holds the last declaration only.
+  "two functions of one name in a block of a file that runs as a module": {
+    file: "entry.js",
+    code: `
+      function test() { out: { console.log(f()); function f(a, a) { var x; return delete x; } break out; function f() { return 2; } } }
+      test();
+      console.log(String(test).replace(/\\s+/g, " "));`,
+    output: "2\nfunction test() { out: { console.log(f()); break out; function f() { return 2; } } }",
+    runs: ["run"],
+  },
+  // Node.js rejects this file, because strict code may not declare a function twice in a block: #14273, #40827.
+  "two functions of one name in a block of an .mjs file": {
+    file: "entry.mjs",
+    code: `out: { console.log(f()); function f(a, a) { var x; return delete x; } break out; function f() { return 2; } }`,
+    output: "2",
+    runs: ["run"],
+  },
   "a function in a block of a file with `export =`": {
     file: "entry.cts",
     code: `
@@ -649,3 +758,158 @@ describe.concurrent.each(Object.entries(programs))(
     });
   },
 );
+
+async function runIn(files: Record<string, string>, ...cmd: string[]) {
+  using dir = tempDir("language", files);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...cmd],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout: stdout.trim(), stderr, exitCode };
+}
+
+const twoInABlock = `function test() { out: { function f() { return 1; } break out; function f() { return 2; } } return f(); }`;
+
+test.concurrent("two functions of one name in a block of a CommonJS file that is imported", async () => {
+  const imported = `${twoInABlock} module.exports = test();`;
+  const entry = `import fromStatement from "./static.cjs"; console.log(fromStatement, (await import("./dynamic.cjs")).default);`;
+  expect(await runIn({ "entry.mjs": entry, "static.cjs": imported, "dynamic.cjs": imported }, "entry.mjs")).toEqual({
+    stdout: "2 2",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// These entries print a CommonJS text without its wrapper and run it as a script. `module.exports;` makes the text
+// CommonJS: without a sign of that, the parser takes it for a module.
+test.concurrent.each(["-e", "-p", "stdin"])("two functions of one name in a block of the text of %s", async mode => {
+  const code = `module.exports; ${twoInABlock}
+      out: { function atTopLevel() { return 1; } break out; function atTopLevel() { return 2; } }
+      console.log(test(), atTopLevel());`;
+  await using proc = Bun.spawn({
+    cmd: mode === "stdin" ? [bunExe(), "-"] : [bunExe(), mode, code],
+    env: bunEnv,
+    stdin: mode === "stdin" ? Buffer.from(code) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: mode === "-p" ? "2 2\nundefined" : "2 2",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// As in Node.js: the second declaration is a SyntaxError in strict code.
+test.concurrent("two functions of one name in a block of a file that a strict wrapper runs", async () => {
+  const entry = `
+    const Module = require("module");
+    Module.wrapper[0] += '"use strict";';
+    try { require("./wrapped.cjs"); } catch (error) { console.log(error.name); }`;
+  expect(
+    await runIn({ "entry.cjs": entry, "wrapped.cjs": `${twoInABlock} module.exports = test();` }, "entry.cjs"),
+  ).toEqual({
+    stdout: "SyntaxError",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// The React Compiler builds the body of a hook again from the statements that are left of it.
+test.concurrent("two functions of one name in a block of a function that the React Compiler compiles", async () => {
+  const files = {
+    "node_modules/react/package.json": JSON.stringify({
+      name: "react",
+      version: "19.0.0",
+      exports: { ".": "./index.js", "./compiler-runtime": "./compiler-runtime.js" },
+    }),
+    "node_modules/react/index.js": "",
+    "node_modules/react/compiler-runtime.js": `export const c = size => Array(size).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "hook.js": `
+      function useOne() { return 1; }
+      function useTwice(x) { const one = useOne(); if (x) { function f() { return 1; } const both = [f, one]; function f() { return 2; } return both; } return [one, x]; }
+      globalThis.useTwice = useTwice;`,
+    "hook.test.js": `
+      import { expect, test } from "bun:test";
+      import "./hook.js";
+      test("the function keeps its name", () => {
+        expect(String(useTwice)).toContain("$[0]");
+        expect(useTwice(1)[0].name + useTwice(1)[0]()).toBe("f2");
+      });`,
+  };
+  expect(await runIn(files, "test", "--react-compiler", "./hook.test.js")).toMatchObject({
+    stderr: expect.stringContaining(" 1 pass\n 0 fail"),
+    exitCode: 0,
+  });
+});
+
+// A program that declares `f` several times in blocks and leaves them by jumps.
+function blockFunctionProgram(seed: number) {
+  let state = seed >>> 0;
+  const random = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const int = (n: number) => Math.floor(random() * n);
+  let id = 0;
+  const read = `log.push(typeof f === "function" ? f() : String(f));`;
+  const statements = (depth: number, jump: string): string => {
+    const kinds = [
+      () => `function f() { return ${++id}; }`,
+      () => `function f() { return ${++id}; }`,
+      () => `function f() { return ${++id}; }`,
+      () => read,
+      () => `if (x === ${int(2)}) ${jump}`,
+      () => jump,
+      () => `f = "v${++id}";`,
+      () => `{ ${statements(depth + 1, jump)} }`,
+      () => `try { ${statements(depth + 1, "throw 0;")} } catch {}`,
+    ];
+    return Array.from({ length: 2 + int(5) }, () => kinds[int(depth < 2 ? 9 : 7)]()).join(" ");
+  };
+  const containers = [
+    () => `out: { ${statements(0, "break out;")} }`,
+    () =>
+      `switch (x) { case 0: ${statements(0, "break;")} case 1: ${statements(0, "break;")} default: ${statements(0, "break;")} }`,
+    () => `for (var i = 0; i < 2; i++) { ${statements(0, "continue;")} }`,
+    () => `try { ${statements(0, "throw 0;")} } catch {}`,
+    () => `if (x < 2) { ${statements(0, "return log.join();")} }`,
+  ];
+  const around = ["", "", "", "var f;", "let f = 0;", "function f() { return 0; }"][int(6)];
+  return `var log = []; ${around} ${read} ${containers[int(5)]()} ${read} return log.join();`;
+}
+
+test.concurrent("functions of one name in blocks give what the engine gives for the text as written", async () => {
+  const bodies = Array.from({ length: 48 }, (_, seed) => blockFunctionProgram(seed + 1));
+  const entry = `
+    const run = (fn, x) => { try { return fn(x); } catch (error) { return error.name; } };
+    const different = [];
+    require("./bodies.json").forEach((body, i) => {
+      const written = new Function("x", body), loaded = require("./program" + i + ".cjs");
+      for (const x of [0, 1, 2]) if (run(written, x) !== run(loaded, x)) different.push({ body, x, written: run(written, x), loaded: run(loaded, x) });
+    });
+    console.log(JSON.stringify(different));`;
+  const programs = bodies.map((body, i) => [`program${i}.cjs`, `module.exports = function (x) { ${body} };`]);
+  const files = { "entry.cjs": entry, "bodies.json": JSON.stringify(bodies), ...Object.fromEntries(programs) };
+  expect(await runIn(files, "entry.cjs")).toEqual({ stdout: "[]", stderr: "", exitCode: 0 });
+});
+
+test("Bun.Transpiler prints one of two functions of one name in a block", () => {
+  // Its text can run as a module, where a second declaration of the name is a SyntaxError. Nothing is kept and taken
+  // back either: that would keep the statements around the first declaration apart.
+  const transpiler = new Bun.Transpiler({ loader: "js", minify: { syntax: true } });
+  const printed = transpiler.transformSync(
+    `module.exports = function (g) { { let x = g(); function f() { return 1; } return x.y; function f() { return 2; } } };`,
+  );
+  expect(printed).toBe(
+    "module.exports = function(g) {\n  {\n    return g().y;\n    function f() {\n      return 2;\n    }\n  }\n};\n",
+  );
+});

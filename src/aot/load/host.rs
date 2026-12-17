@@ -218,6 +218,8 @@ pub(crate) struct LoadHost<'a> {
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
+    /// For a metafile: `ParsedSource::sources_of_texts` of each module. One that is parsed again doesn't read all of them again.
+    sources_of_texts: Guarded<FxHashMap<Vec<u8>, Vec<Vec<u8>>>>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -498,6 +500,7 @@ impl<'a> LoadHost<'a> {
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
             files_taken_by_types: Guarded::new(FxHashSet::default()),
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
+            sources_of_texts: Guarded::new(FxHashMap::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -1256,9 +1259,16 @@ impl LoadHost<'_> {
             }
             false => TreeChange::Unchanged,
         };
-        source
-            .sources_of_texts
-            .extend(sources_of_texts.into_inner());
+        if self.input.options.lists_modules {
+            let read = sources_of_texts.into_inner();
+            let mut of_modules = self.sources_of_texts.lock();
+            if !read.is_empty() {
+                of_modules.entry(path.to_vec()).or_default().extend(read);
+            }
+            if let Some(of_module) = of_modules.get(path) {
+                source.sources_of_texts.clone_from(of_module);
+            }
+        }
         change
     }
 

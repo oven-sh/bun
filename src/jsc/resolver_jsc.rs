@@ -6,6 +6,7 @@ use crate::HostReturn as _;
 use crate::{JSGlobalObject, JSValue};
 use bun_core::{String as BunString, strings};
 use bun_paths::Path;
+use bun_resolver::StandaloneModuleGraph as _;
 
 pub(crate) fn node_module_paths(path: &BunString) -> Vec<BunString> {
     crate::mark_binding!();

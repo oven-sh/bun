@@ -244,10 +244,10 @@ const modulesWithNativeBindings: [specifier: string, remove: string, call: strin
   ["node:worker_threads", "worker", `new imported.Worker("./none.js")`],
   ["node:dns", "dns", `new imported.Resolver()`],
   ["node:dns", "dns", `imported.lookup("localhost", () => {})`],
-  ["node:dgram", "udp", ""],
+  ["node:dgram", "udp", `imported.createSocket("udp4").bind({ fd: 1 })`],
   ["node:net", "sockets", `imported.connect(1)`],
   ["node:tls", "sockets", `imported.connect(1)`],
-  ["node:test", "test", ""],
+  ["node:test", "test", `imported.test("name", () => {})`],
 ];
 
 // What leaves the file with each at the least, in KB: the native library behind it, not only the functions that JavaScript calls.
@@ -338,7 +338,7 @@ console.log(await response.text());`,
       .map(
         ([specifier, , call], index) => `import * as imported${index} from ${JSON.stringify(specifier)};
 console.log(typeof imported${index});
-try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEATURE_REMOVED', message: 'compile.trim.remove' }"}; console.log("returned"); } catch (error) { (${told})(error); }`,
+try { ${call.replace("imported", "imported" + index)}; console.log("returned"); } catch (error) { (${told})(error); }`,
       )
       .join("\n"),
   });

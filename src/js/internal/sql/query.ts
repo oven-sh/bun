@@ -1,4 +1,3 @@
-import type { CallQueue } from "internal/threads";
 import type { DatabaseAdapter, SQLHelper } from "./shared.ts";
 
 const _resolve = Symbol("resolve");
@@ -54,11 +53,11 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     return `Query { ${query.trimEnd()} }`;
   }
 
-  #createHandle(normalized?: [string, unknown[]]): Handle | null {
+  #createHandle(): Handle | null {
     try {
       const adapter = this[_adapter];
       const flags = this[_flags];
-      const [sql, values] = (USES_THREADS && normalized) || adapter.normalizeQuery(this[_strings], this[_values]);
+      const [sql, values] = adapter.normalizeQuery(this[_strings], this[_values]);
       const handle = adapter.createQueryHandle(sql, values, flags);
       const mode = (flags >> resultModeShift) & 3;
       if (mode !== SQLQueryResultMode.objects) {
@@ -119,37 +118,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     this[_results] = null;
   }
 
-  /// The callback of a transaction continues on whichever thread settles what it awaits.
-  #tryHandOver() {
-    const { [_handler]: handler, [_adapter]: adapter } = this;
-    const queue: CallQueue | undefined = handler && $getByIdDirect(handler as any, "callQueue");
-    if (!queue) {
-      return false;
-    }
-    if (!require("internal/threads").isOfAnotherThread(adapter)) {
-      queue.drain();
-      return false;
-    }
-    if (this[_queryStatus] !== SQLQueryStatus.none || this[_flags] & (SQLQueryFlags.copy | SQLQueryFlags.notTagged)) {
-      return (this[_queryStatus] & SQLQueryStatus.handedOver) !== 0;
-    }
-    this[_queryStatus] = SQLQueryStatus.handedOver;
-    try {
-      // The caller can change its objects as soon as this returns.
-      const [sql, values] = adapter.normalizeQuery(this[_strings], this[_values]);
-      const copies = copyParameters(values);
-      queue.add(() => this.#run([sql, copies]));
-    } catch (err) {
-      queue.add(() => this.reject(err as Error));
-    }
-    return true;
-  }
-
-  #run(normalized?: [string, unknown[]]) {
-    if (USES_THREADS && normalized === undefined && this.#tryHandOver()) {
-      return;
-    }
-
+  #run() {
     const { [_handler]: handler, [_queryStatus]: status, [_flags]: flags } = this;
 
     if (status & (SQLQueryStatus.executed | SQLQueryStatus.error)) {
@@ -173,7 +142,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     this[_queryStatus] |= SQLQueryStatus.executed;
     let handle: Handle | null = null;
     if (!(flags & SQLQueryFlags.deferredText)) {
-      handle = this.#createHandle(normalized);
+      handle = this.#createHandle();
       if (handle === null) {
         return;
       }
@@ -349,16 +318,6 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 }
 
-/// As deep as SQLite reads them, which binds at once. The other adapters may wait for the server first.
-function copyParameters(values: any) {
-  const copies = $isArray(values) ? [...values] : { ...values };
-  for (const key of Object.keys(copies)) {
-    // That of a Buffer does not copy.
-    if ($isTypedArrayView(copies[key])) copies[key] = Uint8Array.prototype.slice.$call(copies[key]);
-  }
-  return copies;
-}
-
 /// Calls `callback` in a microtask once the query has settled, before the reactions of the caller.
 function onQuerySettled(query: Query<any, any>, callback: () => void) {
   // A query that is only started, sql`...`.execute(), does not end the process when it fails. What the caller makes
@@ -405,7 +364,6 @@ const enum SQLQueryStatus {
   cancelled = 1 << 2,
   error = 1 << 3,
   executed = 1 << 4,
-  handedOver = 1 << 5,
 }
 
 export default {

@@ -4869,8 +4869,9 @@ impl NodeFS {
                 };
 
                 if is_device(stat_.st_mode as Mode) {
-                    // A device that can't be read has no copy.
-                    drop(sys::File::from_fd(sys::open(src, sys::O::RDONLY, 0)?));
+                    // A device that can't be read has no copy. A serial port must not block, nor a tty become ours.
+                    let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+                    drop(sys::File::from_fd(sys::open(src, flags, 0)?));
                     return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
                 }
                 if !sys::S::ISREG(stat_.st_mode as u32) {

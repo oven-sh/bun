@@ -695,6 +695,7 @@ describe.concurrent("fs.promises.cp recursive rejects an empty destination with 
   });
 });
 
+// Windows has no device files.
 describe.skipIf(isWindows)("a device is copied as an empty file", () => {
   const copies = {
     "fs.copyFileSync": fs.copyFileSync,
@@ -725,6 +726,7 @@ describe.skipIf(isWindows)("a device is copied as an empty file", () => {
     expect(fs.readFileSync(dest, "utf8")).toBe("keep");
   });
 
+  // Only Linux is known to refuse to truncate a device.
   test.skipIf(!isLinux)("a device is not copied onto a device", () => {
     expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "EINVAL" }));
   });

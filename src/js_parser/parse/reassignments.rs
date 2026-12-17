@@ -1,9 +1,11 @@
 //! `@__NO_SIDE_EFFECTS__` does not count for a function that can be replaced. The visit pass finds
 //! that out after it has removed the calls above the assignment, so the parse pass does, by name.
 
+use bun_ast::b::B;
 use bun_ast::symbol::{self, Symbol, follow_symbols};
-use bun_ast::{Expr, ExprData};
-use bun_collections::HashMap;
+use bun_ast::{Binding, Expr, ExprData, Loc, OpCode, Stmt, StmtData};
+use bun_collections::{HashMap, VecExt as _};
+use bun_core::strings;
 
 use crate::defines::Define;
 use crate::p::P;
@@ -11,13 +13,19 @@ use crate::p::P;
 #[derive(Default)]
 pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
-    calls_eval: bool,
+    pub(crate) calls_eval: bool,
+    gives_var_require_value: bool,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.
     unique_names: HashMap<&'a [u8], ()>,
 }
 
 impl<'a> Reassignments<'a> {
+    /// Whether a variable named `require` gets a value, in whichever scope it is.
+    pub(crate) fn assigns_require(&self) -> bool {
+        self.gives_var_require_value || self.names.contains(&b"require".as_slice())
+    }
+
     /// Whether anything in the file can assign to a variable of this name.
     pub(crate) fn may_assign(&mut self, name: &'a [u8], define: &Define) -> bool {
         for name in self.names.drain(..) {
@@ -84,6 +92,85 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 _ => self.note_assignment_to(&target),
             }
         }
+    }
+
+    /// For a `var` with an initializer, and the one of a for-in or for-of loop.
+    pub(crate) fn note_value_of_var(&mut self, binding: &Binding) {
+        match &binding.data {
+            B::BMissing(_) => {}
+            B::BIdentifier(id) => {
+                let is_require = self.load_name_from_ref(id.r#ref) == b"require";
+                self.reassignments.gives_var_require_value |= is_require;
+            }
+            B::BArray(array) => {
+                for item in array.items() {
+                    self.note_value_of_var(&item.binding);
+                }
+            }
+            B::BObject(object) => {
+                for property in object.properties() {
+                    self.note_value_of_var(&property.value);
+                }
+            }
+        }
+    }
+
+    /// Whether a CommonJS module overwrites the parameter of this name before it reads it. A name in a comment counts as a read.
+    pub(crate) fn overwrites_parameter(&self, name: &[u8], stmts: &[Stmt]) -> bool {
+        let text = self.source.contents();
+        let end_of = |index: usize| stmts.get(index + 1).map_or(text.len(), |it| it.loc.i());
+        let count = |start: Loc, end: usize| {
+            (text.get(start.i()..end)).map_or(usize::MAX, |it| strings::count(it, name))
+        };
+        let is_target = |r#ref| self.load_name_from_ref(r#ref) == name;
+        // A function can be called in front of the assignment.
+        let is_read_by_function = self.reassignments.calls_eval
+            || (stmts.iter().enumerate()).any(|(index, stmt)| {
+                matches!(stmt.data, StmtData::SFunction(_)) && count(stmt.loc, end_of(index)) > 0
+            });
+        let is_first = |value: &Expr, has_run_code: bool| {
+            !is_read_by_function || (value.is_primitive_literal() && !has_run_code)
+        };
+        let mut has_run_code = false;
+        for (index, stmt) in stmts.iter().enumerate() {
+            let end = end_of(index);
+            if let StmtData::SFunction(_) = &stmt.data {
+                continue;
+            }
+            if let StmtData::SLocal(local) = &stmt.data {
+                let decls = local.decls.slice();
+                for (at, decl) in decls.iter().enumerate() {
+                    let end = (decls.get(at + 1)).map_or(end, |next| next.binding.loc.i());
+                    let is_name =
+                        matches!(&decl.binding.data, B::BIdentifier(id) if is_target(id.r#ref));
+                    match (count(decl.binding.loc, end), &decl.value) {
+                        (0, value) => {
+                            has_run_code |= !value.is_none_or(|it| it.is_primitive_literal());
+                        }
+                        (1, None) if is_name => {}
+                        (1, Some(value)) if is_name => return is_first(value, has_run_code),
+                        _ => return false,
+                    }
+                }
+                continue;
+            }
+            match count(stmt.loc, end) {
+                0 => has_run_code = true,
+                1 => {
+                    let StmtData::SExpr(expression) = &stmt.data else {
+                        return false;
+                    };
+                    let ExprData::EBinary(binary) = &expression.value.data else {
+                        return false;
+                    };
+                    return binary.op == OpCode::BinAssign
+                        && matches!(binary.left.data, ExprData::EIdentifier(id) if is_target(id.ref_))
+                        && is_first(&binary.right, has_run_code);
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     #[inline]

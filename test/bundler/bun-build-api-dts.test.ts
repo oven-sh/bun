@@ -154,6 +154,25 @@ export { join };
     expect(filesIn(join(root, "out"))).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
   });
 
+  test("a warning about an import that has no types", async () => {
+    using dir = tempDir("build-api-dts-untyped", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `// @ts-expect-error\nexport { a } from "./legacy.js";\n`,
+      "src/legacy.js": `export const a = 1;\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+    });
+    expect(built.logs.map(log => [log.level, log.message])).toEqual([
+      ["warn", `"./legacy.js" has no types, so your users get "any" for it`],
+    ]);
+    expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { a } from "./legacy.js";\n`);
+  });
+
   test("minify.syntax and minify.whitespace: every file", async () => {
     using dir = tempDir("build-api-dts-minify-syntax", project);
     const root = String(dir);

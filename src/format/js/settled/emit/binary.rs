@@ -335,7 +335,7 @@ impl<'t> Emitter<'_, 't> {
                     0
                 },
                 |e| {
-                    e.operand(node.a);
+                    e.expr_or_type(node.a);
                     e.trailing_comments(after_test);
                     if is_type {
                         e.space();
@@ -369,13 +369,6 @@ impl<'t> Emitter<'_, 't> {
         }
     }
 
-    fn operand(&mut self, id: Id) {
-        match self.kind(id) >= K::TypeKeyword {
-            true => self.ty(id),
-            false => self.expr(id),
-        }
-    }
-
     fn consequent_and_alternate(&mut self, node: &Node, yes: Id, no: Id) {
         let is_space = self.f.options().indent_style.is_space();
         let branch = |e: &mut Self, id: Id, trailing: &[Comment]| {
@@ -385,7 +378,7 @@ impl<'t> Emitter<'_, 't> {
                 }
                 match e.kind(id) {
                     K::Cond | K::Conditional => e.conditional_like(id, false),
-                    _ => e.operand(id),
+                    _ => e.expr_or_type(id),
                 }
                 e.trailing_comments(trailing);
             };

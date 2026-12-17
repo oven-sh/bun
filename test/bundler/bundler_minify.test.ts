@@ -1757,6 +1757,24 @@ describe("bundler", () => {
       api.expectFile("/out.js").not.toContain("import.meta.hot");
     },
   });
+  itMinified("minify/AssignmentToInheritedPropertyOfNewObject", {
+    files: {
+      "/entry.js": /* js */ `
+        const inherited = {
+          ${Object.getOwnPropertyNames(Object.prototype)
+            .map(name => `["${name}"]: [{}.${name} ||= "FAIL", {}.${name} ??= "FAIL", { ...0 }.${name} ||= "FAIL"],`)
+            .join("\n")}
+        };
+        for (const [name, values] of Object.entries(inherited))
+          for (const value of values) if (value !== {}[name]) console.log(name, value);
+        console.log({}.other ||= 1, {}.other ??= 2, { ...0 }.other ||= 3);
+      `,
+    },
+    run: { stdout: "1 2 3" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("console.log(1, 2, ");
+    },
+  });
   itBundled("minify/ProductionMode", {
     files: {
       "/entry.jsx": `

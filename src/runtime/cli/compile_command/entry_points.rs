@@ -495,7 +495,7 @@ fn find_index_file(directory: &[u8]) -> Option<Box<[u8]>> {
         .find_map(|name| find_file(directory, name))
 }
 
-pub(super) fn find_file(directory: &[u8], path: &[u8]) -> Option<Box<[u8]>> {
+fn find_file(directory: &[u8], path: &[u8]) -> Option<Box<[u8]>> {
     let absolute_path = join(directory, path);
     if bun_core::strings::contains_char(&absolute_path, 0) {
         return None;

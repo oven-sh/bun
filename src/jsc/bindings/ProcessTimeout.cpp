@@ -5,6 +5,7 @@
 
 #include "BunProcess.h"
 #include "BunString.h"
+#include "ErrorStackTrace.h"
 #include "FormatStackTraceForJS.h"
 #include "InternalModuleRegistry.h"
 #include "ModuleLoader.h"
@@ -164,7 +165,7 @@ void handleProcessTimeoutIfExpired(VM& vm)
     Vector<StackFrame> frames;
     if (vm.entryScope)
         vm.interpreter.getStackTrace(globalObject, frames, 0, globalObject->stackTraceLimit().value_or(10));
-    frames.removeAllMatching([](auto& frame) { return !frame.hasLineAndColumnInfo(); });
+    frames.removeAllMatching([](auto& frame) { return !frame.hasLineAndColumnInfo() && !Zig::isTimerDispatchFrame(frame); });
     OrdinalNumber line, column;
     String sourceURL;
     String stack = formatStackTrace(vm, globalObject, globalObject, {}, {}, line, column, sourceURL, frames, nullptr, BunPositionSpace::Original);

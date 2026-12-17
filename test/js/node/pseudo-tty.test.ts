@@ -93,3 +93,14 @@ test.concurrent.skipIf(isWindows).each([
   expect(lines(output)[0]).toBe(expected);
   expect(proc.signalCode ?? proc.exitCode).toBe(expected === interrupted ? "SIGINT" : 0);
 });
+
+test.concurrent.skipIf(isWindows)("--trace-sigint shows the frame that called a timer", async () => {
+  await using proc = Bun.spawn({
+    cmd: [node, "--trace-sigint", "-e", `setTimeout(() => { ${interrupt} for (;;); })`],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("at listOnTimeout (node:internal/timers");
+  expect(proc.signalCode).toBe("SIGINT");
+});

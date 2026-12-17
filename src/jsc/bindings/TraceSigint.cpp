@@ -5,6 +5,7 @@
 
 #include "headers-handwritten.h"
 #include "BunString.h"
+#include "ErrorStackTrace.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
@@ -62,7 +63,7 @@ void handleTracedSigint(VM& vm)
     Vector<StackFrame> frames;
     if (vm.entryScope && !scope.exception())
         vm.interpreter.getStackTrace(globalObject, frames, 0, globalObject->stackTraceLimit().value_or(10));
-    frames.removeAllMatching([](auto& frame) { return !frame.hasLineAndColumnInfo(); });
+    frames.removeAllMatching([](auto& frame) { return !frame.hasLineAndColumnInfo() && !Zig::isTimerDispatchFrame(frame); });
     String stack = emptyString();
     if (!frames.isEmpty()) {
         OrdinalNumber line, column;

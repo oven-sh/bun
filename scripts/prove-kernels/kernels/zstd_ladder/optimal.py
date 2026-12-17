@@ -607,7 +607,7 @@ class Derive(BitsFor):
 
 
 class Walking(Spread, Derive):
-    """The ghost `marks` has bit 3 for nodes on the way, bit 4 if four bytes follow, and the others for the matches that can start there."""
+    """The ghost `marks` has bit 3 for nodes on the way, bit 4 if four bytes follow, and the others for the matches that can start there (5: kind 7)."""
 
     ghosts, small, options = ["base", "first", "last"], ["first", "last"], {}
     refs, blank, writes = (
@@ -634,12 +634,14 @@ class Walking(Spread, Derive):
                 order(8, a.first, a.last, 2048 + BEHIND),
                 ULE(a.base + BEHIND, self.w.end),
                 order(1, a.base + a.first, a.base + a.last, self.w.end),
+                self.reaches(a, BitVecVal(-1, 32), a.first - 1),
             )
         }
 
     def can_start(self, s, a, at, kind=number(3)):
         mark = self.w.get(s, "marks", at)
-        return And(ULT(at, SPAN), mark & 24 == 24, Or(ULE(3, kind), LShR(mark, kind) & 1 == 1))
+        is_marked = If(kind == 7, mark & 32 != 0, Or(ULE(3, kind), LShR(mark, kind) & 1 == 1))
+        return And(ULT(at, SPAN), mark & 24 == 24, is_marked)
 
     def is_cheap(self, s, it):
         return order(CHEAPEST + self.w.get(s, "runs"), it, DEAREST + (1 << 23))
@@ -660,7 +662,8 @@ class Walking(Spread, Derive):
         return And([self.reaches(a, it, at - 1) for it in lanes])
 
     def leads_back(self, s, a, state, at):
-        end = at - wide(state[0])
+        literals = If(state[0] < 0, number(0), wide(state[0]))
+        end = at - literals
         start = end - (LShR(self.w.get(s, "tags", end), 3) & 255)
         is_match = And(
             self.w.has(s, "tags", end),
@@ -668,13 +671,14 @@ class Walking(Spread, Derive):
             self.can_start(s, a, start),
             self.reaches(a, state[1], start),
         )
-        return Or(ULE(at - a.first, wide(state[0])), is_match)
+        return Or(ULE(at - a.first, literals), is_match)
 
     def nodes(self, s, a, last):
         def holds(at, mark):
             state, found = (self.w.cell(s, it, at).lanes(4) for it in ("state", FOUND))
             kinds = [Implies(mark & 1 << n != 0, self.reaches(a, it, at)) for n, it in enumerate(found[1:])]
             kinds.append(Implies(mark & 16 != 0, ULE(a.base + at + 4, self.w.end)))
+            kinds.append(Implies(mark & 32 != 0, self.reaches(a, state[0], at)))
             is_node = And(self.w.has(s, "state", at), self.are_near(a, state[1:], at), self.leads_back(s, a, state, at))
             return Implies(mark & 8 != 0, And(order(a.first, at, last), is_node, *kinds))
 
@@ -684,6 +688,7 @@ class Walking(Spread, Derive):
         part, found = self.w.parts["marks"], self.w.cell(s, FOUND, at).lanes(4)
         mark = sum((If(self.reaches(a, it, at), BitVecVal(1 << n, 16), 0) for n, it in enumerate(found[1:])), 0)
         mark |= If(ULE(a.base + at + 4, self.w.end), BitVecVal(24, 16), 8)
+        mark |= If(self.reaches(a, self.w.cell(s, "state", at).lanes(4)[0], at), BitVecVal(32, 16), 0)
         if is_first:
             s.memory[part] = Written(s.content(part), BitVecVal(0, BITS), 1 << 14, lambda _: Value.zero(2), False)
         s.memory[part] = Written(s.content(part), resized(at, BITS) * 2, 2, lambda _: Value.of(mark), False)
@@ -810,9 +815,14 @@ class Linger(WalkStep):
     def cuts(self, a):
         w, walk = self.w, lambda s: self.window(s, a, a.walk.now(s), True)
 
+        def noted(s):
+            is_near = Or(a.walk.at == a.first, self.are_near(a, a.walk.repeats[:1], a.walk.at))
+            follows = Implies(s["follows_match"] != 0, And(self.can_start(s, a, a.walk.at, number(7)), is_near))
+            return {"follows": follows} | self.walk(s, a, a.walk)
+
         def repeating(s):
             len_, distance = s.lanes("repeated", 8)
-            facts = {"left": ULE(s["left"], LShR(7, s["follows_match"])), "flag": ULE(s["follows_match"], 1)}
+            facts = {"left": ULE(s["left"], 7), "flag": ULE(s["follows_match"], 1)}
             return facts | {"repeated": And(ULE(len_, 255), w.reaches(distance, a.base + a.walk.at))} | walk(s)
 
         def looking(s):
@@ -822,6 +832,7 @@ class Linger(WalkStep):
         window = {"*walk": [range(0, 64, 4)]}
         skipped = lambda s: {"skipped": order(1, s["skipped"], least(a.last - a.walk.at, 255))}
         return self.arriving(a) + [
+            Cut("Match repeated = {};", noted, forget={"hits": 4}, defined=["hits"]),
             Loop(
                 "left &= left - 1",
                 repeating,
@@ -880,6 +891,11 @@ class Parse(Linger):
 
             return {n: holds(n, wide(it)) for n, it in enumerate(s.lanes("low", 4) + s.lanes("high", 4), 3)}
 
+        def unmark(s):
+            part, mark = self.w.parts["marks"], Value.of(self.w.get(s, "marks", a.last, same) & ~32)
+            s.memory[part] = Written(s.content(part), resized(a.last, BITS) * 2, 2, lambda _: mark, False)
+            return {}
+
         return [
             Note("const uint8_t* bytes =", note=lambda s: self.visit(s, a, a.first, True)),
             Loop("while (walk.at < last)", walking, lambda s: ~walk(s).at, forget=all_),
@@ -890,7 +906,8 @@ class Parse(Linger):
                 forget={"walk": [range(0, 64, 4)]},
             ),
             Cut("Walk saved = walk;", forget={"hits": 4}, defined=["hits"]),
-            *map(Cut, ["walk = saved;", "to = saved.at;", "walk.Step(w, before[1]);", "state[0] = to - from;"]),
+            *map(Cut, ["walk = saved;", "to = saved.at;", "walk.Step(w, before[1]);"]),
+            Cut("state[0] = to - from;", note=unmark),
             Loop("while (walk.at < to)", walking, lambda s: ~walk(s).at, forget=all_),
             Loop("i < to; i++)", lambda s: {"i": ULE(a.first, s["i"])}, up("i"), defined=["sum"]),
         ]

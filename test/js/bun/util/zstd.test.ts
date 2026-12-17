@@ -1018,6 +1018,129 @@ it.each([1, 3, 5, 6, 12, 15, 19])("versions of a file match once the first is ou
   expect(zlib.zstdDecompressSync(frame).equals(input)).toBe(true);
 });
 
+// https://github.com/oven-sh/bun/issues/50501
+describe("a new version of a file", () => {
+  function stylesheet(length: number, indent = 2) {
+    const words = "color margin padding border display flex none auto 0 1px 2rem solid #fff #212529 inherit center";
+    const word = words.split(" ");
+    const picks = noise(4 * 1400, 8);
+    let text = "";
+    for (let i = 0; i < picks.length; i += 4) {
+      const [a, b, c, d] = [picks[i], picks[i + 1], picks[i + 2], picks[i + 3]];
+      if (a < 64) text += `}\n.${word[c >> 4]}-${i} {\n`;
+      text += `${Buffer.alloc(indent * (1 + (b >> 6)), " ")}${word[a & 15]}-${word[b & 15]}: ${word[c & 15]} ${d};\n`;
+    }
+    return Buffer.from(word.map(it => text.replaceAll(it, it.toUpperCase())).join("")).subarray(0, length);
+  }
+  /** Both versions. On average, one in `spacing` bytes gives way to the next of `edits`. */
+  function edited(old: Buffer, spacing: number, edits = [""]) {
+    const gaps = noise(old.length >> 2, 9);
+    const parts: Buffer[] = [];
+    for (let at = 0, i = 0; at < old.length; i++) {
+      const end = at + 1 + ((gaps[i] * spacing) >> 7);
+      parts.push(old.subarray(at, end), Buffer.from(edits[i % edits.length]));
+      at = end + 1;
+    }
+    return [old, Buffer.concat(parts)];
+  }
+  const params = (level: number | string) => ({ [zlib.constants.ZSTD_c_compressionLevel]: +level });
+
+  it.each([5, 9, 12, 13, 14, 19, 22])("repeats the most recent offset less one at level %d", level => {
+    const dictionary = noise(2000, 10);
+    const input = Buffer.concat([0, 401, 802, 1203].map(start => dictionary.subarray(start, start + 400)));
+    // What zstd 1.5.7 writes at levels 12 to 19.
+    expect(zlib.zstdCompressSync(input, { dictionary, params: params(level) }).toString("hex")).toBe(
+      "28b52ffd604005850000089104042c8d2f34bed0f802e3f4f90a",
+    );
+  });
+
+  let sheet: Buffer, indented: Buffer;
+  beforeAll(() => {
+    [sheet, indented] = [stylesheet(270000), stylesheet(40000, 4)];
+  });
+  const start = (length: number) => sheet.subarray(0, length);
+  const replaced = (old: Buffer, edit: (text: string) => string) => [old, Buffer.from(edit(old.toString()))];
+  function records() {
+    const text = noise(300, 13).toString("hex");
+    const lines = Array.from({ length: 100 }, (_, i) => `${text.slice(0, 350)}${i * 7919}${text.slice(350)}\n`);
+    return edited(Buffer.from(lines.join("")), 1000);
+  }
+  function zeros() {
+    const head = noise(300, 11);
+    const numbers = BigUint64Array.from(noise(8000, 12), it => BigInt(it + 1));
+    const kept = [head.subarray(0, 100), head.subarray(101, 200), head.subarray(201)];
+    return [Buffer.concat([head, Buffer.from(numbers.buffer)]), Buffer.concat([...kept, Buffer.alloc(60000)])];
+  }
+
+  // By level, what zstd 1.5.7 needs. Below level 13, or 16 for more than 256 KB, what it needs at that one.
+  describe.each<[string, () => Buffer[], number, Record<number, number>]>([
+    ["900 bytes lack one in 20", () => edited(start(900), 20), 1.1, { 5: 68, 11: 68, 13: 68, 19: 67 }],
+    ["1800 bytes lack one in 20", () => edited(start(1800), 20), 1.1, { 7: 101, 12: 101, 13: 101, 19: 100 }],
+    ["12000 bytes lack one in 60", () => edited(start(12000), 60), 1.1, { 11: 268, 13: 268, 14: 266, 19: 265 }],
+    ["40000 bytes lack one in 10", () => edited(start(40000), 10), 1.1, { 12: 5814, 13: 5814, 16: 3756, 22: 3756 }],
+    ["40000 bytes lack one in 10, with less effort", () => edited(start(40000), 10), 1.2, { 14: 3884, 15: 3867 }],
+    ["40000 bytes lack one in 20", () => edited(start(40000), 20), 1.1, { 11: 2703, 13: 2703, 14: 1919, 19: 1854 }],
+    [
+      "40000 bytes lack one in 60",
+      () => edited(start(40000), 60),
+      1.1,
+      { 9: 911, 13: 911, 14: 789, 15: 777, 16: 767, 17: 767, 18: 767, 19: 767, 20: 767, 21: 767, 22: 767 },
+    ],
+    ["40000 bytes lack one in 400", () => edited(start(40000), 400), 1.1, { 5: 189, 13: 189, 14: 186, 19: 186 }],
+    ["150000 bytes lack one in 30", () => edited(start(150000), 30), 1.1, { 9: 7654, 13: 7654, 14: 6461, 19: 5391 }],
+    ["270000 bytes lack one in 60", () => edited(start(270000), 60), 1.1, { 15: 5864, 16: 5864, 19: 5167 }],
+    ["records that are alike lack one in 1000", records, 1.1, { 5: 131, 13: 131, 14: 131, 19: 131, 22: 126 }],
+    ["zeros follow two bytes that lack", zeros, 1.1, { 5: 29, 9: 29, 13: 29, 19: 29 }],
+    [
+      "spaces are gone",
+      () => replaced(start(40000), it => it.replaceAll(": ", ":").replaceAll(" {", "{")),
+      1.1,
+      { 5: 1125, 13: 1125, 14: 1101, 19: 1121 },
+    ],
+    [
+      "lines are indented less",
+      () => replaced(indented, it => it.replaceAll("\n ", "\n")),
+      1.15,
+      { 5: 871, 13: 871, 14: 820, 15: 639, 19: 574, 22: 574 },
+    ],
+    ["one in 60 is replaced", () => edited(start(40000), 60, ["?", "!", "~"]), 1.1, { 5: 925, 9: 925, 13: 925 }],
+    [
+      "one in 60 lacks or is replaced",
+      () => edited(start(40000), 60, ["", "?", "", "", "!"]),
+      1.1,
+      { 9: 1120, 13: 1120, 14: 988, 19: 964 },
+    ],
+  ])("%s", (_, versions, slack, sizes) => {
+    let dictionary: Buffer, input: Buffer;
+    beforeAll(() => {
+      [dictionary, input] = versions();
+    });
+    it.each(Object.entries(sizes))("with the old one as the dictionary at level %s", (level, size) => {
+      const frame = zlib.zstdCompressSync(input, { dictionary, params: params(level) });
+      expect(zlib.zstdDecompressSync(frame, { dictionary }).equals(input)).toBe(true);
+      expect(frame.length).toBeLessThan(size * slack);
+    });
+  });
+
+  it.each(Object.entries({ 13: 1727, 14: 1366, 19: 1303 }))("as a stream at level %s", async (level, size) => {
+    const [dictionary, input] = edited(start(40000), 30);
+    const stream = zlib.createZstdCompress({ dictionary, params: params(level) });
+    const output = Array.fromAsync(stream);
+    for (let at = 0; at < input.length; at += 5000) stream.write(input.subarray(at, at + 5000));
+    stream.end();
+    const frame = Buffer.concat(await output);
+    expect(zlib.zstdDecompressSync(frame, { dictionary }).equals(input)).toBe(true);
+    expect(frame.length).toBeLessThan(size * 1.1);
+  });
+
+  it.each(Object.entries({ 13: 1892, 14: 1423, 19: 1433 }))("behind the old one at level %s", (level, size) => {
+    const [old, input] = edited(start(40000), 30);
+    const frame = zstdCompressSync(Buffer.concat([old, input]), { level: +level });
+    expect(zstdDecompressSync(frame).equals(Buffer.concat([old, input]))).toBe(true);
+    expect(frame.length - zstdCompressSync(old, { level: +level }).length).toBeLessThan(size * 1.1);
+  });
+});
+
 describe.each([6, 9, 12, 15, 19])("data of another kind in front makes little difference at level %d", level => {
   const random = noise(1 << 19, 6);
   const repeated = (width: number, times: number) =>

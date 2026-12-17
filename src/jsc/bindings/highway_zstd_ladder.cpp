@@ -98,7 +98,7 @@ struct Prices {
 };
 
 struct Node {
-    // The number of literals since the last match, and the recent distances, negated.
+    // The number of literals since the last match (see `LiteralsBefore`), and the recent distances, negated.
     I32x4 state;
     // 0, and the distances of the matches that can start here, negated.
     I32x4 found;
@@ -848,7 +848,7 @@ static HWY_NOINLINE void Spread(const Chunk& c, size_t from, size_t to)
 // The state after a match of that kind from that node.
 static HWY_INLINE I32x4 After(const Node* node, size_t kind)
 {
-    static constexpr uint32_t kLanes[8][4] = { { 4, 5, 1, 2 }, { 4, 6, 1, 2 }, { 4, 7, 1, 2 }, { 4, 4, 4, 4 }, { 4, 1, 2, 3 }, { 4, 2, 1, 3 }, { 4, 3, 1, 2 }, { 4, 4, 4, 4 } };
+    static constexpr uint32_t kLanes[8][4] = { { 4, 5, 1, 2 }, { 4, 6, 1, 2 }, { 4, 7, 1, 2 }, { 4, 4, 4, 4 }, { 4, 1, 2, 3 }, { 4, 2, 1, 3 }, { 4, 3, 1, 2 }, { 4, 0, 1, 2 } };
 #if HWY_MAX_BYTES >= 32
     alignas(64) static constexpr auto kIndices = Tabulate<8>([](size_t kind) { return uint64_t { kLanes[kind][0] | kLanes[kind][1] << 8 | kLanes[kind][2] << 16 | kLanes[kind][3] << 24 }; });
     const hn::Full256<int32_t> d;
@@ -861,6 +861,12 @@ static HWY_INLINE I32x4 After(const Node* node, size_t kind)
     return As<I32x4>(hn::TwoTablesLookupLanes(d, hn::Load(d, bytes), hn::Load(d, bytes + 16), hn::SetTableIndices(d, &kIndices[16 * kind])).raw);
 #endif
 }
+
+// Where there are none, `Linger` leaves the distance for the last kind of match.
+static HWY_INLINE size_t LiteralsBefore(const Node& node) { return std::max(node.state[0], 0); }
+
+// The distance of the match that has led to `state`, and what can be repeated without literals: last, that distance less one.
+static HWY_INLINE I32x4 RepeatsAfterMatch(I32x4 state) { return Min(state.yzwy + I32x4 { 0, 0, 0, 1 }, I32x4(-1)); }
 
 struct Match {
     size_t len, distance;
@@ -883,7 +889,7 @@ struct Walk {
         match_state = After(reinterpret_cast<Node*>(reinterpret_cast<uint8_t*>(node) - (tag << 2 & kLongest << 5)), tag & 7);
         const I32x4 is_match = by_literal > by_match;
         node->state = is_match ? match_state : literal_state;
-        repeats = is_match ? match_state.yzww : literal_state;
+        repeats = is_match ? RepeatsAfterMatch(match_state) : literal_state;
         w.tags[at] = tag;
         literal_price = by_literal, match_price = by_match & -(1 << kTagBits);
         price = Min(match_price, literal_price);
@@ -923,10 +929,16 @@ static HWY_NOINLINE Match Linger(const Chunk& c, Walk& walk, uint32_t hits, size
     const size_t at = walk.at;
     const uint32_t price = walk.price[0];
     const uint32_t follows_match = w.graph.nodes[at].state[0] == 0;
+    const size_t recent = -w.graph.nodes[at].state[1];
+    if (follows_match)
+        w.graph.nodes[at].state[0] = walk.repeats[3];
     Match repeated = {};
-    for (uint32_t left = hits >> 1 & 7 >> follows_match; left; left &= left - 1) {
+    for (uint32_t left = hits >> 1 & 7; left; left &= left - 1) {
         const uint32_t number = __builtin_ctz(left);
         const size_t distance = -static_cast<ptrdiff_t>(walk.repeats[number + 1]), len = MatchLen(c.r, c.origin + at, distance, kLongest);
+        // Within a run of one byte, the last match may go as far.
+        if (number + follows_match == 3 && MatchLen(c.r, c.origin + at, recent, len) == len)
+            continue;
         const uint32_t base = price + (w.graph.prices.offset[0][(number + 1) / 2] | (4 + number + follows_match));
         const uint32_t* row = w.graph.prices.near[1 + std::min(len, kNear)];
         walk.low = Min(walk.low, Load<U32x8>(row) + base), walk.high = Min(walk.high, Load<U32x8>(row + 8) + base);
@@ -942,7 +954,7 @@ static HWY_NOINLINE Match Linger(const Chunk& c, Walk& walk, uint32_t hits, size
         while ((w.graph.offers[kind][at] >> 8 & 0xFF) != len)
             kind++;
         const size_t distance = repeated.len + 2 >= len ? repeated.distance : -w.graph.nodes[at].found[kind + 1];
-        const size_t whole = std::max<size_t>(MatchLen(c.r, c.origin + at, distance, c.r.end), 4), recent = -w.graph.nodes[at].state[1];
+        const size_t whole = std::max<size_t>(MatchLen(c.r, c.origin + at, distance, c.r.end), 4);
         // A literal and a repeat may go as far.
         if (!follows_match || MatchLen(c.r, c.origin + at, recent, 1) || MatchLen(c.r, c.origin + at + 1, recent, whole) + 3 < whole)
             return { whole, distance };
@@ -991,7 +1003,7 @@ static HWY_NOINLINE Match Parse(const Chunk& c, size_t from, size_t& to, I32x4 s
     constexpr int32_t kFirstPrice = 1 << 24;
     std::fill(w.graph.arrivals + from, w.graph.arrivals + to + kAhead, kNever);
     w.graph.nodes[from].state = state;
-    Walk walk = { kNever, kNever, kNever, kNever, kFirstPrice, kFirstPrice, kNever, state, state, state[0] ? state : state.yzww, from };
+    Walk walk = { kNever, kNever, kNever, kNever, kFirstPrice, kFirstPrice, kNever, state, state, state[0] ? state : RepeatsAfterMatch(state), from };
     walk.repeats[0] = INT32_MIN;
     const uint8_t* bytes = c.r.prefix + static_cast<ptrdiff_t>(c.origin);
     const uint8_t* rows = reinterpret_cast<const uint8_t*>(w.graph.prices.near[1]);
@@ -1086,7 +1098,8 @@ struct Writer {
             HWY_DASSERT(start + 3 <= end && origin + end <= r.end && distance - 1 < std::min<size_t>(origin + start + r.older_len, r.max_distance));
             out[i][0] = literals, out[i][1] = end - start - 3, unmatched += literals;
             const bool is_recent = distance == (recent & -has_literals);
-            uint32_t value = Either(distance == third, 2 + has_literals, distance + 3);
+            uint32_t value = Either(distance + 1 == (recent & (has_literals - 1)), 3u, distance + 3);
+            value = Either(distance == third, 2 + has_literals, value);
             value = Either(distance == second, 1 + has_literals, value);
             out[i][2] = Either(is_recent, 1u, value);
             third = Either(is_recent, third, Either(distance == second, third, second));
@@ -1125,9 +1138,9 @@ static HWY_NOINLINE size_t Retrace(const Chunk& c, Writer& writer, size_t from, 
 {
     Graph& g = c.w.graph;
     size_t first = std::size(g.path_starts), end = first;
-    for (size_t at = to; at - from > static_cast<uint32_t>(g.nodes[at].state[0]);) {
+    for (size_t at = to; at - from > LiteralsBefore(g.nodes[at]);) {
         const uint32_t distance = -g.nodes[at].state[1];
-        at -= g.nodes[at].state[0];
+        at -= LiteralsBefore(g.nodes[at]);
         end -= at > firm;
         g.path_ends[--first] = at, g.path_distances[first] = distance;
         g.path_starts[first] = at -= c.w.tags[at] >> 3 & kLongest;
@@ -1264,7 +1277,8 @@ static HWY_NOINLINE void Recall(Writer& writer, Work& w)
         const size_t repeated = cheaply(at);
         if (at + repeated + 32 > r.end)
             return;
-        Match best = { std::max<size_t>(200, repeated + 8) };
+        const size_t less = r.repeats[0] - 1, shifted = less - 1 < std::min<size_t>(at + r.older_len, r.max_distance) ? MatchLen(r, at, less, r.end) : 0;
+        Match best = { std::max<size_t>(200, std::max(repeated, shifted) + 8) };
         const auto consider = [&](size_t distance) HWY_ATTR {
             if (distance - 1 >= std::min<size_t>(at, r.max_distance) || at + best.len >= r.end)
                 return;
@@ -1630,29 +1644,37 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, int32_t end, size_t cou
         memcpy(list + kSpan, list, count * sizeof(*list));
     const int32_t enough = l.mostly_repeats ? 8 : 16;
     HWY_DASSERT(count + 8 <= kSpan);
+    // Whether what is compared from `end` on is in one run, and where.
+    const ptrdiff_t apart = c.r.older + c.r.older_len - c.r.prefix;
+    const auto is_whole = [&](uint32_t distance) HWY_ATTR { return distance <= c.origin + end || (distance > c.origin + end + 32 && distance <= c.origin + end + c.r.older_len); };
+    const auto source = [&](uint32_t distance) HWY_ATTR { return bytes + end - distance + (distance > c.origin + end ? apart : 0); };
     int32_t covered = end + 3;
     size_t kept = 0;
     for (size_t i = kSpan; i < kSpan + count; i++) {
         int32_t start = starts[i], stop = ends[i], distance = distances[i];
         if (HWY_UNLIKELY(stop < covered) || stop - start < 3)
             continue;
-        if (HWY_LIKELY(end < last && recent <= c.origin + end)) {
-            const uint8_t* next = bytes + end + 1;
-            const uint64_t differences = Differences(next, next - recent) | uint64_t { 1 } << 32, two = differences | differences >> 1;
+        if (HWY_LIKELY(end < last && is_whole(recent))) {
+            const uint8_t *next = bytes + end, *earlier = source(recent);
+            const uint64_t differences = Differences(next + 1, earlier + 1) | uint64_t { 1 } << 32, two = differences | differences >> 1;
             const int32_t gap = l.mostly_repeats && static_cast<uint32_t>(distance) > recent ? __builtin_ctz(~(two | two >> 2) | 4) : 0, needed = std::max(stop - end - 1 - gap, enough / 2);
             if (HWY_UNLIKELY(__builtin_ctzll(differences >> gap) >= std::min(needed - l.mostly_repeats, enough))) {
-                next += gap;
-                if (const int32_t len = CommonLen(next, next - recent, last + 32 - end - gap); len >= 3 && (len + 4 >= needed || (covered == end + 3 && 3 * len >= needed)))
-                    start = end + gap + (next[-1] != next[-1 - static_cast<ptrdiff_t>(recent)]), stop = end + gap + 1 + len, distance = recent, covered = stop + 3, i--;
+                if (const int32_t len = MatchLen(c.r, c.origin + end + gap + 1, recent, last + 32 - end - gap); len >= 3 && (len + 4 >= needed || (covered == end + 3 && 3 * len >= needed)))
+                    start = end + gap + (next[gap] != earlier[gap]), stop = end + gap + 1 + len, distance = recent, covered = stop + 3, i--;
+            }
+            // A byte may have been dropped instead of replaced. That is likely if it has just happened.
+            if (HWY_UNLIKELY(Load<uint32_t>(next) == Load<uint32_t>(earlier + 1)) && recent > 1 && covered != stop + 3) {
+                if (const int32_t len = MatchLen(c.r, c.origin + end, recent - 1, ceiling + 32 - end); len >= (recent + 1 == second ? std::max((stop - end) / 8, 4) : std::max(stop - end, 8)))
+                    start = end, stop = end + len, distance = recent - 1, covered = stop + 3, i--;
             }
         }
         // Those that go further are worth some literals.
         for (const uint32_t other : { recent, second, third }) {
-            if (!kHasTime || covered == stop + 3 || static_cast<uint32_t>(distance) == recent || end >= last || other > c.origin + end)
+            if (!kHasTime || covered == stop + 3 || static_cast<uint32_t>(distance) == recent || end >= last || !is_whole(other))
                 continue;
             const uint8_t* next = bytes + end;
-            if (const uint32_t differences = Differences(next, next - other) & 0xFFFFF; HWY_UNLIKELY(differences < 16)) {
-                const int32_t gap = Log2(2 * differences + 1), len = CommonLen(next + gap, next + gap - other, last + 32 - end - gap);
+            if (const uint32_t differences = Differences(next, source(other)) & 0xFFFFF; HWY_UNLIKELY(differences < 16)) {
+                const int32_t gap = Log2(2 * differences + 1), len = MatchLen(c.r, c.origin + end + gap, other, last + 32 - end - gap);
                 if (len >= 3 && end + gap + len >= stop + 8 * std::max(end + gap - std::max(start, end) - 1, 0))
                     start = end + gap, stop = start + len, distance = other, covered = stop + 3;
             }
@@ -1687,8 +1709,9 @@ static HWY_NOINLINE size_t Follow(const Chunk& c, Writer& writer, size_t first, 
     }
     // Where repeats are common or matches long, and now and then to see if they could be.
     const auto is_below = [&](size_t share) HWY_ATTR { return count * share + kBehind < std::min<size_t>(firm + 64, kSpan); };
-    if (is_below(l.mostly_repeats || c.start / kChunk % 32 < 2 ? 4 : l.offset[0] < 18 ? 16
-                                                                                      : 40))
+    constexpr uint8_t kCheap = 18;
+    if (is_below(l.mostly_repeats || l.offset[1] < kCheap || c.start / kChunk % 32 < 2 ? 4 : l.offset[0] < kCheap ? 16
+                                                                                                                  : 40))
         count = (is_below(16) ? PreferRepeats<true> : PreferRepeats<false>)(c, writer.anchor - c.origin, count, firm + 64);
     // Leaves room for those that follow, and drops those that get too short.
     constexpr int32_t least = 3;

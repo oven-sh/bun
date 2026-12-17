@@ -163,10 +163,26 @@ fn s3_endpoint_without_host(name: &str, value: &[u8]) -> Box<[u8]> {
     .into()
 }
 
+/// The variables that choose a request's proxy and whether its certificate is checked.
+const TRANSPORT_KEYS: [&[u8]; 9] = [
+    b"http_proxy",
+    b"HTTP_PROXY",
+    b"https_proxy",
+    b"HTTPS_PROXY",
+    b"all_proxy",
+    b"ALL_PROXY",
+    b"no_proxy",
+    b"NO_PROXY",
+    b"NODE_TLS_REJECT_UNAUTHORIZED",
+];
+
 pub struct Loader {
     pub map: Map,
     // allocator dropped — global mimalloc (see PORTING.md §Allocators)
     pub(crate) default_files_loaded: EnumSet<DefaultEnvFile>,
+
+    /// The values that the default files gave to `TRANSPORT_KEYS`.
+    default_file_transport: Map,
 
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
@@ -351,6 +367,26 @@ impl Loader {
         let result = self.get(b"NODE_TLS_REJECT_UNAUTHORIZED") != Some(b"0");
         self.reject_unauthorized.set(Some(result));
         result
+    }
+
+    /// The proxy and TLS variables for a registry request: those not from a default `.env*` file.
+    pub fn registry_transport(&self) -> Loader {
+        let mut transport = Loader::init();
+        for key in TRANSPORT_KEYS {
+            if let Some(value) = self.map.get(key)
+                && self.default_file_transport.get(key) != Some(value)
+            {
+                transport.map.put(key, value);
+            }
+        }
+        transport
+    }
+
+    /// Unsets the proxy and TLS variables that a default `.env*` file set.
+    pub fn remove_default_file_transport(&mut self) {
+        for key in self.default_file_transport.map.keys() {
+            self.map.remove(key);
+        }
     }
 
     pub fn get_http_proxy_for(&self, url: &URL<'_>) -> Option<URL<'_>> {
@@ -563,6 +599,7 @@ impl Loader {
         Loader {
             map,
             default_files_loaded: EnumSet::empty(),
+            default_file_transport: Map::init(),
             custom_files_loaded: StringSet::new(),
             quiet: false,
             quiet_loaded_files: false,
@@ -577,6 +614,7 @@ impl Loader {
         Loader {
             map: self.map.clone_with_allocator(),
             default_files_loaded: EnumSet::empty(),
+            default_file_transport: self.default_file_transport.clone_with_allocator(),
             custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: false,
             quiet_loaded_files: false,
@@ -592,6 +630,7 @@ impl Loader {
         Loader {
             map: self.map.clone_with_allocator(),
             default_files_loaded: self.default_files_loaded,
+            default_file_transport: self.default_file_transport.clone_with_allocator(),
             custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
@@ -800,7 +839,13 @@ impl Loader {
         value_buffer: &mut Vec<u8>,
     ) -> crate::Result<()> {
         if dir.has_comptime_query(env_file.name()) {
+            let were_set = TRANSPORT_KEYS.map(|key| self.map.get(key).is_some());
             self.load_env_file::<false>(dir_handle, env_file, value_buffer)?;
+            for (key, was_set) in TRANSPORT_KEYS.into_iter().zip(were_set) {
+                if !was_set && let Some(value) = self.map.get(key) {
+                    self.default_file_transport.put(key, value);
+                }
+            }
             analytics::Features::dotenv_inc();
         }
         Ok(())

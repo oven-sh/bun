@@ -1067,11 +1067,13 @@ impl PackageManager {
 
     /// The proxy settings in the environment.
     pub(crate) fn proxy_settings(&self) -> Option<http::ProxySettings<'static>> {
-        http::ProxySettings::from_env(self.env())
+        http::ProxySettings::from_env(&self.env().registry_transport())
     }
 
     pub fn tls_reject_unauthorized(&self) -> bool {
-        self.env().get_tls_reject_unauthorized()
+        self.env()
+            .registry_transport()
+            .get_tls_reject_unauthorized()
     }
 
     /// Auto-install blocks the JS thread while it waits for a response, so it gives up after 30
@@ -2363,6 +2365,8 @@ pub fn init(
             _ => dot_env::DotEnvFileSuffix::Production,
         };
         env.load(&env_probe_keys, &[], suffix, false)?;
+        // Lifecycle scripts inherit this map, and some run a package manager (`bun x node-gyp`).
+        env.remove_default_file_transport();
     }
     // `bunx` sets these for this command alone. They are removed because lifecycle scripts and the
     // security scanner get a copy of this map.

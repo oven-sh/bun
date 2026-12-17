@@ -1,5 +1,5 @@
-// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, with `--aot` and
-// without, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section.
+// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, or three with
+// `--aot`, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { closeSync, openSync, readSync } from "node:fs";

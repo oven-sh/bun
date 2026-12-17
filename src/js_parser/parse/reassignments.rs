@@ -13,7 +13,7 @@ use crate::p::P;
 #[derive(Default)]
 pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
-    calls_eval: bool,
+    pub(crate) calls_eval: bool,
     gives_var_require_value: bool,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.

@@ -145,19 +145,27 @@ pub(crate) struct Options {
 impl Options {
     /// The value when `argv[*i]` is `<name>=<value>` or `<name>` followed by `<value>`. Exits when it has none.
     fn flag_value(argv: &[&'static ZStr], i: &mut usize, name: &str) -> Option<&'static [u8]> {
-        let value = match argv[*i].as_bytes().strip_prefix(name.as_bytes())? {
-            [] => {
-                *i += 1;
-                argv.get(*i).map_or(b"".as_slice(), |arg| arg.as_bytes())
-            }
-            [b'=', value @ ..] => value,
-            _ => return None,
-        };
+        let value = Self::flag_value_or_empty(argv, i, name)?;
         if value.is_empty() {
             Output::err_generic("{} requires a value", (name,));
             Global::exit(1);
         }
         Some(value)
+    }
+
+    fn flag_value_or_empty(
+        argv: &[&'static ZStr],
+        i: &mut usize,
+        name: &str,
+    ) -> Option<&'static [u8]> {
+        match argv[*i].as_bytes().strip_prefix(name.as_bytes())? {
+            [] => {
+                *i += 1;
+                Some(argv.get(*i).map_or(b"".as_slice(), |arg| arg.as_bytes()))
+            }
+            [b'=', value @ ..] => Some(value),
+            _ => None,
+        }
     }
 
     fn non_empty_package(package: &'static [u8]) -> &'static [u8] {
@@ -273,8 +281,9 @@ impl Options {
                 } else if Global::is_ca_store_flag(positional) {
                     ca_store_flags.push(positional);
                 } else if is_from_bun_options(argv[i])
+                    // `bun add` takes an empty value: it clears the lists.
                     && let Some(excludes) =
-                        Self::flag_value(argv, &mut i, "--minimum-release-age-excludes")
+                        Self::flag_value_or_empty(argv, &mut i, "--minimum-release-age-excludes")
                 {
                     opts.minimum_release_age_excludes.push(excludes);
                 } else if positional == b"--" || is_from_bun_options(argv[i]) {
@@ -1205,7 +1214,6 @@ impl BunxCommand {
         let project_excludes: &[Box<[u8]>] = (config.project.excludes.as_deref())
             .filter(|_| opts.minimum_release_age_excludes.is_empty())
             .unwrap_or_default();
-        Self::exit_if_not_forwardable(project_excludes, gating_project);
         // The spawned `bun add` reads the user's bunfig itself, and a flag overrides that file.
         for (source, gate) in [("user", &config.user), ("project", &config.project)] {
             if let Some(key) = gate.key() {
@@ -1353,16 +1361,24 @@ impl BunxCommand {
             resolved.copy_trailing_sep_from(path);
             resolved
         });
+        // Without an age, no entry exempts a package from anything.
+        if opts.minimum_release_age.is_some()
+            || config.user.age_ms.is_some()
+            || config.project.age_ms.is_some()
+        {
+            Self::exit_if_not_forwardable(project_excludes, gating_project);
+        }
         // `bun add` multiplies the seconds again. A value that overflowed stays infinite there.
         let project_age = (config.project.age_ms).map(|ms| {
             (ms / bun_core::time::MS_PER_S as f64)
                 .min(f64::MAX)
                 .to_string()
         });
+        let project_age = project_age.as_deref().map(str::as_bytes);
         let flags_with_value: Vec<Vec<u8>> = [
             (
                 b"--minimum-release-age=".as_slice(),
-                (opts.minimum_release_age).or(project_age.as_ref().map(String::as_bytes)),
+                (opts.minimum_release_age).or(project_age),
             ),
             (b"--registry=", opts.registry),
             (b"--cafile=", cafile.as_deref().map(ZStr::as_bytes)),

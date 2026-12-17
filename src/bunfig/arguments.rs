@@ -33,9 +33,12 @@ fn exit_code_of_failure(cmd: CommandTag) -> u32 {
 
 /// The XDG specification says to ignore `$XDG_CONFIG_HOME` when it is empty or a relative path.
 fn get_home_config_path() -> Option<Path> {
-    let config_home = (env_var::XDG_CONFIG_HOME.get())
-        .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
-    let dir = [config_home.as_deref(), env_var::HOME.get()]
+    home_config_path(env_var::XDG_CONFIG_HOME.get(), env_var::HOME.get())
+}
+
+fn home_config_path(config_home: Option<&[u8]>, home: Option<&[u8]>) -> Option<Path> {
+    let config_home = config_home.map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
+    let dir = [config_home.as_deref(), home]
         .into_iter()
         .flatten()
         .find(|dir| bun_paths::is_fully_qualified(dir))?;
@@ -151,7 +154,16 @@ pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, 
 
 /// Like [`load_install_section`], but reads the user's global `.bunfig.toml`.
 pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
-    match get_home_config_path() {
+    load_user_install_section_of(env_var::XDG_CONFIG_HOME.get(), env_var::HOME.get())
+}
+
+/// [`load_user_install_section`] as a process reads it that is started with these values of
+/// `$XDG_CONFIG_HOME` and the home directory.
+pub fn load_user_install_section_of(
+    config_home: Option<&[u8]>,
+    home: Option<&[u8]>,
+) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
+    match home_config_path(config_home, home) {
         Some(config_path) => read_install_section(&config_path),
         None => Ok(None),
     }

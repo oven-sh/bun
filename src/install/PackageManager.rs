@@ -1858,12 +1858,17 @@ pub struct BunxConfig {
 }
 
 /// `project` is the directory whose bunfig.toml gates the install, as it does for `bun add` there.
+/// `env` is what the spawned `bun add` starts with: an `.env` file can set `XDG_CONFIG_HOME`.
 pub fn bunx_config(
     env: &dot_env::Loader,
     cwd: &[u8],
     project: &[u8],
 ) -> Result<BunxConfig, bun_bunfig::arguments::UnusableBunfig> {
-    let mut bunfig = bun_bunfig::arguments::load_user_install_section()?.unwrap_or_default();
+    let mut bunfig = bun_bunfig::arguments::load_user_install_section_of(
+        env.get(bun_core::env_var::XDG_CONFIG_HOME.key()),
+        env.get(bun_core::env_var::HOME.key()),
+    )?
+    .unwrap_or_default();
     let user = ReleaseAgeGate::take_from(&mut bunfig);
     let project = bun_bunfig::arguments::load_install_section(project)?
         .map(|mut bunfig| ReleaseAgeGate::take_from(&mut bunfig))

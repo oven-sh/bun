@@ -3959,6 +3959,32 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
       expect(await box.run(["tool"])).toMatchObject(ranNew);
     });
 
+    it.concurrent("an empty --minimum-release-age-excludes in BUN_OPTIONS clears its excludes", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(tenDays, ["tool"])));
+      const env = { ...box.env, BUN_OPTIONS: "--minimum-release-age-excludes=" };
+      expect(await box.run(["tool"], { env })).toMatchObject(ranOld);
+      const tree = `tool@latest+min-age-excludes=${hash("")}+project-${key(tenDays, ["tool"])}`;
+      expect(existsSync(box.tree(tree))).toBe(true);
+    });
+
+    // Without an age the entry exempts nothing, for `bun add` in the project too.
+    it.concurrent("an entry that would be refused is nothing without an age", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(undefined, ["other,tool"])));
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
+      expect(await box.run(["--no-install", "tool"])).toMatchObject({ ...ranNew, stderr: "", requests: [] });
+    });
+
+    // The spawned `bun add` starts with what --env-file sets.
+    it.concurrent("the user's bunfig.toml is the one that the install reads", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, { config: { ".bunfig.toml": bunfig(tenDays) } });
+      writeFileSync(join(box.cwd, ".env.config"), `XDG_CONFIG_HOME=${join(box.dir, "config")}\n`);
+      expect(await box.run(["--env-file=.env.config", "tool"])).toMatchObject(ranOld);
+      expect(existsSync(box.tree(`tool@latest+user-${key(tenDays)}`))).toBe(true);
+    });
+
     // The hash is a part of the names of the trees that users have.
     it.concurrent("is in the name of the tree", async () => {
       using registry = await oldAndNew();

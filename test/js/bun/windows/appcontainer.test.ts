@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
-import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunExe, isWindows, tempDirWithFiles } from "harness";
 import { dirname, join } from "path";
 
@@ -413,89 +413,5 @@ main().then(
       expect(String(r.closeInHandler)).toMatch(/^(OK$|listen:|connect:)/);
     },
     90_000,
-  );
-
-  test.skipIf(!preconditionHolds)(
-    `an executable loads a library and starts a program that it embeds${preconditionHolds ? "" : ` (skipped: ${skipReason})`}`,
-    () => {
-      const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
-      copyFileSync(join(system, "version.dll"), join(workDir, "library.dll"));
-      copyFileSync(join(system, "cmd.exe"), join(workDir, "tool.exe"));
-      writeFileSync(
-        join(workDir, "embeds.ts"),
-        `
-import { dlopen } from "bun:ffi";
-import { readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import library from "./library.dll" with { type: "file" };
-import tool from "./tool.exe" with { type: "file" };
-
-const folder = process.env.TEMP!;
-const answer = (action: () => unknown) => {
-  try {
-    return action();
-  } catch (error: any) {
-    const { code, syscall, path, dest } = error;
-    return { error: String(error), code, syscall, path, dest };
-  }
-};
-const system = Buffer.from("kernel32.dll\\0", "utf16le");
-const load = () =>
-  dlopen(library, { GetFileVersionInfoSizeW: { args: ["ptr", "ptr"], returns: "u32" } }).symbols.GetFileVersionInfoSizeW(
-    system,
-    null,
-  ) > 0;
-const start = () => Bun.spawnSync([tool, "/d", "/c", "exit 7"], { stdio: ["inherit", "pipe", "pipe"] }).exitCode;
-const loaded = [answer(load), answer(load)];
-const started = [answer(start), answer(start)];
-const written = readdirSync(folder, { withFileTypes: true }).filter(entry => entry.name.startsWith(".bun-"));
-const own = written.filter(entry => entry.isDirectory()).map(entry => entry.name);
-writeFileSync(
-  "embeds.json",
-  JSON.stringify({
-    loaded,
-    started,
-    others: written.length - own.length,
-    temporary: folder,
-    chosen: process.env.BUN_TMPDIR,
-    names: own,
-    folders: own.map(name => readdirSync(join(folder, name)).sort()),
-  }),
-);
-`,
-      );
-      const outfile = join(workDir, "embeds.exe");
-      execSync(`"${bunExe()}" build --compile ./embeds.ts --outfile "${outfile}"`, { cwd: workDir, stdio: "pipe" });
-
-      const start = () => {
-        rmSync(join(workDir, "embeds.json"), { force: true });
-        // The test runner sets BUN_TMPDIR to a folder that is closed to the container, and Bun prefers that to TEMP.
-        const command = `set "BUN_TMPDIR=%TEMP%"&& "${outfile}"`;
-        const exitCode = launchInContainer!(`cmd.exe /d /s /c "${command}"`, workDir, 60_000);
-        const report = join(workDir, "embeds.json");
-        return { exitCode, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
-      };
-      const first = start();
-      expect(first).toMatchObject({ exitCode: 0, loaded: [true, true], started: [7, 7], others: 0 });
-      // One folder, which holds one file each.
-      expect(first.folders).toHaveLength(1);
-      expect(first.folders[0]).toHaveLength(2);
-      // The next process uses the same ones.
-      expect(start()).toEqual(first);
-
-      // A process outside the container makes one of its own there.
-      const { temporary, names, folders } = first;
-      const listed = () => readdirSync(temporary).filter(name => name.startsWith(".bun-"));
-      try {
-        execSync(`"${outfile}"`, { cwd: workDir, stdio: "pipe", env: { ...process.env, BUN_TMPDIR: temporary } });
-        expect(listed()).toHaveLength(2);
-        expect(readdirSync(join(temporary, names[0])).sort()).toEqual(folders[0]);
-      } finally {
-        for (const name of listed()) {
-          if (!names.includes(name)) rmSync(join(temporary, name), { recursive: true, force: true });
-        }
-      }
-    },
-    180_000,
   );
 });

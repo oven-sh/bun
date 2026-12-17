@@ -4171,6 +4171,8 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             requirersOfOriginals.append(*file);
     }
 #endif
+    if (evict.all)
+        Bun::IsolatedModuleCache::didUnloadAllModules(vm);
     HashSet<JSC::JSPromise*> awaited;
     WTF::ListHashSet<String> stay;
     for (auto& key : keys) {

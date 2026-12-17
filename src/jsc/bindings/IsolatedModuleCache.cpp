@@ -108,6 +108,12 @@ void IsolatedModuleCache::didUnloadModule(JSC::VM& vm, const WTF::String& key)
         it->value.isModuleUnloaded = true;
 }
 
+void IsolatedModuleCache::didUnloadAllModules(JSC::VM& vm)
+{
+    for (auto& source : WebCore::clientData(vm)->isolationSourceProviderCache.values())
+        source.isModuleUnloaded = true;
+}
+
 void IsolatedModuleCache::didLoadInGraph(Zig::GlobalObject* globalObject, JSModuleGraph* graph, const WTF::String& key)
 {
     // With --isolate=modules each test file has a graph of its own.

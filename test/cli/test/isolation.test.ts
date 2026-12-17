@@ -3144,6 +3144,16 @@ describe.concurrent("a file that was written again after its module was unloaded
       ``,
     ],
     [
+      "vi.resetModules() in the later file",
+      `${write("one")} values.push(${imports});`,
+      `${write("two")} vi.resetModules(); values.push(${imports});`,
+    ],
+    [
+      "vi.resetModules() in the later file and require()",
+      `fs.writeFileSync(cjs, 'exports.value = "one";'); values.push(require(cjs).value);`,
+      `fs.writeFileSync(cjs, 'exports.value = "two";'); vi.resetModules(); values.push(require(cjs).value);`,
+    ],
+    [
       "vi.resetModules() and require()",
       `fs.writeFileSync(cjs, 'exports.value = "one";'); values.push(require(cjs).value); vi.resetModules();`,
       `fs.writeFileSync(cjs, 'exports.value = "two";'); values.push(require(cjs).value);`,

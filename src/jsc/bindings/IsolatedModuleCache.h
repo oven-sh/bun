@@ -84,6 +84,9 @@ public:
     // a program that keeps its modules gets the source that it has loaded, also when the file has changed.
     static void didUnloadModule(JSC::VM&, const WTF::String& key);
 
+    // The same for every cached module, including those that only an earlier test file has loaded, whose registry is gone.
+    static void didUnloadAllModules(JSC::VM&);
+
     // The modules of a `new Bun.ModuleGraph()` are in no registry that stays.
     static void didLoadInGraph(Zig::GlobalObject*, JSModuleGraph*, const WTF::String& key);
 

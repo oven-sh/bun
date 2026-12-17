@@ -4869,6 +4869,8 @@ impl NodeFS {
                 };
 
                 if is_device(stat_.st_mode as Mode) {
+                    // A device that can't be read has no copy.
+                    drop(sys::File::from_fd(sys::open(src, sys::O::RDONLY, 0)?));
                     return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
                 }
                 if !sys::S::ISREG(stat_.st_mode as u32) {

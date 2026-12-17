@@ -97,6 +97,42 @@ describe.skipIf(!isEnabled)("Valkey: OpenTelemetry", () => {
     expect((await collect()).map(s => s.status.message)).toEqual([expect.stringContaining("wrong number"), "ERR"]);
   });
 
+  test("subscribe() has a span, and what a reconnect restores has none", async () => {
+    const [first, second] = [ctx.generateKey("otel-first"), ctx.generateKey("otel-second")];
+    const subscriber = createClient(ConnectionType.TCP);
+    try {
+      const id = await subscriber.send("CLIENT", ["ID"]);
+      const message = Promise.withResolvers<string>();
+      await subscriber.subscribe([first, second], message.resolve);
+      await ctx.redis.send("CLIENT", ["KILL", "ID", String(id)]);
+      while ((await ctx.redis.publish(second, "secret")) === 0);
+      expect(await message.promise).toBe("secret");
+      await subscriber.unsubscribe();
+    } finally {
+      subscriber.close();
+    }
+    const got = (await collect()).filter(s => s.name.includes("SUBSCRIBE"));
+    expect(got.map(s => [s.name, s.attributes["db.query.text"], s.status.code])).toEqual([
+      ["SUBSCRIBE 0", `SUBSCRIBE ${first} ...`, 0],
+      ["UNSUBSCRIBE 0", "UNSUBSCRIBE", 0],
+    ]);
+  });
+
+  test("a subscribe() that the server refuses is an error", async () => {
+    const user = ctx.generateKey("otel-user");
+    await ctx.redis.send("ACL", ["SETUSER", user, "on", "nopass", "+@all", "resetchannels"]);
+    const subscriber = createClient(ConnectionType.TCP);
+    try {
+      await subscriber.send("AUTH", [user, "any"]);
+      await subscriber.subscribe("channel", () => {}).catch(() => {});
+    } finally {
+      subscriber.close();
+      await ctx.redis.send("ACL", ["DELUSER", user]);
+    }
+    const got = (await collect()).filter(s => s.name.includes("SUBSCRIBE"));
+    expect(got.map(s => [s.name, s.status.code, s.attributes["error.type"]])).toEqual([["SUBSCRIBE 0", 2, "NOPERM"]]);
+  });
+
   test("commands issued inside an active span are its children", async () => {
     const redis = ctx.redis;
     const tracer = Bun.otel.tracer("test");

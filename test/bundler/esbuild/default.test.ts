@@ -2898,6 +2898,13 @@ describe.concurrent("bundler", () => {
         run: { file: "out.js", stdout: "root" },
       });
     }
+    itBundled(`default/EntryPointIsAPackageBeforeItsExecutable/${backend}`, {
+      files: { "/tool": `executable`, "/node_modules/tool/index.js": `console.log("package")` },
+      backend,
+      entryPointsRaw: ["tool"],
+      outfile: "out.js",
+      run: { file: "out.js", stdout: "package" },
+    });
     itBundled(`default/EntryPointGlob/${backend}`, {
       files: {
         "/src/a.ts": `console.log("a")`,

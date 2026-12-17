@@ -76,6 +76,7 @@ impl BuildCommand {
             super::compile_command::configure_library(ctx);
         }
 
+        let mut globstar = bun_glob::walk::Globstar::StopsAtSymlinks;
         if ctx.bundler_options.compile && ctx.bundler_options.aot.is_some() {
             if !(user_requested_browser_target
                 && has_only_html_entry_points(&ctx.args.entry_points))
@@ -83,6 +84,7 @@ impl BuildCommand {
                 return super::compile_command::CompileCommand::exec(ctx);
             }
             ctx.bundler_options.aot = None;
+            globstar = bun_glob::walk::Globstar::FollowsSymlinks;
         }
 
         let compile_target = &ctx.bundler_options.compile_target;
@@ -128,9 +130,12 @@ impl BuildCommand {
             ctx.args.clone(),
             None,
         )?);
-        this_transpiler.options.entry_points =
-            bun_bundler::entry_point_globs::expand(&this_transpiler.options.entry_points, None)
-                .into();
+        this_transpiler.options.entry_points = bun_bundler::entry_point_globs::expand(
+            &this_transpiler.options.entry_points,
+            None,
+            globstar,
+        )
+        .into();
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -550,7 +555,11 @@ impl BuildCommand {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                options::default_root_dir(&this_transpiler.options.entry_points)
+                let entry_points = &this_transpiler.options.entry_points;
+                match ctx.bundler_options.library {
+                    true => options::default_root_dir_of_library(entry_points),
+                    false => options::default_root_dir(entry_points),
+                }
             };
 
             // `bun_sys::Dir` is the owning RAII

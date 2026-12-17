@@ -577,17 +577,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
                         TsIdentKind::Normal => {
+                            let ident = self.lexer.identifier;
+                            self.lexer.next()?;
                             if GET_METADATA {
-                                let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident);
-                                self.note_metadata_use(find_result.r#ref);
+                                // In "x is boolean", "x" is a parameter and not a type
+                                let metadata = if self.lexer.is_contextual_keyword(b"is")
+                                    && !self.lexer.has_newline_before
+                                {
+                                    Metadata::MBoolean
+                                } else {
+                                    let ref_ = self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref;
+                                    self.note_metadata_use(ref_);
+                                    Metadata::MIdentifier(ref_)
+                                };
                                 **result
                                     .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MIdentifier(find_result.r#ref);
+                                    .expect("infallible: GET_METADATA implies Some") = metadata;
                             }
-
-                            self.lexer.next()?;
                         }
                     }
 
@@ -1535,7 +1541,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let result: Result<(), Error> = (|| {
             self.lexer.expect(T::TColon)?;
             self.skip_typescript_return_type()?;
-            self.parse_arrow_body(&mut [], &mut data, true)?;
+            self.parse_arrow_body(&mut [], &mut data)?;
             // The ":" that pairs with the "?"
             self.lexer.expect(T::TColon)?;
             Ok(())

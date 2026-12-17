@@ -1108,6 +1108,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
         p.prepare_for_visit_pass();
+        p.scan_for_hidden_module(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }
@@ -1115,7 +1116,9 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.last_expr_stmt =
                 stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
-        if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
+        if (p.options.is_entry_point || !p.options.bundle)
+            && (p.should_mangle() || p.infers_pure_calls())
+        {
             p.keep_last_calls(stmts);
             p.last_calls.sort_numbers();
         }
@@ -1210,6 +1213,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             // `exports.x = ...` only becomes an ES export as a top-level statement.
             p.deoptimize_common_js_named_exports();
         }
+        p.scan_for_rebound_exports(stmts);
 
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this
@@ -1655,8 +1659,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         let module_escapes = p.symbols.as_slice()[p.module_ref.inner_index() as usize]
             .use_count_estimate
             > p.module_exports_rewrite_count;
-        p.commonjs_module_exports_assigned_deoptimized |=
-            module_escapes && p.why_es_module().is_none();
+        let may_replace_exports = module_escapes && p.why_es_module().is_none();
 
         if p.should_unwrap_commonjs_to_esm() {
             if !p.imports_to_convert_from_require.as_slice().is_empty() {
@@ -1772,6 +1775,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
             }
         }
+
+        p.commonjs_module_exports_assigned_deoptimized |= may_replace_exports && !force_esm;
 
         if parts.len() < 4 && parts.len() > 0 && p.options.features.unwrap_commonjs_to_esm {
             // Specially handle modules shaped like this:
@@ -1897,6 +1902,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         // the assignment and the file needs no wrapper (`convert_stmts_for_chunk` undoes it).
         if p.options.features.unwrap_commonjs_to_esm
             && p.unwrap_all_requires
+            && !p.is_module_hidden
             && !p.options.is_entry_point
             && !p.has_es_module_syntax
             && p.commonjs_named_exports.count() == 0

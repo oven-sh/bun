@@ -405,6 +405,21 @@ describe("bundler", () => {
       run: { stdout: "1 undefined undefined undefined 1," },
     });
   }
+  itBundled("packagejson/BrowserDisabledReExportedFromSharedChunk", {
+    files: {
+      "/entry.js": /* js */ `
+        import { ok, serve } from "./index.js"
+        export { serve }
+        console.log(ok, serve, JSON.stringify(Object.entries(await import("./index.js"))))
+      `,
+      "/index.js": `export { serve } from "./server.js"; export const ok = 1`,
+      "/server.js": `export let serve`,
+      "/package.json": `{ "browser": { "./server.js": false } }`,
+    },
+    splitting: true,
+    outdir: "/out",
+    run: { stdout: `1 undefined [["ok",1],["serve",null]]` },
+  });
   itBundled("packagejson/BrowserDisabledCanBeCalled", {
     files: {
       "/entry.js": `const extend = require("./streams"); console.log(extend(1), require("./streams")(1))`,

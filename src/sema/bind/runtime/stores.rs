@@ -234,7 +234,8 @@ pub(super) fn is_object_of_read(hir: &File<'_>, bound: &BoundBuilder, object: Ex
     }
 }
 
-fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
+#[inline]
+pub fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
     match hir[statement].kind {
         StmtKind::Expr(_) => true,
         StmtKind::If { test, .. }

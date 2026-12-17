@@ -118,6 +118,26 @@ describe("bundler", () => {
     drop: ["console", "Bun.inspect"],
     run: { stdout: "undefined undefined undefined\nundefined undefined undefined 1" },
   });
+  itBundled("drop/ComputedKeyEndsThePath", {
+    files: {
+      "/a.js": /* js */ `
+        const { log } = console, key = JSON.parse('"log"');
+        console.queues = { log: [] };
+        log(typeof console[key].toString(), console.queues[key].push(1), typeof console[Symbol.asyncIterator]().next);
+        console[Symbol["asyncIterator"]]().next;
+        (Symbol => console[Symbol.asyncIterator](REMOVE))({ asyncIterator: key });
+        log(console[key].call(console, REMOVE), console[key].apply(console, REMOVE), console[key].bind(console)());
+      `,
+    },
+    dce: true,
+    drop: ["console"],
+    run: { stdout: "string 1 function\nundefined undefined undefined" },
+  });
+  itBundled("drop/KeyThatIsNotASCII", {
+    files: { "/a.js": `console.log(logger["é"].info(missing));` },
+    drop: ["logger"],
+    run: { stdout: "undefined" },
+  });
   itBundled("drop/BoundFunctionDoesNothing", {
     files: {
       "/a.js": /* js */ `

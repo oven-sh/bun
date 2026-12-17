@@ -405,6 +405,23 @@ describe("a Dir reads the directory that opendir opened", () => {
     expect(await readsAfterFirst({ bufferSize: 4 })).toBeLessThan(50);
   });
 
+  // With a `bufferSize` of 1 every read asks the handle of the Dir for its entry. What one read of the operating
+  // system gave and a read did not take is there for the next one, whether the thread pool or the caller makes it.
+  it.skipIf(!isLinux).concurrent("goes on where the read before it stopped, on the thread pool or not", async () => {
+    const tree: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) tree[Buffer.alloc(200, "f").toString() + i] = "";
+    using root = tempDir("dir-read-by-read", tree);
+    const dir = await fs.promises.opendir(String(root), { bufferSize: 1 });
+    const seen = [(await dir.read())!.name];
+    for (const name of Object.keys(tree)) fs.unlinkSync(path.join(String(root), name));
+    let entry: fs.Dirent | null;
+    while ((entry = seen.length % 2 ? await dir.read() : dir.readSync()) !== null) seen.push(entry.name);
+    await dir.close();
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.length).toBeGreaterThan(2);
+    expect(seen.length).toBeLessThan(50);
+  });
+
   it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {
     using root = tempDir("dir-descriptors", { "1.txt": "", "2.txt": "", "3.txt": "", nested: { "4.txt": "" } });
     const { result, exitCode } = await runCase("descriptors", String(root));

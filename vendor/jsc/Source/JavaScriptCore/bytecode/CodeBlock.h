@@ -301,6 +301,7 @@ public:
     void getICStatusMap(ICStatusMap& result);
     
 #if ENABLE(JIT)
+    RefPtr<BaselineJITCode> sharedBaselineCode();
     void setupWithUnlinkedBaselineCode(Ref<BaselineJITCode>);
 
     static constexpr ptrdiff_t offsetOfJITData() { return OBJECT_OFFSETOF(CodeBlock, m_jitData); }

@@ -173,6 +173,7 @@ void emitTakeFunctionResumeJob(StubAssembler& jit, const HeadJobRegisters& regis
     jit.load64(argumentOfJob(slot, 2), saved);
     jit.load32(Address(saved, JSCell::structureIDOffset()), scratch);
     isLeftToJobLoop.append(jit.branch32(CCallHelpers::NotEqual, scratch, Address(instanceGPR, AOT_INSTANCE_OFFSET(coroutines.savedFrameHeader))));
+    isLeftToJobLoop.append(jit.branchTest32(CCallHelpers::Zero, Address(saved, SavedFrame::offsetOfLiveSlotMapOffsetPlusOne())));
     emitPutAsyncContextOfJobInPlace(jit, argumentOfJob(slot, 3), scratch, value, isLeftToJobLoop);
     jit.load64(argumentOfJob(slot, 1), value);
     emitDequeueHeadJobAndPrefetch(jit, queue, scratch, PrefetchedJobs::FunctionResumes);

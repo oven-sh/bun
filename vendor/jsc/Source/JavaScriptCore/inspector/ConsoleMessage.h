@@ -33,6 +33,7 @@
 #include "ConsoleTypes.h"
 #include "Strong.h"
 #include <wtf/Forward.h>
+#include <wtf/Function.h>
 #include <wtf/Logger.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
@@ -64,7 +65,7 @@ public:
     JS_EXPORT_PRIVATE ConsoleMessage(MessageSource, MessageType, MessageLevel, Vector<JSONLogValue>&&, JSC::JSGlobalObject*, unsigned long requestIdentifier = 0, WallTime timestamp = { });
     JS_EXPORT_PRIVATE ~ConsoleMessage();
 
-    void addToFrontend(ConsoleFrontendDispatcher&, InjectedScriptManager&, bool generatePreview);
+    void addToFrontend(ConsoleFrontendDispatcher&, InjectedScriptManager&, bool generatePreview, NOESCAPE const Function<bool()>& shouldSend = nullptr);
     void updateRepeatCountInConsole(ConsoleFrontendDispatcher&);
 
     MessageSource source() const { return m_source; }

@@ -237,6 +237,7 @@ private:
     std::optional<SavedFrameMap> liveSlotMap(uint32_t offsetPlusOne) const;
     template<typename Visitor> NEVER_INLINE static void visitFieldsListedByLongMap(SavedFrame*, Visitor&, uint32_t version);
     std::optional<uint32_t> narrowReferenceAt(uint32_t narrowLocation) const;
+    JSCell* cellIn(uint64_t word) const;
     void settle(JSGlobalObject*, VM&, JSValue, bool isRejected);
     uint32_t combinatorIndex() const { return static_cast<uint32_t>(m_continuation) - static_cast<uint32_t>(Continuation::CombinatorElement); }
 
@@ -300,6 +301,13 @@ ALWAYS_INLINE std::optional<uint32_t> SavedFrame::narrowReferenceAt(uint32_t nar
     return static_cast<uint32_t>(isInUpperHalf(narrowLocation) ? *word >> 32 : *word);
 }
 
+// A narrow reference of zero widens to the base of the cage, where no cell lies.
+ALWAYS_INLINE JSCell* SavedFrame::cellIn(uint64_t word) const
+{
+    JSValue value = JSValue::decode(static_cast<EncodedJSValue>(word));
+    return value && value.isCell() && word != cageBaseOf(this) ? value.asCell() : nullptr;
+}
+
 template<typename Visitor>
 ALWAYS_INLINE void SavedFrame::visitFields(SavedFrame* saved, Visitor& visitor)
 {
@@ -338,9 +346,8 @@ ALWAYS_INLINE void SavedFrame::visitFields(SavedFrame* saved, Visitor& visitor)
         const uint64_t* endOfWords = saved->words() + lastLocation;
         for (; locations; locations &= locations - 1) {
             unsigned location = ctz(locations);
-            JSValue value = JSValue::decode(static_cast<EncodedJSValue>(location == locationInRegister ? saved->m_preservedRegister : endOfWords[-static_cast<ptrdiff_t>(location)]));
-            if (value && value.isCell())
-                cells[numberOfCells++] = value.asCell();
+            if (JSCell* cell = saved->cellIn(location == locationInRegister ? saved->m_preservedRegister : endOfWords[-static_cast<ptrdiff_t>(location)]))
+                cells[numberOfCells++] = cell;
         }
     }
     WTF::loadLoadFence();
@@ -366,9 +373,8 @@ NEVER_INLINE void SavedFrame::visitFieldsListedByLongMap(SavedFrame* saved, Visi
             std::optional<uint64_t> word = saved->wordAt(location);
             if (!word)
                 return false;
-            JSValue value = JSValue::decode(static_cast<EncodedJSValue>(*word));
-            if (value && value.isCell())
-                cells.append(value.asCell());
+            if (JSCell* cell = saved->cellIn(*word))
+                cells.append(cell);
             return true;
         });
         return hasAllValues && map->forEachNarrowReference([&](uint32_t narrowLocation) {

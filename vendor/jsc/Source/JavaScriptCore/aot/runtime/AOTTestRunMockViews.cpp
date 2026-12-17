@@ -577,7 +577,11 @@ void Modules::bringBackLinks(const LinksBeforeLoad& before, LinksOfLoad links)
         didGiveUpMomentLinked(m_momentsLoadedAnew.get(module).moment);
         if (moment) {
             m_momentsLoadedAnew.set(module, *moment);
-            m_earlierMomentsLoadedAnew.find(module)->value.removeLast();
+            auto earlier = m_earlierMomentsLoadedAnew.find(module);
+            bool hasEarlierMoment = earlier != m_earlierMomentsLoadedAnew.end() && !earlier->value.isEmpty();
+            ASSERT(hasEarlierMoment);
+            if (hasEarlierMoment)
+                earlier->value.removeLast();
         } else
             m_momentsLoadedAnew.remove(module);
     }

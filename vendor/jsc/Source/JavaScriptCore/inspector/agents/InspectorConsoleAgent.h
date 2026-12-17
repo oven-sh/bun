@@ -99,7 +99,8 @@ protected:
     const UniqueRef<ConsoleFrontendDispatcher> m_frontendDispatcher;
     const Ref<ConsoleBackendDispatcher> m_backendDispatcher;
 
-    Vector<std::unique_ptr<ConsoleMessage>> m_consoleMessages;
+    Vector<std::shared_ptr<ConsoleMessage>> m_consoleMessages;
+    unsigned m_clearCount { 0 };
     int m_expiredConsoleMessageCount { 0 };
     HashMap<String, unsigned> m_counts;
     HashMap<String, MonotonicTime> m_times;

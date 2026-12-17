@@ -13,6 +13,7 @@
 #include "AOTConversionEmitter.h"
 #include "AOTElementAccessEmitter.h"
 #include "AOTOperationContext.h"
+#include "AOTTypeTestEmitter.h"
 #include <algorithm>
 #include <bit>
 #include <ranges>
@@ -212,8 +213,12 @@ bool InterleavingFinder::findDependentOperations()
                 m_found.readsBeforeRow.append({ value, *stream });
                 continue;
             }
-            if (operation.opcode == Opcode::CheckProof)
+            if (operation.opcode == Opcode::CheckProof) {
+                Representation form = representationOf(operation.valueOperand());
+                if (!operation.isLeftToTestBehind() && form != Representation::JSValue && !numberRepresentations.contains(form) && !optionalRepresentations.contains(form))
+                    return false;
                 continue;
+            }
             if (!operation.traits().isPure())
                 return false;
         }
@@ -531,6 +536,11 @@ void CodeGenerator::generateNextRow(const Interleaving& nest, LBasicBlock isNoRo
         m_out.branch(condition, normalEdge(holds), normalEdge(isNoRow));
         m_out.appendTo(holds);
     };
+    auto requireType = [&](Operand operand, TypeID from, TypeID to) {
+        TypeTestEmitter& tests = emitter<TypeTestEmitter>();
+        if (!inputs().types.isSubset(from, to))
+            require(tests.emitBoolean(operand, tests.planFor(from, operand.representation, to)).value());
+    };
     for (BlockID block : nest.blocksBeforeRow) {
         for (ValueID value : code().valuesOf(block)) {
             if (!nest.dependentOperations.contains(value))
@@ -556,11 +566,17 @@ void CodeGenerator::generateNextRow(const Interleaving& nest, LBasicBlock isNoRo
                 require(m_out.below(index.value(), length));
                 LValue element = m_out.loadDouble(emitter<ElementAccessEmitter>().doubleElement(storage, index.value()));
                 require(m_out.doubleEqual(element, element));
+                requireType(Number(element), TypeTable::number, inputs().types.intersectionOf(typeIDOf(value), TypeTable::number));
                 m_values[value.index()] = emitter<ConversionEmitter>().box(context, Operand(Number(element)), typeOf(value)).value();
                 addressesRead.append(m_out.add(storage, m_out.shl(index.value(), 3)));
                 if (m_checksAllocation) [[unlikely]]
                     m_out.clearDeclaredAccesses();
                 continue;
+            }
+            if (operation.opcode == Opcode::CheckProof && !operation.isLeftToTestBehind()) {
+                ValueContext context(block, value, operation, nullptr);
+                SetForScope<const OperationContext*> whileChecking(m_operation, &context);
+                requireType(get(operation.valueOperand()), operation.typeWithoutProof(), operation.checkedType());
             }
             if (operation.opcode == Opcode::CheckProof || operation.opcode == Opcode::LoopHint)
                 continue;
@@ -742,6 +758,18 @@ void CodeGenerator::layOutInterleaved(const CountedLoop& loop, Interleaving& nes
             LValue greatest = m_out.add(m_out.add(wide(entry[held.indexOfParameter]), held.step > 0 ? numberOfIterations : m_out.constInt64(0)), m_out.constInt64(held.offset - (held.step > 0 ? 1 : 0)));
             return m_out.lessThan(greatest, m_out.zeroExt(get(held.length).value, Machine::Int64));
         };
+        for (const ElementStream& stream : nest.streams) {
+            auto hasSameElements = [&](const ElementStream& other) {
+                return other.storage == stream.storage && other.indexOfParameter == stream.indexOfParameter && other.offset == stream.offset;
+            };
+            if (&stream != std::ranges::find_if(nest.streams, hasSameElements))
+                continue;
+            LValue length = m_out.zeroExt(m_out.load32(get(stream.storage).value, heaps().Butterfly_publicLength), Machine::Int64);
+            require(m_out.belowOrEqual(numberOfIterations, length));
+            LValue lastStart = m_out.sub(length, numberOfIterations);
+            for (const Values& entry : entries)
+                require(m_out.belowOrEqual(m_out.add(entry[stream.indexOfParameter], m_out.constInt64(stream.offset)), lastStart));
+        }
         for (const Values& entry : entries) {
             bool isTestedByLastVersion = nest.rowsAreEvenlySpaced && &entry != &entries.last();
             for (const SteppedIndex& held : loop.steppedIndexes) {

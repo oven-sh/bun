@@ -1225,7 +1225,7 @@ void Modules::retireRecordsOfSettledLoads()
     m_levelsOfLoads.removeIf([&](auto& entry) {
         return hasGraphRun(*entry.value);
     });
-    if (m_instance.vm->synchronousModuleQueue() || m_innermostEvaluation || m_rootWhoseFilesRun || m_rootAwaitingLoader || m_moduleWithDeferredJobs || !m_levelsOfLoads.isEmpty() || !m_queuedFetches.isEmpty())
+    if (isGraphRunning() || isLoaderVisitingModule() || m_moduleWithDeferredJobs || !m_levelsOfLoads.isEmpty() || !m_queuedFetches.isEmpty())
         return;
     if (!m_firstModuleRequestedByHost || status(*m_firstModuleRequestedByHost) < ModuleStatus::Evaluating)
         return;
@@ -4667,9 +4667,10 @@ void Modules::createDynamicExports(ModuleID module, JSCellButterfly*& names, JSO
             instance = currentInstance(module);
         isDecidedByLinks = hasOutdatedStarLink(module, instance);
     }
-    Vector<DynamicExport> dynamicExports = isDecidedByLinks ? collectStarExports(module, instance) : collectDynamicExports(module);
+    DynamicExportList collected = isDecidedByLinks ? collectStarExports(module, instance) : collectDynamicExports(module);
     RETURN_IF_EXCEPTION(scope, void());
-    if (!dynamicExports.isEmpty()) {
+    std::span<const DynamicExport> dynamicExports = collected.span();
+    if (!dynamicExports.empty()) {
         capturedValues = createTableOfExports();
         names = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, dynamicExports.size());
     }
@@ -5386,16 +5387,11 @@ ModuleID Modules::textRequiredInPlaceOf(ModuleID module)
         if (required && moduleFormOf(*required) == file)
             path = m_table.fullPath(*required);
     }
-    // It leaves a path in the require cache, where only the import of a CommonJS module looks.
-    bool looksInRequireCache = data(file).kind == ModuleKind::CommonJs && !data(file).isImportedAsESModule();
-    for (ASCIILiteral mark : { "?text"_s, "?file"_s }) {
-        std::optional<ModuleID> form = m_table.findForm(path, mark);
-        bool sharesEntry = form && data(*form).kind == ModuleKind::Data && data(*form).requireResult == RequireResult::NamespaceIfImported;
-        // What an import has loaded under a type has an entry of its own in the loader, also where a require() is answered with it.
-        if (sharesEntry && wasRequired(*form) && loadedIfExists(*form)->isKeptByRequire)
-            return looksInRequireCache || mark == "?text"_s ? *form : module;
-    }
-    return module;
+    // The path that require(file, { type: "file" }) leaves in the require cache answers no import.
+    std::optional<ModuleID> form = m_table.findForm(path, "?text"_s);
+    bool sharesEntry = form && data(*form).kind == ModuleKind::Data && data(*form).requireResult == RequireResult::NamespaceIfImported;
+    // What an import has loaded under a type has an entry of its own in the loader, also where a require() is answered with it.
+    return sharesEntry && wasRequired(*form) && loadedIfExists(*form)->isKeptByRequire ? *form : module;
 }
 
 JSPromise* Modules::importModuleItselfWithoutLoader(ModuleID module)
@@ -6496,13 +6492,16 @@ JSPromise* Modules::startImport(ModuleID module, std::optional<int64_t> referrer
         bool isCalledByProgram = caller == ImportCaller::CompiledCode;
         bool hasBegun = status(module) >= ModuleStatus::Evaluating || status(fileOf(module)) >= ModuleStatus::Evaluating;
         bool isNoPartOfLoad = isCalledByProgram && !m_loadsModulesIndividually && !(isCommonJSModuleOrFacade(module) && (hasBegun || data(fileOf(module)).isImportableDuringEvaluation()));
-        SetForScope noSynchronousLoad(vm.m_suspendedSynchronousModuleQueue, isNoPartOfLoad ? vm.m_synchronousModuleQueue : vm.m_suspendedSynchronousModuleQueue);
+        std::optional<SetForScope<VM::SynchronousModuleQueue*>> noSynchronousLoad;
+        if (isNoPartOfLoad)
+            noSynchronousLoad.emplace(vm.m_suspendedSynchronousModuleQueue, vm.m_synchronousModuleQueue);
         if (isCalledByProgram && (!isBuiltinModule || isBuiltinModuleThatLoaderHas) && loaderOnlyHandsOverNamespace(module)) {
             JSPromise* promise = promiseForCaller();
             if (promise->isThenFastAndNonObservable()) [[likely]] {
                 if (activeMock(module)) [[unlikely]]
                     recordMockedImport(promise, module);
                 if (wasHeldForBody) [[unlikely]] {
+                    noSynchronousLoad.reset();
                     didRunFirstImportStep(promise);
                     finishImportOfEvaluatedModule(promise, module, { });
                     RETURN_IF_EXCEPTION(scope, rejectedPromiseWithPendingException(realm, scope));
@@ -6529,6 +6528,7 @@ JSPromise* Modules::startImport(ModuleID module, std::optional<int64_t> referrer
         bool isFetchedByCall = isCalledByProgram && text == ImportSourceState::MayArriveLater && isNotLoaded(module) && isTestRun() && !loader()->registryEntry(moduleKey(module));
         std::optional<ModuleID> refetchedFile = isRefetchedByImport(module) ? std::optional(fileOf(module)) : std::nullopt;
         JSPromise* loaded = askLoaderForImport(module, referrerAsyncOrder, isCalledByProgram || refetchedFile ? nullptr : promiseOfCaller);
+        noSynchronousLoad.reset();
         RETURN_IF_EXCEPTION(scope, rejectedPromiseWithPendingException(realm, scope));
         if (ModuleRecord* record = isFetchedByCall ? recordIfExists(module) : nullptr)
             record->setMomentFetched(vm.aotState().momentOfLoads);
@@ -7380,6 +7380,7 @@ void Modules::appendRequestsForLoader(ModuleID module, ModuleRecord* record, Mod
     countLoaderStep();
     if (!isLoadedWithRequests(module) || !record->requestedModules().isEmpty())
         return;
+    SetForScope isAppendingRequests(m_isAppendingRequests, true);
     if (m_loadsWithoutCells->hasRequests(module)) {
         scope.release();
         m_loadsWithoutCells->tryLoadRequests(module, record, load);
@@ -11633,8 +11634,11 @@ auto ModuleRecord::storedResolution(UniquedStringImpl* exportName) -> const Reso
 
 void ModuleRecord::storeResolution(UniquedStringImpl* exportName, const Resolution& resolution)
 {
-    if (Modules::StoredResolutions* answers = modules().answersKept())
-        answers->resolutions.add({ this, exportName }, resolution);
+    Modules::StoredResolutions* answers = modules().answersKept();
+    if (!answers || !answers->resolutions.add({ this, exportName }, resolution).isNewEntry)
+        return;
+    answers->recordsOfResolutions.append(this);
+    answers->recordsOfResolutions.append(resolution.moduleRecord);
 }
 
 void ModuleRecord::appendDynamicStarTargets(StarExportTargets& targets)

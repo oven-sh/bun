@@ -3708,6 +3708,8 @@ public:
         sourceCode.m_endOffset = m_endOffset;
     }
 
+    int64_t length() const { return static_cast<int64_t>(m_endOffset) - m_startOffset; }
+
 private:
     CachedRefPtr<CachedSourceProvider> m_provider;
     int m_startOffset;
@@ -5299,6 +5301,14 @@ public:
         key.m_functionConstructorParametersEndPosition = m_functionConstructorParametersEndPosition;
     }
 
+    bool scalarsMatch(const SourceCodeKey& key) const
+    {
+        return m_hash == key.hash()
+            && m_sourceCode.length() == static_cast<int64_t>(key.length())
+            && m_flags == key.m_flags.m_flags
+            && m_functionConstructorParametersEndPosition == key.m_functionConstructorParametersEndPosition;
+    }
+
 private:
     CachedUnlinkedSourceCode m_sourceCode;
     CachedString m_name;
@@ -5310,7 +5320,8 @@ private:
 class GenericCacheEntry {
 public:
     uint32_t* payloadSizeSlot() { return &m_payloadSize; }
-    bool decode(Decoder&, std::pair<SourceCodeKey, UnlinkedCodeBlock*>&) const;
+    bool headerMatches(size_t payloadSize, const SourceCodeKey&) const;
+    UnlinkedCodeBlock* decodeCodeBlock(Decoder&, const SourceCodeKey&) const;
     bool decode(Decoder&, SourceCodeKey&) const;
     bool isStillValid(Decoder&, const SourceCodeKey&, CachedCodeBlockTag) const;
 
@@ -5348,12 +5359,12 @@ protected:
 
     NODELETE CachedCodeBlockTag tag() const { return m_tag; }
 
-    bool isUpToDate(Decoder& decoder) const
+    bool isUpToDate(size_t payloadSize) const
     {
         if (m_cacheVersion != currentCacheVersion())
             return false;
         // A payload cut short (a partial write, a truncated file) is not this payload.
-        if (!m_payloadSize || decoder.size() < m_payloadSize)
+        if (!m_payloadSize || payloadSize < m_payloadSize)
             return false;
         // BytecodeGenerator numbers a code block's locals after the LLInt/baseline callee-save area, so its size is baked into the bytecode.
         if (m_reservedCalleeLocals != CodeBlock::llintBaselineCalleeSaveSpaceAsVirtualRegisters())
@@ -5394,13 +5405,14 @@ private:
         return decodedKey == key;
     }
 
-    bool decode(Decoder& decoder, std::pair<SourceCodeKey, UnlinkedCodeBlockType*>& result) const
+    UnlinkedCodeBlockType* decodeCodeBlock(Decoder& decoder, const SourceCodeKey& key) const
     {
         ASSERT(tag() == CachedCodeBlockTypeImpl<UnlinkedCodeBlockType>::tag);
         SourceCodeKey decodedKey;
         m_key.decode(decoder, decodedKey);
-        result = { WTF::move(decodedKey), m_codeBlock.decode(decoder) };
-        return true;
+        if (decodedKey != key)
+            return nullptr;
+        return m_codeBlock.decode(decoder);
     }
 
     bool decode(Decoder& decoder, SourceCodeKey& key) const
@@ -5416,28 +5428,37 @@ private:
 static_assert(alignof(CacheEntry<UnlinkedProgramCodeBlock>) <= alignof(std::max_align_t));
 static_assert(alignof(CacheEntry<UnlinkedModuleProgramCodeBlock>) <= alignof(std::max_align_t));
 
-bool GenericCacheEntry::decode(Decoder& decoder, std::pair<SourceCodeKey, UnlinkedCodeBlock*>& result) const
+bool GenericCacheEntry::headerMatches(size_t payloadSize, const SourceCodeKey& key) const
 {
-    if (!isUpToDate(decoder))
+    if (!isUpToDate(payloadSize))
         return false;
 
     switch (m_tag) {
     case CachedCodeBlockTag::CachedProgramCodeBlockTag:
-        return std::bit_cast<const CacheEntry<UnlinkedProgramCodeBlock>*>(this)->decode(decoder, reinterpret_cast<std::pair<SourceCodeKey, UnlinkedProgramCodeBlock*>&>(result));
+        return key.scriptMode() == JSParserScriptMode::Classic && std::bit_cast<const CacheEntry<UnlinkedProgramCodeBlock>*>(this)->m_key.scalarsMatch(key);
     case CachedCodeBlockTag::CachedModuleCodeBlockTag:
-        return std::bit_cast<const CacheEntry<UnlinkedModuleProgramCodeBlock>*>(this)->decode(decoder, reinterpret_cast<std::pair<SourceCodeKey, UnlinkedModuleProgramCodeBlock*>&>(result));
+        return key.scriptMode() == JSParserScriptMode::Module && std::bit_cast<const CacheEntry<UnlinkedModuleProgramCodeBlock>*>(this)->m_key.scalarsMatch(key);
     case CachedCodeBlockTag::CachedBuiltinFunctionTag:
     case CachedCodeBlockTag::CachedEvalCodeBlockTag:
         // We do not cache eval code blocks
-        RELEASE_ASSERT_NOT_REACHED();
+        break;
     }
-    RELEASE_ASSERT_NOT_REACHED();
     return false;
+}
+
+UnlinkedCodeBlock* GenericCacheEntry::decodeCodeBlock(Decoder& decoder, const SourceCodeKey& key) const
+{
+    if (!headerMatches(decoder.size(), key))
+        return nullptr;
+
+    if (m_tag == CachedCodeBlockTag::CachedProgramCodeBlockTag)
+        return std::bit_cast<const CacheEntry<UnlinkedProgramCodeBlock>*>(this)->decodeCodeBlock(decoder, key);
+    return std::bit_cast<const CacheEntry<UnlinkedModuleProgramCodeBlock>*>(this)->decodeCodeBlock(decoder, key);
 }
 
 bool GenericCacheEntry::decode(Decoder& decoder, SourceCodeKey& key) const
 {
-    if (!isUpToDate(decoder))
+    if (!isUpToDate(decoder.size()))
         return false;
 
     switch (m_tag) {
@@ -5456,7 +5477,7 @@ bool GenericCacheEntry::decode(Decoder& decoder, SourceCodeKey& key) const
 
 bool GenericCacheEntry::isStillValid(Decoder& decoder, const SourceCodeKey& key, CachedCodeBlockTag tag) const
 {
-    if (!isUpToDate(decoder))
+    if (!isUpToDate(decoder.size()))
         return false;
 
     switch (tag) {
@@ -5498,11 +5519,16 @@ public:
         m_lineStarts.encode(encoder, source.provider()->lineStartsForBytecode());
     }
 
+    bool headerMatches(size_t payloadSize, SourceProvider& provider, unsigned embedderStamp) const
+    {
+        if (tag() != CachedCodeBlockTag::CachedBuiltinFunctionTag || !isUpToDate(payloadSize))
+            return false;
+        return m_sourceLength == provider.source().length() && m_embedderStamp == embedderStamp;
+    }
+
     UnlinkedFunctionExecutable* decode(Decoder& decoder, SourceProvider& provider, unsigned embedderStamp) const
     {
-        if (tag() != CachedCodeBlockTag::CachedBuiltinFunctionTag || !isUpToDate(decoder))
-            return nullptr;
-        if (m_sourceLength != provider.source().length() || m_embedderStamp != embedderStamp)
+        if (!headerMatches(decoder.size(), provider, embedderStamp))
             return nullptr;
         if (auto lineStarts = m_lineStarts.decode(decoder))
             provider.setLineStarts(WTF::move(lineStarts));
@@ -5549,8 +5575,9 @@ static const GenericCacheEntry* cacheEntryOf(const CachedBytecode& cachedBytecod
 UnlinkedFunctionExecutable* decodeBuiltinFunction(VM& vm, Ref<CachedBytecode> cachedBytecode, SourceProvider& provider, unsigned embedderStamp, Decoder::RecoverableCode recoverableCode)
 {
     auto* entry = cacheEntryOf<BuiltinFunctionCacheEntry>(cachedBytecode.get());
-    if (!entry)
+    if (!entry || !entry->headerMatches(cachedBytecode->size(), provider, embedderStamp) || !cachedBytecode->tryCopyPayloadIfBorrowed())
         return nullptr;
+    entry = cacheEntryOf<BuiltinFunctionCacheEntry>(cachedBytecode.get());
     Ref decoder = Decoder::create(vm, WTF::move(cachedBytecode), &provider, recoverableCode);
     DeferGC deferGC(vm);
     UnlinkedFunctionExecutable* executable = entry->decode(decoder.get(), provider, embedderStamp);
@@ -5908,18 +5935,18 @@ UnlinkedCodeBlock* decodeCodeBlockImpl(VM& vm, const SourceCodeKey& key, Ref<Cac
     auto rejected = []() -> UnlinkedCodeBlock* { return nullptr; };
 #endif
     auto* cachedEntry = cacheEntryOf(cachedBytecode.get());
-    if (!cachedEntry)
+    if (!cachedEntry || !cachedEntry->headerMatches(cachedBytecodeSize, key) || !cachedBytecode->tryCopyPayloadIfBorrowed())
         return rejected();
+    cachedEntry = cacheEntryOf(cachedBytecode.get());
     // (A payload that turns out not to be for this key leaves nothing behind: its slot in VM::persistentBytecodePayloads()
-    // goes with this Decoder and the code blocks it made.)
+    // goes with this Decoder.)
     Ref decoder = Decoder::create(vm, WTF::move(cachedBytecode), &key.source().provider(), recoverableCode);
-    std::pair<SourceCodeKey, UnlinkedCodeBlock*> entry;
+    UnlinkedCodeBlock* codeBlock;
     {
         DeferGC deferGC(vm);
-        if (!cachedEntry->decode(decoder.get(), entry))
-            return rejected();
+        codeBlock = cachedEntry->decodeCodeBlock(decoder.get(), key);
     }
-    if (entry.first != key)
+    if (!codeBlock)
         return rejected();
 
 #if USE(BUN_JSC_ADDITIONS)
@@ -5932,8 +5959,21 @@ UnlinkedCodeBlock* decodeCodeBlockImpl(VM& vm, const SourceCodeKey& key, Ref<Cac
         dataLogLn("BytecodeCache: decoded ", key.source().provider().sourceURL(), " (", cachedBytecodeSize, payloadIsShared ? " bytes, shared with the other code of its link) in " : " bytes) in ", (after - before).milliseconds(), " ms.");
     }
 
-    return entry.second;
+    return codeBlock;
 }
+
+#if USE(BUN_JSC_ADDITIONS)
+bool cachedBytecodeHeaderMatches(std::span<const uint8_t> payload, const SourceCodeKey& key, size_t entryOffset)
+{
+    using Entry = CacheEntry<UnlinkedProgramCodeBlock>;
+    static_assert(sizeof(Entry) == sizeof(CacheEntry<UnlinkedModuleProgramCodeBlock>));
+    alignas(Entry) std::array<uint8_t, sizeof(Entry)> header;
+    if (payload.size() < entryOffset || payload.size() - entryOffset < header.size() || entryOffset % alignof(Entry))
+        return false;
+    memcpySpan(std::span { header }, payload.subspan(entryOffset, header.size()));
+    return std::bit_cast<const GenericCacheEntry*>(header.data())->headerMatches(payload.size(), key);
+}
+#endif
 
 bool isCachedBytecodeStillValid(VM& vm, Ref<CachedBytecode> cachedBytecode, const SourceCodeKey& key, SourceCodeType type)
 {

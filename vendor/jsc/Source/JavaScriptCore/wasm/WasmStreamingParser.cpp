@@ -36,6 +36,7 @@
 #include "WasmTypeDefinitionInlines.h"
 #include <wtf/FileHandle.h>
 #include <wtf/FileSystem.h>
+#include <wtf/SetForScope.h>
 #include <wtf/UnalignedAccess.h>
 #include <wtf/text/MakeString.h>
 
@@ -266,7 +267,7 @@ auto StreamingParser::consume(std::span<const uint8_t> bytes, size_t& offsetInBy
 
 auto StreamingParser::consumeInPlace(std::span<const uint8_t> bytes, size_t& offsetInBytes, size_t requiredSize) -> std::optional<std::span<const uint8_t>>
 {
-    if (!m_remaining.isEmpty() || bytes.size() - offsetInBytes < requiredSize)
+    if (!m_bytesAreImmutable || !m_remaining.isEmpty() || bytes.size() - offsetInBytes < requiredSize)
         return std::nullopt;
     auto result = bytes.subspan(offsetInBytes, requiredSize);
     offsetInBytes += requiredSize;
@@ -279,7 +280,7 @@ auto StreamingParser::consumeVarUInt32(std::span<const uint8_t> bytes, size_t& o
 {
     constexpr size_t maxSize = WTF::LEBDecoder::maxByteLength<uint32_t>();
     size_t bytesRemainingSize = bytes.size() - offsetInBytes;
-    if (m_remaining.isEmpty() && bytesRemainingSize >= maxSize) {
+    if (m_bytesAreImmutable && m_remaining.isEmpty() && bytesRemainingSize >= maxSize) {
         size_t end = offsetInBytes;
         uint32_t result = 0;
         if (!WTF::LEBDecoder::decodeUInt32(bytes, end, result))
@@ -336,6 +337,12 @@ void StreamingParser::hashConsumedBytes(std::span<const uint8_t> bytes)
     if (m_state == State::SectionPayload && (m_section == Section::Data || m_section == Section::Custom))
         return;
     m_hasher.addBytes(bytes);
+}
+
+auto StreamingParser::addImmutableBytes(std::span<const uint8_t> bytes) -> State
+{
+    SetForScope bytesAreImmutable(m_bytesAreImmutable, true);
+    return addBytes(bytes);
 }
 
 auto StreamingParser::addBytes(std::span<const uint8_t> bytes, IsEndOfStream isEndOfStream) -> State

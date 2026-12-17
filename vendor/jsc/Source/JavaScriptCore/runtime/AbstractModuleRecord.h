@@ -444,7 +444,7 @@ protected:
     void initializePrelinked(VM&, Ref<PrelinkedModuleGraph>&&, uint32_t moduleIndex);
 #endif
 #if ENABLE(AOT)
-    void forgetCachedResolutions() { m_resolutionCache.clear(); }
+    void forgetCachedResolutions();
     void forgetRequests();
     void recordLinkedImport(UniquedStringImpl* localName, const Resolution&);
 #endif
@@ -536,9 +536,7 @@ protected:
     WriteBarrier<JSObject> m_liveExportsSource;
     uint32_t m_prelinkedIndex { 0 };
     RefPtr<PrelinkedModuleGraph> m_prelinked;
-    // By import index, filled per import on its first resolveImport (at/after Link, so a memoized target is already
-    // reachable through the loader's table or, once that slot is forgotten, [[LoadedModules]] -- JSModuleLoader::pinPrelinkedEdges);
-    // { Resolved, null } = unfilled.
+    // By import index, filled per import on its first resolveImport; { Resolved, null } = unfilled. Guarded by cellLock().
     FixedVector<Resolution> m_prelinkedImportResolutions;
 #endif
 };

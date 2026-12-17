@@ -123,14 +123,16 @@ void AbstractModuleRecord::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_asyncParentModules.begin(), thisObject->m_asyncParentModules.end());
     for (const auto& [key, loadedModule] : thisObject->m_loadedModules)
         visitor.append(loadedModule.m_module);
-#if ENABLE(AOT)
-    if (thisObject->vm().hasCompiledCode() && !thisObject->inherits<AOT::ModuleRecord>()) {
-        for (const auto& resolution : thisObject->m_resolutionCache.values())
-            visitor.appendUnbarriered(resolution.moduleRecord);
-        for (const auto& resolution : thisObject->m_linkedImports.values())
-            visitor.appendUnbarriered(resolution.moduleRecord);
-    }
+#if USE(BUN_JSC_ADDITIONS)
+    for (const auto& resolution : thisObject->m_prelinkedImportResolutions)
+        visitor.appendUnbarriered(resolution.moduleRecord);
 #endif
+#if ENABLE(AOT)
+    for (const auto& resolution : thisObject->m_linkedImports.values())
+        visitor.appendUnbarriered(resolution.moduleRecord);
+#endif
+    for (const auto& resolution : thisObject->m_resolutionCache.values())
+        visitor.appendUnbarriered(resolution.moduleRecord);
 }
 
 DEFINE_VISIT_CHILDREN(AbstractModuleRecord);
@@ -274,7 +276,7 @@ bool AbstractModuleRecord::Resolution::isSameBinding(const Resolution& other) co
     return false;
 }
 
-AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalObject*, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType)
+AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalObject* globalObject, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType)
 {
     if (auto iter = m_loadedModules.find(ModuleMapKey { moduleName.impl(), moduleRequestType }); iter != m_loadedModules.end())
         return iter->value.m_module.get();
@@ -284,11 +286,15 @@ AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalOb
     if (m_prelinked) {
         for (unsigned i = 0; i < m_requestedModules.size(); ++i) {
             const ModuleRequest& request = m_requestedModules[i];
-            if (request.m_specifier.impl() == moduleName.impl() && request.type() == moduleRequestType)
-                return prelinkedRequestedModule(i);
+            if (request.m_specifier.impl() == moduleName.impl() && request.type() == moduleRequestType) {
+                if (AbstractModuleRecord* record = prelinkedRequestedModule(i))
+                    return record;
+            }
         }
     }
 #endif
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    throwTypeError(globalObject, scope, makeString("Imported module '"_s, StringView(moduleName.impl()), "' is not loaded."_s));
     return nullptr;
 }
 
@@ -314,7 +320,10 @@ void AbstractModuleRecord::convertPrelinkedToEager()
 {
     ASSERT(m_prelinked && !m_prelinkedEntriesMaterialized);
     materializePrelinkedEntries();
-    m_prelinkedImportResolutions.clear();
+    {
+        Locker locker { cellLock() };
+        m_prelinkedImportResolutions.clear();
+    }
     m_prelinked = nullptr;
     m_prelinkedEntriesMaterialized = false;
 }
@@ -497,8 +506,10 @@ auto AbstractModuleRecord::tryResolveImportPrelinked(JSGlobalObject* globalObjec
 {
     const PrelinkedModuleGraph::Import* import = &entry;
     auto imports = m_prelinked->imports(prelinkedModule());
-    if (m_prelinkedImportResolutions.size() != imports.size()) [[unlikely]]
+    if (m_prelinkedImportResolutions.size() != imports.size()) [[unlikely]] {
+        Locker locker { cellLock() };
         m_prelinkedImportResolutions = FixedVector<Resolution>(imports.size());
+    }
     Resolution& memo = m_prelinkedImportResolutions[import - imports.data()];
     if (memo.moduleRecord || memo.type != Resolution::Type::Resolved) [[likely]]
         return memo;
@@ -507,8 +518,13 @@ auto AbstractModuleRecord::tryResolveImportPrelinked(JSGlobalObject* globalObjec
         resolution = Resolution::notFound();
     else
         resolution = prelinkedResolution(globalObject, import->resolution(), import->resolvedModule, import->resolvedLocalSid, import->request(), import->importNameSid);
-    if (resolution && (resolution->type == Resolution::Type::Resolved || resolution->type == Resolution::Type::NotFound))
-        memo = *resolution;
+    if (resolution && (resolution->type == Resolution::Type::Resolved || resolution->type == Resolution::Type::NotFound)) {
+        {
+            Locker locker { cellLock() };
+            memo = *resolution;
+        }
+        vm().writeBarrier(this);
+    }
     return resolution;
 }
 
@@ -599,6 +615,12 @@ void AbstractModuleRecord::setImportedModule(JSGlobalObject* globalObject, const
 }
 
 #if ENABLE(AOT)
+void AbstractModuleRecord::forgetCachedResolutions()
+{
+    Locker locker { cellLock() };
+    m_resolutionCache.clear();
+}
+
 void AbstractModuleRecord::forgetRequests()
 {
     Locker locker { cellLock() };
@@ -748,17 +770,11 @@ auto AbstractModuleRecord::tryGetCachedResolution(UniquedStringImpl* exportName)
 
 void AbstractModuleRecord::cacheResolution(UniquedStringImpl* exportName, const Resolution& resolution)
 {
-#if ENABLE(AOT)
-    if (vm().hasCompiledCode() && !inherits<AOT::ModuleRecord>()) {
-        {
-            Locker locker { cellLock() };
-            m_resolutionCache.add(exportName, resolution);
-        }
-        vm().writeBarrier(this);
-        return;
+    {
+        Locker locker { cellLock() };
+        m_resolutionCache.add(exportName, resolution);
     }
-#endif
-    m_resolutionCache.add(exportName, resolution);
+    vm().writeBarrier(this);
 }
 
 #if ENABLE(AOT)

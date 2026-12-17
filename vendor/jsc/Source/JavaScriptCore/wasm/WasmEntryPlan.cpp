@@ -90,7 +90,7 @@ bool EntryPlan::parseAndValidateModule(std::span<const uint8_t> source)
     if (WasmEntryPlanInternal::verbose || Options::reportCompileTimes())
         startTime = MonotonicTime::now();
 
-    m_streamingParser.addBytes(source);
+    m_streamingParser.addImmutableBytes(source);
     {
         Locker locker { m_lock };
         if (failed())

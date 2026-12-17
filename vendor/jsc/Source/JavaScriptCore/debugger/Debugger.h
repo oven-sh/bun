@@ -75,6 +75,7 @@ public:
     JS_EXPORT_PRIVATE void attach(JSGlobalObject*);
     JS_EXPORT_PRIVATE void detach(JSGlobalObject*, ReasonForDetach);
     NODELETE JS_EXPORT_PRIVATE bool isAttached(JSGlobalObject*);
+    bool isAttached() const { return !m_globalObjects.isEmpty(); }
 
     void forEachBreakpointLocation(SourceID, SourceProvider*, int startLine, int startColumn, int endLine, int endColumn, NOESCAPE const Function<void(int, int)>&);
 

@@ -3532,7 +3532,7 @@ static JSRegExpResult matchFlatProgramWithSurrogates(const FlatProgram& program,
     return matchFlatProgramBehindSurrogate(program, input, start, output, policy);
 }
 
-// Answers nothing where the pattern has no such program, or the program has given up before the turns ran out.
+// Answers nothing where the pattern has no such program, or the program has given up for want of frames.
 static std::optional<JSRegExpResult> matchCountingTurns(BytecodePattern* bytecode, StringView input, unsigned start, unsigned* output, unsigned& remainingTurns)
 {
     ConcurrentJSLocker locker(bytecode->m_lock);
@@ -3558,8 +3558,9 @@ static std::optional<JSRegExpResult> matchCountingTurns(BytecodePattern* bytecod
     program->remainingTurns = matchLimit;
     JSRegExpResult result = matchFlatProgramWithSurrogates(*program, input, start, output);
     remainingTurns = program->remainingTurns;
-    if (result == JSRegExpResult::ErrorNoMemory || result == JSRegExpResult::JITCodeFailure || (result == JSRegExpResult::ErrorHitLimit && remainingTurns))
+    if (result == JSRegExpResult::ErrorNoMemory || result == JSRegExpResult::JITCodeFailure)
         return std::nullopt;
+    ASSERT(result != JSRegExpResult::ErrorHitLimit || !remainingTurns);
     return result;
 }
 
@@ -3639,8 +3640,8 @@ static void validateFlatProgram(BytecodePattern* bytecode, const FlatProgram& pr
     }
 }
 
-// A flat program keeps a frame for each turn of a repeated group, and gives up where they pass Options::maxRegExpStackSize(). It counts every frame that it resumes, and gives up at
-// matchLimit, which the JIT reaches later or never. Neither is an answer: the match is made again in a form that gives it up only where the JIT does.
+// A flat program keeps a frame for each turn of a repeated group, and gives up where they pass Options::maxRegExpStackSize(). Where the JIT counts turns
+// it counts every frame that it resumes, and gives up at matchLimit, which the JIT reaches later. Neither is an answer: the match is made again in a form that gives it up only where the JIT does.
 static bool hasGivenUp(JSRegExpResult flatResult)
 {
     return flatResult == JSRegExpResult::ErrorNoMemory || flatResult == JSRegExpResult::ErrorHitLimit || flatResult == JSRegExpResult::JITCodeFailure;

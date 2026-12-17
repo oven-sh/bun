@@ -98,7 +98,7 @@ struct GeneratorWalkedInConsumer {
     Vector<BlockID, 8> region;
     Vector<TypeID, 4> typesOfCarriedValues;
     Vector<BlockID, 2> headsThatCarryValues;
-    Vector<BlockID, 2> inputHeadsThatCarryValues;
+    Vector<uint32_t, 2> placesOfCarriedValuesInHeads;
     Vector<Vector<Reference, 4>, 2> carriedAtReturns;
     uint32_t namesAtHead { 0 };
     Vector<std::pair<ValueID, Reference>, 8> bindingsBeforeLoop;

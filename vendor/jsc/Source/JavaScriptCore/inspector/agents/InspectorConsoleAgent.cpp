@@ -64,6 +64,7 @@ void InspectorConsoleAgent::willDestroyFrontendAndBackend(DisconnectReason)
 void InspectorConsoleAgent::discardValues()
 {
     m_consoleMessages.clear();
+    ++m_clearCount;
     m_expiredConsoleMessageCount = 0;
 }
 
@@ -79,8 +80,15 @@ Protocol::ErrorStringOr<void> InspectorConsoleAgent::enable()
         expiredMessage.addToFrontend(m_frontendDispatcher, m_injectedScriptManager, false);
     }
 
-    for (auto& message : m_consoleMessages)
-        message->addToFrontend(m_frontendDispatcher, m_injectedScriptManager, false);
+    auto messages = m_consoleMessages;
+    Function<bool()> shouldSend = [this, clearCount = m_clearCount] {
+        return m_enabled && m_clearCount == clearCount;
+    };
+    for (auto& message : messages) {
+        if (!shouldSend())
+            break;
+        message->addToFrontend(m_frontendDispatcher, m_injectedScriptManager, false, shouldSend);
+    }
 
     return { };
 }
@@ -126,6 +134,7 @@ void InspectorConsoleAgent::clearMessages(Inspector::Protocol::Console::ClearRea
         return;
 
     m_consoleMessages.clear();
+    ++m_clearCount;
     m_expiredConsoleMessageCount = 0;
 
     m_injectedScriptManager->releaseObjectGroup("console"_s);

@@ -55,6 +55,7 @@
 #include "SyntheticModuleRecord.h"
 #include "TopExceptionScope.h"
 #include "VMTrapsInlines.h"
+#include "WeakInlines.h"
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
@@ -746,7 +747,7 @@ AbstractModuleRecord* JSModuleLoader::getImportedModule(AbstractModuleRecord* re
     // 1. Let records be a List consisting of each LoadedModuleRequest Record r of referrer.[[LoadedModules]] such that ModuleRequestsEqual(r, request) is true.
     auto iter = referrer->loadedModules().find(ModuleMapKey { request.m_specifier.impl(), request.type() });
     // 2. Assert: records has exactly one element, since LoadRequestedModules has completed successfully on referrer prior to invoking this abstract operation.
-    ASSERT(iter != referrer->loadedModules().end());
+    RELEASE_ASSERT(iter != referrer->loadedModules().end());
     // 3. Let record be the sole element of records.
     // 4. Return record.[[Module]].
     return iter->value.m_module.get();
@@ -1271,7 +1272,12 @@ ModuleVisit JSModuleLoader::visitModule(JSGlobalObject* globalObject, ModuleGrap
         // 2.c. Set state.[[PendingModulesCount]] to state.[[PendingModulesCount]] + requestedModulesCount.
         state->setPendingModulesCount(state->pendingModulesCount() + requestedModulesCount);
         // 2.d. For each ModuleRequest Record request of module.[[RequestedModules]], do
-        for (const AbstractModuleRecord::ModuleRequest& request : module->requestedModules()) {
+        for (unsigned index = 0; index < requestedModulesCount; ++index) {
+            if (index >= module->requestedModules().size()) [[unlikely]] {
+                state->setPendingModulesCount(state->pendingModulesCount() - (requestedModulesCount - index));
+                break;
+            }
+            const AbstractModuleRecord::ModuleRequest request = module->requestedModules()[index];
             // 2.d.i. If AllImportAttributesSupported(request.[[Attributes]]) is false, then
             // 2.d.i.1. Let error be ThrowCompletion(a newly created SyntaxError object).
             // 2.d.i.2. Perform ContinueModuleLoading(state, error).
@@ -1279,7 +1285,7 @@ ModuleVisit JSModuleLoader::visitModule(JSGlobalObject* globalObject, ModuleGrap
             // 2.d.ii. Else if module.[[LoadedModules]] contains a LoadedModuleRequest Record record such that ModuleRequestsEqual(record, request) is true, then
             AbstractModuleRecord* loaded = nullptr;
 #if USE(BUN_JSC_ADDITIONS)
-            loaded = module->prelinkedRequestedModule(request);
+            loaded = module->prelinkedRequestedModule(index);
 #endif
             if (!loaded) {
                 if (auto iter = module->loadedModules().find(ModuleMapKey { request.m_specifier.impl(), request.type() }); iter != module->loadedModules().end())
@@ -1598,6 +1604,13 @@ void JSModuleLoader::setPrelinkedRecord(VM& vm, uint32_t moduleIndex, AbstractMo
     m_prelinkedRecords[moduleIndex].set(vm, this, record);
 }
 
+void JSModuleLoader::didCreatePrelinkedRecord(AbstractModuleRecord* record)
+{
+    if (m_prelinkedImporters.size() == m_prelinkedImporters.capacity())
+        m_prelinkedImporters.removeAllMatching([](auto& importer) { return !importer; });
+    m_prelinkedImporters.append(Weak<AbstractModuleRecord>(record));
+}
+
 // A graph edge importer -> target is normally held only by this table (AbstractModuleRecord::prelinkedRequestedModule).
 // Before a slot is cleared, put the edges that touch it into the records' own [[LoadedModules]], as they would be for
 // ordinary records: the leaving record keeps its targets, and its importers keep it (their memoized import resolutions
@@ -1608,22 +1621,28 @@ void JSModuleLoader::pinPrelinkedEdges(uint32_t moduleIndex)
     if (!leaving)
         return;
     pinPrelinkedEdgesOf(leaving, PrelinkedModuleGraph::noModule);
-    for (auto& slot : m_prelinkedRecords) {
-        if (slot && slot.get() != leaving)
-            pinPrelinkedEdgesOf(slot.get(), moduleIndex);
+    for (auto& importer : m_prelinkedImporters) {
+        if (importer && importer.get() != leaving)
+            pinPrelinkedEdgesOf(importer.get(), moduleIndex);
     }
 }
 
 // importer's edges to onlyTarget (noModule: to every module) whose target is still in the table.
 void JSModuleLoader::pinPrelinkedEdgesOf(AbstractModuleRecord* importer, uint32_t onlyTarget)
 {
+    if (!importer->isPrelinked() || importer->prelinkedGraph() != m_prelinkedGraph)
+        return;
+    bool isInTable = prelinkedRecord(importer->prelinkedIndex()) == importer;
     auto requests = m_prelinkedGraph->requests(importer->prelinkedModule());
     for (unsigned i = 0; i < requests.size(); ++i) {
         uint32_t target = requests[i].moduleIndex;
         if (target == PrelinkedModuleGraph::noModule || (onlyTarget != PrelinkedModuleGraph::noModule && target != onlyTarget))
             continue;
-        if (AbstractModuleRecord* record = prelinkedRecordForResolution(target))
-            importer->setImportedModule(importer->globalObject(), importer->requestedModules()[i], record);
+        const auto& request = importer->requestedModules()[i];
+        if (!isInTable && importer->loadedModules().contains(ModuleMapKey { request.m_specifier.impl(), request.type() }))
+            continue;
+        if (AbstractModuleRecord* record = importer->prelinkedRecordForResolution(importer->globalObject(), target))
+            importer->setImportedModule(importer->globalObject(), request, record);
     }
 }
 
@@ -1640,9 +1659,9 @@ void JSModuleLoader::forgetPrelinkedRecordsWithKey(UniquedStringImpl* keyOrNullF
 {
     if (!keyOrNullForAll) {
         // Every slot leaves: pin each edge once, from its importer, while all the targets are still in the table.
-        for (auto& slot : m_prelinkedRecords) {
-            if (slot)
-                pinPrelinkedEdgesOf(slot.get(), PrelinkedModuleGraph::noModule);
+        for (auto& importer : m_prelinkedImporters) {
+            if (importer)
+                pinPrelinkedEdgesOf(importer.get(), PrelinkedModuleGraph::noModule);
         }
     }
     for (unsigned i = 0; i < m_prelinkedRecords.size(); ++i) {

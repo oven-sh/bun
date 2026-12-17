@@ -71,6 +71,8 @@ JSModuleRecord* JSModuleRecord::createPrelinked(JSGlobalObject* globalObject, VM
     instance->initializePrelinked(vm, WTF::move(graph), moduleIndex);
     if (!Options::usePrelinkedModuleInfo()) [[unlikely]]
         instance->convertPrelinkedToEager();
+    else
+        moduleLoader->didCreatePrelinkedRecord(instance);
     return instance;
 }
 #endif

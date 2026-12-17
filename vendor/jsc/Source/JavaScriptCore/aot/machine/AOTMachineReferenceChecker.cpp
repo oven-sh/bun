@@ -117,7 +117,7 @@ private:
     bool standsAtHeadOfFramedPartBehind(const WatchedValue&) const;
 
     void checkSafepoint(const Safepoint&);
-    bool checkOperandsOfSuspension(const PatchOperation*);
+    bool checkOperandsOfSuspension(const Safepoint&);
     bool checkAcross(const Operation*, const Safepoint&);
     bool checkAcross(const WatchedValue& watched, const Safepoint& safepoint)
     {
@@ -701,7 +701,7 @@ void CollectorRulesChecker::execute(const Step& step)
 
 void CollectorRulesChecker::checkSafepoint(const Safepoint& safepoint)
 {
-    if (safepoint.patch->isSuspension() && !checkOperandsOfSuspension(safepoint.patch))
+    if (safepoint.patch->isSuspension() && !checkOperandsOfSuspension(safepoint))
         return;
 
     uint32_t block = m_order.of(m_block).orderIndex;
@@ -725,8 +725,9 @@ void CollectorRulesChecker::checkSafepoint(const Safepoint& safepoint)
     }
 }
 
-bool CollectorRulesChecker::checkOperandsOfSuspension(const PatchOperation* suspension)
+bool CollectorRulesChecker::checkOperandsOfSuspension(const Safepoint& safepoint)
 {
+    const PatchOperation* suspension = safepoint.patch;
     for (unsigned child = 0; child < suspension->numberOfOperands(); ++child) {
         const Operation* operand = suspension->operands()[child];
         const ValueRep& constraint = suspension->constraintOf(child);
@@ -734,8 +735,11 @@ bool CollectorRulesChecker::checkOperandsOfSuspension(const PatchOperation* susp
             continue;
         if (isFrameAddress(operand))
             return fail(FailureKind::FrameAddressAcrossSuspension, operand);
-        if (constraint.kind() == ValueRep::LateColdAny)
-            m_rootOfSuspension[operand->index()] = suspension->index();
+        if (constraint.kind() != ValueRep::LateColdAny)
+            continue;
+        m_rootOfSuspension[operand->index()] = suspension->index();
+        if (suspension->effects.mayCollect && needsPointerBeside(operand) && !checkAcross(operand, safepoint))
+            return false;
     }
     return true;
 }

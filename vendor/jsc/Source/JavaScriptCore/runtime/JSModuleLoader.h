@@ -32,6 +32,7 @@
 #include "ModuleGraphLoadingState.h"
 #include "ModuleLoaderPayload.h"
 #include "ModuleMap.h"
+#include "Weak.h"
 #include <wtf/BitVector.h>
 #include <wtf/OptionSet.h>
 
@@ -274,6 +275,7 @@ public:
     JS_EXPORT_PRIVATE void setPrelinkedRecord(VM&, uint32_t moduleIndex, AbstractModuleRecord*);
     // A second record now exists for that module's key: clear the slot and resolve bindings into it by name from now on.
     JS_EXPORT_PRIVATE void forgetPrelinkedRecord(uint32_t moduleIndex);
+    void didCreatePrelinkedRecord(AbstractModuleRecord*);
     void pinPrelinkedEdges(uint32_t moduleIndex);
     // prelinkedRecord(), or null once that module's registry entry has ever been deleted: from then on the index may name
     // a record other than the one an importer's own (retained) graph edges lead to, so bindings into it resolve by name.
@@ -305,6 +307,7 @@ private:
 
     RefPtr<PrelinkedModuleGraph> m_prelinkedGraph;
     Vector<WriteBarrier<AbstractModuleRecord>> m_prelinkedRecords; // visited under cellLock()
+    Vector<Weak<AbstractModuleRecord>> m_prelinkedImporters;
     BitVector m_prelinkedRecordRemoved; // empty until the first removal
     unsigned m_nonJavaScriptEntryCount { 0 }; // m_moduleMap entries whose type is not JavaScript, for registryEntry()'s by-specifier fallback
 #endif

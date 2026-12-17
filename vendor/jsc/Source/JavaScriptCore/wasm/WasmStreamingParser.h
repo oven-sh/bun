@@ -105,6 +105,7 @@ public:
     StreamingParser(ModuleInformation&, StreamingParserClient&);
 
     State addBytes(std::span<const uint8_t> bytes) { return addBytes(bytes, IsEndOfStream::No); }
+    State addImmutableBytes(std::span<const uint8_t>);
     State finalize();
 
     String errorMessage() const { return crossThreadCopy(m_errorMessage); }
@@ -158,6 +159,7 @@ private:
     size_t m_totalFunctionSize { 0 };
 
     State m_state { State::ModuleHeader };
+    bool m_bytesAreImmutable { false };
     Section m_section { Section::Begin };
     Section m_previousKnownSection { Section::Begin };
 

@@ -242,7 +242,7 @@ NODELETE static Protocol::Console::ConsoleMessage::Level messageLevelValue(Messa
     return Protocol::Console::ConsoleMessage::Level::Log;
 }
 
-void ConsoleMessage::addToFrontend(ConsoleFrontendDispatcher& consoleFrontendDispatcher, InjectedScriptManager& injectedScriptManager, bool generatePreview)
+void ConsoleMessage::addToFrontend(ConsoleFrontendDispatcher& consoleFrontendDispatcher, InjectedScriptManager& injectedScriptManager, bool generatePreview, NOESCAPE const Function<bool()>& shouldSend)
 {
     auto messageObject = Protocol::Console::ConsoleMessage::create()
         .setSource(messageSourceValue(m_source))
@@ -322,6 +322,9 @@ void ConsoleMessage::addToFrontend(ConsoleFrontendDispatcher& consoleFrontendDis
                 messageObject->setParameters(WTF::move(argumentsObject));
         }
     }
+
+    if (shouldSend && !shouldSend())
+        return;
 
     if (m_callStack)
         messageObject->setStackTrace(m_callStack->buildInspectorObject());

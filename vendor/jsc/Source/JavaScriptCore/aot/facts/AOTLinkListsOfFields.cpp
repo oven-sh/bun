@@ -70,6 +70,7 @@ private:
         uint32_t family { none };
         PropertyKeyID key;
         ModuleID module;
+        Vector<LayoutID, 1> holders;
         Vector<LinkedReceiverAsMade, 2> makers;
         Vector<LinkedReceiverAsMade, 2> stores;
         Vector<Read, 8> reads;
@@ -138,6 +139,7 @@ private:
                     m_records.append(Record { .family = family, .key = key, .module = layout.module });
                 } else if (m_records[record].module != layout.module)
                     m_records[record].module = { };
+                m_records[record].holders.append(id);
             }
         }
         dropRecordsNamedElsewhere();
@@ -282,9 +284,37 @@ private:
         });
     }
 
+    void dropListsOfHoldersInBuiltinInstances()
+    {
+        const BuiltinClassID plainContainers[] {
+            BuiltinClasses::Object, BuiltinClasses::Array, BuiltinClasses::Arguments, BuiltinClasses::Map, BuiltinClasses::Set, BuiltinClasses::WeakMap, BuiltinClasses::WeakSet,
+            BuiltinClasses::ArrayIterator, BuiltinClasses::MapIterator, BuiltinClasses::SetIterator, BuiltinClasses::Generator,
+        };
+        LinkFlow::ContainersVisited visited;
+        Vector<FlowNodeID, 16> toVisit;
+        auto addContentsOf = [&](const LinkType& type) {
+            m_flow.forEachContainedNode(type, visited, scopedLambda<void(LayoutID)>([](LayoutID) { }), scopedLambda<void(FlowNodeID)>([&](FlowNodeID node) {
+                if (node)
+                    toVisit.append(node);
+            }));
+        };
+        for (uint32_t number = 0; number < m_flow.numberOfSites(); ++number) {
+            SiteID site(number);
+            if (m_flow.classOf(site) && !m_flow.hasEscaped(site) && !std::ranges::contains(plainContainers, m_flow.classOf(site)))
+                addContentsOf(m_flow.typeOf(site));
+        }
+        while (!toVisit.isEmpty()) {
+            LinkType type = m_flow.typeAt(toVisit.takeLast());
+            if (mayBeHolder(type))
+                dropListsOfHolders(type);
+            addContentsOf(type);
+        }
+    }
+
     void checkHolderUses()
     {
         findHolders();
+        dropListsOfHoldersInBuiltinInstances();
         BitVector keys;
         for (const Record& record : m_records)
             keys.set(record.key.index());
@@ -624,13 +654,59 @@ private:
         return m_methods.contains(method.key()) || (m_methodsReturningReceiver.contains(method.key()) && uses.index.isUnused(user.id()));
     }
 
+    void countEvaluatorsOfClasses()
+    {
+        m_numberOfEvaluators.fill(0, m_program.layouts.size());
+        for (uint32_t index = 0; index < m_program.functions.size(); ++index) {
+            for (LayoutID evaluated : m_flow.summaries.at(FunctionID(index)).classesEvaluated)
+                ++m_numberOfEvaluators[evaluated.index()];
+        }
+        for (const Variable& variable : m_program.variables) {
+            if (variable.initialization != VariableInitialization::Function)
+                continue;
+            if (LayoutID evaluated = classOfConstructorFunction(m_program, variable.function))
+                ++m_numberOfEvaluators[evaluated.index()];
+        }
+    }
+
     void lookAtStores()
     {
+        m_bodiesEnteredOnce = bodiesThatLoaderEntersAtMostOnce(m_program);
+        countEvaluatorsOfClasses();
         for (const Record& record : m_records) {
             if (!hasNoStoresDuringListUse(record))
                 nameElsewhere(record.family);
         }
         dropRecordsNamedElsewhere();
+    }
+
+    bool beginsBeforeEveryList(FunctionID moduleBody, const Record& record)
+    {
+        if (!m_bodiesEnteredOnce.get(moduleBody.index()))
+            return false;
+        auto isClassOfBody = [&](LayoutID holder) {
+            return m_numberOfEvaluators[holder.index()] == 1 && std::ranges::contains(m_flow.summaries.at(moduleBody).classesEvaluated, holder);
+        };
+        if (std::ranges::all_of(record.holders, isClassOfBody))
+            return true;
+
+        BitVector leadToMakers(m_program.functions.size());
+        Vector<FunctionID, 16> toVisit;
+        auto add = [&](FunctionID function) {
+            if (function != moduleBody && !leadToMakers.quickSet(function.index()))
+                toVisit.append(function);
+        };
+        for (const LinkedReceiverAsMade& maker : record.makers)
+            add(maker.function);
+        while (!toVisit.isEmpty()) {
+            FunctionID function = toVisit.takeLast();
+            const LinkedFunction& linked = m_tables.function(function);
+            bool hasListedCallersAlone = linked.everyCallerIsKnown && linked.everyCallHasOneCallee && !linked.isIterationCallback && !linked.isRepeatedCallback && !linked.isTrapOfProxy;
+            if (!hasListedCallersAlone || m_program.at(function).isModuleBody())
+                return false;
+            std::ranges::for_each(callersOf(function), add);
+        }
+        return true;
     }
 
     bool hasNoStoresDuringListUse(const Record& record)
@@ -645,7 +721,7 @@ private:
             FunctionID function = toVisit.takeLast();
             const Function& body = m_program.at(function);
             if (body.isModuleBody()) {
-                if (body.module != record.module || body.isCoroutine() || m_program.at(body.module).flags.contains(ModuleFlags::MayBeReevaluated))
+                if (body.module != record.module || body.isCoroutine() || !beginsBeforeEveryList(function, record))
                     return false;
                 continue;
             }
@@ -735,6 +811,8 @@ private:
     Vector<uint32_t> m_recordOfFamily;
     BitVector m_familiesNamedElsewhere;
     BitVector m_holders;
+    BitVector m_bodiesEnteredOnce;
+    Vector<uint32_t> m_numberOfEvaluators;
     HashMap<uint64_t, bool, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_holderTypes;
     HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_typesNamedElsewhere;
     HashMap<uint32_t, Vector<ValueID, 8>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_indirectCallSites;

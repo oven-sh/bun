@@ -1384,6 +1384,17 @@ static bool memoryUpdateFindsWordAsLoaded(const BackwardScan& scan, const Memory
     }
 }
 
+static bool memoryUpdateIsSingleAccess(const MemoryUpdate& update)
+{
+    if (update.kind != MemoryUpdate::InPlace || update.load->useCount() != 1)
+        return false;
+    for (const Operation* child : update.computation->children()) {
+        if (child->opcode() == SExt32 && child->child(0) == update.load)
+            return child->useCount() == 1;
+    }
+    return true;
+}
+
 static NEVER_INLINE bool updateWordInMemory(BackwardScan& scan, ArenaVector<const Operation*>& storesBehindBranches, Operation* store)
 {
     MemoryUpdate update;
@@ -1401,6 +1412,8 @@ static NEVER_INLINE bool updateWordInMemory(BackwardScan& scan, ArenaVector<cons
         if (branch->opcode() != Branch || branch->isUnconditionalJump() || scan.facts(branch).definition != noPosition || !parseTestOfMemoryUpdate(store, branch, update))
             return false;
     }
+    if (update.load->has(OperationFlag::ReadsElementOfView) && !memoryUpdateIsSingleAccess(update))
+        return false;
     if (updatesMemoryThroughScratchRegister()) {
         if (update.kind != MemoryUpdate::TestedBehind || !update.testsOverflow)
             return false;

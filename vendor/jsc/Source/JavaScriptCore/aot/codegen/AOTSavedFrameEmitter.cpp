@@ -28,6 +28,7 @@
 #include "AOTSort.h"
 #include "AOTStubCatalog.h"
 #include "AOTStubsCoroutines.h"
+#include "AOTThrowEmitter.h"
 #include "AOTTypeTestEmitter.h"
 #include "AllowMacroScratchRegisterUsage.h"
 #include "FunctionRareData.h"
@@ -36,6 +37,7 @@
 #include "MarkedSpace.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <optional>
 #include <ranges>
 #include <utility>
@@ -2831,6 +2833,9 @@ void SavedFrameEmitter::generateIsCallDelegated(const ValueContext& value)
 {
     ValueID callee = value->calleeOperand();
     defineTestByBranching(value, [&](BranchTargets targets) {
+#if CPU(X86_64)
+        branchUnless(equal(wordBehindReturnAddress(0), word32(std::bit_cast<int32_t>(headOfDelegationMark))), targets.notTaken.block());
+#endif
         branchUnless(equal(wordBehindReturnAddress(offsetOfDelegationMark), word32(delegationMark)), targets.notTaken.block());
 
         constexpr ptrdiff_t offsetOfStructureID = FunctionRareData::offsetOfInternalFunctionAllocationProfile() + InternalFunctionAllocationProfile::offsetOfStructureID();
@@ -2853,8 +2858,11 @@ void SavedFrameEmitter::generateCallDelegate(const ValueContext& value)
 {
     Boxed returned = emitter<CallEmitter>().callDelegate(value);
     Condition hasCompleted(m_out.isZero64(returned.value()));
-    LValue result = m_out.load64(mutableInstanceField(AOT_INSTANCE_OFFSET(coroutines.delegatedResult)));
-    defineResults(value, { Boxed(m_out.select(hasCompleted.value(), result, returned.value())), hasCompleted });
+    TypedPointer delegatedResult = mutableInstanceField(AOT_INSTANCE_OFFSET(coroutines.delegatedResult));
+    Boxed result(m_out.select(hasCompleted.value(), m_out.load64(delegatedResult), returned.value()));
+    m_out.store64(m_out.int64Zero, delegatedResult);
+    emitter<ThrowEmitter>().checkOrCrash(value, isNotEmpty(result), ProofSource::ResultOfOtherCall);
+    defineResults(value, { result, hasCompleted });
 }
 
 TypedPointer SavedFrameEmitter::stateOf(CellPointer generator)

@@ -768,11 +768,39 @@ void SpillLivenessAtSuspensions::holdValuesKeptForCollector()
 
 } // anonymous namespace
 
+static void extendPointersBesideRootsOfSuspensions(Procedure& proc, std::span<PatchOperation* const> suspensions, ArenaVector<SpillFacts>& spills)
+{
+    ArenaVector<SpillIndex> pointerBeside;
+    pointerBeside.fill(proc.arena(), proc.numberOfOperations(), noSpill);
+    for (SpillIndex spill = 0; spill < spills.size(); ++spill) {
+        if (spills[spill].isPointerBesideNarrowReference)
+            pointerBeside[spills[spill].value->index()] = spill;
+    }
+
+    for (const PatchOperation* suspension : suspensions) {
+        if (!suspension->effects.mayCollect)
+            continue;
+        for (unsigned child = 0; child < suspension->numberOfOperands(); ++child) {
+            const Operation* root = suspension->operands()[child];
+            if (suspension->constraintOf(child).kind() != ValueRep::LateColdAny || !root->isNarrowReference() || root->hasNoPosition() || root->has(OperationFlag::NamesPermanentCell))
+                continue;
+            SpillIndex pointer = pointerBeside[root->index()];
+            if (pointer == noSpill) {
+                proc.fail(FailureKind::NarrowReferenceWithoutPointer, root);
+                return;
+            }
+            spills[pointer].end = std::max(spills[pointer].end, proc.order().latePositionOf(suspension));
+        }
+    }
+}
+
 void Allocator::findSpillsHeldAtSuspensions()
 {
     uint32_t numberOfSuspensions = m_allocation.m_suspensions.size();
     if (!numberOfSuspensions)
         return;
+    if (m_proc.traits().usesNarrowReferences)
+        extendPointersBesideRootsOfSuspensions(m_proc, m_allocation.suspensions(), m_allocation.m_spills);
     const size_t numberOfWords = (static_cast<size_t>(m_allocation.m_spills.size()) + 63) / 64;
     std::span<uint64_t> liveSpills = m_arena.createSpan<uint64_t>(numberOfWords * numberOfSuspensions);
     m_allocation.m_liveSpillsAtSuspension.reserve(m_arena, numberOfSuspensions);

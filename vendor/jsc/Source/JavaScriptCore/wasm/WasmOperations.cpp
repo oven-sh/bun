@@ -1699,6 +1699,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationWasmRetrieveAndClearExceptionIfCatcha
 
     Exception* exception = throwScope.exception();
     JSValue thrownValue = exception->value();
+    RELEASE_ASSERT(thrownValue.inherits<JSWebAssemblyException>());
 
     // We want to clear the exception here rather than in the catch prologue
     // JIT code because clearing it also entails clearing a bit in an Atomic

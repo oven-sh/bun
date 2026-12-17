@@ -348,6 +348,7 @@ static NEVER_INLINE void resumeRemainingWaiters(Instance& instance)
         if (vm.hasPendingTerminationException()) [[unlikely]]
             break;
         auto* saved = uncheckedDowncast<SavedFrame>(waiter);
+        RELEASE_ASSERT(!saved->isOnStack());
         AsyncContextSwapScope asyncContextScope(vm, globalObject, JSValue::decode(coroutines.waiterAsyncContext));
         saved->setIsEnteredByJobLoop(true);
         coroutines.nextEntryEndsJob = true;
@@ -434,11 +435,82 @@ static SavedFrame* savedFrameOfDriver(JSValue driver)
     return savedFrameIn(driver);
 }
 
+class DroppedResumeWatch {
+    WTF_FORBID_HEAP_ALLOCATION;
+    WTF_MAKE_NONCOPYABLE(DroppedResumeWatch);
+public:
+    struct DriverJob {
+        JSGlobalObject* globalObject;
+        uint8_t status;
+        JSValue bareStepIsDone;
+        JSValue resolution;
+        JSValue asyncContext;
+    };
+
+    explicit DroppedResumeWatch(JSCell* driver)
+        : m_driver(driver)
+        , m_enclosing(std::exchange(s_innermost, this))
+    {
+    }
+
+    explicit DroppedResumeWatch(const uint64_t* slotsOfStub)
+        : DroppedResumeWatch(std::bit_cast<JSCell*>(slotsOfStub[driverSlotInStubFrame]))
+    {
+    }
+
+    ~DroppedResumeWatch()
+    {
+        s_innermost = m_enclosing;
+        if (m_deferredJob) [[unlikely]]
+            queueDeferredJob();
+    }
+
+    bool jobWasDropped() const { return m_jobWasDropped; }
+
+    static NEVER_INLINE void didDropJobOf(JSCell* driver)
+    {
+        for (DroppedResumeWatch* watch = s_innermost; watch; watch = watch->m_enclosing)
+            watch->m_jobWasDropped |= watch->m_driver == driver;
+    }
+
+    static void deferJobOf(JSCell* driver, const DriverJob& job)
+    {
+        for (DroppedResumeWatch* watch = s_innermost; watch; watch = watch->m_enclosing) {
+            if (watch->m_driver == driver) {
+                ASSERT(!watch->m_deferredJob);
+                watch->m_deferredJob = job;
+                return;
+            }
+        }
+    }
+
+private:
+    NEVER_INLINE void queueDeferredJob()
+    {
+        const DriverJob& job = *m_deferredJob;
+        VM& vm = job.globalObject->vm();
+        if (!vm.exceptionForInspection())
+            job.globalObject->queueMicrotask(vm, InternalMicrotask::AsyncGeneratorDriverResume, job.status, job.bareStepIsDone, job.resolution, m_driver, job.asyncContext);
+    }
+
+    static inline thread_local DroppedResumeWatch* s_innermost { nullptr };
+
+    JSCell* const m_driver;
+    DroppedResumeWatch* const m_enclosing;
+    std::optional<DriverJob> m_deferredJob;
+    bool m_jobWasDropped { false };
+};
+
 bool isDriverWithUnsavedFrame(JSObject* driver)
 {
     // A driver waits from where its request is queued, which is in front of where its frame is saved. The termination of its function in between leaves a frame that nothing can enter.
     SavedFrame* saved = savedFrameOfDriver(driver);
     return saved && saved->isOnStack();
+}
+
+NEVER_INLINE void deferDriverResume(JSGlobalObject* globalObject, uint8_t status, JSValue bareStepIsDone, JSValue resolution, JSObject* driver, JSValue asyncContext)
+{
+    DroppedResumeWatch::deferJobOf(driver, { globalObject, status, bareStepIsDone, resolution, asyncContext });
 }
 
 JSValue driverResumeContext(JSValue settlementTarget)
@@ -532,6 +604,7 @@ static AsyncGeneratorStep stepAsyncIterator(Instance& instance, const uint64_t* 
     }
 
     JSObject* driver = driverOf(instance, coroutine, frame);
+    DroppedResumeWatch watch(driver);
     if (instance.coroutines.resumableFrame != frame)
         return { asyncIteratorNextWithDriver(globalObject, iterator, driver, sent, callCache), AsyncGeneratorStepStatus::Result };
 
@@ -607,18 +680,17 @@ static void rejectAsyncGeneratorStep(Instance& instance, const uint64_t* slotsOf
         if (slotsOfStub[consumerSlotInStubFrame] & consumerOfStepHasAwaited)
             contextAtAwait.emplace(vm, globalObject, jsUndefined());
         auto* driver = std::bit_cast<JSCell*>(slotsOfStub[driverSlotInStubFrame]);
-        if (SavedFrame* saved = savedFrameIn(driver))
-            resumeWhenSettled(globalObject, vm, promise, saved, InternalMicrotask::CompiledAsyncFunctionResume);
-        else
-            JSPromise::resolveWithInternalMicrotaskForAsyncAwait(globalObject, vm, promise, InternalMicrotask::AsyncGeneratorBodyCallNormal, driver);
+        InternalMicrotask task = savedFrameIn(driver) ? InternalMicrotask::CompiledAsyncFunctionResume : InternalMicrotask::AsyncGeneratorBodyCallNormal;
+        promise->performPromiseThenWithInternalMicrotask(vm, task, nullptr, driver, AsyncContextSwapScope::current(vm, globalObject));
     };
     bool hasAwaitedInFront = promise && consumerHasAwaitedInFrontOfEnd(slotsOfStub, generator);
     if (hasAwaitedInFront) {
         noteThatConsumerHasPassedAwait(slotsOfStub);
         awaitPromise();
     }
+    DroppedResumeWatch watch(slotsOfStub);
     finishAsyncGeneratorBodyCall(globalObject, generator, JSValue(), error, &vm.syncResumeCallCache());
-    if (promise && !hasAwaitedInFront)
+    if (promise && (!hasAwaitedInFront || watch.jobWasDropped()))
         awaitPromise();
 }
 
@@ -634,6 +706,7 @@ static AsyncGeneratorStep finishAsyncGeneratorStep(Instance& instance, const uin
     VM& vm = *instance.vm;
     bool isSeenTo = returned == JSValue(vm.fastAsyncGeneratorSentinel());
     const bool awaitsCall = slotsOfStub[consumerSlotInStubFrame] & consumerOfStepAwaitsCall;
+    DroppedResumeWatch watch(slotsOfStub);
     if (awaitsCall && (isSeenTo || !mayWaitAsDriver(instance, slotsOfStub, generator))) {
         auto scope = DECLARE_THROW_SCOPE(vm);
         JSPromise* promise = tryPutPromiseInPlaceOfDriver(instance, slotsOfStub, generator);
@@ -807,6 +880,8 @@ void resumeSavedAsyncFunction(JSGlobalObject* globalObject, VM& vm, Instance& in
 static ALWAYS_INLINE void resumeAsyncFunctionInline(JSGlobalObject* globalObject, VM& vm, JSValue context, JSValue resolution, bool isRejected, bool isEnteredByJobLoop, AsyncContextSwapScope* asyncContextScope = nullptr)
 {
     auto* saved = uncheckedDowncast<SavedFrame>(context);
+    if (saved->isOnStack()) [[unlikely]]
+        return DroppedResumeWatch::didDropJobOf(saved);
     JSGlobalObject* realm = saved->realm();
     Instance& instance = *realm->aotInstance();
     countEvent(vm, RuntimeCounterID::AsyncFunctionsResumedByRuntime);
@@ -875,6 +950,10 @@ static ALWAYS_INLINE AsyncGeneratorBodyResult callAsyncGeneratorBody(VM& vm, Ins
 {
     ASSERT(saved == savedFrameIn(generator->next()));
     int32_t state = generator->state();
+    if (state < static_cast<int32_t>(JSAsyncGenerator::AsyncGeneratorState::Init) || saved->isOnStack()) [[unlikely]] {
+        DroppedResumeWatch::didDropJobOf(generator);
+        return { };
+    }
     generator->setState(static_cast<int32_t>(JSAsyncGenerator::AsyncGeneratorState::Executing));
     instance.coroutines.nextEntryEndsJob = isEnteredByJobLoop;
     saved->setIsEnteredByJobLoop(isEnteredByJobLoop);
@@ -953,6 +1032,8 @@ static NEVER_INLINE void resumeAsyncGeneratorBodyInAsyncContext(JSGlobalObject* 
 NEVER_INLINE void runAsyncGeneratorBodyJob(JSGlobalObject* globalObject, VM& vm, InternalMicrotask task, uint8_t status, JSValue, JSValue resolution, JSValue context, JSValue asyncContext, MicrotaskCallCache* microtaskCallCache)
 {
     auto* generator = uncheckedDowncast<JSAsyncGenerator>(context);
+    if (int32_t state = generator->state(); state <= 0 || static_cast<JSAsyncGenerator::AsyncGeneratorSuspendReason>(state & JSAsyncGenerator::reasonMask) != JSAsyncGenerator::AsyncGeneratorSuspendReason::Await) [[unlikely]]
+        return DroppedResumeWatch::didDropJobOf(generator);
     JSGenerator::ResumeMode resumeMode = static_cast<JSPromise::Status>(status) == JSPromise::Status::Rejected ? JSGenerator::ResumeMode::ThrowMode
         : task == InternalMicrotask::AsyncGeneratorBodyCallReturn ? JSGenerator::ResumeMode::ReturnMode : JSGenerator::ResumeMode::NormalMode;
     if (vm.isAsyncContextTrackingEnabled()) [[unlikely]]

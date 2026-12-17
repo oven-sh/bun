@@ -449,6 +449,10 @@ private:
 };
 #endif
 
+#if USE(BUN_JSC_ADDITIONS)
+JS_EXPORT_PRIVATE bool cachedBytecodeHeaderMatches(std::span<const uint8_t>, const SourceCodeKey&, size_t entryOffset = 0);
+#endif
+
 UnlinkedCodeBlock* decodeCodeBlockImpl(VM&, const SourceCodeKey&, Ref<CachedBytecode>, Decoder::RecoverableCode = Decoder::RecoverableCode::Yes);
 
 // An embedder's JS builtin (a root UnlinkedFunctionExecutable from BuiltinExecutables::createExecutable), with its code

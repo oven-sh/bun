@@ -73,8 +73,11 @@ NEVER_INLINE UnlinkedModuleProgramCodeBlock* ModuleProgramExecutable::getUnlinke
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     UnlinkedModuleProgramCodeBlock* unlinkedModuleProgramCode = unlinkedCodeBlock();
-    if (unlinkedModuleProgramCode)
+    if (unlinkedModuleProgramCode) {
+        if (globalObject->hasDebugger())
+            globalObject->debugger()->sourceParsed(globalObject, source().provider(), -1, nullString());
         RELEASE_AND_RETURN(throwScope, unlinkedModuleProgramCode);
+    }
 
     ParserError error;
     // Once there is a symbol table for the module environment, code fetched again has to lay the environment out as the
@@ -91,11 +94,18 @@ NEVER_INLINE UnlinkedModuleProgramCodeBlock* ModuleProgramExecutable::getUnlinke
         return nullptr;
     }
 
+    VirtualRegister symbolTableReg = VirtualRegister(unlinkedModuleProgramCode->moduleEnvironmentSymbolTableConstantRegisterOffset());
+    SymbolTable* symbolTable = uncheckedDowncast<SymbolTable>(unlinkedModuleProgramCode->getConstant(symbolTableReg));
+    SymbolTable* clone = m_moduleEnvironmentSymbolTable.get();
+
     // After releaseUnlinkedCodeIfRecoverable() this has to be the very same code again, decoded from the same payload:
     // the module's environment and the symbol table kept for it were made for that code's layout.
-    if (m_hasReleasedUnlinkedCode && !unlinkedModuleProgramCode->cachedPayloadIndex()) [[unlikely]] {
-        throwVMError(globalObject, throwScope, createError(globalObject, "The module's code is no longer available from its bytecode cache"_s));
-        return nullptr;
+    if (clone) {
+        bool hasSameScope = clone->clonedFrom() == symbolTable || clone->isCloneOfScopePartOf(*symbolTable);
+        if (!hasFinishedEvaluation() || !unlinkedModuleProgramCode->cachedPayloadIndex() || !hasSameScope) [[unlikely]] {
+            throwVMError(globalObject, throwScope, createError(globalObject, "The module's code is no longer available from its bytecode cache"_s));
+            return nullptr;
+        }
     }
 
     m_unlinkedCodeBlock.set(vm, this, unlinkedModuleProgramCode);
@@ -105,17 +115,11 @@ NEVER_INLINE UnlinkedModuleProgramCodeBlock* ModuleProgramExecutable::getUnlinke
     // table that has only seen one environment as a constant (SymbolTable::singleton()), so every environment this code
     // can run in has to come from the one table: the second one made from it invalidates that inference. A record that
     // leaves its declarations uninstantiated reads m_functionDeclarations long after it made its environment.
-    VirtualRegister symbolTableReg = VirtualRegister(unlinkedModuleProgramCode->moduleEnvironmentSymbolTableConstantRegisterOffset());
-    SymbolTable* symbolTable = uncheckedDowncast<SymbolTable>(unlinkedModuleProgramCode->getConstant(symbolTableReg));
-    if (SymbolTable* clone = m_moduleEnvironmentSymbolTable.get()) {
+    if (clone) {
         // It is the clone of the constant of the code that was fetched again from now on (as for the other scopes of a
-        // body that can be suspended, CodeBlock::setConstantRegisters). The environment is laid out by it either way.
-        if (clone->clonedFrom() != symbolTable) {
-            if (clone->isCloneOfScopePartOf(*symbolTable))
-                clone->adoptOriginal(vm, *symbolTable);
-            else
-                clone->invalidateInferencesOfAbandonedClone(vm);
-        }
+        // body that can be suspended, CodeBlock::setConstantRegisters).
+        if (clone->clonedFrom() != symbolTable)
+            clone->adoptOriginal(vm, *symbolTable);
     } else {
         m_moduleEnvironmentSymbolTable.set(vm, this, symbolTable->cloneScopePart(vm, SymbolTable::PropagateCloneInvalidationToOriginal::Yes));
         m_codeGenerationMode = codeGenerationMode;

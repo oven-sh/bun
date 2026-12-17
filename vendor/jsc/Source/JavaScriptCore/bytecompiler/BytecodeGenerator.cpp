@@ -1079,6 +1079,22 @@ BytecodeGenerator::BytecodeGenerator(VM& vm, EvalNode* evalNode, UnlinkedEvalCod
     pushLexicalScope(m_scopeNode, ScopeType::LetConstScope, TDZCheckOptimization::Optimize, NestedScopeType::IsNotNested, nullptr, shouldInitializeBlockScopedFunctions);
 }
 
+static void moveVariablesToEndOfScope(SymbolTable& symbolTable, const IdentifierSet& names)
+{
+    ConcurrentJSLocker locker(symbolTable.m_lock);
+    Vector<std::pair<UniquedStringImpl*, SymbolTableEntry*>> variablesByOffset(symbolTable.scopeSize());
+    for (auto iter = symbolTable.begin(locker), end = symbolTable.end(locker); iter != end; ++iter)
+        variablesByOffset[iter->value.scopeOffset().offset()] = { iter->key.get(), &iter->value };
+
+    unsigned nextOffset = 0;
+    for (bool isMoved : { false, true }) {
+        for (auto [name, entry] : variablesByOffset) {
+            if (names.contains(name) == isMoved)
+                *entry = SymbolTableEntry(VarOffset(ScopeOffset(nextOffset++)), entry->getAttributes());
+        }
+    }
+}
+
 BytecodeGenerator::BytecodeGenerator(VM& vm, ModuleProgramNode* moduleProgramNode, UnlinkedModuleProgramCodeBlock* codeBlock, OptionSet<CodeGenerationMode> codeGenerationMode, const RefPtr<TDZEnvironmentLink>& parentScopeTDZVariables, const FixedVector<Identifier>*, const PrivateNameEnvironment*, OptimizeBytecode optimize, RefPtr<DeclaredNamesLink>&& parentDeclaredNames)
     : m_codeBlock(makeUnique<UnlinkedCodeBlockGenerator>(vm, codeBlock))
     , m_codeGenerationMode(codeGenerationMode)
@@ -1107,8 +1123,7 @@ BytecodeGenerator::BytecodeGenerator(VM& vm, ModuleProgramNode* moduleProgramNod
     moduleEnvironmentSymbolTable->setUsesSloppyEval(m_usesSloppyEval);
     moduleEnvironmentSymbolTable->setScopeType(SymbolTable::ScopeType::LexicalScope);
 
-    bool shouldCaptureAllOfTheThings = shouldEmitDebugHooks() || usesEval();
-    if (shouldCaptureAllOfTheThings)
+    if (usesEval())
         moduleProgramNode->varDeclarations().markAllVariablesAsCaptured();
 
     auto captures = [&] (UniquedStringImpl* uid) -> bool {
@@ -1128,6 +1143,17 @@ BytecodeGenerator::BytecodeGenerator(VM& vm, ModuleProgramNode* moduleProgramNod
             return VarKind::Scope;
         return captures(uid) ? VarKind::Scope : VarKind::Stack;
     };
+
+    IdentifierSet capturedOnlyForDebugger;
+    if (shouldEmitDebugHooks()) {
+        for (auto* variables : { &moduleProgramNode->varDeclarations(), &moduleProgramNode->lexicalVariables() }) {
+            for (auto& entry : *variables) {
+                if (lookUpVarKind(entry.key.get(), entry.value) == VarKind::Stack)
+                    capturedOnlyForDebugger.add(entry.key.get());
+            }
+        }
+        moduleProgramNode->varDeclarations().markAllVariablesAsCaptured();
+    }
 
     if (moduleProgramNode->usesAwait()) {
         m_needsGeneratorification = true;
@@ -1168,6 +1194,9 @@ BytecodeGenerator::BytecodeGenerator(VM& vm, ModuleProgramNode* moduleProgramNod
 
     VariableEnvironment& lexicalVariables = moduleProgramNode->lexicalVariables();
     instantiateLexicalVariables(lexicalVariables, ScopeType::LetConstScope, moduleEnvironmentSymbolTable, ScopeRegisterType::Block, lookUpVarKind);
+
+    if (!capturedOnlyForDebugger.isEmpty())
+        moveVariablesToEndOfScope(*moduleEnvironmentSymbolTable, capturedOnlyForDebugger);
 
     // We keep the symbol table in the constant pool.
     RegisterID* constantSymbolTable = nullptr;

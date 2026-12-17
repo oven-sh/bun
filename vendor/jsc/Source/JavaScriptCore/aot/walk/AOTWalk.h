@@ -4810,6 +4810,7 @@ private:
     bool boxValuesThatHandlerOutsideLoopReads(size_t frameIndex, BlockID handler, const OpenLoop* loopLeft, Vector<std::pair<ValueID, Reference>, 2>& names);
     const OpenLoop* loopLeftByHoisting(size_t frameIndex) const;
     Reference valueEnteringLoop(const OpenLoop&, Reference) const;
+    Reference carriedValueAtHoistPoint(const GeneratorWalkedInConsumer&, uint32_t number) const;
     void bindParametersOfHeadForHandlerOfStep(size_t frameIndex);
     void nameCarriedValuesOnEdge(OpenEdge&, size_t frameIndex);
     BlockID handlerOfCodeInForce(size_t numberOfFramesUpToHandler) const;

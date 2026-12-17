@@ -104,6 +104,15 @@ public:
     unsigned numberOfCompiledFTLNodes() const { return m_numberOfCompiledFTLNodes.load(std::memory_order_relaxed); }
     void setNumberOfCompiledFTLNodes(unsigned count) { m_numberOfCompiledFTLNodes.store(count, std::memory_order_relaxed); }
 
+    struct LinkedImport {
+        unsigned metadataID;
+        unsigned scopeDepth;
+        unsigned importSlot;
+
+        friend bool operator==(const LinkedImport&, const LinkedImport&) = default;
+    };
+
+    FixedVector<LinkedImport> m_linkedImports;
     FixedVector<BaselineUnlinkedCallLinkInfo> m_unlinkedCalls;
     FixedVector<BaselineUnlinkedPropertyInlineCache> m_unlinkedPropertyInlineCaches;
     FixedVector<SimpleJumpTable> m_switchJumpTables;

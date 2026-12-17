@@ -36,6 +36,7 @@
 #include "CompleteSubspaceInlines.h"
 #include "CollectorInlines.h"
 #include "ConservativeRoots.h"
+#include "Debugger.h"
 #include "DeferGCInlines.h"
 #include "EdenGCActivityCallback.h"
 #include "EvalExecutable.h"
@@ -116,6 +117,7 @@
 #include "TypeProfilerLog.h"
 #include "UnlinkedEvalCodeBlock.h"
 #include "VM.h"
+#include "VMInlines.h"
 #include "VerifierSlotVisitor.h"
 #include "WasmCallee.h"
 #include "WeakMapImplInlines.h"
@@ -2110,8 +2112,18 @@ void Heap::stopThePeriphery()
 
     m_worldIsStopped = true;
 
-    if (auto* shadowChicken = vm().shadowChicken())
-        shadowChicken->update(vm(), vm().topCallFrame);
+    if (auto* shadowChicken = vm().shadowChicken()) {
+        bool isDebugging = Options::alwaysUseShadowChicken();
+        vm().forEachDebugger([&] (Debugger& debugger) {
+            isDebugging |= debugger.isAttached() || debugger.isPaused(); // It can still read its frames if it detaches in a pause.
+        });
+        // Functions that were compiled for a debugger go on logging after it has detached. Nobody reads that, and the
+        // log and the shadow stack would keep the scopes of functions that have returned alive.
+        if (isDebugging)
+            shadowChicken->update(vm(), vm().topCallFrame);
+        else
+            shadowChicken->reset();
+    }
 
     m_objectSpace.stopAllocating();
 }

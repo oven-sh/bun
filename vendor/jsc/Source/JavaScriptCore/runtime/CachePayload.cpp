@@ -63,6 +63,18 @@ CachePayload::~CachePayload() {
         m_destructor(span().data());
 }
 
+bool CachePayload::tryCopyIfBorrowed()
+{
+    if (isOwnedOrPersistent())
+        return true;
+    auto copy = MallocSpan<uint8_t, VMMalloc>::tryMalloc(size());
+    if (!copy)
+        return false;
+    memcpySpan(copy.mutableSpan(), span());
+    m_data = WTF::move(copy);
+    return true;
+}
+
 std::span<const uint8_t> CachePayload::span() const LIFETIME_BOUND
 {
     return WTF::switchOn(m_data, 

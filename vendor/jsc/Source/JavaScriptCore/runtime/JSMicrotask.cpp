@@ -2228,7 +2228,7 @@ static void runAsyncGeneratorDriverResume(JSGlobalObject* globalObject, VM& vm, 
 #if ENABLE(AOT)
     if (vm.hasCompiledCode() && context.isObject()) {
         if (AOT::isDriverWithUnsavedFrame(asObject(context))) [[unlikely]]
-            return;
+            return AOT::deferDriverResume(globalObject, payload, bareStepIsDone, resolution, asObject(context), argument3);
         if (bareStepIsDone.isBoolean())
             AOT::deliverBareStepToDriver(asObject(context), bareStepIsDone.asBoolean());
         else

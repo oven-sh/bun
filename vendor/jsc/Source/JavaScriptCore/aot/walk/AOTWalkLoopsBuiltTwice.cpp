@@ -7980,6 +7980,14 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
             {
                 ClosedArm closedArm(*this);
                 SetForScope coldCopyScope(m_coldCopyDepth, m_coldCopyDepth + 1);
+                SetForScope endedLists(m_typedBuildEndedListsTestedInFront, m_typedBuildEndedListsTestedInFront);
+                SetForScope asksGuards(m_typedBuildAsksGuardsThatItWasBoughtFor, m_typedBuildAsksGuardsThatItWasBoughtFor);
+                SetForScope everyTurnLeaves(m_everyTurnOfTypedBuildLeaves, m_everyTurnOfTypedBuildLeaves);
+                SetForScope leavesWithoutTest(m_turnOfTypedBuildLeavesWithoutTest, m_turnOfTypedBuildLeavesWithoutTest);
+                SetForScope testsNothing(m_typedBuildTestsNothing, m_typedBuildTestsNothing);
+                SetForScope isLeftAtOtherCode(m_typedBuildIsLeftAtOtherCodeOnUsualWay, m_typedBuildIsLeftAtOtherCodeOnUsualWay);
+                SetForScope askedNoList(m_typedBuildAskedNoListThatItWasBoughtFor, m_typedBuildAskedNoListThatItWasBoughtFor);
+                SetForScope report(m_reportOfTypedBuildMadeLast, m_reportOfTypedBuildMadeLast);
                 walkCopyOfLoop(inputHead, entering);
             }
             for (BlockID member : index.membersOf(loop))

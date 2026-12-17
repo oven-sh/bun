@@ -60,6 +60,7 @@ public:
     friend bool operator==(const SourceCodeFlags&, const SourceCodeFlags&) = default;
 
     unsigned bits() { return m_flags; }
+    JSParserScriptMode scriptMode() const { return static_cast<JSParserScriptMode>((m_flags >> 5) & 1); }
 
 private:
     unsigned m_flags { 0 };
@@ -94,6 +95,8 @@ public:
     bool isHashTableDeletedValue() const { return m_sourceCode.isHashTableDeletedValue(); }
 
     unsigned hash() const { return m_hash; }
+
+    JSParserScriptMode scriptMode() const { return m_flags.scriptMode(); }
 
     const UnlinkedSourceCode& source() const LIFETIME_BOUND { return m_sourceCode; }
 

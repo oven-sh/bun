@@ -12,6 +12,7 @@
 #include "AOTNativeTest.h"
 #include "AOTObjectWords.h"
 #include "AOTRelocation.h"
+#include "AOTSavedFrame.h"
 #include "AOTStubAssembler.h"
 #include "AOTStubCatalog.h"
 #include "AOTStubsCoroutines.h"
@@ -159,6 +160,7 @@ public:
     {
         m_globalObject.set(vm(), createRealm());
         m_waiter.set(vm(), constructEmptyObject(globalObject()));
+        setWaiterIsSaved(true);
         m_queue->setIsScheduledToRun(true);
 
         Instance& instance = this->instance();
@@ -191,6 +193,13 @@ public:
 
     JSGlobalObject* createRealm() { return JSGlobalObject::create(vm(), JSGlobalObject::createStructure(vm(), jsNull())); }
     QueuedTask resumeJob(JSPromise::Status status, JSValue resolution) { return makeJob(globalObject(), InternalMicrotask::CompiledAsyncFunctionResume, status, resolution, waiter()); }
+
+    void setWaiterIsSaved(bool isSaved)
+    {
+        constexpr size_t offset = SavedFrame::offsetOfLiveSlotMapOffsetPlusOne();
+        AOT_TEST_CHECK(offset >= static_cast<size_t>(JSObject::offsetOfInlineStorage()) && offset + sizeof(uint32_t) <= waiter()->cellSize());
+        *std::bit_cast<uint32_t*>(std::bit_cast<uintptr_t>(waiter()) + offset) = isSaved;
+    }
 
     void emptyRingAt(size_t position)
     {
@@ -581,6 +590,10 @@ static void testJobsThatStayInTheQueue()
     realm.instance().awaitMustSuspend = 1;
     checkNoJobIsTaken(realm, snippet);
     realm.instance().awaitMustSuspend = 0;
+
+    realm.setWaiterIsSaved(false);
+    checkNoJobIsTaken(realm, snippet);
+    realm.setWaiterIsSaved(true);
 
     realm.vm().m_asyncContextTrackingEnabled = true;
     enqueueAlone(makeJob(realm.globalObject(), InternalMicrotask::CompiledAsyncFunctionResume, JSPromise::Status::Fulfilled, jsNumber(1), realm.waiter(), jsNumber(7)));

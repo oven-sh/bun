@@ -805,6 +805,15 @@ static NEVER_INLINE void makeListsOfLastCallsInScannedBlocks(BackwardScan& scan)
     scan.nextCallsBehindEnds().fill(scan.m_proc.arena(), scan.m_order.mostBlocks(), std::array<Position, numberOfBanks> { noPosition, noPosition });
 }
 
+static NEVER_INLINE void noteRootsOfScannedSuspension(BackwardScan& scan, const PatchOperation* suspension)
+{
+    for (unsigned child = 0; child < suspension->numberOfOperands(); ++child) {
+        Operation* root = suspension->operands()[child];
+        if (suspension->constraintOf(child).kind() == ValueRep::LateColdAny && root->isNarrowReference() && !root->hasNoPosition())
+            scan.set(root, ValueFlag::LivesAcrossSafepoint);
+    }
+}
+
 static ALWAYS_INLINE void noteScannedCall(BackwardScan& scan, const PatchOperation* patch, Position late, const Block* block, uint32_t region, uint32_t loop, bool isReachedByScan)
 {
     bool leadsToLandingPad = false;
@@ -856,6 +865,8 @@ static ALWAYS_INLINE void noteScannedCall(BackwardScan& scan, const PatchOperati
         isEvent = true;
     }
     if (patch->isSuspension()) {
+        if (patch->effects.mayCollect)
+            noteRootsOfScannedSuspension(scan, patch);
         scan.m_nextSuspension = late;
         isEvent = true;
     }

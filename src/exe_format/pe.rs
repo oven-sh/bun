@@ -598,13 +598,15 @@ impl PEFile {
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
-                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+                let split = PayloadSection::split_at_code(payload_len, pages);
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
+                    payload_sections = split;
+                }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }
@@ -735,6 +737,16 @@ impl PEFile {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+}
+
+/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
+/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
 }
 
 // External C interface declarations - these are implemented in C++ bindings

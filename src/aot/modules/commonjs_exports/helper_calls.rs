@@ -342,7 +342,15 @@ impl<'a> CallReader<'a, '_> {
     }
 
     fn add_all_of(&mut self, source: ExprId) -> Option<()> {
-        let site = self.find_site_of_require(source)?;
+        let loads_inner_module = self.inner.is_some()
+            && self
+                .wrapped
+                .body_of_call(self.files, self.file, source)
+                .is_some();
+        let site = match loads_inner_module {
+            true => None,
+            false => Some(self.find_site_of_require(source)?),
+        };
         self.names.push(StoredName::AllOf {
             statement: self.statement,
             site,
@@ -422,7 +430,7 @@ impl<'a> CallReader<'a, '_> {
             let (before, added) = self.names.split_at(first);
             let may_exist = |added: &StoredName| {
                 let mut before = before.iter();
-                before.any(|stored| stored.name().is_none() || stored.name() == added.name())
+                before.any(|stored| stored.name().is_none_or(|name| Some(name) == added.name()))
             };
             if added.iter().any(may_exist) {
                 return None;

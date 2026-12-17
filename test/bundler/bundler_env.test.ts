@@ -28,6 +28,37 @@ for (let backend of ["api", "cli"] as const) {
         },
       });
 
+    if (backend === "cli")
+      itBundled("env/inline a name with a dot", {
+        env: { "PUBLIC_api.url": "a" },
+        backend,
+        dotenv: "PUBLIC_*",
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        run: { stdout: "a" },
+      });
+
+    if (backend === "cli")
+      itBundled("env/a define keeps a name with a dot out", {
+        env: { "PUBLIC_api.url": "a" },
+        backend,
+        dotenv: "PUBLIC_*",
+        production: true,
+        define: { "process.env.PUBLIC_api.url": '"b"' },
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        run: { stdout: "b" },
+      });
+
+    if (backend === "cli")
+      itBundled("env/a define in brackets keeps a name with a dot out", {
+        env: { "PUBLIC_api.url": "from-the-environment" },
+        backend,
+        dotenv: "PUBLIC_*",
+        production: true,
+        define: { 'process.env["PUBLIC_api.url"]': '"b"' },
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        onAfterBundle: api => api.expectFile("/out.js").not.toContain("from-the-environment"),
+      });
+
     // A variable from the process environment (not a .env file) is inlined at build time. It has to be one this
     // process started with (the api backend builds in-process), spelled as the environment spells it (on Windows the
     // inlined name is case-sensitive even though process.env is not: `Path`, not `PATH`).
@@ -52,6 +83,14 @@ for (let backend of ["api", "cli"] as const) {
         },
         stdout: systemValue + "\n",
       },
+    });
+    itBundled("env/inline keeps a define in development", {
+      backend,
+      development: true,
+      dotenv: "inline",
+      define: { [`process.env.${systemKey}`]: '"defined"' },
+      files: { "/a.js": `console.log(process.env.${systemKey});` },
+      run: { stdout: "defined" },
     });
 
     // Test disable mode - no env vars are inlined
@@ -126,6 +165,36 @@ for (let backend of ["api", "cli"] as const) {
       });
   });
 }
+
+for (const mode of ["production", "development"]) {
+  for (const dotenv of ["inline", "APP_*"] as const) {
+    itBundled(`env/--${mode} --env=${dotenv.replace("*", "")} keeps a define`, {
+      backend: "cli",
+      [mode]: true,
+      dotenv,
+      env: { APP_A: "secret", APP_B: "secret", APP_C: "inlined" },
+      define: { "process.env.APP_A": "undefined", 'process.env["APP_B"]': '"defined"' },
+      files: { "/a.js": `console.log(process.env.APP_A, process.env.APP_B, process.env.APP_C);` },
+      run: { env: { APP_C: "at run time" }, stdout: "undefined defined inlined" },
+    });
+  }
+  itBundled(`env/--${mode} wins over NODE_ENV`, {
+    backend: "cli",
+    [mode]: true,
+    env: { NODE_ENV: "staging" },
+    files: { "/a.js": `console.log(process.env.NODE_ENV);` },
+    run: { stdout: mode },
+  });
+}
+
+itBundled("env/--production --no-bundle keeps jsx under a development define", {
+  backend: "cli",
+  production: true,
+  bundling: false,
+  define: { "process.env.NODE_ENV": '"development"' },
+  files: { "/a.jsx": `console.log(<a />);` },
+  onAfterBundle: api => api.expectFile("/out.js").toContain("react/jsx-runtime"),
+});
 
 // Assigning to a proxy variable in process.env updates the native env map and frees the old value.
 test("Bun.build inlines the env values from when it was called", async () => {

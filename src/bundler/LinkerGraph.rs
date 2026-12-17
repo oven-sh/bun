@@ -82,12 +82,16 @@ pub mod js_meta {
     pub struct ExportData {
         pub(crate) potentially_ambiguous_export_star_refs: AstVec<ImportData>,
         pub(crate) data: ImportTracker,
+        /// The `export *` on the way to this export that calls the wrapper of its file. Nothing
+        /// else keeps that statement if it is in a file without side effects.
+        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
     impl Default for ExportData {
         fn default() -> Self {
             Self {
                 potentially_ambiguous_export_star_refs: AstAlloc::vec(),
                 data: ImportTracker::default(),
+                initialized_by: None,
             }
         }
     }
@@ -144,6 +148,18 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
+        /// The chunk of this `import()`ed file exports its namespace object as `default`: only that has all the exports.
+        pub(crate) default_export_is_namespace: bool,
+        /// Of a lazy export: an importer wrote `* as ns`, or a key that is not an identifier.
+        pub(crate) needs_string_exports: bool,
+        /// Entry points are linked together, so one of them may also be a part of another.
+        pub(crate) is_imported: bool,
+        /// A `require()` in a `try` block loads this file, directly or through other files.
+        pub(crate) is_required_in_try: bool,
+        /// Of a wrapped ES module: `import` statements or `require()` calls lead back to it.
+        pub(crate) is_on_cycle: bool,
+        /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
+        pub(crate) needs_late_fold: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;
@@ -243,7 +259,7 @@ pub struct LinkerGraph<'a> {
     pub(crate) is_scb_bitset: BitSet,
 
     /// This is for cross-module inlining of detected inlinable constants
-    // const_values: bun_ast::Ast::ConstValuesMap,
+    pub(crate) const_values: bun_ast::ConstValuesMap,
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
@@ -297,6 +313,7 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
+            const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
@@ -803,7 +820,11 @@ impl<'a> LinkerGraph<'a> {
             self.symbols = symbol::Map::init_list(symbols);
         }
 
-        // TODO: const_values
+        for const_values in self.ast.items_const_values() {
+            for (&ref_, &value) in const_values.keys().iter().zip(const_values.values()) {
+                self.const_values.put(ref_, value);
+            }
+        }
 
         {
             let mut count: usize = 0;
@@ -876,88 +897,33 @@ impl<'a> LinkerGraph<'a> {
         }
     }
 
-    pub(crate) fn propagate_async_dependencies(&mut self) -> Result<(), crate::Error> {
-        // Explicit-stack postorder DFS (was per-edge recursive). A parent's
-        // flag is read from each child after that child's subtree is fully
-        // processed; `AfterChild` is the resumption point for that read.
-        #[derive(Copy, Clone)]
-        enum Frame {
-            Enter(usize),
-            AfterChild { parent: usize, child: usize },
-        }
-
+    /// Marks each file that imports an async one, directly or through others, as async.
+    pub(crate) fn propagate_async_dependencies(&mut self) {
         let import_records = self.ast.items_import_records();
         let flags = self.meta.items_flags_mut();
-        let len = import_records.len();
-        let mut visited = AutoBitSet::init_empty(self.ast.len())?;
-        let mut stack: Vec<Frame> = Vec::new();
-
-        for root in 0..len {
-            if visited.is_set(root) {
-                continue;
-            }
-            stack.push(Frame::Enter(root));
-
-            while let Some(frame) = stack.pop() {
-                match frame {
-                    Frame::AfterChild { parent, child } => {
-                        if flags[child].is_async_or_has_async_dependency {
-                            flags[parent].is_async_or_has_async_dependency = true;
-                        }
-                    }
-                    Frame::Enter(index) => {
-                        if visited.is_set(index) {
-                            continue;
-                        }
-                        visited.set(index);
-                        if flags[index].is_async_or_has_async_dependency {
-                            continue;
-                        }
-
-                        let mark = stack.len();
-                        for import_record in import_records[index].as_slice().iter() {
-                            match import_record.kind {
-                                ImportKind::Stmt => {}
-
-                                // Any use of `import()` that makes the parent async will necessarily use
-                                // top-level await, so this will have already been detected by `validateTLA`,
-                                // and `is_async_or_has_async_dependency` will already be true.
-                                //
-                                // We don't want to process these imports here because `import()` can appear in
-                                // non-top-level contexts (like inside an async function) or in contexts that
-                                // don't use `await`, which don't necessarily make the parent module async.
-                                ImportKind::Dynamic => continue,
-
-                                // `require()` cannot import async modules.
-                                ImportKind::Require | ImportKind::RequireResolve => continue,
-
-                                // Entry points; not imports from JS
-                                ImportKind::EntryPointRun | ImportKind::EntryPointBuild => continue,
-                                // CSS imports
-                                ImportKind::At
-                                | ImportKind::AtConditional
-                                | ImportKind::Url
-                                | ImportKind::Composes => continue,
-                                // Other non-JS imports
-                                ImportKind::HtmlManifest | ImportKind::Internal => continue,
-                            }
-
-                            let import_index: usize = import_record.source_index.get() as usize;
-                            if import_index >= len {
-                                continue;
-                            }
-                            stack.push(Frame::Enter(import_index));
-                            stack.push(Frame::AfterChild {
-                                parent: index,
-                                child: import_index,
-                            });
-                        }
-                        stack[mark..].reverse();
-                    }
+        let mut importers: Vec<Vec<u32>> = vec![Vec::new(); import_records.len()];
+        for (importer, records) in import_records.iter().enumerate() {
+            for record in records.as_slice() {
+                // An `import()` that makes its file async is awaited at the top level, which `validate_tla` has seen.
+                // `require()` cannot load an async module.
+                if record.kind == ImportKind::Stmt
+                    && let Some(importers) = importers.get_mut(record.source_index.get() as usize)
+                {
+                    importers.push(importer as u32);
                 }
             }
         }
-        Ok(())
+
+        let is_async = |&file: &u32| flags[file as usize].is_async_or_has_async_dependency;
+        let mut pending: Vec<u32> = (0..import_records.len() as u32).filter(is_async).collect();
+        while let Some(file) = pending.pop() {
+            for &importer in &importers[file as usize] {
+                let is_async = &mut flags[importer as usize].is_async_or_has_async_dependency;
+                if !core::mem::replace(is_async, true) {
+                    pending.push(importer);
+                }
+            }
+        }
     }
 }
 

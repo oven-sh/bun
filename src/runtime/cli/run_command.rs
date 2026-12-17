@@ -744,49 +744,62 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
     /// Shared ctx→transpiler/resolver option projection used by [`boot`] and
     /// [`boot_standalone`].
-    fn wire_transpiler_from_ctx(b: &mut Transpiler<'_>, ctx: &mut ContextData) {
+    fn transpiler_configuration(ctx: &mut ContextData) -> impl FnOnce(&mut Transpiler<'_>) + use<> {
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
+        use bun_resolver::package_json::MacroImportReplacementMap;
 
-        b.resolver.install = ctx.install.take();
-        b.resolver.opts.global_cache = ctx.debug.global_cache;
+        let install = ctx.install.take();
+        let global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
-        b.resolver.opts.install_preference = offline;
-        b.options.global_cache = ctx.debug.global_cache;
-        b.options.install_preference = offline;
-        b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
-        if ctx.runtime_options.eval.reads_configuration {
-            b.resolver.opts.packages_require_like_node();
+        let reads_configuration = ctx.runtime_options.eval.reads_configuration;
+        let minify_identifiers = ctx.bundler_options.minify_identifiers;
+        let minify_whitespace = ctx.bundler_options.minify_whitespace;
+        let ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
+        let no_macros = matches!(ctx.debug.macros, MacroOptions::Disable);
+        // `ContextData::MacroMap` and
+        // `BundleOptions::macro_remap` are both
+        // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
+        // but with different hasher contexts (`Auto` vs
+        // `BoxedSliceContext`), so re-seat by iterating instead of move.
+        // Cold path (only hit when bunfig declares `[macros]`).
+        let mut macro_remap: Vec<(Box<[u8]>, MacroImportReplacementMap)> = Vec::new();
+        if let MacroOptions::Map(macros) = &ctx.debug.macros {
+            for (k, v) in macros.iter() {
+                let mut inner = MacroImportReplacementMap::default();
+                for (ik, iv) in v.iter() {
+                    inner.put(ik, iv.clone());
+                }
+                macro_remap.push((k.clone(), inner));
+            }
         }
 
-        b.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
-        b.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
-        b.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
-        // resolver's forward-decl `BundleOptions` does not project
-        // `minify_*` (resolver never reads them).
-
-        match &mut ctx.debug.macros {
-            MacroOptions::Disable => b.options.no_macros = true,
-            MacroOptions::Map(macros) => {
-                // `ContextData::MacroMap` and
-                // `BundleOptions::macro_remap` are both
-                // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
-                // but with different hasher contexts (`Auto` vs
-                // `BoxedSliceContext`), so re-seat by iterating instead of move.
-                // Cold path (only hit when bunfig declares `[macros]`).
-                for (k, v) in macros.iter() {
-                    let mut inner =
-                        bun_resolver::package_json::MacroImportReplacementMap::default();
-                    for (ik, iv) in v.iter() {
-                        inner.put(ik, iv.clone());
-                    }
-                    b.options.macro_remap.put(k, inner);
-                }
+        move |b: &mut Transpiler<'_>| {
+            b.resolver.install = install;
+            b.resolver.opts.global_cache = global_cache;
+            b.resolver.opts.install_preference = offline;
+            b.options.global_cache = global_cache;
+            b.options.install_preference = offline;
+            b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
+            if reads_configuration {
+                b.resolver.opts.packages_require_like_node();
             }
-            MacroOptions::Unspecified => {}
+
+            b.options.minify_identifiers = minify_identifiers;
+            b.options.minify_whitespace = minify_whitespace;
+            b.options.ignore_dce_annotations = ignore_dce_annotations;
+            // resolver's forward-decl `BundleOptions` does not project
+            // `minify_*` (resolver never reads them).
+
+            if no_macros {
+                b.options.no_macros = true;
+            }
+            for (k, inner) in macro_remap {
+                b.options.macro_remap.put(&k, inner);
+            }
         }
     }
 
@@ -935,7 +948,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             };
             let mut entry_points = vec![path];
             entry_points.extend(ctx.preloads.iter().cloned());
-            crate::cli::run_compiled::start(ctx, entry_points, 0);
+            crate::cli::run_compiled::start(ctx, entry_points, 0, &Default::default());
         }
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
 
@@ -1040,7 +1053,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         // ctx → transpiler/resolver option mapping.
         let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
+            Self::transpiler_configuration(ctx)(b);
             b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
             b.configure_defines().is_ok()
         });
@@ -1173,16 +1186,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let entry: &'static [u8] = Box::leak(entry_path);
         vm.set_main(Some(entry));
 
-        let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
-
-            // `serve_plugins` / `bunfig_path` (standalone-only).
-            b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
-            b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
-
+        let configure_from_ctx = Self::transpiler_configuration(ctx);
+        // `serve_plugins` / `bunfig_path` (standalone-only).
+        let serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
+        let bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+        let skips_env_files = graph.flags.contains(GraphFlags::DISABLE_DEFAULT_ENV_FILES);
+        let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
+            configure_from_ctx(b);
+            b.options.serve_plugins = serve_plugins;
+            b.options.bunfig_path = bunfig_path;
             bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
-
-            b.configure_defines().is_ok()
         });
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
@@ -1464,17 +1477,7 @@ impl Run<'_> {
             None => {}
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
-                    let result = promise.result(vm.jsc_vm());
-                    // A CJS entry runs synchronously in Node, so its top-level
-                    // throw is an uncaughtException; only an ESM entry
-                    // rejection reports origin "unhandledRejection".
-                    let origin = if vm.entry_point_is_commonjs() {
-                        ErrorOrigin::UncaughtException
-                    } else {
-                        ErrorOrigin::UnhandledRejection
-                    };
-                    let handled = vm.uncaught_exception(global, result, origin);
-                    promise.set_handled();
+                    let handled = report_rejected_entry_point(vm, global, promise);
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
 
@@ -1545,44 +1548,17 @@ impl Run<'_> {
                 vm.auto_tick_active();
             }
 
-            if ctx.runtime_options.eval.eval_and_print {
-                let to_print: JSValue = 'brk: {
-                    let result = vm
-                        .entry_point_result
-                        .value
-                        .get()
-                        .unwrap_or(JSValue::UNDEFINED);
-                    if let Some(promise) = result.as_any_promise() {
-                        match promise.status() {
-                            PromiseStatus::Pending => {
-                                result.then2(
-                                    global,
-                                    JSValue::UNDEFINED,
-                                    crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
-                                    crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
-                                );
-                                vm.tick();
-                                vm.auto_tick_active();
-                                while vm.is_event_loop_alive() {
-                                    vm.tick();
-                                    vm.auto_tick_active();
-                                }
-                                break 'brk result;
-                            }
-                            _ => break 'brk promise.result(vm.jsc_vm()),
-                        }
-                    }
-                    result
-                };
-                bun_jsc::ConsoleObject::message_with_type_and_level(
-                    bun_jsc::ConsoleObject::MessageType::Log,
-                    bun_jsc::ConsoleObject::MessageLevel::Log,
-                    global,
-                    &[to_print],
-                );
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            } else {
+                if prints {
+                    print_entry_point_result(vm, global);
+                }
+                vm.on_before_exit();
             }
-
-            vm.on_before_exit();
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1616,6 +1592,112 @@ impl Run<'_> {
             crate::napi::fix_dead_code_elimination
         );
         vm.global_exit();
+    }
+}
+
+/// Returns whether a listener handled the error.
+#[cold]
+fn report_rejected_entry_point(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) -> bool {
+    let result = promise.result(vm.jsc_vm());
+    // A CJS entry runs synchronously in Node, so its top-level
+    // throw is an uncaughtException; only an ESM entry
+    // rejection reports origin "unhandledRejection".
+    let origin = if vm.entry_point_is_commonjs() {
+        ErrorOrigin::UncaughtException
+    } else {
+        ErrorOrigin::UnhandledRejection
+    };
+    let handled = vm.uncaught_exception(global, result, origin);
+    promise.set_handled();
+    handled
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    // The rejection tracker doesn't cover this promise.
+    let mut is_reported = false;
+    let mut report_rejection = || {
+        if !is_reported && promise.status() == PromiseStatus::Rejected {
+            is_reported = true;
+            if !report_rejected_entry_point(vm, global, promise) {
+                exit_with_unhandled_note(vm);
+            }
+            vm.tick();
+        }
+    };
+    // As in Node, 'beforeExit' comes again only behind work of the loop.
+    let mut loop_was_alive = true;
+    while loop_was_alive && vm.emit_before_exit() {
+        report_rejection();
+        loop_was_alive = vm.is_event_loop_alive();
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            report_rejection();
+            if vm.is_event_loop_alive() {
+                // `auto_tick_active` would sleep after an immediate that settles the promise.
+                vm.event_loop().auto_tick();
+                report_rejection();
+                loop_was_alive = true;
+            }
+        }
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
+        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
     }
 }
 

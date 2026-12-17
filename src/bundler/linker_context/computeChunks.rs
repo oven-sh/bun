@@ -1,5 +1,4 @@
 use crate::mal_prelude::*;
-use core::sync::atomic::AtomicUsize;
 use std::io::Write as _;
 
 use bun_alloc::Arena; // bumpalo::Bump re-export
@@ -93,6 +92,7 @@ pub(crate) fn compute_chunks<'a>(
     let css_asts = &parse_graph.css_asts;
     let mut html_chunks: ArrayHashMap<&[u8], Chunk> = ArrayHashMap::new();
     let loaders = parse_graph.input_files.items_loader();
+    let has_css = loaders.iter().any(|loader| loader.is_css());
     let sources = parse_graph.input_files.items_source();
     let ast_targets = this.graph.ast.items_target();
 
@@ -215,7 +215,7 @@ pub(crate) fn compute_chunks<'a>(
             banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
         );
 
-        {
+        if has_css {
             // If this JS entry point has an associated CSS entry point, generate it
             // now. This is essentially done by generating a virtual CSS file that
             // only contains "@import" statements in the order that the files were
@@ -252,11 +252,11 @@ pub(crate) fn compute_chunks<'a>(
                 js_chunks_with_css += 1;
 
                 if !css_chunk_entry.found_existing {
-                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, AtomicUsize> =
+                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()> =
                         ArrayHashMap::new();
                     for entry in order.slice() {
                         if let chunk::CssImportOrderKind::SourceIndex(si) = &entry.kind {
-                            css_files_with_parts_in_chunk.put(si.get(), AtomicUsize::new(0));
+                            css_files_with_parts_in_chunk.put(si.get(), ());
                         }
                     }
                     *css_chunk_entry.value_ptr = Chunk {
@@ -277,6 +277,7 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
     }
+    this.copied_css_stubs = this.find_copied_css_stubs()?;
     if code_splitting && this.options.fold_chunks {
         let min_chunk_size = this.options.min_chunk_size;
         merge_small_chunks(this, temp, min_chunk_size)?;
@@ -296,6 +297,9 @@ pub(crate) fn compute_chunks<'a>(
             &[]
         };
         for source_index in reachable {
+            if this.is_copied_css_stub(source_index.get()) {
+                continue;
+            }
             let i = source_index.get() as usize;
             let parts_live = &this.graph.parts_live[i];
             if parts[i].as_slice().iter().enumerate().any(|(p, part)| {
@@ -359,13 +363,10 @@ pub(crate) fn compute_chunks<'a>(
                                 .insert(chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD);
                         }
 
-                        let entry = js_chunk_entry
+                        js_chunk_entry
                             .value_ptr
                             .files_with_parts_in_chunk
-                            .get_or_put(source_index.get() as u32);
-                        if !entry.found_existing {
-                            *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                        }
+                            .put(source_index.get() as u32, ());
                     } else {
                         // Pass a context struct + fn pointer to entry_bits' forEach.
                         struct Handler<'a, 'c> {
@@ -381,12 +382,9 @@ pub(crate) fn compute_chunks<'a>(
                                 return;
                             }
 
-                            let entry = c.chunks[chunk_idx as usize]
+                            c.chunks[chunk_idx as usize]
                                 .files_with_parts_in_chunk
-                                .get_or_put(c.source_id as u32);
-                            if !entry.found_existing {
-                                *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                            }
+                                .put(c.source_id as u32, ());
                         }
                         let mut handler = Handler {
                             chunks: js_chunks.values_mut(),

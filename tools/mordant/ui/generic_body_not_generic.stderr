@@ -44,13 +44,13 @@ LL | fn main() {
    = help: move the part to a function without parameters that is not inlined
 
 warning: `put_flush` is compiled 3 times, and that repeats 160 statements (as MIR) for `S`, which it only calls or hands on
-  --> $DIR/generic_body_not_generic.rs:284:4
+  --> $DIR/generic_body_not_generic.rs:286:4
    |
 LL | fn put_flush<S: Put>(sink: &mut S, id: u32) { puts!(sink, id); flush(sink); }
    |    ^^^^^^^^^
    |
 note: one of its callers
-  --> $DIR/generic_body_not_generic.rs:311:4
+  --> $DIR/generic_body_not_generic.rs:314:4
    |
 LL | fn puts() -> u32 {
    |    ^^^^

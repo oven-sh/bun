@@ -26,6 +26,16 @@ impl Default for SourceLines<'_> {
     }
 }
 
+/// `ZigStackTraceSource` of headers-handwritten.h: which stack a trace's frames come from.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ZigStackTraceSource(u8);
+
+impl ZigStackTraceSource {
+    /// Neither the error's nor the throw's, but the text of `error.stack`, if any.
+    const NONE: Self = Self(0);
+}
+
 /// Represents a JavaScript stack trace
 #[repr(C)]
 pub struct ZigStackTrace<'a> {
@@ -39,6 +49,8 @@ pub struct ZigStackTrace<'a> {
     frames_ptr: *mut ZigStackFrame<'a>,
     frames_len: u8,
     frames_cap: u8,
+    /// C++ alone writes it.
+    frames_source: ZigStackTraceSource,
 
     /// Non-null if `source_lines` points into data owned by a JSC::SourceProvider.
     referenced_source_provider: Option<OwnedSourceProvider>,
@@ -71,6 +83,7 @@ impl<'a> ZigStackTrace<'a> {
             frames_ptr: frames_slice.as_mut_ptr(),
             frames_len: frames_slice.len().min(usize::from(u8::MAX)) as u8,
             frames_cap: frames_slice.len().min(usize::from(u8::MAX)) as u8,
+            frames_source: ZigStackTraceSource::NONE,
 
             referenced_source_provider: None,
         }
@@ -112,6 +125,20 @@ impl<'a> ZigStackTrace<'a> {
 
     pub(crate) fn truncate_frames(&mut self, len: u8) {
         self.frames_len = self.frames_len.min(len);
+    }
+
+    /// Leaves out the frames of the throw where those of the error's own stack show it. Only the ones of a text,
+    /// `error.stack`, may: C++ has compared the functions themselves of the others.
+    pub(crate) fn leave_out_repeated_frames(&mut self) {
+        let frames = self.frames();
+        let made = frames.iter().take_while(|it| !it.is_of_throw).count();
+        let (made, thrown) = frames.split_at(made);
+        if self.frames_source == ZigStackTraceSource::NONE
+            && ZigStackFrame::lists_throw(made, thrown)
+        {
+            let length = made.len() as u8;
+            self.truncate_frames(length);
+        }
     }
 
     /// `lines[i]` is the text of line `last_line - i`.

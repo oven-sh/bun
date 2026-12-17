@@ -10,7 +10,7 @@ use bun_alloc::Arena as Bump;
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
 use bun_ast::{Loc, Range, Source};
-use bun_collections::VecExt;
+use bun_collections::{MapEntry, VecExt};
 use bun_core::Output;
 use bun_core::{MutableString, strings};
 
@@ -117,6 +117,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             kind,
             range: Range::default(),
             tag: Default::default(),
+            phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: Default::default(),
             original_path: b"",
@@ -284,6 +286,9 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             let prealloc_count = self.stmts.len() + 2;
             let mut hmr_stmts: Vec<Stmt> = Vec::with_capacity(prealloc_count);
             let mut export_props: Vec<G::Property> = Vec::new();
+            let mut has_exports = false;
+            // As in `ConvertESMExportsForHmr::resolve_local_exports`: a module with a body stores its exports from the body.
+            let has_body = !self.stmts.iter().all(Stmt::declares_without_running);
 
             // Walk the input stmts once, mirroring what `ImportScanner.scan`
             // (with `hot_module_reloading_transformations=true`) followed by
@@ -320,85 +325,55 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         // convertStmt: strip `export`, then visitBindingToExport
                         // for each decl. AstBuilder only emits `B.Identifier`
                         // bindings with `kind != .import` and
-                        // `has_been_assigned_to == false`, so the simple
-                        // `'abc,'` arm of visitRefToExport applies.
+                        // `has_been_assigned_to == false`, so the `.Local` arm of visitRefToExport applies.
                         st.is_export = false;
+                        hmr_stmts.push(*stmt);
                         for i in 0..st.decls.len_u32() as usize {
-                            let binding = st.decls.slice()[i].binding;
+                            let G::Decl { binding, value } = st.decls.slice()[i];
                             if let B::BIdentifier(id) = binding.data {
                                 let ref_ = id.r#ref;
                                 let original_name =
                                     self.symbols[ref_.inner_index() as usize].original_name;
                                 // ImportScanner.recordExportedBinding → recordExport
                                 self.record_export(binding.loc, original_name, ref_);
-                                export_props.push(G::Property {
-                                    key: Some(Expr::init(
-                                        E::String::init(original_name),
-                                        binding.loc,
-                                    )),
-                                    value: Some(Expr::init_identifier(ref_, binding.loc)),
-                                    ..Default::default()
-                                });
+                                has_exports = true;
+                                let local = Expr::init_identifier(ref_, binding.loc);
+                                if has_body && value.is_some() {
+                                    hmr_stmts.push(self.store_in_namespace(original_name, local));
+                                } else {
+                                    export_props.push(G::Property {
+                                        key: Some(Expr::init(
+                                            E::String::init(original_name),
+                                            binding.loc,
+                                        )),
+                                        value: Some(local),
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
-                        hmr_stmts.push(*stmt);
                     }
                     bun_ast::StmtData::SExportDefault(st) => {
                         // ImportScanner: recordExport("default", default_name.ref)
                         let default_ref = st.default_name.ref_;
                         self.record_export(st.default_name.loc, b"default", default_ref);
+                        has_exports = true;
                         // convertStmt: AstBuilder only emits the `.expr` arm
                         // (`registerClientReference(...)`), which is not
-                        // `can_be_moved()` — generate a temp const binding and
-                        // reference it from `export_props`.
-                        let value = st.value.to_expr();
-                        let temp_id = self.generate_temp_ref(Some(b"default_export"));
-                        parts[1].declared_symbols.append(DeclaredSymbol {
-                            ref_: temp_id,
-                            is_top_level: true,
-                        })?;
-                        parts[1].symbol_uses.put(temp_id, symbol::Use::unscoped(1));
-                        VecExt::append(&mut self.current_scope.generated, temp_id);
-                        export_props.push(G::Property {
-                            key: Some(Expr::init(E::String::init(b"default"), stmt.loc)),
-                            value: Some(Expr::init_identifier(temp_id, stmt.loc)),
-                            ..Default::default()
-                        });
-                        hmr_stmts.push(Stmt::alloc(
-                            S::Local {
-                                kind: S::Kind::KConst,
-                                decls: G::DeclList::from_slice(&[G::Decl {
-                                    binding: Binding::alloc(
-                                        self.bump,
-                                        bun_ast::b::Identifier { r#ref: temp_id },
-                                        stmt.loc,
-                                    ),
-                                    value: Some(value),
-                                }]),
-                                ..Default::default()
-                            },
-                            stmt.loc,
-                        ));
+                        // `can_be_moved()`: the body adds it to the namespace.
+                        hmr_stmts.push(self.store_in_namespace(b"default", st.value.to_expr()));
                     }
                     _ => hmr_stmts.push(*stmt),
                 }
             }
 
             // ConvertESMExportsForHmr.finalize:
-            if !export_props.is_empty() {
-                // `hmr.exports = { ... };`
+            if has_exports {
+                // `hmr.namespace = { ... };`
                 hmr_stmts.push(Stmt::alloc(
                     S::SExpr {
                         value: Expr::assign(
-                            Expr::init(
-                                E::Dot {
-                                    target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
-                                    name: b"exports".into(),
-                                    name_loc: Loc::EMPTY,
-                                    ..Default::default()
-                                },
-                                Loc::EMPTY,
-                            ),
+                            self.hmr_namespace(),
                             Expr::init(
                                 E::Object {
                                     properties: bun_alloc::AstAlloc::vec_from_iter(export_props),
@@ -510,40 +485,67 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             top_level_await_keyword: Range::NONE,
             nested_scope_slot_counts: Default::default(),
             hashbang: b"".into(),
+            trivia: &bun_ast::trivia::Trivia::EMPTY,
             directives: bun_ast::StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             url_for_css: b"",
             tla_check: Default::default(),
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: u32::MAX,
+            const_values: Default::default(),
             ts_enums: Default::default(),
         })
     }
 
-    // stub methods for ImportScanner duck typing
-
-    pub(crate) fn generate_temp_ref(&mut self, name: Option<&'bump [u8]>) -> Ref {
-        self.new_symbol(SymbolKind::Other, name.unwrap_or(b"temp"))
-            .expect("OOM")
-        // Rust aborts on OOM by default; explicit expect for clarity
+    /// `hmr.namespace`
+    fn hmr_namespace(&self) -> Expr {
+        Expr::init(
+            E::Dot {
+                target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
+                name: b"namespace".into(),
+                name_loc: Loc::EMPTY,
+                ..Default::default()
+            },
+            Loc::EMPTY,
+        )
     }
 
+    /// `hmr.namespace.name = value;`
+    fn store_in_namespace(&self, name: &[u8], value: Expr) -> Stmt {
+        Stmt::alloc(
+            S::SExpr {
+                value: Expr::assign(
+                    Expr::init(
+                        E::Dot {
+                            target: self.hmr_namespace(),
+                            name: name.into(),
+                            name_loc: Loc::EMPTY,
+                            ..Default::default()
+                        },
+                        Loc::EMPTY,
+                    ),
+                    value,
+                ),
+                ..Default::default()
+            },
+            Loc::EMPTY,
+        )
+    }
+
+    // stub methods for ImportScanner duck typing
+
     pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) {
-        if self.named_exports.get(alias).is_some() {
+        let MapEntry::Vacant(entry) = self.named_exports.entry_ref(alias) else {
             // Duplicate exports are an error
             Output::panic(format_args!(
                 "In generated file, duplicate export \"{}\"",
                 bstr::BStr::new(alias),
             ));
-        } else {
-            self.named_exports.put(
-                alias,
-                NamedExport {
-                    alias_loc: Loc::EMPTY,
-                    ref_,
-                },
-            );
-        }
+        };
+        entry.insert(NamedExport {
+            alias_loc: Loc::EMPTY,
+            ref_,
+        });
     }
 
     pub(crate) fn record_exported_binding(&mut self, binding: Binding) {

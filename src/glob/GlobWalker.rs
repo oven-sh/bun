@@ -241,6 +241,15 @@ pub struct Options {
     pub only_files: bool,
 }
 
+/// What `**` does at a link to a directory, with `follow_symlinks`.
+#[derive(Clone, Copy)]
+pub enum Globstar {
+    FollowsSymlinks,
+    /// As in esbuild: linked packages have exponentially many paths. Unlike there, any other
+    /// component still follows a link, since it can only match one.
+    StopsAtSymlinks,
+}
+
 pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     // PERF: per-walk allocations (paths, workbuf, matchedPaths) use the
     // global allocator; an arena could bulk-free them — profile if hot.
@@ -260,6 +269,7 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
 
     pub(crate) cwd: Box<[u8]>,
     pub(crate) follow_symlinks: bool,
+    pub globstar: Globstar,
     /// Without `follow_symlinks`: a link that a component other than `**` matches is followed, not only one that is named.
     follow_matched_symlinks: bool,
     pub(crate) error_on_broken_symlinks: bool,
@@ -745,6 +755,14 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 continue;
                             };
 
+                            let active = match self.walker.globstar {
+                                Globstar::StopsAtSymlinks
+                                    if self.walker.is_symlink(symlink_full_path_z) =>
+                                {
+                                    self.walker.after_globstars(&active)
+                                }
+                                Globstar::StopsAtSymlinks | Globstar::FollowsSymlinks => active,
+                            };
                             let DirMatch { child, add_dir } =
                                 self.walker.eval_dir(&active, entry_name);
                             let mut followed_link: Option<FollowedLink> = None;
@@ -1172,7 +1190,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         // `bun_paths::fs::FileSystem` (singleton holds only the cwd string; the
         // DirEntry cache stays in `bun_resolver`).
         Self::init_with_cwd(
@@ -1211,7 +1229,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         cwd: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
@@ -1227,6 +1245,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             component_shapes: Vec::new(),
             matched_paths: MatchedMap::default(),
             workbuf: Vec::new(),
+            globstar: Globstar::FollowsSymlinks,
             follow_matched_symlinks: false,
             followed_links: Vec::new(),
             is_ignored: ignore_filter_fn.unwrap_or(dummy_filter_false),
@@ -1251,7 +1270,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             this.debug_pattern_components();
         }
 
-        Ok(this)
+        this
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {
@@ -1509,9 +1528,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             {
                 child.set(self.normalize_idx(idx + bump));
                 // At `**/X` boundaries, keep the outer `**` alive unless
-                // idx+2 is itself `**` (whose recursion already covers it)
+                // idx+2 is itself `**` (whose recursion already covers it, if it follows a link named X)
                 // or the entry is hidden (a `**` must not traverse dotdirs).
-                if bump == 2 && !hidden && comps[idx + 2].syntax_hint != SyntaxHint::Double {
+                if bump == 2
+                    && !hidden
+                    && (comps[idx + 2].syntax_hint != SyntaxHint::Double
+                        || matches!(self.globstar, Globstar::StopsAtSymlinks))
+                {
                     child.set(idx);
                 }
             }
@@ -1573,6 +1596,27 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         subset
     }
 
+    /// Windows lists every reparse point as a link, a OneDrive folder too, and `A::lstatat` follows links there.
+    fn is_symlink(&self, path: &[u8]) -> bool {
+        Syscall::lstat(&Path::resolve(&[&self.cwd, path]))
+            .is_ok_and(|it| S::ISLNK(it.st_mode as u32))
+    }
+
+    /// `active` when each `**` in it matches nothing more.
+    fn after_globstars(&self, active: &ComponentSet) -> ComponentSet {
+        let comps = &self.pattern_components;
+        let mut rest = self.make_set();
+        let mut it = active.iterator::<true, true>();
+        while let Some(idx) = it.next() {
+            if let Some(next) =
+                (idx..comps.len()).find(|&i| comps[i].syntax_hint != SyntaxHint::Double)
+            {
+                rest.set(next);
+            }
+        }
+        rest
+    }
+
     /// As npm's workspaces: `packages/*` has a member that is a link, `packages/**` does not go through one.
     pub fn follow_matched_symlinks(&mut self) {
         self.follow_matched_symlinks = true;
@@ -1609,15 +1653,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     fn prepare_matched_path(&mut self, entry_name: &[u8], dir_name: &[u8]) -> Option<MatchedPath> {
         let name_matched_path = self.join(dir_name, entry_name);
-        // PERF: two lookups here (contains_key + insert); profile if hot.
-        if self.matched_paths.contains_key(&name_matched_path) {
+        if self.matched_paths.insert(&name_matched_path, ()).is_some() {
             log!(
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(&name_matched_path)
             );
             return None;
         }
-        self.matched_paths.insert(&name_matched_path, ());
         // if SENTINEL { return name[0..name.len()-1 :0]; }
         log!("prepared match: {}", bstr::BStr::new(&name_matched_path));
         Some(name_matched_path)

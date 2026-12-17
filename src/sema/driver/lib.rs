@@ -49,18 +49,20 @@ use bun_sema::resolve::{
     AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
     ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
     inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
-    join, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
-    to_path_in, typescript_path,
+    join, output_declaration_file_name, parent_directory, remove_file_extension,
+    run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::{content_mapper_option_span, verify_project_references};
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -124,7 +126,7 @@ impl ThreadCaches {
 
     /// Frees the buffers of the parser and the binder, which have the capacity of the largest file a thread has loaded.
     /// Call outside a parallel region.
-    pub(crate) fn drop_parser_caches(&self) {
+    pub fn drop_parser_caches(&self) {
         drop(bun_sema_parser::ThreadCaches::take());
         drop(bun_sema::bind::ThreadCaches::take());
         for set in self.idle.lock().iter_mut() {
@@ -1378,10 +1380,9 @@ pub struct PlanOptions {
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
     /// Trees are parsed late and trimmed too, however small the program or the file.
     pub discards_first_visits: bool,
-    /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
-    /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
-    /// `node_modules`, count as checked even with `skipLibCheck`, which still means that nothing is reported for them.
-    pub after_file_only_for_checked_files: bool,
+    /// `iterateBaseline`: `Request::after_file` is called at the end for every declaration file and JSON file that isn't
+    /// checked. Otherwise only the project's own declaration files are visited, with the files that are checked.
+    pub visits_unchecked_files: bool,
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
@@ -1437,8 +1438,9 @@ pub struct PlanOptions {
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
     /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
-    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
-    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
+    /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
+    /// the second and the third.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -3814,14 +3816,14 @@ impl Graph<'_> {
         self.tasks.insert(key(&config), (config, Some(root)));
         while let Some(config) = queued.pop() {
             let path = key(&config);
-            if self.tasks.contains_key(&path) {
+            let Entry::Vacant(task) = self.tasks.entry(path) else {
                 continue;
-            }
+            };
             let resolved = ahead.remove(&config).flatten();
             if let Some(project) = &resolved {
                 queued.extend(referenced(project));
             }
-            self.tasks.insert(path, (config, resolved));
+            task.insert((config, resolved));
         }
     }
 
@@ -5317,6 +5319,83 @@ fn for_each_augmented_file(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
     }
 }
 
+/// True if a line of `text` starts with an import of `name`, outside of every comment and template.
+fn starts_line_with_import_of(text: &[u8], name: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&text[from..], name) {
+        let at = from + found;
+        from = at + name.len();
+        let line = strings::last_index_of_char(&text[..at], b'\n').map_or(0, |it| it + 1);
+        let [before @ .., quote @ (b'"' | b'\'')] = &text[line..at] else {
+            continue;
+        };
+        let before = before.trim_ascii_end();
+        let is_import = [&b"import"[..], b"export", b"}"]
+            .iter()
+            .any(|it| strip_word(before, it).is_some())
+            && (before.ends_with(b"from") || before.ends_with(b"import"));
+        if !is_import || text.get(from) != Some(quote) {
+            continue;
+        }
+        let above = &text[..line];
+        let is_outside_comments = strings::count(above, b"/*") == strings::count(above, b"*/");
+        if is_outside_comments && strings::count_char(above, b'`') % 2 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// For each name in `named`, the first of its files that imports it. A text may hold the name in a comment.
+fn find_first_importers(
+    host: &dyn Host,
+    files: &[Vec<u8>],
+    options: ParseOptions,
+    mut named: Vec<(Vec<u8>, usize)>,
+) -> FxHashSet<usize> {
+    named.shared_sort_unstable();
+    named.dedup();
+    let mut first = FxHashSet::default();
+    let mut left: Vec<&[(Vec<u8>, usize)]> = named.chunk_by(|a, b| a.0 == b.0).collect();
+    while !left.is_empty() {
+        let mut to_parse: Vec<usize> = left.iter().map(|it| it[0].1).collect();
+        to_parse.sort_numbers();
+        to_parse.dedup();
+        let imported: Vec<Guarded<FxHashSet<Vec<u8>>>> =
+            to_parse.iter().map(|_| Guarded::default()).collect();
+        host.parallel(to_parse.len(), &|at| {
+            let path = &files[to_parse[at]][..];
+            let text = host.read(path).unwrap_or_default();
+            let names = left.iter().filter(|it| it[0].1 == to_parse[at]);
+            let names = names.map(|it| &it[0].0[..]);
+            if names
+                .clone()
+                .all(|name| starts_line_with_import_of(&text, name))
+            {
+                *imported[at].lock() = names.map(<[u8]>::to_vec).collect();
+                return;
+            }
+            let session = Session::new();
+            let atoms = Interner::new_in(&session);
+            let hir = host.parse(session.arena(), path, &text, &atoms, options);
+            let uses = hir.specifier_uses.iter();
+            *imported[at].lock() = uses.map(|it| atoms.bytes(it.spec).to_vec()).collect();
+        });
+        left.retain_mut(|of_name| {
+            let rest: &[(Vec<u8>, usize)] = of_name;
+            let (name, file) = &rest[0];
+            let at = to_parse.partition_point(|it| it < file);
+            let is_imported = imported[at].lock().contains(name);
+            if is_imported {
+                first.insert(*file);
+            }
+            *of_name = &rest[1..];
+            !is_imported && !of_name.is_empty()
+        });
+    }
+    first
+}
+
 /// The files of `files` that a program that starts elsewhere can't see unless it names them: modules that declare nothing for
 /// other files and bring in nothing that could. A file of `files` that one imports is judged by itself. A file beyond them may
 /// declare anything, and of the files that name a package the first brings the package in. A file that another adds to by
@@ -5369,15 +5448,53 @@ fn find_files_others_cannot_see(
         }
     });
     // One file per name is enough to bring the package in, so the first counts.
-    let mut packages = std::mem::take(&mut *packages.lock());
-    packages.shared_sort_unstable();
-    packages.dedup_by(|a, b| a.0 == b.0);
-    for (_, at) in packages {
+    let packages = std::mem::take(&mut *packages.lock());
+    for at in find_first_importers(host, files, options, packages) {
         may_be_seen[at].store(true, Ordering::Relaxed);
     }
     let unseen = files.iter().zip(&may_be_seen);
     let unseen = unseen.filter(|(_, it)| !it.load(Ordering::Relaxed));
     unseen.map(|(file, _)| file.clone()).collect()
+}
+
+/// False if the errors about where the program's files are, or about what they're compiled to, may depend on a root file that
+/// isn't read.
+fn can_skip_unnamed_roots(
+    project: &config::Project,
+    request: &Request,
+    case_sensitivity: CaseSensitivity,
+) -> bool {
+    let options = &project.options;
+    if !options.reports_files_outside_its_roots() {
+        return true;
+    }
+    // To read a file that's parsed for another project anyway costs less than to look through them all.
+    if request.build || request.plan_options.shares_every_file {
+        return false;
+    }
+    // TS5011 names the directory that all source files have in common.
+    if options.root_dir.is_empty() && !options.composite {
+        return false;
+    }
+    let root = match &options.root_dir[..] {
+        [] => parent_directory(&options.config_path),
+        root => root,
+    };
+    // TS5055 and TS5056: an output that's an input too, and two with the same name.
+    let output_directories = [&options.out_dir, &options.declaration_dir];
+    let writes_apart = |file: &[u8]| {
+        let mut directories = output_directories.iter().filter(|it| !it.is_empty());
+        (!is_javascript(file) || !options.out_dir.is_empty())
+            && !directories.any(|it| contains_path(it, file, case_sensitivity))
+    };
+    let mut outputs: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let sources = project.files.iter();
+    let mut sources = sources.filter(|file| !is_declaration_file_name(file));
+    sources.all(|file| {
+        let output = to_path(remove_file_extension(file), case_sensitivity);
+        contains_path(root, file, case_sensitivity)
+            && (options.no_emit || writes_apart(file) && outputs.insert(output.into_owned()))
+    })
 }
 
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
@@ -5530,7 +5647,7 @@ fn check_named_files(
     let included = project.files.len();
     if !request.plan_options.only_globals
         && !request.plan_options.reports_only_requested_paths
-        && !project.options.reports_files_outside_its_roots()
+        && can_skip_unnamed_roots(&project, request, host.case_sensitivity())
         && let Some(named) = named
     {
         let options = project.options.for_parsing();
@@ -5562,7 +5679,14 @@ fn check_named_files(
             room_slot.files_found(session.allocated_bytes() + until_it_is_loaded);
         }
     };
-    let files = Files::load(
+    // The error that a file isn't under `rootDir` lists the files that refer to it.
+    let options_for_every_root = (!project.options.roots_read_when_named.is_empty()
+        && project.options.reports_files_outside_its_roots())
+    .then(|| Options {
+        roots_read_when_named: FxHashSet::default(),
+        ..project.options.clone()
+    });
+    let mut files = Files::load(
         session,
         run,
         host,
@@ -5570,6 +5694,11 @@ fn check_named_files(
         &project.files,
         &files_are_found,
     );
+    if let Some(options) = options_for_every_root
+        && files.has_files_outside_its_roots()
+    {
+        files = Files::load(session, run, host, options, &project.files, &|_| ());
+    }
     host.loaded();
     if is_outdated.is_some_and(|is_outdated| is_outdated()) {
         return report;
@@ -5668,7 +5797,7 @@ fn check_named_files(
                 FileKind::Declaration => {
                     !skip_lib_check && !(skip_default_lib_check && module.is_lib())
                         || request.after_file.is_some()
-                            && request.plan_options.after_file_only_for_checked_files
+                            && !request.plan_options.visits_unchecked_files
                             && !module.is_lib()
                             && !module.is_from_external_library
                 }
@@ -6679,6 +6808,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
                     visit.files_done = files_done.load(Ordering::Acquire);
+                    visit.imports_awaited = Vec::new();
                 }
                 {
                     let final_files = final_files.lock();
@@ -6867,6 +6997,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         seen.retain(|&it| {
                             !final_files.0[it] && component_of(it) != component_of(index)
                         });
+                        drop(final_files);
+                        seen.shrink_to_fit();
                         seen
                     };
                     {
@@ -7520,30 +7652,33 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
-        // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.
         if let Some(after_file) = request.after_file
-            && !request.plan_options.after_file_only_for_checked_files
+            && request.plan_options.visits_unchecked_files
         {
             let mut is_checked = vec![false; program.files.modules.len()];
             for file in to_check.iter().chain(&only_emitted) {
                 is_checked[file.idx()] = true;
             }
-            for i in 0..program.files.modules.len() {
-                let (file, module) = (FileId(i as u32), &program.files.modules[i]);
-                // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
-                // file.
-                let is_excluded = match module.is_lib() {
-                    true => !options.lib_replacement,
-                    false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
-                };
-                if is_excluded || is_checked[i] {
-                    continue;
+            host.parallel(1, &|_| {
+                for i in 0..program.files.modules.len() {
+                    let (file, module) = (FileId(i as u32), &program.files.modules[i]);
+                    // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
+                    // file.
+                    let is_excluded = match module.is_lib() {
+                        true => !options.lib_replacement,
+                        false => {
+                            !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
+                        }
+                    };
+                    if is_excluded || is_checked[i] {
+                        continue;
+                    }
+                    let mut checker = boxed_checker(None);
+                    checker.begin_stack_budget();
+                    after_file(&mut checker, file);
+                    checker.end();
                 }
-                let mut checker = boxed_checker(None);
-                checker.begin_stack_budget();
-                after_file(&mut checker, file);
-                checker.end();
-            }
+            });
         }
     }
     report.deepest_stack = deepest_stack.into_inner();

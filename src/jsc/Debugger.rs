@@ -329,7 +329,7 @@ impl Debugger {
             // it reaches back only through the (uncounted) handle to wake us.
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
-            let env_map = vm.env_loader().map.clone_with_allocator()?;
+            let env_map = vm.env_loader().map.clone_with_allocator();
             let cli_args = Arc::clone(vm.transpiler.get().options.cli_args());
             let init = DebuggerThreadInit {
                 debuggee: vm.handle(),

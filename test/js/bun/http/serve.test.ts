@@ -475,19 +475,16 @@ describe.todoIf(isBroken && isIntelMacOS)(
 });
 
 it("should display a welcome message when the response value type is incorrect", async () => {
-  await runTest(
-    {
-      // @ts-ignore
-      fetch(req) {
-        return Symbol("invalid response type");
-      },
+  using server = Bun.serve({
+    port: 0,
+    development: true,
+    // @ts-ignore
+    fetch(req) {
+      return Symbol("invalid response type");
     },
-    async server => {
-      const response = await fetch(server.url.origin);
-      const text = await response.text();
-      expect(text).toContain("Welcome to Bun!");
-    },
-  );
+  });
+  const response = await fetch(server.url.origin);
+  expect(await response.text()).toContain("Welcome to Bun!");
 });
 
 // The async handler path already reported non-Response returns to stderr; the
@@ -5606,8 +5603,6 @@ describe.concurrent("request body backpressure", () => {
   });
 
   it("resumes a paused request body when the handler calls Bun.write(file, req)", async () => {
-    // Bun.write on a Locked body installs on_receive_value without creating a
-    // ByteStream; the pre-stream pause must release via on_start_buffering.
     const TOTAL = 32 * 1024 * 1024;
     const gate = Promise.withResolvers<void>();
     const serverDone = Promise.withResolvers<number>();

@@ -1864,6 +1864,88 @@ describe("bundler", () => {
     run: { file: "/out/e1.js", stdout: 'e1 ab ["b","a"]' },
   });
 
+  for (const [name, code] of Object.entries({
+    Symbol: `export const key = Symbol(), seen = state`,
+    IIFE: `export const seen = (() => state)()`,
+    NoSideEffects: `/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read()`,
+    NoSideEffectsTag: "/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read``",
+  })) {
+    const options = {
+      files: {
+        "/eager.js": `import { seen } from "./snapshot.js"; import "./change.js"; console.log(seen)`,
+        "/lazy.js": `import "./snapshot.js"; import "./change.js"; import("./print.js")`,
+        "/other.js": `import "./change.js"`,
+        "/print.js": `import { seen } from "./snapshot.js"; console.log(seen)`,
+        "/snapshot.js": `import { state } from "./state.js"; ${code}`,
+        "/change.js": `import { change } from "./state.js"; change()`,
+        "/state.js": `export let state = "before"; export function change() { state = "after" }`,
+      },
+      entryPoints: ["/eager.js", "/lazy.js", "/other.js", "/print.js"],
+      splitting: true,
+      run: ["/out/eager.js", "/out/lazy.js"].map(file => ({ file, stdout: "before" })),
+    };
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, options);
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}Restructured`, {
+      ...options,
+      minifyRestructure: true,
+    });
+  }
+
+  itBundled("splitting/LastCallIsKeptRestructured", {
+    files: { "/entry.js": `function identity(x) { return x } identity("result")` },
+    splitting: true,
+    outdir: "/out",
+    minifyRestructure: true,
+    onAfterBundle(api) {
+      expect(new Function("code", "return eval(code)")(api.readFile("/out/entry.js"))).toBe("result");
+    },
+  });
+
+  itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
+    files: {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+      "/first.js": `export { native } from "./natives.js"`,
+      "/second.js": `import "./patch.js"`,
+      "/natives.js": `import { request } from "./node.js"; export const native = typeof fetch !== "undefined" ? fetch : request`,
+      "/patch.js": `globalThis.fetch = function patched() {}`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/both.js", "/first.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/both.js", stdout: "fetch" },
+  });
+
+  itBundled("splitting/EvaluationOrderOfWrappedImporterOfDisabledModule", {
+    files: {
+      "/first.js": `import { send } from "./wrapped.js"; import "./polyfill.js"; import "./app.js"; send()`,
+      "/second.js": `import "./polyfill.js"; import "./app.js"; require("./wrapped.js").send()`,
+      "/other.js": `import "./polyfill.js"`,
+      "/wrapped.js": `import { request } from "./node.js"; export const send = () => request`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/app.js": `console.log(registry)`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/first.js", "/second.js", "/other.js"],
+    splitting: true,
+    run: { file: "/out/first.js", stdout: "ready" },
+  });
+
+  itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
+    files: {
+      "/index.js": `export { x } from "./core.js"`,
+      "/core.js": `import "./polyfill.js"; import { z } from "./deps.js"; console.log(registry, z); export const x = 1`,
+      "/other.js": `import "./polyfill.js"`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/deps.js": `export const z = 3; export * from "node:path"`,
+    },
+    entryPoints: ["/index.js", "/core.js", "/other.js"],
+    splitting: true,
+    target: "node",
+    run: ["/out/index.js", "/out/core.js"].map(file => ({ file, stdout: "ready 3" })),
+  });
+
   // Removing a tree-shaken importer from a shared chunk must not discard its
   // import order when selecting the root of the A/B cycle. Otherwise A runs
   // first and permanently captures B's uninitialized namespace property.
@@ -5023,4 +5105,38 @@ describe("bundler", () => {
       await expectUtilCallToBeMapped(onDisk.code, onDisk.map);
     });
   });
+});
+
+describe("an import()ed module with the exports of a CommonJS module", () => {
+  for (const [name, module, read] of [
+    ["only", `export * from "./c.cjs";`, "c"],
+    [
+      "and-its-own",
+      `export * from "./c.cjs"; export const own = "own"; export default "default";`,
+      "c + m.own + m.default",
+    ],
+    ["through-another", `export * from "./through.mjs";`, "c"],
+    ["after-await", `export * from "./c.cjs"; await 0;`, "c"],
+  ]) {
+    itBundled(`splitting/ImportOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/entry.js": `
+          const m = await import("./module.mjs");
+          console.log(m.${read});
+          const other = await import("./other.mjs");
+          console.log(other.namespace.c, m === (await import("./module.mjs")));
+        `,
+        "/module.mjs": module,
+        "/through.mjs": `export * from "./c.cjs";`,
+        "/other.mjs": `export * as namespace from "./module.mjs";`,
+        "/c.cjs": `var exports = module.exports; exports.c = "c";`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      target: "bun",
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
+    });
+  }
 });

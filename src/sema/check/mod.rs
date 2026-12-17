@@ -109,7 +109,9 @@ use crate::util::{FxHashMap, List, OrderedSet};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::{SpecifierSite, SpecifierUsage};
-pub use errors_declaration_emit::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
+pub use errors_declaration_emit::{
+    DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;
 use errors_type_nodes::array_element_type_node;
@@ -403,6 +405,9 @@ pub struct Program<'s> {
     files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
     /// See `Program::take_encounters`.
     encounters: Guarded<Vec<Encounter>>,
+    /// By a file: its aliases for which `Checker::module_with_exports_to_resolve` is some module, and that module. Sorted.
+    aliases_with_exports_to_resolve:
+        crate::util::ShardedMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>, &'s Session>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -926,6 +931,7 @@ impl<'s> Program<'s> {
             infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
             encounters: Default::default(),
+            aliases_with_exports_to_resolve: crate::util::ShardedMap::new_in(session),
             unions_awaited: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
@@ -1062,6 +1068,7 @@ impl<'s> Program<'s> {
         *self.files_that_share_errors.get_mut() = Default::default();
         *self.files_reporting_once.get_mut() = Default::default();
         *self.encounters.get_mut() = Vec::new();
+        self.aliases_with_exports_to_resolve = crate::util::ShardedMap::new_in(session);
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
@@ -1499,7 +1506,6 @@ impl<'s> Program<'s> {
             synthetic_default_import_types: Default::default(),
             union_representatives: Default::default(),
             modules_with_resolved_exports: Default::default(),
-            aliases_with_exports_to_resolve: Default::default(),
             aliases_without_module_member: Default::default(),
             types_of_properties_under_keys: Default::default(),
             keys_that_name_no_private_member: Default::default(),
@@ -2823,8 +2829,6 @@ pub struct Checker<'p, 's> {
     /// `moduleSymbolLinks.resolvedExports != nil`, for the modules for which `getExportsOfModuleWorker` asks for types.
     /// See `resolve_exports_of_module`.
     modules_with_resolved_exports: crate::util::FxHashSet<Sym>,
-    /// By a file: its aliases for which `module_with_exports_to_resolve` is some module, and that module. Sorted.
-    aliases_with_exports_to_resolve: FxHashMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>>,
     /// The aliases that `resolve_exports_for_missing_member` has run for.
     aliases_without_module_member: crate::util::FxHashSet<Sym>,
     /// By a holder and a union of keys that each name a property of it: the declared types of those properties, each
@@ -4533,11 +4537,9 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// True if nothing that the rest of the visit computes is kept. It ends at the next statement, but a class with all its
-    /// members is one, and what the types of other files need has no end in sight. The types are still all there if it's
-    /// lowering that asks, unless it's the stack that they lack.
+    /// members is one, and what the types of other files need has no end in sight.
     fn rejects_every_query(&self) -> bool {
         self.task.was_discarded()
-            && (!self.answers_lowering || self.needs_stack_of_last_round.get())
     }
 
     /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic

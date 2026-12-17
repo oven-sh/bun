@@ -103,7 +103,7 @@ pub(crate) use request_context::RequestContext as NewRequestContext;
 
 #[path = "AnyRequestContext.rs"]
 pub(crate) mod any_request_context;
-pub(crate) use any_request_context::AnyRequestContext;
+pub(crate) use any_request_context::{AnyRequestContext, AnyRequestContextRef};
 
 /// Run `$body` once for each attached multiplexed app (`h3_app`, then
 /// `$app.http2()`) with `$mux` bound to it, or to its `Router`. A macro rather than
@@ -442,7 +442,7 @@ impl DispatchedRequest<'_> {
     ) -> SavedRequest {
         let ctx = AnyRequestContext::init(&raw const **dispatch);
         // Before `to_async`, which releases the context of a request that is already aborted.
-        let ctx = any_request_context::AnyRequestContextRef::new(ctx);
+        let ctx = AnyRequestContextRef::new(ctx);
         // By saving a request, all information from `req` must be
         // copied since the provided uws.Request will be re-used for
         // future requests (stack allocated).
@@ -1219,6 +1219,31 @@ impl<const SSL: bool> NewServer<SSL> {
             },
             (None, server_config::Address::Unix(path)) => ListenTarget::Unix(path.as_bytes()),
         };
+        let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
+    }
+
+    /// Whether the UDP bind failed because of its port: the port is taken, or the process may not bind it.
+    /// No other failure, such as a denied socket() or the descriptor limit, is different for another port.
+    fn is_h3_port_refused(failure: uws_sys::app::ListenError) -> bool {
+        use bun_sys::SystemErrno;
+        failure.dns_error == 0
+            && matches!(
+                uws_sys::SocketGroup::errno(failure.error),
+                Some(SystemErrno::EADDRINUSE | SystemErrno::EACCES)
+            )
+    }
+
+    /// The UDP socket of the HTTP/3 listener did not bind to `port`.
+    #[cold]
+    fn on_h3_listen_failed(&self, port: u16, failure: uws_sys::app::ListenError) {
+        use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
+        let hostname = match &self.config.get().address {
+            server_config::Address::Tcp { hostname, .. } => {
+                hostname.as_ref().map(|hostname| hostname.as_bytes())
+            }
+            server_config::Address::Unix(_) => None,
+        };
+        let target = ListenTarget::Udp { hostname, port };
         let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
     }
 
@@ -2001,22 +2026,22 @@ impl<const SSL: bool> NewServer<SSL> {
                                 Some(ls) => ls.get_local_port().unwrap_or(port),
                                 None => port,
                             };
-                            if let Some(socket) = this_ref.h3.listen(host, h3_port, options) {
-                                this_ref.on_h3_listen(socket);
-                            } else {
-                                // Only retry if TCP actually succeeded.
-                                if tcp
-                                    && port == 0
-                                    && refused_ports.len() < MAX_REFUSED_PORTS
-                                    && let Some(ls) = this_ref.listener.take()
-                                {
-                                    refused_ports.push(ls);
-                                    continue;
-                                }
-                                if !global.has_exception() {
-                                    let _ = global.throw(format_args!(
-                                        "Failed to listen on UDP port {h3_port} for HTTP/3"
-                                    ));
+                            match this_ref.h3.listen(host, h3_port, options) {
+                                Ok(socket) => this_ref.on_h3_listen(socket),
+                                Err(failure) => {
+                                    // Only retry if TCP actually succeeded, and if another port can bind.
+                                    if tcp
+                                        && port == 0
+                                        && refused_ports.len() < MAX_REFUSED_PORTS
+                                        && Self::is_h3_port_refused(failure)
+                                        && let Some(ls) = this_ref.listener.take()
+                                    {
+                                        refused_ports.push(ls);
+                                        continue;
+                                    }
+                                    if !global.has_exception() {
+                                        this_ref.on_h3_listen_failed(h3_port, failure);
+                                    }
                                 }
                             }
                         }
@@ -2776,7 +2801,7 @@ pub(crate) struct SavedRequest {
     pub(crate) js_request: jsc::Strong,
     /// What `js_request` wraps.
     pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
-    pub(crate) ctx: any_request_context::AnyRequestContextRef,
+    pub(crate) ctx: AnyRequestContextRef,
     pub(crate) response: uws::StoredResponse,
 }
 

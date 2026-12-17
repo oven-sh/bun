@@ -151,7 +151,7 @@ describe.concurrent("import of a file URL with a query", () => {
       cmd: [bunExe(), "test", "mock.test.mjs"],
       cwd: String(dir),
       env: bunEnv,
-      stdout: "pipe",
+      stdout: "ignore",
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);

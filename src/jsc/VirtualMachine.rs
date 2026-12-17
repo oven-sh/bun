@@ -4299,7 +4299,7 @@ pub enum ResolveMode {
     RequireResolve,
     /// `import.meta.resolve()`, `Bun.resolveSync()`: ESM resolution that loads nothing.
     EsmResolve,
-    /// `Module._findPath()`: `RequireResolve` without the global folders. Plugins see `RequireResolve`.
+    /// `Module._findPath()`: `RequireResolve` without the global folders or auto-install. Plugins see `RequireResolve`.
     FindPath,
 }
 
@@ -5863,7 +5863,7 @@ impl VirtualMachine {
         let decoded;
         let mut result = ResolveFunctionResult::default();
         let jsc_vm = global.bun_vm();
-        let global_cache = if mode == ResolveMode::FindPath && pretends_to_be_node() {
+        let global_cache = if mode == ResolveMode::FindPath {
             // `module.paths` goes on above the project's node_modules, where a miss would auto-install.
             bun_resolver::GlobalCache::disable
         } else {

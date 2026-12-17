@@ -1,7 +1,7 @@
 import "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
+import { autoInstallTempDir, bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
 import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
 import path from "path";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
@@ -2304,7 +2304,7 @@ describe.concurrent("CommonJS as node", () => {
   const large = `(globalThis.seen ??= []).push(typeof this); //${Buffer.alloc(60_000, "x")}`;
   const home = { ".node_modules/foo.js": "module.exports = 'home'", "node_modules/.keep": "" };
 
-  test("_findPath asks no registry", async () => {
+  async function runWithRegistry(argv0, files) {
     const requests = [];
     using registry = Bun.serve({
       port: 0,
@@ -2313,13 +2313,10 @@ describe.concurrent("CommonJS as node", () => {
         return new Response(null, { status: 404 });
       },
     });
-    using dir = tempDir("find-path-as-node", {
-      "node_modules/.keep": "",
-      "main.cjs": `console.log(require("module")._findPath("foo", module.paths))`,
-    });
+    using dir = autoInstallTempDir("find-path-registry", files);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "main.cjs"],
-      argv0: "node",
+      argv0,
       cwd: String(dir),
       env: {
         ...bunEnv,
@@ -2327,7 +2324,57 @@ describe.concurrent("CommonJS as node", () => {
         BUN_INSTALL_CACHE_DIR: path.join(String(dir), "cache"),
       },
     });
-    expect({ stdout: await proc.stdout.text(), requests }).toEqual({ stdout: "false\n", requests: [] });
+    return { stdout: await proc.stdout.text(), requests: [...new Set(requests)], exitCode: await proc.exited };
+  }
+
+  describe.each(["node", "bun"])("started as %s", argv0 => {
+    test.each([
+      ["module.paths", { "node_modules/.keep": "" }],
+      ["module.paths", {}],
+      ["[__dirname]", {}],
+    ])("_findPath asks no registry: %s %j", async (paths, files) => {
+      const main = `console.log(require("module")._findPath("foo", ${paths}))`;
+      expect(await runWithRegistry(argv0, { ...files, "main.cjs": main })).toEqual({
+        stdout: "false\n",
+        requests: [],
+        exitCode: 0,
+      });
+    });
+  });
+
+  test.each([
+    ["bun", ""],
+    ["bun", `Module._findPath("foo", module.paths); Module._findPath("foo", [__dirname]);`],
+    ["bun", `const original = Module._resolveFilename; Module._resolveFilename = (...args) => original(...args);`],
+    ["node", `Module.registerHooks({ resolve: (specifier, context, next) => next(specifier, context) });`],
+    ["bun", `Module.register("data:text/javascript,export const resolve = (s, c, next) => next(s, c)");`],
+  ])("require() as %s still auto-installs after %j", async (argv0, setup) => {
+    const main = `const Module = require("module"); ${setup} try { require("foo") } catch (e) { console.log(e.code) }`;
+    expect(await runWithRegistry(argv0, { "main.cjs": main })).toEqual({
+      stdout: "MODULE_NOT_FOUND\n",
+      requests: ["/foo"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["node", [], "found true"],
+    ["node", ["--no-global-search-paths"], "MODULE_NOT_FOUND false"],
+    ["bun", [], "found true"],
+  ])("NODE_PATH of %s %j", async (argv0, flags, expected) => {
+    using dir = tempDir("node-path-flag", {
+      "node_modules/.keep": "",
+      "modules/foo.js": `module.exports = "found"`,
+      "main.cjs": `let foo; try { foo = require("foo") } catch (e) { foo = e.code }
+        console.log(foo, !!require("module")._findPath("foo", require.resolve.paths("foo")));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_PATH: "modules" },
+    });
+    expect(await proc.stdout.text()).toBe(expected + "\n");
     expect(await proc.exited).toBe(0);
   });
 

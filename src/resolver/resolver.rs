@@ -378,6 +378,8 @@ pub fn global_folders() -> impl Iterator<Item = Vec<u8>> {
         (exe, lib),
     ]
     .into_iter()
+    // All three depend on how the caller started the process.
+    .filter(|_| bun_core::env_var::is_trusted())
     .filter_map(|(base, folder)| {
         let base = base.filter(|it| bun_paths::is_absolute(it))?;
         let path: bun_paths::Path = bun_paths::Path::resolve(&[base, folder.as_bytes()]);
@@ -2657,13 +2659,17 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let is_node = this.is_for_runtime && bun_core::node_module_flags::pretends_to_be_node();
+        let has_global_paths = bun_core::node_module_flags::GLOBAL_SEARCH_PATHS
+            .load(core::sync::atomic::Ordering::Relaxed);
+
         // try resolve from `NODE_PATH`
         // https://nodejs.org/api/modules.html#loading-from-the-global-folders
         let node_path: &[u8] = this
             .env_loader()
             .and_then(|env| env.get(b"NODE_PATH"))
             .unwrap_or(b"");
-        if !node_path.is_empty() {
+        if !node_path.is_empty() && (has_global_paths || !is_node) {
             let delim = if cfg!(windows) { b';' } else { b':' };
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
@@ -2682,8 +2688,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        if bun_core::node_module_flags::GLOBAL_SEARCH_PATHS
-            .load(core::sync::atomic::Ordering::Relaxed)
+        if has_global_paths
             && this.is_for_runtime
             && !this.skips_global_folders
             && matches!(

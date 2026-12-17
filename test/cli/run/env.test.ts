@@ -1530,6 +1530,63 @@ describe("JSC option environment variables", () => {
   );
 });
 
+// Windows has neither setgid nor BUN_UNTRUSTED_CALLER.
+describe.skipIf(isWindows)("the global module folders", () => {
+  const hasSetgid = canMakeSetgid();
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(() => {
+    dir = tempDir("env-global-folders", {
+      "app/node_modules": {},
+      "app/main.cjs": `const Module = require("module");
+        const found = ["a", "b", "c", "d"].filter(id => { try { return require.resolve(id) } catch {} });
+        const listed = [Module.globalPaths, require.resolve.paths("a").slice(module.paths.length)];
+        Module._initPaths();
+        console.log(JSON.stringify({ found, listed: [...listed, Module.globalPaths].map(paths => paths.length) }));`,
+      "home/.node_modules/a.js": "",
+      "home/.node_libraries/b.js": "",
+      "lib/node/c.js": "",
+      "modules/d.js": "",
+      "bin": {},
+    });
+    fs.copyFileSync(bunExe(), `${dir}/bin/plain`, fs.constants.COPYFILE_FICLONE);
+    if (hasSetgid) {
+      fs.copyFileSync(bunExe(), `${dir}/bin/setgid`, fs.constants.COPYFILE_FICLONE);
+      makeSetgid(`${dir}/bin/setgid`);
+    }
+  });
+  afterAll(() => dir?.[Symbol.dispose]());
+
+  async function run(exe: string, argv0: string, env = {}) {
+    await using proc = Bun.spawn({
+      cmd: [`${dir}/bin/${exe}`, `${dir}/app/main.cjs`],
+      argv0,
+      cwd: String(dir),
+      env: { ...bunEnv, HOME: `${dir}/home`, NODE_PATH: `${dir}/modules`, ...env },
+    });
+    return { ...(await proc.stdout.json()), exitCode: await proc.exited };
+  }
+
+  test.concurrent("are used as node with a trusted caller", async () => {
+    expect(await run("plain", "node")).toEqual({ found: ["a", "b", "c", "d"], listed: [4, 4, 4], exitCode: 0 });
+  });
+
+  // NODE_PATH stays: the privileged parent has removed the caller's, so this one is its own.
+  test.concurrent.each([
+    ["node", [1, 1, 1]],
+    ["bun", [0, 0, 1]],
+  ])("are not used as %s with BUN_UNTRUSTED_CALLER", async (argv0, listed) => {
+    expect(await run("plain", argv0, { BUN_UNTRUSTED_CALLER: "unknown" })).toEqual({
+      found: ["d"],
+      listed,
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.skipIf(!hasSetgid).each(["node", "bun"])("are not used as %s under setgid", async argv0 => {
+    expect(await run("setgid", argv0)).toEqual({ found: [], listed: [0, 0, 0], exitCode: 0 });
+  });
+});
+
 describe.skipIf(!canMakeSetgid())("with a group that the caller does not have", () => {
   const planted = `console.log("planted");`;
   let dir: ReturnType<typeof tempDir>;

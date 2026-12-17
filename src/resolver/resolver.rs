@@ -2875,7 +2875,7 @@ impl<'a> Resolver<'a> {
                     };
 
                     // The path is empty for a resolution that has no folder in the cache, such as a
-                    // git checkout. On Windows, opening "" would open the cwd.
+                    // git checkout.
                     if dir_path_for_resolution.is_empty() {
                         return MatchStatus::NotFound;
                     }

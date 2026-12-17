@@ -672,6 +672,12 @@ describe("Bun.serve() directory routes", () => {
     ).toThrow(expect.objectContaining({ code: "ENOENT" }));
   });
 
+  it("does not take an empty dir for the working directory", () => {
+    expect(() => {
+      server = serve({ port: 0, routes: { "/static/*": { dir: "" } } });
+    }).toThrow(expect.objectContaining({ code: "ENOENT" }));
+  });
+
   it("serves correctly with more unique paths than stat-cache slots", async () => {
     const N = 300; // > STAT_CACHE_SLOTS (256)
     const files: Record<string, string> = {};

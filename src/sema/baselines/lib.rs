@@ -2022,6 +2022,7 @@ fn run_one(
             order: if has_own_schedule { 1 } else { setup.order },
             plan_options: bun_sema_driver::PlanOptions {
                 discards_first_visits: setup.discards_first_visits && !has_own_schedule,
+                visits_unchecked_files: true,
                 ..Default::default()
             },
             script_kinds: &[],

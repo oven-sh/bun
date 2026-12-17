@@ -1379,10 +1379,9 @@ pub struct PlanOptions {
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
     /// Trees are parsed late and trimmed too, however small the program or the file.
     pub discards_first_visits: bool,
-    /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
-    /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
-    /// `node_modules`, count as checked even with `skipLibCheck`, which still means that nothing is reported for them.
-    pub after_file_only_for_checked_files: bool,
+    /// `iterateBaseline`: `Request::after_file` is called at the end for every declaration file and JSON file that isn't
+    /// checked. Otherwise only the project's own declaration files are visited, with the files that are checked.
+    pub visits_unchecked_files: bool,
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
@@ -5669,7 +5668,7 @@ fn check_named_files(
                 FileKind::Declaration => {
                     !skip_lib_check && !(skip_default_lib_check && module.is_lib())
                         || request.after_file.is_some()
-                            && request.plan_options.after_file_only_for_checked_files
+                            && !request.plan_options.visits_unchecked_files
                             && !module.is_lib()
                             && !module.is_from_external_library
                 }
@@ -7524,30 +7523,33 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
-        // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.
         if let Some(after_file) = request.after_file
-            && !request.plan_options.after_file_only_for_checked_files
+            && request.plan_options.visits_unchecked_files
         {
             let mut is_checked = vec![false; program.files.modules.len()];
             for file in to_check.iter().chain(&only_emitted) {
                 is_checked[file.idx()] = true;
             }
-            for i in 0..program.files.modules.len() {
-                let (file, module) = (FileId(i as u32), &program.files.modules[i]);
-                // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
-                // file.
-                let is_excluded = match module.is_lib() {
-                    true => !options.lib_replacement,
-                    false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
-                };
-                if is_excluded || is_checked[i] {
-                    continue;
+            host.parallel(1, &|_| {
+                for i in 0..program.files.modules.len() {
+                    let (file, module) = (FileId(i as u32), &program.files.modules[i]);
+                    // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
+                    // file.
+                    let is_excluded = match module.is_lib() {
+                        true => !options.lib_replacement,
+                        false => {
+                            !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
+                        }
+                    };
+                    if is_excluded || is_checked[i] {
+                        continue;
+                    }
+                    let mut checker = boxed_checker(None);
+                    checker.begin_stack_budget();
+                    after_file(&mut checker, file);
+                    checker.end();
                 }
-                let mut checker = boxed_checker(None);
-                checker.begin_stack_budget();
-                after_file(&mut checker, file);
-                checker.end();
-            }
+            });
         }
     }
     report.deepest_stack = deepest_stack.into_inner();

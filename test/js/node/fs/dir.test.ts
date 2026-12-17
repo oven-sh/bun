@@ -1,17 +1,112 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 function noop() {}
 describe("fs.opendir", () => {
-  // TODO: validatePath
-  // it.each([1, 0, null, undefined, function foo() {}, Symbol.for("foo")])(
-  //   "throws if the path is not a string: %p",
-  //   (path: any) => {
-  //     expect(() => fs.opendir(path, noop)).toThrow(/The "path" argument must be of type string/);
-  //   },
-  // );
+  const pathTypeError = {
+    code: "ERR_INVALID_ARG_TYPE",
+    message: expect.stringContaining('The "path" argument must be of type string or an instance of Buffer or URL.'),
+  };
+  // The bytes of ".", so that a value which is accepted as a path opens the working directory.
+  const dot = new TextEncoder().encode(".");
+  const sharedDot = new Uint8Array(new SharedArrayBuffer(1));
+  sharedDot.set(dot);
+
+  it.each<[string, unknown]>([
+    ["a number", 1],
+    ["null", null],
+    ["undefined", undefined],
+    ["a plain object", {}],
+    ["a function", function foo() {}],
+    ["a symbol", Symbol.for("foo")],
+    ["a String object", new String(".")],
+    ["an instance of a String subclass", new (class extends String {})(".")],
+    ["an ArrayBuffer", dot.buffer],
+    ["a SharedArrayBuffer", sharedDot.buffer],
+    ["a DataView", new DataView(dot.buffer)],
+  ])("rejects %s as the path, as node does", async (_kind, value: any) => {
+    expect(() => fs.opendirSync(value)).toThrow(expect.objectContaining(pathTypeError));
+    expect(() => fs.opendir(value, noop)).toThrow(expect.objectContaining(pathTypeError));
+    await expect(fs.promises.opendir(value)).rejects.toMatchObject(pathTypeError);
+  });
+
+  it("checks the path before the options, as node does", () => {
+    expect(() => fs.opendirSync(1 as any, "not-an-encoding" as any)).toThrow(expect.objectContaining(pathTypeError));
+    expect(() => fs.opendir(1 as any, { bufferSize: -1 }, noop)).toThrow(expect.objectContaining(pathTypeError));
+  });
+
+  it("checks the callback before the path, as node does", () => {
+    // @ts-expect-error
+    expect(() => fs.opendir(1)).toThrow(/The "callback" argument must be of type function/);
+  });
+
+  // A file: URL of an absolute path, with the drive on Windows.
+  const tmpdirHref = pathToFileURL(os.tmpdir()).href;
+  const invalidPaths: [string, () => any, Record<string, unknown>][] = [
+    [
+      "a URL that is not a file: URL",
+      () => new URL("https://example.com/dir"),
+      { code: "ERR_INVALID_URL_SCHEME", message: "The URL must be of scheme file" },
+    ],
+    [
+      "a file: URL with an encoded slash",
+      () => new URL(`${tmpdirHref}/a%2Fb`),
+      { code: "ERR_INVALID_FILE_URL_PATH", message: expect.stringContaining("File URL path must not include encoded") },
+    ],
+    [
+      "a file: URL with a NUL byte",
+      () => new URL(`${tmpdirHref}/a%00b`),
+      { code: "ERR_INVALID_ARG_VALUE", message: expect.stringContaining("without null bytes") },
+    ],
+    [
+      "a Buffer with a NUL byte",
+      () => Buffer.from("a\0b"),
+      {
+        code: "ERR_INVALID_ARG_VALUE",
+        message:
+          "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received <Buffer 61 00 62>",
+      },
+    ],
+  ];
+  // On Windows a host makes a UNC path.
+  if (!isWindows) {
+    invalidPaths.push([
+      "a file: URL with a host",
+      () => new URL("file://host/dir"),
+      { code: "ERR_INVALID_FILE_URL_HOST", message: expect.stringContaining("File URL host must be") },
+    ]);
+  }
+  it.each(invalidPaths)("throws the error of node for %s", async (_what, make, expected) => {
+    expect(() => fs.opendirSync(make())).toThrow(expect.objectContaining(expected));
+    expect(() => fs.opendir(make(), noop)).toThrow(expect.objectContaining(expected));
+    await expect(fs.promises.opendir(make())).rejects.toMatchObject(expected);
+  });
+
+  // On Windows the converter replaces bytes that are not UTF-8 with U+FFFD and returns a path.
+  it.todoIf(isWindows)("throws a URIError for a file: URL whose escapes are not UTF-8, as node does", async () => {
+    const url = new URL(`${tmpdirHref}/%FF`);
+    const uriError = { name: "URIError", message: "URI malformed", code: undefined };
+    const shape = (error: any) => ({ name: error?.name, message: error?.message, code: error?.code });
+    const thrownBy = (open: () => unknown) => {
+      try {
+        open();
+      } catch (error) {
+        return shape(error);
+      }
+    };
+    expect(thrownBy(() => fs.opendirSync(url))).toEqual(uriError);
+    expect(thrownBy(() => fs.opendir(url, noop))).toEqual(uriError);
+    expect(await fs.promises.opendir(url).then(noop, shape)).toEqual(uriError);
+  });
+
+  it("takes a string that starts with file: as a path, not as a URL", () => {
+    using dir = tempDir("opendir-href-string", {});
+    expect(() => fs.opendirSync(pathToFileURL(String(dir)).href)).toThrow(expect.objectContaining({ code: "ENOENT" }));
+  });
 
   it("throws if callback is not provided", () => {
     // @ts-expect-error
@@ -167,6 +262,78 @@ describe("fs.opendir async validation", () => {
     } finally {
       fs.rmSync(file, { force: true });
     }
+  });
+});
+
+const openers: Record<string, (dirPath: any) => Promise<fs.Dir>> = {
+  "opendirSync": async dirPath => fs.opendirSync(dirPath),
+  "opendir": dirPath => {
+    const { promise, resolve, reject } = Promise.withResolvers<fs.Dir>();
+    fs.opendir(dirPath, (err, dir) => (err ? reject(err) : resolve(dir)));
+    return promise;
+  },
+  "promises.opendir": dirPath => fs.promises.opendir(dirPath),
+};
+
+describe.each(Object.keys(openers))("fs.%s path argument", name => {
+  const open = openers[name];
+
+  it("a file: URL makes Dir.path the path that the URL names", async () => {
+    using root = tempDir("opendir-url", { "sp ace \u00e9": { "entry.txt": "x" } });
+    const dirname = path.join(String(root), "sp ace \u00e9");
+    await using dir = await open(pathToFileURL(dirname));
+    expect(dir.path).toBe(dirname);
+    const files: string[] = [];
+    for await (const entry of dir) files.push(path.join(dir.path, entry.name));
+    expect(files).toEqual([path.join(dirname, "entry.txt")]);
+  });
+
+  it("an object that node takes as a URL makes Dir.path the path that it names", async () => {
+    using root = tempDir("opendir-url-like", {});
+    const { href, protocol, hostname, pathname, search, hash } = pathToFileURL(String(root));
+    await using dir = await open({ href, protocol, hostname, pathname, search, hash });
+    expect(dir.path).toBe(String(root));
+  });
+
+  it("a URL that changes after the call does not change the directory that the Dir reads", async () => {
+    using root = tempDir("opendir-url-changed", { first: { "in-first.txt": "" }, second: { "in-second.txt": "" } });
+    const url = pathToFileURL(path.join(String(root), "first"));
+    const opening = open(url);
+    url.pathname = pathToFileURL(path.join(String(root), "second")).pathname;
+    await using dir = await opening;
+    expect(dir.readSync()?.name).toBe("in-first.txt");
+  });
+
+  it.each([
+    ["Buffer", (text: string) => Buffer.from(text)],
+    ["Uint8Array", (text: string) => new Uint8Array(Buffer.from(text))],
+  ])("a %s stays the same object in Dir.path", async (_kind, bytesOf) => {
+    using root = tempDir("opendir-bytes", {});
+    const bytes = bytesOf(String(root));
+    await using dir = await open(bytes);
+    expect<fs.PathLike>(dir.path).toBe(bytes);
+  });
+
+  it.each([
+    ["ENOTDIR", "file.txt"],
+    ["ENOENT", "missing"],
+  ])("a URL, a Buffer and a Uint8Array report the same %s as the string path", async (code, basename) => {
+    using root = tempDir("opendir-path-error", { "file.txt": "x" });
+    const target = path.join(String(root), basename);
+    const errorFrom = (dirPath: unknown) =>
+      open(dirPath).then(
+        dir => {
+          dir.closeSync();
+          throw new Error("opendir did not fail");
+        },
+        err => ({ code: err.code, syscall: err.syscall, path: err.path, message: err.message }),
+      );
+
+    const expected = await errorFrom(target);
+    expect(expected).toMatchObject({ code, syscall: "opendir" });
+    expect(await errorFrom(pathToFileURL(target))).toEqual(expected);
+    expect(await errorFrom(Buffer.from(target))).toEqual(expected);
+    expect(await errorFrom(new Uint8Array(Buffer.from(target)))).toEqual(expected);
   });
 });
 

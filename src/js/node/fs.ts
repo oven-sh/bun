@@ -6,6 +6,7 @@ const {
   validateInteger,
   validateEncoding,
   getValidatedPath,
+  getValidatedFsPath,
   throwIfNullBytesInFileName,
 } = require("internal/validators");
 
@@ -618,13 +619,12 @@ var access = function access(path, mode, callback?) {
     return require("internal/fs/watch").watch(path, options, listener);
   },
   opendir = function opendir(path, options, callback?) {
-    // TODO: validatePath
-    // validateString(path, "path");
     if (typeof options === "function") {
       callback = options;
       options = undefined;
     }
     validateFunction(callback, "callback");
+    if (typeof path !== "string") path = getValidatedFsPath(path);
     // Argument validation errors throw synchronously (node does the same);
     // the eager path check runs on an async stat so the JS thread isn't
     // blocked and the callback never fires synchronously.
@@ -965,7 +965,6 @@ realpathSync.native = fs.realpathNativeSync.bind(fs);
 // using filter and other options uses a lazily loaded js fallback ported from node.js
 function cpSync(src, dest, options) {
   const { cpSyncFn, validateCpOptions, tryNativeFastPathSync } = require("internal/fs/cp-sync");
-  const { getValidatedFsPath } = require("internal/validators");
   options = validateCpOptions(options);
   src = getValidatedFsPath(src, "src");
   dest = getValidatedFsPath(dest, "dest");
@@ -992,7 +991,6 @@ function cp(src, dest, options, callback) {
 
   // node's callback form throws synchronously on invalid options/paths
   const { validateCpOptions } = require("internal/fs/cp-sync");
-  const { getValidatedFsPath } = require("internal/validators");
   options = validateCpOptions(options);
   src = getValidatedFsPath(src, "src");
   dest = getValidatedFsPath(dest, "dest");
@@ -1032,8 +1030,7 @@ function onOpendirStatRejected(callback, path, err) {
 }
 
 function opendirSync(path, options) {
-  // TODO: validatePath
-  // validateString(path, "path");
+  if (typeof path !== "string") path = getValidatedFsPath(path);
   return new Dir(1, path, options);
 }
 
@@ -1043,11 +1040,17 @@ function opendirSync(path, options) {
 function opendirStatError(err, path) {
   err.syscall = "opendir";
   const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  err.message = `${err.code}: ${description}, opendir '${opendirErrorPath(path)}'`;
   return err;
 }
 
+// node's opendir errors name a Buffer or Uint8Array path as its text.
+function opendirErrorPath(path) {
+  return types.isUint8Array(path) ? Buffer.prototype.utf8Slice.$call(path) : path;
+}
+
 function opendirNotDirError(path) {
+  path = opendirErrorPath(path);
   const err: NodeJS.ErrnoException = new Error(`ENOTDIR: not a directory, opendir '${path}'`);
   err.code = "ENOTDIR";
   // libuv's UV_ENOTDIR: -ENOTDIR on POSIX, -4052 on Windows

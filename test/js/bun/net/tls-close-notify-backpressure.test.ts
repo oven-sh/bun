@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isMacOS, isWindows, tempDir } from "harness";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -515,29 +515,39 @@ test.skipIf(isWindows).each(["TLSv1.2", "TLSv1.3"] as const)(
   async version => {
     using dir = tempDir("tls-close-unread", {
       "client.js": `
-        const { existsSync, writeFileSync } = require("node:fs");
+        const { createReadStream, openSync, writeSync } = require("node:fs");
+        const toServer = openSync("to server", "w");
+        const tell = step => writeSync(toServer, step);
         const [port, version] = process.argv.slice(2);
         const options = { port, host: "127.0.0.1", rejectUnauthorized: false, minVersion: version, maxVersion: version };
         const client = require("node:tls").connect(options);
-        const when = (name, callback) => (existsSync(name) ? callback() : setTimeout(when, 1, name, callback));
         let received = 0, quiet, error = null;
         client.pause();
         client.on("secureConnect", () => process.send("paused"));
-        when("server is busy", () => client.write("late", () => writeFileSync("client has written", "")));
-        when("server has closed", () => client.resume());
+        createReadStream("to client").on("data", steps => {
+          for (const step of String(steps)) {
+            if (step === "b") client.write("late", () => tell("w"));
+            else client.resume();
+          }
+        });
         client.on("data", chunk => {
           received += chunk.length;
           clearTimeout(quiet);
-          quiet = setTimeout(() => writeFileSync("client has read", ""), 100);
+          // What the server still holds comes only once it is back at its loop, so no event says that this was all for now.
+          quiet = setTimeout(tell, 100, "r");
         });
         client.on("error", ({ code }) => (error = code));
         client.on("close", () => {
           clearTimeout(quiet);
-          writeFileSync("client has read", "");
-          process.send({ received, error }, () => process.disconnect());
+          tell("r");
+          process.send({ received, error }, () => process.exit());
         });
       `,
     });
+    const pipes = ["to server", "to client"].map(name => join(String(dir), name));
+    expect(Bun.spawnSync({ cmd: ["mkfifo", ...pipes] }).exitCode).toBe(0);
+    // Opened for both, a pipe waits for no other side.
+    const [held, toClient] = pipes.map(path => openSync(path, "r+"));
     const opened = Promise.withResolvers<Socket>();
     const paused = Promise.withResolvers<void>();
     const result = Promise.withResolvers<{ received: number; error: string | null }>();
@@ -556,23 +566,22 @@ test.skipIf(isWindows).each(["TLSv1.2", "TLSv1.3"] as const)(
       onExit: () => result.reject(new Error("the client exited without a result")),
     });
     const [socket] = await Promise.all([opened.promise, paused.promise]);
-    const tell = (name: string) => writeFileSync(join(String(dir), name), "");
-    const waitFor = (name: string) => {
-      const deadline = performance.now() + 30_000;
-      while (!existsSync(join(String(dir), name))) {
-        if (performance.now() > deadline) throw new Error(`waited 30 s for "${name}"`);
-        Bun.sleepSync(1);
-      }
-    };
-    tell("server is busy");
-    waitFor("client has written");
+    // The client is the one writer from here on, so a read ends when it exits.
+    const fromClient = openSync(pipes[0], "r");
+    closeSync(held);
+    const step = Buffer.alloc(1);
+    // Blocks, which keeps the server away from its loop.
+    const nextStep = () => step.toString("latin1", 0, readSync(fromClient, step));
+    writeSync(toClient, "b");
+    expect(nextStep()).toBe("w");
     const written = socket.write(Buffer.alloc(16 * 1024 * 1024, "x"));
     socket.close();
-    tell("server has closed");
-    waitFor("client has read");
+    writeSync(toClient, "c");
+    expect(nextStep()).toBe("r");
     expect(await result.promise).toEqual({ received: written, error: null });
+    closeSync(fromClient);
+    closeSync(toClient);
   },
-  60_000,
 );
 
 // On Windows the path is a named pipe, which has its own TLS engine.

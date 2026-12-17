@@ -147,7 +147,52 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
         };
         fs.rmSync(realDir, { recursive: true, force: true });
 
-        console.log(JSON.stringify({ fileLoader, client, enoent, missing, singleFile, glob, realDirPosix }));
+        // fs.Dir reads the directory that was opened: "sub" is opened with the working directory
+        // in opened/a and read with it in opened/b, which has a "sub" of its own.
+        const opens: Record<string, (options: fs.OpenDirOptions) => Promise<fs.Dir>> = {
+          "opendirSync": async options => fs.opendirSync("sub", options),
+          "opendir(cb)": options => {
+            const { promise, resolve, reject } = Promise.withResolvers<fs.Dir>();
+            fs.opendir("sub", options, (err, dir) => (err ? reject(err) : resolve(dir)));
+            return promise;
+          },
+          "promises.opendir": options => fs.promises.opendir("sub", options),
+        };
+        const reads: Record<string, (dir: fs.Dir) => Promise<fs.Dirent[]>> = {
+          "readSync": async dir => {
+            const found: fs.Dirent[] = [];
+            for (let entry; (entry = dir.readSync()); ) found.push(entry);
+            dir.closeSync();
+            return found;
+          },
+          "for await": async dir => {
+            const found: fs.Dirent[] = [];
+            for await (const entry of dir) found.push(entry);
+            return found;
+          },
+        };
+        const shown = (entry: fs.Dirent) => path.join(entry.parentPath, entry.name).split(path.sep).join("/");
+        const opened = path.join(import.meta.dir, "opened");
+        const startedIn = process.cwd();
+        const opendir: Record<string, string[] | string> = {};
+        for (const [openName, open] of Object.entries(opens)) {
+          for (const [readName, read] of Object.entries(reads)) {
+            for (const recursive of [false, true]) {
+              const row = openName + ", " + readName + (recursive ? ", recursive" : "");
+              try {
+                process.chdir(path.join(opened, "a"));
+                const dir = await open({ recursive });
+                process.chdir(path.join(opened, "b"));
+                opendir[row] = (await read(dir)).map(shown).sort();
+              } catch (e: any) {
+                opendir[row] = e.code + ": " + e.syscall;
+              }
+            }
+          }
+        }
+        process.chdir(startedIn);
+
+        console.log(JSON.stringify({ fileLoader, client, enoent, missing, singleFile, glob, realDirPosix, opendir }));
       `,
         "data.txt": "hello",
         "client/index.html": "<!doctype html><h1>hi</h1>",
@@ -156,9 +201,12 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
         "client/_app/immutable/app.css": "body{margin:0}",
         "client/_app/immutable/chunks/entry.js": "export default 1;",
         "config.json": `{"ok":true}`,
+        "opened/a/sub/in-a.txt": "",
+        "opened/a/sub/deep/deep-a.txt": "",
+        "opened/b/sub/in-b.txt": "",
       });
 
-      await compile(String(dir), ["--asset", "./client", "--asset", "./config.json"]);
+      await compile(String(dir), ["--asset", "./client", "--asset", "./config.json", "--asset", "./opened"]);
       const { stdout, stderr, code } = await run(String(dir));
       expect(stderr.trim()).toBe("");
       const r = JSON.parse(stdout.trim());
@@ -173,6 +221,9 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
         "favicon.svg",
         "index.html",
       ].sort();
+      // What opened/a/sub holds. opened/b/sub holds in-b.txt alone.
+      const openedDir = ["sub/deep", "sub/in-a.txt"];
+      const openedTree = ["sub/deep", "sub/deep/deep-a.txt", "sub/in-a.txt"];
 
       expect(r).toEqual({
         fileLoader: {
@@ -240,11 +291,25 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           enotdirCode: "ENOTDIR",
         },
         realDirPosix: expect.any(String),
+        opendir: {
+          "opendirSync, readSync": openedDir,
+          "opendirSync, readSync, recursive": openedTree,
+          "opendirSync, for await": openedDir,
+          "opendirSync, for await, recursive": openedTree,
+          "opendir(cb), readSync": openedDir,
+          "opendir(cb), readSync, recursive": openedTree,
+          "opendir(cb), for await": openedDir,
+          "opendir(cb), for await, recursive": openedTree,
+          "promises.opendir, readSync": openedDir,
+          "promises.opendir, readSync, recursive": openedTree,
+          "promises.opendir, for await": openedDir,
+          "promises.opendir, for await, recursive": openedTree,
+        },
       });
       // recursive uses the platform path separator (same as Node's real-fs recursive readdir)
       expect(r.client.recursive.join("\n")).not.toContain(sep === "/" ? "\\" : "/");
-      // data.txt + config.json + 5 under client/
-      expect(r.client.embeddedFileCount).toBeGreaterThanOrEqual(7);
+      // data.txt + config.json + 5 under client/ + 3 under opened/
+      expect(r.client.embeddedFileCount).toBeGreaterThanOrEqual(10);
       expect(code).toBe(0);
     },
     TIMEOUT,

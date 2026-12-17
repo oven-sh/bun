@@ -57,8 +57,14 @@ enum Binding {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Lower,
+    Upper,
+}
+
 /// `name.charAt(0).toUpperCase() + name.substring(1)`, or the same with `toLowerCase`.
-fn with_first_in_case(name: &[u8], is_upper: bool) -> Vec<u8> {
+fn with_first_in_case(name: &[u8], case: Case) -> Vec<u8> {
     let Some(first) = bstr::ByteSlice::chars(name).next() else {
         return Vec::new();
     };
@@ -67,9 +73,9 @@ fn with_first_in_case(name: &[u8], is_upper: bool) -> Vec<u8> {
         return name.to_vec();
     }
     let mut result = String::new();
-    match is_upper {
-        true => result.extend(first.to_uppercase()),
-        false => result.extend(first.to_lowercase()),
+    match case {
+        Case::Upper => result.extend(first.to_uppercase()),
+        Case::Lower => result.extend(first.to_lowercase()),
     }
     let mut result = result.into_bytes();
     result.extend_from_slice(name.get(first.len_utf8()..).unwrap_or_default());
@@ -207,7 +213,7 @@ impl Parser<'_> {
                 match self.parse_as_binding(&key)? {
                     Some(binding) => bindings.push(binding),
                     None => {
-                        key.source = with_first_in_case(&key.source, true);
+                        key.source = with_first_in_case(&key.source, Case::Upper);
                         self.parse_directive_keyword_bindings(key, &mut bindings)?;
                     }
                 }
@@ -234,7 +240,7 @@ impl Parser<'_> {
         for (index, binding) in bindings.enumerate() {
             match binding {
                 Binding::Expression { key, value, .. } => {
-                    let name = with_first_in_case(&key.source, false);
+                    let name = with_first_in_case(&key.source, Case::Lower);
                     body.push(match value {
                         None => Part::Key(name),
                         Some(expression) if index == 0 => Part::Expression {

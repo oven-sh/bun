@@ -16,7 +16,7 @@ use bun_core::scoped::SetForScope;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
-use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
+use bun_resolver::compiled_program::{LoadKind, RefusedData, encode_refused_data};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
@@ -42,8 +42,6 @@ pub(crate) struct BuildContext {
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
 // Only `work_beside_engine` accesses the transpiler's log.
-unsafe impl Send for BuildContext {}
-// SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
 
 impl BuildContext {
@@ -131,6 +129,7 @@ impl FileFinder {
         let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
         let kind = import_kind(search.kind);
         resolver.prefer_module_field = search.prefers_module_field;
+        resolver.care_about_path_attributes = true;
         resolver.esm_failure = None;
         let mut directory =
             bun_paths::Path::from(&bun_paths::to_native(to_native(search.directory)));
@@ -141,7 +140,7 @@ impl FileFinder {
             kind,
             GlobalCache::disable,
         );
-        let failure = resolver.esm_failure.take();
+        let failure = resolver.esm_failure.take().map(|it| it.status());
         let result = match result {
             ResultUnion::Success(result) => result,
             ResultUnion::Failure(_) | ResultUnion::NotFound => {
@@ -215,14 +214,7 @@ pub(crate) fn with_test_context<R>(
         Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
-    let mut bundle = BundleV2::init(
-        transpiler,
-        None,
-        &arena,
-        Some(NonNull::from(&event_loop)),
-        None,
-        &arena,
-    );
+    let mut bundle = BundleV2::init(transpiler, None, &arena, &event_loop, None, &arena);
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
@@ -336,7 +328,7 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut path = Path::from(folder);
     while let Some(entry) = entries.next().ok()? {
-        let list = match entry.kind {
+        let list = match entry.kind() {
             bun_sys::EntryKind::File => &mut files,
             bun_sys::EntryKind::Directory => &mut folders,
             _ => continue,
@@ -679,6 +671,10 @@ impl SourceProvider for BundlerServices {
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
                 names.further = resolver.find_further_package_names(&files, root);
             }
+            if !wanted.runs_in_place {
+                let folders = resolver.find_main_files_of_folders(&files);
+                names.further.extend(folders);
+            }
         });
         *self.names_of_packages.lock() = names;
     }
@@ -709,6 +705,16 @@ impl SourceProvider for BundlerServices {
         }
     }
 
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        match &self.plugins {
+            Some(plugins) => plugins.resolve_all(requests),
+            None => WithoutServices.resolve_all(requests),
+        }
+    }
+
     fn has_resolve_plugins(&self) -> bool {
         self.plugins.is_some()
     }
@@ -728,7 +734,11 @@ impl SourceProvider for BundlerServices {
             self.refused_names.lock().push(RefusedName {
                 directory,
                 specifier: search.specifier.to_vec(),
-                is_require: search.kind == CodeImportKind::Require,
+                load_kind: if search.kind == CodeImportKind::Require {
+                    LoadKind::Require
+                } else {
+                    LoadKind::Import
+                },
             });
         }
         found

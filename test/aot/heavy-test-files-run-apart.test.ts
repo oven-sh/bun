@@ -25,6 +25,9 @@ const waitFor = (name = "") =>
   `const { readFileSync } = require("node:fs");
     while (!readFileSync(process.env.TRAIL, "utf8").includes("start ${name}\\n")) await Bun.sleep(5);`;
 
+const sayWorker = (name: string) =>
+  `appendFileSync(process.env.TRAIL, "worker" + process.env.BUN_TEST_WORKER_ID + " ${name}\\n");`;
+
 const startOf = (code: string) => `Bun.spawnSync([process.execPath, "-e", ${JSON.stringify(code)}]);`;
 
 type Measured = { milliseconds: number; megabytes?: number; waitsFor?: string };
@@ -39,7 +42,11 @@ async function trailOf(records: { [name: string]: Measured }, words: string, ...
     ...Object.fromEntries(
       names.map(name => [
         `${name}.test.js`,
-        fileThatTakes(name, records[name].milliseconds, waitFor(records[name].waitsFor)),
+        fileThatTakes(
+          name,
+          records[name].waitsFor ? 0 : records[name].milliseconds,
+          sayWorker(name) + waitFor(records[name].waitsFor),
+        ),
       ]),
     ),
     "timings.json": JSON.stringify({
@@ -58,7 +65,12 @@ async function trailOf(records: { [name: string]: Measured }, words: string, ...
     exitCode: 0,
     passed: String(names.length),
   });
-  return readFileSync(trail, "utf8").trim().split("\n");
+  const lines = readFileSync(trail, "utf8").trim().split("\n");
+  return {
+    trail: lines.filter(line => !line.startsWith("worker")),
+    filesOf: (worker: number) =>
+      lines.filter(line => line.startsWith(`worker${worker} `)).map(line => line.split(" ")[1]),
+  };
 }
 
 function mostAtOnce(trail: string[], isCounted: (name: string) => boolean) {
@@ -78,7 +90,7 @@ test.each([["one program", "TestRunLayers:0"]])(
     // Files without a record, and files that took a gigabyte or less, run at once as before.
     for (let k = 0; k < 4; k++) records[`slow${k}`] = { milliseconds: 600, megabytes: k < 2 ? 1024 : undefined };
     for (let k = 0; k < 10; k++) records[`light${k}`] = { milliseconds: 40, megabytes: 20 + k };
-    const trail = await trailOf(records, words, "--parallel=6");
+    const { trail } = await trailOf(records, words, "--parallel=6");
     let [now, most] = [0, 0];
     for (const line of trail) {
       const [event, name] = line.split(" ");
@@ -93,10 +105,10 @@ test.each([["one program", "TestRunLayers:0"]])(
 
 test("as long as a heavy file is left, the others get what fits beside it", async () => {
   // By time alone the order is a, heavy, b, c, d, e. Two workers: beside the heavy file there is room for one average file, 861 MB.
-  const trail = await trailOf(
+  const { filesOf } = await trailOf(
     {
       a: { milliseconds: 1600, megabytes: 900 },
-      heavy: { milliseconds: 1500, megabytes: 3000, waitsFor: "b" },
+      heavy: { milliseconds: 1500, megabytes: 3000, waitsFor: "a" },
       b: { milliseconds: 90, megabytes: 862 },
       c: { milliseconds: 80, megabytes: 400 },
       d: { milliseconds: 70 },
@@ -106,15 +118,8 @@ test("as long as a heavy file is left, the others get what fits beside it", asyn
     "--parallel=2",
   );
   // The heavy file begins first, so that nothing large is begun ahead of it. A file without a record counts as light. What fits goes
-  // by time, and of what does not fit the lightest goes first.
-  expect(trail.filter(line => line.startsWith("start"))).toEqual([
-    "start heavy",
-    "start c",
-    "start d",
-    "start e",
-    "start b",
-    "start a",
-  ]);
+  // by time, and of what does not fit the lightest goes first. The second worker is started when the first has a file.
+  expect([filesOf(1), filesOf(2)]).toEqual([["heavy"], ["c", "d", "e", "b", "a"]]);
 });
 
 // `untilEveryThreadIs` reads /proc.
@@ -132,6 +137,7 @@ test.skipIf(!isLinux)("the process that replaces a worker that waited for room g
       import { test } from "bun:test";
       import { existsSync, writeFileSync } from "node:fs";
       test("largest", () => {
+        writeFileSync("begun", "");
         while (!existsSync("go")) Bun.sleepSync(1);
         setTimeout(() => writeFileSync("reported", ""));
       }, 100_000);`,
@@ -153,6 +159,13 @@ test.skipIf(!isLinux)("the process that replaces a worker that waited for room g
     stderr: "pipe",
   });
   const letLargestEnd = () => writeFileSync(join(String(dir), "go"), "");
+  const untilThereIs = async (file: string) => {
+    const deadline = performance.now() + 30_000;
+    while (!existsSync(join(String(dir), file))) {
+      if (performance.now() > deadline) throw new Error(`the largest file has not ${file}`);
+      await Bun.sleep(1);
+    }
+  };
   let stderr = "";
   let replaced: Promise<void> | undefined;
   for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
@@ -161,17 +174,16 @@ test.skipIf(!isLinux)("the process that replaces a worker that waited for room g
     const pids = /\(pass\) pids (\d+) (\d+)[^]*::endgroup::/.exec(stderr);
     if (!pids) continue;
     replaced ??= (async ([coordinator, worker]) => {
-      process.kill(coordinator, "SIGSTOP");
       try {
+        // Stopped on its way to read that the largest file has begun, it would read the end with it, ahead of the news of the kill.
+        await untilThereIs("begun");
+        await untilEveryThreadIs("S", coordinator);
+        process.kill(coordinator, "SIGSTOP");
         await untilEveryThreadIs("T", coordinator);
         process.kill(worker, "SIGKILL");
         await untilEveryThreadIs("Z", worker);
         letLargestEnd();
-        const deadline = performance.now() + 30_000;
-        while (!existsSync(join(String(dir), "reported"))) {
-          if (performance.now() > deadline) throw new Error("the largest file did not end");
-          await Bun.sleep(1);
-        }
+        await untilThereIs("reported");
       } finally {
         letLargestEnd();
         process.kill(coordinator, "SIGCONT");

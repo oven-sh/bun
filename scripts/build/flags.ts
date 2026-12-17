@@ -134,6 +134,8 @@ export const hardeningFlags = [
 //   (computeDepFlags).
 // ═══════════════════════════════════════════════════════════════════════════
 
+export const branchProtectionFlag = "-mbranch-protection=pac-ret+bti";
+
 export const globalFlags: Flag[] = [
   // ─── Cross-compilation target/sysroot ───
   // Generic — currently only Android sets these. Kept first so the
@@ -467,6 +469,16 @@ export const globalFlags: Flag[] = [
     flag: "-fno-stack-protector",
     when: c => c.unix && !c.darwin && !c.hardened,
     desc: "No stack protector (pin the toolchain-independent default)",
+  },
+  {
+    flag: [branchProtectionFlag, "-DENABLE_RETURN_ADDRESS_SIGNING=1", "-DENABLE_BRANCH_TARGET_IDENTIFICATION=1"],
+    when: usesBranchProtection,
+    desc: "Sign return addresses and emit BTI, as the WebKit prebuilt does (BRANCH_PROTECTION in its lanes.mjs)",
+  },
+  {
+    flag: "-DBUN_HARDENED_MALLOC=1",
+    when: c => c.hardenedMalloc,
+    desc: "Kinds of memory have addresses of their own",
   },
   {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
@@ -1492,7 +1504,6 @@ export const linkerFlags: Flag[] = [
       // and we wrap symbols for portability down to 2.17. With -no-pie
       // there are <500 R_*_RELATIVE entries anyway — not worth the compat
       // break.)
-      "-Wl,-O2",
       "-Wl,-z,combreloc",
       // NOTE: --sort-section=name was here historically; lld ignores it
       // for the default `.text` rule. We also deliberately do NOT pass
@@ -1508,6 +1519,11 @@ export const linkerFlags: Flag[] = [
     desc: "Linux linker tuning: lazy binding, large stack",
   },
   {
+    flag: "-Wl,-O2",
+    when: c => (c.linux || c.freebsd) && c.release,
+    desc: "Merge the tails of strings (on one thread: a second of a debug link, for 0.3% of its size)",
+  },
+  {
     flag: "-Wl,-z,pack-relative-relocs",
     when: c => c.relr,
     desc: "Packed relative relocations (DT_RELR): the file then asks for glibc 2.36 or later",
@@ -1516,6 +1532,18 @@ export const linkerFlags: Flag[] = [
     flag: "-Wl,-z,noexecstack",
     when: c => c.hardened,
     desc: "Hardened: the stack is not executable (lld's default, stated)",
+  },
+  {
+    flag: c => `-Wl,-T,${btiScriptPath(c)}`,
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "Code without BTI gets pages of its own, behind those that bin_entry/bti.rs maps with PROT_BTI",
+  },
+  {
+    flag: ["-Wl,-z,force-bti", "-Wl,-z,bti-report=none"],
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "The thunk of a call that spans more than 128 MB is an indirect branch: lld adds the BTI that its target may lack",
   },
   {
     flag: "-Wl,--gdb-index",
@@ -1651,7 +1679,6 @@ export const linkerFlags: Flag[] = [
   },
   {
     flag: [
-      "-Wl,-O2",
       "-Wl,--as-needed",
       "-Wl,-z,stack-size=12800000",
       "-Wl,-z,lazy",
@@ -1813,6 +1840,15 @@ export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">
 /** A second, anonymous version script: the names in it are exported without a version. */
 export function libcFunctionsScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "libc-functions.lds");
+}
+
+/** pac-ret and BTI: in C, C++, Rust and WebKit, or in none. */
+export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMalloc" | "arm64">): boolean {
+  return cfg.hardened && cfg.hardenedMalloc && cfg.arm64;
+}
+
+export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "bti.lds");
 }
 
 /** The version scripts of an ELF link. */

@@ -1,7 +1,7 @@
 // `--metafile` and `--metafile-md` with `--aot`: the file has the format that `bun build --metafile` writes, and its inputs are
 // those of the same build without `--aot`. What differs is written down here, each with its reason.
 import { expect } from "bun:test";
-import { readFileSync } from "fs";
+import { readFileSync, realpathSync, symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { built, slot, spawned } from "../harness/commands";
@@ -107,8 +107,7 @@ describe.concurrent("--metafile with --aot", () => {
         for (const [path, input] of Object.entries(aot.inputs)) {
           const expected = plain.inputs[path];
           expect({ path, format: input.format }).toEqual({ path, format: expected.format });
-          // The bundler says 0 for a file that it loads as text.
-          if (path !== "note.txt") expect({ path, bytes: input.bytes }).toEqual({ path, bytes: expected.bytes });
+          expect({ path, bytes: input.bytes }).toEqual({ path, bytes: expected.bytes });
           const imports = expected.imports
             // The bundler's own helpers.
             .filter(it => it.path !== "bun:wrap")
@@ -279,6 +278,155 @@ export interface Answer extends Record<Column, string> {
   );
 
   test(
+    "lists the files whose text is compiled",
+    () =>
+      slot(async () => {
+        const text = (number: number) => `return n + ${number}; // text ${number}\n`;
+        using dir = tempDir("aot-metafile-texts", {
+          "main.mjs": "",
+          "other.mjs": `console.log(new Function("return 1")());\n`,
+          "beside/one.txt": text(1),
+          "beside/two.txt": text(10),
+          "beside/only-read.txt": "not compiled\n",
+          "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "main": "./index.js" }\n`,
+          "node_modules/kit/index.js": `const { readFileSync } = require("fs");
+const text = name => readFileSync(require.resolve(name), "utf8");
+exports.third = new Function("n", text("./third.txt"));
+`,
+          "node_modules/kit/third.txt": text(100),
+        });
+        const folder = String(dir).replaceAll("\\", "/");
+        // On Windows a path begins with a drive, and the build evaluates no text out of a file that is named that way.
+        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/two.txt"];
+        const program = isWindows
+          ? `console.log(third(1));\n`
+          : `const one = new Function("n", readFileSync(import.meta.require.resolve("${folder}/beside/one.txt"), "utf8"));
+const two = new Function("n", readFileSync(require.resolve("${folder}/beside/two.txt"), "utf8"));
+const read = readFileSync(import.meta.require.resolve("${folder}/beside/only-read.txt"), "utf8");
+console.log(one(1), two(1), third(1), read.length);
+`;
+        await Bun.write(
+          join(folder, "main.mjs"),
+          `import { readFileSync } from "node:fs";\nimport { third } from "kit";\n${program}`,
+        );
+        const build = (name: string) =>
+          bun(
+            ...[folder, "build", "--compile", "--aot", `--metafile=${name}.json`, `--metafile-md=${name}.md`],
+            ...[name + ".mjs", "--outfile", name],
+          );
+        built(await build("main"));
+        built(await build("other"));
+
+        const texts = [...ofWholePaths, "node_modules/kit/third.txt"];
+        const { inputs, outputs } = read(join(folder, "main.json"));
+        const listed = ["main.mjs", "node_modules/kit/index.js", ...texts].sort();
+        expect(Object.keys(inputs).sort()).toEqual(listed);
+        expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
+        for (const path of texts) {
+          const bytes = readFileSync(join(folder, path)).length;
+          expect({ path, ...inputs[path] }).toEqual({ path, bytes, imports: [] });
+        }
+        const markdown = readFileSync(join(folder, "main.md"), "utf8");
+        expect(texts.filter(path => !markdown.includes(path))).toEqual([]);
+        expect(Object.keys(read(join(folder, "other.json")).inputs)).toEqual(["other.mjs"]);
+
+        const ran = await spawned([executable(folder, "main")], folder, env);
+        expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+          stdout: isWindows ? "101\n" : "2 11 101 13\n",
+          exitCode: 0,
+        });
+      }),
+    buildLimit,
+  );
+
+  // On Windows the build evaluates no text out of a file that is named by its whole path.
+  test.skipIf(isWindows)(
+    "lists every file that gives a text, however many give the same one",
+    () =>
+      slot(async () => {
+        const text = "return n + 1;\n";
+        using dir = tempDir("aot-metafile-same-texts", {
+          "dir/a.txt": text,
+          "dir/b.txt": text,
+          "dir/c.txt": text,
+          "dir/unused.txt": text,
+          "other/a.txt": "return n + 10;\n",
+          "other/inner/empty.txt": "",
+          "other/linked.txt": text,
+        });
+        const folder = realpathSync(String(dir));
+        symlinkSync(join(folder, "other", "inner"), join(folder, "dir", "link"));
+        symlinkSync(join(folder, "other", "linked.txt"), join(folder, "dir", "linked.txt"));
+        const start = `import { readFileSync } from "node:fs";
+const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
+const make = path => new Function("n", text(path));
+`;
+        const makes = (...paths: string[]) =>
+          start + `console.log(${paths.map(path => `make(${JSON.stringify(path)})(1)`).join(", ")});\n`;
+        const kept = `${start}const made = {};
+const keep = path => { const code = text(path); if (!made[code]) made[code] = new Function("n", code); return made[code]; };
+console.log(keep("${folder}/dir/a.txt")(1), keep("${folder}/dir/b.txt")(1));
+`;
+        const constant = `${start}const build = code => new Function("n", code);
+console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)})(1));
+`;
+        const cases: Record<string, { source: string; listed: string[]; printed: string }> = {
+          "two-spellings": {
+            source: makes(`${folder}/dir/a.txt`, `/.${folder}/dir/a.txt`),
+            listed: ["dir/a.txt"],
+            printed: "2 2",
+          },
+          "two-files": {
+            source: makes(`${folder}/dir/a.txt`, `${folder}/dir/b.txt`),
+            listed: ["dir/a.txt", "dir/b.txt"],
+            printed: "2 2",
+          },
+          "three-files": {
+            source: makes(`${folder}/dir/a.txt`, `${folder}/dir/b.txt`, `${folder}/dir/c.txt`),
+            listed: ["dir/a.txt", "dir/b.txt", "dir/c.txt"],
+            printed: "2 2 2",
+          },
+          "two-files-kept-under-their-text": {
+            source: kept,
+            listed: ["dir/a.txt", "dir/b.txt"],
+            printed: "2 2",
+          },
+          "a-file-and-a-constant": { source: constant, listed: ["dir/a.txt"], printed: "2 2" },
+          "a-folder-above-a-link": {
+            source: makes(`${folder}/dir/link/../a.txt`),
+            listed: ["dir/a.txt"],
+            printed: "2",
+          },
+          "a-link-to-a-file": { source: makes(`${folder}/dir/linked.txt`), listed: ["other/linked.txt"], printed: "2" },
+        };
+        for (const [name, { source, listed, printed }] of Object.entries(cases)) {
+          await Bun.write(join(folder, name + ".mjs"), source);
+          built(
+            await bun(
+              folder,
+              "build",
+              "--compile",
+              "--aot",
+              `--metafile=${name}.json`,
+              name + ".mjs",
+              "--outfile",
+              name,
+            ),
+          );
+          const inputs = Object.keys(read(join(folder, name + ".json")).inputs).sort();
+          const ran = await spawned([executable(folder, name)], folder, env);
+          expect({ name, inputs, stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+            name,
+            inputs: [name + ".mjs", ...listed].sort(),
+            stdout: printed + "\n",
+            exitCode: 0,
+          });
+        }
+      }),
+    buildLimit,
+  );
+
+  test(
     "lists the files of an HTML page that the build without --aot lists",
     () =>
       slot(async () => {
@@ -310,7 +458,6 @@ import("./client/late").then(it => it.late());
         const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
         built(await build("--metafile=plain.json", "--outfile", "plain/app"));
         built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
-        // The build without --aot lists a file twice that a page and the program share. The last one stays.
         const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
         const imports = ({ inputs }: Metafile) =>
           Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path, it.imports.map(line).sort()]));

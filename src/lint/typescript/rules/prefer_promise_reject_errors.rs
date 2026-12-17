@@ -59,9 +59,9 @@ impl PreferPromiseRejectErrors {
         let Some(obj) = callee.object() else {
             return;
         };
-        let is_reject = match cx.language().is_oxlint {
-            true => is_access_of_reject(callee),
-            false => is_static_member_access_of_value(callee, &["reject"]),
+        let is_reject = match cx.language().tool() {
+            Tool::Oxlint => is_access_of_reject(callee),
+            Tool::Eslint => is_static_member_access_of_value(callee, &["reject"]),
         };
         if !is_reject {
             return;
@@ -77,7 +77,7 @@ impl PreferPromiseRejectErrors {
         let Some(new) = node.as_new() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // tsgolint starts from the call of a parameter. It doesn't check which argument the
         // function is, or whether the parameter has a default or is a rest parameter.
         let arguments = new.args().iter().take(if is_oxlint { usize::MAX } else { 1 });

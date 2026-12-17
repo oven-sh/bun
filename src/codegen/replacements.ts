@@ -170,7 +170,13 @@ export const enums = {
     "json5",
     "md",
     "xml",
+    "binary",
+    "empty",
+    "copy",
+    "local-css",
+    "global-css",
   ],
+  // Indexed by `bun_ast::ImportKind`.
   ImportKind: [
     "entry-point-run",
     "entry-point-build",
@@ -179,7 +185,10 @@ export const enums = {
     "dynamic-import",
     "require-resolve",
     "import-rule",
+    "import-rule", // with conditions
     "url-token",
+    "composes-from",
+    "import-statement", // of an HTML file, on the server
     "internal",
   ],
 };
@@ -201,6 +210,7 @@ const constants = {
   "CAN_REPLACE_BUILT_INS": "true",
   // `bun compile` replaces the value: false, but for a test run one of whose tests replaces a built-in function. A name that is added to a prototype leaves it false.
   "CAN_REPLACE_BUILT_IN_FUNCTIONS": "true",
+  "CAN_REPLACE_PROTOTYPE_FUNCTIONS": "true",
   // `bun compile` replaces the value: false for a program that asks `process` only for what Bun gives it.
   "PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES": "true",
   // `bun compile` replaces the value: false for a program that cannot tell whether node:events was loaded.

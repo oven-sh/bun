@@ -7,7 +7,7 @@ use crate::generated_bindgen::socket_config::{
 };
 use bun_core::Utf8Bytes;
 use bun_jsc::array_buffer::BinaryType;
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
 use bun_uws as uws;
@@ -159,6 +159,9 @@ impl Handlers {
     pub(crate) fn on_alpn_callback(&self) -> JSValue {
         self.cell.on_alpn_callback()
     }
+    pub(crate) fn on_psk_callback(&self) -> JSValue {
+        self.cell.on_psk_callback()
+    }
     pub(crate) fn on_write_complete(&self) -> JSValue {
         self.cell.on_write_complete()
     }
@@ -268,10 +271,8 @@ impl Handlers {
             if matches!(listener.listener.get(), ListenerType::None) {
                 listener.abort_handle.leave();
                 listener.poll_ref.unref(bun_io::js_vm_ctx());
-                listener.this_value.with_mut(|r| r.downgrade());
-                listener
-                    .strong_data
-                    .with_mut(|s| s.clear_without_deallocation());
+                listener.this_value.downgrade();
+                listener.strong_data.clear_without_deallocation();
             }
         }
         false
@@ -295,9 +296,11 @@ impl Handlers {
         let on_error = self.on_error();
 
         if on_error.is_empty() {
-            let _ = global_object
-                .bun_vm()
-                .uncaught_exception(&global_object, args[1], false);
+            let _ = global_object.bun_vm().uncaught_exception(
+                &global_object,
+                args[1],
+                ErrorOrigin::UncaughtException,
+            );
             return Ok(());
         }
 
@@ -405,6 +408,7 @@ impl Handlers {
         let on_keylog = validated_callback!(on_keylog, "onKeylog");
         let on_server_name = validated_callback!(on_server_name, "onServerName");
         let on_alpn_callback = validated_callback!(on_alpn_callback, "onALPNCallback");
+        let on_psk_callback = validated_callback!(on_psk_callback, "onPSKCallback");
         let on_write_complete = validated_callback!(on_write_complete, "onWriteComplete");
 
         if on_data.is_empty() && on_writable.is_empty() {
@@ -427,6 +431,7 @@ impl Handlers {
             on_keylog,
             on_server_name,
             on_alpn_callback,
+            on_psk_callback,
             on_write_complete,
         ])
     }
@@ -549,10 +554,10 @@ impl SocketConfig {
             let ssl: Option<SSLConfig> = match &generated.tls {
                 SocketOptionsTLS::None | SocketOptionsTLS::Boolean(false) => None,
                 SocketOptionsTLS::Boolean(true) => {
-                    Some(vm.tls_config(Default::default(), mode.is_server()))
+                    Some(vm.tls_config(Default::default(), mode.tls_role()))
                 }
                 SocketOptionsTLS::Object(ssl) => {
-                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.is_server())?;
+                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.tls_role())?;
                     // `Bun.listen({ tls: {} })` is plaintext. A client that passed an object asked for TLS.
                     if mode.is_server() {
                         parsed.or_none()

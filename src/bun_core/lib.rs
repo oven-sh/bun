@@ -20,6 +20,8 @@ pub mod ci_info;
 pub mod comptime_string_map;
 pub mod error;
 pub mod hint;
+mod racy_bytes;
+pub use racy_bytes::RacyBytes;
 pub mod result;
 pub mod round_trip;
 pub mod scoped;
@@ -29,7 +31,7 @@ pub mod thread_id;
 pub mod tty;
 pub mod unfinished_file;
 pub mod util;
-pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
+pub use atomic_cell::{Atom, AtomicCell, AtomicTriState, ThreadCell, TriState};
 pub use c_str_list::{CStrList, CStrRef, CStringList};
 
 /// Shared state-machine tag for the streaming (de)compressors in
@@ -58,12 +60,13 @@ pub mod wtf;
 // `bun_core ↔ bun_string` dep cycle. The `bun_string` crate is now a
 // one-line re-export shim over this module.
 // ──────────────────────────────────────────────────────────────────────────
+pub mod idna;
 pub mod ip_address;
 pub mod string;
 pub use ::bstr::{BStr, BString, ByteSlice};
 pub use string::string_joiner::StringJoiner;
 pub use string::{
-    EncodedSlice, HashedString, MutableString, NodeEncoding, String, StringBuilder, StringOrView,
+    EncodedSlice, MutableString, NodeEncoding, SharedString, String, StringBuilder, StringOrView,
     StringView, Utf8Bytes, Utf8WithString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct,
 };
 pub use string::{
@@ -166,12 +169,6 @@ impl<T> Clone for RawSlice<T> {
         *self
     }
 }
-impl<T> Default for RawSlice<T> {
-    #[inline]
-    fn default() -> Self {
-        RawSlice::EMPTY
-    }
-}
 impl<T> core::ops::Deref for RawSlice<T> {
     type Target = [T];
     #[inline]
@@ -185,23 +182,11 @@ impl<T> AsRef<[T]> for RawSlice<T> {
         self.slice()
     }
 }
-impl<T> From<&[T]> for RawSlice<T> {
-    #[inline]
-    fn from(s: &[T]) -> Self {
-        RawSlice::new(s)
-    }
-}
 impl<T: core::fmt::Debug> core::fmt::Debug for RawSlice<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.slice().fmt(f)
     }
 }
-// SAFETY: `RawSlice<T>` only ever vends `&[T]` (never `&mut [T]` / owned `T`),
-// so its auto-trait bounds follow `&[T]` exactly: `&[T]: Send ⇔ T: Sync` and
-// `&[T]: Sync ⇔ T: Sync`. The wrapped raw pointer carries no ownership.
-unsafe impl<T: Sync> Send for RawSlice<T> {}
-// SAFETY: same reasoning as the `Send` impl above — `&[T]: Sync ⇔ T: Sync`.
-unsafe impl<T: Sync> Sync for RawSlice<T> {}
 
 /// The WTF-8 envp that `bun_sys::windows::env::convert_env_to_wtf8` sets at startup.
 #[cfg(windows)]
@@ -273,6 +258,14 @@ pub mod vec {
         Ok(unsafe { zeroed.assume_init() }.into_vec())
     }
 
+    /// Zeros, for what holds input: see [`bun_alloc::ApartBox`].
+    pub fn try_apart_zeroed<T: bun_pod::Zeroable>()
+    -> Result<bun_alloc::ApartBox<T>, bun_alloc::AllocError> {
+        let zeroed = bun_alloc::try_apart_zeroed::<T>().ok_or(bun_alloc::AllocError)?;
+        // SAFETY: as above.
+        Ok(unsafe { zeroed.assume_init() })
+    }
+
     /// Extend `v` by `n` `T::default()` elements and return a mutable slice
     /// of the newly-appended tail (`&mut v[prev_len .. prev_len + n]`).
     ///
@@ -321,47 +314,8 @@ pub mod vec {
         v.truncate(len - n);
     }
 
-    // ── Spare-capacity fill helpers ────────────────────────────────────────
-    // Consolidates 11 hand-rolled `spare_capacity_mut().as_mut_ptr().cast::<u8>()`
-    // + `set_len(len+n)` copies: `spare_capacity_mut` returns
-    // `MaybeUninit<u8>` and every C-ABI fill site (simdutf,
-    // base64) needs `*mut u8` / `&mut [u8]`.
-
-    /// View `v[len..capacity]` as a write-only `&mut [u8]` for an FFI /
-    /// syscall producer to fill. Pair with [`commit_spare`] (or use
-    /// [`fill_spare`] which does both).
-    ///
-    /// # Safety
-    /// The returned bytes are **uninitialized**. Treat the slice as
-    /// write-only: do not read it, and do not hand it to safe code that
-    /// might. After the producer writes `n` bytes to the front of this
-    /// slice, call [`commit_spare`]`(v, n)` to expose them.
-    #[inline]
-    pub unsafe fn spare_bytes_mut(v: &mut Vec<u8>) -> &mut [u8] {
-        let spare = v.spare_capacity_mut();
-        // SAFETY: `MaybeUninit<u8>` and `u8` have identical layout; the slice
-        // covers exactly `[len, capacity)` of `v`'s allocation. Caller upholds
-        // the write-only contract above.
-        unsafe { core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) }
-    }
-
-    /// `reserve(n)` then [`spare_bytes_mut`] — the dominant call pattern at
-    /// every C-ABI fill site that wants "at least `n` bytes of headroom".
-    /// Prefer this over `fill_spare` when the commit must happen on a separate
-    /// control-flow arm from the obtain
-    /// (e.g. across an `await`, or after an error-early-return).
-    ///
-    /// # Safety
-    /// Same as [`spare_bytes_mut`].
-    #[inline]
-    pub unsafe fn reserve_spare_bytes(v: &mut Vec<u8>, n: usize) -> &mut [u8] {
-        v.reserve(n);
-        // SAFETY: caller upholds the write-only contract of `spare_bytes_mut`.
-        unsafe { spare_bytes_mut(v) }
-    }
-
     /// Advance `v.len()` by `n` after a producer has initialized the first
-    /// `n` bytes of [`spare_bytes_mut`]`(v)`.
+    /// `n` bytes of the spare capacity of `v`.
     ///
     /// # Safety
     /// `n <= v.capacity() - v.len()` and `v[len .. len+n]` must have been
@@ -372,38 +326,6 @@ pub mod vec {
         // SAFETY: caller contract — `n <= capacity - len` and `v[len .. len+n]`
         // was fully initialized by the producer before this call.
         unsafe { v.set_len(v.len() + n) };
-    }
-
-    /// One-shot "reserve → hand spare bytes to producer → commit" combinator.
-    ///
-    /// If `min_spare > 0`, reserves at least that many spare bytes first.
-    /// Calls `f` with the spare-capacity slice; `f` must return
-    /// `(bytes_written, payload)` — `bytes_written` is committed via
-    /// [`commit_spare`] and `payload` is returned to the caller. Return
-    /// `(0, payload)` to commit nothing (e.g. on a producer error).
-    ///
-    /// # Safety
-    /// Same as [`spare_bytes_mut`]: `f` receives a slice over uninitialized
-    /// bytes and must treat it as write-only. The `bytes_written` it reports
-    /// must not exceed the slice length and must cover only bytes `f`
-    /// actually initialized.
-    #[inline]
-    pub unsafe fn fill_spare<R>(
-        v: &mut Vec<u8>,
-        min_spare: usize,
-        f: impl FnOnce(&mut [u8]) -> (usize, R),
-    ) -> R {
-        if min_spare > 0 {
-            v.reserve(min_spare);
-        }
-        // SAFETY: caller upholds the `spare_bytes_mut` write-only contract via
-        // `f`; `n` is `f`'s reported written-byte count, which by contract is
-        // ≤ the spare slice length and covers only initialized bytes.
-        unsafe {
-            let (n, r) = f(spare_bytes_mut(v));
-            commit_spare(v, n);
-            r
-        }
     }
 
     pub use core::io::{BorrowedBuf, BorrowedCursor};
@@ -433,29 +355,6 @@ pub mod vec {
         // SAFETY: the filled part of a `BorrowedBuf` is initialized, and starts where `v` ends.
         unsafe { v.set_len(v.len() + filled) };
         result
-    }
-
-    /// The stack-array form of [`spare_bytes_mut`]: `N` uninitialized bytes for a producer that reports how many it wrote.
-    pub struct UninitBuf<const N: usize>(core::mem::MaybeUninit<[u8; N]>);
-
-    impl<const N: usize> UninitBuf<N> {
-        #[inline(always)]
-        pub const fn uninit() -> Self {
-            Self(core::mem::MaybeUninit::uninit())
-        }
-
-        #[inline(always)]
-        pub fn as_mut_ptr(&mut self) -> *mut u8 {
-            self.0.as_mut_ptr().cast::<u8>()
-        }
-
-        /// # Safety
-        /// Write-only view, same contract as [`spare_bytes_mut`]: only a producer may store into it, and only the prefix it reports may be read back.
-        #[inline(always)]
-        pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
-            // SAFETY: `MaybeUninit<[u8; N]>` has the layout of `[u8; N]`; the caller upholds the write-only contract.
-            unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), N) }
-        }
     }
 }
 
@@ -762,9 +661,7 @@ macro_rules! enum_unwrap {
     };
 }
 
-/// Unwrap a `Result`, calling `outOfMemory()` on **any** `Err`. The
-/// `AllocError`-only version lives in `bun_crash_handler::handle_oom` (that
-/// crate sits *above* `bun_core` in the dep graph).
+/// Unwrap a `Result`, calling `outOfMemory()` on **any** `Err`.
 #[inline]
 #[track_caller]
 pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
@@ -775,8 +672,7 @@ pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
 }
 
 /// Extension-method form of [`handle_oom`]: `.unwrap_or_oom()` on any
-/// `Result<T, E>`, treating **any** `Err` as OOM. For the `AllocError`-only
-/// version see `bun_crash_handler::handle_oom`.
+/// `Result<T, E>`, treating **any** `Err` as OOM.
 pub trait UnwrapOrOom {
     type Output;
     fn unwrap_or_oom(self) -> Self::Output;
@@ -843,7 +739,7 @@ pub mod time {
     // Defined in `util::time`; re-exported so `bun_core::time::*` resolves uniformly.
     pub use crate::util::time::{
         MS_PER_DAY, MS_PER_S, NS_PER_DAY, NS_PER_HOUR, NS_PER_MIN, NS_PER_MS, NS_PER_S, NS_PER_US,
-        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, milli_timestamp,
+        NS_PER_WEEK, S_PER_DAY, US_PER_MS, US_PER_S, civil_from_days, milli_timestamp,
         milli_timestamp_allow_mocked_time, nano_timestamp, timestamp,
     };
 
@@ -880,19 +776,19 @@ pub use fmt::{
 // to the crate root here for the `bun_core::X` spelling.
 // ──────────────────────────────────────────────────────────────────────────
 pub use crate::string::immutable::{
-    CodePoint, DecodeHexError, LineRange, PercentEncodeError, QuoteEscapeFormatFlags,
-    SplitIterator, StringOrTinyString, UNICODE_REPLACEMENT, WHITESPACE_CHARS, append, cat,
-    concat_with_length, contains_char, copy, count_char, decode_hex_to_bytes,
-    decode_hex_to_bytes_truncate, encode_bytes_to_hex, ends_with_any, ends_with_char,
-    eql_any_comptime, eql_comptime, eql_comptime_utf16, format_escapes, has_prefix,
-    has_prefix_case_insensitive, has_prefix_comptime, has_prefix_comptime_utf16,
-    has_suffix_comptime, index_of, index_of_scalar, is_all_whitespace, is_npm_package_name,
-    is_npm_package_name_ignore_length, is_on_char_boundary, is_utf8_char_boundary, is_valid_utf8,
-    last_index_of, last_index_of_utf16, length_of_leading_whitespace_ascii, memmem, order, order_t,
-    percent_encode_write, sort_asc, sort_desc, split, starts_with_case_insensitive_ascii,
-    starts_with_char, str_utf8, to_ascii_hex_value, to_utf16_alloc, trim_leading_char, trim_prefix,
-    trim_suffix, utf8_byte_sequence_length, utf16_eql_string, without_prefix,
-    without_prefix_comptime, without_suffix_comptime, without_utf8_bom,
+    CodePoint, DecodeHexError, LineRange, QuoteEscapeFormatFlags, SplitIterator,
+    StringOrTinyString, UNICODE_REPLACEMENT, WHITESPACE_CHARS, append, concat_with_length,
+    contains_char, copy, count_char, decode_hex_to_bytes_truncate, encode_bytes_to_hex,
+    ends_with_any, ends_with_char, eql_any_comptime, eql_comptime, eql_comptime_utf16,
+    format_escapes, has_prefix, has_prefix_case_insensitive, has_prefix_comptime,
+    has_prefix_comptime_utf16, has_suffix_comptime, index_of, index_of_scalar, is_all_whitespace,
+    is_npm_package_name, is_npm_package_name_ignore_length, is_on_char_boundary,
+    is_utf8_char_boundary, is_valid_utf8, last_index_of, last_index_of_utf16,
+    length_of_leading_whitespace_ascii, memmem, order, order_t, percent_encode_write, sort_asc,
+    sort_desc, split, starts_with_case_insensitive_ascii, starts_with_char, str_utf8,
+    to_ascii_hex_value, to_utf16_alloc, trim_leading_char, trim_prefix, trim_suffix,
+    utf8_byte_sequence_length, utf16_eql_string, without_prefix, without_prefix_comptime,
+    without_suffix_comptime, without_utf8_bom,
 };
 
 /// Tier-0 surrogate/transcode primitives that [`crate::string::immutable`]
@@ -1120,7 +1016,7 @@ pub(crate) mod strings_impl {
     // collections::Vec<u8> can call it without depending on bun_string.
     // Allocator params dropped per PORTING.md §Allocators.
     // ──────────────────────────────────────────────────────────────────────
-    use crate::vec::BorrowedBuf;
+    use crate::vec::{BorrowedBuf, BorrowedCursor};
     use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
     #[inline]
@@ -1285,7 +1181,7 @@ pub(crate) mod strings_impl {
         [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]
     }
 
-    fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
+    pub(crate) fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
         list.reserve(latin1.utf8_len());
         crate::vec::append_with(list, usize::MAX, |out| {
             simdutf::convert::latin1::to::utf8(latin1, out)
@@ -1305,12 +1201,11 @@ pub(crate) mod strings_impl {
 
     /// Port of `toUTF8FromLatin1` — None if input is already ASCII.
     pub fn to_utf8_from_latin1(latin1: &[u8]) -> Option<Vec<u8>> {
-        let input = WithUtf8Len::latin1(latin1);
-        if input.utf8_len() == latin1.len() {
+        if is_all_ascii(latin1) {
             return None;
         }
         let mut utf8 = Vec::new();
-        append_latin1_as_utf8(&mut utf8, input);
+        append_latin1_as_utf8(&mut utf8, WithUtf8Len::latin1(latin1));
         Some(utf8)
     }
 
@@ -1453,7 +1348,34 @@ pub(crate) mod strings_impl {
         &utf16[..utf16.len().min(buf.len() + 1)]
     }
 
-    pub fn copy_utf16_into_utf8_with_utf8_len(
+    /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
+    pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
+        if simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
+        {
+            return;
+        }
+        let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
+        while let [first, ..] = *rest {
+            let units = if first < 0x80 {
+                let ascii_len = crate::strings::first_non_ascii16(rest);
+                let ascii_len = ascii_len.map_or(rest.len(), |len| len as usize);
+                bun_highway::copy_u16_to_u8(&rest[..ascii_len], to.reborrow());
+                ascii_len
+            } else {
+                let (code_point, units) = decode_utf16_with_fffd(rest);
+                // A constant length avoids one `memcpy` call per code point.
+                match encode_wtf8_rune(&mut bytes, code_point) {
+                    2 => to.append(&bytes[..2]),
+                    3 => to.append(&bytes[..3]),
+                    _ => to.append(&bytes),
+                }
+                units as usize
+            };
+            rest = &rest[units..];
+        }
+    }
+
+    fn copy_utf16_into_utf8_with_utf8_len(
         buf: &mut [u8],
         input: WithUtf8Len<'_, u16>,
     ) -> EncodeIntoResult {
@@ -1480,12 +1402,16 @@ pub(crate) mod strings_impl {
         let mut tmp = [0u8; 4];
         while read < utf16.len() {
             let (cp, adv) = decode_utf16_with_fffd(&utf16[read..]);
-            let n = encode_wtf8_rune(&mut tmp, cp);
-            if written + n > buf.len() {
-                break;
+            if let Some(to) = buf[written..].first_chunk_mut() {
+                written += encode_wtf8_rune(to, cp);
+            } else {
+                let n = encode_wtf8_rune(&mut tmp, cp);
+                if written + n > buf.len() {
+                    break;
+                }
+                buf[written..written + n].copy_from_slice(&tmp[..n]);
+                written += n;
             }
-            buf[written..written + n].copy_from_slice(&tmp[..n]);
-            written += n;
             read += adv as usize;
         }
         EncodeIntoResult { read, written }
@@ -1512,7 +1438,7 @@ pub(crate) mod strings_impl {
                 };
             }
         }
-        copy_latin1_into_utf8_stop_on_non_ascii::<false>(buf, latin1)
+        copy_latin1_into_utf8_in_runs(buf, latin1)
     }
 
     /// Copies at most 16 bytes with two loads and two stores that overlap. Writes nothing and
@@ -1547,22 +1473,21 @@ pub(crate) mod strings_impl {
         true
     }
 
+    /// Returns how many bytes it has appended. `dst` has room for all of `src`.
     #[inline]
-    fn copy_ascii_prefix(dst: &mut [u8], src: &[u8]) -> usize {
-        debug_assert_eq!(dst.len(), src.len());
-
+    pub fn copy_ascii_prefix(mut dst: BorrowedCursor<'_, u8>, src: &[u8]) -> usize {
         const HIGHWAY_MIN_LEN: usize = 64;
-        if src.len() >= HIGHWAY_MIN_LEN {
+        let n = src.len();
+        assert!(dst.capacity() >= n);
+        if n >= HIGHWAY_MIN_LEN {
             return bun_highway::copy_ascii_prefix(src, dst);
         }
 
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-        let n = src.len();
-        assert!(dst.len() >= n);
-        let (from, to) = (src.as_ptr(), dst.as_mut_ptr());
         let mut copied = 0usize;
-        // SAFETY: every access below lies in the first `n` bytes of `src` or of `dst`.
+        // SAFETY: every access below lies in the first `n` bytes of `src` or of `dst`, of which `copied` get written.
         unsafe {
+            let (from, to) = (src.as_ptr(), dst.as_mut().as_mut_ptr().cast::<u8>());
             while copied + 8 <= n {
                 let word = from.add(copied).cast::<u64>().read_unaligned();
                 if word & HIGH_BITS != 0 {
@@ -1576,29 +1501,26 @@ pub(crate) mod strings_impl {
                 let word = from.add(n - 8).cast::<u64>().read_unaligned();
                 if word & HIGH_BITS == 0 {
                     to.add(n - 8).cast::<u64>().write_unaligned(word);
-                    return n;
+                    copied = n;
                 }
             }
             while copied < n && *from.add(copied) < 0x80 {
                 *to.add(copied) = *from.add(copied);
                 copied += 1;
             }
+            dst.advance(copied);
         }
         copied
     }
 
-    /// Port of `copyLatin1IntoUTF8StopOnNonASCII`.
-    pub fn copy_latin1_into_utf8_stop_on_non_ascii<const STOP: bool>(
-        buf_: &mut [u8],
-        latin1_: &[u8],
-    ) -> EncodeIntoResult {
+    fn copy_latin1_into_utf8_in_runs(buf_: &mut [u8], latin1_: &[u8]) -> EncodeIntoResult {
         let mut written = 0usize;
         let mut read = 0usize;
 
         while written < buf_.len() && read < latin1_.len() {
             let n = (buf_.len() - written).min(latin1_.len() - read);
-            let copied =
-                copy_ascii_prefix(&mut buf_[written..written + n], &latin1_[read..read + n]);
+            let mut to = BorrowedBuf::from(&mut buf_[written..written + n]);
+            let copied = copy_ascii_prefix(to.unfilled(), &latin1_[read..read + n]);
             written += copied;
             read += copied;
             if copied == n {
@@ -1606,12 +1528,6 @@ pub(crate) mod strings_impl {
             }
 
             debug_assert!(latin1_[read] >= 0x80);
-            if STOP {
-                return EncodeIntoResult {
-                    written: usize::MAX,
-                    read: usize::MAX,
-                };
-            }
             if buf_.len() - written < 2 {
                 break;
             }

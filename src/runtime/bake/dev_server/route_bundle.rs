@@ -13,7 +13,7 @@ pub(crate) enum RouteBundleMarker {}
 pub(crate) type Index = bun_core::GenericIndex<u32, RouteBundleMarker>;
 pub(crate) type IndexOptional = Option<Index>;
 
-/// `bun.GenericIndex(u32, u8)` — byte offset into `bundled_html_text`.
+/// `bun.GenericIndex(u32, u8)` — byte offset into `BundledHtml::text`.
 pub(crate) type ByteOffset = bun_core::GenericIndex<u32, u8>;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -32,12 +32,16 @@ pub(crate) struct Framework {
     pub(crate) cached_css_file_array: jsc::StrongOptional,
 }
 
+pub(crate) struct BundledHtml {
+    pub(crate) text: Box<[u8]>,
+    pub(crate) script_injection_offset: ByteOffset,
+}
+
 pub(crate) struct Html {
     /// Ref taken in `get_or_put_route_bundle`.
     pub(crate) html_bundle: RefPtr<HTMLBundleRoute>,
     pub(crate) bundled_file: incremental_graph::ClientFileIndex,
-    pub(crate) script_injection_offset: Option<ByteOffset>,
-    pub(crate) bundled_html_text: Option<Box<[u8]>>,
+    pub(crate) bundled_html: Option<BundledHtml>,
     /// The rendered page, built on first request. The `StaticRoute::on*`
     /// handlers take their own ref per in-flight response, so the route may
     /// outlive this handle.
@@ -130,8 +134,8 @@ impl RouteBundle {
                 // jsc.Strong.Optional children do not support memoryCost; not needed.
             }
             Data::Html(html) => {
-                if let Some(text) = &html.bundled_html_text {
-                    cost += text.len();
+                if let Some(bundled) = &html.bundled_html {
+                    cost += bundled.text.len();
                 }
                 if let Some(cached) = html.cached_response.as_deref() {
                     cost += cached.memory_cost();

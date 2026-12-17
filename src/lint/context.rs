@@ -2,6 +2,7 @@
 
 use crate::ast::{File, Ident, Name, Node, Packed};
 use crate::fix::{Fix, Fixer, IntoFix, SuggestionKind};
+use crate::language::Tool;
 use crate::oxlint_help::{self, Edits, Found, Help, Part};
 use crate::oxlint_messages;
 use crate::rule::{Message, Meta, Plugin, Rule, When};
@@ -24,7 +25,7 @@ pub struct Diagnostic {
     pub rule: u16,
     pub severity: Severity,
     pub message_id: &'static str,
-    pub message: Vec<u8>,
+    pub message: Cow<'static, [u8]>,
     pub span: Span,
     /// The reported node, or the one passed to [`Report::called_with`] or [`Report::listened_on`]. `None` if a token, a
     /// name or a span was reported.
@@ -295,21 +296,22 @@ impl<'a> CxBase<'a> {
         let (language, sink) = (self.file.language(), &self.file.sink);
         // The `bun:test` rules use oxlint's texts whatever the configuration.
         let has_help =
-            language.is_oxlint || self.meta.follows_oxlint || self.meta.plugin == Plugin::BunTest;
+            language.is_oxlint() || self.meta.follows_oxlint || self.meta.plugin == Plugin::BunTest;
         let wants_help = has_help && sink.wants_help.get();
         let wants_text = !sink.drops_messages.get();
-        let message = match language.is_oxlint {
+        let message = match language.tool() {
             // oxlint's message has the same id.
-            true if !wants_text && !wants_help => message,
-            true => {
+            Tool::Oxlint if !wants_text && !wants_help => message,
+            Tool::Oxlint => {
                 let oxlint_texts =
                     (self.oxlint_rule_messages).get_or_init(|| oxlint_messages::of_rule(self.meta));
                 oxlint_messages::of(oxlint_texts, message)
             }
-            false if language.eslint_8.is_some() => {
-                crate::linter::config::eslint8::message_of(self.meta, message)
+            Tool::Eslint if language.eslint_major < 10 => {
+                let major = language.eslint_major;
+                crate::linter::config::eslint8::message_of(self.meta, message, major)
             }
-            false => message,
+            Tool::Eslint => message,
         };
         let help = match wants_help {
             true => oxlint_help::of(self.meta, message),
@@ -319,7 +321,7 @@ impl<'a> CxBase<'a> {
             rule: self.rule,
             severity: self.severity,
             message_id: message.id,
-            message: Vec::new(),
+            message: Cow::Borrowed(b""),
             span,
             node,
             has_explicit_node: false,
@@ -335,7 +337,7 @@ impl<'a> CxBase<'a> {
             message,
             data: SmallVec::new(),
             reads_data: wants_text && message.may_have_placeholders || help.is_some(),
-            reads_hints: self.meta.has_hints && !language.is_oxlint && sink.wants_help.get(),
+            reads_hints: self.meta.has_hints && !language.is_oxlint() && sink.wants_help.get(),
             diagnostic: Some(diagnostic),
         }))
     }
@@ -353,7 +355,7 @@ impl<'a> CxBase<'a> {
             _ => return Ok(whole as u64),
         };
         let name = self.meta.name.as_bytes();
-        match self.file.language().is_oxlint && crate::linter::config::is_oxlint_rule(name) {
+        match self.file.language().is_oxlint() && crate::linter::config::is_oxlint_rule(name) {
             true => Ok(whole.max(0.0) as u64),
             false => Err(message),
         }
@@ -529,14 +531,10 @@ impl<'a> Report<'a> {
         self
     }
 
-    /// Like [`Meta::reports_on_exit`](crate::rule::Meta::reports_on_exit), for a rule where only some listeners run on
-    /// leaving a node.
-    pub fn on_exit(mut self, is_on_exit: bool) -> Self {
+    /// For a rule whose listeners don't all run at the same time, so that its [`Meta`] can't say when it reports.
+    pub fn when(mut self, when: When) -> Self {
         if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.when = match is_on_exit {
-                true => When::Leaving,
-                false => When::Entering,
-            };
+            diagnostic.when = when;
         }
         self
     }
@@ -611,7 +609,7 @@ impl<'a> Report<'a> {
     /// whatever doesn't depend on the closure is kept out of line.
     #[inline(never)]
     fn details_for_labels(&mut self) -> Option<&mut Details> {
-        match self.file.language().is_oxlint && self.file.sink.wants_help.get() {
+        match self.file.language().is_oxlint() && self.file.sink.wants_help.get() {
             true => self.details(),
             false => None,
         }
@@ -788,7 +786,7 @@ impl<'a> Report<'a> {
         data: &[(&'static str, &[u8])],
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
-        let kind = match self.file.language().has_no_foreign_config {
+        let kind = match self.file.language().has_no_foreign_config() {
             true => SuggestionKind::DangerousSuggestion,
             false => SuggestionKind::Suggestion,
         };
@@ -867,7 +865,8 @@ impl<'a> Report<'a> {
                 message: match wants_text {
                     true => interpolate(message, |name| {
                         data.iter().find(|it| it.0 == name).map(|it| it.1)
-                    }),
+                    })
+                    .into_owned(),
                     false => Vec::new(),
                 },
                 data: data.iter().map(|it| (it.0, it.1.to_vec())).collect(),
@@ -906,7 +905,7 @@ impl Drop for Report<'_> {
         }
         for suggestion in &mut diagnostic.suggestions {
             if suggestion.kind == SuggestionKind::DangerousFix {
-                suggestion.message.clone_from(&diagnostic.message);
+                suggestion.message = diagnostic.message.to_vec();
             }
         }
         let mut diagnostics = this.file.sink.diagnostics.borrow_mut();
@@ -916,10 +915,13 @@ impl Drop for Report<'_> {
 
 /// ESLint's `interpolate`: replaces each `{{ name }}` with `data(name)`, or leaves it alone if that's `None`. A name
 /// can't contain braces, so `{{{name}}}` becomes `{`, the value, `}`.
-fn interpolate<'d>(message: &'static Message, data: impl Fn(&str) -> Option<&'d [u8]>) -> Vec<u8> {
+fn interpolate<'d>(
+    message: &'static Message,
+    data: impl Fn(&str) -> Option<&'d [u8]>,
+) -> Cow<'static, [u8]> {
     match message.may_have_placeholders {
-        true => interpolate_text(message.text, data),
-        false => message.text.as_bytes().to_vec(),
+        true => Cow::Owned(interpolate_text(message.text, data)),
+        false => Cow::Borrowed(message.text.as_bytes()),
     }
 }
 

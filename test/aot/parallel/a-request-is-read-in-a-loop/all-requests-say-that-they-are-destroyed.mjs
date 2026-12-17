@@ -13,7 +13,10 @@ const note = words => {
   say("    " + words);
 };
 let amid = () => {};
+let begins;
+const handled = Promise.withResolvers();
 async function handle(req, res) {
+  begins();
   told = new Set();
   let chunks = 0, bytes = 0;
   try {
@@ -27,19 +30,24 @@ async function handle(req, res) {
     say("  failed", error.code ?? error.message);
   }
   res.end("ok");
+  handled.resolve();
 }
-function send(port, body) {
+function send(port, body, expectsNoAnswer) {
   return new Promise(resolve => {
+    let patience;
     const request = http.request({ port, host: "127.0.0.1", method: "POST", agent: false }, response => {
       clearTimeout(patience);
       response.resume();
       response.on("close", resolve);
     });
     request.on("error", resolve);
-    const patience = setTimeout(() => {
-      say("  no answer");
-      request.destroy();
-    }, 1500);
+    begins = () => {
+      if (!expectsNoAnswer) return;
+      patience = setTimeout(() => {
+        say("  no answer");
+        request.destroy();
+      }, 1500);
+    };
     request.end(body);
   });
 }
@@ -50,9 +58,10 @@ const body = "x".repeat(1000);
 
 say("== all requests say that they are destroyed");
 Object.defineProperty(http.IncomingMessage.prototype, "destroyed", { configurable: true, get() { return true; }, set() {} });
-await send(port, body);
+await send(port, body, true);
 say("== the accessor is taken away");
 delete http.IncomingMessage.prototype.destroyed;
+await handled.promise;
 await send(port, body);
 
 await new Promise(resolve => server.close(resolve));

@@ -367,7 +367,7 @@ fn lower_object_property_key(
             // Bun stores non-computed identifier keys as `EString`; classify as
             // Identifier when the bytes form a valid identifier so the HIR
             // matches upstream's `Expression::Identifier` arm.
-            if !computed && !s.is_utf16 && is_identifier(s.slice8()) {
+            if !computed && !s.is_utf16() && is_identifier(s.slice8()) {
                 Ok(Some(ObjectPropertyKey::Identifier { name }))
             } else {
                 Ok(Some(ObjectPropertyKey::String { name }))
@@ -411,7 +411,7 @@ fn lower_object_property_key(
 
 fn estring_to_store_str(s: &E::EString) -> StoreStr {
     debug_assert!(s.next.is_none());
-    if s.is_utf16 {
+    if s.is_utf16() {
         super::helpers::arena_str(bun_core::strings::to_utf8_alloc(s.slice16()).as_slice())
     } else {
         StoreStr::new(s.slice8())

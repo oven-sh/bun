@@ -26,6 +26,7 @@ use std::io::Write as _;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
+use bun_core::ffi::FfiSlice;
 use bun_core::{self, CStrList, CStrRef, ZBox, env_var, getenv_z, strings, zstr};
 #[cfg(windows)]
 use bun_io::{
@@ -128,16 +129,12 @@ extern "C" fn Bun__Chrome__retire() {
 }
 
 /// Returns the parent's socketpair fd (POSIX, owned by usockets from then on), 0 (Windows), or -1 on failure.
-///
-/// # Safety
-/// `extra_argv` must be null or point to `extra_argv_len` valid NUL-terminated string pointers.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__ensure(
+extern "C" fn Bun__Chrome__ensure(
     global: &JSGlobalObject,
     user_data_dir: Option<CStrRef<'_>>,
     path: Option<CStrRef<'_>>,
-    extra_argv: *const CStrRef<'_>, // ?[*]const [*:0]const u8
-    extra_argv_len: u32,
+    extra_argv: FfiSlice<'_, CStrRef<'_>>,
     stdout_inherit: bool,
     stderr_inherit: bool,
 ) -> i32 {
@@ -146,18 +143,12 @@ unsafe extern "C" fn Bun__Chrome__ensure(
             return -1; // C++ already holds the transport
         }
 
-        let extra: &[CStrRef<'_>] = if extra_argv.is_null() {
-            &[]
-        } else {
-            // SAFETY: caller guarantees extra_argv points to extra_argv_len C strings.
-            unsafe { core::slice::from_raw_parts(extra_argv, extra_argv_len as usize) }
-        };
         let vm = global.bun_vm();
         match spawn(
             vm,
             user_data_dir.map(CStrRef::to_cstr),
             path.map(CStrRef::to_cstr),
-            extra,
+            extra_argv.as_slice(),
             stdout_inherit,
             stderr_inherit,
         ) {
@@ -378,16 +369,15 @@ fn find_playwright_shell() -> Option<ZBox> {
             Ok(None) => break,
             Err(_) => return None,
         };
-        if entry.kind != bun_sys::EntryKind::Directory {
+        if entry.kind() != bun_sys::EntryKind::Directory {
             continue;
         }
         // The iterator requests UTF-8 names
         // even on Windows. `slice_u8()` is the cross-platform `&[u8]` borrow.
         let name = entry.name.slice_u8();
-        if !name.starts_with(PREFIX) {
+        let Some(rev_str) = name.strip_prefix(PREFIX) else {
             continue;
-        }
-        let rev_str = &name[PREFIX.len()..];
+        };
         let rev: u32 = match bun_core::fmt::parse_int(rev_str, 10).ok() {
             Some(r) => r,
             None => continue,
@@ -475,7 +465,7 @@ fn spawn(
         );
 
         let event_loop = EventLoopHandle::init(vm.event_loop_ptr());
-        let mut endpoints = Endpoints::create(event_loop)?;
+        let (endpoints, child_ends) = Endpoints::create(event_loop)?;
 
         // Minimal flags. --remote-debugging-pipe is the one that matters;
         // --headless works on both full Chrome (switches to headless mode) and
@@ -559,7 +549,7 @@ fn spawn(
             } else {
                 Stdio::Ignore
             },
-            extra_fds: endpoints.child_fds(), // dup2'd to child fd 3 and 4, in order
+            extra_fds: child_ends.fds(), // dup2'd to child fd 3 and 4, in order
             argv0: argv.first(),
             ..SpawnOptions::default()
         };
@@ -567,7 +557,7 @@ fn spawn(
         let spawned = bun_spawn::spawn_process(&opts, argv, Some(env.as_list()))??;
 
         // Keeping our copies of the child's ends would mask Chrome's death (no EOF).
-        endpoints.close_child_ends();
+        drop(child_ends);
 
         endpoints.attach(spawned.to_process_handle(event_loop))
     }
@@ -583,13 +573,23 @@ unsafe extern "C" {
 #[cfg(not(windows))]
 struct Endpoints {
     parent: File,
-    /// `None` once closed.
-    child: Option<File>,
+}
+
+#[cfg(not(windows))]
+struct ChildEnds(File);
+
+#[cfg(not(windows))]
+impl ChildEnds {
+    fn fds(&self) -> Box<[Stdio]> {
+        let child = self.0.fd();
+        // The one socket at both fd 3 (Chrome reads) and fd 4 (Chrome writes).
+        vec![Stdio::Pipe(child), Stdio::Pipe(child)].into_boxed_slice()
+    }
 }
 
 #[cfg(not(windows))]
 impl Endpoints {
-    fn create(_event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+    fn create(_event_loop: EventLoopHandle) -> crate::Result<(Endpoints, ChildEnds)> {
         // Only our end goes nonblocking (for usockets); Chrome's reader thread wants its end blocking.
         let [parent, child] = bun_sys::socketpair(
             libc::AF_UNIX as i32,
@@ -599,20 +599,10 @@ impl Endpoints {
         )?;
         let endpoints = Endpoints {
             parent: File::from_fd(parent),
-            child: Some(File::from_fd(child)),
         };
+        let child_ends = ChildEnds(File::from_fd(child));
         bun_sys::set_nonblocking(parent)?;
-        Ok(endpoints)
-    }
-
-    fn child_fds(&self) -> Box<[Stdio]> {
-        let child = self.child.as_ref().expect("endpoints live").fd();
-        // The one socket at both fd 3 (Chrome reads) and fd 4 (Chrome writes).
-        vec![Stdio::Pipe(child), Stdio::Pipe(child)].into_boxed_slice()
-    }
-
-    fn close_child_ends(&mut self) {
-        self.child = None;
+        Ok((endpoints, child_ends))
     }
 
     /// Publishes the singleton and returns our fd for C++ to adopt.
@@ -636,7 +626,6 @@ impl Endpoints {
         PID.store(process.pid, Ordering::Relaxed);
         unreaped().with_taken(|unreaped| unreaped.push(chrome));
 
-        debug_assert!(self.child.is_none());
         // usockets owns the fd from here on; this module only owns the process.
         Ok(self.parent.into_raw().native())
     }
@@ -646,15 +635,24 @@ impl Endpoints {
 
 #[cfg(windows)]
 struct Endpoints {
-    /// The child's fds 3 and 4; `None` once closed.
-    child: Option<[File; 2]>,
     cmd: Pipe,
     reply: Pipe,
 }
 
+/// The child's fds 3 and 4.
+#[cfg(windows)]
+struct ChildEnds([File; 2]);
+
+#[cfg(windows)]
+impl ChildEnds {
+    fn fds(&self) -> Box<[Stdio]> {
+        self.0.iter().map(|file| Stdio::Pipe(file.fd())).collect()
+    }
+}
+
 #[cfg(windows)]
 impl Endpoints {
-    fn create(event_loop: EventLoopHandle) -> crate::Result<Endpoints> {
+    fn create(event_loop: EventLoopHandle) -> crate::Result<(Endpoints, ChildEnds)> {
         use bun_sys::windows::{PipeDirection, PipeMode, create_pipe_pair};
         let create_pipe = |direction| {
             let pair = create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
@@ -666,20 +664,10 @@ impl Endpoints {
         };
         let (cmd, cmd_child) = create_pipe(PipeDirection::Outbound)?;
         let (reply, reply_child) = create_pipe(PipeDirection::Inbound)?;
-        Ok(Endpoints {
-            child: Some([cmd_child, reply_child]),
-            cmd,
-            reply,
-        })
-    }
-
-    fn child_fds(&self) -> Box<[Stdio]> {
-        let child = self.child.as_ref().expect("endpoints live");
-        child.iter().map(|file| Stdio::Pipe(file.fd())).collect()
-    }
-
-    fn close_child_ends(&mut self) {
-        self.child = None;
+        Ok((
+            Endpoints { cmd, reply },
+            ChildEnds([cmd_child, reply_child]),
+        ))
     }
 
     /// Moves our ends into a [`ChromeProcess`], starts reading replies, and publishes it.
@@ -802,7 +790,7 @@ impl bun_event_loop::BoxedTask for QueuedEvent {
 #[cfg(windows)]
 impl QueuedEvent {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn deliver(self: Box<Self>) -> bun_jsc::JsResult<()> {
+    pub(crate) fn deliver(self: Box<Self>) {
         let queued = self;
         if queued.generation != GENERATION.load(Ordering::Relaxed) {
             scoped_log!(
@@ -810,7 +798,7 @@ impl QueuedEvent {
                 "dropping event from replaced chrome (generation {})",
                 queued.generation
             );
-            return Ok(());
+            return;
         }
         // SAFETY: plain FFI; onData copies `bytes` before returning.
         unsafe {
@@ -820,21 +808,19 @@ impl QueuedEvent {
                 PipeEvent::Exited { signo } => Bun__Chrome__died(signo),
             }
         }
-        Ok(())
     }
 }
 
-/// Transport::writeRaw on Windows. A write that fails surfaces as a Closed event, like any other loss of the transport. Safety: `data` points to `len` readable bytes.
+/// Transport::writeRaw on Windows. A write that fails surfaces as a Closed event, like any other loss of the transport.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__writePipe(data: *const u8, len: usize) {
-    // SAFETY: caller contract.
-    let bytes = unsafe { bun_core::ffi::slice(data, len) };
+extern "C" fn Bun__Chrome__writePipe(bytes: FfiSlice<'_>) {
+    let bytes = bytes.as_slice();
     unreaped().with_taken(|unreaped| {
         let Some(chrome) = unreaped.last().filter(|chrome| !chrome.retired) else {
             return; // Chrome already exited; the Exited event is on its way to C++
         };
-        scoped_log!(Chrome, "write {} bytes", len);
+        scoped_log!(Chrome, "write {} bytes", bytes.len());
         let cmd = &chrome.pipes.cmd;
         if cmd.has_pending_data() {
             cmd.enqueue(bytes);
@@ -938,7 +924,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
             Some(p) => p,
             None => continue,
         };
-        if port == 0 || ws_path.is_empty() || ws_path[0] != b'/' {
+        if port == 0 || ws_path.first() != Some(&b'/') {
             continue;
         }
 
@@ -962,23 +948,15 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// The file can be stale — Chrome crashed without cleaning up, or was
 /// restarted with a different browser-id. The subsequent WS connect
 /// fails with a close code; C++ falls back to spawn in that case
-/// (m_wasAutoDetected gate in wsOnClose). We don't pre-validate here
+/// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
-///
-/// # Safety
-/// `out_buf` must point to at least `out_cap` writable bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__autoDetect(out_buf: *mut u8, out_cap: usize) -> usize {
+// HOST_EXPORT(Bun__Chrome__autoDetect, c)
+pub(crate) fn auto_detect(out_buf: &mut [core::mem::MaybeUninit<u8>]) -> usize {
     let mut buf: Vec<u8> = Vec::new();
-    if read_dev_tools_active_port(&mut buf).is_some() {
-        if buf.len() > out_cap {
-            return 0;
-        }
-        // SAFETY: caller guarantees out_buf points to at least out_cap writable bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), out_buf, buf.len());
-        }
-        return buf.len();
+    if read_dev_tools_active_port(&mut buf).is_some()
+        && let Some(out) = out_buf.get_mut(..buf.len())
+    {
+        return out.write_copy_of_slice(&buf).len();
     }
     0
 }

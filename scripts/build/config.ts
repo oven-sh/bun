@@ -151,7 +151,6 @@ export interface Config {
   pgoUse: string | undefined;
   asan: boolean;
   assertions: boolean;
-  logs: boolean;
   /** x64-only: target nehalem (no AVX). Default true on x64 — the only x64 build we ship. */
   baseline: boolean;
   canary: boolean;
@@ -170,9 +169,18 @@ export interface Config {
    * Defines BUN_HARDENED for C and C++ and `bun_hardened` for Rust. Costs file size, startup time and private memory.
    * Leaves out one thing that any other build can do: an executable that it compiles ahead of time does not start where
    * it cannot read its own file (`executeOnlyStart`).
-   * So far it has been built and run on Linux x64 with glibc alone.
+   * CI builds it for Linux with glibc: for x64, and with `hardenedMalloc` for arm64 too.
    */
   hardened: boolean;
+  /**
+   * The allocator, WebKit, Rust and Bun's C++ keep kinds of memory at addresses of their own ("Domains" in
+   * src/malloc/README.md), and so do the cells of an ahead-of-time compiled program. Defines BUN_HARDENED_MALLOC for C
+   * and C++ and `bun_hardened_malloc` for Rust. Off by default. Needs `hardened`, except with a local WebKit, so that
+   * it can be debugged and run every test. All parts have it or none: a file
+   * with one of them left out does not link. The exception is `asan`: it links, but WebKit and Rust's global allocator
+   * use the sanitizer's allocator and keep nothing apart.
+   */
+  hardenedMalloc: boolean;
   /**
    * An executable that a hardened build compiles ahead of time exits at start unless the kernel denies it memory that
    * is written and then executed: prctl(PR_SET_MDWE), Linux 6.3. On with `hardened`. Off: it also starts on an older
@@ -460,7 +468,6 @@ export interface PartialConfig {
   pgoUse?: string;
   asan?: boolean;
   assertions?: boolean;
-  logs?: boolean;
   baseline?: boolean;
   canary?: boolean;
   staticSqlite?: boolean;
@@ -470,6 +477,7 @@ export interface PartialConfig {
   fuzzilli?: boolean;
   fuzzilliCompilerOnly?: boolean;
   hardened?: boolean;
+  hardenedMalloc?: boolean;
   requireMdwe?: boolean;
   lockEnvironment?: boolean;
   guardedPages?: boolean;
@@ -1152,9 +1160,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     throw new BuildError("--pgo-generate and --pgo-use are mutually exclusive");
   }
 
-  // Logs: on by default in debug non-test
-  const logs = partial.logs ?? debug;
-
   const baseline = partial.baseline ?? x64;
 
   // Whether bun:sqlite and node:sqlite link the bundled sqlite3 directly
@@ -1175,6 +1180,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 
   const valgrind = partial.valgrind ?? false;
   const hardened = partial.hardened ?? false;
+  const hardenedMalloc = partial.hardenedMalloc ?? false;
   const requireMdwe = partial.requireMdwe ?? hardened;
   const lockEnvironment = partial.lockEnvironment ?? hardened;
   const guardedPages = partial.guardedPages ?? hardened;
@@ -1203,6 +1209,14 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(!valgrind || linux, "valgrind=true requires os=linux");
   assert(!(asan && valgrind), "Cannot enable both asan and valgrind simultaneously");
   assert(!hardened || (linux && abi !== "android"), "hardened=true requires os=linux and abi=gnu or musl");
+  assert(!hardenedMalloc || (linux && abi === "gnu"), "hardenedMalloc=true requires os=linux and abi=gnu", {
+    hint: "The allocator's windows of addresses are chosen for Linux",
+  });
+  assert(
+    !hardenedMalloc || webkit === "local" || (hardened && lto),
+    "hardenedMalloc=true requires hardened=true and lto=true, or webkit=local",
+    { hint: "Those are the -hardened-malloc WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
+  );
   assert(!requireMdwe || hardened, "requireMdwe=true requires hardened=true");
   assert(!lockEnvironment || hardened, "lockEnvironment=true requires hardened=true");
   assert(!guardedPages || linux, "guardedPages=true requires os=linux");
@@ -1228,8 +1242,10 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
-    !hardened || webkit === "local" || (x64 && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
-    "hardened=true requires a Linux x64 glibc release build without asan, assertions or fuzzilli, or webkit=local",
+    !hardened ||
+      webkit === "local" ||
+      ((x64 || hardenedMalloc) && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
+    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli (on arm64 with hardenedMalloc=true), or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
@@ -1508,7 +1524,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     pgoUse,
     asan,
     assertions,
-    logs,
     baseline,
     canary,
     smol,
@@ -1518,6 +1533,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     valgrind,
     fuzzilli,
     hardened,
+    hardenedMalloc,
     requireMdwe,
     lockEnvironment,
     guardedPages,
@@ -1897,7 +1913,6 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.pgoUse) features.push("pgo-use");
   if (cfg.asan) features.push("asan");
   if (cfg.assertions) features.push("assertions");
-  if (cfg.logs) features.push("logs");
   if (cfg.baseline) features.push("baseline");
   if (cfg.rustCodegenUnits !== undefined) features.push(`rust-codegen-units:${cfg.rustCodegenUnits}`);
   if (cfg.rustIncremental) features.push("rust-incremental");
@@ -1906,6 +1921,7 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (!cfg.linkerMap) features.push("linker-map:off");
   if (cfg.valgrind) features.push("valgrind");
   if (cfg.fuzzilli) features.push(cfg.fuzzilliCompilerOnly ? "fuzzilli:compiler-only" : "fuzzilli");
+  if (cfg.hardenedMalloc) features.push("hardened-malloc");
   if (cfg.hardened) features.push("hardened");
   if (cfg.requireMdwe !== cfg.hardened) features.push("require-mdwe:off");
   if (cfg.lockEnvironment !== cfg.hardened) features.push("lock-environment:off");

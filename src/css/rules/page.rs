@@ -84,9 +84,6 @@ pub struct PageMarginRule<'bump> {
 
 impl PageMarginRule<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_char(b'@')?;
         self.margin_box.to_css(dest)?;
         super::decl_block_to_css(&self.declarations, dest)
@@ -117,8 +114,6 @@ pub struct PageRule<'bump> {
 
 impl PageRule<'_> {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
         dest.write_str("@page")?;
         if self.selectors.len() >= 1 {
             let firstsel = &self.selectors[0];
@@ -206,7 +201,7 @@ impl<'bump> PageRule<'bump> {
 
         while let Some(decl) = parser.next() {
             if let Err(e) = decl {
-                if parser.parser.options.error_recovery {
+                if parser.parser.options.error_recovery == css::css_parser::ErrorRecovery::All {
                     parser.parser.options.warn(&e);
                     continue;
                 }

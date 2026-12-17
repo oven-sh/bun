@@ -1859,3 +1859,66 @@ it("delivers drain to an upload that hits backpressure after a renegotiation", a
   peer.say("D");
   expect(await peer.nextLine()).toBe("GOT_ALL mismatchAt=-1");
 });
+
+// A resumed session asked for no key, so its renegotiation has none to use again.
+it.concurrent.each([
+  ["PSK", "ERR_SSL_NO_CIPHERS_AVAILABLE"],
+  ["PSK:ECDHE-RSA-AES128-GCM-SHA256", "ERR_SSL_SERVER_CERT_CHANGED"],
+])("a renegotiation doesn't call pskCallback (ciphers: %s)", async (ciphers, afterResumption) => {
+  const script = `
+    const server = tls.createServer({
+      key: process.env.SERVER_KEY,
+      cert: process.env.SERVER_CERT,
+      ciphers: "PSK-AES128-CBC-SHA:ECDHE-RSA-AES128-GCM-SHA256",
+      maxVersion: "TLSv1.2",
+      pskCallback(socket, identity) {
+        (socket.identities ??= []).push(identity);
+        return Buffer.alloc(512, 1);
+      },
+    }, socket => {
+      socket.on("error", () => {});
+      socket.once("data", () => socket.renegotiate({}, () => socket.end(String(socket.identities))));
+    });
+    server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+  `;
+  await using server = Bun.spawn(["node", "-e", script], {
+    stdout: "pipe",
+    stderr: "inherit",
+    env: { ...bunEnv, SERVER_CERT: tls.cert, SERVER_KEY: tls.key },
+  });
+  const port = Number((await lines(server.stdout).next()).value);
+  const identity = Buffer.alloc(256, "a").toString();
+  for (const transport of ["dialed", "over a Duplex"]) {
+    let session: Buffer | undefined;
+    for (const expected of [
+      { calls: 1, seen: [`${identity},${identity}`] },
+      { calls: 0, seen: [afterResumption] },
+    ]) {
+      let calls = 0;
+      const key = Buffer.alloc(512, 1);
+      const seen: string[] = [];
+      const raw = transport === "dialed" ? undefined : netConnect(port, "127.0.0.1");
+      const client = tlsConnect({
+        ...(raw ? { socket: Duplex.from({ readable: raw, writable: raw }) } : { host: "127.0.0.1", port }),
+        ca: tls.cert,
+        ciphers,
+        maxVersion: "TLSv1.2",
+        session,
+        checkServerIdentity: () => undefined,
+        pskCallback: () => (calls++, { psk: key, identity }),
+      });
+      client.once("secureConnect", () => {
+        key.fill(0);
+        session = Buffer.from(client.getSession()!);
+        client.write("go");
+      });
+      client.on("data", chunk => seen.push(String(chunk)));
+      client.on("error", (error: NodeJS.ErrnoException) => {
+        seen.push(error.code!);
+        client.destroy();
+      });
+      await new Promise(resolve => client.on("close", resolve));
+      expect({ transport, calls, seen }).toEqual({ transport, ...expected });
+    }
+  }
+});

@@ -30,14 +30,20 @@ type RouteMetadata = {
   styles: ReadonlyArray<string>;
 };
 
-function sameParams(a: Params, b: Params) {
-  const keys = Object.keys(a);
-  if (keys.length !== Object.keys(b).length) return false;
-  return keys.every(key => {
-    const x = a[key];
-    const y = b[key];
-    return Array.isArray(x) && Array.isArray(y) ? x.length === y.length && x.every((v, i) => v === y[i]) : x === y;
-  });
+/** The segments of a param. The router gives a catch-all param of one segment as a string, and one of none not at all. */
+function segments(param: unknown): unknown[] {
+  if (param === undefined || param === null || param === false) return [];
+  return Array.isArray(param) ? param : [param];
+}
+
+/** Whether the params of a path that `getStaticPaths` returned are those of the request. */
+function sameParams(path: Params, request: Params) {
+  for (const key of new Set([...Object.keys(path), ...Object.keys(request)])) {
+    const a = segments(path[key]);
+    const b = segments(request[key]);
+    if (a.length !== b.length || !a.every((segment, i) => segment === b[i])) return false;
+  }
+  return true;
 }
 
 const notFound = () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } });

@@ -1,0 +1,2 @@
+[bun_core]
+"tested_then_indexed:src/bun_core/string/immutable/utf16_offsets.rs" = 1

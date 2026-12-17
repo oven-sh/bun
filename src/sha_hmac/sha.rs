@@ -189,7 +189,6 @@ pub mod evp {
     /// We do this to avoid asking BoringSSL what the digest name is, because
     /// that API is confusing.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    #[non_exhaustive]
     pub enum Algorithm {
         Blake2b256,
         Blake2b512,

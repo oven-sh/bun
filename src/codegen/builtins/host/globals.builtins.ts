@@ -183,8 +183,8 @@ const listenerRegistration = (eventTarget: b.TableType) =>
       listener: [
         b.retained,
         // dispatchEvent hands the listener the event that it was handed. What native code dispatches on a signal, and `open` and `close` elsewhere, is an Event. The events of the classes below Event are made by
-        // MessagePort.cpp, BroadcastChannel.cpp, WebSocket.cpp, Worker.cpp, WorkerMessagingProxy.cpp and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
-        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS createNodeWorkerConstructor, createNodeWorkerThreadsBinding, createWebSocketBindingForWs ROWS SAYS THERE WHICH EVENTS THEY MAKE.
+        // envelope.rs, Worker.rs, worker_mailbox.rs, websocket/events.rs and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
+        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS OF Worker.bind.ts AND WebSocket.bind.ts ROWS SAYS THERE WHICH EVENTS THEY MAKE.
         b.called({
           afterwards: "TouchesOnlyWhatRowNames",
           times: "PerEvent",
@@ -241,7 +241,7 @@ const eventHandlerAttribute = (eventTarget: b.TableType) =>
     },
   }) satisfies b.GetterField;
 
-// JSEventListener.cpp, eventHandlerAttribute(): it answers the object that was stored last, and null after anything else.
+// EventTarget.rs, event_handler(): it answers the object that was stored last, and null after anything else.
 const eventHandlerAttributeKeptIn = (cell: string, eventTarget: b.TableType) => {
   const attribute = eventHandlerAttribute(eventTarget);
   const { uses } = attribute.setter;
@@ -287,7 +287,7 @@ const heapsReadByClone = [
   "ExternalState",
 ];
 const heapsWrittenByTransfer = ["TypedArrayStorage", "TypedArrayElements", "ExternalState"];
-// A view that keeps its bytes in its cell gets a buffer.
+// A view that keeps its bytes in its cell can get a buffer.
 const heapsWrittenByClone = ["TypedArrayStorage", "ExternalState"];
 const membersReadByClone = ["name", "message", "stack", "cause"];
 const cloned = [
@@ -332,7 +332,7 @@ const timelineEntries = newArrayOf(timelineEntry);
 // `timing` and toJSON() hand out one object, which the first of them makes.
 const madeAtFirstRequest = b.createdIn(b.instance("PerformanceTiming").fresh, b.nativeCell(performanceTimingCell));
 
-// JSPerformanceTimingPrototypeTableValues in webcore/JSPerformanceTiming.cpp.
+// As in src/jsc/webcore/Performance.bind.ts.
 const momentsOfPageLoad = [
   "navigationStart",
   "unloadEventStart",
@@ -637,6 +637,7 @@ const serverOptionNames = [
   "hmr",
   "console",
   "chromeDevToolsAutomaticWorkspaceFolders",
+  "allowedHosts",
   "routes",
   "static",
   "dir",
@@ -821,7 +822,10 @@ const bundlerOptionNames = [
   "allow",
   "allowCodeFromDisk",
   "allowUnresolved",
+  "absPaths",
+  "allowOverwrite",
   "aot",
+  "aotAllowCodeFromDisk",
   "aotCheck",
   "aotExplain",
   "aotHarden",
@@ -845,12 +849,14 @@ const bundlerOptionNames = [
   "compile",
   "conditions",
   "copyright",
+  "cssTarget",
   "define",
   "deprecatedNamespaceObjectSetters",
   "description",
   "development",
   "disallowCodeGenerationFromStrings",
   "drop",
+  "dropLabels",
   "dts",
   "emitDCEAnnotations",
   "entry",
@@ -859,6 +865,7 @@ const bundlerOptionNames = [
   "env",
   "execArgv",
   "executablePath",
+  "explain",
   "external",
   "factory",
   "features",
@@ -873,12 +880,15 @@ const bundlerOptionNames = [
   "identifiers",
   "ignoreDCEAnnotations",
   "importSource",
+  "inputSourcemaps",
   "inspector",
   "jitPolicy",
   "json",
   "jsx",
   "keep",
   "keepNames",
+  "legalComments",
+  "lineLimit",
   "loader",
   "locales",
   "log",
@@ -897,6 +907,7 @@ const bundlerOptionNames = [
   "outfile",
   "packages",
   "plugins",
+  "preserveSymlinks",
   "publicPath",
   "publisher",
   "reactCompiler",
@@ -904,6 +915,7 @@ const bundlerOptionNames = [
   "reactCompilerParseTestPragmas",
   "reactFastRefresh",
   "remove",
+  "restructure",
   "root",
   "runtime",
   "sideEffects",
@@ -917,6 +929,7 @@ const bundlerOptionNames = [
   "treeShaking",
   "trim",
   "tsconfig",
+  "tsconfigRaw",
   "version",
   "whitespace",
   "windows",
@@ -1592,10 +1605,7 @@ export default b.declarations(
       deepMatch: deepComparison({ subset: b.object, value: b.object }, { subset: matchedDeeply, value: matchedDeeply }),
       concatArrayBuffers,
       readableStreamToArray: streamConsumer(newArrayOf(b.any)),
-      // A stream whose only chunk is a string settles with a Uint8Array.
-      readableStreamToArrayBuffer: streamConsumer(
-        b.union(b.instance("ArrayBuffer"), b.instance("Uint8Array").exactly).fresh,
-      ),
+      readableStreamToArrayBuffer: streamConsumer(b.instance("ArrayBuffer").fresh),
       readableStreamToBlob: streamConsumer(b.instance("Blob").fresh),
       readableStreamToBytes: streamConsumer(b.instance("Uint8Array").exactly.fresh),
       // The bytes are handed to `FormData.from` when they have arrived, which no program can replace. What the promise finds under `then` above the form may be anything.
@@ -1895,7 +1905,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no error.
+  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no object.
   b.hostFunction(
     formatsStackCell,
     "FormatStackTraceForJS.cpp",
@@ -1938,11 +1948,11 @@ export default b.declarations(
   // Whatever it is called on, the target is the global object.
   b.fn("dispatchEvent", { ...eventDispatch(globalObject), this: b.any, implementation: b.generic }),
 
-  b.namespace("performance", { now: clockReading("AOT__performanceNow") }),
+  b.namespace("performance", { now: clockReading("Bun__Bindgen__PerformanceMemberFunction__now") }),
   b.inherits("performance", "Performance.prototype"),
   b.class("Performance", {
     extends: "EventTarget",
-    instanceCppClass: b.cppClass("JSPerformance"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformance", "GeneratedPerformance.h"),
     proto: {
       timeOrigin: {
         this: timeline,
@@ -2028,7 +2038,7 @@ export default b.declarations(
     },
   }),
   b.class("PerformanceTiming", {
-    instanceCppClass: b.cppClass("JSPerformanceTiming"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformanceTiming", "GeneratedPerformance.h"),
     proto: {
       ...Object.fromEntries(
         momentsOfPageLoad.map(name => [

@@ -322,6 +322,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
+    pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
@@ -511,6 +513,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+
+    /// The labels around the statement being visited, those of outer functions included.
+    pub(crate) open_labels: HashMap<&'a [u8], ()>,
     /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
     /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
     pub(crate) may_be_commonjs_with_imports: bool,
@@ -680,7 +685,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) nearest_stmt_list: Option<ListManaged<'a, Stmt>>,
     /// Name from assignment context for anonymous class expressions.
     /// Set by `propagate_name`, taken by `e_class`.
-    pub(crate) name_to_keep: Option<&'a [u8]>,
+    pub(crate) name_to_keep: Option<E::EString>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1635,10 +1640,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // We don't want to spend time scanning the required files if they will
                 // never be used.
                 if self.is_control_flow_dead {
-                    return Expr {
-                        data: null_expr_data(),
-                        loc: arg.loc,
-                    };
+                    return self.new_expr(E::Null {}, arg.loc);
                 }
 
                 str_.resolve_rope_if_needed(self.arena);
@@ -1979,13 +1981,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
             self.span_uses.push(ScopeUseSpan::whole_file(symbol));
-        } else if scope.kind == js_ast::scope::Kind::ClassBody {
-            // A field initializer is visited in the class body scope but may
-            // be printed inside the constructor.
-            let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
-            }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],
@@ -2801,7 +2796,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
-        core::mem::take(&mut self.reassignments)
+        self.reassignments
             .unmark_annotated_functions(&mut self.symbols, self.define);
 
         let mut generated_symbols_count: u32 = 3;
@@ -5281,7 +5276,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn propagate_name(
         &mut self,
         value: &Expr,
-        name: impl FnOnce(&Self) -> Option<&'a [u8]>,
+        name: impl FnOnce(&Self) -> Option<E::EString>,
     ) {
         if let js_ast::ExprData::EClass(_) = value.data {
             self.name_to_keep = name(self);
@@ -5307,6 +5302,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.propagate_name(value, |p| {
             Some(p.load_name_from_ref(variable()?))
                 .filter(|name| !bun_core::strings::contains_char(name, b'.'))
+                .map(|name| E::EString::init_re_encode_utf8(name, p.arena))
         });
         if self.options.features.minify_keep_names
             && value.is_anonymous_named()
@@ -5319,9 +5315,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn propagate_name_of_key(&mut self, key: Option<Expr>, value: &Expr) {
         self.propagate_name(value, |p| match key?.data {
-            js_ast::ExprData::EString(key) => Some(key.flattened(p.arena).string(p.arena)),
-            js_ast::ExprData::EPrivateIdentifier(id) => Some(p.load_name_from_ref(id.ref_)),
-            _ => Some(b""),
+            // Not converted to UTF-8, which cannot hold a lone surrogate.
+            js_ast::ExprData::EString(key) => Some(E::EString {
+                prefer_template: false,
+                ..key.flattened(p.arena).shallow_clone()
+            }),
+            js_ast::ExprData::EPrivateIdentifier(id) => Some(E::EString::init_re_encode_utf8(
+                p.load_name_from_ref(id.ref_),
+                p.arena,
+            )),
+            _ => Some(E::EString::default()),
         });
     }
 
@@ -8643,6 +8646,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,
@@ -8690,6 +8694,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),

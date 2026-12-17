@@ -894,7 +894,17 @@ describe("bundler", () => {
     ["GlobInAnyFolder", "pkg", { ".": { name: "pkg", sideEffects: ["*.css.js"] } }, "lib/b.css.js"],
     ["PathInOneFolder", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] } }, "a.js"],
     ["GlobSyntaxInFileName", "pkg", { ".": { name: "pkg", sideEffects: ["./lib/[id].js"] } }, "lib/[id].js"],
+    ["GlobSyntaxInBareName", "pkg", { ".": { name: "pkg", sideEffects: ["[id].js"] } }, "lib/[id].js"],
     ["GlobSyntaxInPackagePath", "[pkg]", { ".": { name: "pkg", sideEffects: ["./*.js"] } }, "a.js"],
+    [
+      "NegatedGlob",
+      "pkg",
+      { ".": { name: "pkg", sideEffects: ["./a.js", "!**/*.other.js"] } },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    ["PathThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../pkg/a.js"] } }, "a.js"],
+    ["GlobThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**/a.js"] } }, "a.js lib/a.js"],
+    ["AllOfParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**"] } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
     ["NoName", "pkg", { ".": { sideEffects: false } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
     ["FolderSaysNothing", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { type: "module" } }, "a.js"],
     [
@@ -909,6 +919,37 @@ describe("bundler", () => {
       { "../..": { name: "app", sideEffects: false }, ".": {} },
       "a.js lib/a.js lib/b.css.js lib/[id].js",
     ],
+    [
+      "FolderOnlyHasTheName",
+      "node_modules/pkg",
+      { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { name: "pkg", type: "module" } },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    [
+      "VendoredFiles",
+      "node_modules/pkg/dist/node_modules/dep",
+      { "../../..": { name: "pkg", sideEffects: false }, lib: {} },
+      "lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    [
+      "VendoredFilesUnderAList",
+      "node_modules/pkg/dist/node_modules/dep",
+      { "../../..": { name: "pkg", sideEffects: ["../*/dist/**"] } },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    ...[
+      ["TopLevel", "node_modules/dep", "../.."],
+      ["Isolated", "node_modules/.bun/dep@1/node_modules/dep", "../../../../.."],
+      ["Nested", "node_modules/app/node_modules/dep", "../.."],
+    ].map(
+      ([name, dir, app]) =>
+        [
+          `NoManifest${name}`,
+          dir,
+          { [app]: { name: "app", sideEffects: false } },
+          "a.js lib/a.js lib/b.css.js lib/[id].js",
+        ] as const,
+    ),
   ] as const) {
     const files = ["a.js", "lib/a.js", "lib/b.css.js", "lib/[id].js"];
     itBundled(`dce/PackageJsonSideEffects${name}`, {
@@ -920,6 +961,16 @@ describe("bundler", () => {
       run: { stdout: kept.replaceAll(" ", "\n") },
     });
   }
+  itBundled("dce/PackageJsonSideEffectsArrayCopiedIntoFolder", {
+    files: {
+      "/entry.js": `import "pkg/setup"; import { unused } from "pkg/other"`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "exports": { "./*": "./esm/*.js" }, "sideEffects": ["./esm/setup*.js"] }`,
+      "/node_modules/pkg/esm/package.json": `{ "sideEffects": ["./esm/setup*.js"] }`,
+      "/node_modules/pkg/esm/setup.js": `console.log("setup")`,
+      "/node_modules/pkg/esm/other.js": `export const unused = console.log("other")`,
+    },
+    run: { stdout: "setup" },
+  });
   itBundled("dce/PackageJsonSideEffectsArrayListsModuleButNotMain", {
     files: {
       "/entry.js": `import "pkg"`,
@@ -1468,6 +1519,20 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
+  itBundled("dce/RequireInDeadCodeThatStays", {
+    files: {
+      "/entry.js": /* js */ `
+        switch (MODE) {
+          case "a": switch (require("./REMOVE").b()) { case 1: } break;
+          default: console.log("default");
+        }
+        if (MODE === "a") if (require("./REMOVE").b) { async function f() {} }
+      `,
+    },
+    define: { MODE: '"b"' },
+    dce: true,
+    run: { stdout: "default" },
+  });
   itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `
@@ -1889,7 +1954,6 @@ describe("bundler", () => {
         +keep;
         -keep;
         ~keep;
-        delete keep;
         ++keep;
         --keep;
         keep++;
@@ -1899,6 +1963,7 @@ describe("bundler", () => {
         let REMOVE;
         !REMOVE;
         void REMOVE;
+        delete REMOVE;
       `,
     },
     format: "iife",
@@ -2006,6 +2071,20 @@ describe("bundler", () => {
       dce: true,
     });
   }
+  itBundled("dce/TreeShakingNoBundleKeepsFunctionInTry", {
+    files: {
+      "/entry.js": /* js */ `
+        try { function keep() { return 1 } } catch {}
+        try { function REMOVE() {} } catch {}
+        console.log(keep())
+      `,
+    },
+    outfile: "/out.cjs",
+    dce: true,
+    treeShaking: true,
+    bundling: false,
+    run: { stdout: "1" },
+  });
   itBundled("dce/TreeShakingNoBundleCJS", {
     files: {
       "/entry.js": /* js */ `

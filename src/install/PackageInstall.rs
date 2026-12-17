@@ -1410,7 +1410,11 @@ impl PackageFiles<'_> {
 
     // https://www.unix.com/man-page/mojave/2/fclonefileat/
     #[cfg(target_os = "macos")]
-    fn install_with_clonefile(&mut self, destination_dir: &Dir) -> crate::Result<InstallResult> {
+    fn install_with_clonefile(
+        &mut self,
+        destination_dir: &Dir,
+        resolution_tag: resolution::Tag,
+    ) -> crate::Result<InstallResult> {
         if self.destination_dir_subpath.as_bytes()[0] == b'@' {
             if let Some(slash) = strings::index_of_char_z(self.destination_dir_subpath, path::SEP) {
                 let subdir = &self.destination_dir_subpath.as_bytes()[..slash as usize];
@@ -1433,7 +1437,9 @@ impl PackageFiles<'_> {
                 // But, this can happen if this package contains a node_modules folder
                 // We want to continue installing as many packages as we can, so we shouldn't block while downloading
                 // We use the slow path in this case
-                sys::Errno::EEXIST => self.install_with_clonefile_each_dir(destination_dir, false),
+                sys::Errno::EEXIST => {
+                    self.install_with_clonefile_each_dir(destination_dir, resolution_tag)
+                }
                 sys::Errno::EACCES => Err(crate::Error::Sys(bun_errno::SystemErrno::EACCES)),
                 _ => Err(crate::Error::Unexpected),
             },
@@ -2197,7 +2203,7 @@ impl PackageFiles<'_> {
 
         let result = match method {
             #[cfg(target_os = "macos")]
-            Method::Clonefile => self.install_with_clonefile(destination_dir),
+            Method::Clonefile => self.install_with_clonefile(destination_dir, resolution_tag),
             #[cfg(target_os = "macos")]
             Method::ClonefileEachDir => {
                 self.install_with_clonefile_each_dir(destination_dir, resolution_tag)

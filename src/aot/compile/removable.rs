@@ -635,8 +635,7 @@ impl<'a, 's> Removable<'a, 's> {
         };
         let is_reference = matches!(hir[key].kind, ExprKind::Ident(_) | ExprKind::Dot { .. });
         if let Some(literal) = self.literal(key) {
-            // The parser inlines a member of an enum, but not a constant.
-            if (is_reference || matches!(hir[key].kind, ExprKind::Index { .. }))
+            if !(self.analysis.decisions).is_constant_under_minify_syntax(hir, key)
                 && self.find_enum_member(key).is_none()
             {
                 self.has_class_that_may_throw.set(true);

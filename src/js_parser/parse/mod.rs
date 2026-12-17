@@ -753,11 +753,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(
-                    args_slice,
-                    &mut arrow_data,
-                    opts.is_after_question_and_before_colon,
-                )?;
+                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -1764,11 +1760,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(
-                            args,
-                            &mut data,
-                            flags == EFlags::AfterQuestionAndBeforeColon,
-                        )?;
+                        let arrow_body = p.parse_arrow_body(args, &mut data)?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1808,11 +1800,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(
-                                args,
-                                &mut data,
-                                flags == EFlags::AfterQuestionAndBeforeColon,
-                            ) {
+                            let mut arrow_body = match p.parse_arrow_body(args, &mut data) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();

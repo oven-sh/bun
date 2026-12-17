@@ -555,7 +555,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         args: &'a mut [G::Arg],
         data: &mut FnOrArrowDataParse,
-        is_after_question_and_before_colon: bool,
     ) -> Result<E::Arrow, Error> {
         let p = self;
         let arrow_loc = p.lexer.loc();
@@ -607,15 +606,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
 
         p.fn_or_arrow_data_parse = data.clone();
-        // The body of "a ? b => (c) : d => e" ends at the ":"
-        let body_flags = if is_after_question_and_before_colon {
-            js_ast::expr::EFlags::AfterQuestionAndBeforeColon
-        } else {
-            js_ast::expr::EFlags::None
-        };
-        let mut expr = Expr::EMPTY;
-        match p.parse_expr_with_flags(Level::Comma, body_flags, &mut expr) {
-            Ok(()) => {}
+        let expr = match p.parse_expr(Level::Comma) {
+            Ok(e) => e,
             Err(err) => {
                 // The error path returns without restoring fn_or_arrow_data_parse;
                 // only the scope pop runs.

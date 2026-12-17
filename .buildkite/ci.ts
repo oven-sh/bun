@@ -170,7 +170,7 @@ type Platform = Target & {
   tier?: Tier;
   /** What a test platform runs in place of every test, in one shard. */
   tests?: string[];
-  /** What a test platform leaves out of every test. The rest fits in half the shards. */
+  /** What a test platform leaves out of every test. On macOS the rest gets fewer shards. */
   excludeTests?: string[];
   /** Debian and Ubuntu each run a part of test/aot (distroOfAotTest() in scripts/runner.node.ts), in as many shards as evens the two. */
   shardsForPartOfAot?: number;
@@ -932,7 +932,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
         ? 1
         : os === "darwin"
           ? platform.excludeTests
-            ? 2
+            ? 3
             : 4
           : os === "windows"
             ? 8

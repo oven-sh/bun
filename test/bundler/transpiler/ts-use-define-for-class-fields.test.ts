@@ -122,6 +122,28 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("a constructor keeps its `arguments` if the key of a decorated field uses that name", async () => {
+    using dir = tempDir("udfcf-arguments", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function make(_key: string) {
+          class C {
+            [key: string]: any;
+            @dec [arguments[0]] = 1;
+            constructor(..._args: any[]) { this.count = arguments.length; }
+          }
+          return new C("k", 2).count;
+        }
+        console.log(make("k"));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(stdout).toBe("2\n");
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("false: synthesizes constructor when none is declared", async () => {
     using dir = tempDir("udfcf-synth", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),

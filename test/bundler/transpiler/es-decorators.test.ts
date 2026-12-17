@@ -1473,6 +1473,8 @@ describe("ES Decorators", () => {
     });
 
     test.concurrent("the constructor keeps its names if no initializer needs another", async () => {
+      // The names that the transpiler could give to "a".
+      const names = Array.from({ length: 60 }, (_, i) => `a$${i + 1}`);
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(_, _c) {}
         let a = ["outer"];
@@ -1488,10 +1490,21 @@ describe("ES Decorators", () => {
           @dec accessor x = 1;
           @dec accessor y = () => a;
         }
+        let ${names.map(name => `${name} = "outer"`)};
+        class Taken {
+          constructor(a) { this.own = [a, ${names}]; }
+          @dec accessor x = a;
+        }
+        class TakenInside {
+          constructor(a) { { let ${names.map(name => `${name} = "inner"`)}; this.own = a; } }
+          @dec accessor x = a;
+        }
         console.log(new InField().x === a, new InField().own, new Eval("own").own);
+        console.log(new Taken("own").x === a, new Set(new Taken("own").own).size);
+        console.log(new TakenInside("own").x === a, new TakenInside("own").own);
       `);
       expect(stderr).toBe("");
-      expect(stdout).toBe("true a own\n");
+      expect(stdout).toBe("true a own\ntrue 2\ntrue own\n");
       expect(exitCode).toBe(0);
     });
 

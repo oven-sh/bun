@@ -96,6 +96,15 @@ pub(crate) struct SuperCtor {
     call_count: u32,
 }
 
+/// The constructor that the class has in the source.
+struct WrittenCtor<'a> {
+    function: StoreRef<E::Function>,
+    /// The index of its scope in the scope of the class body, once it is visited.
+    scope: usize,
+    /// The names that the fields and accessors use from outside of them, by the location of the key.
+    names_used_by_fields: Vec<(Loc, &'a [u8])>,
+}
+
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     info: ClassLoweringInfo,
     class_loc: Loc,
@@ -106,11 +115,7 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     /// What the name of a class with standard class decorators means inside the class.
     pub(crate) inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
-    ctor: Option<StoreRef<E::Function>>,
-    /// The index of the constructor's scope in the scope of the class body.
-    ctor_scope: usize,
-    /// The names that the fields and accessors use from outside of them, by the location of the key.
-    names_used_by_fields: Vec<(Loc, &'a [u8])>,
+    ctor: Option<WrittenCtor<'a>>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
     temps_place: TempsPlace,
@@ -372,9 +377,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             default_name,
             inner_class_name_ref,
             super_ctor,
-            ctor,
-            ctor_scope: usize::MAX,
-            names_used_by_fields: Vec::new(),
+            ctor: ctor.map(|function| WrittenCtor {
+                function,
+                scope: usize::MAX,
+                names_used_by_fields: Vec::new(),
+            }),
             extends_ref: None,
             auto_accessor_count: 0,
             temps_place: TempsPlace::Statement,
@@ -484,11 +491,17 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && self.info.analyze_property(prop).is_moved_field()
     }
 
-    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
+    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, value: &mut Expr) {
         p.super_ctor = self.super_ctor;
-        p.visit_expr(ctor);
+        p.visit_expr(value);
         self.super_ctor = p.super_ctor;
-        self.ctor_scope = (p.current_scope.next_child as usize).wrapping_sub(1);
+        if let Some(ctor) = &mut self.ctor {
+            ctor.scope = (p.current_scope.next_child as usize).wrapping_sub(1);
+        }
+    }
+
+    fn ctor_args(&self) -> StoreSlice<G::Arg> {
+        (self.ctor.as_ref()).map_or(StoreSlice::EMPTY, |ctor| ctor.function.func.args)
     }
 
     pub(crate) fn visit_key_behind_class(
@@ -509,12 +522,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         key_loc: Loc,
         expr: &mut Expr,
     ) {
-        if self.ctor.is_none() || p.will_use_renamer() || !analysis.may_move_initializer_into_ctor()
-        {
-            return p.visit_expr(expr);
+        match &mut self.ctor {
+            Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
+                let names = Self::visit_and_find_free_names(p, expr);
+                (ctor.names_used_by_fields).extend(names.into_iter().map(|name| (key_loc, name)));
+            }
+            _ => p.visit_expr(expr),
         }
-        let names = Self::visit_and_find_free_names(p, expr);
-        (self.names_used_by_fields).extend(names.into_iter().map(|name| (key_loc, name)));
     }
 
     pub(crate) fn visit_initializer(
@@ -693,7 +707,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         elements: &mut BumpVec<'a, Element>,
     ) -> BumpVec<'a, Expr> {
         let mut assignments = BumpVec::new_in(p.arena);
-        let args = self.ctor.map_or(StoreSlice::EMPTY, |ctor| ctor.func.args);
+        let args = self.ctor_args();
         for arg in args.iter().filter(|arg| arg.is_typescript_ctor_field) {
             let js_ast::b::B::BIdentifier(id) = arg.binding.data else {
                 continue;
@@ -1109,7 +1123,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         (self.out.suffix).extend_from_slice(&self.out.instance_experimental_decorators);
         (self.out.suffix).extend_from_slice(&self.out.static_experimental_decorators);
 
-        let args = self.ctor.map_or(StoreSlice::EMPTY, |ctor| ctor.func.args);
+        let args = self.ctor_args();
         let mut values = Self::merge_parameter_decorators(p, take(&mut class.ts_decorators), args);
         if values.is_empty() {
             return;
@@ -1382,9 +1396,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len() + 2, p.arena);
         stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
 
-        if let Some(mut ctor) = self.ctor {
-            self.rename_shadowing_ctor_symbols(p);
-            return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
+        if let Some(ctor) = &self.ctor {
+            self.rename_shadowing_ctor_symbols(p, ctor);
+            let mut function = ctor.function;
+            return self.insert_stmts_after_super_call(p, &mut function.func.body, stmts);
         }
 
         let loc = self.class_loc;
@@ -1406,17 +1421,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ///
     /// Only for output that no renamer sees.
     #[optimize(size)]
-    fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>) {
-        // The code in a direct `eval` uses the names as written.
-        let Some(Some(args)) = (p.current_scope.children.get(self.ctor_scope))
-            .filter(|scope| (scope.as_ref()).is_some_and(|args| !args.contains_direct_eval))
-        else {
+    fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &WrittenCtor<'a>) {
+        let Some(Some(args)) = p.current_scope.children.get(ctor.scope) else {
             return;
         };
         let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
-        let scopes: Vec<_> = once(&**args).chain(body).collect();
+        let scopes: Vec<&js_ast::Scope<'a>> = once(&**args).chain(body).collect();
         let mut shadowing = Vec::new();
-        for &(key_loc, name) in &self.names_used_by_fields {
+        for &(key_loc, name) in &ctor.names_used_by_fields {
             let mut members = scopes
                 .iter()
                 .filter_map(|it| it.members.get(name))
@@ -1425,11 +1437,31 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 shadowing.extend(members.map(|member| (name, member.ref_)));
             }
         }
+        if shadowing.is_empty() {
+            return;
+        }
+
+        // What is declared in the constructor and could be taken for a generated name.
+        let mut declared: Vec<&'a [u8]> = Vec::new();
+        let mut open: Vec<&js_ast::Scope<'a>> = vec![&**args];
+        while let Some(scope) = open.pop() {
+            let names = scope.members.iter().map(|(name, _)| name);
+            declared.extend(names.filter(|name| name.contains(&b'$')));
+            open.extend(scope.children());
+        }
+
         for (name, ref_) in shadowing {
+            let index = ref_.inner_index() as usize;
+            // The code in a direct `eval` uses the names as written, and `arguments` has no other.
             // A name can be in the list twice.
-            if p.load_name_from_ref(ref_) == name {
-                p.symbols[ref_.inner_index() as usize].original_name = p.temp_var_name(name);
+            if p.symbols[index].must_not_be_renamed() || p.symbols[index].original_name != name {
+                continue;
             }
+            let mut new_name = p.temp_var_name(name);
+            while declared.contains(&new_name) || p.symbol_in_scope(new_name).is_some() {
+                new_name = p.temp_var_name(name);
+            }
+            p.symbols[index].original_name = new_name;
         }
     }
 

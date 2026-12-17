@@ -1414,6 +1414,31 @@ describe("bundler", () => {
       stdout: "object def 1",
     },
   });
+  // The wrapper would leave the output file of an entry point with a `default`
+  // export only, so an entry point stays lifted.
+  for (const [name, index] of Object.entries({
+    ExportStarAs: `export * as lib from "./lib.js";`,
+    StarAlias: `import * as ns from "./lib.js"; export const lib = ns;`,
+    ItemAsValue: `import * as ns from "./lib.js"; export const lib = ns.default;`,
+  })) {
+    itBundled(`cjs2esm/StarImportHeldOfExportsDefaultEntryPointKeepsNamedExports${name}`, {
+      files: {
+        "/index.js": index,
+        "/user.mjs": /* js */ `
+          import * as lib from "./out/lib.js";
+          import * as index from "./out/index.js";
+          console.log(Object.keys(lib).join(), lib.foo, lib.default(), index.lib.foo);
+        `,
+        ...ownDefault,
+      },
+      entryPoints: ["/index.js", "/lib.js"],
+      outdir: "/out",
+      run: {
+        file: "/user.mjs",
+        stdout: "default,foo 1 def 1",
+      },
+    });
+  }
   itBundled("cjs2esm/StarImportDotDefaultOfExportsDefaultIsNotCallable", {
     files: {
       "/entry.js": /* js */ `

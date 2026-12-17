@@ -168,17 +168,20 @@ pub(crate) fn scan_imports_and_exports(
                             .then_some(ni.namespace_ref),
                     };
                     // A lifted module without a `default` of its own keeps one object for both.
+                    // The wrapper would take the named exports of an entry point away from its output file.
                     if star.is_none_or(|star| {
-                        LinkerContext::lifted_star_default_is_module_exports(
-                            ast.module_type[id],
-                            &ast.named_exports[other],
-                        ) && !import_star_was_require_call(
-                            meta.top_level_symbol_to_parts_overlay,
-                            ast.top_level_symbols_to_parts,
-                            ast.parts,
-                            id as u32,
-                            star,
-                        )
+                        entry_point_kinds[other] != EntryPoint::Kind::UserSpecified
+                            && LinkerContext::lifted_star_default_is_module_exports(
+                                ast.module_type[id],
+                                &ast.named_exports[other],
+                            )
+                            && !import_star_was_require_call(
+                                meta.top_level_symbol_to_parts_overlay,
+                                ast.top_level_symbols_to_parts,
+                                ast.parts,
+                                id as u32,
+                                star,
+                            )
                     }) {
                         ast.exports_kind[other] = ExportsKind::Cjs;
                         meta.flags[other].wrap = WrapKind::Cjs;

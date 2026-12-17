@@ -916,20 +916,19 @@ impl QuicEndpoint {
         if !self.udp.get().is_null() {
             return true;
         }
-        let mut err: c_int = 0;
         let cfg = &self.bind_config;
         // SAFETY: `cfg.host` is NUL-terminated. `on_data` uses the `Udp` only on entry.
-        let udp = unsafe {
+        let created = unsafe {
             self.driver().create_udp(
                 cfg.host.as_ptr().cast(),
                 cfg.port,
                 cfg.flags,
-                &mut err,
                 on_data,
                 on_recv_error,
             )
         };
-        let bound = udp.ok_or(err).and_then(|udp| {
+        // `cfg.host` is an IP literal, so the failure is never a lookup's `dns_error`.
+        let bound = created.map_err(|failure| failure.error).and_then(|udp| {
             self.udp.set(udp.as_mut_ptr());
             cfg.apply_socket_options(udp.socket().unwrap())?;
             Ok(udp)

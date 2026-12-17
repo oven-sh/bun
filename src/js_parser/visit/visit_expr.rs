@@ -1030,6 +1030,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         js_lexer::range_of_identifier(p.source, e_.value.loc),
                         b"",
                     );
+
+                    // "delete a" is a SyntaxError in an ES module. It is false for a declared variable.
+                    if let Data::EIdentifier(id) = e_.value.data
+                        && p.is_strict_mode_output_format()
+                        && !id.must_keep_due_to_with_stmt()
+                        && p.symbols[id.ref_.inner_index() as usize].kind
+                            != js_ast::symbol::Kind::Unbound
+                    {
+                        p.ignore_usage(id.ref_);
+                        *e = p.new_expr(E::Boolean { value: false }, expr.loc);
+                        return;
+                    }
                 }
             }
             _ => {
@@ -1296,10 +1308,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if side_effects.value {
             // "true ? live : dead"
             p.visit_expr(&mut e_.yes);
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             p.visit_expr(&mut e_.no);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
             if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
@@ -1311,10 +1322,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *e = e_.yes;
         } else {
             // "false ? dead : live"
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             p.visit_expr(&mut e_.yes);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             p.visit_expr(&mut e_.no);
 
             // "(a, false) ? b : c" => "a, c"
@@ -1746,7 +1756,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Restored manually below.
             let old_should_fold_typescript_constant_expressions =
                 p.should_fold_typescript_constant_expressions;
-            let old_is_control_flow_dead = p.is_control_flow_dead;
+            let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
 
             // We want to forcefully fold constants inside of
             // certain calls even when minification is disabled, so
@@ -1771,11 +1781,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses
                     Data::EIndex(..) | Data::EDot(..) | Data::EIdentifier(..) => {
-                        p.is_control_flow_dead = true;
+                        p.enter_dead_branch();
                     }
                     // Special case from `import.meta.hot.*` functions.
                     Data::EUndefined(..) => {
-                        p.is_control_flow_dead = true;
+                        p.enter_dead_branch();
                     }
                     _ => {
                         method_call_should_be_replaced_with_undefined = false;
@@ -1822,7 +1832,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 old_should_fold_typescript_constant_expressions;
 
             if method_call_should_be_replaced_with_undefined {
-                p.is_control_flow_dead = old_is_control_flow_dead;
+                (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 *e = Expr {
                     data: Data::EUndefined(E::Undefined {}),
                     loc: expr.loc,

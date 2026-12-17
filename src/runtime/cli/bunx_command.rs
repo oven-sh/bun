@@ -168,6 +168,18 @@ impl Options {
         }
     }
 
+    /// Validates the whole value, like `bun add` does, because it becomes part of a directory name.
+    fn release_age(age: &'static [u8]) -> &'static [u8] {
+        if bun_core::fmt::parse_seconds(age).is_none() {
+            Output::err_generic(
+                "Expected --minimum-release-age to be a positive number: {}",
+                (BStr::new(age),),
+            );
+            Global::exit(1);
+        }
+        age
+    }
+
     fn non_empty_package(package: &'static [u8]) -> &'static [u8] {
         if package.is_empty() {
             Output::err_generic("--package requires a non-empty package name", ());
@@ -195,6 +207,25 @@ impl Options {
             .unwrap_or_default();
         let is_from_bun_options =
             |arg: &ZStr| bun_options.iter().any(|option| core::ptr::eq(*option, arg));
+        // The spawned `bun add` reads these two from `BUN_OPTIONS` itself, and `bun create` does
+        // not pass the arguments of `BUN_OPTIONS` on to here.
+        let mut option = 0;
+        while option < bun_options.len() {
+            let name = "--minimum-release-age";
+            if let Some(age) = Self::flag_value(bun_options, &mut option, name) {
+                opts.minimum_release_age = Some(Self::release_age(age));
+            } else if let Some(excludes) =
+                // `bun add` takes an empty value: it clears the lists.
+                Self::flag_value_or_empty(
+                    bun_options,
+                    &mut option,
+                    "--minimum-release-age-excludes",
+                )
+            {
+                opts.minimum_release_age_excludes.push(excludes);
+            }
+            option += 1;
+        }
 
         while i < argv.len() {
             let positional: &[u8] = argv[i].as_bytes();
@@ -255,16 +286,7 @@ impl Options {
                         Global::exit(1);
                     }
                 } else if let Some(age) = Self::flag_value(argv, &mut i, "--minimum-release-age") {
-                    // Validate the whole value, like `bun add` does, because it becomes part of a
-                    // directory name.
-                    if bun_core::fmt::parse_seconds(age).is_none() {
-                        Output::err_generic(
-                            "Expected --minimum-release-age to be a positive number: {}",
-                            (BStr::new(age),),
-                        );
-                        Global::exit(1);
-                    }
-                    opts.minimum_release_age = Some(age);
+                    opts.minimum_release_age = Some(Self::release_age(age));
                 } else if let Some(url) = Self::flag_value(argv, &mut i, "--registry")
                     // The names that npm and pnpm also have for it.
                     .or_else(|| Self::flag_value(argv, &mut i, "--reg"))
@@ -280,12 +302,6 @@ impl Options {
                     Global::exit(0);
                 } else if Global::is_ca_store_flag(positional) {
                     ca_store_flags.push(positional);
-                } else if is_from_bun_options(argv[i])
-                    // `bun add` takes an empty value: it clears the lists.
-                    && let Some(excludes) =
-                        Self::flag_value_or_empty(argv, &mut i, "--minimum-release-age-excludes")
-                {
-                    opts.minimum_release_age_excludes.push(excludes);
                 } else if positional == b"--" || is_from_bun_options(argv[i]) {
                 } else if let Some(value_is_next_arg) = CommandLineArguments::bunx_skips_flag(
                     positional,

@@ -3959,6 +3959,25 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
       expect(await box.run(["tool"])).toMatchObject(ranNew);
     });
 
+    // `bun create` gives bunx its own arguments, without those of BUN_OPTIONS.
+    it.concurrent("the flags in BUN_OPTIONS override it for bun create <template> too", async () => {
+      using registry = await localRegistry(
+        { ...fixturePackage("create-thing", "1.0.0", "create-thing"), daysOld: 30 },
+        { ...fixturePackage("create-thing", "2.0.0", "create-thing"), daysOld: 1 },
+      );
+      using box = sandbox(registry, project(bunfig(0)));
+      const create = (BUN_OPTIONS: string) =>
+        box.run(["thing"], { bunx: [bunExe(), "create"], env: { ...box.env, BUN_OPTIONS } });
+      expect(await create("--minimum-release-age=10d")).toMatchObject({ stdout: "create-thing 1.0.0\n", exitCode: 0 });
+      expect(existsSync(box.tree(`create-thing@latest+min-age=10d+project-${key(0)}`))).toBe(true);
+
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(tenDays, ["create-thing"]));
+      expect(await create("--minimum-release-age-excludes=other")).toMatchObject({
+        stdout: "create-thing 1.0.0\n",
+        exitCode: 0,
+      });
+    });
+
     it.concurrent("an empty --minimum-release-age-excludes in BUN_OPTIONS clears its excludes", async () => {
       using registry = await oldAndNew();
       using box = sandbox(registry, project(bunfig(tenDays, ["tool"])));

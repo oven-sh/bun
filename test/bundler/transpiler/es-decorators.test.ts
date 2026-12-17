@@ -1573,6 +1573,13 @@ describe("ES Decorators", () => {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
     });
 
+    test("a later super in an arrow that is parsed twice does not count for a private method", () => {
+      const output = new Bun.Transpiler({ loader: "ts", tsconfig: "{}" }).transformSync(`
+        x = a ? (b): T => class extends b { @dec #m(first) {} later() { super.x } } : c;
+      `);
+      expect(output).toContain("function(first)");
+    });
+
     test.concurrent("undecorated fields initialize in source order next to decorated fields", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const dec = (v, ctx) => {}; const log = (s) => (console.log("init", s), s);

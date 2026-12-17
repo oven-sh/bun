@@ -519,14 +519,22 @@ const IS_UV_FS_COPYFILE_DISABLED =
         expect(response.body).toBeInstanceOf(ReadableStream);
         const missingSlice = missing.slice(0, 6);
         structuredClone(missingSlice);
+        const missingResponse = new Response(missing.slice(0, 6));
+        expect(missingResponse.body).toBeInstanceOf(ReadableStream);
         fs.writeFileSync(file.name, "a text that is longer");
         fs.writeFileSync(missing.name, "a text that is longer");
         const copies = [];
-        for (const source of [file, missing, response, missingSlice]) {
+        for (const source of [file, missing, response, missingSlice, missingResponse]) {
           await Bun.write(other, source);
           copies.push(fs.readFileSync(other.name, "utf8"));
         }
-        expect(copies).toEqual(["a text that is longer", "a text that is longer", "a text that is longer", "a text"]);
+        expect(copies).toEqual([
+          "a text that is longer",
+          "a text that is longer",
+          "a text that is longer",
+          "a text",
+          "a text",
+        ]);
       }
     });
   });

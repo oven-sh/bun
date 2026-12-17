@@ -193,7 +193,11 @@ impl ReadableStream {
         let mut blob = match self.tag_if_unstarted()?.source().get() {
             Source::Blob(blobby) => blobby.to_any_blob()?,
             Source::File(blobby) => {
-                let webcore::file_reader::Lazy::Blob(store) = blobby.lazy.get() else {
+                let webcore::file_reader::Lazy::Blob {
+                    store,
+                    size_is_from_stat,
+                } = blobby.lazy.get()
+                else {
                     return None;
                 };
                 let blob = Blob::init_with_store(store.clone());
@@ -203,7 +207,7 @@ impl ReadableStream {
                 }
                 if let Some(size) = blobby.max_size {
                     blob.size.set(size as webcore::blob::SizeType);
-                    blob.size_is_from_stat.set(blobby.max_size_is_from_stat);
+                    blob.size_is_from_stat.set(*size_is_from_stat);
                 }
                 // it should be lazy, file shouldn't have opened yet.
                 debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
@@ -552,8 +556,10 @@ impl ReadableStream {
                         } else {
                             None
                         },
-                        max_size_is_from_stat: blob.size_is_from_stat.get(),
-                        lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
+                        lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob {
+                            store: store.clone(),
+                            size_is_from_stat: blob.size_is_from_stat.get(),
+                        }),
                         ..Default::default()
                     },
                 );

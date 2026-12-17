@@ -542,13 +542,7 @@ impl BlobExt for Blob {
                 // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
                 // on the wire and the receiver stats it locally, like v3.
                 writer.write_int_le::<u64>(self.sliced_size())?;
-                if file.seekable().is_none() {
-                    resolve_file_stat(file);
-                }
-                // A slice of a missing file keeps its end.
-                if file.seekable().is_some() {
-                    self.resolve_size();
-                }
+                self.resolve_size();
                 file.serialize(writer)?;
             }
         }
@@ -1534,6 +1528,10 @@ impl BlobExt for Blob {
                 // unknown — leave it as max_size so that stream readers don't
                 // treat it as an empty file.
                 if seekable == Some(false) {
+                    return;
+                }
+                // A missing file can be created later, and a slice of it keeps its end.
+                if seekable.is_none() && !self.size_is_from_stat.get() {
                     return;
                 }
                 self.size.set(0);

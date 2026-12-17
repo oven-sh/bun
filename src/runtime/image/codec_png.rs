@@ -56,6 +56,10 @@ pub(crate) fn encode_indexed(
     dither: bool,
     icc_profile: Option<&[u8]>,
 ) -> Result<Vec<u8>, codecs::Error> {
+    // quantize() counts pixels in u32.
+    if u32::try_from(rgba.len() / 4).is_err() {
+        return Err(codecs::Error::OutOfMemory);
+    }
     let q = quantize::quantize(
         rgba,
         w,

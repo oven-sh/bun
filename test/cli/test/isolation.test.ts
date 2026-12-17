@@ -388,8 +388,10 @@ describe.concurrent("bun test --isolate", () => {
         import { Session } from "node:inspector";
         test("start", () => {
           ${start}
-          for (const end = performance.now() + 3000; !samplers() && performance.now() < end; );
-          expect(samplers()).toBe(1);
+          // The first allocation of the sampler may start the allocator's thread, which has this name until it takes its own.
+          let count = samplers();
+          for (const end = performance.now() + 3000; count !== 1 && performance.now() < end; count = samplers());
+          expect(count).toBe(1);
         });`,
         "b-observer.test.ts": `${prelude}
         test("observe", () => {

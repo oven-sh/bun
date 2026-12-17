@@ -267,6 +267,18 @@ describe("Bun.build", () => {
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
   });
 
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
+  });
+
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
     using dir = tempDir("bun-build-api-file-twice", {
       "entry.ts": `

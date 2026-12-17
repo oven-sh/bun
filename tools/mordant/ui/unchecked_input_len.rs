@@ -6,7 +6,7 @@
 // assert_eq! given `&value` included), arithmetic on the value, a copy the body
 // advances or re-assigns, `&value` itself, `self`'s fields, values only tested
 // for equality or against a range, never compared, computed, written to, slicing.
-
+#![allow(number_as_enum)]
 pub struct Header {
     pub kind: u8,
     pub len: usize,

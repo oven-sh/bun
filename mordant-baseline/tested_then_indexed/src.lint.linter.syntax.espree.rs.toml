@@ -1,0 +1,2 @@
+[bun_lint]
+"tested_then_indexed:src/lint/linter/syntax/espree.rs" = 1

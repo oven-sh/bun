@@ -95,11 +95,6 @@ impl MemberList {
     }
 
     #[inline]
-    pub fn first(&self) -> Option<&[u8]> {
-        self.get(0)
-    }
-
-    #[inline]
     pub fn iter(&self) -> MemberListIter<'_> {
         MemberListIter { list: self, i: 0 }
     }
@@ -171,6 +166,8 @@ pub struct Pragma {
     /// - tsconfig.json's `compilerOptions.jsx` (`react-jsx` or `react-jsxdev`)
     pub development: bool,
     pub parse: bool,
+    /// Like `parse`, set just before parsing. Only a build asks for it, never a tsconfig.json.
+    pub preserve: bool,
     pub side_effects: bool,
 }
 
@@ -186,6 +183,7 @@ impl Default for Pragma {
             package_name: Cow::Borrowed(b"react"),
             development: true,
             parse: true,
+            preserve: false,
             side_effects: false,
         }
     }
@@ -208,6 +206,7 @@ impl Pragma {
         // `runtime` selects classic vs automatic emission; `development`
         // selects `jsx` vs `jsxDEV`. Both shape transpiled output.
         hasher.update(&[self.runtime as u8, self.development as u8]);
+        hasher.update(&[self.side_effects as u8]);
     }
 
     pub fn import_source(&self) -> &[u8] {
@@ -267,32 +266,39 @@ impl Pragma {
     }
 
     pub fn from_api(jsx: api::Jsx) -> Pragma {
-        let mut pragma = Pragma::default();
+        let mut pragma = Pragma {
+            side_effects: jsx.side_effects,
+            development: jsx.development,
+            parse: true,
+            ..Pragma::default()
+        };
+        pragma.set_stated(jsx);
+        pragma
+    }
 
+    /// Takes the runtime and the names that `jsx` states. Development or production stays as it is.
+    pub fn set_stated(&mut self, jsx: api::Jsx) {
         if let Some(fragment) =
-            Self::member_list_to_components_if_different(&pragma.fragment, &jsx.fragment)
+            Self::member_list_to_components_if_different(&self.fragment, &jsx.fragment)
         {
-            pragma.fragment = fragment;
+            self.fragment = fragment;
         }
 
         if let Some(factory) =
-            Self::member_list_to_components_if_different(&pragma.factory, &jsx.factory)
+            Self::member_list_to_components_if_different(&self.factory, &jsx.factory)
         {
-            pragma.factory = factory;
+            self.factory = factory;
         }
 
-        pragma.runtime = Runtime::from(jsx.runtime);
-        pragma.side_effects = jsx.side_effects;
+        if jsx.runtime != api::JsxRuntime::_none {
+            self.runtime = Runtime::from(jsx.runtime);
+        }
 
         if !jsx.import_source.is_empty() {
-            pragma.package_name = Cow::Owned(jsx.import_source.into_vec());
-            pragma.set_import_source();
-            pragma.classic_import_source = pragma.package_name.clone();
+            self.package_name = Cow::Owned(jsx.import_source.into_vec());
+            self.set_import_source();
+            self.classic_import_source = self.package_name.clone();
         }
-
-        pragma.development = jsx.development;
-        pragma.parse = true;
-        pragma
     }
 }
 

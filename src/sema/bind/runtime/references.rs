@@ -17,7 +17,7 @@ use super::{
 };
 use crate::atom::{Atom, Intern, known};
 use crate::bind::{BoundBuilder, Decl, Parent, ScopeId, ScopeKind, SymbolId};
-use crate::fold::{DefinePath, DefineRoot, PathInPlace};
+use crate::fold::PathInPlace;
 use crate::hir::*;
 
 pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &RuntimeScopes) {
@@ -182,19 +182,23 @@ fn find_arguments_variables(
         dynamic: DynamicScopes::default(),
         global_code: hir.global_code(),
     };
-    for scope in bound.scopes.iter() {
-        let Some(local) = bound.find_in_table(scope.locals, name) else {
-            continue;
-        };
-        let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
-        let Some(arguments @ Binding::Arguments(_)) = binding else {
-            continue;
-        };
-        for &decl in bound.symbols[local.idx()].decls.iter() {
-            if let Decl::Var(pat) | Decl::Require(pat) = decl
-                && declaration_kind(hir, bound, decl) == DeclarationKind::Var
-            {
-                variables.push((pat, arguments));
+    for (index, scope) in bound.scopes.iter().enumerate() {
+        let appended = scopes.appended_bindings.get(&(ScopeId(index as u32), name));
+        let locals = [
+            bound.find_in_table(scope.locals, name),
+            appended.map(|entry| entry.0),
+        ];
+        for local in locals.into_iter().flatten() {
+            let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
+            let Some(arguments @ Binding::Arguments(_)) = binding else {
+                continue;
+            };
+            for &decl in bound.symbols[local.idx()].decls.iter() {
+                if let Decl::Var(pat) | Decl::Require(pat) = decl
+                    && declaration_kind(hir, bound, decl) == DeclarationKind::Var
+                {
+                    variables.push((pat, arguments));
+                }
             }
         }
     }
@@ -261,17 +265,6 @@ impl ReferencePass<'_, '_> {
             }
             insert_bit(&mut self.references.evaluated_idents, ident.idx());
             let mut found = recent.find(&self.lookup, scope, name, hir[ident].pos);
-            let written = DefinePath {
-                root: DefineRoot::Global(name),
-                members: &[],
-            };
-            if found.binding == Binding::Free
-                && !hir.is_in_known_evaluation(hir[ident].pos)
-                && let Some(in_place) = self.names_in_place.iter().find(|it| it.path == written)
-                && let Some(at_hand) = self.find_name_in_place(scope, in_place, hir[ident].pos)
-            {
-                found = at_hand;
-            }
             if let Binding::Symbol(symbol) = found.binding
                 && taken_out_by_bundler.contains(&symbol)
                 && find_call_of_name(hir, bound, ident).is_none()

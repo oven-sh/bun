@@ -773,18 +773,26 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  // Bun would start a server for a default export with a `fetch`.
+  itBundled("cjs2esm/EntryPointHasOnlyNamedExports", {
+    files: {
+      "/entry.js": `exports.fetch = url => url`,
+    },
+    runtimeFiles: {
+      "/test.js": `import * as out from "./out.js"; console.log(Object.keys(out).join())`,
+    },
+    cjs2esm: true,
+    run: { file: "/test.js", stdout: "fetch" },
+  });
   itBundled("cjs2esm/ModuleExportsRenamingNoDeopt", {
     files: {
       "/entry.js": /* js */ `
-        eval('exports = { xyz: 123 }; module.exports = { xyz: 456 }');
-        let w = () => [module.exports, module.exports.xyz]; // rewrite to exports, exports.xyz
-        let x = () => [exports, exports.xyz];               // keep as is
+        let w = () => [capture(module.exports), capture(module.exports.xyz)];
+        let x = () => [capture(exports), capture(exports.xyz)];
         console.log(JSON.stringify([w(), x()]));
       `,
     },
-    run: {
-      stdout: '[[{"xyz":123},123],[{"xyz":123},123]]',
-    },
+    capture: ["exports", "exports.xyz", "exports", "exports.xyz"],
   });
   itBundled("cjs2esm/ModuleExportsRenamingAssignDeOpt", {
     files: {
@@ -1667,6 +1675,37 @@ describe("bundler", () => {
       stdout: "function",
     },
   });
+  for (const minifySyntax of [false, true]) {
+    // In each of these files `module.exports.a` ends up as 1.
+    const cases = Object.entries({
+      varExports: `module.exports.a = 1; var exports = {}; exports.a = 2`,
+      nestedVarExports: `module.exports.a = 1; { var exports = {} } exports.a = 2`,
+      varModule: `var module = { id: 1, exports: {} }; exports.a = module.id; module.exports.a = 2`,
+      assignedModule: `exports.a = 1; module = { exports: {} }; module.exports.a = 2`,
+      passedModule: `(m => { m.exports = {} })(module); module.exports.a = 1`,
+      evalModule: `eval("module.exports = {}"); module.exports.a = 1`,
+      replacedAfterDeopt: `function f() { module.exports.a = 1 } this.b = 2; module.exports = {}; f()`,
+      unusedThis: `exports.a = 1; this`,
+      proto: `exports.__proto__ = { a: 1 }`,
+      returnAfter: `exports.a = 1; if (!globalThis.never) return; exports.a = 2`,
+      returnBefore: `if (globalThis.never) return; exports.a = 1`,
+      usesArguments: `exports.a = 2; arguments[0].a = 1`,
+      newTarget: `exports.a = new.target ?? 1`,
+      indirectCall: `exports.f = function () { return this === exports ? 2 : 1 }; exports.a = (0, exports.f)()`,
+      indirectAndMethodCall: `exports.f = function () { return this?.f ? 2 : 1 }; exports.b = exports.f(); exports.a = (0, exports.f)()`,
+    });
+    itBundled(`cjs2esm/KeepsCommonJSMeaning${minifySyntax ? "Minify" : ""}`, {
+      files: {
+        "/entry.js": cases
+          .map(([name]) => `import ${name} from "./${name}"; console.log("${name}", ${name}.a)`)
+          .join("\n"),
+        ...Object.fromEntries(cases.map(([name, code]) => [`/${name}.js`, code])),
+      },
+      minifySyntax,
+      bundleWarnings: {},
+      run: { stdout: cases.map(([name]) => `${name} 1`).join("\n") },
+    });
+  }
   // `require()` of a lifted file keeps it in a `__commonJS` wrapper. A call of its own
   // export must not bring an export table for the lifted bindings into the wrapper.
   itBundled("cjs2esm/SelfMethodCallInRequiredFileKeepsExports", {
@@ -2519,6 +2558,21 @@ describe("bundler", () => {
       stdout: "1 2 false",
     },
   });
+  for (const format of ["iife", "cjs"] as const) {
+    itBundled(`cjs2esm/RemovedUseOfRequireKeepsCommonJS-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./is-main.js";
+          import b from "./typeof.js";
+          console.log(a, b);
+        `,
+        "/is-main.js": `if (require.main === module) console.log("main");`,
+        "/typeof.js": `if (typeof require === "function") console.log("require");`,
+      },
+      format,
+      run: { stdout: "require\n{} {}" },
+    });
+  }
   // Module code makes a top-level function declaration lexical, so a `var`
   // with the same name is a SyntaxError there. A function body allows it, so
   // these files keep their `__commonJS` wrapper. In sloppy mode the bundler

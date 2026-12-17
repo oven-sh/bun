@@ -284,7 +284,10 @@ impl Lookup {
 
         let name: &[u8] = &source_map.external_source_names[source_idx];
 
-        if source_map.standalone_module_graph.is_none() && bun_paths::is_absolute(base_filename) {
+        if source_map.standalone_module_graph.is_none()
+            && bun_paths::is_absolute(base_filename)
+            && !bun_core::strings::contains(name, b"://")
+        {
             let path = path_of_source(base_filename, name);
             return Some(bun_core::String::clone_utf8(&path));
         }
@@ -351,6 +354,7 @@ impl Lookup {
 
 /// `source` is an entry of the `sources` of the map for `generated_file`.
 fn path_of_source(generated_file: &[u8], source: &[u8]) -> bun_paths::Path {
+    let source: &[u8] = &crate::url::path_from_source(source);
     let dir = bun_paths::dirname_or_root(generated_file);
     let mut path = bun_paths::Path::resolve(&[dir, &from_portable_rooted(source)]);
     path.copy_trailing_sep_from(source);
@@ -490,15 +494,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(generated_column_delta.value);
-        if generated_column < 0 {
+        let Some(generated_column) = Ordinal::try_from_zero_based(generated_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidGeneratedColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        generated.columns = Ordinal::from_zero_based(generated_column);
+        };
+        generated.columns = generated_column;
 
         remain = &remain[generated_column_delta.start..];
 
@@ -558,15 +562,15 @@ pub fn parse(
             .lines
             .zero_based()
             .wrapping_add(original_line_delta.value);
-        if original_line < 0 {
+        let Some(original_line) = Ordinal::try_from_zero_based(original_line) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalLineValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.lines = Ordinal::from_zero_based(original_line);
+        };
+        original.lines = original_line;
         remain = &remain[original_line_delta.start..];
 
         // Read the original column
@@ -584,15 +588,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(original_column_delta.value);
-        if original_column < 0 {
+        let Some(original_column) = Ordinal::try_from_zero_based(original_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.columns = Ordinal::from_zero_based(original_column);
+        };
+        original.columns = original_column;
         remain = &remain[original_column_delta.start..];
 
         if remain.len() > 0 {

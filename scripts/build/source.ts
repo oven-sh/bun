@@ -187,7 +187,7 @@ export interface SourceGroup {
   link?: boolean;
 }
 
-/** A generator run at build time (WebKit's ruby/python/perl scripts): one `dep_gen` edge that runs `cmd` in `cwd` with `env`. */
+/** A generator run at build time (WebKit's bun/python/perl scripts): one `dep_gen` edge that runs `cmd` in `cwd` with `env`. */
 export interface GenStep {
   kind?: "gen";
   /** Absolute. */

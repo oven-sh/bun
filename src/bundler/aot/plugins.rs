@@ -13,8 +13,8 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
-    ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -34,13 +34,14 @@ enum Pending {
 struct WaiterState {
     pending: Pending,
     answer: Option<Answer>,
+    messages: Vec<Msg>,
 }
 
 #[allow(clippy::large_enum_variant)]
 enum Answer {
     Load(LoadValue),
     Resolve(ResolveValue),
-    ResolveBatch(Vec<ResolveValue>),
+    ResolveBatch(Vec<(ResolveValue, Vec<Msg>)>),
     Drained,
 }
 
@@ -61,6 +62,17 @@ impl PluginWaiter {
         let mut state = self.state.lock();
         self.wake(&mut state);
         state.pending = Pending::DeferNotice;
+    }
+
+    pub(crate) fn with_messages(&self, messages: Vec<Msg>) -> &Self {
+        self.state.lock().messages = messages;
+        self
+    }
+
+    fn log_messages(&self, log: &Log) {
+        for message in self.state.lock().messages.drain(..) {
+            log.add_and_count(message);
+        }
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -130,7 +142,7 @@ impl PluginWaiter {
 }
 
 struct BatchAnswers {
-    values: Vec<ResolveValue>,
+    values: Vec<(ResolveValue, Vec<Msg>)>,
     unanswered: usize,
 }
 
@@ -141,9 +153,9 @@ pub struct ResolveBatch {
 }
 
 impl ResolveBatch {
-    pub(crate) fn answer(&self, place: usize, value: ResolveValue) {
+    pub(crate) fn answer(&self, place: usize, value: ResolveValue, messages: Vec<Msg>) {
         let mut answers = self.answers.lock();
-        answers.values[place] = value;
+        answers.values[place] = (value, messages);
         answers.unanswered -= 1;
         if answers.unanswered > 0 {
             return;
@@ -256,7 +268,7 @@ impl PluginRequests {
         request: &ResolveRequest<'_>,
         log: &mut Log,
     ) -> Result<Resolution, Failed> {
-        if !self.has_resolve_plugin(request.specifier) {
+        if !self.has_resolve_plugin(request) {
             return Ok(Resolution::NotHandled);
         }
 
@@ -270,7 +282,7 @@ impl PluginRequests {
             resolve.dispatch(bundle);
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() }, log);
         self.waiters.lock().release(waiter);
 
         match answer {
@@ -287,7 +299,7 @@ impl PluginRequests {
     ) -> Vec<(Result<Resolution, Failed>, Log)> {
         let places = 0..requests.len();
         let asked: Vec<usize> = places
-            .filter(|&it| self.has_resolve_plugin(requests[it].specifier))
+            .filter(|&it| self.has_resolve_plugin(&requests[it]))
             .collect();
         let mut resolutions: Vec<(Result<Resolution, Failed>, Log)> = (requests.iter())
             .map(|_| (Ok(Resolution::NotHandled), Log::init()))
@@ -298,7 +310,10 @@ impl PluginRequests {
         let waiter = self.waiters.lock().acquire();
         let batch = ResolveBatch {
             answers: Guarded::new(BatchAnswers {
-                values: asked.iter().map(|_| ResolveValue::Pending).collect(),
+                values: asked
+                    .iter()
+                    .map(|_| (ResolveValue::Pending, Vec::new()))
+                    .collect(),
                 unanswered: asked.len(),
             }),
             waiter,
@@ -317,26 +332,35 @@ impl PluginRequests {
             }
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        let answer =
+            unsafe { waiter.as_ref() }.lend_turn(self.completion, PluginWaiter::wait_for_answer);
         self.waiters.lock().release(waiter);
 
         let Answer::ResolveBatch(values) = answer else {
             unreachable!("a batch gets the answers of a batch");
         };
-        for (it, value) in asked.into_iter().zip(values) {
+        for (it, (value, messages)) in asked.into_iter().zip(values) {
             let (resolution, log) = &mut resolutions[it];
+            for message in messages {
+                log.add_and_count(message);
+            }
             *resolution = resolution_from_value(value, log);
         }
         resolutions
     }
 
     // The filters are matched one thread at a time.
-    fn has_resolve_plugin(&self, specifier: &[u8]) -> bool {
+    fn has_resolve_plugin(&self, request: &ResolveRequest<'_>) -> bool {
+        let specifier = request.specifier;
+        let importer_namespace = importer_namespace(request);
+        // `specifiers_matched` is for the importers that are files. Elsewhere a filter with a namespace can match.
+        if importer_namespace != FILE_NAMESPACE {
+            return (self.plugins()).has_resolve_matches(importer_namespace, specifier);
+        }
         if let Some(&is_matched) = self.specifiers_matched.get_ref(specifier) {
             return is_matched;
         }
-        let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
+        let is_matched = (self.plugins()).has_resolve_matches(FILE_NAMESPACE, specifier);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -357,12 +381,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
+            return self.plugins().has_load_matches(&path);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
+        let is_matched = self.plugins().has_load_matches(&path);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -381,6 +405,7 @@ impl PluginRequests {
         let waiter = unsafe { pending.waiter.as_ref() };
         match waiter.lend_turn(self.completion, PluginWaiter::wait) {
             WakeReason::Answered(answer) => {
+                waiter.log_messages(log);
                 self.release_load(pending);
                 loaded_from_value(
                     load_value(answer),
@@ -437,8 +462,10 @@ impl PluginRequests {
         work(unsafe { bundle.0.as_mut() })
     }
 
-    fn wait_for_answer(&self, waiter: &PluginWaiter) -> Answer {
-        waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer)
+    fn wait_for_answer(&self, waiter: &PluginWaiter, log: &Log) -> Answer {
+        let answer = waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer);
+        waiter.log_messages(log);
+        answer
     }
 
     fn post_load(&self, request: &LoadRequest<'_>) -> PendingLoad {
@@ -447,6 +474,7 @@ impl PluginRequests {
             waiter,
             path: self.told_path(request.module).into(),
             namespace: request.module.namespace.into(),
+            with: request.attributes.to_vec(),
         };
         self.with_bundle(|bundle| Box::new(Load::init(bundle, owner)).dispatch(bundle));
         PendingLoad {
@@ -489,11 +517,15 @@ impl PluginRequests {
             file,
         } = entry;
         // SAFETY: the pool owns every waiter until `self` drops.
-        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }));
+        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }, log));
         let (namespace, path) = self.release_load(pending);
         let loaded = loaded_from_value(value, || file, default_loader, log);
         (namespace, path, loaded)
     }
+}
+
+fn importer_namespace<'a>(request: &ResolveRequest<'a>) -> &'a [u8] {
+    importer_namespace_for_plugins(request.importer.namespace, request.is_importer_from_plugin)
 }
 
 /// # Safety
@@ -503,17 +535,22 @@ unsafe fn create_record(
     told_path: &[u8],
 ) -> MiniImportRecord<'static> {
     // SAFETY: by the caller.
-    let (source_file, specifier) = unsafe {
+    let (source_file, resolve_dir, importer_namespace, specifier) = unsafe {
         (
             detach_lifetime(told_path),
+            detach_lifetime(request.resolve_dir.unwrap_or_default()),
+            detach_lifetime(importer_namespace(request)),
             detach_lifetime(request.specifier),
         )
     };
     MiniImportRecord {
         kind: request.kind,
         source_file,
-        namespace: FILE_NAMESPACE,
+        resolve_dir,
+        importer_namespace,
+        importer_suffix: b"",
         specifier,
+        with: request.attributes.to_vec(),
         importer_source_index: u32::MAX,
         import_record_index: 0,
         range: Range::NONE,
@@ -566,6 +603,7 @@ fn loaded_from_value(
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
             origin: SourceOrigin::Plugin,
+            resolve_dir: (!success.resolve_dir.is_empty()).then_some(success.resolve_dir),
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -580,9 +618,7 @@ fn loaded_from_value(
 
 fn record_message(message: Msg, log: &Log) -> Result<(), Failed> {
     let kind = message.kind;
-    log.msgs.push(message);
-    log.errors.update(|n| n + (kind == Kind::Err) as u32);
-    log.warnings.update(|n| n + (kind == Kind::Warn) as u32);
+    log.add_and_count(message);
     if kind == Kind::Err {
         return Err(Failed);
     }
@@ -618,6 +654,7 @@ mod tests {
             path: Box::from(&b"/p/a.ts"[..]),
             namespace: Box::from(namespace),
             external,
+            ..Default::default()
         })
     }
 
@@ -628,7 +665,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File, .. })
                 if &**contents == b"from file"
         )
     }
@@ -772,6 +809,7 @@ mod tests {
         let value = LoadValue::Success(LoadSuccess {
             source_code: Box::from(&b"from plugin"[..]),
             loader: Loader::Json,
+            resolve_dir: Box::default(),
         });
         let loaded = loaded_from_value(
             value,
@@ -781,7 +819,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin, .. })
                 if &*contents == b"from plugin"
         ));
     }

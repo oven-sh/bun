@@ -352,6 +352,11 @@ describe("Bun.Transpiler replMode", () => {
         ["switch (0) { case 0: break; case 1: function f() {} } f", "f"],
         [undefined, undefined],
       ],
+      [
+        "another in a later case",
+        ["switch (0) { case 0: function f() { return 1 } break; case 1: function f() { return 2 } } f()", "f()"],
+        [2, 2],
+      ],
       ["nothing, in a switch, and an assignment", ["switch (1) { case 1: function f() {} } f = 7; f", "f"], [7, 7]],
       [
         "a function",
@@ -410,6 +415,13 @@ describe("Bun.Transpiler replMode", () => {
       }
       expect(values).toEqual(expected);
     });
+  });
+
+  test("a function beside eval in a switch does not hide a variable when minified", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", replMode: true, minify: true });
+    const context = vm.createContext();
+    vm.runInContext(transpiler.transformSync(`switch (1) { case 1: function f() {} eval(""); } f = 5`), context);
+    expect(context.f).toBe(5);
   });
 
   describe("import statements", () => {

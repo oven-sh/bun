@@ -7,7 +7,11 @@ Merge upstream WebKit into `vendor/jsc`, up to the commit in ARGUMENTS (its full
 - `git checkout -b claude/webkit-upgrade-<upstream-short-sha>` (the branch must start with `claude/` for CI)
 - `bun run jsc:merge <commit>`. Keep what it prints: a `git log` of upstream's commits to the engine, and a `git diff` of its CMake files. Any other `git show` or `git diff` of upstream works in the same repository
 - Resolve the conflicts, preserving Bun's changes, and commit. What Bun's code needs in order to follow goes in further commits
-- Read that `git diff`. File lists come from `vendor/jsc`, but `scripts/build/deps/webkit.ts` restates the rest by hand, and nothing checks it: `add_custom_command`s (→ `gen()`), compiler flags (→ `webkitFlags()`), `WEBKIT_OPTION_*` / `SET_AND_EXPOSE_TO_BUILD` (→ `rows`), and the sources of the programs in `shell/CMakeLists.txt` (→ `jscPrograms()`)
+- If upstream changed offlineasm or another Ruby generator (bytecodes, Air opcodes, preferences), make the same change in its TypeScript port. The build runs only the ports, so a change to the Ruby merges without a conflict and does nothing
+  - See what changed: `git diff origin/main... -- 'vendor/jsc/Source/JavaScriptCore/*.rb' 'vendor/jsc/Source/JavaScriptCore/*.erb' vendor/jsc/Source/JavaScriptCore/Scripts/postprocess-asm vendor/jsc/Source/WTF/Scripts/GeneratePreferences.rb ':!*/BytecodeList.rb'` (`BytecodeList.rb` is read as it is)
+  - Port all of it: `offlineasm/x86.rb` → `offlineasm/x86.ts`, and so on (`vendor/jsc/README.md` lists the ports)
+  - `bun vendor/jsc/Tools/Scripts/compare-jsc-generators.ts` (needs `ruby`) has to pass: `jsc:test` runs it too. It does not replace reading the diff, because it misses an instruction that nothing uses yet
+- Read the `git diff` of the CMake files. File lists come from `vendor/jsc`, but `scripts/build/deps/webkit.ts` restates the rest by hand, and nothing checks it: `add_custom_command`s (→ `gen()`), compiler flags (→ `webkitFlags()`), `WEBKIT_OPTION_*` / `SET_AND_EXPOSE_TO_BUILD` (→ `rows`), and the sources of the programs in `shell/CMakeLists.txt` (→ `jscPrograms()`)
 - `bun run jsc:build:debug` builds only the engine and its `jsc` shell
 - While it compiles, in another task review the commits of that `git log`, also for what breaks Bun's changes (above all `aot/`) without a conflict. Write a summary in `webkit-changes.md`
 - `bun run build:local -p '42'` builds Bun from the same objects, and runs it

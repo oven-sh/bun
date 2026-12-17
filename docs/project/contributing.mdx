@@ -25,23 +25,23 @@ Using your system's package manager, install Bun's dependencies:
 <CodeGroup>
 
 ```bash macOS (Homebrew)
-brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool pkg-config rustup-init ruby
+brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool pkg-config rustup-init
 ```
 
 ```bash Ubuntu/Debian
-sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config python3 ruby-full xz-utils
+sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config python3 xz-utils
 ```
 
 ```bash Arch
-sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python rustup sed unzip ruby
+sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python rustup sed unzip
 ```
 
 ```bash Fedora
-sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config python3 ruby perl libatomic-static libstdc++-static sed unzip which libicu-devel
+sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config python3 perl libatomic-static libstdc++-static sed unzip which libicu-devel
 ```
 
 ```bash openSUSE Tumbleweed
-sudo zypper install go cmake automake git icu rustup python3 ruby perl
+sudo zypper install go cmake automake git icu rustup python3 perl
 ```
 
 </CodeGroup>
@@ -276,7 +276,7 @@ A build downloads the compiled engine if one has been published for these source
 
 `bun run jsc:test` runs JavaScriptCore's own tests, and `bun run jsc:merge` merges upstream WebKit. See [`vendor/jsc/README.md`](https://github.com/oven-sh/bun/blob/main/vendor/jsc/README.md).
 
-The default build needs `python3` in your `PATH`. Compiling the engine also needs `ruby` and `perl` (with its `bigint` module).
+The default build needs `python3` in your `PATH`. Compiling the engine also needs `perl` (with its `bigint` module).
 
 ### Building with the system's ICU, or another checkout
 

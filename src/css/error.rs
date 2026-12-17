@@ -312,7 +312,6 @@ pub enum SelectorError<'bump> {
     /// An unsupported pseudo class or pseudo element was encountered.
     unsupported_pseudo_class_or_element(&'bump [u8]),
     unexpected_selector_after_pseudo_element(Token<'bump>),
-    ambiguous_css_module_class(&'bump [u8]),
 }
 
 impl fmt::Display for SelectorError<'_> {
@@ -373,11 +372,6 @@ impl fmt::Display for SelectorError<'_> {
             Self::unexpected_selector_after_pseudo_element(tok) => {
                 write!(f, "Unexpected selector after pseudo-element: {}", tok)
             }
-            Self::ambiguous_css_module_class(name) => write!(
-                f,
-                "CSS module class: '{}' is currently not supported.",
-                BStr::new(name)
-            ),
         }
     }
 }

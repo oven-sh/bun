@@ -1,0 +1,2 @@
+[bun_ast]
+"safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1

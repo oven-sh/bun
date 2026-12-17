@@ -60,6 +60,7 @@
     "jest-extended": "4.0.0",
     "jimp": "1.6.0",
     "jsdom": "25.0.1",
+    "jsdom31": "npm:jsdom@31.2.0",
     "jsonwebtoken": "9.0.2",
     "jws": "4.0.0",
     "lodash": "4.17.21",

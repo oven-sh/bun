@@ -431,19 +431,21 @@ describe("a Dir reads the directory that opendir opened", () => {
 
   // With a `bufferSize` of 1 every read asks the handle of the Dir for its entry. What one read of the operating
   // system gave and a read did not take is there for the next one, whether the thread pool or the caller makes it.
-  it.skipIf(!isLinux).concurrent("goes on where the read before it stopped, on the thread pool or not", async () => {
+  it.concurrent("goes on where the read before it stopped, on the thread pool or not", async () => {
     const tree: Record<string, string> = {};
     for (let i = 0; i < 200; i++) tree[Buffer.alloc(200, "f").toString() + i] = "";
-    using root = tempDir("dir-read-by-read", tree);
-    const dir = await fs.promises.opendir(String(root), { bufferSize: 1 });
-    const seen = [(await dir.read())!.name];
-    for (const name of Object.keys(tree)) fs.unlinkSync(path.join(String(root), name));
+    using root = tempDir("dir-read-by-read", { d: tree });
+    const target = path.join(String(root), "d");
+    await using dir = await fs.promises.opendir(target, { bufferSize: 1 });
+    // The path names another directory from here on: the 200 names can only come from the handle.
+    fs.renameSync(target, path.join(String(root), "moved"));
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "new.txt"), "");
+    const seen: string[] = [];
     let entry: fs.Dirent | null;
-    while ((entry = seen.length % 2 ? await dir.read() : dir.readSync()) !== null) seen.push(entry.name);
-    await dir.close();
-    expect(new Set(seen).size).toBe(seen.length);
-    expect(seen.length).toBeGreaterThan(2);
-    expect(seen.length).toBeLessThan(50);
+    // Two reads on the thread pool, then two by the caller: each kind of read follows itself and the other.
+    while ((entry = seen.length % 4 < 2 ? await dir.read() : dir.readSync()) !== null) seen.push(entry.name);
+    expect(seen.sort()).toEqual(Object.keys(tree).sort());
   });
 
   it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {

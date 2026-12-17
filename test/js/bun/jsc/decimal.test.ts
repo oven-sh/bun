@@ -730,6 +730,18 @@ describe.concurrent("literals, in the front ends", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["const a = 1m; return -a;", "return-(0,1m)"],
+    ["const a = -1m; return -a;", "return-(0,-1m)"],
+    ["const a = [1m]; return -a[0];", "return-(0,1m)"],
+    ["const a = { b: 1m }; return -a.b;", "return-(0,1m)"],
+    ["const a = [-1m]; return a[0] ** 2m;", "return(-1m)**2m"],
+  ])("a constant that is used once and the operator around it stay apart: %s", async (source, expected) => {
+    const { stdout, exitCode } = await transform(`function f() { ${source} }`);
+    expect(stdout).toBe(`function f(){${expected}}`);
+    expect(exitCode).toBe(0);
+  });
+
   test("behind keywords", async () => {
     const source = `export default 1m; async function* f() { yield 1m; await 2m; switch (a) { case 3m: throw 4m; } return 5m; }`;
     const { stdout, exitCode } = await transform(source);

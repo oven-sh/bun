@@ -85,33 +85,22 @@ struct JSONPData {
 
 class JSONRanges {
 public:
-    struct Entry;
-    using Object = HashMap<RefPtr<UniquedStringImpl>, Entry, IdentifierRepHash>;
-    using Array = Vector<Entry>;
-    using Properties = Variant<std::monostate, Object, Array>;
     struct Entry {
-        Entry() = default;
-        Entry(unsigned value, WTF::Range<unsigned> range, Properties&& properties)
-            : value(value)
-            , range(range)
-            , properties(WTF::move(properties))
-        {
-        }
-        Entry(Entry&&) = default;
-        Entry& operator=(Entry&&) = default;
-        ~Entry()
-        {
-            if (!std::holds_alternative<std::monostate>(properties)) [[unlikely]]
-                destroyProperties();
-        }
+        enum class Kind : uint8_t { Primitive, Array, Object };
 
         unsigned value { 0 }; // Where record() put it.
         WTF::Range<unsigned> range;
-        Properties properties;
+        unsigned firstMember { 0 };
+        unsigned numberOfMembers { 0 };
+        Kind kind { Kind::Primitive };
+        bool mayRepeatKeys { false };
+        RefPtr<UniquedStringImpl> key;
+    };
 
-    private:
-        // Without recursion: the source may nest deeper than the stack has room for.
-        void destroyProperties();
+    struct OpenEntry {
+        unsigned value;
+        unsigned begin;
+        unsigned firstPendingMember;
     };
 
     JSONRanges() = default;
@@ -125,16 +114,37 @@ public:
     }
 
     JSValue valueOf(const Entry& entry) const { return m_values.at(entry.value); }
+    std::span<const Entry> membersOf(const Entry& entry) const LIFETIME_BOUND { return m_members.span().subspan(entry.firstMember, entry.numberOfMembers); }
+    const Entry* findMember(const Entry& object, unsigned expectedIndex, UniquedStringImpl* key) const LIFETIME_BOUND;
 
-    void setRoot(Entry root)
+    OpenEntry open(JSValue arrayOrObject, unsigned begin) { return { record(arrayOrObject), begin, static_cast<unsigned>(m_pendingMembers.size()) }; }
+    [[nodiscard]] bool tryAppendMember(Entry&& member) { return m_pendingMembers.tryAppend(WTF::move(member)); }
+    [[nodiscard]] bool tryClose(const OpenEntry&, unsigned end, Entry& closed);
+
+    void setRoot(Entry&& root)
     {
         m_root = WTF::move(root);
     }
 
 private:
+    using IndexOfKeys = HashMap<RefPtr<UniquedStringImpl>, unsigned, IdentifierRepHash>;
+
+    const Entry* findMemberSlow(const Entry& object, UniquedStringImpl* key) const;
+
     Entry m_root { };
+    Vector<Entry> m_members;
+    Vector<Entry> m_pendingMembers;
     MarkedArgumentBuffer m_values;
+    mutable HashMap<const Entry*, std::unique_ptr<IndexOfKeys>> m_indexesOfKeys;
 };
+
+inline const JSONRanges::Entry* JSONRanges::findMember(const Entry& object, unsigned expectedIndex, UniquedStringImpl* key) const
+{
+    std::span members = membersOf(object);
+    if (!object.mayRepeatKeys && expectedIndex < members.size() && members[expectedIndex].key == key) [[likely]]
+        return &members[expectedIndex];
+    return findMemberSlow(object, key);
+}
 
 
 template<typename CharacterType> struct LiteralParserToken {
@@ -410,7 +420,7 @@ private:
     MarkedArgumentBuffer m_elementStack;
     Vector<ParserState, 16, UnsafeVectorOverflow> m_stateStack;
     Vector<Identifier, 16, UnsafeVectorOverflow> m_identifierStack;
-    Vector<JSONRanges::Entry, 8> m_rangesStack;
+    Vector<JSONRanges::OpenEntry, 8> m_rangesStack;
 };
 
 JSValue tryEvalAsJSON(JSGlobalObject*, StringView, CodeBlock*);

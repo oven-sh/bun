@@ -8375,11 +8375,14 @@ Reference Walker::valueEnteringLoop(const OpenLoop& loop, Reference reference) c
     ValueID name = reference.id();
     while (conversionsOfForm.contains(m_code.at(name).opcode) || valuePreservingOpcodes.contains(m_code.at(name).opcode))
         name = m_code.at(name).operand(0);
+    ValueID named = name;
     if (!m_mergedHeaderObjects.isEmpty())
         name = parameterOfHeaderAllocation(loop.head, name);
     size_t place = std::ranges::find(parameters, name) - parameters.begin();
-    if (place >= loop.recordsEntering().size())
-        return reference;
+    if (place >= loop.recordsEntering().size()) {
+        bool isNarrowedInLoop = reference.id().index() >= loop.firstRecord && named.index() < loop.firstRecord;
+        return isNarrowedInLoop ? referenceTo(named) : reference;
+    }
     ValueID entering = loop.recordsEntering()[place];
     return m_code.isConstant(entering) ? Reference::constant(entering) : Reference::value(entering);
 }

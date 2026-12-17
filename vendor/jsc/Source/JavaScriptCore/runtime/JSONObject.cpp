@@ -4386,12 +4386,12 @@ private:
 
         JSObject* context = nullptr;
         if (m_sourceRanges) {
-            context = constructEmptyObject(m_globalObject);
             if (range && !unfiltered.isObject()) {
                 JSString* substring = jsSubstring(m_globalObject, m_source, range->range.begin(), range->range.distance());
                 RETURN_IF_EXCEPTION(scope, { });
-                context->putDirect(vm, vm.propertyNames->source, substring);
-            }
+                context = createContext(vm, substring);
+            } else
+                context = constructEmptyObject(m_globalObject);
         }
 
         auto args = WTF::toArray<EncodedJSValue>({
@@ -4402,11 +4402,29 @@ private:
         RELEASE_AND_RETURN(scope, call(m_globalObject, m_function, m_callData, thisObj, ArgList { args.data(), context ? 3u : 2u }));
     }
 
+    JSObject* createContext(VM& vm, JSString* source)
+    {
+        if (m_structureOfContext) [[likely]] {
+            JSObject* context = constructEmptyObject(vm, m_structureOfContext);
+            context->putDirectOffset(vm, m_offsetOfSource, source);
+            return context;
+        }
+        JSObject* context = constructEmptyObject(m_globalObject);
+        context->putDirect(vm, vm.propertyNames->source, source);
+        if (Structure* structure = context->structure(); !structure->isDictionary()) {
+            m_structureOfContext = structure;
+            m_offsetOfSource = context->getDirectOffset(vm, vm.propertyNames->source);
+        }
+        return context;
+    }
+
     friend class Holder;
 
     JSGlobalObject* m_globalObject;
     JSString* m_source;
     JSObject* m_function;
+    Structure* m_structureOfContext { nullptr };
+    PropertyOffset m_offsetOfSource { invalidOffset };
     CallData m_callData;
     const JSONRanges* m_sourceRanges;
 };
@@ -4446,7 +4464,7 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
                 markedStack.appendWithCrashOnOverflow(array);
                 if (m_sourceRanges) {
                     if (inValueRange) {
-                        if (!std::holds_alternative<JSONRanges::Array>(inValueRange->properties))
+                        if (inValueRange->kind != JSONRanges::Entry::Kind::Array)
                             inValueRange = nullptr;
                     }
                     entryStack.append(inValueRange);
@@ -4486,11 +4504,11 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
 
                 if (m_sourceRanges) {
                     if (auto* last = entryStack.last()) {
-                        auto& arrayRangeVector = std::get<JSONRanges::Array>(last->properties);
-                        if (index >= arrayRangeVector.size())
+                        std::span members = m_sourceRanges->membersOf(*last);
+                        if (index >= members.size())
                             inValueRange = nullptr;
                         else {
-                            inValueRange = &arrayRangeVector[index];
+                            inValueRange = &members[index];
                             bool isSameValue = sameValue(m_globalObject, m_sourceRanges->valueOf(*inValueRange), inValue);
                             RETURN_IF_EXCEPTION(scope, { });
                             if (!isSameValue)
@@ -4532,7 +4550,7 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
                 markedStack.appendWithCrashOnOverflow(object);
                 if (m_sourceRanges) {
                     if (inValueRange) {
-                        if (!std::holds_alternative<JSONRanges::Object>(inValueRange->properties))
+                        if (inValueRange->kind != JSONRanges::Entry::Kind::Object)
                             inValueRange = nullptr;
                     }
                     entryStack.append(inValueRange);
@@ -4563,15 +4581,13 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
 
                 if (m_sourceRanges) {
                     if (auto* last = entryStack.last()) {
-                        auto iterator = std::get<JSONRanges::Object>(last->properties).find(properties[index].impl());
-                        if (iterator != std::get<JSONRanges::Object>(last->properties).end()) {
-                            inValueRange = &iterator->value;
+                        inValueRange = m_sourceRanges->findMember(*last, index, properties[index].impl());
+                        if (inValueRange) {
                             bool isSameValue = sameValue(m_globalObject, m_sourceRanges->valueOf(*inValueRange), inValue);
                             RETURN_IF_EXCEPTION(scope, { });
                             if (!isSameValue)
                                 inValueRange = nullptr;
-                        } else
-                            inValueRange = nullptr;
+                        }
                     } else
                         inValueRange = nullptr;
                 }

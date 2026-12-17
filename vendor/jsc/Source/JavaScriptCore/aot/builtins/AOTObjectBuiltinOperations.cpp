@@ -1022,7 +1022,7 @@ extern "C" JS_EXPORT_PRIVATE JSC::EncodedJSValue SYSV_ABI AOT__definePropertiesF
     if (describedElsewhere || !AOT::hasOrdinaryOwnProperties(target) || AOT::mayChangeDescriptors(vm, globalObject->objectPrototype())) [[unlikely]] {
         JSValue descriptors = describedElsewhere ? describedElsewhere->getInternalField(0) : objectConstructorGetOwnPropertyDescriptors(globalObject, source);
         RETURN_IF_EXCEPTION(scope, { });
-        RELEASE_AND_RETURN(scope, JSValue::encode(AOT::callInEngine(AOT::Instance::of(globalObject), AOT::Builtins::ObjectDefineProperties, target, descriptors)));
+        RELEASE_AND_RETURN(scope, JSValue::encode(objectDefineProperties(globalObject, target, asObject(descriptors))));
     }
 
     EnsureStillAliveScope sourceScope(source);

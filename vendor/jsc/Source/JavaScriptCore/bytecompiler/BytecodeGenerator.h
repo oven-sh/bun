@@ -52,6 +52,7 @@
 #include "UnlinkedCodeBlock.h"
 #include "UnlinkedCodeBlockGenerator.h"
 #include <functional>
+#include <wtf/Box.h>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/HashFunctions.h>
 #include <wtf/SegmentedVector.h>
@@ -825,7 +826,7 @@ namespace JSC {
         // Returns the number of frame slots the body needs in its generator object.
         unsigned emitNewGeneratorBodyFunction(RegisterID* dst, FuncExprNode* body);
         void emitCreateGeneratorObject(unsigned numberOfFrameSlots);
-        void emitThrowAsyncFunctionBodyErrorIfNeeded();
+        void emitResizeAsyncFunctionGeneratorIfNeeded(const JSTextPosition& divot);
         RegisterID* emitInstanceFieldInitializationIfNeeded(RegisterID* dst, RegisterID* constructor, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd);
         void emitTDZCheck(RegisterID* target);
         void emitTDZCheck(RegisterID* target, const Variable&);
@@ -1333,7 +1334,7 @@ namespace JSC {
 
             auto optionalVariablesUnderTDZ = getVariablesUnderTDZ();
             Vector<Identifier> generatorOrAsyncWrapperFunctionParameterNames;
-            std::optional<PrivateNameEnvironment> parentPrivateNameEnvironment = getAvailablePrivateAccessNames();
+            Box<PrivateNameEnvironment> parentPrivateNameEnvironment = getAvailablePrivateAccessNames();
 
             // FIXME: These flags, ParserModes and propagation to XXXCodeBlocks should be reorganized.
             // https://bugs.webkit.org/show_bug.cgi?id=151547
@@ -1355,7 +1356,7 @@ namespace JSC {
 
         RefPtr<TDZEnvironmentLink> getVariablesUnderTDZ();
         Vector<Identifier> getParameterNames() const;
-        std::optional<PrivateNameEnvironment> getAvailablePrivateAccessNames();
+        Box<PrivateNameEnvironment> getAvailablePrivateAccessNames();
 
         RegisterID* emitSuperConstructVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
 
@@ -1472,6 +1473,7 @@ namespace JSC {
         const FixedVector<Identifier>* m_generatorOrAsyncWrapperFunctionParameterNames { nullptr };
         Vector<TDZStackEntry> m_TDZStack;
         Vector<PrivateNameEnvironment> m_privateNamesStack;
+        Box<PrivateNameEnvironment> m_availablePrivateAccessNames;
         Vector<RefPtr<RegisterID>> m_privateNameRegisters;
         Vector<UniquedStringImpl*, maxPrivateNameRegisters> m_loadedPrivateNames;
         std::optional<size_t> m_varScopeLexicalScopeStackIndex;
@@ -1572,7 +1574,7 @@ namespace JSC {
         bool m_usesExceptions { false };
         bool m_expressionTooDeep { false };
         ParserError m_generatorBodyError;
-        ParserError m_asyncFunctionBodyError;
+        bool m_needsToResizeAsyncFunctionGenerator { false };
         bool m_isBuiltinFunction { false };
 #if USE(BUN_JSC_ADDITIONS)
         bool m_isPrivateBuiltinFunction { false };

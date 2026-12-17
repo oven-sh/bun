@@ -2613,6 +2613,17 @@ static JSArray* tryCreateAtomList(JSGlobalObject* globalObject, VM& vm, StringVi
     return JSArray::createWithButterfly(vm, nullptr, globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous), butterfly->toButterfly());
 }
 
+static ALWAYS_INLINE bool wasNameSplitLast(JSGlobalObject* globalObject, const StringImpl& name)
+{
+    auto& names = State::of(globalObject).namesSplitLast;
+    auto& [last, lastButOne] = names[name.hash() % names.size()];
+    if (last == &name)
+        return true;
+    bool wasLastButOne = lastButOne == &name;
+    lastButOne = std::exchange(last, &name);
+    return wasLastButOne;
+}
+
 static JSArray* trySplitAtPlainText(JSGlobalObject* globalObject, VM& vm, JSString* string, JSString* separator, uint32_t limit)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2638,6 +2649,11 @@ static JSArray* trySplitAtPlainText(JSGlobalObject* globalObject, VM& vm, JSStri
         if (impl->isAtom() && !entersCache)
             return nullptr;
         subjectIsLiteral = canBeCached;
+        if (entersCache && impl->isAtom() && !wasNameSplitLast(globalObject, *impl)) {
+            countEvent(vm, RuntimeCounterID::NamesSplitForTheFirstTime);
+            entersCache = false;
+            subjectIsLiteral = false;
+        }
     } else if (canBeCached && StringSplitCache::canBeRepeatedText(impl) && StringSplitCache::wasSplitRecently(*impl)) {
         auto* cache = vm.stringSplitCache();
         if (auto* butterfly = cache ? cache->getForKeys(impl, separatorImpl) : nullptr) {

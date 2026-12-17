@@ -3706,8 +3706,6 @@ bool Walker::runTrialVisits(BlockID inputHead, std::span<const Reference> enteri
             forgetValuesOfLoop(inputHead);
             if (frameOfLoop.duplicatedValues) {
                 forgetNamesOfWay(frameOfLoop);
-                frameOfLoop.duplicatedValues->namesOfWay = namesReadBeforeLoop;
-                frameOfLoop.duplicatedValues->blockThatWayEnters = inputHead;
                 Vector<std::pair<ValueID, Reference>, 4> boundInFront;
                 for (size_t logged = snapshot.numberOfBindings; logged < m_bindings.size(); ++logged) {
                     const Binding& binding = m_bindings[logged];
@@ -3719,6 +3717,8 @@ bool Walker::runTrialVisits(BlockID inputHead, std::span<const Reference> enteri
                     if (frameOfLoop.references[value.index()] != name)
                         bind(value, name);
                 }
+                frameOfLoop.duplicatedValues->namesOfWay = namesReadBeforeLoop;
+                frameOfLoop.duplicatedValues->blockThatWayEnters = inputHead;
             }
             inputBlock(frameIndex, inputHead).firstNarrowerName = narrowerNamesAtHead;
             m_block = unswitchPreheader;

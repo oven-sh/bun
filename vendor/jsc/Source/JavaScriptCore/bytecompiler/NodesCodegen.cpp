@@ -5779,7 +5779,7 @@ void FunctionNode::emitBytecode(BytecodeGenerator& generator, RegisterID*)
         Ref<Label> driveLabel = generator.newLabel();
 
         TryData* tryData = generator.pushTry(tryStartLabel.get(), catchLabel.get(), HandlerType::SynthesizedCatch);
-        generator.emitThrowAsyncFunctionBodyErrorIfNeeded();
+        generator.emitResizeAsyncFunctionGeneratorIfNeeded(divot);
 
         RefPtr<RegisterID> nextResult = generator.newTemporary();
         {

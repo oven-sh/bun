@@ -1789,13 +1789,18 @@ Reference Walker::strikeCarriedField(uint32_t slot)
     return { };
 }
 
-Reference Walker::readCarriedField(const Draft& read, FieldReference field, bool isFilledEverywhere)
+Reference Walker::readCarriedField(const Draft& read, FieldReference field)
+{
+    return readCarriedField(read, field, scopedLambda<bool()>([] { return true; }));
+}
+
+Reference Walker::readCarriedField(const Draft& read, FieldReference field, NOESCAPE const ScopedLambda<bool()>& isFilledEverywhere)
 {
     std::optional<uint32_t> slot = findCarriedField(read.objectOperand(), read.key(), field, { });
     if (!slot)
         return { };
     uint32_t place = *innermostOpenLoop();
-    if (!isFilledEverywhere && !findKnown(*this, *m_openLoops[place].stateAtHeader, KnownNote::FilledSlot, read.objectOperand(), { }, read.key().bits()))
+    if (!findKnown(*this, *m_openLoops[place].stateAtHeader, KnownNote::FilledSlot, read.objectOperand(), { }, read.key().bits()) && !isFilledEverywhere())
         return strikeCarriedField(*slot);
     WalkState stateOfIteration = std::exchange(m_state, WalkState(*m_openLoops[place].stateAtHeader));
     Reference first = buildInFrontOfOpenLoop(place, Draft(read));

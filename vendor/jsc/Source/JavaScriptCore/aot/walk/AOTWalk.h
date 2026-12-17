@@ -2202,7 +2202,8 @@ public:
     void noteScopeAllocatedBefore(TypeID, uint32_t loop);
     void noteUnfilledSlot(Reference object, PropertyKeyID);
     void requestCarriedField(Reference object, PropertyKeyID, Reference before, VariableID staticField = { }, Reference stored = { });
-    Reference readCarriedField(const Draft& read, FieldReference, bool isFilledEverywhere = true);
+    Reference readCarriedField(const Draft& read, FieldReference);
+    Reference readCarriedField(const Draft& read, FieldReference, NOESCAPE const ScopedLambda<bool()>& isFilledEverywhere);
     void noteSlotReadOnEveryIteration(Reference object, Reference read);
     std::optional<uint32_t> findCarriedField(Reference) const;
     bool isCarriedField(Reference value) const { return findCarriedField(value).has_value(); }
@@ -5777,7 +5778,6 @@ bool isConstantOfFile(const Program&, const Plan&, const Code&, ValueID object);
 struct FilledSlot {
     FieldReference place;
     LayoutSetID receivers;
-    bool isFilledByEveryConstruction { true };
 };
 std::optional<FilledSlot> findFilledSlot(Walker&, TypeID typeOfObject, PropertyKeyID);
 std::optional<FilledSlot> findFilledSlotOf(Walker&, Reference object, PropertyKeyID);

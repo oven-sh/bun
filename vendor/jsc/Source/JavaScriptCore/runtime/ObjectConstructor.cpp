@@ -1246,6 +1246,13 @@ static JSValue defineProperties(JSGlobalObject* globalObject, JSObject* object, 
     return object;
 }
 
+#if ENABLE(AOT)
+JSValue objectDefineProperties(JSGlobalObject* globalObject, JSObject* target, JSObject* properties)
+{
+    return defineProperties(globalObject, target, properties);
+}
+#endif
+
 JSC_DEFINE_HOST_FUNCTION(objectConstructorDefineProperties, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();

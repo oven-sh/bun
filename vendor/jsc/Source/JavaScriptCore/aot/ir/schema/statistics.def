@@ -301,7 +301,7 @@ enum RuntimeCounterID {
     PredictedRegExpsCreated PredictedRegExpsGivenCode RegExpLiteralsGivenCode RegExpPatternsFoundInImage
     InterpretedGlobalCode InterpretedEvalCode InterpretedFunctionCode InterpretedModuleCode
     DirectEvalsParsed
-    ImageStringsKeptOutOfSplitCache
+    ImageStringsKeptOutOfSplitCache NamesSplitForTheFirstTime
     ReturnAddressTraceFallbacks
     ModulesScannedForRequireCache ModulesScannedForEvaluationStatus ModulesScannedForPendingCycles RecordsForStatesOfLoads ModuleLinkWalksCreated RequestsScannedForRunningFiles ThrowStackTracesCaptured StackWalksToCompiledFrames
     GraphsDeferredForImports DeferredGraphsResumed

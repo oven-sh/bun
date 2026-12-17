@@ -227,6 +227,7 @@ struct State {
     std::unique_ptr<std::array<PrefetchedRows, maxPrefetchingLoops>> prefetchedRows;
     WideCharacterStrings wideCharacterStrings { };
     std::array<JSString*, 64> textsOfFewStrings { };
+    std::array<std::array<const StringImpl*, 2>, 64> namesSplitLast { };
     std::unique_ptr<ImmortalCells> immortalCells;
     JSObject* objectThatHoldsUndefined { nullptr };
     std::unique_ptr<ProgramStrings> strings;

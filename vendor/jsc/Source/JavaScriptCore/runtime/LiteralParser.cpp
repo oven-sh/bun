@@ -2489,24 +2489,46 @@ JSValue LiteralParser<CharType, reviverMode>::parseRecursively(VM& vm, uint8_t* 
     return array;
 }
 
-void JSONRanges::Entry::destroyProperties()
+const JSONRanges::Entry* JSONRanges::findMemberSlow(const Entry& object, UniquedStringImpl* key) const
 {
-    Vector<Properties, 8> nested;
-    nested.append(std::exchange(properties, Properties { }));
-    auto takeFrom = [&](Entry& entry) {
-        if (!std::holds_alternative<std::monostate>(entry.properties))
-            nested.append(std::exchange(entry.properties, Properties { }));
-    };
-    while (!nested.isEmpty()) {
-        Properties current = nested.takeLast();
-        if (auto* array = std::get_if<Array>(&current)) {
-            for (Entry& entry : *array)
-                takeFrom(entry);
-        } else if (auto* object = std::get_if<Object>(&current)) {
-            for (Entry& entry : object->values())
-                takeFrom(entry);
+    constexpr unsigned mostMembersWithoutIndex = 16;
+    std::span members = membersOf(object);
+    if (members.size() <= mostMembersWithoutIndex) {
+        for (size_t index = members.size(); index--;) {
+            if (members[index].key == key)
+                return &members[index];
         }
+        return nullptr;
     }
+    auto& indexOfKeys = m_indexesOfKeys.ensure(&object, [&] {
+        auto result = makeUnique<IndexOfKeys>();
+        for (unsigned index = 0; index < members.size(); ++index)
+            result->set(members[index].key, index);
+        return result;
+    }).iterator->value;
+    auto found = indexOfKeys->find(key);
+    return found == indexOfKeys->end() ? nullptr : &members[found->value];
+}
+
+bool JSONRanges::tryClose(const OpenEntry& open, unsigned end, Entry& closed)
+{
+    JSObject* object = asObject(m_values.at(open.value));
+    std::span members = m_pendingMembers.mutableSpan().subspan(open.firstPendingMember);
+    bool isArray = isJSArray(object);
+    closed = Entry {
+        .value = open.value,
+        .range = { open.begin, end },
+        .firstMember = static_cast<unsigned>(m_members.size()),
+        .numberOfMembers = static_cast<unsigned>(members.size()),
+        .kind = isArray ? Entry::Kind::Array : Entry::Kind::Object,
+        .mayRepeatKeys = !isArray && object->structure()->inlineSize() + object->structure()->outOfLineSize() != members.size(),
+    };
+    for (Entry& member : members) {
+        if (!m_members.tryAppend(WTF::move(member))) [[unlikely]]
+            return false;
+    }
+    m_pendingMembers.shrink(open.firstPendingMember);
+    return true;
 }
 
 constexpr unsigned maximumRangesStackRecursion = 4500;
@@ -2534,11 +2556,7 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                         return throwStackOverflowError(m_globalObject, scope);
 
                     unsigned startOffset = static_cast<unsigned>(m_lexer.currentTokenStart() - m_lexer.start());
-                    m_rangesStack.append({
-                        sourceRanges->record(array),
-                        WTF::Range<unsigned> { startOffset },
-                        JSONRanges::Array { }
-                    });
+                    m_rangesStack.append(sourceRanges->open(array, startOffset));
                 }
             }
         }
@@ -2552,10 +2570,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                     return { };
                 }
                 if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                    if (sourceRanges) {
-                        auto entry = m_rangesStack.takeLast();
-                        entry.range = { entry.range.begin(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()) };
-                        lastValueRange = WTF::move(entry);
+                    if (sourceRanges && !sourceRanges->tryClose(m_rangesStack.takeLast(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()), lastValueRange)) [[unlikely]] {
+                        throwOutOfMemoryError(m_globalObject, scope);
+                        return { };
                     }
                 }
                 m_lexer.next();
@@ -2571,7 +2588,7 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
             array->putDirectIndex(m_globalObject, array->length(), lastValue);
             RETURN_IF_EXCEPTION(scope, { });
             if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                if (sourceRanges && !std::get<JSONRanges::Array>(m_rangesStack.last().properties).tryAppend(WTF::move(lastValueRange))) [[unlikely]] {
+                if (sourceRanges && !sourceRanges->tryAppendMember(WTF::move(lastValueRange))) [[unlikely]] {
                     throwOutOfMemoryError(m_globalObject, scope);
                     return { };
                 }
@@ -2586,10 +2603,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
             }
             
             if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                if (sourceRanges) {
-                    auto entry = m_rangesStack.takeLast();
-                    entry.range = { entry.range.begin(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()) };
-                    lastValueRange = WTF::move(entry);
+                if (sourceRanges && !sourceRanges->tryClose(m_rangesStack.takeLast(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()), lastValueRange)) [[unlikely]] {
+                    throwOutOfMemoryError(m_globalObject, scope);
+                    return { };
                 }
             }
             m_lexer.next();
@@ -2607,11 +2623,7 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                         return throwStackOverflowError(m_globalObject, scope);
 
                     unsigned startOffset = static_cast<unsigned>(m_lexer.currentTokenStart() - m_lexer.start());
-                    m_rangesStack.append({
-                        sourceRanges->record(object),
-                        WTF::Range<unsigned> { startOffset },
-                        JSONRanges::Object { }
-                    });
+                    m_rangesStack.append(sourceRanges->open(object, startOffset));
                 }
             }
 
@@ -2665,14 +2677,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                             object->putDirect(vm, ident, primitive);
 
                         if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                            if (sourceRanges) {
-                                std::get<JSONRanges::Object>(m_rangesStack.last().properties).set(
-                                    ident.impl(),
-                                    JSONRanges::Entry {
-                                        sourceRanges->record(primitive),
-                                        propertyRange,
-                                        { }
-                                    });
+                            if (sourceRanges && !sourceRanges->tryAppendMember({ .value = sourceRanges->record(primitive), .range = propertyRange, .key = ident.impl() })) [[unlikely]] {
+                                throwOutOfMemoryError(m_globalObject, scope);
+                                return { };
                             }
                         }
                     }
@@ -2693,10 +2700,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                 }
 
                 if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                    if (sourceRanges) {
-                        auto entry = m_rangesStack.takeLast();
-                        entry.range = { entry.range.begin(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()) };
-                        lastValueRange = WTF::move(entry);
+                    if (sourceRanges && !sourceRanges->tryClose(m_rangesStack.takeLast(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()), lastValueRange)) [[unlikely]] {
+                        throwOutOfMemoryError(m_globalObject, scope);
+                        return { };
                     }
                 }
                 m_lexer.next();
@@ -2710,10 +2716,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
             }
 
             if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                if (sourceRanges) {
-                    auto entry = m_rangesStack.takeLast();
-                    entry.range = { entry.range.begin(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()) };
-                    lastValueRange = WTF::move(entry);
+                if (sourceRanges && !sourceRanges->tryClose(m_rangesStack.takeLast(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()), lastValueRange)) [[unlikely]] {
+                    throwOutOfMemoryError(m_globalObject, scope);
+                    return { };
                 }
             }
             m_lexer.next();
@@ -2760,8 +2765,13 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
                     object->putDirect(vm, ident, lastValue);
 
                 if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                    if (sourceRanges)
-                        std::get<JSONRanges::Object>(m_rangesStack.last().properties).set(ident.impl(), WTF::move(lastValueRange));
+                    if (sourceRanges) {
+                        lastValueRange.key = ident.impl();
+                        if (!sourceRanges->tryAppendMember(WTF::move(lastValueRange))) [[unlikely]] {
+                            throwOutOfMemoryError(m_globalObject, scope);
+                            return { };
+                        }
+                    }
                 }
             }
             if (m_lexer.currentToken()->type == TokComma)
@@ -2772,10 +2782,9 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
             }
 
             if constexpr (reviverMode == JSONReviverMode::Enabled) {
-                if (sourceRanges) {
-                    auto entry = m_rangesStack.takeLast();
-                    entry.range = { entry.range.begin(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()) };
-                    lastValueRange = WTF::move(entry);
+                if (sourceRanges && !sourceRanges->tryClose(m_rangesStack.takeLast(), static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start()), lastValueRange)) [[unlikely]] {
+                    throwOutOfMemoryError(m_globalObject, scope);
+                    return { };
                 }
             }
             m_lexer.next();
@@ -2793,12 +2802,10 @@ JSValue LiteralParser<CharType, reviverMode>::parse(VM& vm, ParserState initialS
             if constexpr (reviverMode == JSONReviverMode::Enabled) {
                 if (sourceRanges) {
                     lastValueRange = JSONRanges::Entry {
-                        0,
-                        {
+                        .range = {
                             static_cast<unsigned>(m_lexer.currentTokenStart() - m_lexer.start()),
                             static_cast<unsigned>(m_lexer.currentTokenEnd() - m_lexer.start())
                         },
-                        { }
                     };
                 }
             }

@@ -864,7 +864,7 @@ public:
 
     EncoderStringTable* LEGACY_NODELETE externalStrings() { return m_externalStrings; }
 
-    // Every function nested in a class with private names carries a copy of the class's private-name environment; the
+    // Every function nested in a class with private names has the class's private-name environment; the
     // encoded entries are written once per distinct environment and shared.
     struct SharedPrivateNameEnvironment {
         unsigned hash;
@@ -3821,7 +3821,7 @@ public:
             header |= HasWrapperParameterNames;
         if (!rareData.m_classElementDefinitions.isEmpty())
             header |= HasClassElementDefinitions;
-        if (!rareData.m_parentPrivateNameEnvironment.isEmpty())
+        if (rareData.m_parentPrivateNameEnvironment)
             header |= HasParentPrivateNameEnvironment;
         return header;
     }
@@ -3858,7 +3858,7 @@ public:
         if (m_header & HasParentPrivateNameEnvironment) {
             auto* environment = new (p) CachedPrivateNameEnvironment();
             p += sizeof(*environment);
-            environment->encodeShared(encoder, rareData.m_parentPrivateNameEnvironment);
+            environment->encodeShared(encoder, *rareData.m_parentPrivateNameEnvironment);
         }
         if (m_header & HasClassSource) {
             VarintWriter writer = packClassSource(rareData.m_classSource);
@@ -3873,8 +3873,10 @@ public:
             reinterpret_cast<const CachedVector<CachedIdentifier>*>(p)->decode(decoder, rareData->m_generatorOrAsyncWrapperFunctionParameterNames);
         if (auto* p = tailField(HasClassElementDefinitions))
             reinterpret_cast<const CachedVector<CachedClassElementDefinition>*>(p)->decode(decoder, rareData->m_classElementDefinitions);
-        if (auto* p = tailField(HasParentPrivateNameEnvironment))
-            reinterpret_cast<const CachedPrivateNameEnvironment*>(p)->decode(decoder, rareData->m_parentPrivateNameEnvironment);
+        if (auto* p = tailField(HasParentPrivateNameEnvironment)) {
+            rareData->m_parentPrivateNameEnvironment = Box<PrivateNameEnvironment>::create();
+            reinterpret_cast<const CachedPrivateNameEnvironment*>(p)->decode(decoder, *rareData->m_parentPrivateNameEnvironment);
+        }
         if (auto* p = tailField(HasClassSource)) {
             VarintReader reader(p);
             SourceCode& source = rareData->m_classSource;

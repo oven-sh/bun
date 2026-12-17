@@ -120,6 +120,7 @@ static bool propagateStackState(const FlatProgram& program, unsigned index, Stac
     case Kind::Set:
     case Kind::SetCount:
     case Kind::PossessiveRun:
+    case Kind::UnguardedRun:
     case Kind::CapturedRun:
     case Kind::CaptureStart:
     case Kind::CaptureEnd:

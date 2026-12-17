@@ -26,10 +26,14 @@
 #include "config.h"
 #include "JSAsyncFunctionGenerator.h"
 
+#include "AOTRemovableFeature.h"
+#include "BytecodeGeneratorification.h"
 #include "BytecodeStructs.h"
 #include "CodeBlock.h"
+#include "FunctionCodeBlock.h"
 #include "JSCInlines.h"
 #include "JSInternalFieldObjectImplInlines.h"
+#include "VMTrapsInlines.h"
 
 namespace JSC {
 
@@ -100,5 +104,29 @@ void JSAsyncFunctionGenerator::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 
 DEFINE_VISIT_CHILDREN(JSAsyncFunctionGenerator);
+
+JSC_DEFINE_HOST_FUNCTION(resizeAsyncFunctionGenerator, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    JSC_REMOVABLE_HOST_FUNCTION_DEFINITION(Interpreter, resizeAsyncFunctionGenerator);
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto* generator = uncheckedDowncast<JSAsyncFunctionGenerator>(callFrame->uncheckedArgument(0));
+    auto* body = uncheckedDowncast<JSFunction>(generator->next());
+
+    auto& numberOfFrameSlots = body->jsExecutable()->cachedNumberOfGeneratorFrameSlots();
+    if (!numberOfFrameSlots) {
+        DeferTraps deferTraps(vm);
+        CodeBlock* codeBlock = nullptr;
+        body->jsExecutable()->prepareForExecution<FunctionExecutable>(vm, body, body->scope(), CodeSpecializationKind::CodeForCall, codeBlock);
+        RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
+        numberOfFrameSlots = numberOfGeneratorFrameSlots(codeBlock->unlinkedCodeBlock());
+    }
+
+    auto* result = JSAsyncFunctionGenerator::create(vm, generator->structure(), *numberOfFrameSlots);
+    for (unsigned index = 0; index < JSAsyncFunctionGenerator::numberOfInternalFields; ++index)
+        result->internalField(index).set(vm, result, generator->internalField(index).get());
+    return JSValue::encode(result);
+}
 
 } // namespace JSC

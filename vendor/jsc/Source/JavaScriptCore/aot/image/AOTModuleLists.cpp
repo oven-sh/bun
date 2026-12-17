@@ -329,9 +329,23 @@ static void forEachModuleWithForms(const Typed::Program& program, NOESCAPE const
     if (pathsWithForms.isEmpty())
         return;
     AOT::sort(pathsWithForms, precedes);
+    Vector<std::span<const uint8_t>> filesWithForms;
     for (uint32_t index = 0; index < program.modules.size(); ++index) {
-        if (std::ranges::binary_search(pathsWithForms, program.string(program.modules[index].path), precedes))
+        std::span<const uint8_t> path = program.string(program.modules[index].path);
+        if (std::ranges::binary_search(pathsWithForms, path, precedes)) {
+            filesWithForms.constructAndAppend(path);
             functor(ModuleID(index));
+        }
+    }
+    if (filesWithForms.isEmpty())
+        return;
+    AOT::sort(filesWithForms, precedes);
+    for (uint32_t index = 0; index < program.modules.size(); ++index) {
+        std::span<const uint8_t> path = program.string(program.modules[index].path);
+        for (size_t length = 0; length < path.size(); ++length) {
+            if (path[length] == '?' && std::ranges::binary_search(filesWithForms, path.first(length), precedes))
+                functor(ModuleID(index));
+        }
     }
 }
 
@@ -356,7 +370,7 @@ void hidePathsOfModules(Typed::Program& program, const Typed::Facts& facts, cons
         read(failure.exporter);
         read(failure.failedLoadRoot);
     }
-    // The run time finds the other forms of a file, such as "x.json?json", by the path of the file.
+    // The run time finds the forms of a file, such as "x.json?json", by the path of the file, and the file by the path of a form.
     forEachModuleWithForms(program, read);
     constexpr OptionSet<ModuleFlags> isKnownByPath {
         ModuleFlags::IsLibrary, ModuleFlags::IsBundlerHelper, ModuleFlags::ReachesModuleObjects, ModuleFlags::HasInstalledPositions, ModuleFlags::IsFoundByName,

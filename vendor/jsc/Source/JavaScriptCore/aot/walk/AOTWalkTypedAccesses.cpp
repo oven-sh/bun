@@ -1555,9 +1555,9 @@ std::optional<FilledSlot> findFilledSlot(Walker& walker, TypeID typeOfObject, Pr
     FieldOfTypedAccess field = describeFieldOfTypedAccess(walker, *receivers, key, { }, true);
     if (findsNothingForTypedAccess(walker, *receivers, field, key) || field.coverage != CoverageOfTypedAccess::EveryReceiver || !field.liesInOneSlot || slotHoldsMarkForTypedAccess(walker, *receivers, key))
         return std::nullopt;
-    if (!field.isFilledAtEveryRead || !field.isMovedOutByNoStore)
+    if (!field.isFilledAtEveryRead || !field.isFilledByEveryConstruction || !field.isMovedOutByNoStore)
         return std::nullopt;
-    return FilledSlot { field.place, receivers->set, field.isFilledByEveryConstruction };
+    return FilledSlot { field.place, receivers->set };
 }
 
 std::optional<FilledSlot> findPermanentlyFilledSlot(Walker& walker, TypeID typeOfObject, PropertyKeyID key, bool everyStoreFits)
@@ -1573,26 +1573,34 @@ std::optional<FilledSlot> findPermanentlyFilledSlot(Walker& walker, TypeID typeO
     return FilledSlot { field.place, receivers->set };
 }
 
-static bool isMadeInSight(const Code& code, Reference object)
+static bool isBeingConstructedInTypedAccess(Walker& walker, Reference object)
 {
-    static constexpr OpcodeSet calls { Opcode::Construct, Opcode::CallDirect, Opcode::Call };
-    if (!object.isValue() || code.isConstant(object.id()))
+    static constexpr OpcodeSet constructions { Opcode::NewObject, Opcode::SuperConstruct, Opcode::SuperConstructList };
+    if (!object.isValue())
         return false;
+    const Function& function = walker.program().at(walker.currentFunction());
+    const Code& code = walker.code();
     ValueID cell = underlyingCellOf(code, object.id());
-    return !code.isConstant(cell) && (allocatesNewCell(code.at(cell)) || calls.contains(code.at(cell).opcode));
+    if (function.constructedClass && !code.isConstant(cell) && constructions.contains(code.at(cell).opcode))
+        return true;
+    std::optional<unsigned> thisParameter = function.thisParameterIndex();
+    if (!thisParameter || !takesObjectBeingMade(walker, function))
+        return false;
+    Reference made = walker.referenceOf(walker.currentBodyIndex().block(entryBlock).parameter(*thisParameter));
+    return made && made.isValue() && underlyingCellOf(code, made.id()) == cell;
 }
 
 std::optional<FilledSlot> findFilledSlotOf(Walker& walker, Reference object, PropertyKeyID key)
 {
     TypeID typeOfObject = walker.typeOf(object);
-    if (std::optional<FilledSlot> filled = findFilledSlot(walker, typeOfObject, key); filled && (filled->isFilledByEveryConstruction || !isMadeInSight(walker.code(), object)))
+    if (std::optional<FilledSlot> filled = findFilledSlot(walker, typeOfObject, key); filled && !isBeingConstructedInTypedAccess(walker, object))
         return filled;
     return findKnown(walker, KnownNote::FilledSlot, object, { }, key.bits()) ? findPermanentlyFilledSlot(walker, typeOfObject, key) : std::nullopt;
 }
 
 static bool slotStaysFilledForTypedAccess(const Walker& walker, const ReceiversOfTypedAccess& receivers, const FieldOfTypedAccess& field, PropertyKeyID key)
 {
-    return field.coverage == CoverageOfTypedAccess::EveryReceiver && field.liesInOneSlot && field.isMovedOutByNoStore && field.isNeverDeleted && field.isNeverRedefined && !field.mayBeListedWithoutStorage && !field.isFilledAtEveryRead && !slotHoldsMarkForTypedAccess(walker, receivers, key);
+    return field.coverage == CoverageOfTypedAccess::EveryReceiver && field.liesInOneSlot && field.isMovedOutByNoStore && field.isNeverDeleted && field.isNeverRedefined && !field.mayBeListedWithoutStorage && !(field.isFilledAtEveryRead && field.isFilledByEveryConstruction) && !slotHoldsMarkForTypedAccess(walker, receivers, key);
 }
 
 static void noteFilledSlotForTypedAccess(Walker& walker, Reference object, const ReceiversOfTypedAccess& receivers, const FieldOfTypedAccess& field, PropertyKeyID key)
@@ -2079,7 +2087,7 @@ static TypedForm buildReadForTypedAccess(Walker& walker, const BodyValue& value,
     Draft draft = draftOfSlotOperationForTypedAccess(walker, value, opcodeOfRead, object, *receivers, key);
     if (markAnswers && field.markAnswersForValue && opcodeOfRead == Opcode::GetSlot)
         draft.setHoldsDeclaredType(true);
-    Reference carried = opcodeOfRead == Opcode::GetSlot && (isFilledByConstructions || isKnownFilled) && !markAnswers ? walker.readCarriedField(draft, field.place, isFilledByConstructions) : Reference();
+    Reference carried = opcodeOfRead == Opcode::GetSlot && (isFilledByConstructions || isKnownFilled) && !markAnswers ? walker.readCarriedField(draft, field.place, scopedLambda<bool()>([&] { return isFilledForBodyBeingReadInTypedAccess(walker, *receivers, field, value.objectOperand(), key); })) : Reference();
     Reference read = carried ? carried : walker.build(WTF::move(draft));
     readScopeBesideSlotForTypedAccess(walker, walker.originOf(value), read);
     walker.bind(value.id(), read);
@@ -6206,7 +6214,7 @@ static TypedForm buildAccessUnderPrivateNameForTypedAccess(Walker& walker, const
     if (isFilledByConstructions)
         filledWhereverObjectIs.emplace(walker);
     Draft draft = draftOfSlotOperationForTypedAccess(walker, value, Opcode::GetSlot, object, *receivers, key);
-    Reference carried = isFilledByConstructions ? walker.readCarriedField(draft, field.place) : Reference();
+    Reference carried = isFilledByConstructions ? walker.readCarriedField(draft, field.place, scopedLambda<bool()>([&] { return isFilledForBodyBeingReadInTypedAccess(walker, *receivers, field, value.objectOperand(), key); })) : Reference();
     Reference read = carried ? carried : walker.build(WTF::move(draft));
     walker.bind(value.id(), read);
     if (read) {

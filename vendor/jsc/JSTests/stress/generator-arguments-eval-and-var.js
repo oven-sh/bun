@@ -30,6 +30,8 @@ function* parameter(arguments) { var arguments; yield arguments; }
 function* lexical() { let arguments = 4; yield arguments; }
 function* letAndEval() { let arguments = 4; yield eval("arguments"); }
 function* inBlock() { { function arguments() { } } yield typeof arguments; }
+function* inBlockBesideVar() { var arguments = 1; yield arguments; { function arguments() { } } yield typeof arguments; }
+function* inBlockBesideVarAndDefault(a = 1) { var arguments; { function arguments() { } } yield typeof arguments; }
 
 function first(generator) { return generator.next().value; }
 
@@ -50,6 +52,8 @@ for (let i = 0; i < testLoopCount; ++i) {
     shouldBe(first(lexical(1)), 4);
     shouldBe(first(letAndEval(1)), 4);
     shouldBe(first(inBlock(1)), "function");
+    shouldBe([...inBlockBesideVar(1)].join(), "1,function");
+    shouldBe(first(inBlockBesideVarAndDefault(1)), "function");
 }
 
 async function asyncEval() { await 0; return eval("arguments.length"); }
@@ -60,6 +64,8 @@ async function* asyncGeneratorEval() { yield eval("arguments.length"); }
 async function* asyncGeneratorVar() { var arguments; yield arguments.length; }
 function ofOuterFunction() { return (async () => { await 0; return eval("arguments.length"); })(); }
 function ofAsyncArrow() { return (async () => { await 0; var arguments; return typeof arguments; })(); }
+async function asyncInBlockBesideVar() { await 0; var arguments = 1; { function arguments() { } } return typeof arguments; }
+async function* asyncGeneratorInBlockBesideVar() { var arguments = 1; { function arguments() { } } yield typeof arguments; }
 const object = {
     async method() { await 0; return eval("arguments.length"); },
     *generator() { yield eval("arguments.length"); },
@@ -71,7 +77,8 @@ let results;
         await asyncEval(1, 2), await asyncVar(1, 2), await asyncVarWithoutAwait(1, 2), await asyncDefault(1, 2),
         (await asyncGeneratorEval(1, 2).next()).value, (await asyncGeneratorVar(1, 2).next()).value,
         await ofOuterFunction(1, 2), await ofAsyncArrow(1), await object.method(1, 2), object.generator(1, 2).next().value,
+        await asyncInBlockBesideVar(1), (await asyncGeneratorInBlockBesideVar(1).next()).value,
     ];
 })().catch(error => { results = [error]; });
 drainMicrotasks();
-shouldBe(results.join(), "2,2,2,2,2,2,2,undefined,2,2");
+shouldBe(results.join(), "2,2,2,2,2,2,2,undefined,2,2,function,function");

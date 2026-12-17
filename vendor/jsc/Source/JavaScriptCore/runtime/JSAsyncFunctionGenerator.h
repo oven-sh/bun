@@ -109,4 +109,8 @@ private:
     void finishCreation(VM&);
 };
 
+// For a wrapper that was generated without its body: generates the body, or throws, and returns a copy of the
+// generator, which has not started, with the frame slots that the body needs.
+JSC_DECLARE_HOST_FUNCTION(resizeAsyncFunctionGenerator);
+
 } // namespace JSC

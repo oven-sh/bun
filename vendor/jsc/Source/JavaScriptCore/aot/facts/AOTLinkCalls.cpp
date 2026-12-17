@@ -188,6 +188,7 @@ struct QuestionsInLinkCalls {
     Vector<PropertyKeyID, 8> keys;
     Vector<PropertyKeyID, 4> keysAnsweredByProgramAlone;
     Vector<PropertyKeyID, 4> keysOfConversion;
+    Vector<BuiltinID, 2> membersFound;
     bool readEverything { false };
     bool readOwnValues { false };
     bool readPrivateFields { false };
@@ -206,10 +207,10 @@ struct QuestionsInLinkCalls {
     bool whatIsFoundIsOnlyInspected { false };
     bool listKeys { false };
 
-    bool isEmpty() const { return keys.isEmpty() && keysAnsweredByProgramAlone.isEmpty() && !readEverything && !readOwnValues && !readPrivateFields && !describeObjects && !convertToPrimitive && !callMembers; }
+    bool isEmpty() const { return keys.isEmpty() && keysAnsweredByProgramAlone.isEmpty() && membersFound.isEmpty() && !readEverything && !readOwnValues && !readPrivateFields && !describeObjects && !convertToPrimitive && !callMembers; }
     bool isConversionAlone() const
     {
-        bool readsNothingElse = keys.isEmpty() && keysAnsweredByProgramAlone.isEmpty() && !readEverything && !readOwnValues && !readPrivateFields && !describeObjects && !callMembers;
+        bool readsNothingElse = keys.isEmpty() && keysAnsweredByProgramAlone.isEmpty() && membersFound.isEmpty() && !readEverything && !readOwnValues && !readPrivateFields && !describeObjects && !callMembers;
         return convertToPrimitive && readsNothingElse && !iterate && !onlyBoxedPrimitivesAreConverted && !areAskedByFormatter;
     }
     friend bool operator==(const QuestionsInLinkCalls&, const QuestionsInLinkCalls&) = default;
@@ -709,6 +710,7 @@ public:
         bool recordsSpellOutEveryUse { false };
     };
     Vector<std::unique_ptr<WhatTableSaysOfParameter>> whatTableSaysOfParameters;
+    std::optional<Vector<BuiltinID>> membersByName;
     Vector<const WhatTableSaysOfParameter*> whatTableSaysAtPlacesOfRows;
     size_t placesOfRow { 1 };
     BytesSharedByThreads builtinsWhoseRowsAreTakenAtTheirWord;
@@ -1357,6 +1359,9 @@ private:
     void inspectOwnValuesOfClosure(FunctionID, uint32_t inspection);
     void tellWhatFormatterIsHanded(const LinkType&, const Questions&);
     void tellWhichMembersNativeCodeCallsOffUnseenObjects(const LinkType&, const Questions&);
+    void noteMembersFoundByNativeCode(const LinkType&, const Questions&);
+    bool mayInheritFrom(BuiltinID holder, const LinkType&);
+    void addMembersFound(Questions&, std::span<const BuiltinName>, BuiltinCallMode);
     void tellFormatterLosesSight(const Questions&);
     bool mayBePrintedWholeWhereItIsRefused(const LinkType&, bool isLiteralMadeForCall);
     bool isLiteralMadeForCall(const RowCall&, BuiltinOperand) const;
@@ -5277,9 +5282,10 @@ void CallInLinkCalls::applyParameter(RowCall& call, const BuiltinParameter& para
             tellWhatIterationCalls(type);
         });
     }
-    if (escapes && !isPrinted && saidByTable.questions.callMembers) {
+    if (escapes && !isPrinted && (saidByTable.questions.callMembers || !saidByTable.questions.membersFound.isEmpty())) {
         forEachType(values, [&](const LinkType& type, const Source*) {
             tellWhichMembersNativeCodeCallsOffUnseenObjects(type, saidByTable.questions);
+            noteMembersFoundByNativeCode(type, saidByTable.questions);
         });
     }
     if (escapes)
@@ -6637,6 +6643,54 @@ void CallInLinkCalls::tellWhichMembersNativeCodeCallsOffUnseenObjects(const Link
         m_flow.note(LinkFlow::Note::NameCalledByNativeCodeOffUnseenObjects, key.bits());
 }
 
+bool CallInLinkCalls::mayInheritFrom(BuiltinID holder, const LinkType& subject)
+{
+    auto isPrototypeOf = [&](BuiltinClassID builtinClass) {
+        for (BuiltinClassID current = builtinClass; current; current = m_builtins.at(current).parent) {
+            BuiltinID prototype = m_builtins.at(current).prototype;
+            if (prototype && m_builtins.canonicalID(prototype) == holder)
+                return true;
+        }
+        return false;
+    };
+    if (m_flow.namesClassesOf(subject)) {
+        bool mayBeInstance = false;
+        m_flow.forEachClassOf(subject, [&](const LinkType& instancesOfOneClass) {
+            mayBeInstance = mayBeInstance || isPrototypeOf(instancesOfOneClass.builtinClass);
+        });
+        if (mayBeInstance)
+            return true;
+    }
+    if (subject.functions != LinkType::Functions::None && isPrototypeOf(BuiltinClasses::Function))
+        return true;
+    if ((!subject.namesNothing() || subject.hasUnknownObjects) && isPrototypeOf(BuiltinClasses::Object))
+        return true;
+    for (uint16_t group : primitivesWithClassesForLinkCalls) {
+        uint16_t present = (subject.hasUnknownObjects ? subject.directPrimitives() : subject.primitives) & group;
+        if (present && (isPrototypeOf(primitiveClassOf(LinkType::inNamesOfPrimitive(present))) || isPrototypeOf(BuiltinClasses::Object)))
+            return true;
+    }
+    return false;
+}
+
+void CallInLinkCalls::noteMembersFoundByNativeCode(const LinkType& subject, const Questions& questions)
+{
+    if (questions.areAskedByFormatter)
+        return;
+    for (BuiltinID member : questions.membersFound) {
+        BuiltinID canonical = m_builtins.canonicalID(member);
+        bool hasLibraryFunction = std::ranges::any_of(m_builtins.overloadsOf(canonical), [](const BuiltinOverload& row) {
+            return !!row.code.implementation.function;
+        });
+        bool isOfAnyClass = subject.hasUnknownObjects || (subject.classes == LinkType::Classes::Mixed && !m_flow.namesClassesOf(subject));
+        if (!(isOfAnyClass && hasLibraryFunction) && !mayInheritFrom(m_builtins.canonicalID(m_builtins.at(member).holder), subject))
+            continue;
+        m_flow.note(LinkFlow::Note::BuiltinRead, member.index());
+        m_flow.note(LinkFlow::Note::BuiltinCalled, canonical.index());
+        m_flow.note(LinkFlow::Note::BuiltinCalledOutOfSight, canonical.index(), LinkFlow::withoutRow);
+    }
+}
+
 bool CallInLinkCalls::returnsOperandWithoutFraction(const RowCall& call)
 {
     const BuiltinResult& result = call.row->result;
@@ -7743,6 +7797,49 @@ void CallInLinkCalls::addKeysAnsweredByProgramAlone(Questions& questions, std::s
     }
 }
 
+static bool isHeldLibraryFunctionForLinkCalls(const Program& program, RuntimeFunctionID id)
+{
+    const RuntimeFunctionEntry* held = id ? findRuntimeFunction(program, id) : nullptr;
+    return held && held->function;
+}
+
+void CallInLinkCalls::addMembersFound(Questions& questions, std::span<const BuiltinName> names, BuiltinCallMode mode)
+{
+    if (!m_state.membersByName) {
+        m_state.membersByName.emplace();
+        for (uint32_t index = 0; index < m_builtins.builtinCount(); ++index) {
+            BuiltinID member(index);
+            const Builtin& entry = m_builtins.at(member);
+            if (!entry.name || !entry.holder || m_builtins.isSymbolName(entry.name))
+                continue;
+            std::span<const BuiltinOverload> rows = m_builtins.overloadsOf(m_builtins.canonicalID(member));
+            bool isRemoved = std::ranges::any_of(rows, [&](const BuiltinOverload& row) {
+                RuntimeFunctionID function = row.code.implementation.function;
+                return function && !isHeldLibraryFunctionForLinkCalls(m_program, function);
+            });
+            if (!rows.empty() && !isRemoved)
+                m_state.membersByName->append(member);
+        }
+        std::ranges::sort(*m_state.membersByName, { }, [&](BuiltinID member) {
+            return std::pair { m_builtins.at(member).name.index(), member.index() };
+        });
+    }
+    for (BuiltinName name : names) {
+        if (!name || std::ranges::contains(m_builtins.keysReadBy(Protocol::Iterate), name))
+            continue;
+        auto found = std::ranges::equal_range(*m_state.membersByName, name.index(), { }, [&](BuiltinID member) {
+            return m_builtins.at(member).name.index();
+        });
+        for (BuiltinID member : found) {
+            bool isFound = std::ranges::any_of(m_builtins.overloadsOf(m_builtins.canonicalID(member)), [&](const BuiltinOverload& row) {
+                return row.mode == mode && (mode == BuiltinCallMode::Call || row.code.implementation.function);
+            });
+            if (isFound)
+                questions.membersFound.appendIfNotContains(member);
+        }
+    }
+}
+
 void CallInLinkCalls::addConversion(Questions& questions)
 {
     questions.convertToPrimitive = true;
@@ -7814,12 +7911,14 @@ QuestionsInLinkCalls CallInLinkCalls::questionsOf(const BuiltinParameter& parame
         case Protocol::Named:
             questions.readEverything |= parameter.namedMembers.empty();
             addKeysAnsweredByProgramAlone(questions, parameter.namedMembers);
+            addMembersFound(questions, parameter.namedMembers, BuiltinCallMode::Get);
             questions.askConstructorsOfInstances |= std::ranges::contains(parameter.namedMembers, BuiltinNames::constructor);
             break;
         case Protocol::CallsNamed:
             questions.callMembers = true;
             questions.readEverything |= parameter.calledMembers.empty();
             addKeys(questions, parameter.calledMembers);
+            addMembersFound(questions, parameter.calledMembers, BuiltinCallMode::Call);
             break;
         }
     }
@@ -7892,6 +7991,7 @@ bool CallInLinkCalls::tableAloneAnswersFrom(BuiltinID builtin, const Questions& 
 {
     Questions underNamesAlone;
     underNamesAlone.keysAnsweredByProgramAlone = questions.keysAnsweredByProgramAlone;
+    underNamesAlone.membersFound = questions.membersFound;
     underNamesAlone.whatIsFoundIsOnlyInspected = true;
     if (questions != underNamesAlone)
         return false;
@@ -7906,6 +8006,7 @@ bool CallInLinkCalls::onlyNamesThatTableAnswersAreRead(BuiltinID builtin, const 
     Questions underNamesAlone;
     underNamesAlone.keys = questions.keys;
     underNamesAlone.keysAnsweredByProgramAlone = questions.keysAnsweredByProgramAlone;
+    underNamesAlone.membersFound = questions.membersFound;
     underNamesAlone.whatIsFoundIsOnlyInspected = questions.whatIsFoundIsOnlyInspected;
     if (questions != underNamesAlone)
         return false;
@@ -8244,6 +8345,7 @@ bool CallInLinkCalls::ask(const Values& subjects, const Questions& questions)
             return;
         tellWhatFormatterIsHanded(type, questions);
         tellWhichMembersNativeCodeCallsOffUnseenObjects(type, questions);
+        noteMembersFoundByNativeCode(type, questions);
         if (questions.describeObjects && mayBePrintedWholeWhereItIsRefused(type, questions.describesLiteralMadeForCall))
             m_flow.note(LinkFlow::Note::ObjectHandedToFormatter, LinkFlow::walkedByFormatter);
         if (questions.iterate)
@@ -8505,6 +8607,7 @@ void CallInLinkCalls::inspectType(const LinkType& type, uint32_t inspection)
     }
     tellWhatFormatterIsHanded(type, m_state.inspections[inspection].questions);
     tellWhichMembersNativeCodeCallsOffUnseenObjects(type, m_state.inspections[inspection].questions);
+    noteMembersFoundByNativeCode(type, m_state.inspections[inspection].questions);
     if (m_state.inspections[inspection].questions.iterate)
         tellWhatIterationCalls(type);
 

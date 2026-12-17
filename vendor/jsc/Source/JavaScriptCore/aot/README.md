@@ -94,7 +94,7 @@ What this asks of new code:
 
 A mistake in these ends the process or misses a comparison on a processor with pointer authentication. It does not leave an address unsigned.
 
-`llint/LowLevelInterpreterAOT.asm` is included between `beginSigningLinkRegister` and `endSigningLinkRegister`, where offlineasm keeps the same rules (`Tools/Scripts/aot/test-offlineasm-signing.rb`). The rest of LLInt and the JITs sign by hand, as for ARM64E. All of them enter each other with a plain link register.
+`llint/LowLevelInterpreterAOT.asm` is included between `beginSigningLinkRegister` and `endSigningLinkRegister`, where offlineasm keeps the same rules (`Tools/Scripts/aot/test-offlineasm-signing.ts`). The rest of LLInt and the JITs sign by hand, as for ARM64E. All of them enter each other with a plain link register.
 
 Not signed: the targets of calls and jumps through memory (the words of closures, the table of the run time, slot handlers, leaf steps of generators, the places that Yarr backtracks to, the handler that the unwinder hands to `Catch`, and any other label whose address is kept without going through the link register), what the unwinder remembers of call sites (`CallSiteCache`), the mark in the place of a return address in the frame that a stub lays out for a host function (nothing returns to it), saved frame pointers and other saved registers, and the registers that the kernel saves for a signal. A signed word can be used again at the same address. The assembler does not look at words that are put in its buffer or in a `RelocatableCode` as data. Nor does it keep anyone from taking the signature off a copy by arithmetic, as keeping only 32 bits of it does, and jumping through that register.
 
@@ -119,7 +119,7 @@ What this asks of new code:
 - Say in `indirectEntryOf()` which stub is entered by an indirect branch. `loadStubAddressForIndirectCall()` and `StubBlob::offsetForIndirectCall()` ask it, `loadStubAddressForComparison()` and `offsetOf()` do not.
 - Do not keep a value in x16 across a `farJump()`.
 
-offlineasm inserts `BTI` at every label of LLInt that C++ can name or whose address the code takes. A `jmp` through a register with a tag goes through x16 (`Tools/Scripts/aot/test-offlineasm-bti.rb`). The processor checks the engine's own code only where the embedder maps it with `PROT_BTI`, as `jsc` does (`shell/BTI.ld`, `Tools/Scripts/check-indirect-branch-targets.py`).
+offlineasm inserts `BTI` at every label of LLInt that C++ can name or whose address the code takes. A `jmp` through a register with a tag goes through x16 (`Tools/Scripts/aot/test-offlineasm-bti.ts`). The processor checks the engine's own code only where the embedder maps it with `PROT_BTI`, as `jsc` does (`shell/BTI.ld`, `Tools/Scripts/check-indirect-branch-targets.py`).
 
 Not checked: the memory of the JITs, and shared libraries that the loader maps without `PROT_BTI`. Every function that saves its link register is a valid call target, whether its address is taken or not, and so is any `PACIBSP` in the middle of one. Every entry has a `BTI`, also one that only `BL` names or that the spill of the argument registers falls into. `BTI` does not say who may branch to it, and Yarr backtracks through x16, which every `BTI` accepts. A veneer to a place without one ends in `RET x16`.
 

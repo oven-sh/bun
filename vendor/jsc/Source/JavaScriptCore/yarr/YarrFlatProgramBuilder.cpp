@@ -449,6 +449,7 @@ private:
             case Kind::Set:
             case Kind::SetCount:
             case Kind::PossessiveRun:
+            case Kind::UnguardedRun:
             case Kind::SavePosition:
             case Kind::SetRegister:
             case Kind::Increment:
@@ -2214,14 +2215,14 @@ private:
         m_hasDroppedFrames |= dropsEmptyTurnFrames;
         bool dropsFramesOfTurns = dropsEmptyTurnFrames || (isLastLoop && disjunction.m_minimumSize);
         Loop loop { min, max, term.quantityType == QuantifierType::NonGreedy, !disjunction.m_minimumSize, neededToEnter(disjunction, context.neededAfter), captureRange(term), m_countsTurns && jitCountsTurns, makesNoChoice, dropsFramesOfTurns };
-        std::optional<Run> run = isLastLoop ? std::nullopt : runOfUnguardedCharacters(term);
-        if (run)
-            emitRun(*run, context.neededAfter);
+        std::optional<unsigned> runSet = isLastLoop ? std::nullopt : runOfUnguardedCharacters(term);
+        if (runSet)
+            emitWithSet(Kind::UnguardedRun, *runSet);
         return emitLoop(loop, [&] {
             if (!emitGroupBody(term, context))
                 return false;
-            if (run)
-                emitRun(*run, context.neededAfter);
+            if (runSet)
+                emitWithSet(Kind::UnguardedRun, *runSet);
             return true;
         });
     }
@@ -2429,8 +2430,8 @@ private:
 
     // (?:(?!\*\/).)*: where the next character is none that the lookahead can begin with, a turn takes it and nothing else is to be asked. So the loop is [^*]*(?:(?!\*\/).[^*]*)*, and for a glob's
     // (?:(?!(?:^|\/)\.).)*? it is [^./]*?(?:(?!(?:^|\/)\.).[^./]*?)*?. Only where what follows the loop begins with no character of the run:
-    // the turns of the loop would take again what the run gives back.
-    std::optional<Run> runOfUnguardedCharacters(const PatternTerm& loop)
+    // the turns of the loop would take again what the run gives back. Returns the set of the run.
+    std::optional<unsigned> runOfUnguardedCharacters(const PatternTerm& loop)
     {
         if (m_countsTurns || m_decodesSurrogatePairs || loop.quantityMinCount || loop.quantityMaxCount != quantifyInfinite || loop.quantityType == QuantifierType::FixedCount || loop.containsAnyCaptures())
             return std::nullopt;
@@ -2465,9 +2466,8 @@ private:
             unguarded.bits[word] = atomSet.bits[word] & ~guarded.bits[word];
         if (unguarded == CharacterSetBits { } || intersects({ unguarded.bits, false }, *behindLoop))
             return std::nullopt;
-        Run run { Kind::PossessiveRun, static_cast<unsigned>(m_program->characterSets.size()), 0, 0, quantifyInfinite, 0 };
         m_program->characterSets.append(unguarded);
-        return run;
+        return static_cast<unsigned>(m_program->characterSets.size() - 1);
     }
 
     struct AtomicRun {

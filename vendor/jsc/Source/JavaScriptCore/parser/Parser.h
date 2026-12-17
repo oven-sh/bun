@@ -1330,6 +1330,14 @@ private:
 
     bool declaresArgumentsVariable(Scope* scope) { return scope->declaredVariables().contains(m_vm.propertyNames->arguments.impl()); }
 
+    // Holds the first value of the body's `var arguments` until the body starts, out of reach of the parameters' closures.
+    void declareArgumentsVariableInWrapper()
+    {
+        UniquedStringImpl* arguments = m_vm.propertyNames->arguments.impl();
+        currentScope()->declareVariable(arguments);
+        currentScope()->useVariable(arguments, false);
+    }
+
     // Walk to the closest scope that has its own `arguments` binding (or the top-level
     // scope). Arrow functions and lexical scopes are transparent for `arguments`.
     Scope* closestScopeOwningArguments()

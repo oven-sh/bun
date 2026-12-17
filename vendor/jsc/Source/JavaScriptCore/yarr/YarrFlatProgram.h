@@ -71,6 +71,7 @@ namespace JSC { namespace Yarr {
     macro(Set) \
     macro(SetCount) \
     macro(PossessiveRun) \
+    macro(UnguardedRun) \
     macro(CapturedRun) \
     macro(Jump) \
     macro(CaptureStart) \

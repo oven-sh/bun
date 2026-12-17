@@ -268,6 +268,8 @@ public:
         ensureRareData().m_cachedPolyProtoStructureID.set(vm, this, structure);
     }
 
+    Markable<unsigned>& cachedNumberOfGeneratorFrameSlots() { return ensureRareData().m_cachedNumberOfGeneratorFrameSlots; }
+
     InlineWatchpointSet& ensurePolyProtoWatchpoint()
     {
         if (!m_polyProtoWatchpoint)
@@ -316,6 +318,7 @@ public:
         Markable<int> m_overrideLineNumber;
         unsigned m_parametersStartOffset { 0 };
         WriteBarrierStructureID m_cachedPolyProtoStructureID;
+        Markable<unsigned> m_cachedNumberOfGeneratorFrameSlots;
         std::unique_ptr<TemplateObjectMap> m_templateObjectMap;
         WriteBarrier<JSString> m_asString;
         unsigned m_functionStart { UINT_MAX };

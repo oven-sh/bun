@@ -1932,6 +1932,17 @@ describe("bundler", () => {
     minifyRestructure: true,
   });
 
+  itBundled(
+    "splitting/EvaluationOrderOfFileWithUnusedReader",
+    runsBeforePatch(`export const value = 1`, {
+      "/patch.js": /* js */ `
+        import { value } from "./natives.js";
+        export const unused = [-1n, value];
+        globalThis.setTimeout = function patched() {};
+      `,
+    }),
+  );
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

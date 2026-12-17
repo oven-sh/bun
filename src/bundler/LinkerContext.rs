@@ -2530,6 +2530,18 @@ impl LinkerContext<'_, '_> {
                 }
             }
 
+            // What it reads from another chunk makes that one run before this one.
+            if part.keeps_chunk_order
+                && self.graph.entry_points.len() > 1
+                && !self.file_has_no_side_effects(source_index)
+                && self.graph.ast.items_named_imports()[source_index as usize].count() > 0
+                && (part.dependencies.iter()).any(|it| {
+                    it.source_index.get() != source_index || it.part_index as usize != part_index
+                })
+            {
+                can_be_removed_if_unused = false;
+            }
+
             // A destructuring of an import namespace reads like a member
             // access, which is side-effect free. The parser cannot see that
             // the initializer is a namespace, so refine its verdict here.

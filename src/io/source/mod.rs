@@ -267,8 +267,8 @@ impl WriteSource {
         self.0.disk_file().is_some()
     }
 
-    /// `None` unless it is a disk file.
-    pub(crate) fn write_disk(&self, bytes: &[u8]) -> Option<sys::Result<()>> {
+    /// `None` unless it is a disk file. `bytes` is left with what did not reach it.
+    pub(crate) fn write_disk(&self, bytes: &mut &[u8]) -> Option<sys::Result<()>> {
         Some(self.0.disk_file()?.write_sync(bytes))
     }
 

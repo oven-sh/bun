@@ -4870,6 +4870,24 @@ describe("bundler", () => {
     run: { stdout: Array(4).fill(`[[0,1,2],2,"6"]`).join("\n") },
   });
 
+  itBundled("react-compiler/FunctionInCaseKeepsItsName", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Button({ kind }) {
+          switch (kind) { case 1: function handleClick() { return kind; } return <p onClick={handleClick} />; }
+        }
+      `,
+    },
+    external: ["react", "react/*"],
+    format: "cjs",
+    reactCompiler: true,
+    backend: "cli",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api.expectFile("/out.js").not.toContain("handleClick2");
+    },
+  });
+
   // The parser inlines a spread object literal into the props.
   itBundled("react-compiler/JsxSpreadWithAComputedKey", {
     files: {

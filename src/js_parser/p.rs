@@ -7394,10 +7394,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_.to_utf8(self.arena);
         let specifier = str_.data;
 
-        let Some((import_record_index, _)) = (self.import_records.items().iter().enumerate())
-            .filter(|(_, record)| strings::eql(&specifier, record.path.text))
-            .min_by_key(|(_, record)| record.loader.is_some())
-        else {
+        let import_record_index = 'found: {
+            for (i, import_record) in self.import_records.items().iter().enumerate() {
+                if strings::eql(&specifier, import_record.path.text) {
+                    break 'found i;
+                }
+            }
             let _ = self
                 .log()
                 .add_error(Some(self.source), loc, Self::IMPORT_META_HOT_ACCEPT_ERR);

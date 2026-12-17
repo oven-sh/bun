@@ -6437,7 +6437,11 @@ pub mod bv2_impl {
                                     if let Some(dev) = self.dev_server {
                                         // Tell DevServer about the resolution failure.
                                         dev.track_resolution_failure(
-                                            importer_key,
+                                            // The path leads back to a namespace through onResolve.
+                                            &module_key(
+                                                source.path.text,
+                                                self.key_loader_of(source.index.0),
+                                            ),
                                             &_resolver::path_of_specifier(
                                                 path_on_disk,
                                                 import_record.kind,

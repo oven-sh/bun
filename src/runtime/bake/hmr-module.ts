@@ -87,8 +87,6 @@ const starGetters = new WeakSet<() => any>();
 const unboundCommonJS = new Set<HMRModule>();
 /** The records that `link` made, until the loader starts the module. A hot update does not run them. */
 const linkOnly = new Set<HMRModule>();
-/** The modules that a hot update could not load. The fix of an import loads them again. */
-const failedReloads = new Set<HMRModule>();
 /** The modules outside the bundle that an `export *` loaded, for example "node:path". */
 const starBuiltins = new Map<Id, any>();
 
@@ -1090,6 +1088,14 @@ function findDepAccept(importer: HMRModule, mod: HMRModule): Id | undefined {
   if (mod.importers.has(importer)) return Object.keys(depAccepts).find(named => fileOf(named) === fileOf(id));
 }
 
+/** The callback is for the module without a type, or else the one that it names. A stylesheet has no module. */
+function isForCallback(importer: HMRModule, named: Id, key: Id, toAccept: HotUpdate["toAccept"]) {
+  const file = fileOf(key);
+  if (registry.get(file)?.importers.has(importer)) return acceptedIdOf(key) === file;
+  if (unloadedModuleRegistry[named]) return acceptedIdOf(key) === named;
+  return !toAccept.some(it => it.named === named && it.cb === importer.depAccepts![named]);
+}
+
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
 function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
   const toReload = new Set<HMRModule>();
@@ -1124,7 +1130,6 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     while (true) {
       const mod = queue.shift();
       if (!mod) break;
-      if (failedReloads.has(mod)) toReload.add(mod);
 
       // Stop propagation if the module is self-accepting
       let hadSelfAccept = true;
@@ -1157,17 +1162,25 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       for (const importer of mod.importers) {
         const named = findDepAccept(importer, existing);
         if (named) {
-          // The callback is for the module that it names. A stylesheet has none.
-          if (named === acceptedIdOf(key) || !registry.has(named)) {
+          if (isForCallback(importer, named, key, toAccept)) {
             toAccept.push({ cb: importer.depAccepts![named], key, named });
           }
-        } else if (hadSelfAccept || failedReloads.has(importer)) {
+        } else if (hadSelfAccept) {
           if (visited.has(importer)) continue;
           visited.add(importer);
           queue.push(importer);
         }
       }
     }
+  }
+
+  // This update can fix the import that made a module throw.
+  const above = new Set(toReload);
+  for (const mod of above) {
+    for (const importer of mod.importers) above.add(importer);
+    if (mod.state !== State.Error && mod.state !== State.Stale) continue;
+    if (mod.lastExports !== null) toReload.add(mod);
+    else mod.state = State.Stale; // nothing holds its exports, so it waits for the next load
   }
 
   return { toReload, toAccept, toDispose, failures };
@@ -1253,10 +1266,20 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
 
 /** Imports first: more modules are above an import than above its importer. A cycle keeps its order. */
 function inLoadOrder(toReload: Set<HMRModule>): HMRModule[] {
+  // `importers` lacks the imports that this update adds, which can lead through new modules.
+  const added = new Map<HMRModule, HMRModule[]>();
+  for (const mod of toReload) {
+    const ids = new Set(staticImportsOf(unloadedModuleRegistry[mod.id]));
+    for (const id of ids) {
+      const imported = registry.get(id);
+      if (imported) added.set(imported, [...(added.get(imported) ?? []), mod]);
+      else for (const next of staticImportsOf(unloadedModuleRegistry[id])) ids.add(next);
+    }
+  }
   const countAbove = new Map<HMRModule, number>();
   for (const mod of toReload) {
     const above = new Set([mod]);
-    for (const { importers } of above) for (const importer of importers) above.add(importer);
+    for (const it of above) for (const importer of [...it.importers, ...(added.get(it) ?? [])]) above.add(importer);
     countAbove.set(mod, above.size);
   }
   return [...toReload].sort((a, b) => countAbove.get(b)! - countAbove.get(a)!);
@@ -1271,7 +1294,6 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   }
   for (const mod of inLoadOrder(toReload)) {
     mod.state = State.Stale;
-    failedReloads.delete(mod);
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
     const selfAccept = mod.selfAccept;
@@ -1282,7 +1304,6 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
     try {
       modOrPromise = loadModuleAsync(mod.id, false, null);
     } catch (e) {
-      failedReloads.add(mod);
       // The rest of the update still loads, or those modules would keep their old code.
       promises.push(Promise.reject(e));
       continue;
@@ -1294,18 +1315,12 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
     } else {
       DEBUG.ASSERT(modOrPromise instanceof Promise);
       promises.push(
-        (modOrPromise as Promise<HMRModule>).then(
-          mod => {
-            if (selfAccept) {
-              selfAccept(getEsmExports(mod));
-            }
-            return mod;
-          },
-          e => {
-            failedReloads.add(mod);
-            throw e;
-          },
-        ),
+        (modOrPromise as Promise<HMRModule>).then(mod => {
+          if (selfAccept) {
+            selfAccept(getEsmExports(mod));
+          }
+          return mod;
+        }),
       );
     }
   }

@@ -85,15 +85,16 @@ new MutationObserver(findLinks).observe(isEveryLinkInHead ? document.head : docu
   attributeFilter: ["disabled"],
 });
 
-export function editCssArray(array: string[], removed: string[]) {
+export function editCssArray(array: string[], others: string[]) {
   for (const id of array) {
     if (IS_BUN_DEVELOPMENT) validateCssId(id);
     // A new one will be populated shortly by a call to `editCssContent`
-    setActive(getOrPutCss(id), true);
+    const css = getOrPutCss(id);
+    if (!css.active) setActive(css, true);
   }
-  for (const [id, css] of cssStore) {
-    // A link that the route never listed belongs to the page. It can be of a file `with { type: "file" }`.
-    if (!array.includes(id) && (css.links.length === 0 || removed.includes(id))) setActive(css, false);
+  for (const id of others) {
+    const css = cssStore.get(id);
+    if (css) setActive(css, false);
   }
 }
 

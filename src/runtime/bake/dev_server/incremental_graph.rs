@@ -426,6 +426,10 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
     /// `IncrementalGraph(side).getFileIndex(abs_path)` — path → `FileIndex` lookup.
     #[inline]
+    fn has_importer(&self, key: &[u8]) -> bool {
+        (self.bundled_files.get_index(key)).is_some_and(|i| self.edge_lists[i].first_dep.is_some())
+    }
+
     pub(crate) fn get_file_index(&self, abs_path: &[u8]) -> Option<FileIndex<SIDE>> {
         self.bundled_files
             .get_index(abs_path)
@@ -1691,6 +1695,39 @@ impl Graphs {
         let owner = serialized_failure::OwnerPacked::new(Side::Server, file_index.get());
         if let Some(kv) = self.bundling_failures.fetch_swap_remove(&owner) {
             self.incremental_result.failures_removed.push(kv.1);
+        }
+    }
+
+    /// A module that only a `type` attribute made, which no import has any more.
+    pub(crate) fn is_unused_type(&self, key: &[u8]) -> bool {
+        split_module_key(key).1.is_some()
+            && !self.client.has_importer(key)
+            && !self.server.has_importer(key)
+    }
+
+    /// An edit to the file may never fix those: the attribute was wrong.
+    pub(crate) fn drop_failures_of_unused_types(&mut self) {
+        let mut i = 0;
+        while let Some(&owner) = self.bundling_failures.keys().get(i) {
+            let index = owner.file() as usize;
+            let key = match owner.side() {
+                Side::Client => &self.client.bundled_files.keys()[index],
+                Side::Server => &self.server.bundled_files.keys()[index],
+            };
+            if !self.is_unused_type(key) {
+                i += 1;
+                continue;
+            }
+            let files = match owner.side() {
+                Side::Client => self.client.bundled_files.values_mut(),
+                Side::Server => self.server.bundled_files.values_mut(),
+            };
+            files[index].state = BuildState::Stale;
+            let (_, failure) = self.bundling_failures.swap_remove_at(i);
+            let result = &mut self.incremental_result;
+            let owner = failure.get_owner().encode();
+            (result.failures_added).retain(|added| added.get_owner().encode() != owner);
+            result.failures_removed.push(failure);
         }
     }
 

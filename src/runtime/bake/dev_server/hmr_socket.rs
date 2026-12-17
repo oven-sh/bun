@@ -159,7 +159,6 @@ impl HmrSocket {
                         return Ok(());
                     }
                     dev.route_bundle_ptr(old).active_viewers -= 1;
-                    dev.route_bundle_ptr(rbi).has_viewer_from_other_route = true;
                 }
                 dev.route_bundle_ptr(rbi).active_viewers += 1;
                 self.active_route = Some(rbi);

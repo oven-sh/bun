@@ -37,8 +37,8 @@ if (typeof IS_BUN_DEVELOPMENT !== "boolean") {
 let isPerformingRouteReload = false;
 let shouldPerformAnotherRouteReload = false;
 let currentRouteIndex: number = -1;
-/** Has to load again, but the server answers with an error page until the build is fixed. */
-let routeWaitingForFix: number | null = null;
+/** The server answers with an error page until then. */
+let isRouteReloadWaitingForFix = false;
 
 /** False when an update since the last `onServerSideReload` call had no code for the browser. */
 let everyUpdateHadClientCode = true;
@@ -175,25 +175,25 @@ const handlers = {
     } while (true);
     // List 3
     let isServerSideRouteUpdate = false;
+    let cssOrder: string[] = [];
     do {
       const routeId = reader.i32();
       if (routeId === -1 || routeId == undefined) break;
       const cssArray = readCssIds(reader);
-      const removed = cssArray && readCssIds(reader);
+      const others = cssArray && readCssIds(reader);
       if (routeId === currentRouteIndex) {
         isServerSideRouteUpdate = serverSideRoutesUpdated.has(routeId);
-        if (cssArray) editCssArray(cssArray, removed!);
+        if (cssArray) editCssArray((cssOrder = cssArray), others!);
       }
     } while (true);
     // List 4 and List 5
+    const stylesheets: { id: string; code: string; receive: typeof editCssContent }[] = [];
     for (const receive of [editCssContent, offerCssContent]) {
       let i = reader.u32();
-      while (i--) {
-        const identifier = reader.stringWithLength(16);
-        const code = reader.string32();
-        receive(identifier, code);
-      }
+      while (i--) stylesheets.push({ id: reader.stringWithLength(16), code: reader.string32(), receive });
     }
+    stylesheets.sort((a, b) => cssOrder.indexOf(a.id) - cssOrder.indexOf(b.id));
+    for (const { id, code, receive } of stylesheets) receive(id, code);
     if (hasFatalError && (isServerSideRouteUpdate || reader.hasMoreData())) {
       fullReload();
       return;
@@ -201,8 +201,8 @@ const handlers = {
     if (isServerSideRouteUpdate) {
       everyUpdateHadClientCode &&= config.route !== undefined && reader.hasMoreData();
     }
-    if (isServerSideRouteUpdate || routeWaitingForFix === currentRouteIndex) {
-      routeWaitingForFix = routeHasBuildErrors ? currentRouteIndex : null;
+    if (isServerSideRouteUpdate || isRouteReloadWaitingForFix) {
+      isRouteReloadWaitingForFix = routeHasBuildErrors;
       if (!routeHasBuildErrors) {
         performRouteReload();
         // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
@@ -244,6 +244,8 @@ const handlers = {
   [MessageId.set_url_response](view) {
     const reader = new DataViewReader(view, 1);
     currentRouteIndex = reader.u32();
+    isRouteReloadWaitingForFix = false;
+    everyUpdateHadClientCode = true;
   },
   [MessageId.errors]: onServerErrorPayload,
 };

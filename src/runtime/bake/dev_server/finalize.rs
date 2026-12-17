@@ -629,6 +629,7 @@ pub(super) fn finalize_bundle(
     }
 
     dev.offer_unchanged_files();
+    dev.graphs.drop_failures_of_unused_types();
 
     // Index all failed files now that the incremental graph has been updated.
     if !dev.graphs.incremental_result.failures_removed.is_empty()
@@ -865,21 +866,19 @@ pub(super) fn finalize_bundle(
         dev.route_bundles[index.get() as usize].invalidate_client_bundle(&mut dev.source_maps);
     }
 
-    // If a chunk failed to print, the page keeps its last good stylesheet.
+    // One that failed has no asset, and the page keeps its last good stylesheet.
+    dev.graphs.assets.reindex_if_needed();
     let mut css_bundled: ArrayHashMap<u64, ()> = ArrayHashMap::default();
-    for (chunk, output) in css_chunks.iter().zip(&outputs[1..]) {
-        if !(output.compile_results.iter())
-            .any(|it| matches!(it, bundler::CompileResult::Css { result: Err(_), .. }))
-        {
-            let index = bun_ast::Index::init(chunk.entry_point.source_index());
-            css_bundled.put(hash(&ctx.key_of(index)), ());
+    for chunk in css_chunks {
+        let css_id = hash(&ctx.key_of(bun_ast::Index::init(chunk.entry_point.source_index())));
+        if dev.graphs.assets.get(css_id).is_some() {
+            css_bundled.put(css_id, ());
         }
     }
     // New to a page, but an earlier bundle built it for another route.
     let mut css_offered: ArrayHashMap<u64, ()> = ArrayHashMap::default();
 
     // List 3
-    dev.graphs.assets.reindex_if_needed();
     for i in 0..dev.route_bundles.len() {
         let route_bundle = &mut dev.route_bundles[i];
         // No trace from the bundled files finds every route whose stylesheets changed: they also come from
@@ -896,22 +895,27 @@ pub(super) fn finalize_bundle(
         dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindCss);
         let css_ids = &dev.graphs.client.current_css_files;
 
-        let route_bundle = &mut dev.route_bundles[i];
-        let resend = core::mem::take(&mut route_bundle.has_viewer_from_other_route);
-        match &mut route_bundle.css_ids {
-            Some(previous) if resend || previous != css_ids => {
+        match &mut dev.route_bundles[i].css_ids {
+            Some(previous) if previous != css_ids => {
                 w_int!(i32, i32::try_from(i).expect("int cast"));
                 w_int!(i32, i32::try_from(css_ids.len()).expect("int cast"));
                 for &css_id in css_ids {
                     w_css_id!(css_id);
-                    if (resend || !previous.contains(&css_id)) && !css_bundled.contains(&css_id) {
+                    if !previous.contains(&css_id) && !css_bundled.contains(&css_id) {
                         css_offered.put(css_id, ());
                     }
                 }
-                previous.retain(|css_id| !css_ids.contains(css_id));
-                w_int!(i32, i32::try_from(previous.len()).expect("int cast"));
-                for removed in previous.iter() {
-                    w_css_id!(removed);
+                // A page can also link a file `with { type: "file" }`, which has to stay on.
+                let others: Vec<u64> = (dev.graphs.client.bundled_files.values().iter())
+                    .filter_map(|file| match file.content {
+                        incremental_graph::Content::CssRoot(id) => Some(id),
+                        _ => None,
+                    })
+                    .filter(|id| !css_ids.contains(id))
+                    .collect();
+                w_int!(i32, i32::try_from(others.len()).expect("int cast"));
+                for css_id in others {
+                    w_css_id!(css_id);
                 }
                 previous.clone_from(css_ids);
             }

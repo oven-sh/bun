@@ -1503,36 +1503,24 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
       await c.js`{ history.pushState(null, "", "/other"); }`;
       await dev.write("a.css", files["a.css"]);
+      await c.js`{ history.pushState(null, "", "/"); }`;
       await dev.write("client.ts", `console.log("last"); ${files["client.ts"]}`);
       await c.expectMessage("last");
     },
   });
-  devTest("a page that comes back to a route gets the stylesheet that was added meanwhile", {
+  devTest("the stylesheets of a route replace the ones of the route that the page has left", {
     framework,
-    files,
+    files: { ...files, "shared.ts": importing("shared.ts", "b.css"), "c.css": `.c { color: red; }` },
     async test(dev) {
       await dev.fetch("/other").equals("other");
       await using c = await dev.client("/");
       await c.js`{ history.pushState(null, "", "/other"); }`;
-      await dev.write("shared.ts", importing("shared.ts", "b.css"));
-      expect(await served(dev)).toEqual(["b.css"]);
-      await c.js`{ history.pushState(null, "", "/"); }`;
       await dev.writeNoChanges("client.ts");
+      await c.style(".a").notFound();
       await c.style(".b").color.expect.toBe("red");
-    },
-  });
-  devTest("a page leaves the stylesheet that an update added to its route", {
-    framework,
-    files,
-    async test(dev) {
-      await dev.fetch("/other").equals("other");
-      await using c = await dev.client("/");
-      await dev.write("shared.ts", importing("shared.ts", "b.css"));
-      await c.expectMessage("server side reload");
-      await c.style(".b").color.expect.toBe("red");
-      await c.js`{ history.pushState(null, "", "/other"); }`;
-      await dev.writeNoChanges("client.ts");
+      await dev.write("client.ts", importing("client.ts", "c.css"));
       await c.style(".b").notFound();
+      await c.style(".c").color.expect.toBe("red");
     },
   });
   devTest("a route drops the broken stylesheet that it added", {
@@ -1760,6 +1748,47 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       },
     });
   }
+  for (const saved of [["index.ts"], ["index.ts", "a.yaml"]]) {
+    devTest(`the error of a wrong type goes away with the type (${saved})`, {
+      files: page(``, { "a.yaml": `n: 1` }),
+      async test(dev) {
+        await using c = await dev.client("/");
+        const errors = ["a.yaml:1:1: error: Unexpected n"];
+        await dev.write(
+          "index.ts",
+          `if (globalThis.never) import("./a.yaml", { with: { type: "json" } }); import.meta.hot.accept();`,
+          { errors },
+        );
+        {
+          await using _batch = await dev.batchChanges();
+          await dev.write("index.ts", `import a from "./a.yaml"; console.log(a.n); import.meta.hot.accept();`);
+          if (saved.includes("a.yaml")) await dev.writeNoChanges("a.yaml");
+        }
+        await c.expectMessage(1);
+        await dev.write("a.yaml", `n: 2`);
+        await c.expectMessage(2);
+      },
+    });
+  }
+  devTest("an edit to a file doesn't bundle it with a type that no import has any more", {
+    framework: minimalFramework,
+    pluginFile: countLoads("a[.]txt$"),
+    files: {
+      "routes/index.ts": `
+        import a from "../a.txt" with { type: "json" };
+        export default () => Response.json([a, globalThis.loads]);
+      `,
+      "a.txt": `1`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals([1, { "a.txt": 1 }]);
+      await dev.patch("routes/index.ts", { find: ` with { type: "json" }`, replace: "" });
+      await dev.write("a.txt", `2`);
+      await dev.fetch("/").equals(["2", { "a.txt": 3 }]);
+      await dev.patch("routes/index.ts", { find: `.txt"`, replace: `.txt" with { type: "json" }` });
+      await dev.fetch("/").equals([2, { "a.txt": 4 }]);
+    },
+  });
   devTest("a file that only a type makes a stylesheet", {
     files: page(`import "./a.txt" with { type: "css" }; import text from "./a.txt"; console.log(text.length);`, {
       "a.txt": `@import "./b.css";`,
@@ -2229,6 +2258,24 @@ devTest("source phase import is accepted by its specifier on the server", {
     await dev.fetch("/").equals("7");
     await dev.write("op.wasm", mulWasm, { dedent: false });
     await dev.fetch("/").equals("7,12");
+  },
+});
+devTest("source phase import is accepted without the URL that a type gives", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import url from "../op.wasm" with { type: "file" };
+      const results = [typeof op, typeof url];
+      import.meta.hot.accept("../op.wasm", next => results.push(typeof next.default));
+      export default () => new Response(results.join());
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("object,string");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("object,string,object");
   },
 });
 devTest("source phase import of the URL of a file with a type on the server", {

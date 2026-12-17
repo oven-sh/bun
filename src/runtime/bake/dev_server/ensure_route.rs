@@ -442,7 +442,6 @@ impl DevServer {
             client_bundle: None,
             active_viewers: 0,
             css_ids: None,
-            has_viewer_from_other_route: false,
         });
         index_location.set(Some(bundle_index));
         bundle_index

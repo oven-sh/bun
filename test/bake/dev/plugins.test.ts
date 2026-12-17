@@ -279,6 +279,54 @@ for (const [name, loader, broken] of [
     },
   });
 }
+devTest("a module in a namespace is bundled again once the file that it imports is created", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "tpl",
+        setup(build) {
+          build.onResolve({ filter: /[.]tpl$/ }, () => ({ path: import.meta.dir + "/a.tpl", namespace: "tpl" }));
+          build.onLoad({ filter: /./, namespace: "tpl" }, () => ({
+            contents: "import './missing';",
+            loader: "js",
+            resolveDir: import.meta.dir,
+          }));
+        },
+      };
+    `,
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"] }),
+    "a.ts": `import "./a.tpl";`,
+    "a.tpl": ``,
+    "b.html": emptyHtmlFile({}),
+  },
+  async test(dev) {
+    await using _c = await dev.client("/b");
+    expect((await dev.fetch("/a")).status).toBe(500);
+    await dev.write("missing.ts", ``, { errors: [] });
+  },
+});
+devTest("a page keeps its styles when onResolve refuses an @import", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default { name: "a", setup: build => build.onResolve({ filter: /^refused$/ }, () => { throw "refused" }) };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["a.css"] }),
+    "a.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("a.css", `@import "refused";`, { errors: null });
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
 devTest("the overlay closes once an error without a line is fixed", {
   files: {
     "bunfig.toml": `

@@ -995,6 +995,38 @@ for (const [name, html] of [
       expect(await second.js`document.adoptedStyleSheets.length`).toBe(0);
     },
   });
+  for (const order of [
+    ["styles.css", "new.css"],
+    ["new.css", "styles.css"],
+  ]) {
+    devTest(`a script adds a new stylesheet and one of another page in the order of a reload (${order})`, {
+      files: { ...files, "new.css": `.a { color: green; }` },
+      async test(dev) {
+        expect((await dev.fetch("/second")).status).toBe(200);
+        await using c = await dev.client("/first");
+        await dev.write("first.ts", order.map(file => `import "./${file}";`).join("") + files["first.ts"]);
+        const links = (await dev.fetch("/first").text()).matchAll(/href="(.+?)"/g);
+        const sheets = await Promise.all(Array.from(links, match => dev.fetch(match[1]).text()));
+        expect(await c.js`document.adoptedStyleSheets.map(sheet => sheet.cssRules[0].style.color)`).toEqual(
+          sheets.map(css => css.match(/red|green/)![0]),
+        );
+      },
+    });
+  }
+  devTest("an update to the stylesheets of a page leaves a sheet that a script turned off", {
+    files: {
+      ...files,
+      "first.html": emptyHtmlFile({ styles: ["own.css"], scripts: ["first.ts"] }),
+      "own.css": `.b { color: red; }`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await c.js`{ document.querySelector("link").sheet.disabled = true; }`;
+      await dev.write("first.ts", importing);
+      await c.style(".a").color.expect.toBe("red");
+      await c.style(".b").notFound();
+    },
+  });
   devTest("a script adds the broken stylesheet of another page, which keeps its old styles", {
     files,
     async test(dev) {
@@ -1069,12 +1101,13 @@ for (const [name, html] of [
     new Function(${code})();
   }).then(() => {})`;
   const removeLink = (c: Client) => mutate(c, `(globalThis.link = document.querySelector("link")).remove()`);
-  const addLink = (c: Client, parent = "head") => c.js`{
+  const addLink = (c: Client) => c.js`{
     globalThis.link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: link.href });
-    const loaded = new Promise(done => link.addEventListener("load", done));
-    document.querySelector(${parent}).append(link);
-    await loaded;
-    await new Promise(done => queueMicrotask(done));
+    await Promise.all([
+      new Promise(done => new MutationObserver(done).observe(document.head, { childList: true })),
+      new Promise(done => link.addEventListener("load", done)),
+      document.head.append(link),
+    ]);
   }`;
   devTest("css hot update of a link that was removed and added again", {
     files,

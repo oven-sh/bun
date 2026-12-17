@@ -122,6 +122,7 @@ impl HotReloadEvent {
         dev.graphs
             .client
             .invalidate(changed_file_paths, entry_points);
+        (entry_points.set).retain(|key, _| !dev.graphs.is_unused_type(key));
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");

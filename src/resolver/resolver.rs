@@ -3060,7 +3060,7 @@ impl<'a> Resolver<'a> {
             }
 
             // Check the "browser" map
-            match this.check_browser_map(pkg_dir_info, abs_path, BrowserPathKind::Subpath) {
+            match this.check_browser_map_for_subpath(pkg_dir_info, abs_path) {
                 None => {}
                 // `"./a": "pkg/a"` would never end.
                 Some(Remapped::To { path, .. })

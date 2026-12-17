@@ -856,6 +856,11 @@ describe("bundler", () => {
     ["Folder", "pkg/fs", { fs: false }, "fs/index"],
     ["WithSlash", "pkg/fs/promises", { "fs/promises": false }, "fs/promises"],
     ["BesideFileKey", "pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
+    ["ScopedBesideFileKey", "@scope/pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
+    ["ScopedBesideFileKeyWithoutDot", "@scope/pkg/crypto", { crypto: false, "crypto.js": "./web.js" }, "web"],
+    ["BesideKeyOfAnotherFile", "pkg/crypto", { crypto: false, "./crypto.mjs": "./web.js" }, "crypto"],
+    ["BesidePathKey", "pkg/crypto", { crypto: false, "./crypto": "./web.js" }, "web"],
+    ["UnlessItsFileIsDisabled", "pkg/crypto", { crypto: "./web.js", "./crypto.js": false }, "web"],
   ] as const) {
     const dir = `/node_modules/${specifier.startsWith("@") ? "@scope/" : ""}pkg`;
     itBundled(`packagejson/BrowserModuleKeyIsNotForSubpath${name}`, {

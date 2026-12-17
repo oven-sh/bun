@@ -10,8 +10,6 @@ use crate::resolver::Resolver;
 #[derive(Clone, Copy)]
 pub(crate) enum BrowserPathKind {
     AbsolutePath,
-    /// The absolute path that "pkg/a" spells.
-    Subpath,
     PackagePath,
 }
 
@@ -24,6 +22,15 @@ pub(crate) enum Remapped {
         scope: DirInfoRef,
         path: &'static [u8],
     },
+}
+
+impl Remapped {
+    fn new(scope: DirInfoRef, value: &'static [u8]) -> Self {
+        match value {
+            b"" => Remapped::Disabled,
+            path => Remapped::To { scope, path },
+        }
+    }
 }
 
 /// The spelling under which [`Resolver::check_browser_map`] finds `key`. "./pkg" and "pkg" stay different keys.
@@ -90,17 +97,10 @@ impl Resolver<'_> {
 
         // First try the import path as a package path, then as a relative path
         let remapped = match kind {
-            BrowserPathKind::AbsolutePath | BrowserPathKind::Subpath => {
+            BrowserPathKind::AbsolutePath => {
                 let path = in_scope(input_path);
                 if path.is_empty() {
                     // No bundler supports remapping ".", so we don't either
-                    return None;
-                }
-                // Unlike in esbuild, the key "crypto" is for that module and not for "pkg/crypto".
-                if matches!(kind, BrowserPathKind::Subpath)
-                    && browser_map.get(&path[..]).is_some()
-                    && !extensions.iter().any(|ext| path.ends_with(ext))
-                {
                     return None;
                 }
                 check_path(&[&path], extensions).or_else(|| check_path(&[b"./", &path], extensions))
@@ -120,9 +120,31 @@ impl Resolver<'_> {
             }
         }?;
 
-        Some(match &**remapped {
-            b"" => Remapped::Disabled,
-            path => Remapped::To { scope, path },
-        })
+        Some(Remapped::new(scope, remapped))
+    }
+
+    /// Unlike in esbuild, the key "crypto" is for that module and not for "pkg/crypto".
+    pub(crate) fn check_browser_map_for_subpath(
+        &mut self,
+        dir: DirInfoRef,
+        abs_path: &[u8],
+    ) -> Option<Remapped> {
+        let remapped = self.check_browser_map(dir, abs_path, BrowserPathKind::AbsolutePath)?;
+        let scope = dir.get_enclosing_browser_scope()?;
+        let browser_map = &scope.package_json?.browser_map;
+        let path: &[u8] = &Path::relative(scope.abs_path, abs_path).into_portable();
+        let extensions = self.opts.ext_order_slice(self.extension_order);
+        if browser_map.get(path).is_none() || extensions.iter().any(|ext| path.ends_with(ext)) {
+            return Some(remapped);
+        }
+
+        let of_path = browser_map.get(&[b"./", path].concat()[..]);
+        let of_file = (self.load_as_file(abs_path, self.extension_order))
+            .and_then(|file| self.check_browser_map(dir, file.path, BrowserPathKind::AbsolutePath));
+        match of_file.or_else(|| Some(Remapped::new(scope, of_path?)))? {
+            // What replaces the module stands in for a disabled file.
+            Remapped::Disabled => Some(remapped),
+            to @ Remapped::To { .. } => Some(to),
+        }
     }
 }

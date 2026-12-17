@@ -281,6 +281,24 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
     ).toEqual(printedBeforeAndAfter("true"));
   });
 
+  it("fetch reads a request body stream in the realm of the stream", async () => {
+    expect(
+      await runInThirdRealm(
+        "fetch",
+        `const server = Bun.serve({ port: 0, fetch: async request => new Response(await request.text()) });
+        const body = new ReadableStream({
+          type: "direct",
+          pull(controller) {
+            controller.write(String(controller instanceof Object));
+            controller.end();
+          },
+        });
+        console.log(await (await otherRealm.value(server.url.href, { method: "POST", body })).text());
+        server.stop(true);`,
+      ),
+    ).toEqual({ stdout: "true\n".repeat(otherRealmCount), stderr: "", exitCode: 0 });
+  });
+
   it("an S3 writer's end function rejects with an error from its own realm", async () => {
     expect(
       await runInThirdRealm(
@@ -315,6 +333,40 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
         server.stop(true);`,
       ),
     ).toEqual(printedBeforeAndAfter("true"));
+  });
+
+  it("a failed S3 upload of a stream rejects with an error from the realm of its promise", async () => {
+    const inRealm = `(endpoint, log) => {
+      const partSize = 5 * 1024 * 1024;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(partSize));
+          controller.close();
+        },
+      });
+      new Bun.S3Client({ endpoint, bucket: "bucket", accessKeyId: "id", secretAccessKey: "key" })
+        .file("file")
+        .write(new Response(stream), { partSize, queueSize: 1, retry: 0 })
+        .catch(error => log(error instanceof Error));
+    }`;
+    expect(
+      await runWithPrelude(`
+        using server = Bun.serve({
+          port: 0,
+          async fetch(request) {
+            await request.arrayBuffer();
+            const { searchParams } = new URL(request.url);
+            if (searchParams.has("uploads"))
+              return new Response(
+                "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
+              );
+            if (searchParams.has("partNumber")) return new Response("", { headers: { ETag: '"tag"' } });
+            return new Response("", { status: 403 });
+          },
+        });
+        const upload = new ShadowRealm().evaluate(${JSON.stringify(inRealm)});
+        console.log(await new Promise(resolve => upload(server.url.href, resolve)));`),
+    ).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
   it("RedisClient creates replies in the realm of its class", async () => {

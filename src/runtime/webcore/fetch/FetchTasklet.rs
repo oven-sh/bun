@@ -439,10 +439,7 @@ impl FetchTasklet {
         let Some(stream) = self.request_stream() else {
             return Ok(());
         };
-        let promise = self.promise.read(jsc::JSPromiseStrong::value_or_empty);
-        // The promise is already taken if the server answered before it had read the request's head.
-        let global_this =
-            (promise.as_promise()).map_or_else(|| stream.global(), jsc::JSPromise::global);
+        let global_this = stream.global();
         if self.signal_aborted() {
             return stream.abort(global_this);
         }

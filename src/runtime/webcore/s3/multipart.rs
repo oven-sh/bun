@@ -272,10 +272,10 @@ impl NetworkSink {
             (_, Owed::Result { stream_error, .. }) if stream_error.has() => {
                 Some(stream_error.swap())
             }
-            // All the promises reject with the same error object.
-            (S3UploadResult::Failure(error), _) => [&flush, &end]
+            // One error object rejects all the promises. A resumed pump creates `end` and `flush` in the main realm.
+            (S3UploadResult::Failure(error), _) => result_promise
                 .into_iter()
-                .chain(result_promise)
+                .chain([&end, &flush])
                 .find_map(|promise| {
                     let promise = promise.value_or_empty();
                     let global = promise.as_promise()?.global();

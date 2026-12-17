@@ -1531,7 +1531,7 @@ Bun copies the hand-written `.d.ts` files that your types import. It adds these 
 | `_.svg.d.ts`                  | The types in your `declare module "*.svg"`                                                         |
 | `env.globals.d.ts`            | The global types in `env.d.ts`                                                                     |
 | `_node_modules/`              | The types of bundled packages                                                                      |
-| `_untyped*.d.ts`              | `any`, for imports that have no types. Bun warns about them                                        |
+| `_untyped*`                   | `any`, for imports that have no types. Bun warns about them                                        |
 | `_.._/`                       | The types of files outside `root`                                                                  |
 | `index-2.d.ts`, `index.d.cts` | The types of the entry point, if they don't match the bundle. `index.d.ts` re-exports what matches |
 

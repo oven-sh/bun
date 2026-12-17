@@ -714,9 +714,20 @@ import { a, b } from "untyped";
 export type A = all.A;
 export type B<T> = T extends a ? 1 : 2;
 export type C = b<1, 2, 3, 4, 5>;
-export class D extends all.a.constructor {}`,
+export class D extends all.a.constructor {}
+// @ts-expect-error
+type Imported = import("untyped").A;
+export type E = [Exclude<1, Imported>, 1 extends Imported ? 2 : 1, Partial<a>, Parameters<Imported>[0]];
+export type F = unknown extends a ? (value: number) => number : never;
+// @ts-expect-error
+export type G<T> = T | import("untyped").A<G<T>>;
+export const call = <T extends a>(callback: (value: T) => number) => callback(1 as T);`,
     "((a: ns.A, b: ns.B<1>, c: ns.C): number => a * b * c)(1, 1, 1)",
     "new ns.D().toFixed.length as number",
+    "((...[a, b, c, d]: ns.E): number => a * b * c * d)(1, 1, 1, 1)",
+    "ns.call(value => value * 1)",
+    "((callback: ns.F) => callback(1))(value => value)",
+    "((a: ns.G<1>): number => a)(1)",
   ],
   "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
   "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],

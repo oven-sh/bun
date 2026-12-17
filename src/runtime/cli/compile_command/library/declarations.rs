@@ -507,11 +507,18 @@ fn name_by_format(placed: &mut [Placed], bundles: &[&OutputFile], format: Option
     let of_bundles = beside_bundle
         .as_ref()
         .map(|it| get_declaration_file_extension(it));
+    // A script keeps its name, so it can be CommonJS among ES modules, which it can't import (TS1479).
+    let has_both_formats = of_bundles == Some(b".d.mts")
+        || (placed.iter())
+            .any(|it| !it.file.declarations.is_module && it.path.ends_with(b".d.cts"));
+    let is_untyped =
+        |it: &Placed| matches!(it.file.origin, Origin::Described(Described::Untyped(_)));
     let extensions: Vec<Option<&[u8]>> = (placed.iter())
         .map(|it| match commonjs.contains(&it.file.source[..]) {
             _ if keeps_its_name(it) => None,
             _ if !it.file.declarations.is_module && !whole.contains(&it.file.source[..]) => None,
             true if format != Some(Format::Cjs) => Some(&b".d.cts"[..]),
+            _ if has_both_formats && is_untyped(it) => Some(&b".d.cts"[..]),
             _ => of_bundles,
         })
         .collect();

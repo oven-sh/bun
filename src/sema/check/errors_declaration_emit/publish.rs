@@ -735,13 +735,15 @@ impl<'p, 's> Checker<'p, 's> {
         export.is_some_and(|it| files.flags(it).intersects(SymFlags::TYPE))
     }
 
-    /// `declare module "a";` has no types, so `URL` is still the global one after `import { URL } from "a"`.
-    pub fn leaves_type_to_global(&self, file: FileId, specifier: &[u8], name: &[u8]) -> bool {
+    pub fn is_global_type(&self, name: &[u8]) -> bool {
         let files = self.files();
-        let [specifier, name] = [specifier, name].map(|it| files.atoms.lookup(it));
-        name.and_then(|it| files.global_type_symbol(it)).is_some()
-            && (specifier.and_then(|it| files.module_of_specifier(file, it)))
-                .is_some_and(|it| files.is_shorthand_ambient_module_symbol(it))
+        (files.atoms.lookup(name)).is_some_and(|it| files.global_type_symbol(it).is_some())
+    }
+
+    pub fn has_module(&self, file: FileId, specifier: &[u8]) -> bool {
+        let files = self.files();
+        (files.atoms.lookup(specifier))
+            .is_some_and(|it| files.module_of_specifier(file, it).is_some())
     }
 
     /// True if `export * from` can't have what `imported` exports (TS2498).

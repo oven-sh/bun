@@ -456,9 +456,16 @@ export = twice;
     expect(existsSync(join(String(dir), "dist/shared/value.d.ts"))).toBe(true);
   });
 
-  const [untyped, untypedModule, untypedValue] = ["{ untyped, untypedValue }", "= untyped", "= untypedValue"].map(
+  const [untyped, untypedModule, untypedValue] = [
+    "{ untyped, untypedValue, untypedImport }",
+    "= untyped",
+    "= untypedValue",
+  ].map(
     exported => `declare const untyped: any, untypedValue: any;
-type untyped<A = any, B = any, C = any, D = any> = any;
+/** @ts-ignore It has no types. */
+type untyped<A = any, B = any, C = any, D = any> = untyped.any;
+/** @ts-ignore It has no types. */
+type untypedImport = {}["has no types"];
 declare namespace untyped {}
 declare namespace untypedValue {}
 export ${exported};
@@ -1140,21 +1147,27 @@ export declare const inferred: import("./_.js").Path;
         "path.d.ts": `export declare const path: () => import("./_.js").Path;\n`,
       },
     ]),
-    [
-      "--format=cjs: an import is untyped if the pattern that its attributes choose can't be written to one file",
+    ...[
+      ["a", "untyped"],
+      ["Date", "untypedValue"],
+    ].map(([name, from]): Case => [
+      `--format=cjs: an import is ${from} if the pattern that its attributes choose can't be written to one file`,
       ["--format=cjs", "src/index.ts"],
       {
-        "src/index.ts": `import a from "./a.json" with { type: "text" };\nexport { a };\n`,
+        "src/index.ts": `import ${name} from "./a.json" with { type: "text" };\nexport { ${name} };\n`,
         "src/a.json": `1`,
         "src/env.d.ts": [`const a: string;\n  export default a;`, `const a: 2;\n  export { a as b };`]
           .map(block => `declare module "*" with { type: "text" } {\n  ${block}\n}\n`)
           .join(""),
       },
-      { "_untyped.d.ts": untyped, "index.d.ts": `import { untyped as a } from "./_untyped.js";\nexport { a };\n` },
+      {
+        "_untyped.d.ts": untyped,
+        "index.d.ts": `import { ${from} as ${name} } from "./_untyped.js";\nexport { ${name} };\n`,
+      },
       "",
       `"index.d.ts" has no types for "./a.json"`,
       exportConstant,
-    ],
+    ]),
     [
       "each name from a module without types is any",
       ["src/index.js"],
@@ -1185,9 +1198,11 @@ export type Used = [whole, renamed<string>, types, required, typeof wasm];
 `,
       },
       {
+        "_untyped-augmented.d.ts": `export {};\n`,
         "_untyped-module.d.cts": untypedModule,
         "_untyped.d.ts": untyped,
-        "index.d.ts": `import { untyped as whole, untyped as a, untyped as renamed, type untyped as A } from "./_untyped.js";
+        "index.d.ts": `/// <reference path="./_untyped-augmented.d.ts" />
+import { untyped as whole, untyped as a, untyped as renamed, type untyped as A } from "./_untyped.js";
 import type { untyped as types } from "./_untyped.js";
 import required = require("./_untyped-module.cjs");
 export import shown = require("./_untyped-module.cjs");
@@ -1198,11 +1213,10 @@ export { untyped as c, untyped as "c-d", untyped as default, type untyped as B, 
 export interface own {}
 export { untyped as all } from "./_untyped.js";
 export {} from "./_untyped.js";
-export type Imported = [any, any, Array<any>];
+export type Imported = [import("./_untyped.js").untypedImport, typeof import("./_untyped.js").untyped, Array<import("./_untyped.js").untypedImport>];
 export type Used = [whole, renamed<string>, types, required, typeof wasm];
 /** Augments
- * it. */ // @ts-ignore
-declare module "./gone" {
+ * it. */ declare module "./_untyped-augmented.js" {
   interface A {}
 }
 `,
@@ -1244,13 +1258,12 @@ import "./augments.js";
 export { untypedValue as augmented } from "./_untyped.js";
 interface local {}
 interface required {}
-// @ts-ignore
-export type Tests<T> = [T extends tested ? 1 : 2, T extends import("./_untyped.js").A ? 1 : 2, typeof local];
+export type Tests<T> = [T extends tested ? 1 : 2, T extends import("./_untyped.js").untypedImport ? 1 : 2, typeof local];
 // @ts-ignore
 export type Infers<T> = T extends [import("./_untyped.js").A<infer U>] ? U : never;
-export type Minified = any extends 1 ? 1 : 2;
-// @ts-expect-error
-export type Expected = import("./gone").A;
+export type Minified = typeof import("./_untyped.js").untyped extends 1 ? 1 : 2;
+// @ts-ignore
+export type Expected = import("./_untyped.js").untypedImport;
 // @ts-ignore
 export * from "peer" with { type: import("./gone") };
 // @ts-ignore
@@ -1383,12 +1396,37 @@ export declare const time: (date: Date) => number;
       "",
       `"index.d.cts" has no types for "old"`,
     ],
+    ...[
+      ["env.d.ts", "[name].mjs", "index.d.mts"],
+      ["env.d.cts", "[name].js", "index.d.ts"],
+    ].map(([script, naming, types]): Case => [
+      `a name without types is any in ${script} beside ${types}`,
+      [`--entry-naming=${naming}`, "src/index.ts"],
+      {
+        ...withoutTypes,
+        "src/index.ts": `/// <reference path="./${script}" preserve="true" />\nexport const a = 1;\n`,
+        [`src/${script}`]: `declare var old: typeof import("old");\n`,
+        "src/old.d.ts": `declare module "old";\n`,
+      },
+      {
+        "_untyped.d.cts": untyped,
+        [script]: `declare var old: typeof import("./_untyped.cjs").untyped;
+// Written by bun build for shapes from ../src/${script}
+`,
+        [types]: `/// <reference path="./${script}" preserve="true" />\nexport declare const a = 1;\n`,
+      },
+      "",
+      `"${script}" has no types for "old"`,
+    ]),
     [
       "an import without types is ignored in a block, which can't import a file",
       ["src/index.ts"],
       {
         ...withoutTypes,
         "src/index.ts": `/// <reference path="./env.d.ts" preserve="true" />\nexport const a = 1;\n`,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
         "src/old.d.ts": `declare module "old";\n`,
         "src/env.d.ts": `declare module "virtual" {
   export { a } from "old"; export * from "old";
@@ -1396,6 +1434,9 @@ export declare const time: (date: Date) => number;
   export { b } from "old";
   /* A comment
    */ export { c } from "old";
+  export {
+    d,
+  } from "./gone" with { type: "text" };
 }
 `,
       },
@@ -1406,15 +1447,125 @@ export declare const time: (date: Date) => number;
   // @ts-ignore It has no types.
   export { b } from "old";
   /* A comment
-   */ export { c } from // @ts-ignore
-"old";
+   */ // @ts-ignore
+export { c } from "old";
+  // @ts-ignore
+  export {
+    d,
+  // @ts-ignore
+  } from "./gone";
 }
 // Written by bun build for shapes from ../src/env.d.ts
 `,
         "index.d.ts": `/// <reference path="./env.d.ts" preserve="true" />\nexport declare const a = 1;\n`,
       },
       "",
-      `"env.d.ts" has no types for "old"`,
+      `"env.d.ts" has no types for "./gone" and 1 more`,
+    ],
+    [
+      "an import type without types only keeps arguments that load a file",
+      ["src/index.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.js": `export {};\n`,
+        "src/index.d.ts": `export type A = import("./gone")
+  .A<import("./b").B, import("./gone")<1>>;
+export type B = typeof import("./gone", { with: { "resolution-mode": "require" } }).a<1>;
+export type C<T> = T | import("./gone").A<C<T>>;
+export type D = "// @ts-expect-error";
+`,
+        "src/b.d.ts": `// @ts-expect-error: an error\nexport type B = Missing;\n`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "b.d.ts": `// @ts-ignore: an error\nexport type B = Missing;\n`,
+        "index.d.ts": `export type A = import("./_untyped.js")
+  // @ts-ignore
+  .A<import("./b.js").B, import("./_untyped.js").untypedImport>;
+export type B = import("./_untyped.js").untypedImport;
+export type C<T> = T | import("./_untyped.js").untypedImport;
+export type D = "// @ts-expect-error";
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "./gone"`,
+    ],
+    [
+      "what is added to a module without types does not reach the user's copy",
+      ["src/index.ts"],
+      {
+        ...withoutTypes,
+        "src/index.ts": `import "old";
+export const a = 1;
+${["old", "older"].map(it => `declare module "${it}" {\n  interface A {}\n}\n`).join("")}`,
+        "src/env.d.ts": `declare module "old";\ndeclare module "older";\n`,
+      },
+      {
+        "_untyped-augmented-2.d.ts": `export {};\n`,
+        "_untyped-augmented.d.ts": `export {};\n`,
+        "index.d.ts": `/// <reference path="./_untyped-augmented-2.d.ts" />
+/// <reference path="./_untyped-augmented.d.ts" />
+export declare const a = 1;
+declare module "./_untyped-augmented.js" {
+    interface A {
+    }
+}
+declare module "./_untyped-augmented-2.js" {
+    interface A {
+    }
+}
+// Written by bun build for shapes from ../src/index.ts
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "old" and 1 more`,
+    ],
+    [
+      "a line is ignored without changing the text that it starts in, and stays ignored if it's joined",
+      ["src/index.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.js": `export {};\n`,
+        "src/index.d.ts": `import * as all from "./gone";
+export type A = ["a\\
+b", all.A];
+export type B = [\`a
+b\`, all.A];
+export type C = \`a
+\${all.A}
+\`;
+export type D = import("./gone")
+  // @ts-ignore
+  .A | Missing;
+import { a /* @ts-ignore */ } from "./gone";
+export type E = Missing;
+`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "index.d.ts": `import { untyped as all } from "./_untyped.js";
+export type A = ["a\\
+b", // @ts-ignore
+all.A];
+export type B = [\`a
+b\`, // @ts-ignore
+all.A];
+export type C = \`a
+\${// @ts-ignore
+all.A}
+\`;
+export type D = import(// @ts-ignore
+"./_untyped.js").untypedImport | Missing;
+import { untyped as a } from /* @ts-ignore */ "./_untyped.js";
+export type E = Missing;
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "./gone"`,
     ],
     [
       "a path into node_modules stays if it looks for types that the user may have",
@@ -1429,24 +1580,37 @@ export type Missing = import("../../node_modules/missing").A;
 export { a } from "../node_modules/old/index.js";
 /** @ts-ignore */ /* prettier-ignore */
 export type Moved = import("../../node_modules/optional").A;
+/** @ts-ignore */
+export type { Named } from "../../node_modules/optional";
+/** @ts-ignore */
+export type Whole = typeof import("../../node_modules/optional");
+import "old";
+/** @ts-ignore */
+export type Bundled = import("../../node_modules/old").A;
 `,
       },
       {
         "_untyped.d.ts": untyped,
         "index.d.ts": `/** @ts-ignore */
 export type Optional = import("../../node_modules/optional").A;
-export type Missing = any;
+export type Missing = import("./_untyped.js").untypedImport;
 /** @ts-ignore */
 export { untyped as a } from "./_untyped.js";
 // @ts-ignore
 /** @ts-ignore */ export type Moved = import("../../node_modules/optional").A;
+/** @ts-ignore */
+export type { untyped as Named } from "./_untyped.js";
+/** @ts-ignore */
+export type Whole = typeof import("./_untyped.js").untyped;
+/** @ts-ignore */
+export type Bundled = import("./_untyped.js").untypedImport;
 `,
       },
       "",
-      `"index.d.ts" has no types for "../../node_modules/missing" and 1 more`,
+      `"index.d.ts" has no types for "../../node_modules/missing" and 3 more`,
     ],
     [
-      "a path that is meant to fail does not stay if its loader makes something else of the file",
+      "a statement that is meant to fail does not stay",
       ["--target=bun", "--external=*.json", "src/index.js"],
       {
         "node_modules/dep/a.json": `{}`,
@@ -1455,8 +1619,10 @@ export { untyped as a } from "./_untyped.js";
 export { default as a } from "../node_modules/dep/a.json" with { type: "text" };
 // @ts-ignore
 export { default as b } from "../node_modules/optional/a.json" with { type: "json" };
-// @ts-expect-error
-export { default as c } from "./c.glsl" with { type: "text" };
+export {
+  default as c,
+  // @ts-expect-error
+} from "./c.glsl" with { type: "text" };
 `,
       },
       {
@@ -1464,13 +1630,15 @@ export { default as c } from "./c.glsl" with { type: "text" };
         "index.d.ts": `// @ts-ignore
 export { untyped as a } from "./_untyped.js";
 // @ts-ignore
-export { default as b } from "../node_modules/optional/a.json" with { type: "json" };
-// @ts-expect-error
-export { default as c } from "./c.glsl" with { type: "text" };
+export { untyped as b } from "./_untyped.js";
+export {
+  untyped as c,
+  // @ts-ignore
+} from "./_untyped.js";
 `,
       },
       "",
-      `"index.d.ts" has no types for "../node_modules/dep/a.json"`,
+      `"index.d.ts" has no types for "../node_modules/dep/a.json" and 2 more`,
       exportConstant,
     ],
     [

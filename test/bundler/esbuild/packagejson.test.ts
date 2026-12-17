@@ -816,7 +816,7 @@ describe("bundler", () => {
   });
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
-    ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
+    ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a.js": "./shim" } }, "pkg/shim"],
     ["SubpathThatDoesNotExist", "../entry", "pkg/lib/b", { browser: { "./lib/b.js": "./shim" } }, "pkg/shim"],
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
@@ -846,6 +846,24 @@ describe("bundler", () => {
         "/node_modules/pkg/shim.js": `console.log("pkg/shim")`,
         "/node_modules/dep/index.js": `console.log("dep/index")`,
       },
+      run: { stdout: loaded },
+    });
+  }
+  for (const [name, specifier, browser, loaded] of [
+    ["Disabled", "pkg/crypto", { crypto: false }, "crypto"],
+    ["Remapped", "pkg/crypto", { crypto: "./web.js" }, "crypto"],
+    ["Scoped", "@scope/pkg/crypto", { crypto: false }, "crypto"],
+    ["Folder", "pkg/fs", { fs: false }, "fs/index"],
+    ["WithSlash", "pkg/fs/promises", { "fs/promises": false }, "fs/promises"],
+    ["BesideFileKey", "pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
+  ] as const) {
+    const dir = `/node_modules/${specifier.startsWith("@") ? "@scope/" : ""}pkg`;
+    itBundled(`packagejson/BrowserModuleKeyIsNotForSubpath${name}`, {
+      files: Object.fromEntries([
+        ["/entry.js", `require("${specifier}")`],
+        [`${dir}/package.json`, JSON.stringify({ browser })],
+        ...["crypto", "fs/index", "fs/promises", "web"].map(it => [`${dir}/${it}.js`, `console.log("${it}")`]),
+      ]),
       run: { stdout: loaded },
     });
   }

@@ -10,6 +10,8 @@ use crate::resolver::Resolver;
 #[derive(Clone, Copy)]
 pub(crate) enum BrowserPathKind {
     AbsolutePath,
+    /// The absolute path that "pkg/a" spells.
+    Subpath,
     PackagePath,
 }
 
@@ -88,10 +90,17 @@ impl Resolver<'_> {
 
         // First try the import path as a package path, then as a relative path
         let remapped = match kind {
-            BrowserPathKind::AbsolutePath => {
+            BrowserPathKind::AbsolutePath | BrowserPathKind::Subpath => {
                 let path = in_scope(input_path);
                 if path.is_empty() {
                     // No bundler supports remapping ".", so we don't either
+                    return None;
+                }
+                // Unlike in esbuild, the key "crypto" is for that module and not for "pkg/crypto".
+                if matches!(kind, BrowserPathKind::Subpath)
+                    && browser_map.get(&path[..]).is_some()
+                    && !extensions.iter().any(|ext| path.ends_with(ext))
+                {
                     return None;
                 }
                 check_path(&[&path], extensions).or_else(|| check_path(&[b"./", &path], extensions))

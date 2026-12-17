@@ -1069,14 +1069,19 @@ fn cascade_merge_with_previous<'bump, R>(
     }
 }
 
-/// Compute (or reuse) `rule.is_compatible(targets)` through the merge-state
-/// cache.
+/// Compute (or reuse) `rule.is_compatible` for the fallback browsers through
+/// the merge-state cache.
 fn cached_is_compatible<R>(
     rule: &style::StyleRule<R>,
     cache: &mut Option<bool>,
     targets: &css::targets::Targets,
 ) -> bool {
-    *cache.get_or_insert_with(|| rule.is_compatible(targets))
+    *cache.get_or_insert_with(|| {
+        rule.is_compatible(&css::targets::Targets {
+            browsers: targets.fallback_browsers().copied(),
+            ..*targets
+        })
+    })
 }
 
 /// Merge `src` into `dst` if their selectors/declarations allow. Returns
@@ -1143,6 +1148,10 @@ fn merge_style_rules<'bump, R>(
             && !dst.vendor_prefix.is_empty()
             && css::selector::is_equivalent(src.selectors.v.slice(), dst.selectors.v.slice())
         {
+            // `dst` keeps its prefixes, so `src` goes only if `dst` already prints it.
+            if context.targets.keep_legacy {
+                return dst.vendor_prefix.contains(src.vendor_prefix);
+            }
             if src.vendor_prefix.contains(VendorPrefix::NONE)
                 && context.targets.should_compile_selectors()
             {

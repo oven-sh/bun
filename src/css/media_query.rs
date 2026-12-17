@@ -205,6 +205,8 @@ pub enum QueryFeature<'bump, FeatureId: FeatureIdTrait> {
         name: MediaFeatureName<'bump, FeatureId>,
         operator: MediaFeatureComparison,
         value: MediaFeatureValue<'bump>,
+        /// Prints with `min-`/`max-` for every target. See `ParserFlags::KEEP_MIN_MAX`.
+        keep_min_max: bool,
     },
     /// An interval, e.g. `(120px < width < 240px)`.
     Interval {
@@ -816,11 +818,13 @@ impl<FeatureId: FeatureIdTrait> QueryFeature<'_, FeatureId> {
                 name,
                 operator,
                 value,
+                keep_min_max,
             } => {
                 // If range syntax is unsupported, use min/max prefix if possible.
-                if dest
-                    .targets
-                    .should_compile_same(css::compat::Feature::MediaRangeSyntax)
+                if *keep_min_max
+                    || dest
+                        .targets
+                        .should_compile_same(css::compat::Feature::MediaRangeSyntax)
                 {
                     return write_min_max(*operator, name, value, dest);
                 }
@@ -1260,10 +1264,12 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
                 name,
                 operator,
                 value,
+                keep_min_max,
             } => QueryFeature::Range {
                 name: name.deep_clone(bump),
                 operator: *operator,
                 value: value.deep_clone(bump),
+                keep_min_max: *keep_min_max,
             },
             QueryFeature::Interval {
                 name,
@@ -1595,6 +1601,10 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
                 name,
                 operator: op,
                 value,
+                keep_min_max: legacy_op.is_some()
+                    && options
+                        .flags
+                        .contains(css::css_parser::ParserFlags::KEEP_MIN_MAX),
             })
         } else {
             Ok(QueryFeature::Plain { name, value })
@@ -1677,6 +1687,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
                 name,
                 operator: start_operator.opposite(),
                 value,
+                keep_min_max: false,
             })
         }
     }

@@ -824,11 +824,8 @@ impl<'bump> FontHandler<'bump> {
                     None => None,
                 };
                 if held.is_some_and(|held| !crate::generic::eql(held, $val))
-                    && context.targets.browsers.is_some()
-                    && !crate::generic::is_compatible(
-                        $val,
-                        context.targets.browsers.as_ref().unwrap(),
-                    )
+                    && let Some(browsers) = context.targets.fallback_browsers()
+                    && !crate::generic::is_compatible($val, browsers)
                 {
                     $this.flush(dest, context);
                 }

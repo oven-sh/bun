@@ -67,7 +67,7 @@ impl FallbackHandler {
                     }
 
                     if $self_field.last.is_none()
-                        || (context.targets.browsers.as_ref())
+                        || (context.targets.fallback_browsers())
                             .is_some_and(|browsers| !($ic)(&val, browsers))
                     {
                         $self_field.push(dest.len());

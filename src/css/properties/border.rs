@@ -1271,7 +1271,7 @@ mod border_handler_body {
 
                     if let Some(existing) = &self.$key.$prop {
                         if !existing.eql($val)
-                            && let Some(browsers) = &context.targets.browsers
+                            && let Some(browsers) = context.targets.fallback_browsers()
                             && !css::generic::is_compatible($val, browsers)
                         {
                             self.flush(dest, context);
@@ -1289,9 +1289,20 @@ mod border_handler_body {
                 }};
             }
 
+            macro_rules! needs_legacy_fallback {
+                ($($val:expr),+) => {
+                    context.targets.keep_legacy
+                        && context.targets.fallback_browsers().is_some_and(|browsers| {
+                            $(!css::generic::is_compatible(&$val, browsers))||+
+                        })
+                };
+            }
+
             macro_rules! set_border_helper {
                 ($key:ident, $val:expr, $category:expr) => {{
-                    if $category != self.category {
+                    if $category != self.category
+                        || ($category == Physical && needs_legacy_fallback!($val.width, $val.color))
+                    {
                         self.flush(dest, context);
                     }
 
@@ -1417,6 +1428,10 @@ mod border_handler_body {
                     set_border_helper!(border_inline_end, val, Logical);
                 }
                 Property::BorderWidth(val) => {
+                    if needs_legacy_fallback!(val.top, val.right, val.bottom, val.left) {
+                        self.flush(dest, context);
+                    }
+
                     property_helper!(border_top, width, &val.top, Physical);
                     property_helper!(border_right, width, &val.right, Physical);
                     property_helper!(border_bottom, width, &val.bottom, Physical);
@@ -1441,6 +1456,10 @@ mod border_handler_body {
                     self.has_any = true;
                 }
                 Property::BorderColor(val) => {
+                    if needs_legacy_fallback!(val.top, val.right, val.bottom, val.left) {
+                        self.flush(dest, context);
+                    }
+
                     property_helper!(border_top, color, &val.top, Physical);
                     property_helper!(border_right, color, &val.right, Physical);
                     property_helper!(border_bottom, color, &val.bottom, Physical);
@@ -1453,6 +1472,11 @@ mod border_handler_body {
                     self.has_any = true;
                 }
                 Property::Border(val) => {
+                    if needs_legacy_fallback!(val.width, val.color) {
+                        self.flush(dest, context);
+                        self.border_image_handler.flush(dest, context);
+                    }
+
                     self.border_top.set_border(arena, val);
                     self.border_bottom.set_border(arena, val);
                     self.border_left.set_border(arena, val);
@@ -1509,6 +1533,11 @@ mod border_handler_body {
                             .border_radius_handler
                             .handle_property(property, dest, context);
                 }
+            }
+
+            // Logical sides that are held together join into shorthands that legacy browsers lack.
+            if context.targets.keep_legacy && self.category == Logical {
+                self.flush(dest, context);
             }
 
             true

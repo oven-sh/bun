@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { itBundled } from "../expectBundled";
@@ -1443,7 +1443,7 @@ b {
     outdir: "/out",
     onAfterBundle(api) {
       api.expectFile("/out/entry.css").toBe(`/* b.css */
-@media (width >= env(foo, url(sub/g.css))) {
+@media (min-width: env(foo, url(sub/g.css))) {
   .b1 {
     color: green;
   }
@@ -3660,4 +3660,119 @@ describe("bundler", () => {
       api.expectFile(`/out/${css}`).toBe(".a .b{top:0}\n");
     },
   });
+});
+
+describe.each([false, true])("CSS written for older browsers (minify: %p)", minify => {
+  const sameAsDefault = "chrome111,edge111,firefox114,ios16.4,safari16.4";
+  const oklch = "oklch(60% .1 20)";
+  const compact = (css: string) =>
+    minify
+      ? css.trim()
+      : css
+          .replace(/\/\*.*?\*\//g, "")
+          .replace(/\s*([{};:,]|[<>]=?)\s*/g, "$1")
+          .replaceAll(";}", "}")
+          .trim();
+
+  const source = `a{color:red;color:${oklch}}@media (min-width:576px){b{color:${oklch}}}@media (width>=768px){c{top:0}}`;
+  const rewritten = `a{color:${oklch}}@media (width>=576px){b{color:${oklch}}}@media (width>=768px){c{top:0}}`;
+  const lowered = `a{color:red;color:${oklch}}@media (min-width:576px){b{color:#b46767;color:lab(52.5688% 31.9202 14.0471)}}@media (min-width:768px){c{top:0}}`;
+  test.concurrent.each([
+    [[], source],
+    [["--no-bundle"], source],
+    [[`--css-target=${sameAsDefault}`], rewritten],
+    [[`--css-target=${sameAsDefault}`, "--no-bundle"], rewritten],
+    [["--css-target=esnext"], rewritten],
+    [["--css-target=chrome80,safari15"], lowered],
+    [["--target=bun"], rewritten],
+  ])("bun build %j", async (flags, expected) => {
+    using dir = tempDir("css-older-browsers", { "entry.css": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "entry.css", ...flags, ...(minify ? ["--minify"] : [])],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: compact(stdout), stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
+
+  const build = async (css: string, cssTarget?: string) => {
+    using dir = tempDir("css-older-browsers", { "entry.css": css });
+    const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "entry.css")], cssTarget, minify });
+    return compact(await outputs[0].text());
+  };
+  const fallback = (property: string, older: string, newer: string) => [
+    `a{${property}:${older};${property}:${newer}}`,
+    `a{${property}:${newer}}`,
+  ];
+  const untouched = (css: string) => [css, css];
+  test.concurrent.each([
+    ["@media (min-width:1px) and (max-width:2px){a{top:0}}", "@media (width>=1px) and (width<=2px){a{top:0}}"],
+    ["@media (-webkit-min-device-pixel-ratio:2){a{top:0}}", "@media (-webkit-device-pixel-ratio>=2){a{top:0}}"],
+    ["@media (width>=1px){a{top:0}}@media (min-width:1px){b{left:0}}", "@media (width>=1px){a{top:0}b{left:0}}"],
+    ['@import "//localhost/a.css" (min-width:1px);', '@import "//localhost/a.css" (width>=1px);'],
+    fallback("background", "red", oklch),
+    fallback("border", "1px solid red", `1px solid ${oklch}`),
+    fallback("border-top", "1vw solid", "1cqw solid"),
+    fallback("border", "1vw solid", "1cqw solid"),
+    fallback("border-top", "1px solid red", `1px solid ${oklch}`),
+    fallback("border-inline", "1px solid red", `1px solid ${oklch}`),
+    fallback("border-top-color", "red", oklch),
+    fallback("border-color", "red", `tan ${oklch}`),
+    fallback("border-width", "1px", "2px 1cqw"),
+    [`a{border-image:linear-gradient(red,tan) 1;border:1px solid ${oklch}}`, `a{border:1px solid ${oklch}}`],
+    fallback("border-image-source", "linear-gradient(red,tan)", `linear-gradient(red,${oklch})`),
+    fallback("border-radius", "1vw", "1cqw"),
+    fallback("box-shadow", "0 0 red", `0 0 ${oklch}`),
+    fallback("text-shadow", "0 0 red", `0 0 ${oklch}`),
+    fallback("font-size", "1vw", "1cqw"),
+    fallback("height", "100vh", "100dvh"),
+    fallback("width", "-moz-fit-content", "fit-content"),
+    fallback("width", "100px", "fit-content"),
+    fallback("width", "100px", "-moz-fit-content"),
+    fallback("margin-top", "1vh", "1dvh"),
+    fallback("margin-block-start", "1vh", "1dvh"),
+    ["a{top:0;bottom:0;left:0;right:0}", "a{inset:0}"],
+    ["a{top:0;bottom:0;left:0;right:0;inset:0}", "a{inset:0}"],
+    ["a{margin-inline-start:0;margin-inline-end:0}", "a{margin-inline:0}"],
+    ["a{border-inline-start:1px solid;border-inline-end:1px solid}", "a{border-inline:1px solid}"],
+    ["a{border-block-start:1px solid;border-block-end:1px solid}", "a{border-block:1px solid}"],
+    ["a:-webkit-autofill{top:0}a:autofill{top:0}", "a:autofill{top:0}"],
+    [":is(a,b):-webkit-autofill{top:0}:is(a,b):autofill{top:0}", ":is(a,b):autofill{top:0}"],
+    ["a{top:0}b:not(:not(c)){top:0}", "a,b:not(:not(c)){top:0}"],
+    ["a{top:0}b:not(c.d){top:0}", "a,b:not(c.d){top:0}"],
+    ["a:focus{top:0}a:focus-visible{top:0}", "a:focus,a:focus-visible{top:0}"],
+    ["a{top:0}b:not(c,d){top:0}", "a,b:not(c,d){top:0}"],
+    untouched("@media (1px<width<2px){a{top:0}}"),
+    untouched("a{margin-inline:0;padding-block:0;inset:0}"),
+    untouched("a{border-inline:1px solid}"),
+    untouched(`a{background:red;background:color(display-p3 1 0 0) linear-gradient(red,${oklch})}`),
+    untouched("a:focus,a:focus-visible,a:not(b,c){top:0}"),
+    untouched("a:autofill{width:fit-content}"),
+  ])("Bun.build %s", async (css, withTarget) => {
+    expect({ byDefault: await build(css), withTarget: await build(css, sameAsDefault) }).toEqual({
+      byDefault: css,
+      withTarget,
+    });
+  });
+
+  test.concurrent.each([
+    'a{background:image-set("data:,a" 1x)}a{background-size:cover}',
+    'a{border-image:image-set("data:,a" 1x) 30}a{border-image-repeat:round}',
+    `a{background:red no-repeat;background-image:-o-linear-gradient(red,tan);background-image:linear-gradient(red,${oklch})}`,
+    "a{border-block-end:1px solid color(display-p3 1 0 0)}",
+  ])("%s is still compiled for the default targets", async css => {
+    expect(await build(css)).toBe(await build(css, sameAsDefault));
+  });
+
+  test.concurrent.each(["background", "background-image", "border-image", "border-image-source"])(
+    "%s is prefixed after a fallback",
+    async name => {
+      const url = minify ? "url(data:,a)" : 'url("data:,a")';
+      const prefixed = `a{${name}:${url};${name}:-webkit-image-set(${url} 1x);${name}:image-set("data:,a" 1x)}`;
+      expect(await build(`a{${name}:${url};${name}:image-set("data:,a" 1x)}`)).toBe(prefixed);
+      expect(await build(prefixed)).toBe(prefixed);
+    },
+  );
 });

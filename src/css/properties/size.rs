@@ -454,14 +454,18 @@ macro_rules! property_helper {
         // or if the value contains syntax that isn't supported across all targets,
         // preserve the previous value as a fallback.
         if $category != $this.category
-            || $this
-                .$field
-                .as_ref()
-                .is_some_and(|held| match &$context.targets.browsers {
-                    Some(browsers) => !$value.is_compatible(browsers),
+            || $this.$field.as_ref().is_some_and(|held| {
+                match $context.targets.fallback_browsers() {
+                    Some(browsers) => {
+                        !$value.is_compatible(browsers)
+                            || ($context.targets.keep_legacy
+                                && ($value.has_vendor_prefix()
+                                    || $value.unprefixed_keyword().is_some()))
+                    }
                     // Only targets can tell which prefixed keyword is not needed.
                     None => held.has_vendor_prefix() || $value.has_vendor_prefix(),
-                })
+                }
+            })
         {
             $this.flush($dest, $context);
         }

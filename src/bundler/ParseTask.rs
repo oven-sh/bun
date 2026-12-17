@@ -1167,6 +1167,7 @@ pub mod parse_worker {
                 let source_code = &source.contents;
                 let temp_log = Log::init();
 
+                let targets = topts.css_targets(topts.target);
                 let parser_options = {
                     let is_node_module = source.path.is_node_module();
                     let mut parseropts =
@@ -1182,6 +1183,7 @@ pub mod parse_worker {
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());
+                    parseropts.keep_syntax_for(&targets);
                     parseropts
                 };
 
@@ -1213,7 +1215,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: topts.css_targets(topts.target),
+                        targets,
                         unused_symbols: Default::default(),
                     },
                     &extra,

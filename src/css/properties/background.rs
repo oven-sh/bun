@@ -616,9 +616,12 @@ macro_rules! init_small_list_helper {
 
 macro_rules! flush_helper {
     ($this:expr, $field:ident, $val:expr, $dest:expr, $context:expr) => {{
+        let mut targets = $context.targets;
+        // A prefixed image is no fallback: it would take the held longhands into its shorthand.
+        targets.keep_legacy &= !$this.has_prefix;
         if let Some(existing) = &$this.$field {
             if !crate::generic::eql(existing, $val)
-                && let Some(browsers) = &$context.targets.browsers
+                && let Some(browsers) = targets.fallback_browsers()
                 && !crate::generic::is_compatible($val, browsers)
             {
                 $this.flush($dest, $context);
@@ -933,9 +936,10 @@ impl<'bump> BackgroundHandler<'bump> {
                 // originals Drop normally; no explicit clear needed.
                 // PERF: profile the clones if hot.
 
-                if self.flushed_properties.is_empty() {
+                let has_fallback = !self.flushed_properties.is_empty();
+                if let Some(targets) = context.targets.for_image_fallbacks(has_fallback) {
                     let mut fallbacks =
-                        crate::small_list::get_fallbacks(&mut backgrounds, arena, &context.targets);
+                        crate::small_list::get_fallbacks(&mut backgrounds, arena, &targets);
                     // Pop in reverse then re-reverse via a temp Vec to
                     // preserve order while consuming the list. `fallbacks` is
                     // a plain Vec, so a direct `for fb in fallbacks` would
@@ -997,9 +1001,9 @@ impl<'bump> BackgroundHandler<'bump> {
         }
 
         if let Some(mut images) = maybe_images.take() {
-            if !self.flushed_properties.contains(BackgroundProperty::IMAGE) {
-                let mut fallbacks =
-                    crate::small_list::get_fallbacks(&mut images, arena, &context.targets);
+            let has_fallback = self.flushed_properties.contains(BackgroundProperty::IMAGE);
+            if let Some(targets) = context.targets.for_image_fallbacks(has_fallback) {
+                let mut fallbacks = crate::small_list::get_fallbacks(&mut images, arena, &targets);
                 // Pop in reverse then re-reverse via a temp Vec to preserve
                 // order while consuming the list. `fallbacks` is a plain Vec,
                 // so a direct `for fb in fallbacks` would also work.

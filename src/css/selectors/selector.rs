@@ -358,7 +358,15 @@ pub(crate) fn is_compatible(selectors: &[parser::Selector], targets: &Targets) -
                 Component::Empty | Component::Root => F::Selectors3,
                 Component::Negation(sels) => {
                     // :not() selector list is not forgiving.
-                    if !targets.is_compatible(F::Selectors3) || !is_compatible(sels, targets) {
+                    let is_simple = |one: &Selector| matches!(&one.components[..], [c] if !matches!(c, Component::Negation(_)));
+                    let feature =
+                        if targets.keep_legacy && !matches!(&sels[..], [one] if is_simple(one)) {
+                            // Legacy browsers take one simple selector, and nothing is downleveled for them.
+                            F::NotSelectorList
+                        } else {
+                            F::Selectors3
+                        };
+                    if !targets.is_compatible(feature) || !is_compatible(sels, targets) {
                         return false;
                     }
                     continue;

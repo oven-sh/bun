@@ -3481,6 +3481,9 @@ declare module "bun" {
      * string can hold several entries, separated by commas. `esnext` names no
      * browser, so on its own it turns the rewriting off. Any other entry throws.
      *
+     * With `target: "browser"` and no `cssTarget`, Bun also keeps `min-`/`max-`
+     * media queries and most of the fallbacks written for older browsers.
+     *
      * CLI: `--css-target`
      *
      * @default ["chrome111", "edge111", "firefox114", "ios16.4", "safari16.4"] for `target: "browser"`, otherwise `"esnext"`

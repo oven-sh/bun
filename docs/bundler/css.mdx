@@ -28,6 +28,10 @@ By default, Bun's CSS bundler targets the following browsers:
 - Safari 16.4+
 - Safari on iOS 16.4+
 
+With these defaults, Bun also keeps the media queries and most of the fallbacks you wrote for older browsers, back to Chrome 80, Firefox 78 and Safari 14. For example, `@media (min-width: 576px)` and `color: red; color: oklch(60% 0.1 20)` stay in the output. Some properties keep only their last value, including `background-size`, `flex-basis`, `gap`, `justify-content` and `transform`.
+
+Bun generates no fallbacks for those older browsers. When you set `cssTarget`, Bun can replace or remove what your targets do not need.
+
 To target other browsers, set [`cssTarget`](/bundler#csstarget) to the oldest versions you support.
 
 ```ts title="build.ts" icon="/icons/typescript.svg"

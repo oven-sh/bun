@@ -360,6 +360,17 @@ pub struct SizeSpec<'bump> {
     make_inline_shorthand: fn(LengthPercentageOrAuto, LengthPercentageOrAuto) -> Property<'bump>,
 }
 
+impl SizeSpec<'_> {
+    /// Whether `tag` is a shorthand that legacy browsers lack: it is neither built nor taken apart.
+    fn keeps_as_written(&self, tag: PropertyIdTag, context: &PropertyHandlerContext) -> bool {
+        context.targets.keep_legacy
+            && self.shorthand_feature.is_some()
+            && (tag == self.block_shorthand
+                || tag == self.inline_shorthand
+                || (tag == self.shorthand && tag == PropertyIdTag::Inset))
+    }
+}
+
 /// Generic margin/padding/inset/scroll-* handler.
 pub struct SizeHandler<'bump, S: SizeHandlerSpec<'bump>> {
     inner: SizeHandlerImpl<'bump>,
@@ -518,7 +529,10 @@ impl<'bump> SizeHandlerImpl<'bump> {
         }
 
         let tag = property.variant_tag();
-        if tag == spec.top {
+        if spec.keeps_as_written(tag, context) {
+            self.flush(spec, dest, context);
+            dest.push(property.deep_clone(dest.bump()));
+        } else if tag == spec.top {
             self.property_helper(
                 spec,
                 PhysicalSlot::Top,
@@ -752,7 +766,7 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // preserve the previous value as a fallback.
         if category != self.category
             || (self.physical_slot_is_some(field)
-                && matches!(&context.targets.browsers, Some(browsers) if !val.is_compatible(browsers)))
+                && matches!(context.targets.fallback_browsers(), Some(browsers) if !val.is_compatible(browsers)))
         {
             self.flush(spec, dest, context);
         }
@@ -773,7 +787,7 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // preserve the previous value as a fallback.
         if category != self.category
             || (self.logical_slot_is_some(field)
-                && matches!(&context.targets.browsers, Some(browsers) if !val.is_compatible(browsers)))
+                && matches!(context.targets.fallback_browsers(), Some(browsers) if !val.is_compatible(browsers)))
         {
             self.flush(spec, dest, context);
         }
@@ -838,7 +852,8 @@ impl<'bump> SizeHandlerImpl<'bump> {
 
         match (top, bottom, left, right) {
             (Some(top), Some(bottom), Some(left), Some(right))
-                if spec.shorthand != PropertyIdTag::Inset || logical_supported =>
+                if (spec.shorthand != PropertyIdTag::Inset || logical_supported)
+                    && !spec.keeps_as_written(spec.shorthand, context) =>
             {
                 dest.push((spec.make_shorthand)(top, bottom, left, right));
             }
@@ -998,7 +1013,7 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // _ = this; // autofix
         let shorthand_supported = logical_supported
             && match spec.shorthand_feature {
-                Some(f) => !context.should_compile_logical(f),
+                Some(f) => !context.targets.keep_legacy && !context.should_compile_logical(f),
                 None => true,
             };
 

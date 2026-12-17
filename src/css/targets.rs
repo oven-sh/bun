@@ -13,6 +13,8 @@ pub struct Targets {
     pub include: Features,
     /// Features that should never be compiled, even when unsupported by targets.
     pub exclude: Features,
+    /// Keep what the source has for `LEGACY_BROWSERS`, without compiling anything for them.
+    pub keep_legacy: bool,
 }
 
 impl Targets {
@@ -113,10 +115,31 @@ impl Targets {
         use bun_ast::Target as T;
         match target {
             T::Node | T::Bun => Self::runtime_default(),
-            T::Browser | T::BunMacro | T::ServerComponentsSsr => {
-                Self::for_browsers(&BROWSER_DEFAULT)
-            }
+            T::Browser | T::BunMacro | T::ServerComponentsSsr => Targets {
+                keep_legacy: true,
+                ..Self::for_browsers(&BROWSER_DEFAULT)
+            },
         }
+    }
+
+    /// The browsers that must all support something before it replaces its fallback.
+    pub(crate) fn fallback_browsers(&self) -> Option<&Browsers> {
+        if self.keep_legacy {
+            return Some(&LEGACY_BROWSERS);
+        }
+        self.browsers.as_ref()
+    }
+
+    /// The targets to generate the fallbacks of an image for, if any.
+    pub(crate) fn for_image_fallbacks(&self, has_fallback: bool) -> Option<Targets> {
+        if !has_fallback {
+            return Some(*self);
+        }
+        // A fallback for legacy browsers does not replace the prefixes that `browsers` need.
+        self.keep_legacy.then_some(Targets {
+            exclude: self.exclude | Features::COLORS,
+            ..*self
+        })
     }
 
     pub(crate) fn prefixes(
@@ -211,6 +234,19 @@ const BROWSER_DEFAULT: Browsers = Browsers {
     ios_saf: version(16, 4),
     opera: None,
     safari: version(16, 4),
+    samsung: None,
+};
+
+/// The default target of Bun 1.4, plus iOS so that it covers every browser of `BROWSER_DEFAULT`.
+const LEGACY_BROWSERS: Browsers = Browsers {
+    android: None,
+    chrome: version(80, 0),
+    edge: version(80, 0),
+    firefox: version(78, 0),
+    ie: None,
+    ios_saf: version(14, 0),
+    opera: version(67, 0),
+    safari: version(14, 0),
     samsung: None,
 };
 

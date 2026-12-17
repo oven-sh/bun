@@ -2987,6 +2987,11 @@ impl<'a> ParserOptions<'a> {
         }
     }
 
+    pub fn keep_syntax_for(&mut self, targets: &crate::targets::Targets) {
+        self.flags
+            .set(ParserFlags::KEEP_MIN_MAX, targets.keep_legacy);
+    }
+
     pub fn default(log: Option<&'a Log>) -> ParserOptions<'a> {
         ParserOptions {
             filename: b"",
@@ -3012,6 +3017,8 @@ bitflags::bitflags! {
         const DEEP_SELECTOR_COMBINATOR = 0b100;
         /// Whether to collect more legal comments than the leading `/*!` ones.
         const ALL_LEGAL_COMMENTS = 0b1000;
+        /// Whether `(min-width: 1px)` stays a different media query than `(width >= 1px)`.
+        const KEEP_MIN_MAX = 0b1_0000;
     }
 }
 

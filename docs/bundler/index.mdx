@@ -415,6 +415,8 @@ Each entry is one of these:
 
 With `target: "browser"`, the default is `chrome111`, `edge111`, `firefox114`, `ios16.4` and `safari16.4`. With `target: "bun"` and `target: "node"`, the default is `esnext`. This option has no effect on JavaScript.
 
+With `target: "browser"` and no `cssTarget`, Bun also keeps the [media queries and most of the fallbacks you wrote for older browsers](/bundler/css#browser-compatibility).
+
 ### format
 
 Specifies the module format of the generated bundles.

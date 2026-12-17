@@ -587,11 +587,15 @@ impl<'bump> BorderImageHandler<'bump> {
             }
             _ => false,
         };
+        let mut targets = *targets;
+        // A prefixed image is no fallback: it would take the held longhands into its shorthand.
+        targets.keep_legacy &= !self.source.as_ref().is_some_and(Image::has_vendor_prefix);
+        let browsers = targets.fallback_browsers();
         // What is held stays as the fallback of such a value.
         macro_rules! is_fallback {
             ($name:ident, $val:expr) => {
                 self.$name.as_ref().is_some_and(|held| !held.eql($val))
-                    && (prefixed || targets.browsers.is_some_and(|b| !$val.is_compatible(&b)))
+                    && (prefixed || browsers.is_some_and(|b| !$val.is_compatible(b)))
             };
         }
 
@@ -642,8 +646,9 @@ impl<'bump> BorderImageHandler<'bump> {
                     prefix = context
                         .targets
                         .prefixes(self.vendor_prefix, css::prefixes::Feature::BorderImage);
-                    if self.flushed_properties.is_empty() {
-                        let fallbacks = border_image.get_fallbacks(arena, &context.targets);
+                    let has_fallback = !self.flushed_properties.is_empty();
+                    if let Some(targets) = context.targets.for_image_fallbacks(has_fallback) {
+                        let fallbacks = border_image.get_fallbacks(arena, &targets);
                         for fallback in fallbacks {
                             // Match prefix of fallback. e.g. -webkit-linear-gradient
                             // can only be used in -webkit-border-image, not -moz-border-image.
@@ -668,11 +673,11 @@ impl<'bump> BorderImageHandler<'bump> {
             }
             (source, slice, width, outset, repeat) => {
                 if let Some(mut mut_source) = source {
-                    if !self
+                    let has_fallback = self
                         .flushed_properties
-                        .contains(BorderImageProperty::BORDER_IMAGE_SOURCE)
-                    {
-                        let img_fallbacks = mut_source.get_fallbacks(arena, &context.targets);
+                        .contains(BorderImageProperty::BORDER_IMAGE_SOURCE);
+                    if let Some(targets) = context.targets.for_image_fallbacks(has_fallback) {
+                        let img_fallbacks = mut_source.get_fallbacks(arena, &targets);
                         for fallback in img_fallbacks {
                             dest.push(Property::BorderImageSource(fallback));
                         }

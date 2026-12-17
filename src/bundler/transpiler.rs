@@ -2771,6 +2771,8 @@ impl<'a> Transpiler<'a> {
         opts.filename = file_path_pretty;
         opts.css_modules = bun_css::CssModuleConfig::for_file(loader, file_path_text);
         opts.keep_comments_for(self.options.legal_comments());
+        let targets = self.options.css_targets(self.options.target);
+        opts.keep_syntax_for(&targets);
 
         let alloc = self.arena;
 
@@ -2800,7 +2802,6 @@ impl<'a> Transpiler<'a> {
         if self.options.minify_syntax {
             sheet.mangle_rules(&extra);
         }
-        let targets = self.options.css_targets(self.options.target);
         let minify_options = bun_css::MinifyOptions {
             targets,
             ..Default::default()

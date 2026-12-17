@@ -1853,12 +1853,15 @@ declare namespace $Node {
     close(fd: number): Promise<void>;
     copyFile(source: PathLike, destination: PathLike, mode?: number): Promise<void>;
     dirClose(handle: $Bindgen.DirHandle): Promise<void>;
-    /** The next entries, in an array that is never empty: `null` follows the last entry of the directory, and `handle` then has nothing open. */
+    /**
+     * The next entries, in an array that is never empty: `null` follows the last entry of the directory, and `handle` then has nothing open.
+     * `recursive` is the option as the caller of `opendir` wrote it, of any type.
+     */
     dirRead(
       handle: $Bindgen.DirHandle,
       encoding: string | null | undefined,
       bufferSize: number | undefined,
-      recursive: boolean | undefined,
+      recursive: unknown,
     ): Promise<(Dirent | Buffer | null)[]>;
     exists(path: PathLike): Promise<boolean>;
     fchmod(fd: number, mode: number | string): Promise<void>;
@@ -1989,7 +1992,7 @@ declare namespace $Node {
       handle: $Bindgen.DirHandle,
       encoding: string | null | undefined,
       bufferSize: number | undefined,
-      recursive: boolean | undefined,
+      recursive: unknown,
     ): (Dirent | Buffer | null)[];
     existsSync(path: PathLike): boolean;
     fchmodSync(fd: number, mode: number | string): void;

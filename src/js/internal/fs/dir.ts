@@ -12,7 +12,8 @@ type Callback<Results extends unknown[] = []> = (error: Error | null, ...results
 interface Options {
   encoding: string | null | undefined;
   bufferSize: number | undefined;
-  recursive: boolean;
+  /** As the caller wrote it, neither checked nor converted: each read gives it to the binding. */
+  recursive: unknown;
 }
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
@@ -43,7 +44,7 @@ function checkOptions(options) {
   if (encoding != null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
     throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
   }
-  return { encoding, bufferSize: options?.bufferSize, recursive: !!options?.recursive };
+  return { encoding, bufferSize: options?.bufferSize, recursive: options?.recursive };
 }
 
 /** The options of a Dir, checked and copied: what the caller does to its object afterwards does not reach the Dir. */
@@ -61,7 +62,7 @@ class Dir {
   #path: PathLike;
   #encoding: string | null | undefined;
   #bufferSize: number | undefined;
-  #recursive: boolean;
+  #recursive: unknown;
   /** What one native read answered. #entriesIdx is the next, and stays at the null that ends the directory. */
   #entries: (Entry | null)[] = noEntries;
   #entriesIdx = 0;

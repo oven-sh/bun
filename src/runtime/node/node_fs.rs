@@ -591,7 +591,8 @@ pub(crate) fn report_as_missing(err: &mut sys::Error, path: &[u8]) {
     if cfg!(not(windows))
         && err.get_errno() == E::ENOTDIR
         && embedded_file_of_compiled_program(path).is_none()
-        && !(err.syscall == sys::Tag::scandir && is_file_of_compiled_program(path))
+        && !(matches!(err.syscall, sys::Tag::scandir | sys::Tag::opendir)
+            && is_file_of_compiled_program(path))
         && is_below_replaced_folder(path)
     {
         err.errno = E::ENOENT as _;
@@ -1099,6 +1100,8 @@ mod _async_tasks {
             AsyncFSTask<ret::Mkdtemp, args::MkdirTemp<'static>, { NodeFSFunctionEnum::Mkdtemp }>;
         pub(crate) type Open =
             AsyncFSTask<ret::Open, args::Open<'static>, { NodeFSFunctionEnum::Open }>;
+        pub(crate) type Opendir =
+            AsyncFSTask<ret::Opendir, args::Opendir<'static>, { NodeFSFunctionEnum::Opendir }>;
         pub(crate) type Read = AsyncFSTask<ret::Read, args::Read, { NodeFSFunctionEnum::Read }>;
         pub(crate) type Readdir =
             AsyncFSTask<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>;
@@ -1234,6 +1237,7 @@ mod _async_tasks {
         args::MkdirTemp<'static> => |args| [Some(&args.prefix), None],
         args::Readdir<'static> => |args| [Some(&args.path), None],
         args::Open<'static> => |args| [Some(&args.path), None],
+        args::Opendir<'static> => |args| [Some(&args.path), None],
         args::Exists<'static> => |args| [args.path.as_ref(), None],
         args::Access<'static> => |args| [Some(&args.path), None],
         args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)],
@@ -1395,6 +1399,13 @@ mod _async_tasks {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             Ok(crate::node::types::FdJsc::to_js(self.into_raw(), global))
+        }
+    }
+    impl FsReturn for ret::Opendir {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            let handle = DirHandle::new(self.state, self.path);
+            Ok(bun_jsc::JsClass::to_js(handle, global))
         }
     }
     impl FsReturn for StringOrBytes {
@@ -3423,6 +3434,29 @@ pub(crate) mod args {
     pub(crate) struct Readdir<'a> {
         pub path: PathLike<'a>,
         pub(crate) encoding: Encoding,
+    /// `fs.Dir` keeps the options of `opendir`, and checks them.
+    pub(crate) struct Opendir<'a> {
+        pub path: PathLike<'a>,
+    }
+    impl Opendir<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // In Node the system call refuses a path that is too long, so the error names `opendir`.
+            let mut path =
+                PathLike::from_js_required_for_syscall(ctx, arguments, "path", sys::Tag::opendir)?;
+            // As Node's `BufferValue`, the work pool opens what the buffer names at the call: https://github.com/nodejs/node/blob/v26.3.0/src/node_dir.cc#L358
+            if arguments.will_be_async()
+                && let PathLike::Buffer(buffer) = &mut path
+                && !buffer.snapshot(ctx)
+            {
+                return Err(ctx.throw_out_of_memory());
+            }
+            Ok(Opendir { path })
+        }
+    }
+
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
     }
@@ -4584,6 +4618,14 @@ pub(crate) mod ret {
     pub(crate) struct Read {
         pub(crate) bytes_read: u64, /* u52 */
     }
+    /// What `opendir` opened, until the JS thread makes the `DirHandle` of it. A completion that is released drops it, which closes the directory.
+    pub(crate) struct Opendir {
+        /// `Disk` without a cursor, or `Graph`.
+        pub(crate) state: DirState,
+        /// As the caller wrote it.
+        pub(crate) path: Box<[u8]>,
+    }
+
     impl Read {
         pub(crate) fn to_js(&self, _: &JSGlobalObject) -> JSValue {
             JSValue::js_number_from_uint64(self.bytes_read)
@@ -5834,6 +5876,56 @@ impl NodeFS {
     fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
         debug_assert!(args.position.is_none());
         // `ArrayBuffer` is a `Copy` descriptor over JSC-owned heap bytes; copy the
+    /// Opens what `readdir` lists, and keeps it open: an `fs.Dir` reads the directory that the path named here.
+    pub(crate) fn opendir(&mut self, args: &args::Opendir, _: Flavor) -> Maybe<ret::Opendir> {
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        let in_executable =
+            standalone_module_graph().filter(|graph| graph.owns_directory(path.as_bytes()));
+        let state = match in_executable {
+            Some(graph) => Self::opendir_standalone(graph, path.as_bytes(), args)
+                .map(|key| DirState::Graph { key }),
+            None => Self::open_to_list(path).map(|fd| DirState::Disk {
+                dir: sys::Dir::from_fd(fd),
+                cursor: None,
+            }),
+        };
+        match state {
+            Ok(state) => Ok(ret::Opendir {
+                state,
+                path: args.path.as_written().into(),
+            }),
+            Err(err) => Err(Self::listing_error(&err, sys::Tag::opendir, &args.path)),
+        }
+    }
+
+    /// The open of `readdir` and of `opendir`.
+    fn open_to_list(path: &ZStr) -> Maybe<FD> {
+        #[cfg(not(windows))]
+        return sys::open(path, sys::O::DIRECTORY | sys::O::RDONLY, 0);
+        #[cfg(windows)]
+        sys::open_dir_at_windows_a(
+            FD::cwd(),
+            path.as_bytes(),
+            sys::WindowsOpenDirOptions {
+                iterable: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// What `readdir` and `opendir` report when `path` cannot be opened or listed. A file that the executable holds is not on the disk, and is no directory: ENOTDIR.
+    fn listing_error(err: &sys::Error, syscall: sys::Tag, path: &PathLike<'_>) -> sys::Error {
+        sys::Error {
+            syscall,
+            errno: match err.get_errno() {
+                E::ENOENT if is_file_of_compiled_program(path.slice()) => E::ENOTDIR as _,
+                _ => err.errno,
+            },
+            path: path.slice().into(),
+            ..Default::default()
+        }
+    }
+
         // descriptor locally and use the existing safe `byte_slice_mut` accessor
         // instead of rebuilding a `&mut [u8]` from a `&[u8]` borrow by hand.
         let mut view = *args.buffer;
@@ -6061,18 +6153,7 @@ impl NodeFS {
                 flavor,
             ),
         };
-        match maybe {
-            Err(err) => Err(sys::Error {
-                syscall: sys::Tag::scandir,
-                errno: match err.get_errno() {
-                    E::ENOENT if is_file_of_compiled_program(args.path.slice()) => E::ENOTDIR as _,
-                    _ => err.errno,
-                },
-                path: args.path.slice().into(),
-                ..Default::default()
-            }),
-            Ok(result) => Ok(result),
-        }
+        maybe.map_err(|err| Self::listing_error(&err, sys::Tag::scandir, &args.path))
     }
 
     /// Appends entries of the directory of `cursor` from where it is, as far as `limit` goes. The cursor keeps what the OS gave beyond that. An error leaves what was listed before it in `entries`.
@@ -6457,20 +6538,7 @@ impl NodeFS {
             return Ok(T::into_readdir(entries));
         }
 
-        #[cfg(not(windows))]
-        let flags = sys::O::DIRECTORY | sys::O::RDONLY;
-        #[cfg(not(windows))]
-        let open_res = sys::open(path, flags, 0);
-        #[cfg(windows)]
-        let open_res = sys::open_dir_at_windows_a(
-            FD::cwd(),
-            path.as_bytes(),
-            sys::WindowsOpenDirOptions {
-                iterable: true,
-                ..Default::default()
-            },
-        );
-        let dir = match open_res {
+        let dir = match Self::open_to_list(path) {
             Err(err) => return Err(err.with_path(args.path.slice())),
             Ok(fd_) => sys::File::from_fd(fd_),
         };
@@ -8451,6 +8519,7 @@ node_fs_ops! {
     Read => read, args::Read, ret::Read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
     ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
+    Opendir => opendir, args::Opendir<'static>, ret::Opendir;
     ReadFile => read_file_sync, args::ReadFile<'static>, ret::ReadFileSync;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv;
@@ -9294,6 +9363,7 @@ pub(crate) enum NodeFSFunctionEnum {
     Read,
     Readdir,
     ReadFile,
+    Opendir,
     Readlink,
     Readv,
     Realpath,

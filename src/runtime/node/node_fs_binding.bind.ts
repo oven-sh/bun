@@ -82,6 +82,7 @@ const operations: Record<string, readonly [number, number]> = {
   mkdir: [3, 2],
   mkdtemp: [3, 2],
   open: [4, 3],
+  opendir: [1, 1],
   read: [6, 5],
   readdir: [3, 2],
   readFile: [3, 2],
@@ -122,6 +123,7 @@ const results: Record<string, table.TableType> = {
   mkdir: table.union(table.string, table.undefined),
   mkdtemp: textOrBytes,
   open: table.i32,
+  opendir: table.instance("DirHandle").fresh,
   read: table.f64,
   readdir: table
     .instance("Array")

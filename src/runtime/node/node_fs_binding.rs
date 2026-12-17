@@ -408,6 +408,7 @@ node_fs_bindings! {
     mkdir_sync           / mkdir           / mkdir_cb           => Mkdir,             args::Mkdir<'static>,      ret::Mkdir;
     mkdtemp_sync         / mkdtemp         / mkdtemp_cb         => Mkdtemp,           args::MkdirTemp<'static>,  ret::Mkdtemp;
     open_sync            / open            / open_cb            => Open,              args::Open<'static>,       ret::Open;
+    opendir_sync         / opendir         / opendir_cb         => Opendir,           args::Opendir<'static>,    ret::Opendir;
     read_sync            / read            / read_cb            => Read,              args::Read,                ret::Read;
     write_sync           / write           / write_cb           => Write,             args::Write<'static>,      ret::Write;
     read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFileSync;

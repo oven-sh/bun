@@ -28,14 +28,20 @@ pub(crate) fn verbose_fetch_level() -> u8 {
     VirtualMachine::get().get_verbose_fetch() as u8
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the generated caller passes the Vec"
+)]
 pub(crate) fn trace_client_response(
     status_code: u32,
     status_message: &[u8],
     raw_headers: Vec<Utf8Bytes<'static>>,
 ) {
     let headers = raw_headers
-        .chunks_exact(2)
-        .map(|pair| Header::new(&pair[0], &pair[1]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[name, value]| Header::new(name, value));
     bun_http::trace_client_response(status_code, status_message, headers);
 }
 

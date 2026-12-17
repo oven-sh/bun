@@ -140,21 +140,22 @@ const path = require("node:path");
 const folder = path.relative(process.cwd(), path.join(__dirname, "views"));
 const elsewhere = path.join(__dirname, "..", "elsewhere");
 const started = process.cwd();
-const shown = entry => path.relative(folder, path.join(entry.parentPath, entry.name)).replaceAll("\\\\", "/");
+const tidy = shown => shown.replaceAll("\\\\", "/");
+const below = (opened, entry) => tidy(path.relative(opened, path.join(entry.parentPath, entry.name)));
 const opens = {
   "opendirSync": async options => fs.opendirSync(folder, options),
   "promises.opendir": options => fs.promises.opendir(folder, options),
 };
 const reads = {
-  "readSync": async dir => {
+  "readSync": async (dir, opened) => {
     const found = [];
-    for (let entry; (entry = dir.readSync()); ) found.push(shown(entry));
+    for (let entry; (entry = dir.readSync()); ) found.push(below(opened, entry));
     dir.closeSync();
     return found;
   },
-  "for await": async dir => {
+  "for await": async (dir, opened) => {
     const found = [];
-    for await (const entry of dir) found.push(shown(entry));
+    for await (const entry of dir) found.push(below(opened, entry));
     return found;
   },
 };
@@ -165,8 +166,21 @@ const reads = {
         process.chdir(started);
         const dir = await open({ recursive });
         process.chdir(elsewhere);
-        console.log(opened, way, recursive ? "below" : "listed", (await read(dir)).sort().join());
+        console.log(opened, way, recursive ? "below" : "listed", (await read(dir, folder)).sort().join());
       }
+    }
+  }
+  // The working directory is the folder of the sources, which the executable holds once they are moved away.
+  process.chdir(__dirname);
+  const dir = fs.opendirSync("views");
+  process.chdir(elsewhere);
+  console.log("from its own folder", (await reads.readSync(dir, "views")).sort().join());
+  process.chdir(__dirname);
+  for (const name of ["page.html", "none"]) {
+    try {
+      fs.opendirSync(path.join("views", name)).closeSync();
+    } catch (error) {
+      console.log(error.code, error.syscall, tidy(error.path));
     }
   }
 })();
@@ -184,7 +198,9 @@ const reads = {
       "promises.opendir readSync",
       "promises.opendir for await",
     ];
-    const stdout = ways.map(way => `${way} listed deep,page.html\n${way} below deep,deep/in.txt,page.html\n`).join("");
+    const stdout =
+      ways.map(way => `${way} listed deep,page.html\n${way} below deep,deep/in.txt,page.html\n`).join("") +
+      "from its own folder deep,page.html\nENOTDIR opendir views/page.html\nENOENT opendir views/none\n";
     expect(plain).toEqual({ stdout, stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
   }, 120_000);

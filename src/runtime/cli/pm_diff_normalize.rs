@@ -140,22 +140,13 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
     })
 }
 
-/// For a file with an unknown extension: `require` loads it as TypeScript and `bun run` as TSX.
-pub(crate) fn can_run_as_js(bytes: &[u8]) -> bool {
-    use bun_ast::Loader;
-    let parses = |loader, purpose| {
-        let _store = StoreScope::enter();
-        let arena = Arena::new();
-        let source = bun_ast::Source::init_path_string(b"as.js", bytes);
-        parse_for(purpose, &arena, &source, loader, Options::default()).is_some()
-    };
-    bytes.len() <= MAX_BYTES
-        && [Loader::Jsx, Loader::Ts, Loader::Tsx]
-            .into_iter()
-            .any(|loader| {
-                // Each purpose rejects some files that can run.
-                parses(loader, Purpose::Compare { comments: None }) || parses(loader, Purpose::Run)
-            })
+/// Also if it is too ambiguous to compare.
+pub(crate) fn parses_as_js(bytes: &[u8]) -> bool {
+    let _store = StoreScope::enter();
+    let arena = Arena::new();
+    let source = bun_ast::Source::init_path_string(b"as.js", bytes);
+    let (loader, options) = (bun_ast::Loader::Jsx, Options::default());
+    bytes.len() <= MAX_BYTES && parse_for(Purpose::Run, &arena, &source, loader, options).is_some()
 }
 
 pub(crate) enum Pair {

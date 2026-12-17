@@ -310,7 +310,7 @@ The summary at the end lists the changes worth a second look:
 - new or changed lifecycle scripts, such as `postinstall`, a new or changed `binding.gyp`, and changes to dependencies, entry points, `engines` and other fields
 - files that start to import Node built-ins such as `child_process`, `fs`, `net`, `http` or `vm`, and new package imports
 - more uses of `eval()`, `new Function()`, `process.env` and network APIs such as `fetch()`
-- files that became executable, or text files that became binary
+- files that became executable, text files that became binary, or binary files that could be scripts
 - new terminal escape sequences, bidirectional-text controls and invisible characters
 
 For a published version, `bun install` takes the dependencies, `bin`, `os` and `cpu` from the registry's metadata, not from the `package.json` in the tarball. Where the two disagree, the summary shows both.

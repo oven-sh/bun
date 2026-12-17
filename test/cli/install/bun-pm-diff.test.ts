@@ -1732,11 +1732,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "await-name.bin": ["/* \0 */ var await;" + line, "/* \0 */ var await;" + line + more],
       "await-regex.bin": ["/* \0 */ await /a/;" + line, "/* \0 */ await /a/;" + line + more],
       "html.bin": ["/* \0 */ <!--\n" + line, "/* \0 */ <!--\n" + line + more],
-      "macro.bin": [line, line + more].map(it => `/* \0 */ import a from "a" with { type: "macro" }; a();` + it),
-      "ts.bin": [line, line + more].map(it => "/* \0 */ let a = <any>1;" + it),
-      "tsx.bin": [line, line + more].map(it => "/* \0 */ let a: any = <a />;" + it),
-      "bin/tsx": [line, line + more].map(it => "/* \0 */ let a: any = <a />;" + it),
-      "less-than.bin": [line, line + more].map(it => "/* \0 */ a<b>(c); 010;" + it),
+      "fake.wasm": ["/* \0 */ " + line, "/* \0 */ " + line + more],
       "notes.map": [`{"version";${line.trim()}}\n`, `{"version";${line.trim()}${more.trim()}}\n`],
     };
     const binary: Record<string, [string, string]> = {
@@ -1764,11 +1760,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "await-name.bin": "+" + more.trim(),
       "await-regex.bin": "+" + more.trim(),
       "html.bin": "+" + more.trim(),
-      "macro.bin": "+" + more.trim(),
-      "ts.bin": "+" + more.trim(),
-      "tsx.bin": "+" + more.trim(),
-      "bin/tsx": "+" + more.trim(),
-      "less-than.bin": "+" + more.trim(),
+      "fake.wasm": "+" + more.trim(),
       "notes.map": `+{"version";${line.trim()}${more.trim()}}`,
       "real.bin": true,
       "real.wasm": true,
@@ -2065,6 +2057,37 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
   ])("a gyp file gets a note: %s", async (_, files, notes) => {
     const { raw, exitCode } = await pretty({ "a/package.json": "{}", "b/package.json": "{}", ...files }, ["--json"]);
     expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a binary file that could be a script is noted", async () => {
+    const scripts: Record<string, string | Buffer> = {
+      "addon.node": "/* \0 */ f()",
+      "close.bin": "--> \0\nlet a: any",
+      "hashbang.bin": "\uFEFF#!\0\nlet a: any",
+      "jsx": "let a: any = <a>\0",
+      "quote.bin": "'\0'; let a: any",
+      "quotes.bin": `"\0"; let a: any`,
+      "slash.bin": "/* \0 */ let a: any",
+      "template.bin": "`\0`; let a: any",
+      "utf16.bin": Buffer.from("\uFEFFf()", "utf16le"),
+      "was-wasm.wasm": "f()",
+    };
+    const others = {
+      "a.elf": "\x7FELF/\0",
+      "a.gif": "GIF89a\x01/\0",
+      "a.gz": "\x1F/\0",
+      "a.png": Buffer.from("\x89PNG\r\n\x1A\n/\0", "latin1"),
+      "a.wasm": "\0asm/",
+    };
+    const sides = Object.entries({ ...scripts, ...others }).flatMap(([path, it]) => [
+      ["a/" + path, "\0"],
+      ["b/" + path, it],
+    ]);
+    const { raw, exitCode } = await pretty(Object.fromEntries([...sides, ["a/deleted.bin", "/\0"]]), ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual([
+      `shown as binary, but could be a script: ${Object.keys(scripts).join(", ")}`,
+    ]);
     expect(exitCode).toBe(0);
   });
 

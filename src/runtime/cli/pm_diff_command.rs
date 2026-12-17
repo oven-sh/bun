@@ -1311,9 +1311,20 @@ fn is_binary(path: &[u8], bytes: &[u8]) -> bool {
         && !bytes.starts_with(b"#!")
         && !path.ends_with(b".sh")
         && match bun_bundler::options::DEFAULT_LOADERS.get(bun_paths::extension(path)) {
-            Some(loader) => matches!(loader, Loader::Wasm | Loader::Napi),
-            None => !normalize::can_run_as_js(bytes),
+            // In Node.js `require` reads `.wasm` as JavaScript.
+            Some(Loader::Wasm) | None => !(may_be_script(bytes) && normalize::parses_as_js(bytes)),
+            Some(loader) => *loader == Loader::Napi,
         }
+}
+
+/// False only if no engine runs it: a control character comes before anything that could open a
+/// comment, a string, a regular expression or JSX. Bun decodes UTF-16 first.
+fn may_be_script(bytes: &[u8]) -> bool {
+    let is_control = |byte| matches!(byte, 0..=8 | 14..=31 | 127);
+    matches!(strings::BOM::detect(bytes), Some(strings::BOM::Utf16Le))
+        || !(bytes.iter().copied())
+            .find(|&byte| is_control(byte) || b"/\"'`<>#".contains(&byte))
+            .is_some_and(is_control)
 }
 
 fn has_early_nul(bytes: &[u8]) -> bool {
@@ -2610,6 +2621,19 @@ fn ast_notes(changes: &[FileChange<'_>], notes: &mut Vec<String>, colors: bool) 
         let note = note!(
             colors,
             "not parsed, so imports and calls such as eval() are not checked: <b>{}<r>",
+            &[shown],
+        );
+        notes.push(note + &more);
+    }
+    let hidden: Vec<_> = (changes.iter())
+        .filter(|c| c.binary && c.new.is_some_and(may_be_script))
+        .collect();
+    if !hidden.is_empty() {
+        let ShortList { shown, more } =
+            short_list(&hidden, colors, |c| BStr::new(c.path).to_string());
+        let note = note!(
+            colors,
+            "shown as binary, but could be a script: <b>{}<r>",
             &[shown],
         );
         notes.push(note + &more);

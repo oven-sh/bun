@@ -5,12 +5,12 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, SysErrorJsc as _};
 use bun_ptr::RefPtr;
 use bun_sys::File;
 
-use crate::node::{PathLike, PathOrFileDescriptor};
+use crate::node::PathOrFileDescriptor;
 use crate::shell::builtin::Builtin;
 use crate::shell::interpreter::{NodeId, ShellInterpreter};
 use crate::shell::states::cmd::JsRedirect;
-use crate::webcore::blob::store::{self, Data, Store, StoreExt as _};
-use crate::webcore::blob::{Blob, is_file_slice};
+use crate::webcore::blob::store::{self, Data};
+use crate::webcore::blob::{Blob, is_file_slice, resolve_file_path};
 use crate::webcore::file_reader::Lazy;
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
@@ -46,18 +46,15 @@ impl StdinPipe {
         else {
             return Ok(None);
         };
-        if !is_file_slice(blob) {
+        let written = path.slice().to_vec();
+        let located = blob.dupe();
+        interp.with_mut(|interp| {
+            resolve_file_path(&located, Builtin::shell(interp, cmd).cwd());
+        });
+        if !is_file_slice(&located) {
             return Ok(None);
         }
-        let written = path.slice().to_vec();
-        if !bun_paths::is_absolute(&written) {
-            let resolved = interp.with_mut(|interp| {
-                bun_paths::Path::resolve_as_os(Builtin::shell(interp, cmd).cwd(), &written)
-            });
-            let path = PathLike::owned(resolved.as_bytes().to_vec());
-            let store = Store::init_file(PathOrFileDescriptor::Path(path), None);
-            blob.store.set(store.ok());
-        }
+        *blob = located;
         let Some(Err(err)) = file_of(blob).map(Lazy::open_file_blob) else {
             return Ok(None);
         };
@@ -80,10 +77,13 @@ impl StdinPipe {
         let context = (interp.context.get()).and_then(|id| vm.graph_context(id));
         let cx = global.js_thread(context.unwrap_or_else(|| vm.root_context()));
         let mut stream = body.stream_unless_at_hand(&cx)?;
-        if let body::Value::Blob(blob) = body
-            && (streams_files && (blob.needs_to_read_file() || blob.is_s3()) || is_file_slice(blob))
-        {
-            stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
+        if let body::Value::Blob(blob) = body {
+            if is_file_slice(blob) {
+                let slice = ReadableStream::from_blob_copy_ref(&cx, &body.use_(), 0)?;
+                stream = ReadableStream::from_js(slice, global)?;
+            } else if streams_files && (blob.needs_to_read_file() || blob.is_s3()) {
+                stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
+            }
         }
         let Some(mut stream) = stream else {
             return Ok(None);

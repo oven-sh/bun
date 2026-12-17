@@ -1895,6 +1895,45 @@ describe("a slice of a file as stdin", () => {
     expect(await proc.exited).toBe(0);
   });
 
+  // The child opens an unsliced file after it has changed its directory, except on Windows.
+  it.concurrent("is read from the same directory as the whole file", async () => {
+    using dir = tempDir("spawn-stdin-slice-cwd", {
+      "src.txt": "in the parent's",
+      sub: { "src.txt": "in the child's" },
+    });
+    const script = `
+      const file = Bun.file("src.txt");
+      const cmd = ${JSON.stringify(cat)};
+      const results = [];
+      for (const stdin of [file, file.slice(0, 1000)]) {
+        results.push(await Bun.spawn({ cmd, cwd: "sub", stdin }).stdout.text());
+        results.push(Bun.spawnSync({ cmd, cwd: "sub", stdin }).stdout.toString());
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const expected = isWindows ? "in the parent's" : "in the child's";
+    expect(JSON.parse(await proc.stdout.text())).toEqual([expected, expected, expected, expected]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  // The size of a file in /proc is 0.
+  it.concurrent.skipIf(!isLinux)("is sent when the file does not tell its size", async () => {
+    const stdin = Bun.file("/proc/self/status").slice(0, 5);
+    await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+    expect([
+      await proc.stdout.text(),
+      spawnSync({ cmd: cat, stdin }).stdout.toString(),
+      await Bun.$`cat < ${stdin}`.text(),
+    ]).toEqual(["Name:", "Name:", "Name:"]);
+  });
+
   it.concurrent("does not depend on the position of the descriptor", async () => {
     using dir = tempDir("spawn-stdin-slice-position", { "src.txt": content });
     const fd = openSync(path.join(String(dir), "src.txt"), "r");
@@ -1904,6 +1943,8 @@ describe("a slice of a file as stdin", () => {
       await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe", stderr: "inherit" });
       expect(await proc.stdout.text()).toBe("HEADER");
       expect(spawnSync({ cmd: cat, env: bunEnv, stdin, stderr: "inherit" }).stdout.toString()).toBe("HEADER");
+      const rest = Buffer.alloc(100);
+      expect(rest.toString("utf8", 0, readSync(fd, rest))).toBe(content.slice(3));
     } finally {
       closeSync(fd);
     }

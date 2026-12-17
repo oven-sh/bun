@@ -4389,6 +4389,22 @@ fn current_size(blob: &Blob) -> SizeType {
     blob.sliced_size()
 }
 
+/// Makes a relative path of a file start at `dir`, for a command that runs there.
+pub(crate) fn resolve_file_path(blob: &Blob, dir: &[u8]) {
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return;
+    };
+    if let PathOrFileDescriptor::Path(path) = &file.pathlike
+        && !dir.is_empty()
+        && !bun_paths::is_absolute(path.slice())
+    {
+        let path = bun_paths::Path::resolve_as_os(dir, path.slice());
+        let path = PathOrFileDescriptor::Path(PathLike::owned(path.as_bytes().to_vec()));
+        let store = Store::init_file(path, None);
+        blob.store.set(store.ok());
+    }
+}
+
 /// Whether this is a part of a regular or missing file, which its path alone does not tell.
 pub(crate) fn is_file_slice(blob: &Blob) -> bool {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {

@@ -540,13 +540,25 @@ fn spawn_maybe_sync(
 
             argv = get_argv(cx.global(), cmd_value, path, cwd, argv0)?;
 
+            // The child opens a `Bun.file()` after it has changed its directory, except on Windows.
+            let stdio_cwd: &[u8] = match user_specified_cwd && !cfg!(windows) {
+                true => cwd,
+                false => b"",
+            };
             if let Some(stdio_val) = args.get(cx.global(), "stdio")? {
                 if !stdio_val.is_empty_or_undefined_or_null() {
                     if stdio_val.js_type().is_array() {
                         let mut stdio_iter = stdio_val.array_iterator(cx.global())?;
                         let mut i: i32 = 0;
                         while let Some(value) = stdio_iter.next()? {
-                            Stdio::extract(&mut stdio[i as usize], cx, i, value, flavor)?;
+                            Stdio::extract(
+                                &mut stdio[i as usize],
+                                cx,
+                                i,
+                                value,
+                                flavor,
+                                stdio_cwd,
+                            )?;
                             if i == 2 {
                                 break;
                             }
@@ -558,7 +570,7 @@ fn spawn_maybe_sync(
                             // extract() leaves `out_stdio` untouched when `value` is undefined, so this
                             // must be initialized to a sane default instead of `undefined`.
                             let mut new_item: Stdio = Stdio::Ignore;
-                            Stdio::extract(&mut new_item, cx, i, value, flavor)?;
+                            Stdio::extract(&mut new_item, cx, i, value, flavor, stdio_cwd)?;
 
                             let opt = match new_item.as_spawn_option(i) {
                                 stdio::ResultT::Result(opt) => opt,
@@ -581,15 +593,15 @@ fn spawn_maybe_sync(
                 }
             } else {
                 if let Some(value) = args.get(cx.global(), "stdin")? {
-                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor)?;
+                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor, stdio_cwd)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stderr")? {
-                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor)?;
+                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor, stdio_cwd)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stdout")? {
-                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor)?;
+                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor, stdio_cwd)?;
                 }
             }
 

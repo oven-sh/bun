@@ -247,11 +247,12 @@ impl Stdio {
         i: i32,
         body: &mut webcore::body::Value,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         body.to_blob_if_possible();
 
         if let Some(blob) = body.try_use_as_any_blob() {
-            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
         }
 
         if matches!(body, webcore::body::Value::Locked(_)) {
@@ -294,6 +295,7 @@ impl Stdio {
         i: i32,
         value: JSValue,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         if value.is_empty() {
             return Ok(());
@@ -385,17 +387,17 @@ impl Stdio {
             return Ok(());
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
             let blob = webcore::blob::Any::Blob(blob.dupe());
-            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
-            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
+            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor, cwd);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
-            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
+            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor, cwd);
         }
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
             if let Some(blob) = stream.to_any_blob(cx.global()) {
-                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
             }
 
             let name: &'static [u8] = match i {
@@ -462,10 +464,13 @@ impl Stdio {
         blob: webcore::blob::Any,
         i: i32,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         let webcore::blob::Any::Blob(slice) = &blob else {
             return self.extract_blob(cx.global(), blob, i);
         };
+        let slice = &slice.dupe();
+        webcore::blob::resolve_file_path(slice, cwd);
         let Some(StoreData::File(file)) = slice.store().map(|store| &store.data) else {
             return self.extract_blob(cx.global(), blob, i);
         };
@@ -570,12 +575,23 @@ impl Stdio {
     }
 }
 
-/// Does not move the position of a descriptor that is shared with the script.
+/// Does not move the position of a descriptor that is shared with the script. The size of a file in `/proc` is 0.
 fn read_slice(file: &sys::File, slice: &webcore::Blob) -> sys::Result<Vec<u8>> {
+    let start = slice.offset.get() as u64;
+    let limit = slice.sliced_size() as u64;
     let size = sys::fstat(file.fd())?.st_size as u64;
-    let len = (size.saturating_sub(slice.offset.get() as u64)).min(slice.sliced_size() as u64);
-    let mut bytes = vec![0; len as usize];
-    let read = file.pread_all(&mut bytes, slice.offset.get() as u64)?;
-    bytes.truncate(read);
-    Ok(bytes)
+    let mut expected = size.saturating_sub(start);
+    let mut bytes = Vec::new();
+    loop {
+        let len = bytes.len();
+        let more = (limit - len as u64).min(expected.max(4096)) as usize;
+        bytes.try_reserve(more).map_err(|_| sys::Error::oom())?;
+        bytes.resize(len + more, 0);
+        let read = sys::pread(file.fd(), &mut bytes[len..], (start + len as u64) as i64)?;
+        bytes.truncate(len + read);
+        if read == 0 {
+            return Ok(bytes);
+        }
+        expected = expected.saturating_sub(read as u64);
+    }
 }

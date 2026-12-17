@@ -586,6 +586,21 @@ pub(crate) fn load(
         let resolution = lockfile.packages.items_resolution()[id];
         lockfile.get_or_put_id(id, name_hash);
 
+        let string_bytes = lockfile.buffers.string_bytes.as_slice();
+        if let ResolutionKind::Npm(npm) = resolution.kind()
+            && !npm.version.tag.is_well_formed(string_bytes)
+        {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Invalid package version \"{}\" in bun.lockb",
+                    bun_core::fmt::EscapeControlChars(npm.version.fmt(string_bytes))
+                ),
+            );
+            return Err(crate::Error::InvalidLockfile);
+        }
+
         if let ResolutionKind::Git(repo) | ResolutionKind::Github(repo) = resolution.kind() {
             let resolved = lockfile.str(&repo.resolved);
             if !resolved.is_empty() && !crate::repository::is_safe_resolved_tag(resolved) {

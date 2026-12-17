@@ -2089,6 +2089,30 @@ pub(crate) fn install_isolated_packages(
             }
         }
 
+        let mut folder: Vec<u8> = Vec::new();
+        for entry_id in store::entry::Id::range(0..store.entries.len()) {
+            // The project's own entry has no folder in the store.
+            if entry_id == store::entry::Id::ROOT {
+                continue;
+            }
+            folder.clear();
+            folder.push_fmt(format_args!(
+                "{}",
+                store::entry::fmt_store_path(entry_id, &store, lockfile)
+            ));
+            let forbidden: &[u8] = if cfg!(windows) { b"/\\:\0" } else { b"/\0" };
+            if matches!(&folder[..], b"" | b"." | b"..")
+                || bun_core::strings::contains_any(&folder, forbidden)
+            {
+                Output::err_generic(
+                    "\"{}\" is not a valid store folder name",
+                    (bun_core::fmt::escape_control_chars(&folder),),
+                );
+                Output::flush();
+                Global::exit(1);
+            }
+        }
+
         // add the pending task count upfront
         installer.manager().increment_pending_tasks(entry_count);
         // `link:` entries go first, because `Installer::start_link_task` must run before the tasks

@@ -1102,6 +1102,14 @@ impl Tag {
         !self.build.is_empty()
     }
 
+    /// True if `pre` and `build` only hold characters that `parse` keeps.
+    pub fn is_well_formed(&self, buf: &[u8]) -> bool {
+        let is_kept = |&c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+');
+        [self.pre.slice(buf), self.build.slice(buf)]
+            .iter()
+            .all(|tag| tag.iter().all(is_kept))
+    }
+
     pub fn eql(self, rhs: Tag) -> bool {
         self.pre.hash == rhs.pre.hash
     }

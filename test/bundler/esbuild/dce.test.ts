@@ -2153,6 +2153,18 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itBundled("dce/NoBundleKeepsWhatAnUnusedClassRuns", {
+    files: {
+      "/entry.js": /* js */ `
+        const key = { toString() { console.log("toString"); return "x" } };
+        !class { static [key] = -1n };
+        void class { [key]() {} };
+        try { !class extends key {} } catch (e) { console.log(e.name) }
+      `,
+    },
+    bundling: false,
+    run: { stdout: "toString\ntoString\nTypeError" },
+  });
   itBundled("dce/TreeShakingInESMWrapper", {
     files: {
       "/entry.js": /* js */ `
@@ -2525,11 +2537,19 @@ describe("bundler", () => {
     NegatedBigints: { remove: ["-1n", "[-1n]"], keep: ["+1n", "-x"] },
     ArraySpread: { remove: ["[...[1, ...[2]]]"], keep: ["[...[x]]", "[...{}]"] },
     IIFE: {
-      remove: ["(() => {})()", "((a, b = 1) => a)(0)", "(function () { class A {} return A })()"],
+      remove: [
+        "(() => {})()",
+        "((a, b = 1) => a)(0)",
+        "((a, b = a, c = () => c) => {})()",
+        "(function () { class A {} return A })()",
+      ],
       keep: [
         "(() => { x() })()",
         "(() => {})(x)",
         "((a = x()) => {})()",
+        "((a = a) => {})()",
+        "((a = typeof a) => {})()",
+        "(function (a = [b], b) {})()",
         "(([a]) => {})()",
         "(() => { throw 0 })()",
         "(async () => ({ get then() { x() } }))()",

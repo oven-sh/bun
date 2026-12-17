@@ -513,6 +513,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
+    /// The parameters that the default value being checked cannot read yet: its own and the later ones.
+    uninitialized_args: Vec<Ref>,
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
@@ -5619,19 +5621,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     fn iife_can_be_removed_if_unused(&mut self, args: &[G::Arg], body: &G::FnBody) -> bool {
         self.classes_may_throw = !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow;
-        let result = args.iter().all(|arg| {
-            matches!(arg.binding.data, js_ast::b::B::BIdentifier(_))
-                && arg
-                    .default
-                    .is_none_or(|value| self.expr_can_be_removed_if_unused(&value))
-        }) && body.stmts.iter().all(|stmt| match stmt.data {
-            js_ast::StmtData::SReturn(ret) => ret
-                .value
-                .is_none_or(|value| self.expr_can_be_removed_if_unused(&value)),
-            // See `may_be_feature_test`
-            js_ast::StmtData::STry(_) => false,
-            _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
+        let args_can_be_removed = args.iter().enumerate().all(|(i, arg)| {
+            if !matches!(arg.binding.data, js_ast::b::B::BIdentifier(_)) {
+                return false;
+            }
+            let Some(value) = arg.default else {
+                return true;
+            };
+            self.uninitialized_args.extend(args[i..].iter().filter_map(
+                |arg| match arg.binding.data {
+                    js_ast::b::B::BIdentifier(id) => Some(id.r#ref),
+                    _ => None,
+                },
+            ));
+            let can_be_removed = self.expr_can_be_removed_if_unused(&value);
+            self.uninitialized_args.clear();
+            can_be_removed
         });
+        let result = args_can_be_removed
+            && body.stmts.iter().all(|stmt| match stmt.data {
+                js_ast::StmtData::SReturn(ret) => ret
+                    .value
+                    .is_none_or(|value| self.expr_can_be_removed_if_unused(&value)),
+                // See `may_be_feature_test`
+                js_ast::StmtData::STry(_) => false,
+                _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
+            });
         self.classes_may_throw = false;
         result
     }
@@ -5760,7 +5775,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::ExprData::EIdentifier(ex) => {
                 debug_assert!(!ex.ref_.is_source_contents_slice()); // was not visited
 
-                if ex.must_keep_due_to_with_stmt() {
+                if ex.must_keep_due_to_with_stmt() || self.uninitialized_args.contains(&ex.ref_) {
                     return false;
                 }
 
@@ -5915,7 +5930,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // checks are not yet handled correctly by bun or esbuild, so this possibility is
                 // currently ignored.
                 js_ast::op::Code::UnTypeof => {
-                    if matches!(ex.value.data, js_ast::ExprData::EIdentifier(_))
+                    if matches!(ex.value.data, js_ast::ExprData::EIdentifier(id)
+                            if !self.uninitialized_args.contains(&id.ref_))
                         && ex
                             .flags
                             .contains(E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER)
@@ -8629,6 +8645,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             may_have_const_value: Default::default(),
             export_default_alias_of_import: Ref::NONE,
             classes_may_throw: false,
+            uninitialized_args: Vec::new(),
             is_control_flow_dead: false,
             is_in_dead_clause: false,
             open_labels: Default::default(),

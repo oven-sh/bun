@@ -1621,6 +1621,8 @@ pub(crate) fn install_isolated_packages(
 ) -> Result<crate::package_install::Summary, AllocError> {
     analytics::features::isolated_bun_install.fetch_add(1, Ordering::Relaxed);
 
+    let undeclared = crate::lockfile_real::declared_workspaces::undeclared(manager);
+
     let lockfile: *mut Lockfile = &raw mut *manager.lockfile;
     // SAFETY: `lockfile` was just derived from `&raw mut *manager.lockfile`;
     // `manager` outlives this function and no other `&mut Lockfile` is formed
@@ -1635,6 +1637,8 @@ pub(crate) fn install_isolated_packages(
         packages_to_install,
         manager.options.log_level.is_verbose(),
     )?;
+    let placed = store.nodes.items_pkg_id().iter().copied();
+    crate::lockfile_real::declared_workspaces::exit_if_used(manager, &undeclared, placed);
     check_link_entries(manager, &*lockfile, &store);
     if warn_incorrect_peers {
         let linked = linked_nodes(&store, &*lockfile)?;

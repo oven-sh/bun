@@ -579,6 +579,10 @@ pub struct PackageManager {
 
     pub(crate) root_lifecycle_scripts: Option<Package::scripts::List>,
 
+    /// Read from disk on first use, unless the command has already parsed the root package.json.
+    pub(crate) declared_workspaces:
+        Option<crate::lockfile_real::declared_workspaces::DeclaredWorkspaces>,
+
     pub(crate) node_gyp_tempdir_name: Box<[u8]>,
 
     pub lockfile: Box<Lockfile>, // OWNED
@@ -1513,6 +1517,7 @@ fn allocate_package_manager(
         wr!(total_scripts, 0);
         wr!(has_configured_env_for_scripts, false);
         wr!(root_lifecycle_scripts, None);
+        wr!(declared_workspaces, None);
         wr!(node_gyp_tempdir_name, Box::default());
         wr!(preinstall_state, Default::default());
         wr!(postinstall_optimizer, Default::default());

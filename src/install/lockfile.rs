@@ -58,6 +58,8 @@ pub mod bun_lock;
 pub mod bun_lockb;
 #[path = "lockfile/CatalogMap.rs"]
 pub mod catalog_map;
+#[path = "lockfile/declared_workspaces.rs"]
+pub(crate) mod declared_workspaces;
 #[path = "lockfile/lockfile_json_stringify_for_debugging.rs"]
 pub mod lockfile_json_stringify_for_debugging;
 #[path = "lockfile/OverrideMap.rs"]

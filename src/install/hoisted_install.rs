@@ -11,6 +11,7 @@ use crate::bun_progress::{NodeId, Progress};
 use crate::PackageManager;
 use crate::bin_real as bin;
 use crate::lockfile::tree;
+use crate::lockfile_real::declared_workspaces;
 use crate::package_install;
 use crate::package_installer::{
     DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
@@ -130,6 +131,12 @@ pub(crate) fn install_hoisted_packages(
             packages_to_install,
         )?
         .places;
+
+    let undeclared = declared_workspaces::undeclared(this);
+    let buffers = &this.lockfile.buffers;
+    let placed =
+        (buffers.hoisted_dependencies.iter()).filter_map(|&row| buffers.resolutions[row].get());
+    declared_workspaces::exit_if_used(this, &undeclared, placed);
 
     if log_level.show_progress() {
         let hoisted_len = this.lockfile.buffers.hoisted_dependencies.len();

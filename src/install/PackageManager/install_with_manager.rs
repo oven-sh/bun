@@ -48,6 +48,7 @@ use crate::package_manager_real::{
 use crate::package_manager_task as Task;
 
 use super::security_scanner;
+use crate::lockfile_real::declared_workspaces::{self, DeclaredWorkspaces};
 
 bun_core::declare_linked! {
     /// Starts a lookup of `hostname` that fills the process-wide DNS cache in `bun_runtime`.
@@ -203,6 +204,8 @@ pub fn install_with_manager(
                     manager.to_update,
                     Some(&mut mapping[..]),
                 )?;
+
+                manager.declared_workspaces = Some(DeclaredWorkspaces::new(manager, &lockfile));
 
                 // package.json has the `packageExtensions` themselves, and the lockfile has what
                 // they added.
@@ -542,6 +545,7 @@ pub fn install_with_manager(
             root_package_json_path,
             log_level,
         )?;
+        manager.declared_workspaces = Some(DeclaredWorkspaces::new(manager, &manager.lockfile));
     } else {
         {
             let keys: Vec<u64> = manager.lockfile.patched_dependencies.keys().to_vec();
@@ -586,6 +590,27 @@ pub fn install_with_manager(
             &mut NamedUpdates::default(),
             None,
         )?;
+    }
+
+    if !manager.options.enable.frozen_lockfile() && manager.summary.pruned_workspaces.is_empty() {
+        for stale in [
+            StaleRows::ToDependentWorkspaces,
+            StaleRows::ToUndeclaredWorkspaces,
+        ] {
+            if !reresolve_undeclared_workspaces(manager, stale) {
+                continue;
+            }
+            had_any_diffs = true;
+            if manager.pending_task_count() > 0 || manager.peer_dependencies.readable_length() > 0 {
+                resolve_pending_tasks(
+                    manager,
+                    &root,
+                    log_level,
+                    &mut NamedUpdates::default(),
+                    None,
+                )?;
+            }
+        }
     }
 
     // With `--depth 0`, a transitive dependency that shared the old package with a moved dependency
@@ -773,6 +798,14 @@ pub fn install_with_manager(
             }
             Global::crash();
         }
+    }
+
+    // In a pruned checkout, a missing package.json may be the one that declares a workspace. The
+    // linkers check the workspaces that they install.
+    if manager.summary.pruned_workspaces.is_empty()
+        && let Some(&id) = declared_workspaces::undeclared(manager).first()
+    {
+        declared_workspaces::exit_with_undeclared(manager, id);
     }
 
     if manager.options.enable.frozen_lockfile() && !manager.options.do_.save_lockfile() {
@@ -1624,6 +1657,66 @@ fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
         manager.drain_dependency_list();
     }
     any
+}
+
+#[derive(Clone, Copy)]
+enum StaleRows {
+    /// Resolving these reads the package.json of a `workspace:<path>` package, which the differ skips.
+    ToDependentWorkspaces,
+    ToUndeclaredWorkspaces,
+}
+
+/// Returns true if it enqueued a row.
+#[inline(never)]
+fn reresolve_undeclared_workspaces(manager: &mut PackageManager, stale: StaleRows) -> bool {
+    let undeclared = declared_workspaces::undeclared(manager);
+    if undeclared.is_empty() {
+        return false;
+    }
+    let lockfile: &mut Lockfile = &mut manager.lockfile;
+    for &id in &undeclared {
+        let name_hash = lockfile.packages.items_name_hash()[id];
+        let folder = lockfile.packages.items_resolution()[id].workspace();
+        if (lockfile.workspace_paths.get(&name_hash))
+            .is_some_and(|path| lockfile.str(path) == lockfile.str(folder))
+        {
+            lockfile.workspace_paths.swap_remove(&name_hash);
+            lockfile.workspace_versions.swap_remove(&name_hash);
+        }
+    }
+
+    let (packages, resolutions) = (&lockfile.packages, lockfile.buffers.resolutions.as_slice());
+    let targets: Vec<PackageID> = match stale {
+        StaleRows::ToDependentWorkspaces => (packages.items_resolutions().iter_enumerated())
+            .filter(|&(id, bound)| {
+                packages.items_resolution()[id].tag == ResolutionTag::Workspace
+                    && !id.is_in(&undeclared)
+                    && undeclared.iter().any(|to| to.is_in(bound.get(resolutions)))
+            })
+            .map(|(id, _)| id)
+            .collect(),
+        StaleRows::ToUndeclaredWorkspaces => undeclared.clone(),
+    };
+    let reached = reachable::packages(
+        lockfile,
+        resolutions,
+        reachable::Options::all(PackageID::ROOT),
+    );
+    let rows: Vec<DependencyID> = (packages.items_dependencies().iter_enumerated())
+        .filter(|&(owner, _)| reached.is_set(owner) && !owner.is_in(&undeclared))
+        .flat_map(|(_, owned)| owned.ids())
+        .filter(|&row| resolutions[row].get().is_some_and(|to| to.is_in(&targets)))
+        .collect();
+
+    for &row in &rows {
+        if matches!(stale, StaleRows::ToUndeclaredWorkspaces) {
+            manager.lockfile.untag_workspace_link(row);
+        }
+        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
+        enqueue_row(manager, row);
+    }
+    manager.drain_dependency_list();
+    !rows.is_empty()
 }
 
 #[derive(Default)]

@@ -658,6 +658,23 @@ describe("property matchers are printed in place of what they matched", () => {
     expect(value).toEqual({ id: 5, twice: 10, list: [1, 2], seen: 5 });
   });
 
+  test("and an object that creates its properties when they are read is left alone", async () => {
+    using dir = tempDir("matchers-in-native-objects", {
+      "a.test.js": `
+        // In a process of its own, where nothing has created the properties yet.
+        test("t", () => {
+          const something = expect.anything();
+          const missing = 1;
+          expect(() => expect(Bun).toMatchObject({ main: something, missing })).toThrow("missing");
+          expect(() => expect(process).toMatchObject({ title: something, debugPort: something, missing })).toThrow("missing");
+          expect([typeof Bun.main, typeof process.title, typeof process.debugPort]).toEqual(["string", "string", "number"]);
+        });
+      `,
+    });
+    const { stderr, pass, exitCode } = await runTests(String(dir), { CI: "true" });
+    expect({ pass, stderr: exitCode ? stderr : "", exitCode }).toEqual({ pass: 1, stderr: "", exitCode: 0 });
+  });
+
   test("and the object is as it was afterwards, whatever its properties are", () => {
     const symbol = Symbol("symbol");
     const prototype = { inherited: 1 };
@@ -1814,6 +1831,18 @@ describe.concurrent("the first line of a snapshot file says whose format it has"
         expect([added.exitCode, all.exitCode]).toEqual([0, 0]);
       });
 
+      test("--update-snapshots keeps the entries of tests that did not run", async () => {
+        using dir = tempDir("snapshot-appended-to", {
+          "a.test.js": tests + `test("a new", () => { expect(() => {}).toMatchSnapshot(); });`,
+          "__snapshots__/a.test.js.snap": appendedTo,
+        });
+        const updated = await runTests(String(dir), { CI: "false" }, "--update-snapshots", "-t", "a new");
+        expect(updated.stderr).toContain("+1 added");
+        const all = await runTests(String(dir), { CI: "true" });
+        expect({ pass: all.pass, stderr: all.pass === 3 ? "" : all.stderr }).toEqual({ pass: 3, stderr: "" });
+        expect([updated.exitCode, all.exitCode]).toEqual([0, 0]);
+      });
+
       test("--update-snapshots makes a file of the runner's of it", async () => {
         using dir = tempDir("snapshot-appended-to", {
           "a.test.js": tests,
@@ -2845,11 +2874,13 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     const { stderr, exitCode } = await logOf({
       "a.test.js": `
           const td = children => ({ $$typeof: Symbol.for("react.element"), type: "td", key: null, props: { children } });
-          test("t", () => { expect(td(null)).toMatchSnapshot(); expect(td(5)).toMatchSnapshot(); });
+          test("t", () => { for (const child of [null, false]) expect(td(child)).toMatchSnapshot(); });
+          test.each([5, true])("%p", child => { expect(td(child)).toMatchSnapshot(); });
         `,
-      "__snapshots__/a.test.js.snap": headers.jest + "\nexports[`t 1`] = `<td />`;\n\nexports[`t 2`] = `<td />`;\n",
+      "__snapshots__/a.test.js.snap":
+        headers.jest + ["5 1", "t 1", "t 2", "true 1"].map(key => `\nexports[\`${key}\`] = \`<td />\`;\n`).join(""),
     });
-    expect(stderr).toContain("snapshots: 1 passed, 1 failed");
+    expect(stderr).toContain("snapshots: 2 passed, 2 failed");
     expect(exitCode).toBe(1);
   });
 

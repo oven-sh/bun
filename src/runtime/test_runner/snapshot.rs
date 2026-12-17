@@ -572,8 +572,12 @@ impl Snapshots {
         buntest: &BunTest,
         except: Vec<EntryId>,
     ) {
-        let names = Self::names_of_tests(format, buntest, except);
-        let separator = format.hint_separator();
+        // An older Bun wrote its own keys to the files of Jest and Vitest.
+        let of_bun = (format != Format::Bun).then(|| Self::names_of_tests(Format::Bun, buntest, except.clone()));
+        let names_by_separator = [
+            Some((Self::names_of_tests(format, buntest, except), format.hint_separator())),
+            of_bun.map(|names| (names, Format::Bun.hint_separator())),
+        ];
         for i in 0..values.len() {
             // Keys look like `<test name>[<separator><hint>] <count>`.
             let key = &values.keys()[i];
@@ -582,12 +586,15 @@ impl Snapshots {
                 continue;
             }
             let name = &key[..end];
-            let mut is_of_a_test = names.contains_key(name);
-            let mut from = 0;
-            while let Some(at) = strings::index_of(&name[from..], separator).filter(|_| !is_of_a_test) {
-                is_of_a_test = names.contains_key(&name[..from + at]);
-                from += at + 1;
-            }
+            let is_of_a_test = names_by_separator.iter().flatten().any(|(names, separator)| {
+                let mut found = names.contains_key(name);
+                let mut from = 0;
+                while let Some(at) = strings::index_of(&name[from..], separator).filter(|_| !found) {
+                    found = names.contains_key(&name[..from + at]);
+                    from += at + 1;
+                }
+                found
+            });
             values.values_mut()[i].stays = is_of_a_test;
         }
     }

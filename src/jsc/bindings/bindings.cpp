@@ -3316,7 +3316,8 @@ public:
             return holder->canGetIndexQuickly(*index) && !structure->hasImmutableIndexedProperties();
         if (holder->getDirect(vm, name))
             return !structure->isImmutableProperty(name.impl());
-        return structure->isStructureExtensible();
+        // `undo` can't tell a property that the object has yet to create from one that it doesn't have.
+        return structure->isStructureExtensible() && !structure->hasNonReifiedStaticProperties();
     }
 
     void add(JSObject* holder, const Identifier& name, JSValue value)

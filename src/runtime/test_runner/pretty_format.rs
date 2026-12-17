@@ -2164,8 +2164,9 @@ impl<'a> Formatter<'a> {
                                                     .expect("unreachable");
                                             }
                                             // Older versions left out every other child.
-                                            // Jest and Vitest only do so if React renders nothing for it.
-                                            Tag::Undefined | Tag::Null | Tag::Boolean => break 'children,
+                                            // Jest and Vitest only do so for these.
+                                            Tag::Undefined | Tag::Null => break 'children,
+                                            Tag::Boolean if !this.is_like_older_bun() || !children.to_boolean() => break 'children,
                                             _ if tag.tag != Tag::JSX
                                                 && let Purpose::LikeOlderBun { differs, format } = this.purpose =>
                                             {

@@ -2143,8 +2143,8 @@ describe.concurrent("a loaded file with its own source map", () => {
         stdout: [
           // node v26.13.0: at parsePort (<dir>/src/config.ts:21:11)
           "at <anonymous> (<dir>/src/config.ts:21:15)",
-          // node v26.13.0: at portFromEnv (<dir>/src/index.ts:5:16). Bun is at 1:122 of index.js and V8 at 1:124.
-          "at r (<dir>/src/config.ts:23:10)",
+          // node v26.13.0: at portFromEnv (<dir>/src/index.ts:5:16)
+          "at r (<dir>/src/index.ts:5:16)",
           // node v26.13.0: at Object.<anonymous> (<dir>/src/index.ts:10:3)
           "at <dir>/src/index.ts:10:3",
         ],
@@ -2157,7 +2157,7 @@ describe.concurrent("a loaded file with its own source map", () => {
         stderr: [
           "RangeError: not a port: eighty",
           "      at <anonymous> (<dir>/src/config.ts:21:15)",
-          "      at r (<dir>/src/config.ts:23:10)",
+          "      at r (<dir>/src/index.ts:5:16)",
           "      at <dir>/src/index.ts:14:37",
         ],
         exitCode: 1,

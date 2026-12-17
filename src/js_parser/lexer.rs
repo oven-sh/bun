@@ -2083,12 +2083,22 @@ impl<'a, 'log> Lexer<'a, 'log> {
     /// `chunk_start` is the file offset of `chunk`, for the spans recorded here.
     /// Returns the byte length to advance by if found, otherwise 0.
     fn scan_pragma(&mut self, chunk_start: usize, chunk: &[u8], pure: PureAnnotation) -> usize {
+        // Most are JSDoc tags. Any white space can come before `sourceMappingURL`.
+        if !matches!(chunk, [b'_' | b'j' | b'\t'..=b' ' | 0x80..=0xFF, ..]) {
+            return 0;
+        }
+
         if pure == PureAnnotation::Allow {
             if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
                 self.has_pure_comment_before = true;
                 return "__PURE__".len();
             }
-            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__") {
+            // Unlike in esbuild, not in a legal comment: a bundler that removes the function leaves that in front of the next one.
+            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__")
+                && !is_legal_comment(self.raw())
+                // `raw` of a line comment ends here.
+                && !is_legal_comment(&chunk[..strings::index_of_any(chunk, b"\r\n").unwrap_or(chunk.len())])
+            {
                 self.has_no_side_effects_comment_before = true;
                 return "__NO_SIDE_EFFECTS__".len();
             }

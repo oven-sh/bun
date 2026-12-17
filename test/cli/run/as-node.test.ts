@@ -2970,3 +2970,75 @@ test.concurrent.skipIf(isMacOS)("node replaces a language that is an alias", asy
   expect(JSON.parse(stdout)).toEqual({ canonical: Object.values(canonical), supported: ["fil"] });
   expect(exitCode).toBe(0);
 });
+
+describe.concurrent("loading and callbacks", () => {
+  const cases: [name: string, argv0: string, files: Record<string, string>, stdout: string][] = [
+    [
+      "CommonJS files of a node:vfs file system run in import order",
+      "bun",
+      {
+        "main.cjs": `const vfs = require("node:vfs").create();
+          vfs.writeFileSync("/entry.mjs", 'import "./first.mjs"; import "./b.cjs";');
+          vfs.writeFileSync("/first.mjs", 'import "./b.cjs"; import "./a.cjs";');
+          for (const name of "ab") vfs.writeFileSync("/" + name + ".cjs", "module.exports = console.log('" + name + "');");
+          vfs.mount();
+          import(require("url").pathToFileURL(vfs.mountPoint + "/entry.mjs"));`,
+      },
+      "b\na\n",
+    ],
+    [
+      "a file that was required for its path is imported like any other",
+      "node",
+      {
+        "main.cjs": `require("./a.json", { type: "file" }); require("./b.cjs", { type: "file" }); import("./entry.mjs");`,
+        "entry.mjs": `import "./first.cjs"; import "./b.cjs"; import a from "./a.json" with { type: "json" }; console.log(a.name);`,
+        "first.cjs": `module.exports = console.log("first");`,
+        "a.json": `{ "name": "a" }`,
+        "b.cjs": `module.exports = console.log("b");`,
+      },
+      "first\nb\na\n",
+    ],
+    [
+      "enterWith() in the script of an eval Worker does not reach an earlier observer",
+      "node",
+      {
+        "main.cjs": `new (require("worker_threads").Worker)(require("fs").readFileSync("worker.txt", "utf8"), { eval: true });`,
+        "worker.txt": `const storage = new (require("async_hooks").AsyncLocalStorage)();
+          new PerformanceObserver(() => console.log(String(storage.getStore()))).observe({ type: "mark" });
+          performance.mark("m");
+          storage.enterWith("script");`,
+      },
+      "undefined\n",
+    ],
+    [
+      "the call of an immediately called function has its line with a comment in the arguments",
+      "node",
+      {
+        "main.cjs": `(function () {\n  console.log(new Error().stack.split("\\n")[2].split(":").at(-2));\n})(/* arg */ 1);`,
+      },
+      "3\n",
+    ],
+    [
+      "a net.Socket over a handle of the program writes through _writeGeneric()",
+      "node",
+      {
+        "main.cjs": `const socket = new (require("net").Socket)({ handle: { readStart: () => 0 }, readable: false });
+          socket._writeGeneric = (writev, data) => console.log(writev + " " + data);
+          socket.write("x");`,
+      },
+      "false x\n",
+    ],
+  ];
+  test.each(cases)("%s", async (_name, argv0, files, expected) => {
+    using dir = tempDir("as-node-loading", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", "--experimental-vfs", "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
+});

@@ -11,12 +11,14 @@ use bun_aot::load::source_provider::{
 use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
-use bun_core::ZBox;
 use bun_core::scoped::SetForScope;
+use bun_core::{ZBox, strings};
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
-use bun_resolver::compiled_program::{LoadKind, RefusedData, encode_refused_data};
+use bun_resolver::compiled_program::{
+    LoadKind, RefusedData, encode_refused_data, is_shared_library_name,
+};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
@@ -360,6 +362,36 @@ fn is_native_program(path: &[u8]) -> bool {
     start == ELF || start.starts_with(b"MZ") || MACH_O.contains(&start)
 }
 
+/// Machine code for the processor and the operating system that the build runs on.
+fn is_machine_code_of_host(path: &[u8]) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    let Ok(file) = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0) else {
+        return false;
+    };
+    let mut start = [0; 20];
+    if file.read_all(&mut start).unwrap_or(0) < start.len() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        let processor: [u8; 4] = match cfg!(target_arch = "aarch64") {
+            true => [0x0c, 0, 0, 1],
+            false => [0x07, 0, 0, 1],
+        };
+        let is_universal = start.starts_with(b"\xca\xfe\xba\xbe");
+        is_universal || start.starts_with(b"\xcf\xfa\xed\xfe") && start[4..8] == processor
+    } else if cfg!(windows) {
+        start.starts_with(b"MZ")
+    } else {
+        let processor: [u8; 2] = match cfg!(target_arch = "aarch64") {
+            true => [0xb7, 0],
+            false => [0x3e, 0],
+        };
+        start.starts_with(b"\x7fELF") && start[18..20] == processor
+    }
+}
+
 fn is_readable(path: &[u8]) -> bool {
     bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0).is_ok()
 }
@@ -538,6 +570,17 @@ impl BundlerServices {
             levels > 0 && levels <= count_lexical_levels_above(root, module_path)
         };
         is_at_or_below(source_path, &self.assets_root) || is_beside_code()
+    }
+
+    /// What else the project reads may be private or meant to change, and needs `--asset`. WebAssembly is code.
+    fn is_web_assembly_of_project(&self, module_path: &[u8], source_path: &[u8]) -> bool {
+        let module = &*bun_paths::to_native(module_path);
+        let source = &*bun_paths::to_native(source_path);
+        source.ends_with(b".wasm")
+            && !bun_paths::basename(source).starts_with(b".")
+            && find_node_modules_parent(source).is_none()
+            && self.is_near_code(module, source)
+            && self.read_web_assembly(source_path).is_some()
     }
 
     fn is_embeddable_as_asset(&self, module_path: &[u8], source_path: &[u8]) -> bool {
@@ -987,7 +1030,9 @@ impl SourceProvider for BundlerServices {
     ) -> bool {
         let entry = &*bun_paths::to_native(entry_path);
         let source = &*bun_paths::to_native(source_path);
-        (is_installed_package_file(source) || is_nearest_package_json(entry, source))
+        (is_installed_package_file(source)
+            || is_nearest_package_json(entry, source)
+            || self.is_web_assembly_of_project(module_path, source_path))
             && self.embed_eligible_file(module_path, source_path)
     }
 
@@ -1002,9 +1047,10 @@ impl SourceProvider for BundlerServices {
 
     fn embed_named_file(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let source = &*bun_paths::to_native(source_path);
-        is_installed_package_file(source)
+        let is_of_package = is_installed_package_file(source)
             && !is_package_json(source)
-            && !is_native_program(source)
+            && !is_native_program(source);
+        (is_of_package || self.is_web_assembly_of_project(module_path, source_path))
             && self.embed_eligible_file(module_path, source_path)
     }
 
@@ -1018,6 +1064,41 @@ impl SourceProvider for BundlerServices {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn list_addons_of_package(&self, folder: &[u8]) -> Vec<Vec<u8>> {
+        if self.names_wanted.runs_in_place {
+            return Vec::new();
+        }
+        let mut addons = list_files_below(&bun_paths::to_native(folder));
+        addons.retain(|path| {
+            path.ends_with(b".node")
+                && is_installed_package_file(path)
+                && is_machine_code_of_host(path)
+        });
+        // The tool that builds an addon leaves a copy of it in a folder of its own.
+        addons.shared_sort_by_key(Vec::len);
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        addons.retain(|path| {
+            let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), path) else {
+                return false;
+            };
+            let is_copy =
+                seen.contains(&contents) && strings::index_of(path, b"obj.target").is_some();
+            seen.push(contents);
+            !is_copy
+        });
+        addons
+    }
+
+    fn list_libraries_beside_addon(&self, addon: &[u8]) -> Vec<Vec<u8>> {
+        let addon = &*bun_paths::to_native(addon);
+        let folder = bun_paths::dirname(addon).filter(|_| is_installed_package_file(addon));
+        let mut libraries = folder
+            .and_then(list_folder)
+            .map_or_else(Vec::new, |it| it.0);
+        libraries.retain(|path| is_shared_library_name(path) && is_machine_code_of_host(path));
+        libraries
     }
 
     fn list_excluded_folder(&self, folder: &[u8]) -> Option<Vec<Vec<u8>>> {

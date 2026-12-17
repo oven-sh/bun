@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0d12271996ad7acd408bd6685410403b2e31fc6dc4a61098614e8c1a12d40c49.
+// Written against that file with the SHA-256 025ddf51ac41ab775407728f5af3df615440e608986824484632f29940cfb340.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -244,6 +244,7 @@ declare global {
       _hadError: boolean;
       _closeAfterHandlingError: boolean;
       _pendingData: string | Uint8Array | null | undefined;
+      _writeGeneric(writev: boolean, data: any, encoding: any, callback: WriteCallback): any;
       _pendingEncoding: BufferEncoding | "" | undefined;
       _peername: SocketName | null;
       _sockname: SocketName | null;
@@ -3535,6 +3536,19 @@ Socket.prototype.destroySoon = function destroySoon(this: $Node.Socket) {
 //TODO: migrate to native
 // Writable calls this with two chunks or more.
 Socket.prototype._writev = function _writev(this: $Node.Socket, data, callback: WriteCallback) {
+  return this._writeGeneric(true, data, "", callback);
+};
+
+Socket.prototype._write = function _write(
+  this: $Node.Socket,
+  chunk: Chunk,
+  encoding: BufferEncoding,
+  callback: WriteCallback,
+) {
+  return this._writeGeneric(false, chunk, encoding, callback);
+};
+
+function joinChunks(data, goesToHandle: boolean): { chunk: Chunk | Uint8Array[]; encoding: any } {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -3544,32 +3558,30 @@ Socket.prototype._writev = function _writev(this: $Node.Socket, data, callback: 
     total += length;
     if (length !== 0 && ++count === 1) only = data[i];
   }
-  if (count === 1) {
-    const { chunk, encoding } = only;
-    if (typeof chunk === "string") return this._write(chunk, encoding, callback);
-  }
+  if (count === 1 && typeof only.chunk === "string") return only;
   // The handle's join costs more for each chunk than Buffer.concat(), and less for each byte.
-  let joinsNatively = total >= 4096 + 256 * data.length && $isJSArray(data);
+  let joinsNatively = goesToHandle && total >= 4096 + 256 * data.length && $isJSArray(data);
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
     data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
     // Buffer.concat() has the errors for anything else, and for a buffer that was detached.
     joinsNatively &&= typeof chunk === "string" || (isUint8Array(chunk) && chunk.length !== 0);
   }
-  // Only where nothing but the handle would see the list.
-  if (joinsNatively && this._write === writeOfSocket && !this.connecting && this._handle) {
-    return this._write(data, "buffers", callback);
-  }
-  return this._write(Buffer.concat(data), "buffer", callback);
-};
+  if (joinsNatively) return { chunk: data, encoding: "buffers" };
+  return { chunk: Buffer.concat(data), encoding: "buffer" };
+}
 
-Socket.prototype._write = function _write(
+// Node writes through this, and @mswjs/interceptors replaces it to read what a connection that it takes over is sent.
+Socket.prototype._writeGeneric = function _writeGeneric(
   this: $Node.Socket,
-  chunk: Chunk | Uint8Array[],
-  encoding: BufferEncoding,
+  writev: boolean,
+  data,
+  encoding: any,
   callback: WriteCallback,
 ) {
-  $debug("Socket.prototype._write");
+  $debug("Socket.prototype._writeGeneric");
+  let chunk: Chunk | Uint8Array[] = data;
+  if (writev) ({ chunk, encoding } = joinChunks(data, !this.connecting && !!this._handle));
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.
@@ -3581,7 +3593,7 @@ Socket.prototype._write = function _write(
     }
     this.once("connect", function connect(this: $Node.Socket) {
       this.off("close", onClose);
-      this._write(chunk, encoding, callback);
+      this._writeGeneric(false, chunk, encoding, callback);
     });
     this.once("close", onClose);
     return;
@@ -3633,7 +3645,6 @@ Socket.prototype._write = function _write(
     callback();
   }
 };
-const writeOfSocket = Socket.prototype._write;
 
 function createConnection(...args: unknown[]) {
   const normalized = normalizeArgs(args);

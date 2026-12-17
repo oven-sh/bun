@@ -1391,6 +1391,7 @@ pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
     pub to_esm_ref: Ref,
+    pub import_once_ref: Ref,
     /// `__preload`: when set, an `import()` of a chunk is printed as `(__preload(chunkId), import(path))`.
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
@@ -1493,6 +1494,7 @@ impl<'a> Default for Options<'a> {
             bundling: false,
             to_commonjs_ref: Ref::NONE,
             to_esm_ref: Ref::NONE,
+            import_once_ref: Ref::NONE,
             module_preload_ref: Ref::NONE,
             require_ref: None,
             import_meta_ref: Ref::NONE,
@@ -3116,8 +3118,15 @@ pub(crate) mod __gated_printer {
                     // Call the wrapper
                     if meta.wrapper_ref.is_valid() {
                         self.print_space_before_identifier();
-                        self.print_symbol(meta.wrapper_ref);
-                        self.print(b"()");
+                        if (record.flags).contains(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS) {
+                            self.print_symbol(self.options.import_once_ref);
+                            self.print(b"(");
+                            self.print_symbol(meta.wrapper_ref);
+                            self.print(b")");
+                        } else {
+                            self.print_symbol(meta.wrapper_ref);
+                            self.print(b"()");
+                        }
 
                         if meta.exports_ref.is_valid() {
                             self.print(b",");
@@ -3315,6 +3324,10 @@ pub(crate) mod __gated_printer {
             }
 
             self.print(b")");
+
+            if (record.flags).contains(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT) {
+                self.print(b".then((m)=>m.default)");
+            }
 
             // For CJS modules, unwrap the default export and convert to ESM
             if wrap_with_to_esm {
@@ -3712,7 +3725,7 @@ pub(crate) mod __gated_printer {
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
                         self.print(b"(");
-                        // In a cycle of imports, a function can run before the top of its file.
+                        // Not `var import_meta = {}`: in an import cycle this can run before the top of the file.
                         if self.options.import_meta_ref.is_valid() {
                             self.print_symbol(self.options.import_meta_ref);
                             self.print_space();
@@ -3963,7 +3976,10 @@ pub(crate) mod __gated_printer {
                         self.print(b"?.");
                     }
                     let args = e.args.slice();
-                    if self.generate_source_map && !self.node_mode_source.is_empty() {
+                    if !self.add_source_mapping_of_call(&target)
+                        && self.generate_source_map
+                        && !self.node_mode_source.is_empty()
+                    {
                         let after = args.first().map_or(e.close_paren_loc, |arg| arg.loc);
                         self.add_source_mapping_for_open_paren(expr.loc, after);
                     }
@@ -5017,6 +5033,7 @@ pub(crate) mod __gated_printer {
                     self.must_drop_this(tag.kind, &callee),
                     ExprFlag::has_non_optional_chain_parent() | (flags & ExprFlag::IsNewTarget),
                 );
+                self.add_source_mapping_of_call(&callee);
             } else {
                 self.add_source_mapping(loc);
             }
@@ -5198,6 +5215,18 @@ pub(crate) mod __gated_printer {
                     .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
                 .and_then(|end| text.get(..=end))
                 .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
+        }
+
+        /// The frame that calls an immediately called function gets this position. The mapping in front of it is inside the function.
+        /// Returns whether `target` is such a function.
+        fn add_source_mapping_of_call(&mut self, target: &Expr) -> bool {
+            if matches!(target.data, ExprData::EFunction(_) | ExprData::EArrow(_))
+                && let Some(loc) = self.options.trivia.loc_of_call(target.loc)
+            {
+                self.add_source_mapping(loc);
+                return true;
+            }
+            false
         }
 
         /// The target of a call, or the tag of a template.

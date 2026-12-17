@@ -235,7 +235,10 @@ fn add_fetch_times(global: &JSGlobalObject, url: &[u8], times: &FetchTimes) {
             .map_err(|error| error.into_js_error(cx.global()))
             .and_then(|it| it.as_value().to_atom_string(cx));
         match (url, Performance::of(cx.heap.default_realm())) {
-            (Ok(url), Some(this)) => this.payload_guard().add_resource(this, times.to_entry(url)),
+            (Ok(url), Some(this)) => {
+                this.payload_guard()
+                    .add_resource(this, &cx.heap, times.to_entry(url))
+            }
             (Ok(_), None) => {}
             (Err(_), _) => drop(cx.global().clear_exception_except_termination()),
         }
@@ -298,15 +301,20 @@ impl Performance {
         name: Name<'a>,
     ) -> entry::Object<'a> {
         buffer.borrow_mut().add(Rc::clone(&entry));
-        self.queue_for_observers(this, &entry);
+        self.queue_for_observers(this, heap, &entry);
         PerformanceEntry::create_first_object(entry, this.realm(heap), name)
     }
 
     #[inline]
-    fn queue_for_observers(&self, this: Object<'_>, entry: &Rc<PerformanceEntry>) {
+    fn queue_for_observers(
+        &self,
+        this: Object<'_>,
+        heap: &JsHeap<'_>,
+        entry: &Rc<PerformanceEntry>,
+    ) {
         let mut is_observed = false;
         for (_, it) in self.observers.borrow().iter() {
-            is_observed |= it.observer.queue_if_observed(entry);
+            is_observed |= it.observer.queue_if_observed(heap, entry);
         }
         if is_observed && !self.is_delivery_queued.replace(true) {
             PerformanceTask::queue(this, Self::deliver);
@@ -328,8 +336,8 @@ impl Performance {
     // ── resource timing ──
 
     /// https://w3c.github.io/resource-timing/#dfn-add-a-performanceresourcetiming-entry
-    fn add_resource(&self, this: Object<'_>, entry: Rc<PerformanceEntry>) {
-        self.queue_for_observers(this, &entry);
+    fn add_resource(&self, this: Object<'_>, heap: &JsHeap<'_>, entry: Rc<PerformanceEntry>) {
+        self.queue_for_observers(this, heap, &entry);
         let resources = &self.resources;
         if resources.has_room() && !resources.is_event_pending.get() {
             return resources.buffer.borrow_mut().add(entry);
@@ -421,7 +429,10 @@ impl Performance {
             }
             (0..)
                 .map_while(|index| observers.get(index)?.as_wrapper())
-                .try_for_each(|it| PerformanceObserver::deliver(it, cx))
+                .try_for_each(|it: observer::Object<'a>| {
+                    let stores = PerformanceObserver::take_stores(it, &cx.heap);
+                    cx.with_async_context(stores, |cx| PerformanceObserver::deliver(it, cx))
+                })
         })
     }
 
@@ -564,7 +575,8 @@ impl Performance {
         let entry = marked.to_entry(cx)?;
         let realm = cx.heap.default_realm();
         if let Some(this) = Self::of(realm) {
-            this.payload_guard().add_resource(this, Rc::clone(&entry));
+            this.payload_guard()
+                .add_resource(this, &cx.heap, Rc::clone(&entry));
         }
         Ok(PerformanceEntry::create_first_object(entry, realm, url))
     }

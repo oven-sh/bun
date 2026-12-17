@@ -111,12 +111,38 @@ fn read_type<'a>(
 }
 
 impl PerformanceObserver {
-    pub(super) fn queue_if_observed(&self, entry: &Rc<PerformanceEntry>) -> bool {
+    pub(super) fn queue_if_observed(
+        &self,
+        heap: &JsHeap<'_>,
+        entry: &Rc<PerformanceEntry>,
+    ) -> bool {
         let is_observed = self.observed.get().contains(entry.kind());
         if is_observed {
-            self.queued.borrow_mut().push(Rc::clone(entry));
+            let mut queued = self.queued.borrow_mut();
+            if queued.is_empty() {
+                self.keep_stores(heap);
+            }
+            queued.push(Rc::clone(entry));
         }
         is_observed
+    }
+
+    /// What `AsyncLocalStorage` holds when the first of `queued` is made.
+    fn keep_stores(&self, heap: &JsHeap<'_>) {
+        let this = self.this_value.try_get();
+        let Some(this) = this.and_then(|it| JsLocal::new(heap, it).as_wrapper()) else {
+            return;
+        };
+        match heap.async_local_stores() {
+            Some(stores) => js::set_async_context(this, heap, stores),
+            None => js::clear_async_context(this),
+        }
+    }
+
+    pub(super) fn take_stores<'a>(this: Object<'a>, heap: &JsHeap<'a>) -> Option<JsLocal<'a>> {
+        let stores = js::async_context(this, heap);
+        js::clear_async_context(this);
+        stores
     }
 
     pub(super) fn deliver<'a>(
@@ -243,6 +269,7 @@ impl PerformanceObserver {
             Performance::unregister(performance, heap, id);
         }
         self.queued.take();
+        js::clear_async_context(this);
         self.observed.take();
     }
 

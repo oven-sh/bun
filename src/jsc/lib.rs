@@ -1230,6 +1230,8 @@ pub type ErrorableString = Errorable<bun_core::String>;
 #[path = "hot_reloader.rs"]
 pub mod hot_reloader;
 
+mod import_order;
+
 #[path = "RuntimeTranspilerCache.rs"]
 pub mod runtime_transpiler_cache;
 

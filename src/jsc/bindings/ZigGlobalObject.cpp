@@ -3,6 +3,7 @@
 #include "ZigGlobalObject.h"
 #include "BunDebugger.h"
 #include "NodeAsyncHooks.h"
+#include <wtf/Scope.h>
 #include "CodeGenerationFromStrings.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
@@ -3913,15 +3914,16 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
-void GlobalObject::resetAsyncContextAtEventLoop(JSC::VM& vm)
+void GlobalObject::dropAsyncContextAtEventLoop()
 {
+    auto& vm = this->vm();
     if (!vm.entryScope)
         m_asyncContextData.get()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
 }
 
 extern "C" void Bun__leaveCallbackAsyncContext(GlobalObject* globalObject)
 {
-    globalObject->resetAsyncContextAtEventLoop(globalObject->vm());
+    globalObject->dropAsyncContextAtEventLoop();
 }
 
 uint8_t GlobalObject::drainMicrotasks()
@@ -3960,7 +3962,7 @@ uint8_t GlobalObject::drainMicrotasks()
     // A checkpoint with no script on the stack ends an event loop callback: an
     // AsyncLocalStorage frame it installed with enterWith() must not leak into
     // the next one (everything queued runs under the frame it captured).
-    resetAsyncContextAtEventLoop(vm);
+    dropAsyncContextAtEventLoop();
 
     // The result of the checkpoint when an exception ends it.
     auto endedByException = [&]() -> std::optional<uint8_t> {
@@ -4211,7 +4213,12 @@ NEVER_INLINE void GlobalObject::reportRejectedPromises()
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             m_aboutToBeNotifiedRejectedPromises.markReported(this, promise, ids[i]);
 
-            AsyncContextScope rejectionContextScope(this, asyncContexts.at(i));
+            // As in Node.js, 'unhandledRejection' runs in the context that the promise was rejected in.
+            JSValue asyncContext = asyncContexts.at(i);
+            if (m_moduleGraphs && !asyncContext.isUndefined()) [[unlikely]]
+                asyncContext = Bun::asyncContextWithoutModuleGraphs(this, asyncContext);
+            auto restoresAsyncContext = WTF::makeScopeExit([&, outer = m_asyncContextData->getInternalField(0)] { m_asyncContextData->putInternalField(virtual_machine, 0, outer); });
+            AsyncContextScope rejectionContextScope(this, asyncContext);
             JSValue didEnterPromiseScope = Bun::emitAsyncHooksEvent(this, Bun::AsyncHooksEvent::RejectionBefore, promise);
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (didEnterPromiseScope && didEnterPromiseScope.isTrue() && !scope.exception()) [[unlikely]]
@@ -4337,6 +4344,10 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__didFetch(void* bunVM);
+extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 
 // The resolver splits a key at "?" only, so a fragment goes where the query does.
 static WTF::String fileURLToModuleKey(const WTF::URL& url)
@@ -4358,8 +4369,18 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (globalObject->moduleHooks() && useImportMap && !std::exchange(globalObject->nextResolutionSkipsModuleHooks, false)) [[unlikely]] {
         JSValue resolved = Bun::resolveImportWithHooks(globalObject, loader, key, referrer);
         RETURN_IF_EXCEPTION(scope, {});
-        if (resolved)
-            RELEASE_AND_RETURN(scope, resolved.toPropertyKey(globalObject));
+        if (resolved) {
+            Identifier hookedKey = resolved.toPropertyKey(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (referrer && referrer.isString() && loader == globalObject->moduleLoader()) {
+                String importer = referrer.toWTFString(globalObject);
+                RETURN_IF_EXCEPTION(scope, {});
+                auto keyBun = Bun::toString(hookedKey.string().string());
+                auto importerBun = Bun::toString(importer);
+                Bun__willImport(globalObject->bunVM(), &keyBun, &importerBun);
+            }
+            return hookedKey;
+        }
     }
     const bool isImportCall = std::exchange(globalObject->onLoadPlugins.isResolvingImportCall, false) || (vm.hasCompiledCode() && globalObject->onLoadPlugins.hasVirtualModules() && JSC::AOT::isResolvingImportCall(vm));
 
@@ -4506,6 +4527,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         }
 #endif
     }
+    if (isImportStatement && loader == globalObject->moduleLoader()) {
+        auto keyBun = Bun::toString(resolved);
+        auto referrerBun = Bun::toString(referrerString);
+        Bun__willImport(globalObject->bunVM(), &keyBun, &referrerBun);
+    }
     return resolvedKey;
 }
 
@@ -4620,6 +4646,13 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             Bun::moduleLoaderModuleSource(globalObject, loader, key, nullptr);
             RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
         }
+    }
+
+    // The members of a module that the program names only here may not be compiled.
+    if (phase == JSC::ModulePhase::Defer && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
+        if (scope.exception()) [[unlikely]]
+            return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
 
     // A compiled module is imported without the loader, and that import has no phase.
@@ -4856,6 +4889,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
+    // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
+    auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
+    auto importer = Bun::toString(referrer);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4865,6 +4902,14 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
         loadHooksResult);
+    if (isFirstFetch) {
+        auto* fetched = result && !graph && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
+        auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
+        auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
+        if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
+            Bun__didFetchImport(bunVM, &moduleKeyBun);
+    }
+    Bun__didFetch(bunVM);
 
     if (scope.exception()) [[unlikely]]
         return didThrow();

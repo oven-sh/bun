@@ -146,6 +146,9 @@ impl MessagePort {
         let target = EventTarget::new(context.clone(), &OVERRIDES);
         let object = js::create(heap, target, MessagePortRef(port));
         object.set_js_ref_weak();
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(object, heap, stores);
+        }
         object
     }
 
@@ -437,7 +440,8 @@ impl MessagePort {
             };
             let was_dispatching = self.has(Flags::DISPATCHING);
             self.set(Flags::DISPATCHING, true);
-            let result = self.deliver(object, cx, envelope);
+            let stores = js::async_context(object, &cx.heap);
+            let result = cx.with_async_context(stores, |cx| self.deliver(object, cx, envelope));
             self.set(Flags::DISPATCHING, was_dispatching);
             result?;
         }
@@ -640,7 +644,8 @@ impl MessagePort {
         };
         if self.has(Flags::HAS_CLOSE_LISTENER) && self.context.is_realm_running() {
             let event = Event::create(&cx.heap, EventName::Close);
-            EventTarget::fire(object.base(), cx, event)?;
+            let stores = js::async_context(object, &cx.heap);
+            cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))?;
         }
         self.notify_async_hooks(
             &cx.heap,

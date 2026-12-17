@@ -268,14 +268,16 @@ impl BroadcastChannel {
     /// With the microtask checkpoint that follows.
     fn dispatch_message(&self, cx: &mut JsScope<'_>, message: Arc<Message>) -> Completion {
         let object = self.this_value.try_get();
-        let Some(object) = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper()) else {
+        let object = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper());
+        let Some(object): Option<Object<'_>> = object else {
             return Ok(());
         };
         let event = match Self::read(cx, message) {
             Ok(data) => MessageEvent::create(&cx.heap, EventName::Message, data).base(),
             Err(failure) => message_error_for(cx, failure)?,
         };
-        EventTarget::fire(object, cx, event)?;
+        let stores = js::async_context(object, &cx.heap);
+        cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))?;
         // Only that realm has a queue for `process.nextTick()`.
         JsScope::of(VirtualMachine::get().global(), |cx| cx.drain_microtasks())
     }
@@ -345,6 +347,9 @@ impl BroadcastChannel {
         let this = structure.create(heap, (target, BroadcastChannelRef(channel)));
         this.set_js_ref_weak();
         js::set_name(this, heap, name);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
         Ok(this)
     }
 

@@ -228,18 +228,18 @@ describe.concurrent("large writes and reads", () => {
     expect(received.compare(Buffer.concat([bytes, bytes]))).toBe(0);
   });
 
-  it("a replaced _write() gets corked chunks as one Buffer", async () => {
+  it("a replaced _writeGeneric() gets corked chunks before they are joined", async () => {
     const seen: unknown[] = [];
     await transfer(socket => {
-      socket._write = (chunk, encoding, callback) => {
-        seen.push(Buffer.isBuffer(chunk), chunk.length, encoding);
+      (socket as any)._writeGeneric = (writev, data, encoding, callback) => {
+        seen.push(writev, ...data.map(it => it.chunk.length), encoding);
         callback();
       };
       socket.cork();
       socket.write(bytes);
       socket.write(bytes);
     });
-    expect(seen).toEqual([true, 2 * bytes.length, "buffer"]);
+    expect(seen).toEqual([true, bytes.length, bytes.length, ""]);
   });
 
   it.each(["latin1", "ascii", "utf8"] as const)("a long string is written as %s", async encoding => {
@@ -5100,6 +5100,40 @@ describe("connect() replaced on the handle", () => {
       socket.destroy();
     }
   });
+});
+
+it("writes through a replaced _writeGeneric()", async () => {
+  const socket = new Socket();
+  try {
+    const connecting = Promise.withResolvers<any>();
+    const ended = Promise.withResolvers<void>();
+    socket.on("error", connecting.reject);
+    socket.once("connectionAttempt", () => {
+      // @ts-expect-error
+      socket._handle.connect = req => connecting.resolve(req);
+    });
+    const written: [boolean, unknown][] = [];
+    // @ts-expect-error
+    socket._writeGeneric = (writev, data, encoding, callback) => {
+      written.push([writev, writev ? data.map(it => it.chunk) : data]);
+      if (written.length === 2) ended.resolve();
+      setImmediate(callback);
+    };
+    socket.connect({ host: "127.0.0.1", port: 1 });
+    const req = await connecting.promise;
+    // @ts-expect-error
+    req.oncomplete(0, socket._handle, req, true, true);
+    socket.write("a");
+    socket.write("b");
+    socket.write("c");
+    await ended.promise;
+    expect(written).toEqual([
+      [false, "a"],
+      [true, ["b", "c"]],
+    ]);
+  } finally {
+    socket.destroy();
+  }
 });
 
 describe("bytesWritten", () => {

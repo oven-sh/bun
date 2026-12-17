@@ -1720,6 +1720,15 @@ impl ScriptExecutionContextIdentifier {
     }
 }
 
+impl<'a> JsHeap<'a> {
+    /// What `AsyncLocalStorage` holds now, if anything, for [`JsScope::with_async_context`].
+    #[inline]
+    pub fn async_local_stores(&self) -> Option<JsLocal<'a>> {
+        let stores = Bun__AsyncContext__currentStores(self);
+        (!stores.to_js().is_undefined()).then_some(stores)
+    }
+}
+
 impl<'a> JsScope<'a> {
     /// `context` is what `AsyncLocalStorage` held at another time. `None` leaves it as it is.
     #[inline]
@@ -1738,6 +1747,7 @@ impl<'a> JsScope<'a> {
 }
 
 unsafe extern "C" {
+    safe fn Bun__AsyncContext__currentStores<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     /// The one to put back.
     safe fn Bun__AsyncContext__enter<'a>(heap: &JsHeap<'a>, context: JsLocal<'a>) -> JsLocal<'a>;
     safe fn Bun__AsyncContext__leave<'a>(heap: &JsHeap<'a>, previous: JsLocal<'a>);

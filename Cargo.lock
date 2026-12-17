@@ -506,7 +506,6 @@ dependencies = [
  "bun_zlib",
  "const_format",
  "libc",
- "scopeguard",
  "thiserror",
 ]
 

@@ -3636,7 +3636,7 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
   };
   // The timer that resumes the caller also rejects a promise.
   const leave = `
-    await new Promise(resolve => {
+    await new Promise<void>(resolve => {
       setTimeout(() => {
         Promise.reject(new Error("left"));
         resolve();
@@ -3668,7 +3668,7 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
       "a MessageChannel message": `
         test("leaves", async () => {
           const { port1, port2 } = new MessageChannel();
-          await new Promise(resolve => {
+          await new Promise<void>(resolve => {
             port2.onmessage = () => {
               Promise.reject(new Error("left"));
               resolve();
@@ -3738,9 +3738,9 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
 
   test("can still be handled by the test after its beforeEach()", async () => {
     const file = `
-      let rejected;
+      let rejected: Promise<never>;
       beforeEach(async () => {
-        await new Promise(resolve => {
+        await new Promise<void>(resolve => {
           setTimeout(() => {
             rejected = Promise.reject(new Error("left"));
             resolve();
@@ -3755,11 +3755,11 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
   // The timer of "a" ends it between the rejection and the handler of "b".
   test("doesn't cut short a concurrent test that is about to handle its promise", async () => {
     const file = `
-      const endA = Promise.withResolvers();
+      const endA = Promise.withResolvers<void>();
       test.concurrent("a", () => endA.promise);
       test.concurrent("b", async () => {
-        const rejects = Promise.withResolvers();
-        const handles = Promise.withResolvers();
+        const rejects = Promise.withResolvers<void>();
+        const handles = Promise.withResolvers<void>();
         setImmediate(() => rejects.reject(new Error("left")));
         setImmediate(endA.resolve);
         setImmediate(handles.resolve);

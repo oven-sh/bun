@@ -50,17 +50,6 @@ enum InProject {
     },
 }
 
-/// Takes the raw byte, because `signal_code()` would drop real-time signals (>31).
-fn raise(signal: u8) -> ! {
-    if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
-        .get()
-        .unwrap_or(false)
-    {
-        bun_crash_handler::suppress_reporting();
-    }
-    Global::raise_ignoring_panic_handler_raw(core::ffi::c_int::from(signal))
-}
-
 /// `flock` on `<bunx cache dir>.lock`, next to the tree. CLOEXEC: exec'ing the target releases it.
 struct InstallLock {
     _file: bun_sys::File,
@@ -864,52 +853,37 @@ impl BunxCommand {
 
     /// Returns if the node-gyp package has to run instead.
     #[cfg(target_os = "linux")]
-    fn run_builtin_node_gyp(env: &bun_dotenv::Loader, args: &[Box<[u8]>]) -> crate::Result<()> {
-        const HAND_OVER: u8 = 78;
-        let hand_over = HAND_OVER.to_string();
-        let mut argv: Vec<&[u8]> = vec![
-            // Not the path of the executable, which can end in `bunx`.
-            b"bun",
-            b"--no-install",
-            b"--no-env-file",
-            b"--config=/dev/null",
-        ];
-        argv.extend(Global::ca_store_flag().map(|flag| flag.as_bytes()));
-        argv.extend([
-            b"-e",
-            bun_core::runtime_embed_file!(Codegen, "eval/node-gyp.ts").as_bytes(),
-            b"--",
-            hand_over.as_bytes(),
-        ]);
+    fn run_builtin_node_gyp(
+        env: &bun_dotenv::Loader,
+        inherited_path: &[u8],
+        force_using_bun: bool,
+        args: &[Box<[u8]>],
+    ) -> crate::Result<()> {
         let mut variables = env.map.clone_with_allocator();
-        for name in bun_lint_driver::Script::NOT_INHERITED {
-            variables.remove(name);
-        }
-        let envp = variables.to_envp();
-        let status = match proc_sync::spawn(&proc_sync::Options {
-            argv: (argv.into_iter().map(Box::from))
-                .chain(args.iter().cloned())
-                .collect(),
-            argv0: Some(bun_core::self_exe_path()?.into()),
-            envp: Some(envp.as_list()),
-            stderr: proc_sync::SyncStdio::Inherit,
-            stdout: proc_sync::SyncStdio::Inherit,
-            stdin: proc_sync::SyncStdio::Inherit,
-            ..Default::default()
-        })? {
-            Ok(result) => result.status,
-            Err(err) => SpawnStatus::Err(err),
-        };
-        match status {
-            SpawnStatus::Exited(exited) if exited.signal != 0 => raise(exited.signal),
-            SpawnStatus::Exited(exited) if exited.code == HAND_OVER => Ok(()),
-            SpawnStatus::Exited(exited) => Global::exit(u32::from(exited.code)),
-            SpawnStatus::Signaled(signal) => raise(signal),
-            SpawnStatus::Err(err) => {
-                Output::err(err, "bunx failed to run node-gyp", ());
-                Global::exit(1);
+        // `bun install` has put the `.bin` directories that untrusted packages link into last.
+        if env.has(b"BUN_WHICH_IGNORE_CWD") {
+            let mut path = Vec::new();
+            if force_using_bun {
+                Run::create_fake_temporary_node_executable(&mut path, &mut b"".as_slice())?;
             }
-            SpawnStatus::Running => Global::exit(1),
+            path.extend_from_slice(inherited_path);
+            variables.put(b"PATH", &path);
+        }
+        let job = bun_gyp::Job::new(
+            args.iter().map(|arg| arg.to_vec()).collect(),
+            bun_resolver::fs::FileSystem::get().top_level_dir(),
+            variables,
+            true,
+            bun_gyp::Output::Inherit,
+        );
+        let Some((socket, thread)) = job.spawn() else {
+            return Ok(());
+        };
+        bun_io::ParentDeathWatchdog::watch_parent_until_readable(socket.fd());
+        match thread.join() {
+            Ok(bun_gyp::Outcome::HandOver) => Ok(()),
+            Ok(bun_gyp::Outcome::Succeeded) => Global::exit(0),
+            _ => Global::exit(1),
         }
     }
 
@@ -968,10 +942,11 @@ impl BunxCommand {
         )?;
 
         let force_using_bun = ctx.debug.run_in_bun;
+        let mut inherited_path = Vec::new();
         Run::configure_path_for_run(
             root_dir_info,
             this_transpiler,
-            None,
+            Some(&mut inherited_path),
             root_dir_info.abs_path,
             force_using_bun,
         )?;
@@ -995,7 +970,8 @@ impl BunxCommand {
                 .get()
                 .unwrap_or(false)
         {
-            Self::run_builtin_node_gyp(env_loader, &opts.passthrough_list)?;
+            let args = &opts.passthrough_list;
+            Self::run_builtin_node_gyp(env_loader, &inherited_path, force_using_bun, args)?;
         }
 
         let ignore_cwd: Vec<u8> = env_loader
@@ -1430,6 +1406,17 @@ impl BunxCommand {
         // not inherit them.
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_INSTALL");
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
+
+        /// Takes the raw byte, because `signal_code()` would drop real-time signals (>31).
+        fn raise(signal: u8) -> ! {
+            if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
+                .get()
+                .unwrap_or(false)
+            {
+                bun_crash_handler::suppress_reporting();
+            }
+            Global::raise_ignoring_panic_handler_raw(core::ffi::c_int::from(signal))
+        }
 
         match &spawn_result.status {
             SpawnStatus::Exited(exited) => {

@@ -65,23 +65,6 @@ pub struct Script<'s> {
 impl Script<'_> {
     /// Printed right before and after the result, because the file itself can print too, and once a `require` waits.
     pub const MARKER: &'static [u8] = b"\x1e--bun-lint-configuration--\x1e";
-
-    /// Environment variables that control a `bun` process and aren't meant for the one that runs the program. It
-    /// inherits all the others. ESLint and Prettier run a config file in their own process, so it sees the environment
-    /// they were started with.
-    pub const NOT_INHERITED: [&'static [u8]; 7] = [
-        // This process already applied these flags. `--cwd=sub` would be applied a second time, inside `sub`.
-        b"BUN_OPTIONS",
-        // These start a debugger in every such process, which can wait for its client forever. Editors set them for
-        // everything their terminals start.
-        b"BUN_INSPECT",
-        b"BUN_INSPECT_CONNECT_TO",
-        b"BUN_INSPECT_NOTIFY",
-        b"BUN_INSPECT_PRELOAD",
-        // The IPC channel to this process's parent. The descriptor isn't passed on.
-        b"NODE_CHANNEL_FD",
-        b"NODE_CHANNEL_SERIALIZATION_MODE",
-    ];
 }
 
 /// Everything `bun lint` needs from the process it runs in.

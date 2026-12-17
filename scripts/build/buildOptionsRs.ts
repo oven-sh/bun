@@ -45,6 +45,7 @@ export function generateBuildOptionsRs(n: Graph, cfg: CodegenFields): string {
     "",
     `pub const SHA: &str = ${rstr(cfg.revision)};`,
     `pub const REPORTED_NODEJS_VERSION: &str = ${rstr(cfg.nodejsVersion)};`,
+    `pub const REPORTED_NODEJS_ABI_VERSION: &str = ${rstr(cfg.nodejsAbiVersion)};`,
     `pub const RELEASE_SAFE: bool = ${cfg.assertions};`,
     `pub const IS_CANARY: bool = ${cfg.canary};`,
     `pub const CANARY_REVISION: &str = ${rstr(cfg.canaryRevision)};`,

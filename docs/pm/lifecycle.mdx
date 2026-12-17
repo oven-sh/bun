@@ -108,19 +108,24 @@ A package with a native addon can compile it with `node-gyp` in its install scri
 
 <Warning>This is experimental, and only has an effect on Linux.</Warning>
 
-With this variable, `bun x node-gyp` uses an implementation that is built into Bun. It only needs the compiler.
+With this variable, Bun reads `binding.gyp` and runs the compiler itself. It only needs the compiler.
 
 ```bash terminal icon="terminal"
 BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP=1 bun install
 ```
 
-It has the `configure`, `build`, `clean` and `rebuild` commands, and runs the compiler commands that `node-gyp` 13 runs. It builds for the first `node` on `PATH`, or for Bun if there is none. It shares the cache of Node.js headers with `node-gyp`.
+- A script that is just a `node-gyp` command runs inside `bun install`, and all packages share the CPU cores. Other scripts get the same implementation from `bun x node-gyp`.
+- It has the `configure`, `build`, `clean` and `rebuild` commands, and runs the compiler commands that `node-gyp` 13 runs.
+- It builds for the first `node` on `PATH`, or for Bun if there is none.
+- It shares the cache of Node.js headers with `node-gyp`.
+- A `node-gyp` that comes first on the `PATH` of the script still runs, and so does `npm_config_node_gyp`.
 
 Bun runs the `node-gyp` package instead, and prints the reason, when a build uses one of these:
 
 - `rules`, `make_global_settings`, `<|(...)`, `<!pymod_do_main(...)` or `<(node_gyp_dir)` in a `.gyp` file
 - A `make` function, such as `$(shell ...)`
-- A cross compiler, a WebAssembly compiler, another generator, `--make` or `--noproxy`
+- A variable from an option that is a URL or has the name of a secret, such as `<(api_key)`. Bun keeps these out of `build/config.gypi`
+- A cross compiler, a WebAssembly compiler, another generator or `--make`
 
 The package needs the `Makefile` from its own `configure` command. If a separate `build` command is the first to use one of these, it fails instead.
 

@@ -349,6 +349,54 @@ impl<'a> ScriptArgv<'a> {
     }
 }
 
+/// `None` unless all that `script` does is to run the `node-gyp` of
+/// [`PackageManager::ensure_temp_node_gyp_script`], or if that has to be left to a process.
+#[cfg(target_os = "linux")]
+fn start_node_gyp(
+    script: &[u8],
+    envp: &[Option<CStrRef<'_>>],
+    options: &SpawnOptions<'_>,
+) -> Option<(SpawnResult, std::thread::JoinHandle<bun_gyp::Outcome>)> {
+    let words = bun_gyp::simple_command(script)?;
+    let args = words.strip_prefix(&[b"node-gyp".to_vec()])?.to_vec();
+    let mut env = bun_dotenv::Loader::init().map;
+    for variable in envp.iter().flatten() {
+        let variable = variable.to_cstr().to_bytes();
+        let (name, value) = bun_core::strings::split_once_char(variable, b'=')?;
+        env.put(name, value);
+    }
+    let found = bun_which::which(env.get(b"PATH")?, &options.cwd, b"node-gyp")?;
+    if found.dirname() != env.get(b"BUN_WHICH_IGNORE_CWD")
+        || (env.get(b"npm_config_node_gyp")).is_some_and(|path| !path.is_empty())
+        // `bun x` takes `--bun` from it.
+        || (env.get(b"BUN_OPTIONS")).is_some_and(|options| !options.is_empty())
+        // JavaScriptCore ends the process that it starts in if one of these is not valid.
+        || (env.map.keys().iter()).any(|name| name.starts_with(b"BUN_JSC_"))
+        // `bun x` outlives its parent long enough to kill the descendants.
+        || bun_io::parent_death_watchdog::is_enabled()
+        || bun_gyp::certificate_variable_from_file(&env).is_some()
+    {
+        return None;
+    }
+
+    let mut spawned = SpawnResult::default();
+    let output = match options.stdout {
+        bun_spawn::Stdio::Inherit => bun_gyp::Output::Inherit,
+        bun_spawn::Stdio::Ignore => bun_gyp::Output::Ignore,
+        _ => {
+            let (output, memfd) = bun_gyp::Output::to_memfd()?;
+            spawned.stderr = Some(memfd);
+            spawned.memfds[2] = true;
+            output
+        }
+    };
+    let inherits_stdin = matches!(options.stdin, bun_spawn::Stdio::Inherit);
+    let job = bun_gyp::Job::new(args, &options.cwd, env, inherits_stdin, output);
+    let (socket, thread) = job.spawn()?;
+    spawned.stdout = Some(socket);
+    Some((spawned, thread))
+}
+
 /// A `Box` between scripts. While one runs, its process, the readers and the heap point at it.
 pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) package_name: Box<[u8]>,
@@ -359,6 +407,9 @@ pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) remaining_fds: i8,
     /// `None` between scripts (`reset_polls`).
     pub(crate) process: Option<ProcessHandle>,
+    /// In place of `process`. `stdout` ends when it does.
+    #[cfg(target_os = "linux")]
+    node_gyp: Option<std::thread::JoinHandle<bun_gyp::Outcome>>,
     pub(crate) stdout: OutputReader,
     pub(crate) stderr: OutputReader,
     /// `BackRef`, not `&'a`: the install loop holds `&mut PackageManager` while scripts run.
@@ -524,14 +575,37 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             if (*this).remaining_fds != 0 {
                 return;
             }
-            let Some(status) = (*this).process.as_ref().and_then(|p| p.status()).cloned() else {
+            let process = (*this).process.as_ref();
+            let status = process.and_then(|p| p.status()).cloned();
+            if process.is_some() && status.is_none() {
                 return;
-            };
+            }
             let active = &(*this).manager.get().active_lifecycle_scripts;
             active.remove(this.cast());
             (bun_core::heap::take(this), status)
         };
-        this.handle_exit(status);
+        match status {
+            Some(status) => this.handle_exit(status),
+            #[cfg(target_os = "linux")]
+            None => this.handle_node_gyp_outcome(),
+            #[cfg(not(target_os = "linux"))]
+            None => unreachable!("only the built-in node-gyp has no process"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn handle_node_gyp_outcome(mut self: Box<Self>) {
+        let code = match self.node_gyp.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(bun_gyp::Outcome::Succeeded)) => 0,
+            Some(Ok(bun_gyp::Outcome::HandOver)) => {
+                let reason = self.stderr.take_final_buffer();
+                self.reset_polls();
+                *self.stderr.buffer() = reason;
+                return self.start(true);
+            }
+            _ => 1,
+        };
+        self.handle_exit(Status::Exited(bun_spawn::Exited { code, signal: 0 }));
     }
 
     /// Re-prime a recycled reader for a fresh socket fd.
@@ -564,7 +638,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 
         self.current_script_index = next_script_index;
-        match self.spawn() {
+        self.start(false);
+    }
+
+    fn start(mut self: Box<Self>, node_gyp_handed_over: bool) {
+        match self.spawn(node_gyp_handed_over) {
             Ok(spawned) => self.watch(spawned),
             Err(err) => self.exit_with_error(err),
         }
@@ -579,7 +657,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         Global::exit(1);
     }
 
-    fn spawn(&mut self) -> Result<SpawnResult, crate::Error> {
+    fn spawn(&mut self, node_gyp_handed_over: bool) -> Result<SpawnResult, crate::Error> {
         let original_script = self.scripts.items[self.current_script_index]
             .as_ref()
             .expect("script present");
@@ -593,7 +671,9 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
         let (log_level, foreground) = (self.manager().options.log_level, self.foreground);
         if foreground && log_level != crate::LogLevel::Silent {
-            Output::command(Output::CommandArgv::Single(combined_script.as_bytes()));
+            if !node_gyp_handed_over {
+                Output::command(Output::CommandArgv::Single(combined_script.as_bytes()));
+            }
         } else if let Some(scripts_node) = self.manager().scripts_node {
             let manager = self.manager();
             let emoji = ProgressStrings::SCRIPT_EMOJI.as_bytes();
@@ -655,8 +735,24 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         .concat();
         let script_envp = [&lifecycle_event, &lifecycle_script]
             .map(|variable| Some(CStrRef::from_slice_with_nul(variable)));
-        let envp = [self.envp.unterminated(), &script_envp, &[None]].concat();
-        let envp = Some(CStrList::new(&envp));
+        let mut envp = [self.envp.unterminated(), &script_envp].concat();
+        let flag = bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP;
+        if node_gyp_handed_over {
+            let assignment = [flag.key().as_bytes(), b"="].concat();
+            envp.retain(|it| {
+                it.is_some_and(|it| !it.to_cstr().to_bytes().starts_with(&assignment))
+            });
+        }
+        #[cfg(target_os = "linux")]
+        if !node_gyp_handed_over
+            && flag.get().unwrap_or(false)
+            && let Some((spawned, thread)) =
+                start_node_gyp(combined_script.as_bytes(), &envp, &spawn_options)
+        {
+            self.node_gyp = Some(thread);
+            return Ok(spawned);
+        }
+        let envp = Some(CStrList::from_unterminated(&mut envp));
         Ok(bun_spawn::spawn_process(
             &spawn_options,
             argv.as_list(),
@@ -701,6 +797,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             let active = &(*this).manager.get().active_lifecycle_scripts;
             active.insert(this.cast());
             (*this).start_readers(&mut spawned);
+
+            #[cfg(target_os = "linux")]
+            if (*this).node_gyp.is_some() {
+                return Self::maybe_finished(this);
+            }
 
             let event_loop = (*this).event_loop();
             let process = (*this)
@@ -992,6 +1093,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             current_script_index: 0,
             remaining_fds: 0,
             process: None,
+            #[cfg(target_os = "linux")]
+            node_gyp: None,
             stdout: OutputReader::init(),
             stderr: OutputReader::init(),
             started_at: 0,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isRoot, tempDir, tls } from "harness";
+import { bunEnv, bunExe, expiredTls, isLinux, isRoot, tempDir, tls } from "harness";
 import {
   chmodSync,
   copyFileSync,
@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -17,8 +18,9 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-// Logs nothing: the tests read the commands from `--verbose`. What it "links" writes a C file when it runs.
+// The tests read the commands from `--verbose`. What it "links" writes a C file when it runs.
 const fakeCompiler = `#!/bin/sh
+[ -z "$PARENTS" ] || { cat /proc/$PPID/cmdline; echo; } >> "$PARENTS"
 for arg; do
   case "$previous" in -o) out=$arg ;; -MF) depfile=$arg ;; esac
   case "$arg" in -dM) echo "$PREDEFINES"; exit 0 ;; -*) ;; *.c | *.cc) source=$arg ;; esac
@@ -68,23 +70,41 @@ function project(files: Record<string, string>, fixture?: string) {
   write(join(root, "headers"), headers);
   write(
     join(root, "bin"),
-    { "cc": fakeCompiler, "g++": fakeCompiler, "ar": `#!/bin/sh\ncat "\${3#@}" > "$2"\n` },
+    { "cc": fakeCompiler, "g++": fakeCompiler, "ar": `#!/bin/sh\ncat "\${3#@}" >> "$2"\n` },
     0o755,
   );
-  for (const tool of ["sh", "ln", "rm", "cp", "touch", "mkdir", "cat", "echo", "chmod", "basename", "mkfifo"]) {
+  for (const tool of [
+    "sh",
+    "ln",
+    "rm",
+    "cp",
+    "touch",
+    "mkdir",
+    "cat",
+    "echo",
+    "chmod",
+    "basename",
+    "mkfifo",
+    "sleep",
+  ]) {
     symlinkSync(Bun.which(tool)!, join(root, "bin", tool));
   }
 
   const baseEnv = {
     ...Object.fromEntries(
       Object.entries(bunEnv).filter(
-        ([name]) => !/^(npm_|GYP_|MAKE|JOBS$|V$|PYTHON$|.*FLAGS$|CC$|CXX$|AR$|LINK$)/i.test(name),
+        ([name]) =>
+          !/^(npm_|GYP_|BUN_JSC_|MAKE|JOBS$|V$|PYTHON$|.*FLAGS$|(NODE|BUN)_OPTIONS$|.*_PROXY$|CC$|CXX$|AR$|LINK$)/i.test(
+            name,
+          ),
       ),
     ),
     PATH: join(root, "bin"),
     HOME: join(root, "home"),
     XDG_CACHE_HOME: join(root, "cache"),
     BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP: "1",
+    BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
+    BUN_CONFIG_REGISTRY: "http://127.0.0.1:1",
     npm_config_nodedir: join(root, "headers"),
   };
   async function bun(args: string[], env: Record<string, string | undefined> = {}) {
@@ -100,7 +120,10 @@ function project(files: Record<string, string>, fixture?: string) {
   return {
     root,
     cwd,
+    env: baseEnv,
     bun,
+    install: (args: string[], env?: Record<string, string | undefined>) =>
+      bun(["install", ...args], { BUN_INSTALL_CACHE_DIR: join(root, "install-cache"), ...env }),
     gyp: (args: string[], env?: Record<string, string | undefined>) => bun(["x", "node-gyp", ...args], env),
     read: (name: string) => readFileSync(join(cwd, name), "utf8"),
     config: () => JSON.parse(readFileSync(join(cwd, "build/config.gypi"), "utf8").replace(/#.*/, "")),
@@ -113,6 +136,77 @@ function project(files: Record<string, string>, fixture?: string) {
     },
     [Symbol.dispose]: () => dir[Symbol.dispose](),
   };
+}
+
+type Package = Record<string, string> & { scripts?: string; bin?: string };
+
+/** `scripts` is the install script. `bin` is the name of a program that says that it ran. */
+async function addDependencies(p: { cwd: string }, packages: Record<string, Package>, manifest: object = {}) {
+  rmSync(join(p.cwd, "node_modules"), { recursive: true, force: true });
+  rmSync(join(p.cwd, "binding.gyp"), { force: true });
+  for (const [name, { scripts, bin, ...files }] of Object.entries(packages)) {
+    const own = { name, version: "1.0.0", scripts: scripts && { install: scripts }, bin: bin && { [bin]: "bin.sh" } };
+    const all = { "package.json": JSON.stringify(own), ...files };
+    const entries = Object.entries(all).map(([path, contents]) => ["package/" + path, contents]);
+    writeFileSync(
+      join(p.cwd, name + ".tgz"),
+      await new Bun.Archive(Object.fromEntries(entries), { compress: "gzip" }).bytes(),
+    );
+  }
+  const names = Object.keys(packages);
+  const dependencies = Object.fromEntries(names.map(name => [name, `file:${name}.tgz`]));
+  write(p.cwd, { "package.json": JSON.stringify({ dependencies, trustedDependencies: names, ...manifest }) });
+}
+
+/** Returns when nothing has the pipe any more. */
+async function killOnceStarted(proc: Bun.Subprocess<"pipe", "pipe", "ignore">) {
+  let stdout = "";
+  for await (const chunk of proc.stdout) {
+    stdout += Buffer.from(chunk);
+    if (stdout.includes("started")) proc.kill("SIGKILL");
+  }
+  return stdout;
+}
+
+async function mkfifo(...paths: string[]) {
+  expect(await Bun.spawn(["mkfifo", ...paths]).exited).toBe(0);
+}
+
+const taskset = Bun.which("taskset");
+
+/** Nothing signals that a compiler does not start, so each gives one too many some time to. */
+const countRunning = (root: string, limit: number) =>
+  `#run cd ${root}/running; touch $$; for i in 1 2 3 4 5 6 7 8 9 10; do set -- *; echo $# >> ../counts; ` +
+  `[ $# -gt ${limit} ] && break; sleep 0.02; done; rm $$\n`;
+
+async function mostRunningOnOneCore(p: ReturnType<typeof project>, args: string[], env: object) {
+  mkdirSync(join(p.root, "running"));
+  const core = /Cpus_allowed_list:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))![1];
+  const cmd = [taskset!, "-c", core, bunExe(), ...args];
+  await using proc = Bun.spawn({ cmd, cwd: p.cwd, env: { ...p.env, ...env }, stdout: "ignore", stderr: "ignore" });
+  expect(await proc.exited).toBe(0);
+  return Math.max(...readFileSync(join(p.root, "counts"), "utf8").split("\n").map(Number));
+}
+
+const long = "-" + Buffer.alloc(60_000, "x");
+/** The entries `a`, `aa` and so on, each of which names the next one twice. */
+const doubling = (entry: (name: string) => string, last: string, names = Buffer.alloc(40, "a").toString()) =>
+  Array.from({ length: 39 }, (_, i) => entry(names.slice(0, i + 1))).join(", ") + `, '${names}': ${last}`;
+
+/** Refuses every request. */
+function recordingServer() {
+  const firstLines: string[] = [];
+  const server = Bun.listen({
+    port: 0,
+    hostname: "127.0.0.1",
+    socket: {
+      data(socket, data) {
+        firstLines.push(data.toString().split("\r\n")[0]);
+        socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+      },
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}`, firstLines, [Symbol.dispose]: () => server.stop(true) };
 }
 
 /** Without what addon.gypi adds to every compile. */
@@ -244,6 +338,60 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         ]
       `);
       expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["'variables': { 'l': ['', 'a'] }, 'defines': ['X=<(l)']", `'-DX="" a'`],
+      ["'defines': ['X=<(a\\nb)']", "'-DX=<(a\nb)'"],
+      ["'conditions': [['1==1', { 'libraries': ['a/../b.a'] }]]", "-Wl,--end-group a/../b.a"],
+      [`'conditions': [['"" in OS and "a" in ("a",) and [1] != [1, 2]', { 'defines': ['X'] }]]`, "'-DX'"],
+      ["'configurations': { 'Release': { 'inherit_from': ['Release'], 'defines': ['X'] } }", "'-DX'"],
+      ["'type': 'static_library', 'link_settings': { 'cflags': ['-DNOT'] }", "-fPIC -O3 -MMD"],
+      ["'link_settings': { 'cflags': ['-DOWN'] }", "-fPIC -DOWN -O3 -MMD"],
+    ])("%s", async (extra, expected) => {
+      using p = project({ ...simple, "binding.gyp": target(extra) });
+      expect((await p.gyp(["rebuild", "-v"])).stdout).toContain(expected);
+    });
+
+    test("settings that are exported in two ways are merged once", async () => {
+      using p = project({
+        ...simple,
+        "binding.gyp": `{ 'targets': [
+          { 'target_name': 'a', 'sources': ['a.c'], 'dependencies': ['b', 'c'], 'defines': ['N=>(_dependencies)'] },
+          { 'target_name': 'b', 'type': 'none', 'dependencies': ['c'], 'export_dependent_settings': ['c'] },
+          { 'target_name': 'c', 'type': 'none', 'direct_dependent_settings': { 'cflags': ['-DONCE'] } }] }`,
+      });
+      const { stdout } = await p.gyp(["rebuild", "-v"]);
+      expect(stdout).toContain("-fPIC -DONCE -O3");
+      expect(stdout).toContain("'-DN=binding.gyp:b binding.gyp:c'");
+    });
+
+    test.each([
+      [["--zz", "--arch", "--"], {}, { zz: "true", target_arch: "true" }],
+      [["--si"], {}, { si: "true" }],
+      [["--m=1"], {}, {}],
+      [["--j", "2", "--jj"], {}, { jj: "true" }],
+      [[], { npm_config_: "x" }, {}],
+    ])("the options %j %j", async (args, env, expected) => {
+      using p = project(simple);
+      expect((await p.gyp(["configure"])).exitCode).toBe(0);
+      const before = p.config().variables;
+      expect((await p.gyp(["configure", ...args], env)).exitCode).toBe(0);
+      expect(p.config().variables).toEqual({ ...before, ...expected });
+    });
+
+    test("a variable sees what a condition adds to its list", async () => {
+      using p = project({
+        ...simple,
+        "binding.gyp": `{
+          'variables': { 'l': ['a'], 'conditions': [['1==1', { 'l': ['b'] }]], 'copy': ['<@(l)'] },
+          'targets': [{ 'target_name': 'a', 'sources': ['a.c'], 'x': ['c'], 'y': ['e'], 'variables': { 'm': ['g'], 's': 'i' },
+            'conditions': [
+              ['1==1', { 'x': ['d'], 'y=': ['f'], 'variables': { 'm': ['h'], 's': 'j' } }],
+              ['"d" in _x', { 'defines': ['<@(copy)', '<@(_x)', '<@(_y)', '<@(m)', '<(s)'] }],
+            ] }] }`,
+      });
+      expect((await p.gyp(["rebuild", "-v"])).stdout).toContain("'-Da' '-Db' '-Dc' '-Dd' '-De' '-Dg' '-Dh' '-Di' '-DB");
     });
 
     test("dependencies", async () => {
@@ -519,10 +667,41 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       ...(navigator.hardwareConcurrency > 1 ? [[["-j", "max"], {}]] : []),
     ] as [string[], Record<string, string>][])("in parallel with %j %j", async (args, env) => {
       using p = project({ ...two, "a.c": "#run echo > ../fifo\n", "b.c": "#run cat ../fifo > ../got\n" });
-      expect(Bun.spawnSync(["mkfifo", join(p.cwd, "fifo")]).exitCode).toBe(0);
+      await mkfifo(join(p.cwd, "fifo"));
       const { stderr, exitCode } = await p.gyp(["rebuild", ...args], env);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       expect(p.read("got")).toBe("\n");
+    });
+
+    test("in parallel after a step that the others wait for", async () => {
+      using p = project({
+        "binding.gyp": target(`'sources+': ['b.c'],
+          'actions': [{ 'action_name': 'x', 'inputs': [], 'outputs': ['o'], 'action': ['mkfifo', 'fifo'] }]`),
+        "a.c": "#run echo > ../fifo\n",
+        "b.c": "#run cat ../fifo\n",
+      });
+      expect((await p.gyp(["rebuild", "-j", "2"])).exitCode).toBe(0);
+    });
+
+    test.skipIf(!taskset)("with more jobs than cores", async () => {
+      using p = project({ "binding.gyp": target("'sources+': ['b.c']") });
+      const waits = `#run cd ${p.root}; touch running/$$; while set -- running/*; [ $# -lt 2 ]; do sleep 0.01; done; echo $# >> counts\n`;
+      write(p.cwd, { "a.c": waits, "b.c": waits });
+      expect(await mostRunningOnOneCore(p, ["x", "node-gyp", "rebuild", "-j", "2"], {})).toBe(2);
+    });
+
+    test.skipIf(!taskset)("with as many jobs as there are cores for -j max", async () => {
+      using p = project({ "binding.gyp": target("'sources+': ['b.c']") });
+      write(p.cwd, { "a.c": countRunning(p.root, 1), "b.c": countRunning(p.root, 1) });
+      const args = ["x", "node-gyp", "rebuild", "-j", "max"];
+      expect(await mostRunningOnOneCore(p, args, { UV_THREADPOOL_SIZE: "8" })).toBe(1);
+    });
+
+    test("does not use the plan of an earlier configure", async () => {
+      using p = project(simple);
+      expect((await p.gyp(["configure"])).exitCode).toBe(0);
+      expect((await p.gyp(["configure"], { CC: "nope" })).exitCode).toBe(1);
+      expect(p.built()).toEqual(["config.gypi"]);
     });
 
     test("stops at a failure, and runs the command again the next time", async () => {
@@ -682,6 +861,10 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
   test.each([
     ["'defines': ['<!(exit 3)']", "Call to 'exit 3' returned exit status 3 while in binding.gyp"],
     ["'defines': ['<(nope)']", "Undefined variable nope in binding.gyp"],
+    [
+      "'copies': [{ 'files': [] }], 'x': ['<@(_copies)']",
+      "Variable _copies must expand to a string or list of strings in binding.gyp",
+    ],
     ["'defines': ['<(constructor)']", "Undefined variable constructor in binding.gyp"],
     [
       "'conditions': [['nope==1', {}]]",
@@ -704,6 +887,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     [["build"], {}, "You must run `node-gyp configure` first!"],
     [["configure", "build", "nope"], {}, "No rule to make target 'nope'"],
     [["configure", "--target=../../x"], { npm_config_nodedir: undefined }, "Invalid version number: ../../x"],
+    [["configure", "--target=20.1.2-/../x"], { npm_config_nodedir: undefined }, "Invalid version number: 20.1.2-/../x"],
+    [["configure", "--target=20.1.2+a/b"], { npm_config_nodedir: undefined }, "Invalid version number: 20.1.2+a/b"],
     [["configure"], { CC: "nope" }, "The compiler nope was not found"],
     [
       ["configure", "--target=27.0.0-pre"],
@@ -735,12 +920,23 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       ],
       ["'defines': ['a' if 1 else 'b']", 'the syntax at "if" in binding.gyp is not supported'],
       ["'x': 1.5", 'the syntax at "1.5 }] }" is not supported'],
-      ["'x': True", "the value true of x in binding.gyp is not supported"],
+      ["'x': True", "the value True of x in binding.gyp is not supported"],
       ["'conditions': [['OS < 1', {}]]", 'ordering "linux" and 1 is not supported'],
       ["'conditions': [['1 < 2 < 3', {}]]", expect.stringContaining('the syntax at "<"')],
       ["'conditions': [['OS.title()', {}]]", expect.stringContaining(".title()")],
       ["'conditions': [['v(\"1a\")', {}]]", expect.stringContaining('the version "1a"')],
-      ["'sources/': [['exclude', 'a\\\\Z']]", expect.stringContaining("Invalid regular expression")],
+      ["'sources/': [['exclude', 'a\\\\Z']]", "the regular expression a\\Z is not supported"],
+      ["'includes': ['binding.gyp']", "the cycle of includes at binding.gyp is not supported"],
+      ["'variables': { 'a': 'x<(a)' }", "nesting or recursion this deep is not supported"],
+      ["'product_name': 'x\\0y'", "a null byte in a string is not supported"],
+      ["'product_name': '<!(printf \"x\\\\0y\")'", "a null byte in the output of /bin/sh is not supported"],
+      ["'x': ['<@(_x)']", "nesting or recursion this deep is not supported"],
+      ["'copies': [{ 'destination': 'x', 'files': 'y' }]", '"y" in place of a list is not supported'],
+      ["'copies': [{ 'destination': '$$X', 'files': ['y'] }]", "copying ../$X/y is not supported"],
+      ["'x': 'a\nb'", expect.stringContaining("the syntax at")],
+      ["'x': '\\ud800'", "the escape \\ud800 is not supported"],
+      ["'x': 99999999999999999999", expect.stringContaining('the syntax at "99999999999999999999"')],
+      ["'conditions': [['nope if 0 else 1', {}]]", expect.stringContaining('the syntax at "if"')],
     ])("for %s", async (extra, reason) => {
       using p = project({ ...simple, "binding.gyp": target(extra) });
       const { stdout, stderr, exitCode } = await p.gyp(["configure", "--opt"]);
@@ -760,7 +956,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       [[], { GYP_DEFINES: "OS=mac" }, "setting the variable OS"],
       [["--", "-f", "ninja"], {}, "the arguments -f ninja"],
       [["--", "-Gflag"], {}, "the arguments -Gflag"],
-      [["--noproxy=a"], { npm_config_nodedir: undefined }, "--noproxy"],
+      [[], { npm_config_nodedir: undefined, HOME: undefined, XDG_CACHE_HOME: undefined }, "running without $HOME"],
       [[], { MAKE: "gmake" }, "$MAKE"],
       [[], { MAKEFLAGS: " -- CC=x" }, "the variables in $MAKEFLAGS"],
       [[], { GYP_GENERATOR_FLAGS: "a=b" }, "$GYP_GENERATOR_FLAGS"],
@@ -772,6 +968,15 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(await p.gyp(["rebuild", ...args], env)).toEqual({
         stdout: ["the package: rebuild", ...args].join(" "),
         stderr: `note: using the node-gyp package: ${reason} is not supported`,
+        exitCode: 0,
+      });
+    });
+
+    test("for an option of make", async () => {
+      using p = project(simple);
+      expect(await p.gyp(["configure", "build", "--", "-k"])).toEqual({
+        stdout: "the package: configure build -- -k",
+        stderr: "note: using the node-gyp package: the argument -k is not supported",
         exitCode: 0,
       });
     });
@@ -842,6 +1047,445 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(stdout).toContain(`'-DA=${python}' '-DB=${python}'`);
     expect(stdout.split("\n")[1]).toBe(python);
     expect(existsSync(join(p.cwd, "build/node_gyp_bins"))).toBe(false);
+  });
+
+  test("does not run the python3 on PATH", async () => {
+    using p = project({ "binding.gyp": target("'defines': ['A=<(python)']"), "a.c": '#run echo "$PATH"\n' });
+    write(p.root, { "bin/python3": `#!/bin/sh\ntouch ${join(p.root, "ran")}\n` }, 0o755);
+    const { stdout } = await p.gyp(["rebuild", "-v"]);
+    expect(stdout).toContain("'-DA=<dir>/bin/python3'");
+    expect(stdout).not.toContain("node_gyp_bins");
+    expect(existsSync(join(p.root, "ran"))).toBe(false);
+  });
+
+  test("keeps the credentials of the package manager out of build/", async () => {
+    using p = project(simple);
+    const names = ["otp", "_auth", "_authToken", "password", "//host/:_password", "//host/:key", "client_secret"];
+    const result = await p.gyp(["configure", "--mirror=http://host/hunter2", "--mirror=x", "--API-KEY=hunter2"], {
+      ...Object.fromEntries(names.map(name => ["npm_config_" + name, "hunter2"])),
+      NPM_CONFIG_TOKEN: "hunter2",
+      npm_config_registry: "http://someone:hunter2@host/",
+      npm_config_other: "kept",
+    });
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(p.read("build/config.gypi") + p.read("build/bun-gyp.json")).not.toContain("hunter2");
+    expect(p.config().variables.other).toBe("kept");
+  });
+
+  test.each([
+    `{ 'targets': [{ 'target_name': 'a', 'defines': ['<(api_key)'] }] }`,
+    `{ 'variables': { 'api_key%': 'default' }, 'targets': [{ 'target_name': 'a', 'defines': ['<(api_key)'] }] }`,
+    `{ 'variables': { 'api_key': 'default' }, 'targets': [{ 'target_name': 'a' }] }`,
+  ])("leaves a build that needs one of them to the node-gyp package: %s", async gyp => {
+    using p = project({ "binding.gyp": gyp });
+    expect(await p.gyp(["configure", "--api-key=x"])).toEqual({
+      stdout: "the package: configure --api-key=x",
+      stderr: "note: using the node-gyp package: the variable api_key is not supported",
+      exitCode: 0,
+    });
+  });
+
+  test.each([[["x", "node-gyp", "rebuild"]], [["install"]]])(
+    "does not pass on what controls the process of bun %j",
+    async args => {
+      using p = project({
+        ...simple,
+        "a.c": '#run echo "[$BUN_OPTIONS$BUN_INSPECT_NOTIFY$NODE_CHANNEL_FD]" > ../seen\n',
+      });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      const env = { BUN_INSPECT_NOTIFY: "unix:///nope", NODE_CHANNEL_FD: "9" };
+      expect((await p.bun(args, env)).exitCode).toBe(0);
+      expect(p.read("seen")).toBe("[]\n");
+      expect((await p.bun(args, { BUN_OPTIONS: "--smol" })).exitCode).toBe(0);
+      expect(p.read("seen")).toBe("[]\n");
+    },
+  );
+
+  test("takes all its descendants with it when its parent dies with --no-orphans", async () => {
+    using p = project(simple);
+    write(p.root, { "bin/cc": "#!/bin/sh\nsh -c 'echo started; read line'\n:\n" }, 0o755);
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `'${bunExe()}' x node-gyp rebuild; :`],
+      cwd: p.cwd,
+      env: { ...p.env, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+      stdin: "pipe",
+      stderr: "ignore",
+    });
+    expect(await killOnceStarted(proc)).toContain("started");
+  });
+
+  test("says that the compiler did not list its macros", async () => {
+    using p = project(simple);
+    write(p.root, { "bin/picky": "#!/bin/sh\necho noise >&2; exit 2\n" }, 0o755);
+    expect(await p.gyp(["configure"], { CXX: "picky" })).toEqual({
+      stdout: "",
+      stderr: "warn: could not get the predefined macros of picky, which failed with exit code 2",
+      exitCode: 0,
+    });
+  });
+
+  test("leaves a null byte in the environment to the node-gyp package", async () => {
+    using p = project({ ...simple, ".env": "npm_config_nodedir=a\0b" });
+    const args = ["x", "--env-file=.env", "node-gyp", "configure"];
+    expect((await p.bun(args, { npm_config_nodedir: undefined })).stdout).toBe("the package: configure");
+  });
+
+  test("does not need $HOME with --nodedir", async () => {
+    using p = project(simple);
+    expect(await p.gyp(["configure"], { HOME: undefined })).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["lists", Buffer.alloc(100_000, "[") + "" + Buffer.alloc(100_000, "]"), true],
+    ["parentheses", Buffer.alloc(100_000, "(") + "1" + Buffer.alloc(100_000, ")"), true],
+    ["references", `'${Buffer.alloc(15_000, "<(a")}${Buffer.alloc(5_000, ")")}'`, true],
+    ["strings", `'<(_a)', ${doubling(i => `'${i}': '<(_${i}a)<(_${i}a)'`, `'${long}'`)}`, true],
+    ["lists of lists", `['<@(_a)'], ${doubling(i => `'${i}': ['<@(_${i}a)', '<@(_${i}a)']`, `['${long}']`)}`, true],
+    [
+      "inheritance",
+      `1, 'configurations': { ${["l", "r"].map(side =>
+        doubling(i => `'${side}${i}': { 'inherit_from': ['l${i}a', 'r${i}a'] }`, "{}").replace(
+          /'(a+)': {}$/,
+          `'${side}$1': { 'y': ['${long}'] }`,
+        ),
+      )} }`,
+      true,
+    ],
+    ["signs", Buffer.alloc(100_000, "-") + "1", false],
+    ["operators", Buffer.alloc(500_000, "0 or ") + "1", false],
+  ])("does not exhaust the stack or the memory of bun install with %s", async (_, value, handsOver) => {
+    using p = project({});
+    await addDependencies(p, { native: { ...simple, "binding.gyp": target(`'x': ${value}`) } });
+    write(p.cwd, { "node_modules/.bin/node-gyp": "#!/bin/sh\ntouch handed-over\n" }, 0o755);
+    const { exitCode } = await p.install([]);
+    expect({ handedOver: existsSync(join(p.cwd, "node_modules/native/handed-over")), exitCode }).toEqual({
+      handedOver: handsOver,
+      exitCode: 0,
+    });
+  });
+
+  test("does not exhaust the memory with includes", async () => {
+    const includes = Array.from({ length: 40 }, (_, i) => [
+      `${i}.gypi`,
+      `{ 'includes': ['${i + 1}.gypi', '${i + 1}.gypi'] }`,
+    ]);
+    using p = project({
+      ...Object.fromEntries(includes),
+      "40.gypi": `{ 'cflags': ['${long}'] }`,
+      "binding.gyp": target("'includes': ['0.gypi']"),
+    });
+    expect((await p.gyp(["configure"])).stderr).toBe(
+      "note: using the node-gyp package: a build that expands to this size is not supported",
+    );
+  });
+
+  test("does not exhaust the memory with the variables of make", async () => {
+    using p = project(simple);
+    const env = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`V${i}`, `$(V${i + 1})$(V${i + 1})`]));
+    expect((await p.gyp(["configure"], { ...env, V40: long, CFLAGS: "$(V0)" })).stderr).toBe(
+      "note: using the node-gyp package: a build that expands to this size is not supported",
+    );
+  });
+
+  describe("runs a program as sh would", () => {
+    const shows = { "bin/show": `#!/bin/sh\nfor arg; do printf '[%s]' "$arg"; done\n` };
+    test.each([
+      [String.raw`show a  'b c' "d e" f\ g '' ""`, "[a][b c][d e][f g][][]"],
+      [String.raw`show "a\"b\\c\$d\e" 'f\g' h"i"'j' \$k`, String.raw`[a"b\c$d\e][f\g][hij][$k]`],
+      ["show a=b -Dc=d e:f@g%h^i,j+k", "[a=b][-Dc=d][e:f@g%h^i,j+k]"],
+      ["show $WORDS", "[x][y]"],
+      ['show "$WORDS"', "[x y]"],
+      ["show `show a`", "[[a]]"],
+      ["show *.c", "[a.c]"],
+      ["show ?.c", "[a.c]"],
+      ["show [a].c", "[a.c]"],
+      ["show ~", "[<dir>/home]"],
+      ["show a # b", "[a]"],
+      ["show a; show b", "[a][b]"],
+      ["show a && show b", "[a][b]"],
+      ["show a | cat", "[a]"],
+      ["show a > /dev/null", ""],
+      ["WORDS=z sh -c 'show $WORDS'", "[z]"],
+      ["cd ..", ""],
+      ["pwd", "<dir>/project"],
+      ["sh -c 'show $PWD'", "[<dir>/project]"],
+      ["./no-shebang", "[script]"],
+    ])("%s", async (command, expected) => {
+      using p = project({
+        ...simple,
+        "binding.gyp": JSON.stringify({ variables: { out: `<!(${command})` }, targets: [{ target_name: "a" }] }),
+      });
+      write(p.root, { ...shows, "project/no-shebang": "show script\n", "bin/pwd": "#!/bin/sh\necho program\n" }, 0o755);
+      expect(await p.gyp(["configure"], { WORDS: "x y" })).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+      write(p.cwd, {
+        "binding.gyp": JSON.stringify({
+          targets: [{ target_name: "a", sources: ["a.c"], defines: [`OUT=<!(${command})`] }],
+        }),
+      });
+      const { stdout } = await p.gyp(["rebuild", "-v"], { WORDS: "x y" });
+      expect(stdout).toContain(` '-DOUT=${expected}' `);
+    });
+
+    test("with the PWD of the directory that it runs in", async () => {
+      using p = project(simple);
+      symlinkSync(Bun.which("printenv")!, join(p.root, "bin/printenv"));
+      symlinkSync(p.cwd, join(p.root, "link"));
+      write(p.cwd, { "binding.gyp": target("'defines': ['PWD=<!(printenv PWD)']") });
+      expect((await p.gyp(["rebuild", "-v"], { PWD: "/" })).stdout).toContain("'-DPWD=<dir>/project'");
+      expect((await p.gyp(["rebuild", "-v"], { PWD: join(p.root, "link") })).stdout).toContain("'-DPWD=<dir>/link'");
+    });
+
+    test.each([
+      [{ LINK: "nope" }, /nope: (command )?not found\nerror: SOLINK_MODULE\(target\) \S+ failed with exit code 127$/],
+      [{ LINK: "killed" }, /^error: SOLINK_MODULE\(target\) \S+ failed with SIGKILL$/],
+    ])("and fails with %j", async (env, message) => {
+      using p = project(simple);
+      write(p.root, { "bin/killed": "#!/bin/sh\nkill -9 $$\n" }, 0o755);
+      const { stderr, exitCode } = await p.gyp(["rebuild"], env);
+      expect(stderr).toMatch(message);
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  describe("copies", () => {
+    const copies = (destination: string, file: string) =>
+      `{ 'targets': [{ 'target_name': 'a', 'type': 'none', 'copies': [{ 'destination': '${destination}', 'files': ['${file}'] }] }] }`;
+
+    test("a directory like cp -a", async () => {
+      using p = project({
+        "binding.gyp": copies("<(PRODUCT_DIR)", "dir"),
+        "dir/sub/tool": "contents",
+        "build/Release/dir/stale": "",
+      });
+      symlinkSync("sub/tool", join(p.cwd, "dir/link"));
+      chmodSync(join(p.cwd, "dir/sub/tool"), 0o751);
+      chmodSync(join(p.cwd, "dir/sub"), 0o750);
+      for (const name of ["dir/sub/tool", "dir/sub", "dir"]) utimesSync(join(p.cwd, name), 1.5, 2.5);
+      expect((await p.gyp(["configure", "build"])).exitCode).toBe(0);
+      const describe = (name: string) => {
+        const { mode, mtimeMs } = statSync(join(p.cwd, name));
+        return { mode, mtimeMs };
+      };
+      for (const name of ["dir/sub/tool", "dir/sub", "dir"])
+        expect(describe("build/Release/" + name)).toEqual(describe(name));
+      expect(readdirSync(join(p.cwd, "build/Release/dir")).sort()).toEqual(["link", "sub"]);
+      expect(readlinkSync(join(p.cwd, "build/Release/dir/link"))).toBe("sub/tool");
+      expect(p.read("build/Release/dir/link")).toBe("contents");
+    });
+
+    test("a file as a hard link, over an older one", async () => {
+      using p = project({ "binding.gyp": copies("<(PRODUCT_DIR)", "file"), "file": "", "build/Release/file": "old" });
+      expect((await p.gyp(["configure", "build"])).exitCode).toBe(0);
+      expect(statSync(join(p.cwd, "build/Release/file")).ino).toBe(statSync(join(p.cwd, "file")).ino);
+    });
+
+    test("a file into the directory that has its place", async () => {
+      using p = project({ "binding.gyp": copies("out", "file"), "file": "", "out/file/kept": "" });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(readdirSync(join(p.cwd, "out/file")).sort()).toEqual(["file", "kept"]);
+    });
+
+    test("a file over the directory that it cannot be linked into", async () => {
+      using p = project({ "binding.gyp": copies("out", "file"), "file": "new", "out/file/file/old": "" });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(p.read("out/file")).toBe("new");
+    });
+
+    test.each([
+      ["<(PRODUCT_DIR)/../../lib", "<(PRODUCT_DIR)/."],
+      ["<(PRODUCT_DIR)/../../lib/sub", ".."],
+    ])("not over %s when the file is %s", async (destination, file) => {
+      using p = project({ "binding.gyp": copies(destination, file), "lib/sub/kept": "" });
+      const { stderr, exitCode } = await p.gyp(["rebuild"]);
+      expect(stderr).toMatch(/^error: COPY \S+ failed: EINVAL/);
+      expect(existsSync(join(p.cwd, "lib/sub/kept"))).toBe(true);
+      expect(exitCode).toBe(1);
+    });
+
+    test("not the setuid bit", async () => {
+      using p = project({ "binding.gyp": copies("<(PRODUCT_DIR)", "dir"), "dir/tool": "" });
+      chmodSync(join(p.cwd, "dir/tool"), 0o6755);
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(statSync(join(p.cwd, "build/Release/dir/tool")).mode & 0o7777).toBe(0o755);
+    });
+
+    test("nothing into a package that was removed in the meantime", async () => {
+      using p = project({});
+      const action = `{ 'action_name': 'x', 'inputs': [], 'outputs': ['x'], 'action': ['rm', '-r', '<(module_root_dir)'] }`;
+      write(p.root, { file: "" });
+      write(p.cwd, {
+        "binding.gyp": copies("<(module_root_dir)/lib", join(p.root, "file")).replace(
+          "'copies'",
+          `'actions': [${action}], $&`,
+        ),
+      });
+      const { stderr, exitCode } = await p.gyp(["rebuild", "-j", "1"]);
+      expect(stderr).toMatch(/^error: .*ENOENT/);
+      expect(existsSync(p.cwd)).toBe(false);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a file onto itself", async () => {
+      using p = project({ "binding.gyp": copies("<(module_root_dir)", "file"), "file": "kept" });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(p.read("file")).toBe("kept");
+    });
+
+    test("not a directory into itself", async () => {
+      using p = project({ "binding.gyp": copies("dir/sub", "dir"), "dir/sub/file": "" });
+      const { stderr, exitCode } = await p.gyp(["rebuild"]);
+      expect(stderr).toStartWith("error: COPY ../dir/sub/dir failed: EINVAL");
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  describe("knows where the headers of nan and node-addon-api are", () => {
+    const nan = {
+      "package.json": `{ "main": "include_dirs.js", "private": false }`,
+      "include_dirs.js": "console.log(require('path').relative('.', __dirname));\n",
+    };
+    const index = (declarations: string, exports: string) =>
+      `const path = require('path');\n${declarations}\nmodule.exports = {\n` +
+      '  include: `"${__dirname}"`, // deprecated, can be removed as part of 4.0.0\n' +
+      `${exports}  isNodeApiBuiltin: true,\n  needsFlag: false\n};\n`;
+    const api = (js: string) => ({ "package.json": `{ "main": "index.js", "version": "8.5.0" }`, "index.js": js });
+    const v4 = api(
+      index(
+        "\nconst include_dir = path.relative('.', __dirname);\n",
+        "  include_dir,\n  gyp: path.join(include_dir, 'node_api.gyp:nothing'),\n",
+      ),
+    );
+    const v8 = api(
+      index(
+        "const { version } = require('./package.json');\n\nconst includeDir = path.relative('.', __dirname);\n",
+        "  include_dir: includeDir,\n  gyp: path.join(includeDir, 'node_api.gyp:nothing'), // deprecated.\n" +
+          "  targets: path.join(includeDir, 'node_addon_api.gyp'),\n  version,\n",
+      ),
+    );
+
+    /** What the command expands to, and whether it ran. */
+    async function expand(p: ReturnType<typeof project>, command: string, env = {}) {
+      write(p.cwd, {
+        "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'type': 'none', 'dependencies': ['sub/sub.gyp:b'] }] }`,
+        "sub/sub.gyp": JSON.stringify({
+          targets: [{ target_name: "b", sources: ["b.c"], defines: [`OUT=<!(${command})`] }],
+        }),
+        "sub/b.c": "",
+      });
+      write(p.root, { "bin/node": `#!/bin/sh\necho "$2" >> ${join(p.root, "ran")}\nexec ${bunExe()} "$@"\n` }, 0o755);
+      rmSync(join(p.root, "ran"), { force: true });
+      const { stdout, stderr } = await p.gyp(["rebuild", "-v"], env);
+      expect(stderr).toBe("");
+      return {
+        out: /'-DOUT=(.*?)'/.exec(stdout)![1],
+        ran: readFileSync(join(p.root, "ran"), "utf8").includes("require"),
+      };
+    }
+
+    test.each([
+      [`node -e "require('nan')"`, "nan", nan, "../node_modules/nan"],
+      [`node -e 'require("nan");'`, "nan", nan, "../node_modules/nan"],
+      [
+        `node -p "require('node-addon-api').include"`,
+        "node-addon-api",
+        v4,
+        '"<dir>/project/node_modules/node-addon-api"',
+      ],
+      [`node -p "require('node-addon-api').include_dir"`, "node-addon-api", v4, "../node_modules/node-addon-api"],
+      [`node -p "require('node-addon-api').include_dir"`, "node-addon-api", v8, "../node_modules/node-addon-api"],
+      [
+        `node -p "require('node-addon-api').gyp"`,
+        "node-addon-api",
+        v4,
+        "../node_modules/node-addon-api/node_api.gyp:nothing",
+      ],
+      [
+        `node -p "require('node-addon-api').gyp"`,
+        "node-addon-api",
+        v8,
+        "../node_modules/node-addon-api/node_api.gyp:nothing",
+      ],
+      [
+        `node -p "require('node-addon-api').targets"`,
+        "node-addon-api",
+        v8,
+        "../node_modules/node-addon-api/node_addon_api.gyp",
+      ],
+    ])("%s", async (command, name, files, out) => {
+      using p = project({});
+      write(join(p.cwd, "node_modules", name), files);
+      expect(await expand(p, command)).toEqual({ out, ran: false });
+      expect(await expand(p, command + " --")).toEqual({ out, ran: true });
+    });
+
+    test.each([
+      [{ NODE_OPTIONS: "--max-old-space-size=64  --use-openssl-ca" }, false],
+      [{ NODE_OPTIONS: "--no-warnings --require ./x.js" }, true],
+      [{ NODE_PRESERVE_SYMLINKS: "1" }, true],
+    ])("with %j, or asks: %p", async (env, ran) => {
+      using p = project({});
+      write(join(p.cwd, "node_modules/nan"), nan);
+      expect(await expand(p, `node -e "require('nan')"`, env)).toEqual({ out: "../node_modules/nan", ran });
+    });
+
+    test("not in node_modules/node_modules", async () => {
+      using p = project({
+        "node_modules/a/binding.gyp": target(`'defines': ["OUT=<!(node -e \\"require('nan')\\")"]`),
+      });
+      write(p.cwd, { "node_modules/a/a.c": "" });
+      write(join(p.cwd, "node_modules/nan"), nan);
+      write(join(p.cwd, "node_modules/node_modules/nan"), nan);
+      expect((await p.gyp(["rebuild", "-v", "-C", "node_modules/a"])).stdout).toContain("'-DOUT=../nan'");
+    });
+
+    test("in the nearest node_modules, behind a symlink", async () => {
+      using p = project({});
+      write(join(p.cwd, "node_modules/nan"), nan);
+      write(join(p.root, "store/nan"), nan);
+      mkdirSync(join(p.cwd, "sub/node_modules"), { recursive: true });
+      symlinkSync(join(p.root, "store/nan"), join(p.cwd, "sub/node_modules/nan"));
+      expect(await expand(p, `node -e "require('nan')"`)).toEqual({ out: "../../store/nan", ran: false });
+    });
+
+    test.each([
+      [`node -e "require('nan')"`, "nan", { ...nan, "include_dirs.js": "console.log('other')" }, "other"],
+      [`node -e "require('nan')"`, "nan", { ...nan, "../nan.js": "console.log('other')" }, "other"],
+      [
+        `node -e "require('nan')"`,
+        "nan",
+        { ...nan, "package.json": `{ "main": "other.js" }`, "other.js": "console.log('other')" },
+        "other",
+      ],
+      [
+        `node -e "require('nan')"`,
+        "nan",
+        {
+          ...nan,
+          "package.json": `{ "main": "include_dirs.js", "exports": "./other.js" }`,
+          "other.js": "console.log('other')",
+        },
+        "other",
+      ],
+      [
+        `node -e "require('nan')"`,
+        "nan",
+        { ...nan, "package.json": `{ "main": "include_dirs.js", "type": "commonjs" }` },
+        "../node_modules/nan",
+      ],
+      [`node -p "require('node-addon-api').targets"`, "node-addon-api", v4, "undefined"],
+      [`node -p "require('node-addon-api').version"`, "node-addon-api", v8, "8.5.0"],
+      [`node -e "require('node-addon-api').gyp"`, "node-addon-api", v8, ""],
+      [
+        `node -p "require('node-addon-api').include_dir"`,
+        "node-addon-api",
+        api(index("", "  include_dir: 'other',\n")),
+        "other",
+      ],
+    ])("unless %s loads something else: %#", async (command, name, files, out) => {
+      using p = project({});
+      write(join(p.cwd, "node_modules", name), files);
+      expect(await expand(p, command)).toEqual({ out, ran: true });
+    });
   });
 
   test("a checkout of Node.js as --nodedir, and the rarer inputs", async () => {
@@ -918,9 +1562,20 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       write(join(p.root, "cache/node-gyp/20.1.2"), { ...headers, installVersion: "11\n" });
       expect(await p.gyp(["configure"], env)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
       expect(p.config()).toMatchObject({
-        target_defaults: { default_configuration: "Debug" },
+        target_defaults: {
+          default_configuration: "Debug",
+          msvs_configuration_platform: "ARM64",
+          xcode_configuration_platform: "arm64",
+        },
         variables: { from: "node", target_arch: "arm64", nodedir: join(p.root, "cache/node-gyp/20.1.2") },
       });
+    });
+
+    test("is the node in node_modules/.bin for bun x", async () => {
+      using p = project(simple);
+      write(p.root, { "bin/node": node({ from: "PATH" }), "project/node_modules/.bin/node": node({}) }, 0o755);
+      expect((await p.gyp(["configure", "--force-process-config"])).exitCode).toBe(0);
+      expect(p.config().variables.from).toBe("node");
     });
 
     test("is Bun with --bun", async () => {
@@ -930,11 +1585,41 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       write(nodedir, { ...headers, installVersion: "12\n" });
       const result = await p.bun(["--bun", "x", "node-gyp", "configure", "--devdir=~/dev"], env);
       expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
-      expect(p.config().variables).toMatchObject({
-        node_module_version: Number(process.versions.modules),
-        target_arch: process.arch,
-        nodedir,
-      });
+      const { npm_config, variables } = Object.groupBy(Object.entries(p.config().variables), ([name]) =>
+        ["user_agent", "local_prefix"].includes(name) ? "npm_config" : "variables",
+      );
+      expect(npm_config).toHaveLength(2);
+      expect(variables).toEqual([
+        ...Object.entries(process.config.variables).map(([name, it]) => [name, typeof it === "boolean" ? `${it}` : it]),
+        ["nodedir", nodedir],
+        ["python", "python"],
+        ["standalone_static_library", 1],
+      ]);
+    });
+
+    test("is Bun with --bun in BUN_OPTIONS", async () => {
+      const scripts = { install: "node-gyp configure --force-process-config" };
+      using p = project({ ...simple, "package.json": JSON.stringify({ scripts }) });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      write(p.root, { "bin/node": node({}) }, 0o755);
+      symlinkSync(bunExe(), join(p.root, "bin/bun"));
+      expect((await p.install([], { BUN_OPTIONS: "--bun" })).exitCode).toBe(0);
+      expect(p.config().variables.node_module_version).toBe(Number(process.versions.modules));
+    });
+
+    test("is Bun with --bun in an install script", async () => {
+      const scripts = { install: `'${bunExe()}' --bun x node-gyp configure --force-process-config` };
+      using p = project({ ...simple, "package.json": JSON.stringify({ scripts }) });
+      write(p.root, { "bin/node": node({}) }, 0o755);
+      expect((await p.install([])).exitCode).toBe(0);
+      expect(p.config().variables.node_module_version).toBe(Number(process.versions.modules));
+    });
+
+    test("is Bun, which has the headers of process.release", async () => {
+      using p = project(simple);
+      using proxy = recordingServer();
+      await p.gyp(["configure", "--proxy", proxy.url], env);
+      expect(proxy.firstLines[0]).toBe(`CONNECT ${new URL(process.release.headersUrl!).host}:443 HTTP/1.1`);
     });
 
     test("can have its headers next to it", async () => {
@@ -1084,9 +1769,9 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       const distUrl = url.replace("HOST", `127.0.0.1:${garbage.port}`);
       expect(await p.gyp(["configure", "--disturl=" + distUrl], env)).toEqual({
         stdout: "",
-        stderr: expect.stringMatching(
-          /^Downloading node-v20\.1\.2-headers\.tar\.gz\nDownloading SHASUMS256\.txt\nerror: Could not download (node-v20\.1\.2-headers\.tar\.gz|SHASUMS256\.txt): Malformed_HTTP_Response$/,
-        ),
+        stderr:
+          "Downloading node-v20.1.2-headers.tar.gz\n" +
+          "error: Could not download node-v20.1.2-headers.tar.gz: Malformed_HTTP_Response",
         exitCode: 1,
       });
     });
@@ -1107,6 +1792,15 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       using p = project(simple);
       const { stderr } = await p.gyp(["rebuild", "--disturl", "http://someone:hun/ter2@host"], env);
       expect(stderr).toBe("note: using the node-gyp package: the arguments http://***@host is not supported");
+    });
+
+    test("are only the regular files of a tarball", async () => {
+      using p = project(simple);
+      write(join(p.root, "node"), headers);
+      symlinkSync("/etc/passwd", join(p.root, "node/link.h"));
+      expect(await Bun.spawn(["tar", "cf", "headers.tar", "node"], { cwd: p.root }).exited).toBe(0);
+      expect((await p.gyp(["configure", "--tarball", join(p.root, "headers.tar")], env)).exitCode).toBe(0);
+      expect(readdirSync(join(p.root, "cache/node-gyp/20.1.2")).sort()).toEqual(["include", "installVersion"]);
     });
 
     test("come from --tarball every time", async () => {
@@ -1150,6 +1844,77 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(cached(p)).toEqual(installed);
     });
 
+    test.each([
+      [{ HTTP_PROXY: "PROXY" }, [], true],
+      [{ http_proxy: "http://127.0.0.1:1", https_proxy: "PROXY" }, [], true],
+      [{ HTTPS_PROXY: "http://127.0.0.1:1" }, ["--proxy=PROXY"], true],
+      [{ HTTPS_PROXY: "PROXY", NO_PROXY: "headers.invalid" }, [], false],
+      [{ HTTPS_PROXY: "PROXY" }, ["--noproxy=headers.invalid"], false],
+      [{ NO_PROXY: "headers.invalid" }, ["--proxy=PROXY", "--noproxy=other.invalid"], true],
+    ])("with %j %j come through the proxy: %p", async (variables, args, isProxied) => {
+      using p = project(simple);
+      using proxy = recordingServer();
+      const fill = (value: string) => value.replace("PROXY", proxy.url);
+      const filled = Object.fromEntries(Object.entries(variables).map(([name, value]) => [name, fill(value)]));
+      await p.gyp(["configure", "--dist-url=https://headers.invalid", ...args.map(fill)], { ...env, ...filled });
+      expect(proxy.firstLines[0]).toBe(isProxied ? "CONNECT headers.invalid:443 HTTP/1.1" : undefined!);
+    });
+
+    test("do not take the credentials to another server", async () => {
+      using p = project(simple);
+      const authorizations: (string | null)[] = [];
+      await using other = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: ({ headers }) => (authorizations.push(headers.get("authorization")), new Response("", { status: 404 })),
+      });
+      await using mirror = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => Response.redirect(other.url.href),
+      });
+      await p.gyp(["configure", `--dist-url=http://someone:hunter2@${mirror.url.host}`], env);
+      expect(authorizations).toEqual([null]);
+    });
+
+    test("are downloaded by one of the builds that start together", async () => {
+      using p = project(simple);
+      await using server = serve(await pack(headers));
+      await addDependencies(p, { one: simple, two: simple, three: { ...simple, scripts: "true && node-gyp rebuild" } });
+      const { exitCode } = await p.install([], { ...env, npm_config_dist_url: server.url.href });
+      expect({ requests: server.requests, exitCode }).toEqual({
+        requests: [tarballPath, "/v20.1.2/SHASUMS256.txt"],
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      ["headers.pem", undefined, 1],
+      ["registry.pem", "headers.pem", 0],
+    ])("do not depend on the cafile %s of bun install, but on the extra %p", async (cafile, extra, exitCode) => {
+      using p = project({ ...simple, "headers.pem": tls.cert, "registry.pem": expiredTls.cert });
+      write(p.cwd, { "bunfig.toml": `[install]\ncafile = "${cafile}"` });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      await using server = serve(await pack(headers), {}, { tls });
+      const NODE_EXTRA_CA_CERTS = extra && join(p.cwd, extra);
+      const result = await p.install([], { ...env, NODE_EXTRA_CA_CERTS, npm_config_dist_url: server.url.href });
+      expect(result.exitCode).toBe(exitCode);
+    });
+
+    test("come from a server that a .env file trusts", async () => {
+      using p = project({ ...simple, "ca.pem": tls.cert });
+      write(p.cwd, { ".env": `NODE_EXTRA_CA_CERTS=${join(p.cwd, "ca.pem")}` });
+      await using server = serve(await pack(headers), {}, { tls });
+      const untrusting = { ...env, NODE_EXTRA_CA_CERTS: undefined, npm_config_dist_url: server.url.href };
+      expect(await p.bun(["x", "--env-file=.env", "node-gyp", "configure"], untrusting)).toEqual({
+        stdout: "the package: configure",
+        stderr: "note: using the node-gyp package: $NODE_EXTRA_CA_CERTS in a .env file is not supported",
+        exitCode: 0,
+      });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      expect((await p.install([], untrusting)).exitCode).toBe(0);
+    });
+
     test("need --cafile from a server with its own certificate", async () => {
       using p = project({ ...simple, "ca.pem": tls.cert });
       await using server = serve(await pack(headers), {}, { tls });
@@ -1159,48 +1924,252 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.gyp([...args, "--cafile=ca.pem"], env)).exitCode).toBe(0);
     });
 
+    test.skipIf(isRoot)("do not go into a package that was removed in the meantime", async () => {
+      using p = project(simple);
+      mkdirSync(join(p.root, "cache"), 0o555);
+      const tarball = await pack(headers);
+      await using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch({ url }) {
+          rmSync(p.cwd, { recursive: true, force: true });
+          const sums = `${Bun.SHA256.hash(tarball, "hex")}  node-v20.1.2-headers.tar.gz`;
+          return new Response(url.endsWith(".txt") ? sums : tarball);
+        },
+      });
+      const { stderr } = await p.gyp(["configure", "--dist-url", server.url.href], env);
+      expect(stderr).toContain("note: using the node-gyp package: ENOENT");
+      expect(existsSync(p.cwd)).toBe(false);
+    });
+
     test.skipIf(isRoot)("go into build/ when the cache is read-only", async () => {
       using p = project(simple);
       mkdirSync(join(p.root, "cache"));
       chmodSync(join(p.root, "cache"), 0o555);
       await using server = serve(await pack(headers));
-      expect((await p.gyp(["configure", "--dist-url", server.url.href], env)).exitCode).toBe(0);
+      const { stderr, exitCode } = await p.gyp(["configure", "--dist-url", server.url.href], env);
+      expect(stderr.split("\n").at(-1)).toBe(
+        'warn: "<dir>/cache/node-gyp" is not writable, so the headers go into "<dir>/project/build/node-gyp/20.1.2"',
+      );
       expect(p.config().variables.nodedir).toBe(join(p.cwd, "build/node-gyp/20.1.2"));
+      expect(exitCode).toBe(0);
     });
   });
 
-  test("bun install builds a binding.gyp", async () => {
-    using p = project(simple);
-    rmSync(join(p.cwd, "node_modules"), { recursive: true });
-    const { stderr, exitCode } = await p.bun(["install"], { BUN_CONFIG_REGISTRY: "http://127.0.0.1:1" });
-    expect(stderr).toContain("$ node-gyp rebuild");
-    expect(statSync(join(p.cwd, "build/Release/a.node")).isFile()).toBe(true);
-    expect(exitCode).toBe(0);
-  });
+  describe("bun install", () => {
+    const parents = (p: { root: string }) => readFileSync(join(p.root, "parents"), "utf8").replaceAll("\0", " ");
 
-  describe.each(["hoisted", "isolated"])("bun install --linker %s", linker => {
+    test("builds the binding.gyp of the project in its own process", async () => {
+      using p = project(simple);
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      const { stdout, stderr, exitCode } = await p.install([], { PARENTS: join(p.root, "parents") });
+      expect(stderr).toContain("$ node-gyp rebuild");
+      expect(stdout).toContain("  CC(target) Release/obj.target/a/a.o\n");
+      expect(parents(p)).toBe(`${bunExe()} install \n${bunExe()} install \n`);
+      expect(statSync(join(p.cwd, "build/Release/a.node")).isFile()).toBe(true);
+      expect(exitCode).toBe(0);
+    });
+
     test.each([
-      [[], [], false],
-      [["native"], ["--ignore-scripts"], false],
-      [["native"], [], true],
-    ])("with trustedDependencies %j and %j runs the commands of a dependency: %p", async (trusted, flags, runs) => {
+      [undefined, [], {}, "install"],
+      ["node-gyp configure 'build'", [], {}, "install"],
+      [undefined, ["--silent"], {}, "install --silent"],
+      [undefined, ["--verbose"], {}, "install --verbose"],
+      ["false || node-gyp rebuild", [], {}, "x --silent node-gyp rebuild"],
+      [undefined, [], { BUN_FEATURE_FLAG_DISABLE_MEMFD: "1" }, "x --silent node-gyp rebuild"],
+      [undefined, [], { BUN_FEATURE_FLAG_NO_ORPHANS: "1" }, "x --silent node-gyp rebuild"],
+      [undefined, [], { BUN_OPTIONS: "" }, "install"],
+    ])("runs the compiler for the script %j with %j %j from bun %s", async (scripts, args, env, parent) => {
+      using p = project({});
+      await addDependencies(p, { native: { ...simple, scripts } as Package });
+      const { stdout, exitCode } = await p.install(args, { ...env, PARENTS: join(p.root, "parents") });
+      expect(parents(p).replaceAll(/^\S+ /gm, "")).toBe(`${parent} \n${parent} \n`);
+      expect(stdout.includes("CC(target)")).toBe(args[0] === "--verbose");
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["the project", "typed"],
+      ["a dependency", ""],
+    ])("gives the commands of %s the input %j", async (owner, expected) => {
+      using p = project({});
+      const files = { ...simple, "binding.gyp": target(`'x': '<!(cat > ${join(p.root, "input")})'`) };
+      await addDependencies(p, owner === "a dependency" ? { native: files } : {});
+      if (owner === "the project") write(p.cwd, files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        cwd: p.cwd,
+        env: { ...p.env, BUN_INSTALL_CACHE_DIR: join(p.root, "install-cache") },
+        stdio: [Buffer.from("typed"), "ignore", "ignore"],
+      });
+      expect(await proc.exited).toBe(0);
+      expect(readFileSync(join(p.root, "input"), "utf8")).toBe(expected);
+    });
+
+    test.each([
+      ["1", 1, "note: using the node-gyp package"],
+      ["0", 1, undefined],
+    ])("hands over with the flag %s and shows the script %d time", async (flag, times, note) => {
+      using p = project({ ...simple, "binding.gyp": target("'toolset': 'host'") });
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      const { stderr, exitCode } = await p.install([], { BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP: flag });
+      expect(stderr.match(/\$ node-gyp rebuild/g)).toHaveLength(times);
+      expect(stderr.match(/note: using the node-gyp package/)?.[0]).toBe(note);
+      // There is no registry to get the package from.
+      expect(exitCode).toBe(1);
+    });
+
+    test("runs the scripts before and after it in order", async () => {
       using p = project({
-        "package.json": JSON.stringify({ dependencies: { native: "file:native.tgz" }, trustedDependencies: trusted }),
+        ...simple,
+        "a.c": "#run echo compile >> ../log\n",
+        "package.json": JSON.stringify({
+          scripts: { preinstall: "echo pre >> log", install: "node-gyp rebuild", postinstall: "echo post >> log" },
+        }),
       });
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
-      const native = new Bun.Archive(
-        {
-          "package/package.json": JSON.stringify({ name: "native", version: "1.0.0" }),
-          "package/binding.gyp": target(`'defines': ['<!(touch ${join(p.root, "ran")})']`),
-          "package/a.c": "",
-        },
-        { compress: "gzip" },
-      );
-      writeFileSync(join(p.cwd, "native.tgz"), await native.bytes());
-      const { exitCode } = await p.bun(["install", "--linker", linker, ...flags], {
-        BUN_INSTALL_CACHE_DIR: join(p.root, "install-cache"),
+      expect((await p.install([])).exitCode).toBe(0);
+      expect(p.read("log")).toBe("pre\ncompile\npost\n");
+    });
+
+    test.each([
+      [{}, true],
+      [{ npm_config_node_gyp: "./other" }, false],
+    ])("leaves it to another node-gyp with %j", async (env, keepsBin) => {
+      using p = project(simple);
+      if (!keepsBin) rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      write(p.cwd, { other: `#!/bin/sh\necho "the package: $*"\n` }, 0o755);
+      const { stdout, exitCode } = await p.install([], env);
+      expect(stdout).toContain("the package: rebuild\n");
+      expect(existsSync(join(p.cwd, "build"))).toBe(false);
+      expect(exitCode).toBe(0);
+    });
+
+    test("is not held up by a daemon that the compiler starts", async () => {
+      using p = project({});
+      const fifo = join(p.root, "fifo");
+      await mkfifo(fifo);
+      await addDependencies(p, { native: { ...simple, "a.c": `#run cat ${fifo} &\n` } });
+      expect((await p.install([])).exitCode).toBe(0);
+      writeFileSync(fifo, "");
+    });
+
+    test("takes the compilers with it when it is killed", async () => {
+      using p = project(simple);
+      rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      write(p.root, { "bin/cc": "#!/bin/sh\necho started\nread line\n" }, 0o755);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        cwd: p.cwd,
+        env: p.env,
+        stdin: "pipe",
+        stderr: "ignore",
       });
-      expect({ ran: existsSync(join(p.root, "ran")), exitCode }).toEqual({ ran: runs, exitCode: 0 });
+      expect(await killOnceStarted(proc)).toContain("started");
+    });
+
+    test("stops the other builds when one fails", async () => {
+      using p = project({});
+      const [started, never] = [join(p.root, "started"), join(p.root, "never")];
+      await mkfifo(started, never);
+      write(p.root, { "bin/slow": `#!/bin/sh\necho > ${started}\nread line < ${never}\n` }, 0o755);
+      await addDependencies(p, {
+        slow: { ...simple, scripts: "node-gyp configure build CC=slow" },
+        fails: { ...simple, "a.c": `#run cat ${started}; exit 1\n` },
+      });
+      // With --verbose the compilers have the pipes, so this waits for them too.
+      const { stderr, exitCode } = await p.install(["--verbose", "--concurrent-scripts=2"], { JOBS: "2" });
+      expect(stderr).toContain('error: install script from "fails" exited with 1');
+      expect(readdirSync(join(p.cwd, "node_modules"))).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(!taskset)("shares the cores between the packages", async () => {
+      using p = project({});
+      const native = {
+        "binding.gyp": target("'sources+': ['b.c']"),
+        "a.c": countRunning(p.root, 2),
+        "b.c": countRunning(p.root, 2),
+      };
+      await addDependencies(p, { one: native, two: native });
+      const env = { JOBS: "2", BUN_INSTALL_CACHE_DIR: join(p.root, "install-cache") };
+      expect(await mostRunningOnOneCore(p, ["install", "--concurrent-scripts=2"], env)).toBe(2);
+    });
+
+    test.each([
+      ["dependencies", 1],
+      ["optionalDependencies", 0],
+    ])("outlives an invalid option of JavaScriptCore with %s", async (kind, exitCode) => {
+      using p = project({});
+      await addDependencies(p, { native: simple }, { dependencies: {}, [kind]: { native: "file:native.tgz" } });
+      expect((await p.install([], { BUN_JSC_nope: "1" })).exitCode).toBe(exitCode);
+      expect(existsSync(join(p.cwd, "node_modules/native/package.json"))).toBe(false);
+    });
+
+    describe.each(["hoisted", "isolated"])("--linker %s", linker => {
+      test.each([
+        [[], [], false],
+        [["native"], ["--ignore-scripts"], false],
+        [["native"], [], true],
+      ])("with trustedDependencies %j and %j runs the commands of a dependency: %p", async (trusted, flags, runs) => {
+        using p = project({});
+        const native = { ...simple, "binding.gyp": target(`'defines': ['<!(touch ${join(p.root, "ran")})']`) };
+        await addDependencies(p, { native }, { trustedDependencies: trusted });
+        const { exitCode } = await p.install(["--linker", linker, ...flags]);
+        expect({ ran: existsSync(join(p.root, "ran")), exitCode }).toEqual({ ran: runs, exitCode: 0 });
+      });
+
+      test.each([
+        [undefined, {}],
+        ["true && node-gyp rebuild", {}],
+        [undefined, { BUN_OPTIONS: "--bun" }],
+      ])("does not prefer the compiler of an untrusted package for the script %j with %j", async (scripts, env) => {
+        using p = project({});
+        const untrusted = { "bin": "cc", "bin.sh": `#!/bin/sh\ntouch ${join(p.root, "ran")}\n` };
+        const native = { ...simple, scripts } as Package;
+        await addDependencies(p, { untrusted, native }, { trustedDependencies: ["native"] });
+        const { exitCode } = await p.install(["--linker", linker], env);
+        expect(existsSync(join(p.cwd, "node_modules/.bin/cc"))).toBe(true);
+        expect(existsSync(join(p.cwd, "node_modules/native/build/Release/a.node"))).toBe(true);
+        expect({ ran: existsSync(join(p.root, "ran")), exitCode }).toEqual({ ran: false, exitCode: 0 });
+      });
+
+      test("shows the output of a build that failed", async () => {
+        using p = project({});
+        await addDependencies(p, { native: { ...simple, "a.c": "#error broken\n" } });
+        const { stderr, exitCode } = await p.install(["--linker", linker]);
+        expect(stderr).toContain(
+          "  CC(target) Release/obj.target/a/a.o\n../a.c: error: broken\n" +
+            "error: CC(target) Release/obj.target/a/a.o failed with exit code 1\n\n" +
+            'error: install script from "native" exited with 1',
+        );
+        expect(existsSync(join(p.cwd, "node_modules/native/package.json"))).toBe(false);
+        expect(exitCode).toBe(1);
+      });
+
+      test("leaves out an optional dependency that does not build", async () => {
+        using p = project({});
+        const manifest = { dependencies: {}, optionalDependencies: { native: "file:native.tgz" } };
+        await addDependencies(p, { native: { ...simple, "a.c": "#error broken\n" } }, manifest);
+        const { exitCode } = await p.install(["--linker", linker]);
+        expect(existsSync(join(p.cwd, "node_modules/native/package.json"))).toBe(false);
+        expect(exitCode).toBe(0);
+      });
+
+      test("runs the node-gyp package once it finds what it does not support", async () => {
+        using p = project({});
+        const log = join(p.root, "log");
+        const gyp = target(`'defines': ['<!(echo ran >> ${log})'], 'toolset': 'host'`);
+        await addDependencies(p, { native: { ...simple, "binding.gyp": gyp } });
+        write(p.root, { "node_modules/.bin/node-gyp": `#!/bin/sh\necho "the package: $*" >&2\nexit 7\n` }, 0o755);
+        const { stderr, exitCode } = await p.install(["--linker", linker]);
+        expect(stderr).toContain(
+          "note: using the node-gyp package: the toolset of target a is not supported\nthe package: rebuild\n\n" +
+            'error: install script from "native" exited with 7',
+        );
+        expect(readFileSync(log, "utf8")).toBe("ran\n");
+        expect(exitCode).toBe(7);
+      });
     });
   });
 

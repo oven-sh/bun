@@ -134,6 +134,9 @@ bun_install_jsc.workspace = true
 bun_patch_jsc.workspace = true
 bun_css_jsc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+bun_gyp.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 bun_iocp.workspace = true
 

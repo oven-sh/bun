@@ -735,6 +735,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_gyp"
+version = "0.0.0"
+dependencies = [
+ "bstr",
+ "bun_collections",
+ "bun_core",
+ "bun_dotenv",
+ "bun_http",
+ "bun_paths",
+ "bun_sha_hmac",
+ "bun_sort",
+ "bun_spawn_sys",
+ "bun_sys",
+ "bun_tar",
+ "bun_threading",
+ "bun_url",
+ "bun_which",
+ "bun_wyhash",
+ "bun_yarr",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "bun_hash"
 version = "0.0.0"
 dependencies = [
@@ -899,6 +923,7 @@ dependencies = [
  "bun_errno",
  "bun_event_loop",
  "bun_glob",
+ "bun_gyp",
  "bun_http",
  "bun_ini",
  "bun_install_types",
@@ -1686,6 +1711,7 @@ dependencies = [
  "bun_format_conformance",
  "bun_glob",
  "bun_global_allocator",
+ "bun_gyp",
  "bun_hash",
  "bun_highway",
  "bun_histogram",

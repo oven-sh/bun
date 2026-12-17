@@ -960,6 +960,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   const revision = givenRevision || getGitRevision(cwd, revisionPin);
   // Default from versions.ts. Override via --nodejs-version=<v> to test a bump.
   const nodejsVersion = partial.nodejsVersion ?? versionDefaults.nodejsVersion;
+  const nodejsAbiVersion = partial.nodejsAbiVersion ?? versionDefaults.nodejsAbiVersion;
   // Override via --webkit-version=<hash> to test a branch before bumping the pin.
   const webkitVersion = partial.webkitVersion ?? versionDefaults.webkitVersion;
 
@@ -975,6 +976,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
     revision,
     revisionPin,
     nodejsVersion,
+    nodejsAbiVersion,
     webkitVersion,
     abi,
     linux,
@@ -1022,6 +1024,7 @@ export type CodegenFields = Pick<
   | "revision"
   | "revisionPin"
   | "nodejsVersion"
+  | "nodejsAbiVersion"
   | "webkitVersion"
   | keyof JsToolchain
 >;
@@ -1078,6 +1081,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     revision,
     revisionPin,
     nodejsVersion,
+    nodejsAbiVersion,
     webkitVersion,
     bun,
     npm,
@@ -1411,7 +1415,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // ─── Versioning ───
   // Defaults from versions.ts. Override to test a bump before changing the
   // pinned default.
-  const nodejsAbiVersion = partial.nodejsAbiVersion ?? versionDefaults.nodejsAbiVersion;
   const nodejsV8Version = partial.nodejsV8Version ?? versionDefaults.nodejsV8Version;
 
   // ─── macOS SDK ───

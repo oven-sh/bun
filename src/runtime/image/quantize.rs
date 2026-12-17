@@ -186,13 +186,13 @@ fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mu
 
             // Source + carried error, in sixteenths, kept inside 0..255. `cand`: nearest level.
             let mut wanted: [i32; 4] = [0; 4];
-            let mut cand: [i32; 4] = [0; 4];
+            let mut cand: [u8; 4] = [0; 4];
             for c in 0..4usize {
                 wanted[c] = (16 * i32::from(rgba[px * 4 + c]) + cur[off + c]).clamp(0, 16 * 255);
-                cand[c] = (wanted[c] + 8) >> 4;
+                cand[c] = ((wanted[c] + 8) >> 4) as u8;
             }
 
-            let idx = nearest_palette(palette, cand.map(clamp255));
+            let idx = nearest_palette(palette, cand);
             indices[px] = idx;
 
             for c in 0..4usize {
@@ -218,11 +218,6 @@ fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mu
 
         y += 1;
     }
-}
-
-#[inline]
-fn clamp255(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
 }
 
 /// Recompute a box's tight min/max over its pixel slice.

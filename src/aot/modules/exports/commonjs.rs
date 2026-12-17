@@ -2,7 +2,6 @@ use super::{ExportTables, Resolution};
 use crate::modules::commonjs_exports::{
     AliasTarget, ModuleEntries, NameEntry, is_listed_for_importers,
 };
-use crate::modules::graph;
 use crate::modules::interop::ModuleKind;
 use crate::modules::module_set::ModuleSet;
 use crate::modules::{KnownMarker, ModuleRef};
@@ -10,7 +9,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::hir::FnId;
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ImporterCopy {
@@ -100,7 +99,7 @@ impl CommonJsNames {
         let file = match module {
             ModuleRef::File(file) => file,
             ModuleRef::Inner { file, callback } => {
-                let number = graph::find(&self.inner_modules, (file, callback));
+                let number = find_by_key(&self.inner_modules, (file, callback));
                 return number.map(|number| number as usize);
             }
             _ => return None,

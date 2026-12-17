@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { basename, join } from "path";
 
 const project = {
@@ -154,6 +154,25 @@ export { join };
     expect(filesIn(join(root, "out"))).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
   });
 
+  test("a warning about an import that has no types", async () => {
+    using dir = tempDir("build-api-dts-untyped", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `// @ts-expect-error\nexport { a } from "./legacy.js";\n`,
+      "src/legacy.js": `export const a = 1;\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+    });
+    expect(built.logs.map(log => [log.level, log.message])).toEqual([
+      ["warn", `"./legacy.js" has no types, so your users get "any" for it`],
+    ]);
+    expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { a } from "./legacy.js";\n`);
+  });
+
   test("minify.syntax and minify.whitespace: every file", async () => {
     using dir = tempDir("build-api-dts-minify-syntax", project);
     const root = String(dir);
@@ -187,6 +206,120 @@ export { join };
     expect(filesIn(join(root, "a/out"))).toEqual(WRITTEN);
     expect(filesIn(join(root, "b/out"))).toEqual(WRITTEN.filter(path => path !== "join.d.ts"));
     expect(readFileSync(join(root, "b/out/index.d.ts"), "utf8")).toBe("export declare const other: number;\n");
+  });
+
+  async function runIn(cwd: string, script: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // For these types the build reads the declaration files that it has just emitted.
+  describe.concurrent("a type that comes from a value", () => {
+    const cases: Record<string, { sources: Record<string, string>; written: Record<string, string> }> = {
+      "typeof an array in another module": {
+        sources: {
+          "other.ts": `export const X = [1];\nexport type T = typeof X;\n`,
+          "index.ts": `import type { T } from "./other";\nexport type D = T;\n`,
+        },
+        written: {
+          "index.aot.ts": `type D = T;\ntype T = typeof X;\ndeclare const X: number[];\nexport type { D };\nexport {};\n`,
+          "index.d.ts": `import type { T } from "./other.js";\nexport type D = T;\n`,
+          "other.d.ts": `export declare const X: number[];\nexport type T = typeof X;\n`,
+        },
+      },
+      "keyof typeof an imported object": {
+        sources: {
+          "other.ts": `export const X = { a: 1 } as const;\n`,
+          "index.ts": `import { type X } from "./other";\nexport type D = keyof typeof X;\n`,
+        },
+        written: {
+          "index.aot.ts": `type D = keyof typeof X;\ndeclare const X: {\n    readonly a: 1;\n};\nexport type { D };\nexport {};\n`,
+          "index.d.ts": `import { type X } from "./other.js";\nexport type D = keyof typeof X;\n`,
+          "other.d.ts": `export declare const X: {\n    readonly a: 1;\n};\n`,
+        },
+      },
+      "a class in another module": {
+        sources: {
+          "other.ts": `export class Raw {}\n`,
+          "index.ts": `import type { Raw } from "./other";\nexport type X = Raw;\n`,
+        },
+        written: {
+          "index.aot.ts": `type X = Raw;\ndeclare class Raw {\n}\nexport type { X };\nexport {};\n`,
+          "index.d.ts": `import type { Raw } from "./other.js";\nexport type X = Raw;\n`,
+          "other.d.ts": `export declare class Raw {\n}\n`,
+        },
+      },
+      "a class that is not exported": {
+        sources: { "index.ts": `class Raw {}\nexport type X = Raw;\n` },
+        written: {
+          "index.aot.ts": `type X = Raw;\ndeclare class Raw {\n}\nexport type { X };\nexport {};\n`,
+          "index.d.ts": `declare class Raw {\n}\nexport type X = Raw;\nexport {};\n`,
+        },
+      },
+      "what an imported function returns": {
+        sources: {
+          "other.ts": `export async function open() {\n  return { id: 1 };\n}\n`,
+          "index.ts": `import type { open } from "./other";\nexport type Page = Awaited<ReturnType<typeof open>>;\n`,
+        },
+        written: {
+          "index.aot.ts": `type Page = Awaited<ReturnType<typeof open>>;\ndeclare function open(): Promise<{\n    id: number;\n}>;\nexport type { Page };\nexport {};\n`,
+          "index.d.ts": `import type { open } from "./other.js";\nexport type Page = Awaited<ReturnType<typeof open>>;\n`,
+          "other.d.ts": `export declare function open(): Promise<{\n    id: number;\n}>;\n`,
+        },
+      },
+    };
+
+    const { compilerOptions } = JSON.parse(project["tsconfig.json"]);
+    describe.each([
+      ["without a tsconfig.json", {}],
+      [
+        "with skipLibCheck",
+        { "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, skipLibCheck: true } }) },
+      ],
+      [
+        "beside a declaration file that nothing imports",
+        { "tsconfig.json": project["tsconfig.json"], "globals.d.ts": `declare const unrelated: number;\n` },
+      ],
+    ])("%s", (_, config) => {
+      test.each(Object.entries(cases))("%s", async (_, { sources, written }) => {
+        using dir = tempDir("build-api-dts-value", { ...sources, ...config });
+        const build = `await Bun.build({ entrypoints: ["./index.ts"], outdir: "out", dts: true })`;
+        expect(await runIn(String(dir), build)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+        const out = join(String(dir), "out");
+        const typed = filesIn(out).filter(name => name.endsWith(".ts"));
+        expect(Object.fromEntries(typed.map(name => [name, readFileSync(join(out, name), "utf8")]))).toEqual(written);
+      });
+    });
+  });
+
+  test.concurrent("a type that is nested as deep as the check takes is in the bundle with its types kept", async () => {
+    const compilerOptions = { strict: true, lib: ["es5"] };
+    using dir = tempDir("build-api-dts-nested", {
+      "package.json": JSON.stringify({ compilerOptions }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, types: [], skipLibCheck: true } }),
+    });
+    // The limit depends on the size of the frames in this build.
+    const { stdout, stderr, exitCode } = await runIn(
+      String(dir),
+      `const nested = depth => Buffer.alloc(depth, "(") + "1" + Buffer.alloc(depth, ")");
+      async function build(depth, option) {
+        await Bun.write("index.ts", "export type T = " + nested(depth) + ";");
+        return Bun.build({ entrypoints: ["./index.ts"], throw: false, [option]: true });
+      }
+      let limit = 0;
+      for (let step = 1 << 17; step >= 1; step /= 2) if ((await build(limit + step, "check")).success) limit += step;
+      for (const depth of [limit, limit + 1]) {
+        const { outputs, logs } = await build(depth, "dts");
+        const typed = await outputs.find(output => output.kind === "aot-source")?.text();
+        console.log(typed?.includes(nested(depth)), "[" + logs + "]");
+      }`,
+    );
+    expect({ stdout: normalizeBunSnapshot(stdout, dir), stderr, exitCode }).toEqual({
+      stdout: `true []\nundefined [BuildMessage: the code in <dir>/index.ts is nested too deeply: errors in this file may be missing.]`,
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("a module that a plugin makes is described under a name that every system takes", async () => {

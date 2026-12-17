@@ -2503,7 +2503,7 @@ pub mod bv2_impl {
                     let bun_ast::StmtData::SLazyExport(value) = part.stmts.first()?.data else {
                         return None;
                     };
-                    // An empty file can be `undefined`.
+                    // An empty file can have no value.
                     if let bun_ast::ExprData::EUndefined(_) = *value {
                         return None;
                     }
@@ -3093,7 +3093,11 @@ pub mod bv2_impl {
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
                     let slot = self.graph.entry_points.len();
-                    let files = crate::entry_point_globs::expand_one(entry_point, self.file_map);
+                    let files = crate::entry_point_globs::expand_one(
+                        entry_point,
+                        self.file_map,
+                        bun_glob::walk::Globstar::StopsAtSymlinks,
+                    );
                     let end = slot + files.as_ref().map_or(1, Vec::len);
                     self.graph.entry_points.resize(end, bun_ast::Index::INVALID);
                     if let Some(files) = files {
@@ -6416,10 +6420,7 @@ pub mod bv2_impl {
                                 {
                                     last_error = Some(err.into());
                                     let notes = (self.transpiler_for_target(target).resolver)
-                                        .explain_esm_failure(
-                                            import_record.path.text,
-                                            import_record.kind,
-                                        );
+                                        .explain_esm_failure(import_record.kind);
                                     if !notes.is_empty() {
                                         log.add_resolve_error_with_notes(
                                             Some(source),

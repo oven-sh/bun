@@ -129,7 +129,14 @@ fn is_binary_file(path: &[u8]) -> bool {
 }
 
 pub(crate) fn split_suffix(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
-    specifier.split_at_checked(1 + strings::index_of_any(specifier.get(1..)?, b"?#")?)
+    // "/a.js" in a page was joined to the project's directory, whose name can have these characters.
+    let project = bun_core::top_level_dir();
+    let start = if specifier.starts_with(project) {
+        project.len()
+    } else {
+        1
+    };
+    specifier.split_at_checked(start + strings::index_of_any(specifier.get(start..)?, b"?#")?)
 }
 
 /// Vite's suffixes mean something in `bun run`, so a bundle that ignored them would be wrong.

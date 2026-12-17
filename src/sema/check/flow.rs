@@ -1696,17 +1696,6 @@ fn branch_label_edges(bound: &Bound, flow: FlowId, reduced: &[(FlowId, FlowId)])
     }
 }
 
-#[inline]
-fn is_shared(bound: &Bound, flow: FlowId) -> bool {
-    let word = bound.flow_shared.get(flow.idx() / 64);
-    word.is_some_and(|word| word >> (flow.idx() % 64) & 1 != 0)
-}
-
-#[inline]
-fn edges_of<'b>(bound: &'b Bound, start: u32, len: u32) -> &'b [FlowId] {
-    &bound.flow_edges[start as usize..(start + len) as usize]
-}
-
 #[derive(Copy, Clone)]
 struct Trees<'p, 's> {
     file: FileId,
@@ -8970,7 +8959,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flow = arrived_at;
                 continue;
             }
-            if is_shared(bound, flow) {
+            if bound.is_shared(flow) {
                 above_shared_node = pending.len();
                 if let Some((known, invocations)) = walk.shared_flows.get(flow) {
                     if !walk.is_exact {
@@ -9186,7 +9175,7 @@ impl<'p, 's> Checker<'p, 's> {
                         false => walk.instead_of.get(&flow).copied().unwrap_or(flow),
                     };
                     let (first_edge, len) = branch_label_edges(bound, instead, &[]);
-                    let antecedents = edges_of(bound, first_edge, len);
+                    let antecedents = bound.edges(first_edge, len);
                     if let [only] = *antecedents {
                         flow = only;
                         continue;
@@ -9444,7 +9433,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self.reads_types_alone
             && !walk.is_exact
             && steps > LONG_WALK
-            && !is_shared(bound, start)
+            && !bound.is_shared(start)
             && !self.is_automatic_type(walk.declared);
         let record = |c: &mut Self, node: FlowId, at: usize, ty, unmade, steps_before| {
             let passes_shared_node = at < above_shared_node || records_start && node == start;
@@ -11404,7 +11393,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         for at in (0..nodes.len()).rev() {
-            nodes[at].next_shared = if is_shared(bound, FlowId(nodes[at].flow)) {
+            nodes[at].next_shared = if bound.is_shared(FlowId(nodes[at].flow)) {
                 at as u32
             } else {
                 match nodes.get(at + 1) {
@@ -11682,7 +11671,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (file, flow) == (self.last_flow_node.0, self.last_flow_node.1) {
                 break self.last_flow_node.2;
             }
-            let is_in_row = !is_shared(bound, flow)
+            let is_in_row = !bound.is_shared(flow)
                 && match bound.flow[flow.idx()] {
                     Flow::Assign { .. } | Flow::Cond { .. } | Flow::ArrayMutation { .. } => true,
                     Flow::Call { .. } => self.flow_memo.is_idle_call(file, flow),
@@ -11704,7 +11693,7 @@ impl<'p, 's> Checker<'p, 's> {
                 row_len += 1;
             }
             // With a label reduced, the answer isn't the one for the node by itself.
-            if flow.0 < first_label || is_shared(bound, flow) && reduced.is_empty() {
+            if flow.0 < first_label || bound.is_shared(flow) && reduced.is_empty() {
                 if let Some(cached_reachable) =
                     self.p.flow_node_reachable.get(&self.task, &(file, flow))
                 {

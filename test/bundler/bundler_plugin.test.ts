@@ -4528,6 +4528,11 @@ describe("bundler", () => {
         await Bun.build({ entrypoints: ["./entry.js"], format: "invalid" as any, plugins });
       }
       expect((await awaitsTheBuild().catch(error => error)).stack).toContain("at async awaitsTheBuild");
+
+      // A process.nextTick callback runs the jobs below a function of Bun, which is no frame of the program.
+      const { promise, resolve } = Promise.withResolvers<Error>();
+      process.nextTick(() => awaitsTheBuild().catch(resolve));
+      expect((await promise).stack).toContain("at async awaitsTheBuild");
     });
 
     test("an error before any setup() returns a promise is still thrown by the Bun.build() call", () => {

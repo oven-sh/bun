@@ -5146,6 +5146,8 @@ static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexical
         globalObject, JSC::JSValue::encode(source), compiler.ptr()));
 
     if (scope.exception()) [[unlikely]] {
+        // The check ran in a job: the function that made the call is not on the stack.
+        Bun::attachAsyncStackFromPromise(globalObject, scope.exception()->value(), promise);
         promise->rejectWithCaughtException(vm, scope);
         return;
     }

@@ -4,6 +4,7 @@
 
 #include "BunClientData.h"
 #include "ErrorStackFrame.h"
+#include "ErrorStackTrace.h"
 
 #include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/ErrorInstance.h>
@@ -249,7 +250,9 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
     // would desync m_stackTrace from the cached property.
     if (instance->hasMaterializedErrorInfo())
         return;
-    if (auto* existing = instance->stackTrace(); existing && existing->containsIf([](auto& frame) { return frame.hasLineAndColumnInfo() || frame.isWasmFrame(); }))
+    // A frame of a hidden builtin is no such stack: what drains the jobs (processTicksAndRejections) is below every
+    // error that native code makes in a job.
+    if (auto* existing = instance->stackTrace(); existing && existing->containsIf([](auto& frame) { return frame.isWasmFrame() || (frame.hasLineAndColumnInfo() && !Zig::isHiddenBuiltinFrame(frame)); }))
         return;
 
     setAsyncStackFrames(globalObject, instance, promise);

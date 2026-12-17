@@ -215,6 +215,205 @@ describe("WebAssembly.compileStreaming", () => {
   });
 });
 
+// Both functions check their source in a job of the promise that holds it. The function that called
+// them is not on the stack then, so the error takes its frames from the functions that await the call.
+describe.each(["compileStreaming", "instantiateStreaming"] as const)(
+  "WebAssembly.%s rejects an unusable source with the frames of the async functions that await it",
+  method => {
+    const wasmHeaders = { "Content-Type": "application/wasm" };
+    const wasmBody = () => Buffer.from(simpleWasm, "base64");
+
+    const unusable = [
+      {
+        what: "a value that is not a Response",
+        make: () => ({}),
+        code: "ERR_INVALID_ARG_TYPE",
+        message: `The "source" argument must be an instance of Response or an Promise resolving to Response. Received an instance of Object`,
+      },
+      {
+        what: "a Response with the wrong MIME type",
+        make: () => new Response(wasmBody(), { headers: { "Content-Type": "text/plain" } }),
+        code: "ERR_WEBASSEMBLY_RESPONSE",
+        message: "WebAssembly response has unsupported MIME type 'text/plain'",
+      },
+      {
+        what: "a Response that is not OK",
+        make: () => new Response(wasmBody(), { headers: wasmHeaders, status: 404 }),
+        code: "ERR_WEBASSEMBLY_RESPONSE",
+        message: "WebAssembly response has status code 404",
+      },
+      {
+        what: "a Response with a used body",
+        make: async () => {
+          const response = new Response(wasmBody(), { headers: wasmHeaders });
+          await response.arrayBuffer();
+          return response;
+        },
+        code: "ERR_WEBASSEMBLY_RESPONSE",
+        message: "WebAssembly response body has already been used",
+      },
+    ];
+
+    // How the value reaches the function.
+    const given = [
+      { as: "", wrap: (value: unknown) => value },
+      { as: "a Promise of ", wrap: (value: unknown) => Promise.resolve(value) },
+      {
+        as: "a thenable of ",
+        wrap: (value: unknown) => ({ then: (resolve: (value: unknown) => void) => resolve(value) }),
+      },
+    ];
+
+    // What runs the job. `process.nextTick` callbacks run below a function of Bun, which
+    // the error would list otherwise.
+    const runners = [
+      { from: "the test", run: (call: () => Promise<unknown>) => call() },
+      {
+        from: "a process.nextTick callback",
+        run: (call: () => Promise<unknown>) =>
+          new Promise((resolve, reject) => process.nextTick(() => call().then(resolve, reject))),
+      },
+    ];
+
+    const rows = runners.flatMap(({ from, run }) =>
+      unusable.flatMap(({ what, make, code, message }) =>
+        given.map(({ as, wrap }) => ({ name: `${as}${what}, called from ${from}`, run, make, wrap, code, message })),
+      ),
+    );
+
+    async function rejectionOf(run: (call: () => Promise<unknown>) => Promise<unknown>, source: any) {
+      async function level2() {
+        await WebAssembly[method](source);
+      }
+      async function level1() {
+        await level2();
+      }
+      try {
+        await run(level1);
+      } catch (e) {
+        return e as any;
+      }
+      throw new Error("the call did not reject");
+    }
+    const listsTheAwaitingFunctions = /^TypeError: .*\n {4}at async level2 \(.*\)\n {4}at async level1 \(.*\)/;
+
+    test.each(rows)("$name", async ({ run, make, wrap, code, message }) => {
+      const caught = await rejectionOf(run, wrap(await make()));
+
+      expect(caught).toBeInstanceOf(TypeError);
+      expect({ code: caught.code, message: caught.message }).toEqual({ code, message });
+      expect(caught.stack).toMatch(listsTheAwaitingFunctions);
+    });
+
+    // The head and a body that does not decode arrive in one read, so fetch() resolves with a
+    // Response whose body has failed already. The check makes the error of that body.
+    test.each(runners)("a Response whose body failed before the call, called from $from", async ({ run }) => {
+      using server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket) {
+            socket.end(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\nConnection: close\r\n\r\nthis is not gzip",
+            );
+          },
+        },
+      });
+      const response = await fetch(`http://127.0.0.1:${server.port}/`);
+      const caught = await rejectionOf(run, response);
+
+      expect(caught).toBeInstanceOf(TypeError);
+      expect(caught.code).toBe("ZlibError");
+      expect(caught.stack).toMatch(listsTheAwaitingFunctions);
+    });
+
+    // An error that the program made keeps the frames that it has.
+    function makeReason() {
+      return new Error("made by the program");
+    }
+    const keepsItsFrames = /^Error: made by the program\n {4}at makeReason \(/;
+
+    test.each(runners)(
+      "an error that a getter of the source throws keeps its frames, called from $from",
+      async ({ run }) => {
+        const reason = makeReason();
+        const source = {
+          get constructor() {
+            throw reason;
+          },
+        };
+        const caught = await rejectionOf(run, source);
+
+        expect(caught).toBe(reason);
+        expect(caught.stack).toMatch(keepsItsFrames);
+        expect(caught.stack).not.toContain("at async level2");
+      },
+    );
+
+    test.each(runners)(
+      "the reason that the program aborted the download with keeps its frames, called from $from",
+      async ({ run }) => {
+        await using server = Bun.serve({
+          port: 0,
+          fetch: () =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(wasmBody().subarray(0, 8));
+                },
+              }),
+              { headers: wasmHeaders },
+            ),
+        });
+        const controller = new AbortController();
+        const response = await fetch(server.url, { signal: controller.signal });
+        const reason = makeReason();
+        controller.abort(reason);
+        const caught = await rejectionOf(run, response);
+
+        expect(caught).toBe(reason);
+        expect(caught.stack).toMatch(keepsItsFrames);
+        expect(caught.stack).not.toContain("at async level2");
+      },
+    );
+
+    test("no frame is made up when no async function awaits the call", async () => {
+      const { promise, resolve } = Promise.withResolvers<any>();
+      WebAssembly[method]({} as any).catch(resolve);
+      const caught = await promise;
+
+      expect(caught).toBeInstanceOf(TypeError);
+      expect(String(caught.stack)).not.toContain("at async");
+    });
+
+    test("Error.prepareStackTrace gets the awaiting functions as async call sites", async () => {
+      async function level2() {
+        await WebAssembly[method]({} as any);
+      }
+      async function level1() {
+        await level2();
+      }
+
+      const calls: string[][] = [];
+      const previous = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_, sites) => {
+        calls.push(sites.map(site => `${site.isAsync() ? "async " : ""}${site.getFunctionName()}`));
+        return "prepared";
+      };
+      let stack: unknown;
+      try {
+        stack = (await level1().catch(e => e)).stack;
+      } finally {
+        Error.prepareStackTrace = previous;
+      }
+
+      expect(stack).toBe("prepared");
+      expect(calls).toHaveLength(1);
+      expect(calls[0].slice(0, 2)).toEqual(["async level2", "async level1"]);
+    });
+  },
+);
+
 describe("WebAssembly.instantiateStreaming", () => {
   const imports = {
     env: {

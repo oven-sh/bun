@@ -93,7 +93,8 @@ struct Element {
 pub(crate) struct SuperCtor {
     ref_: Ref,
     body_loc: Loc,
-    call_count: u32,
+    /// Also in dead code, which is no use of `ref_`.
+    is_called: bool,
 }
 
 /// The constructor that the class has in the source.
@@ -206,13 +207,16 @@ fn has_parameter_fields(prop: &Property) -> bool {
     args_of(prop).iter().any(|arg| arg.is_typescript_ctor_field)
 }
 
+fn is_instance_field(prop: &Property) -> bool {
+    prop.kind == PropertyKind::Normal
+        && (prop.flags).is_disjoint(Flags::Property::IsMethod | Flags::Property::IsStatic)
+}
+
 fn has_computed_instance_field(class: &G::Class) -> bool {
     let is_literal = |key: Expr| matches!(key.data, ExprData::EString(_) | ExprData::ENumber(_));
     class.properties.iter().any(|prop| {
-        prop.kind == PropertyKind::Normal
-            && prop.flags.contains(Flags::Property::IsComputed)
-            && !prop.flags.contains(Flags::Property::IsMethod)
-            && !prop.flags.contains(Flags::Property::IsStatic)
+        prop.flags.contains(Flags::Property::IsComputed)
+            && is_instance_field(prop)
             && !prop.key.is_some_and(is_literal)
     })
 }
@@ -356,6 +360,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .find(|prop| is_constructor(prop))
             .and_then(function_of);
         let shim_super_ctor_calls = class.extends.is_some()
+            && ctor.is_some()
             && class.properties.iter().any(|prop| {
                 let analysis = info.analyze_property(prop);
                 has_parameter_fields(prop)
@@ -368,7 +373,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             SuperCtor {
                 ref_: p.new_symbol(SymbolKind::Other, name),
                 body_loc: ctor.func.body.loc,
-                call_count: 0,
+                is_called: false,
             }
         });
 
@@ -407,7 +412,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             || (class.has_auto_accessor && p.options.features.standard_decorators);
         let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
-            || !use_define_for_class_fields
+            || (!use_define_for_class_fields && class.properties.iter().any(is_instance_field))
             || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
         if !needs_lowering {
             return None;
@@ -626,7 +631,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         }
 
-        self.hoist_computed_properties(p, &mut elements);
+        if self.info.decorators == Decorators::Standard
+            || class.has_auto_accessor
+            || !self.out.computed_property_chain.is_missing()
+        {
+            self.hoist_computed_properties(p, &mut elements);
+        }
         let static_prologue_index = self.out.properties.len();
 
         if call_instance_method_extra_initializers {
@@ -1493,12 +1503,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         mut stmts: BumpVec<'a, Stmt>,
     ) {
         let (arena, loc) = (p.arena, body.loc);
-        let Some(super_ctor) = self.super_ctor.filter(|it| it.call_count > 0) else {
+        // With only dead calls, esbuild starts the body with `stmts`, which throws.
+        let Some(super_ctor) = self.super_ctor.filter(|it| it.is_called) else {
             return insert_after_directives(arena, body, &stmts);
         };
 
         // It's likely that there's only one call, at the top level of the body.
-        if super_ctor.call_count == 1
+        if p.symbols[super_ctor.ref_.inner_index() as usize].use_count_estimate == 1
             && insert_after_top_level_super_call(arena, body, super_ctor.ref_, &stmts)
         {
             return p.ignore_usage(super_ctor.ref_);
@@ -1709,10 +1720,13 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         if let Some(super_ctor) = &mut self.super_ctor
             && target.loc.start > super_ctor.body_loc.start
         {
-            super_ctor.call_count += 1;
-            let ref_ = super_ctor.ref_;
-            self.record_usage(ref_);
-            *target = Expr::init_identifier(ref_, target.loc);
+            super_ctor.is_called = true;
+            // esbuild renames a dead call too, though there may be no shim for it to name.
+            if !self.is_control_flow_dead {
+                let ref_ = super_ctor.ref_;
+                self.record_usage(ref_);
+                *target = Expr::init_identifier(ref_, target.loc);
+            }
         }
     }
 }

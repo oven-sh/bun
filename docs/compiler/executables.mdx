@@ -951,7 +951,7 @@ console.log(addon.hello());
 
 If you're using `@mapbox/node-pre-gyp` or similar tools, require the `.node` file directly, or it won't bundle correctly.
 
-Some addons load a shared library that ships beside them, like `sharp` and `libvips`. With `--aot`, embed the folder that holds both:
+Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if the package names it, with `require.resolve()` or an import, as newer versions of `sharp` do. If an addon doesn't find its library, embed the folder that holds both:
 
 ```bash terminal icon="terminal"
 bun build --compile --aot ./index.ts --asset node_modules/@img --outfile mycli

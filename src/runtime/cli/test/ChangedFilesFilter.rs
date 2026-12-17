@@ -125,8 +125,13 @@ pub(crate) fn filter<'a>(
     let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
     let mut args = ctx.args.clone();
-    // Not `enabled()`: with --aot, the process that compiles and the one that runs must select the same files.
-    if bun_core::js_threads::is_on_from_source(bun_core::js_threads::is_requested()) {
+    // The process that compiles and the one that runs must select the same files, and only the flag is the same for both.
+    let compiles = crate::cli::run_compiled::is_requested(ctx);
+    let has_threads = match compiles || crate::cli::run_compiled::runs_compiled_code() {
+        true => bun_core::js_threads::is_requested(),
+        false => bun_core::js_threads::enabled(),
+    };
+    if has_threads {
         bun_core::js_threads::add_condition(&mut args.conditions);
     }
     let mut scan_transpiler =

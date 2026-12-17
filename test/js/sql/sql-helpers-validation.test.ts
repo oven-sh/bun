@@ -8,7 +8,7 @@
 // never actually dialed. The sqlite row uses an in-memory database.
 // https://github.com/oven-sh/bun/issues/32155
 import { SQL } from "bun";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
 const adapters: [string, () => SQL][] = [
@@ -342,4 +342,62 @@ test("line and column of a PostgresError are PostgreSQL's fields or absent, neve
   const full = new SQL.PostgresError("message", { code: "CODE", column: "email", line: "2023" });
   expect({ ...full }).toEqual({ name: "PostgresError", code: "CODE", column: "email", line: "2023" });
   expect(Bun.inspect(full)).toContain('column: "email"');
+});
+
+// sql.array() writes the literal when it is called, before any connection.
+describe("the text of a postgres sql.array()", () => {
+  const raw = String.raw;
+  const makeSql = () => new SQL("postgres://bun_sql_test@127.0.0.1:1/bun_sql_test", { max: 1 });
+  const ownText = new Date(0);
+  ownText.toISOString = () => raw`a"b\c`;
+
+  test("every kind of element", async () => {
+    await using sql = makeSql();
+    const literal = (values: any, type?: any): string => sql.array(values, type).serializedValues;
+    expect({
+      numbers: literal([0, -0, 1.5, 1e21, NaN, -Infinity, 2 ** 31, -(2 ** 31), 2n ** 64n, true, false]),
+      typedArrays: [literal(new Int32Array([1, -2])), literal(new Float64Array([3, -0, 0.5]))],
+      text: literal(["", "NULL", " sp ", "com,ma", "{brace}", "$&", "é中\u{1f600}"]),
+      escapes: literal(['"', "\\", raw`a"b\c`, raw`\"`, raw`""\\`, raw`中"中\中`, '\ud800"']),
+      longText: literal(["u".repeat(200) + "\\", raw`"\a`.repeat(100), "中".repeat(200) + '"']),
+      symbol: literal([Symbol('a"b')]),
+      dates: literal([new Date(0), ownText]),
+      bytes: literal([Buffer.from("a\\"), new Uint8Array([0, 1, 255]).subarray(1), new Uint16Array([1]).buffer]),
+      objects: literal([{ a: raw`x"y\z` }, { toJSON: () => 'j"s' }, { toJSON: () => undefined }]),
+      nested: literal([
+        [1, "a"],
+        [['q"'], [null]],
+        [, 2n],
+      ]),
+      json: literal([1, NaN, null, undefined, 'q"', "\\", { a: "\\" }, 5n], "JSONB"),
+      box: literal(["(1,1),(0,0)", 'q"', 1], "BOX"),
+    }).toEqual({
+      numbers:
+        '{"0","0","1.5","1e+21","NaN","-Infinity","2147483648","-2147483648","18446744073709551616","true","false"}',
+      typedArrays: ['{"1","-2"}', '{"3","0","0.5"}'],
+      text: '{"","NULL"," sp ","com,ma","{brace}","$&","é中\u{1f600}"}',
+      escapes: raw`{"\"","\\","a\"b\\c","\\\"","\"\"\\\\","中\"中\\中",` + '"\ud800\\""}',
+      longText: `{"${"u".repeat(200)}\\\\","${raw`\"\\a`.repeat(100)}","${"中".repeat(200)}\\""}`,
+      symbol: raw`{"Symbol(a\"b)"}`,
+      dates: raw`{"1970-01-01T00:00:00.000Z","a\"b\\c"}`,
+      bytes: raw`{"\\x615c","\\x01ff","\\x0100"}`,
+      objects: raw`{"{\"a\":\"x\\\"y\\\\z\"}","\"j\\\"s\"",NULL}`,
+      nested: raw`{{"1","a"},{{"q\""},{NULL}},{NULL,"2"}}`,
+      json: raw`{"1","null","null",NULL,"\"q\\\"\"","\"\\\\\"","{\"a\":\"\\\\\"}","5"}`,
+      box: raw`{"(1,1),(0,0)";"q\"";"1"}`,
+    });
+  });
+
+  test("does not call String.prototype.replace", async () => {
+    await using sql = makeSql();
+    const values = [1, 2n, true, "a", raw`a"b\c`, new Date(0), ownText, Buffer.from("a"), { a: 1 }, [1, "a"]];
+    const replace = spyOn(String.prototype, "replace");
+    try {
+      sql.array(values);
+      sql.array(values, "JSONB");
+      expect(replace).not.toHaveBeenCalled();
+    } finally {
+      replace.mockRestore();
+    }
+  });
 });

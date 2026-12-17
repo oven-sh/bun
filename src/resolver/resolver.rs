@@ -3113,17 +3113,17 @@ impl<'a> Resolver<'a> {
 
         if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if entries.needs_reread_for(self.generation) {
-                    in_place = Some(std::ptr::from_mut(*entries));
-                } else {
+                if !entries.needs_reread_for(self.generation) {
+                    dir_entries_option = cached_entry;
                     needs_iter = false;
+                } else {
+                    in_place = Some(std::ptr::from_mut(*entries));
                 }
-                dir_entries_option = cached_entry;
             }
         }
 
         if needs_iter {
-            // SAFETY: (block-wide) `in_place`/`dir_entries_option` point to slots
+            // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to slots
             // in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
             // are accessed under its lock.
             let mut new_entry = Fs::file_system::DirEntry::init(
@@ -3148,12 +3148,7 @@ impl<'a> Resolver<'a> {
             // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
             // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
             let mut filename_store = FilenameStoreAppender::new();
-            let is_complete = loop {
-                let _value = match dir_iterator.next() {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break true,
-                    Err(_) => break false,
-                };
+            while let Ok(Some(_value)) = dir_iterator.next() {
                 new_entry
                     .add_entry_with_store(
                         // SAFETY: see block-wide note above.
@@ -3162,37 +3157,47 @@ impl<'a> Resolver<'a> {
                         &mut filename_store,
                     )
                     .expect("unreachable");
-            };
-            if !is_complete && entries_map.detach_if_busted(dir_path) {
-                cached_dir_entry_result = entries_map.get_or_put(dir_path);
-                in_place = None;
             }
+            if let Some(existing) = in_place {
+                // SAFETY: see block-wide note above.
+                // NOTE: `StringHashMap` (std::HashMap newtype)
+                // has no separate `clear_and_free`; `clear()` drops all entries.
+                unsafe { &mut *existing }.data.clear();
+            }
+
             if self.store_fd {
                 new_entry.fd = close_dir.into_raw();
             }
+            // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
+            // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
+            let dir_entries_ptr = match in_place {
+                Some(p) => {
+                    // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
+                    unsafe { *p = new_entry };
+                    p
+                }
+                None => bun_core::heap::into_raw(Box::new(new_entry)),
+            };
 
             bun_core::scoped_log!(
                 crate::fs_full::Fs,
                 "readdir({}, {}) = {}",
                 open_dir,
                 bstr::BStr::new(dir_path),
-                new_entry.data.count(),
+                // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly
+                // boxed entry (see block-wide note above).
+                unsafe { (*dir_entries_ptr).data.count() },
             );
 
-            match in_place {
-                // SAFETY: see block-wide note above.
-                Some(existing) => unsafe { &mut *existing }.refresh_from(new_entry),
-                None => {
-                    dir_entries_option = entries_map
-                        .put(
-                            &mut cached_dir_entry_result,
-                            Fs::file_system::real_fs::EntriesOption::Entries(
-                                bun_core::heap::release(Box::new(new_entry)),
-                            ),
-                        )
-                        .expect("unreachable");
-                }
-            }
+            dir_entries_option = entries_map
+                .put(
+                    &mut cached_dir_entry_result,
+                    Fs::file_system::real_fs::EntriesOption::Entries(
+                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
+                        unsafe { &mut *dir_entries_ptr },
+                    ),
+                )
+                .expect("unreachable");
         }
 
         // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and
@@ -4067,17 +4072,17 @@ impl<'a> Resolver<'a> {
 
             if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
                 if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if entries.needs_reread_for(self.generation) {
-                        in_place = Some(std::ptr::from_mut(*entries));
-                    } else {
+                    if !entries.needs_reread_for(self.generation) {
+                        dir_entries_option = cached_entry;
                         needs_iter = false;
+                    } else {
+                        in_place = Some(std::ptr::from_mut(*entries));
                     }
-                    dir_entries_option = cached_entry;
                 }
             }
 
             if needs_iter {
-                // SAFETY: (block-wide) `in_place`/`dir_entries_option` point to
+                // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
                 // slots in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this
                 // fn and are accessed under its lock.
                 let mut new_entry = Fs::file_system::DirEntry::init(
@@ -4100,7 +4105,7 @@ impl<'a> Resolver<'a> {
 
                 // A permission-denied ancestor has no fd to enumerate; its
                 // entry set stays empty.
-                let is_complete = open_dir.is_valid() && {
+                if open_dir.is_valid() {
                     let mut dir_iterator = bun_sys::iterate_dir(open_dir);
                     // NOTE: `WrappedIterator::next` returns
                     // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
@@ -4110,8 +4115,8 @@ impl<'a> Resolver<'a> {
                     loop {
                         let _value = match dir_iterator.next() {
                             Ok(Some(v)) => v,
-                            Ok(None) => break true,
-                            Err(_) => break false,
+                            Ok(None) => break,
+                            Err(_) => break,
                         };
                         new_entry
                             .add_entry_with_store(
@@ -4122,31 +4127,44 @@ impl<'a> Resolver<'a> {
                             )
                             .expect("unreachable");
                     }
-                };
-                if !is_complete && entries_map.detach_if_busted(dir_path) {
-                    cached_dir_entry_result = entries_map.get_or_put(dir_path);
-                    in_place = None;
+                }
+                if let Some(existing) = in_place {
+                    // SAFETY: see block-wide note above.
+                    // NOTE: bun_collections::StringHashMap exposes `clear`, which drops all entries.
+                    unsafe { &mut *existing }.data.clear();
                 }
                 new_entry.fd = if self.store_fd { open_dir } else { FD::INVALID };
+                // NOTE: `DirEntry.data` is a `HashMap`
+                // (`NonNull` inside), so a zeroed slot is UB and `*ptr = new_entry` would drop it.
+                // Box `new_entry` directly for the fresh case; assign-into only for `in_place`.
+                let dir_entries_ptr = match in_place {
+                    Some(p) => {
+                        // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
+                        unsafe { *p = new_entry };
+                        p
+                    }
+                    None => bun_core::heap::into_raw(Box::new(new_entry)),
+                };
+                // NOTE (Stacked Borrows): log BEFORE `entries.put` stores the
+                // `&'static mut DirEntry` — a later read through the parent raw
+                // pointer would pop that reference's Unique tag (the ordering
+                // is unobservable).
                 bun_core::scoped_log!(
                     crate::fs_full::Fs,
                     "readdir({}, {}) = {}",
                     open_dir,
                     bstr::BStr::new(dir_path),
-                    new_entry.data.count(),
+                    // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a
+                    // freshly boxed entry (see block-wide note above).
+                    unsafe { (*dir_entries_ptr).data.count() },
                 );
-                match in_place {
-                    // SAFETY: see block-wide note above.
-                    Some(existing) => unsafe { &mut *existing }.refresh_from(new_entry),
-                    None => {
-                        dir_entries_option = entries_map.put(
-                            &mut cached_dir_entry_result,
-                            Fs::file_system::real_fs::EntriesOption::Entries(
-                                bun_core::heap::release(Box::new(new_entry)),
-                            ),
-                        )?;
-                    }
-                }
+                dir_entries_option = entries_map.put(
+                    &mut cached_dir_entry_result,
+                    Fs::file_system::real_fs::EntriesOption::Entries(
+                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
+                        unsafe { &mut *dir_entries_ptr },
+                    ),
+                )?;
             }
 
             top_parent = Some(self.dir_info_uncached(

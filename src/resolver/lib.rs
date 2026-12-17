@@ -837,12 +837,6 @@ pub mod fs {
     }
 
     impl EntriesMap {
-        /// For a failed read: leaves the listing to its holders, and the next `get_or_put` takes a new slot.
-        pub(crate) fn detach_if_busted(&mut self, dir: &[u8]) -> bool {
-            matches!(self.inner().get(dir), Some(EntriesOption::Entries(entries)) if entries.is_busted)
-                && self.inner().remove(dir)
-        }
-
         /// Cache (or threadlocal-
         /// stash) an `EntriesOption::Err` for `dir` and hand back its address.
         fn put_error(
@@ -851,7 +845,11 @@ pub mod fs {
             err: crate::Error,
         ) -> crate::CrateResult<&'static EntriesOption> {
             // Callers of `read_directory` match on the slot without the lock, so it keeps its variant.
-            self.detach_if_busted(dir);
+            if let Some(EntriesOption::Entries(entries)) = self.inner().get(dir)
+                && entries.is_busted
+            {
+                self.inner().remove(dir);
+            }
             let mut get_or_put_result = self.get_or_put(dir);
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                 self.mark_not_found(get_or_put_result);
@@ -908,7 +906,6 @@ pub mod fs {
             let mut entries_map = self.entries.lock();
 
             let mut in_place: Option<*mut DirEntry> = None;
-            let mut cached_slot: *mut EntriesOption = core::ptr::null_mut();
 
             let mut cache_result = entries_map.get_or_put(dir);
             if cache_result.has_checked_if_exists() {
@@ -923,7 +920,6 @@ pub mod fs {
                     match unsafe { &mut *cached_ptr } {
                         EntriesOption::Entries(e) if e.needs_reread_for(generation) => {
                             in_place = Some(std::ptr::from_mut::<DirEntry>(*e));
-                            cached_slot = cached_ptr;
                         }
                         cached => return Ok(cached),
                     }
@@ -983,24 +979,31 @@ pub mod fs {
                 }
             };
 
+            // `EntriesOption::Entries` here holds an unbounded `&mut DirEntry` (raw, BSSMap-stored
+            // pointer), so a fresh slot is a leaked `Box<DirEntry>` whose lifetime is the
+            // `entries_option_map()` singleton (process-static).
+            let entries_ptr: *mut DirEntry = match in_place {
+                Some(p) => p,
+                None => bun_core::heap::into_raw(Box::new(DirEntry::init(dir, generation))),
+            };
+            if let Some(original) = in_place {
+                // SAFETY: BSSMap-owned; `entries` locked.
+                unsafe { (*original).data.clear() };
+            }
             if let Some(opened) = opened.filter(|_| store_fd && !self.need_to_close_files()) {
                 entries.fd = opened.into_raw();
                 FileSystem::set_max_fd(entries.fd.native());
             }
 
-            let out = match in_place {
-                Some(existing) => {
-                    // SAFETY: BSSMap-owned; `entries` locked.
-                    unsafe { (*existing).refresh_from(entries) };
-                    cached_slot
-                }
-                // `EntriesOption::Entries` holds an unbounded `&mut DirEntry`, so a fresh slot is a
-                // leaked `Box<DirEntry>` whose lifetime is the `entries_option_map()` singleton.
-                None => entries_map.put(
-                    &mut cache_result,
-                    EntriesOption::Entries(bun_core::heap::release(Box::new(entries))),
-                )?,
-            };
+            // SAFETY: `entries_ptr` is either a live BSSMap slot (`in_place`) or a fresh
+            // leaked Box; exclusively owned here under the `entries` lock.
+            unsafe { *entries_ptr = entries };
+            let result = EntriesOption::Entries(
+                // SAFETY: see above — re-borrow as 'static for the BSSMap slot.
+                unsafe { &mut *entries_ptr },
+            );
+
+            let out = entries_map.put(&mut cache_result, result)?;
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Ok(unsafe { &*out })
         }
@@ -1257,7 +1260,9 @@ pub mod fs {
                     match RealFS::readdir(prev, dir, generation, &handle, &mut ()) {
                         Ok(new_entry) => {
                             // SAFETY: see above.
-                            unsafe { (*e_ptr).refresh_from(new_entry) };
+                            unsafe { (*e_ptr).data.clear() };
+                            // SAFETY: see above — slot is exclusively owned here.
+                            unsafe { *e_ptr = new_entry };
                         }
                         Err(err) => {
                             // SAFETY: see above.

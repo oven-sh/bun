@@ -334,18 +334,6 @@ impl DirEntry {
         self.is_busted || self.is_stale_for(generation)
     }
 
-    /// Does not write `dir`, which is read without the `entries` lock.
-    pub(crate) fn refresh_from(&mut self, fresh: DirEntry) {
-        debug_assert!(core::ptr::eq(self.dir, fresh.dir));
-        DirEntry {
-            dir: _,
-            fd: self.fd,
-            generation: self.generation,
-            is_busted: self.is_busted,
-            data: self.data,
-        } = fresh;
-    }
-
     pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
         DirEntry {
             dir,

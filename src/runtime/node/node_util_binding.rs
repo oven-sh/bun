@@ -164,10 +164,12 @@ pub(crate) fn module_to_fork_in_executable(
         (graph.find_module_built_from(&path))
             .or_else(|| find_with_script_extension(&path, |it| graph.find_module_built_from(it)))
     });
-    // `fork(__filename)` starts the program again, with the path as its first argument.
-    if built_from_path == Some(graph.main_module_path()) {
+    // `fork(__filename)` starts the program again, with the path as its first argument. A path for `{ cwd: __dirname }` names a file.
+    let is_program = built_from_path == Some(graph.main_module_path());
+    if is_program && from_directory_of_child.is_none() {
         return None;
     }
+    let built_from_path = built_from_path.filter(|_| !is_program);
     let module = bun_jsc::web_worker::find_module_in_executable(vm, &as_relative_specifier(path))
         .or(built_from_path)
         .or_else(|| find_by_source_path(path))
@@ -208,12 +210,23 @@ pub(crate) fn module_to_fork_in_executable(
             needs_be_bun: is_bun,
         });
     }
+    // `process.execPath` is `argv[0]` where the system doesn't tell the path.
     let is_own_executable = || {
-        let executable = bun_core::self_exe_path();
-        executable.is_ok_and(|executable| compare_source_paths(executable.as_bytes(), path).is_eq())
+        let executable = bun_core::self_exe_path().map(|executable| executable.as_bytes());
+        let executable =
+            executable.or_else(|_| bun_core::argv().get(0).ok_or(()).map(|it| it.as_bytes()));
+        executable.is_ok_and(|executable| compare_source_paths(executable, path).is_eq())
     };
     if program_file.is_none() && is_own_executable() {
         return None;
+    }
+    // This one can't be `bun`. It says that it doesn't hold the module.
+    if graph.compiled_program.is_none() && !can_run_script_on_disk {
+        return Some(ForkInExecutable {
+            own_module: Some([BunString::clone_utf8(&[b"--bun-fork=", path].concat())].into()),
+            script: None,
+            needs_be_bun: false,
+        });
     }
     file_as_bun()
 }

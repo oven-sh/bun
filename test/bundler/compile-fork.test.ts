@@ -399,13 +399,14 @@ for (const [script, cwd] of [
 );
 
 // Each of these started the program itself again, which forks again. IS_CHILD ends that after one round.
-describe.concurrent.each([[], ["--splitting"]])(
+describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
   "fork() of an absolute path in an executable %p",
   (...flags: string[]) => {
     const kid = (name: string) =>
       `console.log(${JSON.stringify(name)}, ...process.argv.slice(2));\nprocess.disconnect();\n`;
     const files = {
       "src/main.cjs": `
+      const cluster = require("node:cluster");
       const { fork } = require("node:child_process");
       const { once } = require("node:events");
       const path = require("node:path");
@@ -427,18 +428,29 @@ describe.concurrent.each([[], ["--splitting"]])(
         own: __filename,
         "own, joined": path.join(__dirname, "main.cjs"),
         library: library.filename,
+        "library of the kid": path.join(__dirname, "helper.cjs"),
         executable: process.execPath,
         embedded: path.join(path.dirname(process.argv[1]), "other.js"),
       };
       (async () => {
         for (const name of process.argv.slice(2)) {
-          const child = fork(paths[name], ["one"], { env: { ...process.env, IS_CHILD: "1" } });
+          const env = { ...process.env, IS_CHILD: "1" };
+          let child;
+          if (name === "cluster") {
+            cluster.setupPrimary({ exec: paths.joined, args: ["one"] });
+            child = cluster.fork(env);
+          } else if (name === "cwd") {
+            child = fork("library.cjs", ["one"], { env, cwd: __dirname });
+          } else {
+            child = fork(paths[name], ["one"], { env });
+          }
           console.log(name, "exit", (await once(child, "exit"))[0]);
         }
       })();
     `,
       "src/library.cjs": `exports.filename = __filename;\n`,
-      "src/kid.js": kid("kid"),
+      "src/helper.cjs": `exports.filename = __filename;\n`,
+      "src/kid.js": `require("./helper.cjs").filename;\n` + kid("kid"),
       "src/lib/typed.ts": kid("typed") + "const unused: number = 1;\n",
       "src/other.js": kid("other"),
     };
@@ -483,7 +495,7 @@ describe.concurrent.each([[], ["--splitting"]])(
       async () => {
         const { dir, run } = await build();
         using _ = dir;
-        const names = ["joined", "typescript", "no extension", "not normalized"];
+        const names = ["joined", "typescript", "no extension", "not normalized", "cluster"];
         const expected = {
           lines: names.flatMap(name => [`${name === "typescript" ? "typed" : "kid"} one`, `${name} exit 0`]),
           stderr: "",
@@ -508,11 +520,13 @@ describe.concurrent.each([[], ["--splitting"]])(
             stderr: "",
             exitCode: 0,
           });
+          // For `{ cwd: __dirname }` a name is a file's, also that of a file that the program holds.
+          expect(await run("cwd")).toEqual({ lines: ["cwd exit 0"], stderr: "", exitCode: 0 });
         }
         await rm(join(String(dir), "src"), { recursive: true });
         const { lines, stderr, exitCode } = await run("left out", "embedded");
         expect(lines).toEqual(["left out exit 1", "embedded exit 1"]);
-        if (!locksEnvironment) expect(stderr.match(/Module not found ".*other\.js"/g)).toHaveLength(2);
+        expect(stderr.match(/Module not found ".*other\.js"/g)).toHaveLength(2);
         expect(exitCode).toBe(0);
       },
       TIMEOUT,
@@ -523,7 +537,7 @@ describe.concurrent.each([[], ["--splitting"]])(
       async () => {
         const { dir, run } = await build();
         using _ = dir;
-        const names = ["own", "own, joined", "library", "executable"];
+        const names = ["own", "own, joined", "library", "library of the kid", "executable"];
         const expected = {
           lines: names.flatMap(name => ["the program again", `${name} exit 3`]),
           stderr: "",
@@ -536,6 +550,71 @@ describe.concurrent.each([[], ["--splitting"]])(
       TIMEOUT,
     );
   },
+);
+
+// CommonJS has the paths of the build as text in place of `import.meta`, and a chunk is a module that fork() can start.
+test.concurrent.each([
+  [["--bytecode"], ["dirname", "url", "path"]],
+  [["--splitting"], ["imported"]],
+])(
+  "fork() in an executable %p starts a file by a path of the build: %p",
+  async (flags, names) => {
+    using dir = tempDir("compile-fork-import-meta", {
+      "main.js": `
+        import { fork } from "node:child_process";
+        import { once } from "node:events";
+        import path from "node:path";
+        if (process.env.IS_CHILD) {
+          console.log("the program again");
+          process.exit(3);
+        }
+        if (process.env.IS_LAZY) import("./lazy.js");
+        const paths = ${
+          flags.includes("--splitting")
+            ? `{ imported: path.join(__dirname, "lazy.js") }`
+            : `{
+                dirname: path.join(import.meta.dirname, "kid.js"),
+                url: new URL("./kid.js", import.meta.url),
+                path: path.join(import.meta.path, "..", "kid.js"),
+              }`
+        };
+        (async () => {
+          for (const name of process.argv.slice(2)) {
+            const child = fork(paths[name], ["one"], { env: { ...process.env, IS_CHILD: "1" } });
+            console.log(name, "exit", (await once(child, "exit"))[0]);
+          }
+        })();
+      `,
+      "kid.js": `console.log("kid", ...process.argv.slice(2)); process.disconnect();`,
+      "lazy.js": `console.log("lazy", ...process.argv.slice(2)); process.disconnect();`,
+    });
+    const executable = join(String(dir), isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, "./main.js", "./kid.js", "--outfile", executable],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    for (const name of ["main.js", "kid.js", "lazy.js"]) await rm(join(String(dir), name));
+    await using proc = Bun.spawn({
+      cmd: [executable, ...names],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const kid = flags.includes("--splitting") ? "lazy" : "kid";
+    expect({ lines: stdout.trim().split(/\r?\n/), stderr, exitCode }).toEqual({
+      lines: names.flatMap(name => [`${kid} one`, `${name} exit 0`]),
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  TIMEOUT,
 );
 
 // `bun worker` is a script of package.json, and `bun init` a command.

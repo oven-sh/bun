@@ -1872,12 +1872,14 @@ fn add_source_paths(
 ) {
     let sources = c.parse_graph().input_files.items_source();
     let parts = c.graph.ast.items_parts();
+    let flags = c.graph.ast.items_flags();
     let holds_own_path = |source_index: u32| {
         let live = &c.graph.parts_live[source_index as usize];
-        (parts[source_index as usize].as_slice().iter().enumerate())
-            .any(|(i, part)| part.tag == bun_ast::PartTag::DirnameFilename && live.is_set(i))
+        flags[source_index as usize].contains(crate::bundled_ast::Flags::INLINES_OWN_PATH)
+            || (parts[source_index as usize].as_slice().iter().enumerate())
+                .any(|(i, part)| part.tag == bun_ast::PartTag::DirnameFilename && live.is_set(i))
     };
-    let named: Vec<Vec<u32>> = (chunks.iter())
+    let bundled: Vec<Vec<u32>> = (chunks.iter())
         .map(|chunk| match chunk.content.is_javascript() {
             true => (chunk.files_with_parts_in_chunk.keys().iter().copied())
                 .filter(|&source_index| holds_own_path(source_index))
@@ -1885,20 +1887,23 @@ fn add_source_paths(
             false => Vec::new(),
         })
         .collect();
-    if named.iter().all(Vec::is_empty) {
+    if bundled.iter().all(Vec::is_empty) {
         return;
     }
-    for ((chunk, mut named), file) in chunks.iter().zip(named).zip(files) {
-        if chunk.is_entry_point() && chunk.content.is_javascript() {
-            let entry_point = chunk.entry_point.source_index();
-            named.retain(|&source_index| source_index != entry_point);
-            named.insert(0, entry_point);
-        }
-        file.source_paths = (named.into_iter())
-            .map(|source_index| &sources[source_index as usize].path)
-            .filter(|path| path.is_file())
-            .map(|path| Box::from(path.text))
-            .collect();
+    let path_of = |source_index: u32| {
+        let path = &sources[source_index as usize].path;
+        path.is_file().then(|| Box::from(path.text))
+    };
+    for ((chunk, bundled), file) in chunks.iter().zip(bundled).zip(files) {
+        let is_startable = chunk.is_entry_point() && chunk.content.is_javascript();
+        let entry_point = is_startable.then(|| chunk.entry_point.source_index());
+        file.source_paths = crate::output_file::SourcePaths {
+            entry_point: entry_point.and_then(path_of),
+            bundled: (bundled.into_iter())
+                .filter(|&source_index| Some(source_index) != entry_point)
+                .filter_map(path_of)
+                .collect(),
+        };
     }
 }
 

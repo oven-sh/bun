@@ -43,9 +43,22 @@ pub struct OutputFile {
     pub bytecode_entry_offset: u32,
     /// Of the JavaScript of an entry point, with `is_library`.
     pub exports: BundleExports,
-    /// Of JavaScript in an executable that holds `__filename` or `__dirname`: the files in it that the program may name by their paths,
-    /// with the one that an entry point is made of in front.
-    pub source_paths: Vec<Box<[u8]>>,
+    pub source_paths: SourcePaths,
+}
+
+/// Of the JavaScript of an executable that holds such a path as `__filename` or `__dirname`: the paths of sources.
+#[derive(Default)]
+pub struct SourcePaths {
+    /// What this file is made of, as an entry point or the target of an `import()`.
+    pub entry_point: Option<Box<[u8]>>,
+    /// The other sources in this file that hold their own path.
+    pub bundled: Vec<Box<[u8]>>,
+}
+
+impl SourcePaths {
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (self.entry_point.iter().chain(&self.bundled)).map(|path| &**path)
+    }
 }
 
 #[derive(Default)]
@@ -84,7 +97,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
-            source_paths: Vec::new(),
+            source_paths: SourcePaths::default(),
         }
     }
 }
@@ -228,7 +241,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
-            source_paths: Vec::new(),
+            source_paths: SourcePaths::default(),
         }
     }
 
@@ -240,7 +253,7 @@ impl OutputFile {
             value: Value::Noop,
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
-            source_paths: Vec::new(),
+            source_paths: SourcePaths::default(),
             ..*self
         }
     }

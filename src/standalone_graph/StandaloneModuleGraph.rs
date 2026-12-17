@@ -164,8 +164,8 @@ pub fn target_base_public_path(target: bun_core::Environment::OperatingSystem) -
 }
 
 impl StandaloneModuleGraph {
-    /// What `fork()` starts for `path`, a file of the machine that built a bundled program: the entry point that was made of it,
-    /// or else the one that contains it. `None` for a program compiled ahead of time.
+    /// What `fork()` starts for `path`, a file of the machine that built a bundled program: the module that was made of it,
+    /// or the program if it only holds that file. `None` for a program compiled ahead of time.
     pub fn find_module_built_from(&self, path: &[u8]) -> Option<&'static [u8]> {
         let is_found = |it: &&SourcePath| compare_source_paths(it.path, path).is_eq();
         let found = self.source_paths.iter().find(is_found)?;
@@ -1819,30 +1819,16 @@ fn max_graph_bytes() -> usize {
 /// The record of `Flags::HAS_SOURCE_PATHS`. Empty if the program holds no such path.
 fn source_paths_record(module_files: &[&OutputFile], entry_point_id: usize) -> Vec<u8> {
     let mut paths: StringArrayHashMap<usize> = StringArrayHashMap::new();
-    // A file that an entry point is made of stands for that entry point, whichever others contain it.
-    let is_entry_point = |file: &OutputFile| file.output_kind == options::OutputKind::EntryPoint;
     let runs_here = |file: &OutputFile| file.side != Some(options::Side::Client);
     let files = || (module_files.iter().enumerate()).filter(|(_, file)| runs_here(file));
-    for (index, file) in files().filter(|(_, file)| is_entry_point(file)) {
-        if let Some(path) = file.source_paths.first() {
+    for (index, file) in files() {
+        if let Some(path) = &file.source_paths.entry_point {
             paths.entry_ref(path).or_insert(index);
         }
     }
-    // Any other belongs to the program itself, unless only another entry point contains it. A chunk can't be started.
-    let program = module_files
-        .get(entry_point_id)
-        .map(|&file| (entry_point_id, file));
-    for (index, file) in program
-        .into_iter()
-        .chain(files().map(|(index, &file)| (index, file)))
-    {
-        let index = match is_entry_point(file) {
-            true => index,
-            false => entry_point_id,
-        };
-        for path in &file.source_paths {
-            paths.entry_ref(path).or_insert(index);
-        }
+    // A source that is only a part of a file can't be started. Its `__filename` stands for the program.
+    for path in files().flat_map(|(_, file)| &file.source_paths.bundled) {
+        paths.entry_ref(path).or_insert(entry_point_id);
     }
     let mut record: Vec<u8> = Vec::new();
     if paths.count() > 0 {
@@ -1940,7 +1926,10 @@ pub(crate) fn to_bytes(
     string_builder.cap += size_of::<Offsets>();
     string_builder.count_z(compile_exec_argv);
     string_builder.cap += size_of::<u32>();
-    for path in output_files.iter().flat_map(|file| &file.source_paths) {
+    for path in output_files
+        .iter()
+        .flat_map(|file| file.source_paths.iter())
+    {
         string_builder.cap += 2 * size_of::<u32>() + path.len();
     }
     if let Some(program) = program {

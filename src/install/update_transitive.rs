@@ -777,16 +777,18 @@ fn report_patch_key_without_version(
     let mut keys: Vec<u8> = Vec::new();
     for &id in installed {
         let resolution = &lockfile.packages.items_resolution()[id];
+        if !resolution.can_enqueue_install_task() {
+            continue;
+        }
         let separator = if keys.is_empty() { "" } else { ", " };
-        let _ = write!(
-            keys,
+        keys.push_fmt(format_args!(
             "{separator}{}@{}",
             BStr::new(name),
             resolution.fmt(buf, bun_core::fmt::PathSep::Posix)
-        );
+        ));
     }
     if keys.is_empty() {
-        let _ = write!(keys, "{}@<version>", BStr::new(name));
+        keys.push_fmt(format_args!("{}@<version>", BStr::new(name)));
     }
     let message = format_args!(
         "patchedDependencies keys need a version: {}",

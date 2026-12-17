@@ -1438,6 +1438,35 @@ test.concurrent.each([
   },
 );
 
+test.concurrent("a key without a version suggests only the copies a patch can apply to", async () => {
+  const dependencies = { "no-deps": "file:./local", "one-fixed-dep": "1.0.0" };
+  const dir = await setup({
+    "package.json": pkgJson(dependencies),
+    "local/package.json": { name: "no-deps", version: "1.1.0" },
+    "patches/no-deps.patch": NO_DEPS_PATCH,
+  });
+  await write(
+    join(dir, "package.json"),
+    stringify(pkgJson(dependencies, { patchedDependencies: { "no-deps": "patches/no-deps.patch" } })),
+  );
+  const { stderr, exitCode } = await run(dir, "install");
+  expect(stderr).toMatch(/^error: patchedDependencies keys need a version: no-deps@1\.0\.0$/m);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("a key without a version redacts credentials in the copies it suggests", async () => {
+  const url = `${registry.registryUrl().replace("://", "://user:versionless-url-secret@")}no-deps/-/no-deps-1.0.0.tgz`;
+  const dir = await setup({ "package.json": pkgJson({ "no-deps": url }), "patches/no-deps.patch": NO_DEPS_PATCH });
+  await write(
+    join(dir, "package.json"),
+    stringify(pkgJson({ "no-deps": url }, { patchedDependencies: { "no-deps": "patches/no-deps.patch" } })),
+  );
+  const { stdout, stderr, exitCode } = await run(dir, "install");
+  expect(stderr).toContain("error: patchedDependencies keys need a version: no-deps@http://***@");
+  expect(stdout + stderr).not.toContain("versionless-url-secret");
+  expect(exitCode).toBe(1);
+});
+
 // bun.lock still records the `no-deps: 1.0.0` override; package.json is edited without an install in between, so the update sees the new overrides first.
 async function overriddenThenEdited(overrides?: Json) {
   const dependencies = { "one-range-dep": "1.0.0" };

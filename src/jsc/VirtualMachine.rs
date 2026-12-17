@@ -5730,6 +5730,7 @@ impl VirtualMachine {
             source_code,
             &mut enable_source_code_preview,
         );
+        exception.stack.leave_out_repeated_frames();
 
         #[cfg(debug_assertions)]
         {
